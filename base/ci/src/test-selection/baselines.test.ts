@@ -98,6 +98,7 @@ describe("baselines", () => {
             "workspace-unit/connectors/github": 12,
             "memory-e2e/runtime/memory": 800,
           }),
+          "main",
         ),
       ).toEqual([
         {
@@ -122,6 +123,7 @@ describe("baselines", () => {
       expect(
         baselinesOf(
           report({ "workspace-unit/runtime/a": 5 }, context({ ci })),
+          "main",
         ),
       ).toEqual([]);
     });
@@ -130,6 +132,7 @@ describe("baselines", () => {
       expect(
         baselinesOf(
           report({ "workspace-unit/runtime/a": 5 }, context({ branch: "x" })),
+          "main",
         ),
       ).toEqual([]);
     });
@@ -139,19 +142,21 @@ describe("baselines", () => {
       expect(
         baselinesOf(
           report({ "workspace-unit/runtime/a": 5 }, context({ ci })),
+          "main",
         ),
       ).toEqual([]);
     });
 
     it("returns nothing for a report with no context", () => {
       const { records } = report({ "workspace-unit/runtime/a": 5 });
-      expect(baselinesOf({ context: undefined, records })).toEqual([]);
+      expect(baselinesOf({ context: undefined, records }, "main")).toEqual([]);
     });
 
     it("never reads a source group as a measured set", () => {
       expect(
         baselinesOf(
           report({}, context(), { "runtime/memory": 40 }),
+          "main",
         ),
       ).toEqual([]);
     });
@@ -160,6 +165,7 @@ describe("baselines", () => {
       expect(
         baselinesOf(
           report({ "workspace-unit": 3, "workspace-unit/runtime/a": 5 }),
+          "main",
         ).map((base) => base.member),
       ).toEqual(["runtime/a"]);
     });

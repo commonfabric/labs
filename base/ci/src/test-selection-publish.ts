@@ -843,7 +843,14 @@ export async function main(
     );
   }
   const resolver = await (deps.aliases?.() ?? loadAliases(repository, root));
-  const fold = new Fold(aggregate, resolver, today, dials, observationSpool);
+  const fold = new Fold(
+    aggregate,
+    resolver,
+    today,
+    dials,
+    repository.defaultBranch,
+    observationSpool,
+  );
   if (fold.resolved > 0) {
     console.log(
       `test selection: moved the history of ${fold.resolved} identities ` +
@@ -858,7 +865,7 @@ export async function main(
       const id = group.context?.ci?.workflowRunId;
       if (id !== undefined) runs.add(id);
       const attempt = group.context?.ci?.runAttempt ?? 0;
-      for (const baseline of baselinesOf(group)) {
+      for (const baseline of baselinesOf(group, repository.defaultBranch)) {
         found.push({ attempt, baseline });
       }
     }
@@ -1328,7 +1335,8 @@ function summarize(
   group(
     left,
     `${left.length} identities have left the tree: no suite claims them, ` +
-      `or main has stopped recording them in a unit it still runs, and no ` +
+      `or the default branch has stopped recording them in a unit it still ` +
+      `runs, and no ` +
       `run of them has been recorded inside the window a state keeps ` +
       `counters for. Their states are dropped from the aggregate.`,
   );
@@ -1336,7 +1344,8 @@ function summarize(
   const unrecorded = [...stopped].filter((key) => !gone.has(key));
   group(
     unrecorded,
-    `main has stopped recording ${unrecorded.length} identities in units ` +
+    `the default branch has stopped recording ${unrecorded.length} ` +
+      `identities in units ` +
       `it still runs, so the tree no longer holds them under those names. ` +
       `They are left out of the manifest, and their states stay in the ` +
       `aggregate until no run of them is left inside the window a state ` +

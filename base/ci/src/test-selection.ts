@@ -76,6 +76,8 @@ const USAGE = `usage: explain <mode>
 
 Every mode that reads a manifest reads the one the lanes testing the
 checked-out commit read, except health, which reads the newest one.
+explain and plan answer for the platform --platform <name> names, which
+they need only where the suites run on more than one.
 --at <moment>, in ISO 8601, reads the one that was current at that moment
 instead.
 
@@ -98,6 +100,19 @@ export function laneArgument(
   const lane = Number(args[at + 1]);
   if (!Number.isInteger(lane) || lane < 1) return "invalid";
   return lane;
+}
+
+/**
+ * The platform a `--platform` argument names: nothing when the flag is
+ * absent, and "invalid" for a flag with no name after it.
+ */
+export function platformArgument(
+  args: readonly string[],
+): string | undefined | "invalid" {
+  const at = args.indexOf("--platform");
+  if (at < 0) return undefined;
+  const name = args[at + 1];
+  return name === undefined || name.startsWith("-") ? "invalid" : name;
 }
 
 /**
@@ -271,9 +286,9 @@ export function explainLines(
       "  The manifest has no entry for it, and what that means depends on",
       "  the tree. An available unit no manifest knows is mandatory, so a",
       "  test just added, one just renamed, and one whose records never",
-      "  say which unit it is in all run until a run on `main` records",
-      "  them. Nothing runs a test the tree no longer holds, and nothing",
-      "  runs one whose unit a configuration declares unavailable. A",
+      "  say which unit it is in all run until a run on the default branch",
+      "  records them. Nothing runs a test the tree no longer holds, and",
+      "  nothing runs one whose unit a configuration declares unavailable. A",
       "  coverage gate is the exception: no lane runs one, and one no",
       "  manifest knows is offered at the floor of the score until the",
       "  default branch records it.",
@@ -606,14 +621,15 @@ async function commitManifest(
 }
 
 /**
- * The plan every lane testing `root`'s commit computes for a change that
- * touches nothing, over the manifest current `at` where a moment is
- * named. Returns `undefined`, having said why, where there is no manifest
+ * The plan every lane of `platform` testing `root`'s commit computes for
+ * a change that touches nothing, over the manifest current `at` where a
+ * moment is named. Returns `undefined`, having said why, where there is no manifest
  * to compute it from.
  */
 async function commitPlan(
   root: string,
   at: string | undefined,
+  platform: string | undefined,
   sources: Sources,
   dials: Dials,
 ): Promise<LanePlan | undefined> {
@@ -624,6 +640,7 @@ async function commitPlan(
     laneCount: false,
     root,
     ...(at === undefined ? {} : { at }),
+    ...(platform === undefined ? {} : { platform }),
   };
   const planned = await lanePlan(
     options,
@@ -670,6 +687,10 @@ export async function main(
   const at = momentArgument(args);
   if (at === "invalid") {
     return usageError(`--at takes a moment in ISO 8601\n\n${USAGE}`);
+  }
+  const platform = platformArgument(args);
+  if (platform === "invalid") {
+    return usageError(`--platform takes a platform's name\n\n${USAGE}`);
   }
   switch (mode) {
     case "dials":
@@ -723,7 +744,7 @@ export async function main(
         return usageError(`not an identity key: ${argument}\n\n${USAGE}`);
       }
       const root = tree();
-      const planned = await commitPlan(root, at, sources, dials);
+      const planned = await commitPlan(root, at, platform, sources, dials);
       if (planned === undefined) return 1;
       // Resolving through the alias file is what joins the two halves of
       // a renamed test's history under today's name.
@@ -758,7 +779,7 @@ export async function main(
         for (const line of verification.lines) console.log(line);
         return verification.fails ? 1 : 0;
       }
-      const planned = await commitPlan(root, at, sources, dials);
+      const planned = await commitPlan(root, at, platform, sources, dials);
       if (planned === undefined) return 1;
       const lanes = planned.laid.lanes.length;
       if (laneNumber !== undefined && laneNumber > lanes) {

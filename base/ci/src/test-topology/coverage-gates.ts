@@ -86,7 +86,8 @@ export function reachedSets(
 /**
  * The identity one measured set's gate records under: a gate, in the scope
  * of the member whose lines it counts, named for the task that judges it
- * and the suite whose units it judges.
+ * and for its set as `measuredSetName()` names it. The name holds the
+ * member as well as the suite, since two members can share a scope.
  *
  * @throws where `members` holds no member of the set's name, since a gate
  * recorded under a scope nobody declared is one no history follows.
@@ -105,7 +106,7 @@ export function coverageGateIdentity(
   return {
     k: "gate",
     s: member.scope,
-    n: `${COVERAGE_GATE_SUITE} ${ref.suite}`,
+    n: `${COVERAGE_GATE_SUITE} ${measuredSetName(ref)}`,
   };
 }
 
@@ -118,19 +119,29 @@ export function coverageGateIdentity(
  * the units of its set that its suite runs in this configuration. Nothing
  * here builds a command, since no lane runs a gate; a lane asked to run
  * one has been handed a plan that placed a verdict as work, and says so.
+ *
+ * @throws where two sets come to one identity, which two sets of one name
+ * do, since one gate's record would then stand for both and the other's
+ * verdict would be no gate's.
  */
 export function coverageGateSuite(
   suites: readonly Suite[],
   members: readonly CoverageMember[],
 ): Suite {
   const refs = measuredSets(suites);
-  const units = [...new Set(refs.map(measuredSetName))];
-  const byIdentity = new Map(
-    refs.map((ref) => [
-      testIdentityKey(coverageGateIdentity(ref, members)),
-      measuredSetName(ref),
-    ]),
-  );
+  const units = refs.map(measuredSetName);
+  const byIdentity = new Map<string, string>();
+  for (const ref of refs) {
+    const key = testIdentityKey(coverageGateIdentity(ref, members));
+    const claimed = byIdentity.get(key);
+    if (claimed !== undefined) {
+      throw new Error(
+        `the gates of ${claimed} and ${measuredSetName(ref)} both record ` +
+          `as ${key}: a suite declares one member's set once`,
+      );
+    }
+    byIdentity.set(key, measuredSetName(ref));
+  }
   const unavailable = new Map(
     suites.map((suite) => [suite.id, unavailableUnits(suite)]),
   );

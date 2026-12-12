@@ -15,7 +15,9 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-const ROOT = fromFileUrl(new URL("../../../", import.meta.url));
+const ROOT = Deno.realPathSync(
+  fromFileUrl(new URL("../../../", import.meta.url)),
+);
 const FIXTURES = "base/test-support/test/fixtures";
 
 /** What one run of a fixture test file came to. */
@@ -73,6 +75,7 @@ async function run(
     ],
     env: {
       CF_TEST_RECORDS_DIR: spool,
+      CF_TEST_ROOT: ROOT,
       CF_TEST_SKIP_LIST: skipList,
       NO_COLOR: "1",
       ...env,
@@ -81,8 +84,7 @@ async function run(
   const output = new TextDecoder().decode(result.stdout) +
     new TextDecoder().decode(result.stderr);
   const results = await readResults(spool, {
-    kind: "unit",
-    scope: "bakery",
+    place: () => ({ kind: "unit", scope: "bakery" }),
     ...(known === undefined ? {} : { known: (test) => known(test.n) }),
   });
   return {
@@ -542,6 +544,23 @@ describe("@commonfabric/test-support/test", () => {
       );
     });
 
+    it("fails the file's own group, and registers nothing, where the file stops loading", async () => {
+      const ran = await scenario("load-throws");
+      expect(ran.code).not.toBe(0);
+      expect(outcomes(ran.records)).toEqual({ [file]: "fail" });
+      expect([...ran.failures.values()].join("\n")).toContain(
+        "the file stopped loading here",
+      );
+      expect(ran.registered.size).toBe(0);
+    });
+
+    it("fails nothing where the file handles what arrives as it loads", async () => {
+      const ran = await scenario("load-handled");
+      expect(ran.code).toBe(0);
+      expect(outcomes(ran.records)).toEqual({ "one": "pass" });
+      expect([...ran.registered.keys()]).toEqual([file]);
+    });
+
     it("fails the file's own group where its setup never settles", async () => {
       const ran = await scenario("setup-hangs");
       expect(ran.code).not.toBe(0);
@@ -656,7 +675,7 @@ describe("@commonfabric/test-support/test", () => {
     const ran = await run(file);
     expect(ran.code).not.toBe(0);
     expect(ran.registered.size).toBe(0);
-    expect(outcomes(ran.records)[file]).not.toBe("pass");
+    expect(outcomes(ran.records)[file]).toBe("fail");
   });
 
   it("names a test by its options, and fails a step given no body", async () => {
@@ -743,51 +762,158 @@ describe("@commonfabric/test-support/test", () => {
     );
   });
 
-  describe("a test file outside the repository, read with no permission to resolve it", () => {
-    // Whether the file is in the repository by another path takes resolving
-    // symbolic links, which needs read permission.
-    const outside = async (env: Record<string, string>) => {
-      const dir = await Deno.makeTempDir({ prefix: "registration-outside-" });
+  describe("a test file outside the checkout the module was loaded from", () => {
+    // The file imports the module by its absolute path, as a repository that
+    // vendors this one does, so the module's own checkout does not hold it.
+    const outside = async (
+      env: (dir: string) => Record<string, string>,
+      permissions: (dir: string) => readonly string[] = () => ["-A"],
+    ) => {
+      const dir = await Deno.realPath(
+        await Deno.makeTempDir({ prefix: "registration-outside-" }),
+      );
       temporary.push(dir);
-      const file = join(dir, "outside.test.ts");
+      await Deno.mkdir(join(dir, "tests"));
       const module = toFileUrl(join(ROOT, "base/test-support/src/testing.ts"));
       await Deno.writeTextFile(
-        file,
+        join(dir, "tests/x_test.ts"),
         // The module is loaded where a refusal can be caught and logged, so
         // that the file ends as any other does.
-        `try {\n  const { test } = await import("${module}");\n` +
-          `  test("runs", () => {});\n` +
-          `} catch (error) {\n  console.log("LOG refused: " + error.name);\n}\n`,
+        `try {\n  const { describe, it } = await import("${module}");\n` +
+          `  describe("vendored", () => {\n` +
+          `    it("runs", () => {});\n` +
+          `    it("is listed", () => {});\n` +
+          `  });\n` +
+          `} catch (error) {\n  console.log("LOG refused: " + error.message);\n}\n`,
       );
+      // A skip list for the runs that name one, naming the file as it lies
+      // in the temporary directory.
+      await Deno.writeTextFile(
+        join(dir, "skip.json"),
+        serializeSkipList({ "tests/x_test.ts": ["vendored > is listed"] }),
+      );
+      const spool = join(dir, "spool");
       const result = await runDenoCommandWithTemporaryLock({
         root: ROOT,
         args: (lock) => [
           "test",
           "--no-check",
-          "--allow-env",
+          ...permissions(dir),
           `--lock=${lock}`,
           "--frozen",
-          file,
+          join(dir, "tests/x_test.ts"),
         ],
-        env: { NO_COLOR: "1", ...env },
+        env: { NO_COLOR: "1", ...env(dir) },
       });
+      const output = new TextDecoder().decode(result.stdout) +
+        new TextDecoder().decode(result.stderr);
       return {
         code: result.code,
-        output: new TextDecoder().decode(result.stdout) +
-          new TextDecoder().decode(result.stderr),
+        output,
+        logged: output.split("\n").filter((line) => line.startsWith("LOG "))
+          .map((line) => line.slice("LOG ".length)),
+        results: await readResults(spool, {
+          place: () => ({ kind: "unit", scope: "bakery" }),
+        }),
       };
     };
 
-    it("runs where nothing is to be recorded", async () => {
-      const ran = await outside({});
+    it("runs where nothing is to be recorded or skipped", async () => {
+      const ran = await outside(() => ({}));
       expect(ran.output).toContain("runs ... ok");
       expect(ran.code).toBe(0);
     });
 
-    it("refuses to load where its results are to be recorded", async () => {
-      const ran = await outside({ CF_TEST_RECORDS_DIR: "/nonexistent" });
-      expect(ran.output).toContain("LOG refused: NotCapable");
+    it("records the file relative to the root it is given, and skips what the list there names", async () => {
+      const ran = await outside((dir) => ({
+        CF_TEST_RECORDS_DIR: join(dir, "spool"),
+        CF_TEST_ROOT: dir,
+        CF_TEST_SKIP_LIST: join(dir, "skip.json"),
+      }));
+      expect(ran.logged).toEqual([]);
+      expect(ran.code).toBe(0);
+      expect(outcomes(ran.results.records)).toEqual({
+        "vendored > runs": "pass",
+      });
+      expect(outcomes(ran.results.listed)).toEqual({
+        "vendored > is listed": "skip",
+      });
+      for (const record of [...ran.results.records, ...ran.results.listed]) {
+        expect(record.file).toBe("tests/x_test.ts");
+      }
+    });
+
+    it("refuses to load where it is to record or skip and is given no root", async () => {
+      for (
+        const env of [
+          (dir: string) => ({ CF_TEST_RECORDS_DIR: join(dir, "spool") }),
+          (dir: string) => ({ CF_TEST_SKIP_LIST: join(dir, "skip.json") }),
+        ]
+      ) {
+        const ran = await outside(env);
+        expect(ran.logged).toEqual([
+          expect.stringContaining(
+            "refused: recording or skipping tests needs CF_TEST_ROOT",
+          ),
+        ]);
+        expect(ran.output).not.toContain("runs ... ok");
+        expect(ran.results.records).toEqual([]);
+      }
+    });
+
+    describe("with permission to read its own directory alone", () => {
+      // A package may let its tests read only their own trees, so the module
+      // reads nothing of the root to name the file it runs.
+      const restricted = (dir: string) => [
+        "--allow-env",
+        `--allow-read=${join(dir, "tests")}`,
+        `--allow-write=${join(dir, "spool")}`,
+      ];
+
+      it("records the file relative to the root it is given", async () => {
+        const ran = await outside((dir) => ({
+          CF_TEST_RECORDS_DIR: join(dir, "spool"),
+          CF_TEST_ROOT: dir,
+        }), restricted);
+        expect(ran.logged).toEqual([]);
+        expect(ran.code).toBe(0);
+        expect(ran.results.records.map((record) => record.file)).toEqual([
+          "tests/x_test.ts",
+          "tests/x_test.ts",
+        ]);
+      });
+
+      it("refuses to load, saying why, where the root names the tree through a symbolic link", async () => {
+        const ran = await outside((dir) => {
+          Deno.symlinkSync(dir, `${dir}-link`);
+          temporary.push(`${dir}-link`);
+          return {
+            CF_TEST_RECORDS_DIR: join(dir, "spool"),
+            CF_TEST_ROOT: `${dir}-link`,
+          };
+        }, restricted);
+        expect(ran.logged).toEqual([
+          expect.stringMatching(
+            /^refused: the test file .*x_test\.ts is not inside .*-link, the root CF_TEST_ROOT names$/,
+          ),
+        ]);
+        expect(ran.output).not.toContain("runs ... ok");
+        expect(ran.results.records).toEqual([]);
+      });
+    });
+
+    it("refuses to load where the root it is given does not hold it", async () => {
+      const ran = await outside((dir) => ({
+        CF_TEST_RECORDS_DIR: join(dir, "spool"),
+        CF_TEST_ROOT: ROOT,
+      }));
+      expect(ran.logged).toEqual([
+        expect.stringMatching(
+          /^refused: the test file .*x_test\.ts is not inside /,
+        ),
+      ]);
       expect(ran.output).not.toContain("runs ... ok");
+      expect(ran.results.records).toEqual([]);
     });
   });
 
@@ -859,39 +985,6 @@ describe("@commonfabric/test-support/test", () => {
       "ran runs as given",
     ]);
     // A page has no run records, so nothing of its tests is recorded.
-    expect(ran.records).toEqual([]);
-    expect(ran.registered.size).toBe(0);
-  });
-
-  it("names the file of a test run through a symbolic link to the repository", async () => {
-    const dir = await Deno.makeTempDir({ prefix: "registration-link-" });
-    temporary.push(dir);
-    const link = join(dir, "labs");
-    await Deno.symlink(ROOT, link);
-    const file = `${FIXTURES}/mapped.fixture.ts`;
-    const ran = await run(join(link, file));
-    expect(ran.code).toBe(0);
-    expect(ran.records).toEqual([
-      expect.objectContaining({
-        test: expect.objectContaining({ n: "found" }),
-        file,
-      }),
-    ]);
-  });
-
-  it("records nothing for a test file outside the repository", async () => {
-    const dir = await Deno.makeTempDir({ prefix: "registration-outside-" });
-    temporary.push(dir);
-    const module =
-      toFileUrl(join(ROOT, "base/test-support/src/testing.ts")).href;
-    const source = (await Deno.readTextFile(
-      join(ROOT, FIXTURES, "wrappers.fixture.ts"),
-    )).replace('"../../src/testing.ts"', JSON.stringify(module));
-    const outside = join(dir, "outside.test.ts");
-    await Deno.writeTextFile(outside, source);
-    const ran = await run(outside);
-    expect(ran.code).toBe(0);
-    expect(ran.logged).toContain("alone");
     expect(ran.records).toEqual([]);
     expect(ran.registered.size).toBe(0);
   });

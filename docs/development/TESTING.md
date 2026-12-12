@@ -113,7 +113,9 @@ It finds the test files the change reaches through their imports, takes away
 every test the pull request's default selection runs, and runs the rest,
 choosing them nearest the change first and passing over any that would take
 the run past ten minutes of work as the selection's cost model prices it. `--seconds` sets
-another budget, and `--base` the ref the change is measured against. A run that
+another budget, `--base` the ref the change is measured against, and
+`--platform` the platform whose selection is taken away, which only a topology
+of several platforms needs. A run that
 runs tests ends with the block described in
 [What a run ends with](#what-a-run-ends-with).
 After it come anything the run could not clean up, the failing tests that
@@ -218,9 +220,9 @@ what selection charges should not leave out.
 Reproducing one of these locally takes the skip list rather than `--filter`.
 `--filter` matches the name of a top-level registration, which for a file using
 `describe()` and `it()` is a top-level `describe()`, so the least it can select
-is a whole suite. `CF_TEST_SKIP_LIST` names a JSON file mapping a
-repository-relative test file to the test names inside it to ignore, each
-written as its full describe chain:
+is a whole suite. `CF_TEST_SKIP_LIST` names a JSON file mapping a test file,
+relative to the root `CF_TEST_ROOT` names, to the test names inside it to
+ignore, each written as its full describe chain:
 
 ```json
 {
@@ -335,7 +337,8 @@ early on a Pacific day either way, so a scheduled run that GitHub starts hours
 late still asks for the same seed.
 
 Each run asks `deno task -q test-seed --tomorrow` for the seed of the next
-Pacific day. `tasks/test-order-tomorrow.ts` then decides whether to run the
+Pacific day. The `test-order-tomorrow` tool of `tasks/ci.ts`
+(`base/ci/src/test-order-tomorrow.ts`) then decides whether to run the
 suites. It says yes when CI passed on the head of `main` and no other run has
 run that seed, whatever came of that run. A run checks out the head of `main`
 as it stood when the event that started the run fired, which is not always the
@@ -348,7 +351,7 @@ A run that goes ahead calls the CI workflow at the head of `main` with the
 seed, which runs every CI test suite under it. When a test fails, the run
 fails. The run's checks on the commit are listed under "Tomorrow's order"
 followed by the seed, apart from the checks of the commit's own run. That
-name is how `tasks/test-order-tomorrow.ts` finds the runs of a seed. When
+name is how the `test-order-tomorrow` tool finds the runs of a seed. When
 another workflow calls the CI workflow, it skips `Status`, which holds the
 coverage and topology checks. It also skips the build, attestation and deploy
 jobs. The records relay follows the workflow, and its

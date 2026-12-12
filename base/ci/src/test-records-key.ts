@@ -1,10 +1,8 @@
-#!/usr/bin/env -S deno run --allow-read --allow-write --allow-env --allow-net --allow-run=gh
-
 /**
  * The personal key tool, in one command that finishes the job and two that
  * split it.
  *
- *   deno task test-records-key setup
+ *   <command> setup
  *     Generates a delivery identity, dispatches the minting workflow —
  *     or prints the page to run it in a browser, which is the supported
  *     minimum of a read-only token — then watches until the run delivers,
@@ -13,19 +11,22 @@
  *     again resumes from wherever it got to. Pass --rotate to mint a
  *     replacement for a key that is already installed.
  *
- *   deno task test-records-key request
+ *   <command> request
  *     The first half alone: store the identity and dispatch the workflow.
  *
- *   deno task test-records-key collect
+ *   <command> collect
  *     The second half alone: install the delivery of a finished run.
  *
- *   deno task test-records-key uninstall
+ *   <command> uninstall
  *     Takes back everything setup put on the workstation: the key, the
  *     delivery identity, and the export it added to the profiles.
  *
  * With commit access every part is self-service. Without it, a team member
  * dispatches the minting workflow with the requester's recipient and login,
- * and the requester's own command collects the delivery as usual.
+ * and the requester's own command collects the delivery as usual. The
+ * minting workflow is the broker's (`KeyBroker`), which the repository
+ * running this names along with the `<command>` its people type; one key
+ * serves every repository that reports.
  */
 
 import { delay } from "@std/async/delay";
@@ -48,15 +49,13 @@ import {
   type SealedBox,
 } from "./test-records-crypto.ts";
 import {
-  configDir as sharedConfigDir,
-  IDENTITY_FILE_NAME,
-  KEY_FILE_NAME,
+  configDir,
+  type KeyBroker,
   legacyConfigDir,
-  MINT_WORKFLOW_FILE,
   parsePersonalKeyFile,
   type PersonalKeyFile,
-  REPO,
-} from "./test-records-config.ts";
+} from "./personal-key.ts";
+import { type Json, objectOf } from "./json.ts";
 import { readZip } from "./test-records-zip.ts";
 import {
   type AgentConfigRemoval,
@@ -104,6 +103,9 @@ export class KeyToolError extends Error {
 /** What the two commands reach outside the process through, injectable so
  * tests run them against stubs. */
 export interface KeyToolDeps {
+  /** Whose minting workflow mints the key. */
+  broker: KeyBroker;
+
   env: Environment;
   fetchImpl: typeof fetch;
   githubToken: () => Promise<string | undefined>;
@@ -150,13 +152,15 @@ export function defaultGithubToken(
 }
 
 /**
- * The wiring the command line runs against, waiting out each polling
- * interval through `wait`.
+ * The wiring the command line runs against, minting through `broker` and
+ * waiting out each polling interval through `wait`.
  */
 export function defaultDeps(
+  broker: KeyBroker,
   wait: (ms: number) => Promise<void> = delay,
 ): KeyToolDeps {
   return {
+    broker,
     env: Deno.env.get,
     fetchImpl: fetch,
     githubToken: () => defaultGithubToken(),
@@ -164,8 +168,9 @@ export function defaultDeps(
   };
 }
 
-function configDir(env: Environment): string {
-  const dir = sharedConfigDir(env);
+/** The configuration directory, which a workstation with no home lacks. */
+function keyDir(deps: KeyToolDeps): string {
+  const dir = configDir(deps.broker.names, deps.env);
   if (dir === undefined) {
     throw new KeyToolError("Neither XDG_CONFIG_HOME nor HOME is set.");
   }
@@ -176,12 +181,12 @@ function home(env: Environment): string | undefined {
   return readEnv("HOME", env) ?? readEnv("USERPROFILE", env);
 }
 
-function identityPath(env: Environment): string {
-  return join(configDir(env), IDENTITY_FILE_NAME);
+function keyPath(deps: KeyToolDeps): string {
+  return join(keyDir(deps), deps.broker.names.file);
 }
 
-function keyFilePath(env: Environment): string {
-  return join(configDir(env), KEY_FILE_NAME);
+function identityPath(deps: KeyToolDeps): string {
+  return join(keyDir(deps), deps.broker.names.identityFile);
 }
 
 async function github(
@@ -208,35 +213,42 @@ async function github(
   }
 }
 
+/** The stored identity; a file holding none is reported, never replaced. */
 async function loadIdentity(
-  env: Environment,
+  deps: KeyToolDeps,
 ): Promise<KeyDeliveryIdentity | undefined> {
+  const path = identityPath(deps);
+  let stored: Json;
   try {
-    return JSON.parse(
-      await Deno.readTextFile(identityPath(env)),
-    ) as KeyDeliveryIdentity;
-  } catch {
-    return undefined;
+    stored = JSON.parse(await Deno.readTextFile(path));
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return undefined;
+    throw new KeyToolError(`Cannot read ${path}: ${describeFailure(error)}`);
   }
+  const { recipient, privateKey } = objectOf(stored) ?? {};
+  if (typeof recipient !== "string" || typeof privateKey !== "string") {
+    throw new KeyToolError(`${path} holds no delivery identity`);
+  }
+  return { recipient, privateKey };
 }
 
 /** Loads the stored delivery identity, generating one the first time. */
 async function ensureIdentity(
   deps: KeyToolDeps,
 ): Promise<KeyDeliveryIdentity> {
-  const stored = await loadIdentity(deps.env);
+  const stored = await loadIdentity(deps);
   if (stored !== undefined) {
-    console.log(`Delivery identity: ${identityPath(deps.env)}`);
+    console.log(`Delivery identity: ${identityPath(deps)}`);
     return stored;
   }
   const identity = await generateIdentity();
-  await Deno.mkdir(configDir(deps.env), { recursive: true });
+  await Deno.mkdir(keyDir(deps), { recursive: true });
   await Deno.writeTextFile(
-    identityPath(deps.env),
+    identityPath(deps),
     JSON.stringify(identity, null, 2) + "\n",
     { mode: 0o600 },
   );
-  console.log(`Delivery identity stored: ${identityPath(deps.env)}`);
+  console.log(`Delivery identity stored: ${identityPath(deps)}`);
   return identity;
 }
 
@@ -259,8 +271,9 @@ async function deliveryName(recipient: string): Promise<string> {
 }
 
 /** Where a browser runs the minting workflow by hand. */
-function mintWorkflowUrl(): string {
-  return `https://github.com/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}`;
+function mintWorkflowUrl(broker: KeyBroker): string {
+  return `https://github.com/${broker.repository}/actions/workflows/` +
+    broker.mintWorkflow;
 }
 
 interface DispatchResult {
@@ -290,8 +303,13 @@ async function dispatchMint(
     deps,
     token,
     "POST",
-    `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/dispatches`,
-    { ref: "main", inputs: { recipient, username }, return_run_details: true },
+    `/repos/${deps.broker.repository}/actions/workflows/` +
+      `${deps.broker.mintWorkflow}/dispatches`,
+    {
+      ref: deps.broker.ref,
+      inputs: { recipient, username },
+      return_run_details: true,
+    },
   );
   if (dispatched.status === 200) {
     const { workflow_run_id } = await dispatched.json() as {
@@ -322,11 +340,11 @@ async function dispatchMint(
 }
 
 /** What to print when the dispatch has to happen in a browser. */
-function browserInstructions(recipient: string): string {
+function browserInstructions(broker: KeyBroker, recipient: string): string {
   return `
 Open the minting workflow and run it with your recipient:
 
-    ${mintWorkflowUrl()}
+    ${mintWorkflowUrl(broker)}
 
     Recipient: ${recipient}
 
@@ -394,7 +412,7 @@ async function listCandidateRuns(
       deps,
       search.token,
       "GET",
-      `/repos/${REPO}/actions/runs/${search.runId}`,
+      `/repos/${deps.broker.repository}/actions/runs/${search.runId}`,
     );
     if (!res.ok) {
       await res.text();
@@ -418,7 +436,8 @@ async function listCandidateRuns(
       deps,
       search.token,
       "GET",
-      `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/runs` +
+      `/repos/${deps.broker.repository}/actions/workflows/` +
+        `${deps.broker.mintWorkflow}/runs` +
         `?per_page=${RUNS_PER_PAGE}&page=${page}` +
         `&created=${encodeURIComponent(`>=${since}`)}`,
     );
@@ -518,7 +537,8 @@ async function deliveryArtifact(
     deps,
     token,
     "GET",
-    `/repos/${REPO}/actions/runs/${runId}/artifacts?per_page=100`,
+    `/repos/${deps.broker.repository}/actions/runs/${runId}/artifacts` +
+      "?per_page=100",
   );
   if (!res.ok) {
     await res.text();
@@ -553,7 +573,7 @@ async function installDelivery(
     deps,
     token,
     "GET",
-    `/repos/${REPO}/actions/artifacts/${artifactId}/zip`,
+    `/repos/${deps.broker.repository}/actions/artifacts/${artifactId}/zip`,
   );
   if (!download.ok) {
     await download.text();
@@ -578,11 +598,11 @@ async function installDelivery(
   } catch (error) {
     throw new KeyToolError(
       `The delivery does not open with the identity at ` +
-        `${identityPath(deps.env)}: ${describeFailure(error)}`,
+        `${identityPath(deps)}: ${describeFailure(error)}`,
     );
   }
   const keyText = new TextDecoder().decode(keyFile);
-  const parsedKey = parsePersonalKeyFile(keyText);
+  const parsedKey = parsePersonalKeyFile(deps.broker.names, keyText);
   if (parsedKey === undefined) {
     throw new KeyToolError(
       "The delivery is not a personal test-records key file.",
@@ -594,8 +614,8 @@ async function installDelivery(
         `this token belongs to ${login}; refusing to install it`,
     );
   }
-  await Deno.mkdir(configDir(deps.env), { recursive: true });
-  const path = keyFilePath(deps.env);
+  await Deno.mkdir(keyDir(deps), { recursive: true });
+  const path = keyPath(deps);
   await Deno.writeTextFile(path, keyText, { mode: 0o600 });
   return path;
 }
@@ -740,16 +760,16 @@ async function exportAgentConfigs(
 
 /** The key already installed on this workstation, when there is one. */
 async function installedKey(
-  env: Environment,
+  deps: KeyToolDeps,
 ): Promise<{ path: string; key: PersonalKeyFile } | undefined> {
-  const path = keyFilePath(env);
+  const path = keyPath(deps);
   let text: string;
   try {
     text = await Deno.readTextFile(path);
   } catch {
     return undefined;
   }
-  const parsed = parsePersonalKeyFile(text);
+  const parsed = parsePersonalKeyFile(deps.broker.names, text);
   return parsed === undefined ? undefined : { path, key: parsed };
 }
 
@@ -803,7 +823,7 @@ async function keyStillWorks(
 }
 
 export async function requestCommand(
-  deps: KeyToolDeps = defaultDeps(),
+  deps: KeyToolDeps,
 ): Promise<void> {
   await migrateLegacyInstall(deps);
   const identity = await ensureIdentity(deps);
@@ -830,16 +850,16 @@ export async function requestCommand(
     if (dispatch.runId !== undefined) {
       console.log(
         `Minting workflow dispatched for ${username}; ` +
-          "run `deno task test-records-key collect` once it finishes.",
+          `run \`${deps.broker.command} collect\` once it finishes.`,
       );
       return;
     }
   }
-  console.log(`${browserInstructions(identity.recipient)}
+  console.log(`${browserInstructions(deps.broker, identity.recipient)}
 
 Once the run finishes:
 
-    deno task test-records-key collect
+    ${deps.broker.command} collect
 `);
 }
 
@@ -869,36 +889,37 @@ async function awaitDelivery(
     if (match === undefined) {
       say("Waiting for the minting run to appear...");
     } else if (match.artifact !== undefined) {
-      say(`Minting run succeeded: ${runUrl(match.run)}`);
+      say(`Minting run succeeded: ${runUrl(deps.broker, match.run)}`);
       return match.artifact;
     } else if (match.run.status !== "completed") {
       say(
         `Minting run ${match.run.status.replace("_", " ")}: ${
-          runUrl(match.run)
+          runUrl(deps.broker, match.run)
         }`,
       );
     } else if (match.run.conclusion === "success") {
       throw new KeyToolError(
         `The minting run published no delivery for this recipient, or it ` +
-          `has expired: ${runUrl(match.run)}\n` +
+          `has expired: ${runUrl(deps.broker, match.run)}\n` +
           "Deliveries are kept for seven days; mint a fresh one with " +
-          "`deno task test-records-key setup --rotate`.",
+          `\`${deps.broker.command} setup --rotate\`.`,
       );
     } else {
       throw new KeyToolError(
         `The minting run finished as ${match.run.conclusion ?? "unfinished"}: ${
-          runUrl(match.run)
+          runUrl(deps.broker, match.run)
         }\n` +
           "Open it to see which step failed. Run " +
-          "`deno task test-records-key setup` again once the cause is fixed.",
+          `\`${deps.broker.command} setup\` again once the cause is fixed.`,
       );
     }
     await deps.pause();
   }
 }
 
-function runUrl(run: MintRun): string {
-  return run.html_url ?? `https://github.com/${REPO}/actions/runs/${run.id}`;
+function runUrl(broker: KeyBroker, run: MintRun): string {
+  return run.html_url ??
+    `https://github.com/${broker.repository}/actions/runs/${run.id}`;
 }
 
 /**
@@ -907,7 +928,7 @@ function runUrl(run: MintRun): string {
  * one it watches.
  */
 export async function setupCommand(
-  deps: KeyToolDeps = defaultDeps(),
+  deps: KeyToolDeps,
   options: { rotate?: boolean } = {},
 ): Promise<number> {
   await migrateLegacyInstall(deps);
@@ -915,7 +936,7 @@ export async function setupCommand(
   const login = token === undefined
     ? undefined
     : await githubLogin(deps, token);
-  const stored = await loadIdentity(deps.env);
+  const stored = await loadIdentity(deps);
 
   // What this recipient already has going, asked before anything else,
   // because a run still minting is this person's own earlier attempt —
@@ -944,7 +965,7 @@ export async function setupCommand(
   // workstation is going to need, and the mint revokes this one to make
   // it, so standing down now is how a person ends up holding a key that
   // has been revoked.
-  const existing = await installedKey(deps.env);
+  const existing = await installedKey(deps);
   if (existing !== undefined && options.rotate !== true && !running) {
     const works = await keyStillWorks(deps, existing.key);
     if (works === false) {
@@ -968,7 +989,7 @@ behind. Minting a replacement; there is nothing live to revoke.`);
 Minting another key revokes this one, on every machine holding a copy.
 To rotate deliberately:
 
-    deno task test-records-key setup --rotate
+    ${deps.broker.command} setup --rotate
 `);
       return 0;
     }
@@ -997,13 +1018,15 @@ To rotate deliberately:
 
   let artifact: number;
   if (found?.artifact !== undefined) {
-    console.log(`An earlier run has the key waiting: ${runUrl(found.run)}`);
+    console.log(
+      `An earlier run has the key waiting: ${runUrl(deps.broker, found.run)}`,
+    );
     artifact = found.artifact;
   } else {
     if (running && found !== undefined) {
       console.log(
         `A minting run for this recipient is already going: ${
-          runUrl(found.run)
+          runUrl(deps.broker, found.run)
         }`,
       );
       watching.runId = found.run.id;
@@ -1018,7 +1041,7 @@ To rotate deliberately:
         console.log(`Minting workflow dispatched for ${login}`);
         watching.runId = dispatch.runId;
       } else {
-        console.log(`${browserInstructions(identity.recipient)}
+        console.log(`${browserInstructions(deps.broker, identity.recipient)}
 
 Waiting for that run — this command collects the key on its own once it
 finishes. Ctrl-C stops watching; rerunning picks up where it left off.
@@ -1037,14 +1060,14 @@ finishes. Ctrl-C stops watching; rerunning picks up where it left off.
 }
 
 export async function collectCommand(
-  deps: KeyToolDeps = defaultDeps(),
+  deps: KeyToolDeps,
 ): Promise<number> {
   await migrateLegacyInstall(deps);
-  const identity = await loadIdentity(deps.env);
+  const identity = await loadIdentity(deps);
   if (identity === undefined) {
     throw new KeyToolError(
-      `No delivery identity at ${identityPath(deps.env)}; ` +
-        "run `deno task test-records-key setup` first",
+      `No delivery identity at ${identityPath(deps)}; ` +
+        `run \`${deps.broker.command} setup\` first`,
     );
   }
   const token = await deps.githubToken();
@@ -1072,33 +1095,33 @@ export async function collectCommand(
   if (match === undefined) {
     throw new KeyToolError(
       "No minting run for this recipient; dispatch one with " +
-        "`deno task test-records-key setup`.",
+        `\`${deps.broker.command} setup\`.`,
     );
   }
   if (match.artifact === undefined) {
     if (match.run.status !== "completed") {
       console.log(
         `The minting run is ${match.run.status.replace("_", " ")}: ${
-          runUrl(match.run)
+          runUrl(deps.broker, match.run)
         }\nRun this command again once it has finished, or wait for it ` +
-          "with `deno task test-records-key setup`.",
+          `with \`${deps.broker.command} setup\`.`,
       );
       return 1;
     }
     if (match.run.conclusion !== "success") {
       throw new KeyToolError(
         `The minting run finished as ${match.run.conclusion ?? "unfinished"}: ${
-          runUrl(match.run)
+          runUrl(deps.broker, match.run)
         }\n` +
           "Open it to see which step failed, then run " +
-          "`deno task test-records-key setup` again.",
+          `\`${deps.broker.command} setup\` again.`,
       );
     }
     throw new KeyToolError(
       `The minting run published no delivery for this recipient, or it has ` +
-        `expired: ${runUrl(match.run)}\n` +
+        `expired: ${runUrl(deps.broker, match.run)}\n` +
         "Deliveries are kept for seven days; mint a fresh one with " +
-        "`deno task test-records-key setup --rotate`.",
+        `\`${deps.broker.command} setup --rotate\`.`,
     );
   }
   const artifact = match.artifact;
@@ -1179,12 +1202,13 @@ async function moveFile(from: string, to: string): Promise<void> {
  * new place.
  */
 async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
-  const legacy = legacyConfigDir(deps.env);
+  const { names } = deps.broker;
+  const legacy = legacyConfigDir(names, deps.env);
   if (legacy === undefined) return;
-  const legacyKey = join(legacy, KEY_FILE_NAME);
-  const key = keyFilePath(deps.env);
+  const legacyKey = join(legacy, names.file);
+  const key = keyPath(deps);
   await moveFile(legacyKey, key);
-  await moveFile(join(legacy, IDENTITY_FILE_NAME), identityPath(deps.env));
+  await moveFile(join(legacy, names.identityFile), identityPath(deps));
   // The directory goes only when the move leaves it empty.
   await Deno.remove(legacy).catch(() => {});
   const profiles = await reexportFromProfiles(
@@ -1211,11 +1235,12 @@ async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
  * every task entry point does turns itself off with them.
  */
 export async function uninstallCommand(
-  deps: KeyToolDeps = defaultDeps(),
+  deps: KeyToolDeps,
 ): Promise<number> {
   await migrateLegacyInstall(deps);
-  const key = keyFilePath(deps.env);
-  const identity = identityPath(deps.env);
+  const { names } = deps.broker;
+  const key = keyPath(deps);
+  const identity = identityPath(deps);
 
   // What names the key comes apart before the key itself. A removal
   // that fails part way then leaves a workstation that still records,
@@ -1250,10 +1275,10 @@ Left alone. Recording continues from whatever key that names.`);
 
   // What the legacy directory still holds is what could not move
   // beside a file already in the shared one.
-  const legacy = legacyConfigDir(deps.env);
+  const legacy = legacyConfigDir(names, deps.env);
   const files = [key, identity];
   if (legacy !== undefined) {
-    files.push(join(legacy, KEY_FILE_NAME), join(legacy, IDENTITY_FILE_NAME));
+    files.push(join(legacy, names.file), join(legacy, names.identityFile));
   }
   let removedFile = false;
   for (const file of files) {
@@ -1263,7 +1288,7 @@ Left alone. Recording continues from whatever key that names.`);
   }
   // A directory goes only when this tool leaves it empty; anything
   // else in there belongs to something other than test records.
-  await Deno.remove(configDir(deps.env)).catch(() => {});
+  await Deno.remove(keyDir(deps)).catch(() => {});
   if (legacy !== undefined) await Deno.remove(legacy).catch(() => {});
 
   const removed = removedFile ||
@@ -1301,7 +1326,7 @@ The key still exists. This stops the machine using it, and the service
 account and the key itself are untouched; a key that has leaked stops
 working only when a new one replaces it, which any machine can do with
 
-    deno task test-records-key setup --rotate
+    ${deps.broker.command} setup --rotate
 
 Records already shipped stay in the store. They carry no personal
 material, and nothing there can be changed or removed by any key this
@@ -1309,20 +1334,13 @@ tool installs.`);
   return 0;
 }
 
-function usage(): number {
+function usage(deps: KeyToolDeps): number {
   console.error(
-    "usage: deno task test-records-key " +
+    `usage: ${deps.broker.command} ` +
       "<setup [--rotate]|request|collect|uninstall>",
   );
   return 2;
 }
-
-/** What a stopped watch says on its way out. */
-export const INTERRUPT_NOTICE = `
-Stopped watching. The minting run carries on; pick the key up with
-
-    deno task test-records-key setup
-`;
 
 /** Where a watch registers for the signal a person stops it with. */
 export interface InterruptSignals {
@@ -1331,17 +1349,22 @@ export interface InterruptSignals {
 }
 
 /**
- * Reports a stop as a stop rather than as a stack, exiting with `exit`,
- * and returns the call that takes the listener back off: a live signal
- * listener holds the event loop open, so the command would not end on its
- * own with one still registered.
+ * Reports a stop as a stop rather than as a stack, saying how to resume
+ * with `command` and exiting with `exit`, and returns the call that takes
+ * the listener back off: a live signal listener holds the event loop open,
+ * so the command would not end on its own with one still registered.
  */
 export function watchForInterrupt(
+  command: string,
   signals: InterruptSignals = Deno,
   exit: (code: number) => never = Deno.exit,
 ): () => void {
   const stop = () => {
-    console.log(INTERRUPT_NOTICE);
+    console.log(`
+Stopped watching. The minting run carries on; pick the key up with
+
+    ${command} setup
+`);
     exit(130);
   };
   try {
@@ -1359,15 +1382,15 @@ export function watchForInterrupt(
  * message is the whole report; anything else keeps its stack, because a
  * stack is the report for a bug in this tool.
  */
-export async function runCli(
+export async function main(
   args: readonly string[],
-  deps: KeyToolDeps = defaultDeps(),
+  deps: KeyToolDeps,
 ): Promise<number> {
   const [command, ...rest] = args;
   try {
     if (command === "setup") {
-      if (rest.some((argument) => argument !== "--rotate")) return usage();
-      const stopWatching = watchForInterrupt();
+      if (rest.some((argument) => argument !== "--rotate")) return usage(deps);
+      const stopWatching = watchForInterrupt(deps.broker.command);
       try {
         return await setupCommand(deps, { rotate: rest.includes("--rotate") });
       } finally {
@@ -1375,24 +1398,22 @@ export async function runCli(
       }
     }
     if (command === "request") {
-      if (rest.length > 0) return usage();
+      if (rest.length > 0) return usage(deps);
       await requestCommand(deps);
       return 0;
     }
     if (command === "collect") {
-      if (rest.length > 0) return usage();
+      if (rest.length > 0) return usage(deps);
       return await collectCommand(deps);
     }
     if (command === "uninstall") {
-      if (rest.length > 0) return usage();
+      if (rest.length > 0) return usage(deps);
       return await uninstallCommand(deps);
     }
-    return usage();
+    return usage(deps);
   } catch (error) {
     if (!(error instanceof KeyToolError)) throw error;
     console.error(`\n${error.message}\n`);
     return 1;
   }
 }
-
-if (import.meta.main) Deno.exit(await runCli(Deno.args));

@@ -1,4 +1,4 @@
-#!/usr/bin/env -S deno run --allow-read --allow-write --allow-run --allow-env --allow-net
+#!/usr/bin/env -S deno run --unstable-lazy-dynamic-imports --allow-read --allow-write --allow-run --allow-env --allow-net
 
 /**
  * Integration test runner for the entire monorepo, whose usage
@@ -17,6 +17,7 @@ import {
   RECORDS_DIR_VARIABLE,
   recordsDir,
   resultsFiles,
+  ROOT_VARIABLE,
 } from "@commonfabric/test-support/records";
 import {
   pinShuffleSeed,
@@ -25,9 +26,11 @@ import {
 } from "@commonfabric/test-support/shuffle";
 import {
   finishRunRecording,
+  recordingChildEnv,
   type RunRecording,
   startRunRecording,
-} from "./test-records.ts";
+} from "@commonfabric/ci/records-local";
+import { LABS_LOCAL } from "./local-recording.ts";
 import { serverExecutionCiLane } from "./server-execution-ci.ts";
 import {
   type FailedCommand,
@@ -153,7 +156,7 @@ const DENO_HOST: IntegrationHost = {
   run: runCommand,
   random: Math.random,
   pinShuffleSeed,
-  startRecording: startRunRecording,
+  startRecording: (env) => startRunRecording(LABS_LOCAL, env),
   finishRecording: finishRunRecording,
   addSignalListener: Deno.addSignalListener,
   removeSignalListener: Deno.removeSignalListener,
@@ -303,16 +306,6 @@ async function findPatternTests(
 /** The pattern test paths `files` names, slash-separated and sorted. */
 export function selectPatternTestFiles(files: readonly string[]): string[] {
   return files.map((file) => file.replaceAll("\\", "/")).toSorted();
-}
-
-/**
- * The pattern tests a `--files` list names, one path to a line, with
- * blank lines passed over.
- */
-export function readPatternTestList(text: string): string[] {
-  return text.split("\n").map((line) => line.trim()).filter((line) =>
-    line !== ""
-  );
 }
 
 /**
@@ -690,7 +683,7 @@ export interface PackageRun {
   /** The name filter the run was given, if any. */
   filter?: string;
 
-  /** The pattern tests a `--files` list names, in place of the name filter. */
+  /** The pattern tests named after `--`, in place of the name filter. */
   only?: readonly string[];
 }
 
@@ -732,10 +725,12 @@ export async function runPackageIntegration(
 
   // The package's tests write their results into the run's spool, where the
   // run's owner reads them, or where the run has none into its scratch
-  // directory. The summary reads the results files that were not there before.
+  // directory, naming each test file relative to this checkout. The summary
+  // reads the results files that were not there before.
   const spool = recordsDir(hostEnvironment(host)) ?? run.scratch;
   const earlier = new Set(await resultsFiles(spool));
   env[RECORDS_DIR_VARIABLE] = spool;
+  env[ROOT_VARIABLE] = Deno.realPathSync(rootDir);
 
   // Add API_URL for packages that need it
   if (ALL_PACKAGES_WITH_SERVER.includes(pkg)) {
@@ -744,8 +739,8 @@ export async function runPackageIntegration(
 
   // A package that runs against servers takes the server-execution posture
   // from this environment, and its records in the posture that is not the
-  // default carry that posture's variant. What the package's own producers
-  // record is marked from the variable, which is empty where there is none.
+  // default carry that posture's variant, which its tests and producers mark
+  // what they write with. The variable is empty where there is none.
   const opposite = serverExecutionCiLane("opposite");
   const variant = ALL_PACKAGES_WITH_SERVER.includes(pkg) &&
       host.env.get("EXPERIMENTAL_SERVER_EXECUTION") ===
@@ -771,20 +766,27 @@ export async function runPackageIntegration(
     );
   }
   const report = await readResults(spool, {
-    kind: "integration",
-    scope: packageDirName,
+    place: (_file, variant) => ({
+      kind: "integration",
+      scope: packageDirName,
+      ...(variant === undefined ? {} : { variant }),
+    }),
     ignoring: earlier,
   });
   for (const warning of report.warnings) {
     console.warn(`test records: ${warning}`);
   }
-  if (variant !== undefined) {
-    for (const record of report.records) record.test.v = variant;
-  }
-  if (run.records === true) {
-    const fragment = FragmentWriter.openForRun(hostEnvironment(host));
-    for (const record of report.records) fragment?.append(record);
-    fragment?.close();
+  const fragment = run.records === true
+    ? FragmentWriter.openForRun(hostEnvironment(host))
+    : undefined;
+  if (fragment !== undefined) {
+    for (const record of report.records) fragment.append(record);
+    fragment.close();
+    // Recorded here, under the scope only this run knows, the results are
+    // not the spool's to record again when it ships.
+    for (const name of await resultsFiles(spool)) {
+      if (!earlier.has(name)) await Deno.remove(path.join(spool, name));
+    }
   }
   const tests = testResults(
     report.records,
@@ -839,6 +841,7 @@ Integration Test Runner
 
 Usage:
   deno task integration [options] [package] [filter]
+  deno task integration [options] pattern-tests -- <path>...
 
 Options:
   --port-offset=N   Use port offset N (100-1000). Servers are left running
@@ -851,11 +854,9 @@ Arguments:
             Available: ${ALL_PACKAGES.join(", ")}
   filter    Optional. Filter test files by name pattern.
             Only works with deno test packages (not cli or cli-fuse).
-
-  --files=<path>    A file naming the pattern tests to run, one path per
-                    line, in place of the name filter. This is how a
-                    continuous-integration lane asks for the part of the
-                    suite it was given.
+  path      The pattern tests to run, after --, in place of the name
+            filter. This is how a continuous-integration lane asks for
+            the part of the suite it was given.
 
 Examples:
   deno task integration                       # Run all, auto-cleanup
@@ -938,8 +939,10 @@ async function integrate(
   // through the environment.
   const env = hostEnvironment(host);
   const recording = await host.startRecording(env);
-  if (recording.mode === "own" && recordsDir(env) === undefined) {
-    host.env.set(RECORDS_DIR_VARIABLE, recording.spool.dir);
+  if (recordsDir(env) === undefined) {
+    for (const [name, value] of Object.entries(recordingChildEnv(recording))) {
+      host.env.set(name, value);
+    }
   }
   // Shipped however the run returns or throws, a failing run's records being
   // the interesting ones; a run that gets as far as its summary prints that
@@ -966,30 +969,23 @@ async function runRecorded(
   // Relative paths on the command line name paths in the working directory.
   const rootDir = host.cwd();
 
-  // Parse flags
+  // Parse flags. What follows `--` is the pattern tests to run, each a path,
+  // which is how a lane asks for the part of the suite it was given.
   let cliPortOffset: number | undefined;
-  let onlyFilesPath: string | undefined;
+  const separator = args.indexOf("--");
+  const onlyList = separator === -1 ? undefined : args.slice(separator + 1);
   const positionalArgs: string[] = [];
 
-  for (const arg of args) {
+  for (const arg of separator === -1 ? args : args.slice(0, separator)) {
     if (arg.startsWith("--port-offset=")) {
       cliPortOffset = parsePortOffset(arg.split("=")[1], "--port-offset");
       if (cliPortOffset === undefined) return 1;
-    } else if (arg.startsWith("--files=")) {
-      // The file naming the pattern tests to run, one path per line. The
-      // list arrives in a file rather than on the command line because a
-      // selected set runs to hundreds of paths.
-      onlyFilesPath = path.resolve(rootDir, arg.slice("--files=".length));
     } else if (!arg.startsWith("-")) {
       positionalArgs.push(arg);
     }
   }
 
   const startedAt = Date.now();
-
-  const onlyList = onlyFilesPath === undefined
-    ? undefined
-    : readPatternTestList(await Deno.readTextFile(onlyFilesPath));
 
   const packageFilter = positionalArgs[0];
   const nameFilter = positionalArgs[1];

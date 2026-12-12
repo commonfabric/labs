@@ -1,0 +1,3 @@
+{"line": "registered", "file": "tests/tools/test_parse.py", "names": [["TestParse::test_empty"], ["TestParse::test_nested[deep]"], ["test_slow"]]}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["TestParse::test_empty"], "outcome": "pass", "durationMs": 4}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["TestParse::test_nested[deep]"], "outcome": "fail", "durationMs": 7, "failure": "AssertionError: assert 1 == 2"}

@@ -351,33 +351,49 @@ describe("schema", () => {
     const pushed: RunContext = { ...CONTEXT, env: "ci", ci };
 
     it("returns true for a push to main the fork flag does not mark", () => {
-      expect(isMainRun(pushed)).toBe(true);
+      expect(isMainRun(pushed, "main")).toBe(true);
       const { fork: _, ...unmarked } = ci;
-      expect(isMainRun({ ...pushed, ci: unmarked })).toBe(true);
+      expect(isMainRun({ ...pushed, ci: unmarked }, "main")).toBe(true);
     });
 
     it("returns true for a scheduled or dispatched run of main", () => {
       for (const event of ["schedule", "workflow_dispatch"]) {
-        expect(isMainRun({ ...pushed, ci: { ...ci, event } })).toBe(true);
+        expect(isMainRun({ ...pushed, ci: { ...ci, event } }, "main")).toBe(
+          true,
+        );
       }
     });
 
     it("returns true for a run of main another workflow's run started", () => {
-      expect(isMainRun({ ...pushed, ci: { ...ci, event: "workflow_run" } }))
+      expect(
+        isMainRun({ ...pushed, ci: { ...ci, event: "workflow_run" } }, "main"),
+      )
         .toBe(true);
     });
 
+    it("returns true for a run of the default branch it is named, and no other", () => {
+      expect(isMainRun({ ...pushed, branch: "trunk" }, "trunk")).toBe(true);
+      expect(isMainRun(pushed, "trunk")).toBe(false);
+    });
+
     it("returns false for any other run", () => {
-      expect(isMainRun({ ...pushed, ci: { ...ci, fork: true } })).toBe(false);
+      expect(isMainRun({ ...pushed, ci: { ...ci, fork: true } }, "main")).toBe(
+        false,
+      );
       expect(
-        isMainRun({ ...pushed, ci: { ...ci, event: "schedule", fork: true } }),
+        isMainRun(
+          { ...pushed, ci: { ...ci, event: "schedule", fork: true } },
+          "main",
+        ),
       ).toBe(false);
-      expect(isMainRun({ ...pushed, ci: { ...ci, event: "pull_request" } }))
+      expect(
+        isMainRun({ ...pushed, ci: { ...ci, event: "pull_request" } }, "main"),
+      )
         .toBe(false);
       const { event: _, ...eventless } = ci;
-      expect(isMainRun({ ...pushed, ci: eventless })).toBe(false);
-      expect(isMainRun({ ...pushed, branch: "topic" })).toBe(false);
-      expect(isMainRun(CONTEXT)).toBe(false);
+      expect(isMainRun({ ...pushed, ci: eventless }, "main")).toBe(false);
+      expect(isMainRun({ ...pushed, branch: "topic" }, "main")).toBe(false);
+      expect(isMainRun(CONTEXT, "main")).toBe(false);
     });
   });
 

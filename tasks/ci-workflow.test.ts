@@ -1,6 +1,6 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
 import { expandGlob } from "@std/fs";
-import { dirname, fromFileUrl, relative } from "@std/path";
+import { dirname, fromFileUrl, normalize, relative } from "@std/path";
 import { parse as parseYaml } from "@std/yaml";
 import { getBinary } from "@astral/astral";
 import { COVERAGE_ARTIFACT } from "@commonfabric/test-support/records";
@@ -11,6 +11,7 @@ import { phaseOf } from "./ci-step-phases.ts";
 import {
   BINARY_CACHE_DIR,
   cachedBinaries,
+  CAPABILITIES,
   COMPILE_CACHE_FILE,
 } from "./ci-capabilities.ts";
 import {
@@ -18,13 +19,14 @@ import {
   COVERAGE_REPORT_FILE,
   coverageRoot,
   DEFAULT_COVERAGE_DIR,
+  LANE_CAPABILITIES_OUTPUT,
   measuredSetOfReport,
   parseLaneArgs,
   profileRoot,
 } from "@commonfabric/ci/lane";
-import { ORDER_JOB_NAME } from "./test-order-tomorrow.ts";
 import { measuredSetDirectory } from "@commonfabric/ci/coverage-gates";
 import { LABS_DIALS } from "./ci-repository.ts";
+import { ORDER_JOB_NAME } from "./test-records-config.ts";
 
 function jobBlock(workflow: string, jobId: string): string {
   const jobsStart = workflow.indexOf("jobs:\n");
@@ -214,11 +216,51 @@ test("the test-selection publisher installs only what it runs", async () => {
   );
 });
 
+test("each credentialed workflow runs the library's action from its own checkout", async () => {
+  // The workflows that may mint the store's credential run on the default
+  // branch, and run the library's steps from that checkout's composite
+  // actions, handed this repository's dispatcher, rather than from any
+  // code a pull request could change.
+  const uses = {
+    "test-selection.yml": ["./.github/actions/test-selection-publish"],
+    "test-records-compact.yml": ["./.github/actions/test-records-compact"],
+    "test-records-relay.yml": [
+      "./.github/actions/test-records-relay-decide",
+      "./.github/actions/test-records-relay",
+    ],
+  };
+  for (const [name, actions] of Object.entries(uses)) {
+    const parsed = await parsedWorkflow(name);
+    assertEquals(Object.keys(parsed.on).includes("pull_request"), false, name);
+    assertEquals(
+      Object.keys(parsed.on).includes("pull_request_target"),
+      false,
+      name,
+    );
+    const steps = Object.values(parsed.jobs).flatMap((job) => job.steps ?? []);
+    assertEquals(
+      steps.filter((step) => step.uses?.startsWith("./.github/actions/test-"))
+        .map((step) => step.uses),
+      actions,
+      name,
+    );
+    for (const step of steps) {
+      if (step.uses?.startsWith("actions/checkout@")) {
+        assertEquals(step.with?.ref, undefined, `${name} checks out a ref`);
+        assertEquals(step.with?.["persist-credentials"], false, name);
+      }
+      if (step.uses?.startsWith("./.github/actions/test-")) {
+        assertEquals(step.with?.dispatcher, "tasks/ci.ts", name);
+      }
+    }
+  }
+});
+
 test("the test-selection publisher may run git and nothing else", async () => {
   // The build step's run asks git for the checked-out commit, which the
   // manifest names. The credentialed job grants it that program alone, and
   // the create step, which only uploads what the build wrote, none.
-  const publisher = (await parsedWorkflow("test-selection.yml")).jobs.publish;
+  const publisher = await parsedAction("test-selection-publish");
   const build = namedStep(publisher, "📊 Build the manifest").run ?? "";
   const create = namedStep(publisher, "📤 Create the manifest").run ?? "";
   const broad = /(^|\s)(-A|--allow-all)(\s|$)/;
@@ -228,6 +270,44 @@ test("the test-selection publisher may run git and nothing else", async () => {
   assertStringIncludes(create, "--create selection");
   assertEquals(create.match(/--allow-run\S*/g), null);
   assertEquals(create.match(broad), null);
+});
+
+test("the library's actions run deno over a frozen lock file, wherever they are vendored", async () => {
+  // A repository whose own configuration does not freeze its lock file
+  // would otherwise let a step holding a credential resolve its
+  // dependencies anew.
+  for (
+    const name of [
+      "test-records-relay-decide",
+      "test-records-relay",
+      "test-records-compact",
+      "test-selection-publish",
+    ]
+  ) {
+    const runs = ((await parsedAction(name)).steps ?? []).flatMap((step) =>
+      step.run?.match(/deno run\b.*/g) ?? []
+    );
+    assert(runs.length > 0, `${name} runs no deno`);
+    for (const run of runs) {
+      assert(run.startsWith("deno run --frozen "), `${name}: ${run}`);
+    }
+  }
+  // The summary script is named beside the action itself, so a copy of
+  // this repository vendored under another finds its own.
+  const summary = namedStep(
+    await parsedAction("test-selection-publish"),
+    "📝 Summarize",
+  ).env?.STEP_SUMMARY ?? "";
+  const at = (action: string) =>
+    normalize(summary.replace("${{ github.action_path }}", action));
+  assertEquals(
+    at("/work/vendor/labs/.github/actions/test-selection-publish"),
+    "/work/vendor/labs/base/ci/src/step-summary.ts",
+  );
+  const own = fromFileUrl(
+    new URL("../.github/actions/test-selection-publish", import.meta.url),
+  );
+  assert((await Deno.stat(at(own))).isFile, at(own));
 });
 
 test("CI browser tests use the runner's installed Chrome", async () => {
@@ -522,6 +602,27 @@ async function parsedWorkflow(name: string): Promise<Workflow> {
   return parseYaml(await workflow(name)) as Workflow;
 }
 
+/** The steps of the composite action under `.github/actions/<name>`. */
+async function parsedAction(name: string): Promise<Job> {
+  const action = parseYaml(
+    await Deno.readTextFile(
+      new URL(`../.github/actions/${name}/action.yml`, import.meta.url),
+    ),
+  ) as {
+    outputs?: Record<string, { value: string }>;
+    runs: { steps: Step[] };
+  };
+  return {
+    steps: action.runs.steps,
+    outputs: Object.fromEntries(
+      Object.entries(action.outputs ?? {}).map(([name, { value }]) => [
+        name,
+        value,
+      ]),
+    ),
+  };
+}
+
 function needsOf(job: Job): string[] {
   return job.needs === undefined
     ? []
@@ -620,10 +721,12 @@ test("the lanes run as many lanes, and with the arguments, the plan says", async
     of: "${{ steps.count.outputs.of }}",
     lanes: "${{ steps.count.outputs.lanes }}",
     args: "${{ steps.count.outputs.args }}",
+    count: "${{ steps.count.outputs.count }}",
   });
   assertEquals(needsOf(tests), ["plan"]);
-  // A failed or cancelled plan is a run that cannot know its lanes.
-  assertEquals(tests.if, undefined);
+  // A run the count found nothing to run in starts no lane, and a failed
+  // or cancelled plan is a run that cannot know its lanes.
+  assertEquals(tests.if, "needs.plan.outputs.of != '0'");
   const of = "${{ needs.plan.outputs.of }}";
   assertEquals(
     tests.strategy?.matrix?.lane,
@@ -681,6 +784,148 @@ test("a lane runs the lane runner and holds the token alone", async () => {
   }
 });
 
+/**
+ * The line of a step's script that hands the steps after it the run's root,
+ * with every symbolic link resolved.
+ */
+const RESOLVED_ROOT = 'echo "CF_TEST_ROOT=$(pwd -P)"';
+
+/** The step of a recording job that names its spool and its root. */
+const SPOOL_STEP = "📥 Name the spool and the root";
+
+/**
+ * Where `workflow` names a spool or a skip list without the root its tests
+ * are named relative to beside it, or a root without either, or a root that
+ * is not `RESOLVED_ROOT`, by the job and step it belongs to. An expression
+ * cannot resolve a link, so an `env` block naming any of the three is one.
+ */
+function unrootedRecording(workflow: Workflow): string[] {
+  const unrooted: string[] = [];
+  const checkEnv = (where: string, env: Record<string, unknown> = {}) => {
+    const names = ["CF_TEST_RECORDS_DIR", "CF_TEST_SKIP_LIST", "CF_TEST_ROOT"];
+    if (names.some((name) => name in env)) unrooted.push(where);
+  };
+  checkEnv("the workflow", workflow.env);
+  for (const [id, job] of Object.entries(workflow.jobs)) {
+    checkEnv(id, job.env);
+    for (const step of job.steps ?? []) {
+      const where = `${id}: ${step.name ?? step.id ?? step.uses}`;
+      checkEnv(where, step.env);
+      const run = step.run ?? "";
+      const recording = /CF_TEST_(RECORDS_DIR|SKIP_LIST)=/.test(run);
+      const rooted = run.includes(RESOLVED_ROOT);
+      if (recording !== rooted || run.includes("CF_TEST_ROOT=") !== rooted) {
+        unrooted.push(where);
+      }
+    }
+  }
+  return unrooted;
+}
+
+/**
+ * What the script `run` hands the steps after it through `GITHUB_ENV`, run in
+ * a workspace whose path holds a symbolic link, with that path and the
+ * workspace's real one.
+ */
+async function envFromLinkedWorkspace(
+  run: string,
+): Promise<{ link: string; real: string; env: Record<string, string> }> {
+  const dir = await Deno.makeTempDir({ prefix: "ci-workflow-workspace-" });
+  try {
+    const link = `${dir}/link`;
+    await Deno.mkdir(`${dir}/real`);
+    await Deno.symlink(`${dir}/real`, link);
+    const file = `${dir}/env`;
+    await Deno.writeTextFile(file, "");
+    // GitHub starts a step in the workspace, by the path it names.
+    const ran = await runStep(`cd "$GITHUB_WORKSPACE"\n${run}`, {
+      GITHUB_WORKSPACE: link,
+      GITHUB_ENV: file,
+    });
+    assertStepCode(ran, 0, "the step");
+    const lines = (await Deno.readTextFile(file)).split("\n").filter(Boolean);
+    const env = Object.fromEntries(lines.map((line) => {
+      const at = line.indexOf("=");
+      return [line.slice(0, at), line.slice(at + 1)];
+    }));
+    return { link, real: await Deno.realPath(link), env };
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}
+
+test("a workflow that names a spool or a skip list names the root beside it", async () => {
+  // A test process asked to record or skip names its files relative to
+  // `CF_TEST_ROOT`, compares paths as written, and refuses to run without it.
+  for (const name of await workflowNames()) {
+    assertEquals(unrootedRecording(await parsedWorkflow(name)), [], name);
+  }
+  const spool = '  echo "CF_TEST_RECORDS_DIR=$GITHUB_WORKSPACE/spool"\n';
+  const toEnv = (lines: string) => `{\n${lines}} >> "$GITHUB_ENV"\n`;
+  assertEquals(
+    unrootedRecording({
+      name: "example",
+      on: {},
+      env: { CF_TEST_SKIP_LIST: "skips.json" },
+      jobs: {
+        spooled: {
+          env: { CF_TEST_ROOT: "${{ github.workspace }}" },
+          steps: [
+            { name: "rooted", run: toEnv(`${spool}  ${RESOLVED_ROOT}\n`) },
+            {
+              name: "unresolved",
+              run: toEnv(`${spool}  echo "CF_TEST_ROOT=$GITHUB_WORKSPACE"\n`),
+            },
+            { name: "unrooted", run: toEnv(spool) },
+            { name: "root alone", run: toEnv(`  ${RESOLVED_ROOT}\n`) },
+            {
+              name: "in an env block",
+              env: { CF_TEST_RECORDS_DIR: "spool", CF_TEST_ROOT: "/tree" },
+            },
+          ],
+        },
+      },
+    }),
+    [
+      "the workflow",
+      "spooled",
+      "spooled: unresolved",
+      "spooled: unrooted",
+      "spooled: root alone",
+      "spooled: in an env block",
+    ],
+  );
+});
+
+test("a recording job names its spool and its resolved root right after checkout", async () => {
+  // The step's script runs where the workspace lies behind a link, and the
+  // root it names is the real path.
+  const ci = await parsedWorkflow("deno.yml");
+  for (const id of [...LANE_JOBS, "status"]) {
+    const job = ci.jobs[id];
+    const steps = job.steps ?? [];
+    const step = namedStep(job, SPOOL_STEP);
+    assertEquals(
+      steps.indexOf(step),
+      steps.indexOf(namedStep(job, "📥 Checkout repository")) + 1,
+      id,
+    );
+    const named = await envFromLinkedWorkspace(step.run ?? "");
+    assertEquals(named.env, {
+      CF_TEST_RECORDS_DIR: `${named.link}/test-records-spool`,
+      CF_TEST_ROOT: named.real,
+    }, id);
+  }
+
+  // The workspace as written keeps the link, which a test file named from
+  // its working directory does not.
+  const unresolved = await envFromLinkedWorkspace(
+    'echo "CF_TEST_ROOT=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"',
+  );
+  assertEquals(unresolved.env, { CF_TEST_ROOT: unresolved.link });
+  assert(unresolved.link !== unresolved.real);
+});
+
 test("a lane runs the repository's code from a path with a space and an emoji", async () => {
   // A test that turns a file URL into a path without decoding it passes in a
   // checkout whose path is plain ASCII, so the lane runs from one whose path
@@ -730,6 +975,7 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   assertEquals(count.env, {
     EVENT: "${{ github.event_name }}",
     BASE_REF: "${{ github.base_ref }}",
+    BEFORE: "${{ github.event.before }}",
     LABELS: "${{ toJSON(github.event.pull_request.labels.*.name) }}",
   });
   // A pull request's plan reads the diff against its merge base.
@@ -743,27 +989,40 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   const counted = (event: string, answer: string, labels = "null") =>
     runStep(
       count.run ?? "",
-      { EVENT: event, BASE_REF: "main", LABELS: labels },
+      {
+        EVENT: event,
+        BASE_REF: "main",
+        BEFORE: "b".repeat(40),
+        LABELS: labels,
+      },
       {
         deno: `printf '%s\\n' "$@" >&2\n${answer}`,
       },
     );
   const answer = (of: number, args: string[]) =>
-    `echo '${JSON.stringify({ of, args })}'`;
+    `echo '${JSON.stringify({ linux: { of, args } })}'`;
 
-  // Anything but a pull request runs everything, a called run included.
+  // A push names the commit before it, and anything but a pull request or
+  // a push runs everything, a called run included.
   for (
-    const event of ["push", "workflow_dispatch", "schedule", "workflow_run"]
+    const [event, words] of [
+      ["push", `--push\n--base\n${"b".repeat(40)}\n`],
+      ...["workflow_dispatch", "schedule", "workflow_run"].map((event) =>
+        [event, "--full\n"] as const
+      ),
+    ]
   ) {
     const full = await counted(event, answer(3, ["--full"]));
     assertStepCode(full, 0, `a ${event} run's count fails`);
     assertEquals(
       full.stderr,
-      "run\n-A\n--unstable-lazy-dynamic-imports\ntasks/ci.ts\nlane\n--lane-count\n--full\n",
+      "run\n-A\n--unstable-lazy-dynamic-imports\ntasks/ci.ts\nlane\n--lane-count\n" +
+        words,
     );
     assertEquals(
       full.output,
-      "of=3\nlanes=[1,2,3]\nargs=--full\n",
+      "of=3\nlanes=[1,2,3]\nargs=--full\ncount=" +
+        '{"linux":{"of":3,"args":["--full"]}}\n',
       withStderr(`a ${event} run's count`, full),
     );
   }
@@ -783,8 +1042,16 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   );
   assertEquals(
     change.output,
-    "of=7\nlanes=[1,2,3,4,5,6,7]\nargs=--base origin/main --scale 2.5\n",
+    "of=7\nlanes=[1,2,3,4,5,6,7]\n" +
+      "args=--base origin/main --scale 2.5\ncount=" +
+      JSON.stringify({
+        linux: { of: 7, args: ["--base", "origin/main", "--scale", "2.5"] },
+      }) + "\n",
   );
+  // A count of no lanes starts none.
+  const idle = await counted("pull_request", answer(0, ["--scale", "0"]), "[]");
+  assertStepCode(idle, 0, "a count of no lanes fails");
+  assert(idle.output.startsWith("of=0\nlanes=[]\n"), idle.output);
   const unlabelled = await counted(
     "pull_request",
     answer(5, ["--base", "origin/main", "--scale", "1"]),
@@ -805,14 +1072,21 @@ test("the plan reaches the lanes as a count, a list of lanes, and arguments", as
   // A planner that failed, or that answered with something other than a
   // count and arguments, fails the step rather than handing the lanes an
   // empty matrix.
-  for (const failing of ["exit 1", "echo three", `echo '{"args": []}'`]) {
+  for (
+    const failing of [
+      "exit 1",
+      "echo three",
+      `echo '{"linux": {"args": []}}'`,
+      `echo '{"of": 3, "args": []}'`,
+    ]
+  ) {
     assertStepFailed(
       await counted("push", failing),
       `a count answering \`${failing}\` passes`,
     );
   }
   assertStepFailed(
-    await counted("push", `echo '{"of": 3}'`),
+    await counted("push", `echo '{"linux": {"of": 3}}'`),
     "a count without arguments passes",
   );
 });
@@ -838,10 +1112,33 @@ test("a lane keeps each binary under an exact key and its compile cache by compi
     return { index, step: steps[index]! };
   };
 
+  // Each runs only in a lane opening the capability that reads what it
+  // restores, as the plan's dry run names them.
+  const plan = steps.find((step) => step.id === "plan");
+  assertStringIncludes(plan?.run ?? "", " --dry-run");
+  assertEquals(plan?.name, "🗺️ Plan the lane");
+  assertEquals(LANE_CAPABILITIES_OUTPUT, "capabilities");
+  const opens = (capability: string) =>
+    `contains(fromJSON(steps.plan.outputs.capabilities), '${capability}')`;
   const names = Object.keys(cachedBinaries());
   assert(names.length > 0, "no cached binary is declared");
+  const compileCache = "compile-cache";
+  assert(CAPABILITIES.has(compileCache), "no capability opens the cache");
+  const building = (name: string) => {
+    const builders = [...CAPABILITIES.values()].filter((capability) =>
+      capability.builds === name
+    );
+    assertEquals(builders.length, 1, `one capability builds ${name}`);
+    return builders[0]!.id;
+  };
+  assertEquals(
+    steps[at("binary-cache-key")]?.if,
+    names.map((name) => opens(building(name))).join(" || "),
+  );
+  assertEquals(steps[at("compile-cache-key")]?.if, opens(compileCache));
   for (const name of names) {
     const binary = cacheOf(`${BINARY_CACHE_DIR}/${name}`);
+    assertEquals(binary.step.if, opens(building(name)));
     assert(
       at("binary-cache-key") >= 0 && at("binary-cache-key") < binary.index,
     );
@@ -854,6 +1151,7 @@ test("a lane keeps each binary under an exact key and its compile cache by compi
 
   const fingerprint = "${{ steps.compile-cache-key.outputs.fingerprint }}";
   const compile = cacheOf(dirname(COMPILE_CACHE_FILE));
+  assertEquals(compile.step.if, opens(compileCache));
   assert(
     at("compile-cache-key") >= 0 && at("compile-cache-key") < compile.index,
   );
@@ -975,12 +1273,6 @@ test("a lane uploads what Status and a reader of a failure need", async () => {
     artifact: "${{ github.job }}-${{ matrix.lane }}",
     job: "${{ env.LANE_JOB }}",
   });
-  for (const id of LANE_JOBS) {
-    assertEquals(
-      ci.jobs[id].env?.CF_TEST_RECORDS_DIR,
-      "${{ github.workspace }}/test-records-spool",
-    );
-  }
 });
 
 test("Status waits for every job that runs a test", async () => {
@@ -1041,13 +1333,16 @@ test("Status fails unless every job passed and the lanes ran", async () => {
   const verify = namedStep(status, "🔎 Verify the run's jobs");
   assertEquals(verify.if, "always()");
   assertEquals(verify.env?.JOB_RESULTS, "${{ toJSON(needs) }}");
+  assertEquals(verify.env?.OF, "${{ needs.plan.outputs.of }}");
   const verdict = async (
     results: Record<string, string>,
     code: number,
     what: string,
+    of = "3",
   ) =>
     assertStepCode(
       await runStep(verify.run ?? "", {
+        OF: of,
         JOB_RESULTS: JSON.stringify(
           Object.fromEntries(
             Object.entries(results).map(([job, result]) => [job, { result }]),
@@ -1084,6 +1379,24 @@ test("Status fails unless every job passed and the lanes ran", async () => {
     1,
     "a run that tested nothing passes",
   );
+  // A run the count found nothing to run in starts no lane, and passes.
+  await verdict(
+    { plan: "success", tests: "skipped" },
+    1,
+    "a run that skipped the lanes it counted passes",
+  );
+  await verdict(
+    { plan: "success", tests: "skipped" },
+    0,
+    "a run that counted no lane fails",
+    "0",
+  );
+  await verdict(
+    { plan: "success", tests: "failure" },
+    1,
+    "a failed lane of a run that counted none passes",
+    "0",
+  );
 });
 
 test("Status judges the coverage gates of every run", async () => {
@@ -1096,9 +1409,10 @@ test("Status judges the coverage gates of every run", async () => {
   assertEquals(gate.env?.JOB_RESULTS, "${{ toJSON(needs) }}");
   // A push reads what its parent commit's run measured through the API.
   assertEquals(gate.env?.GITHUB_TOKEN, "${{ secrets.GITHUB_TOKEN }}");
-  // The gate packs the plan the lanes packed, from what `plan` handed them.
+  // The gate packs each platform's plan as its lanes packed it, from the
+  // whole of what `plan` counted.
+  assertEquals(gate.env?.COUNT, "${{ needs.plan.outputs.count }}");
   assertEquals(gate.env?.OF, "${{ needs.plan.outputs.of }}");
-  assertEquals(gate.env?.PLAN_ARGS, "${{ needs.plan.outputs.args }}");
   // The gate asks git which baselines' commits the branch holds.
   assertEquals(
     namedStep(status, "📥 Checkout repository").with?.["fetch-depth"],
@@ -1109,17 +1423,20 @@ test("Status judges the coverage gates of every run", async () => {
   // the push counts on a re-run. A push reads the description of the pull
   // request it merged. A run whose tests did not pass measured coverage
   // through the failure, so the gate is told, and reports rather than
-  // gates.
+  // gates; a run that counted no lane, and so started none, did not fail.
+  const count = JSON.stringify({
+    linux: { of: 7, args: ["--base", "origin/main"] },
+  });
   const words = async (
     event: string,
-    planArgs: string,
     tests: string,
     gh = "echo '$DESCRIPTION'",
+    of = "7",
   ) =>
     await runStep(gate.run ?? "", {
       EVENT: event,
-      OF: "7",
-      PLAN_ARGS: planArgs,
+      COUNT: count,
+      OF: of,
       GITHUB_REPOSITORY: "commonfabric/labs",
       GITHUB_SHA: "c".repeat(40),
       JOB_RESULTS: JSON.stringify({ tests: { result: tests } }),
@@ -1134,8 +1451,7 @@ test("Status judges the coverage gates of every run", async () => {
         `esac\n` +
         gh.replace("'$DESCRIPTION'", '"$DESCRIPTION"'),
     });
-  const budgeted = "--base origin/main --scale 2.5";
-  const passing = await words("pull_request", budgeted, "success");
+  const passing = await words("pull_request", "success");
   assertStepCode(passing, 0, "a passing run's gate fails");
   const pullRequest = [
     "run",
@@ -1149,46 +1465,32 @@ test("Status judges the coverage gates of every run", async () => {
     "coverage-comment.json",
     "--pr",
     "42",
-    "--of",
-    "7",
+    "--count",
+    count,
+    "--reports",
+    "lane-coverage",
   ];
   assertEquals(
     passing.stdout.trim().split("\n"),
-    [
-      ...pullRequest,
-      "--base",
-      "origin/main",
-      "--scale",
-      "2.5",
-      "--reports",
-      "lane-coverage",
-    ],
+    pullRequest,
     withStderr("a passing run's gate", passing),
   );
-  const full = await words(
-    "pull_request",
-    "--base origin/main --full",
-    "success",
-  );
-  assertEquals(
-    full.stdout.trim().split("\n"),
-    [
-      ...pullRequest,
-      "--base",
-      "origin/main",
-      "--full",
-      "--reports",
-      "lane-coverage",
-    ],
-    withStderr("a full run's gate", full),
-  );
-  const failed = await words("pull_request", budgeted, "failure");
+  const failed = await words("pull_request", "failure");
   assertEquals(
     failed.stdout.trim().split("\n"),
-    [...passing.stdout.trim().split("\n"), "--tests-failed"],
+    [...pullRequest, "--tests-failed"],
     withStderr("a failed run's gate", failed),
   );
-  const pushed = await words("push", "--full", "success");
+  assertEquals(
+    (await words("pull_request", "skipped")).stdout.trim().split("\n"),
+    [...pullRequest, "--tests-failed"],
+  );
+  assertEquals(
+    (await words("pull_request", "skipped", undefined, "0")).stdout.trim()
+      .split("\n"),
+    pullRequest,
+  );
+  const pushed = await words("push", "success");
   assertEquals(
     pushed.stdout.trim().split("\n"),
     [
@@ -1200,9 +1502,8 @@ test("Status judges the coverage gates of every run", async () => {
       "--default-branch",
       "--body",
       "ACCEPT_COVERAGE_DEBT: runtime/memory +1 lines",
-      "--of",
-      "7",
-      "--full",
+      "--count",
+      count,
       "--reports",
       "lane-coverage",
     ],
@@ -1212,10 +1513,10 @@ test("Status judges the coverage gates of every run", async () => {
   // than gating against an empty one. The default branch fails for no gate,
   // so there it judges them as though nothing were accepted, and warns.
   assertStepFailed(
-    await words("pull_request", budgeted, "success", "exit 1"),
+    await words("pull_request", "success", "exit 1"),
     "an unread description passes",
   );
-  const unread = await words("push", "--full", "success", "exit 1");
+  const unread = await words("push", "success", "exit 1");
   assertStepCode(unread, 0, "a push whose description is unread fails");
   assertEquals(
     unread.stdout.trim().split("\n").filter((line) => !line.startsWith("::")),
@@ -1228,9 +1529,8 @@ test("Status judges the coverage gates of every run", async () => {
       "--default-branch",
       "--body",
       "",
-      "--of",
-      "7",
-      "--full",
+      "--count",
+      count,
       "--reports",
       "lane-coverage",
     ],
@@ -1257,10 +1557,6 @@ test("Status ships its gates' records from every run, and the run's coverage fro
   assert(
     !(status.steps ?? []).some((step) => step.run?.includes("run-recorded")),
     "the job wraps a command in run-recorded",
-  );
-  assertEquals(
-    status.env?.CF_TEST_RECORDS_DIR,
-    "${{ github.workspace }}/test-records-spool",
   );
   const ship = namedStep(status, "📤 Ship test records");
   assertEquals(ship.with, { artifact: COVERAGE_ARTIFACT, job: "Status" });
@@ -1304,12 +1600,29 @@ test("the store half of the drift guard reads every record artifact", async () =
     status,
     "🔎 Check the topology against this run's records",
   );
-  assertEquals(
-    check.run?.trim(),
-    'deno task check-test-topology --commit "$GITHUB_SHA" ' +
-      `--records ${download.with?.path}`,
-  );
   assertEquals(check.if, "${{ !cancelled() }}");
+  assertEquals(check.env?.OF, "${{ needs.plan.outputs.of }}");
+  const guarded = (of: string) =>
+    runStep(check.run ?? "", { OF: of, GITHUB_SHA: "c".repeat(40) }, {
+      deno: 'printf "%s\\n" "$@"; exit 1',
+    });
+  // A run whose lanes ran is judged by what they shipped, which fails where
+  // they shipped nothing.
+  const ran = await guarded("3");
+  assertStepFailed(ran, "a run whose lanes shipped nothing passes");
+  assertEquals(ran.stdout.trim().split("\n"), [
+    "task",
+    "check-test-topology",
+    "--commit",
+    "c".repeat(40),
+    "--records",
+    String(download.with?.path),
+  ]);
+  // A run that counted no lane started none, and passes with nothing to
+  // judge.
+  const idle = await guarded("0");
+  assertStepCode(idle, 0, "a run that counted no lane fails");
+  assert(!idle.stdout.includes("check-test-topology"), idle.stdout);
 });
 
 test("no step selects a server-execution arm by literal", async () => {
@@ -1677,58 +1990,170 @@ test("Deploy steps call the bastion wrapper the way it accepts", async () => {
   assertEquals(callers, ["deploy-production.yml"]);
 });
 
+test("the relay decides without a credential, and only the job it lets run holds one", async () => {
+  // The first job holds no credential and reads nothing but the trusted
+  // event payload and the run's artifact listing; the job that may mint
+  // the store's credential runs only for a run that decision says ships.
+  const relay = await parsedWorkflow("test-records-relay.yml");
+  assertEquals(
+    Object.values(relay.jobs).filter((job) =>
+      job.permissions?.["id-token"] === "write"
+    ),
+    [relay.jobs.relay],
+  );
+  assertEquals(relay.jobs.relay.if, "needs.decide.outputs.ships == 'true'");
+  assertEquals(needsOf(relay.jobs.relay), ["decide"]);
+  const decided = namedStep(
+    relay.jobs.decide,
+    "🔎 Decide whether the run ships",
+  );
+  assertEquals(decided.uses, "./.github/actions/test-records-relay-decide");
+  const relayed = namedStep(
+    relay.jobs.relay,
+    "📤 Relay the run's test records",
+  );
+  assertEquals(relayed.uses, "./.github/actions/test-records-relay");
+  for (const output of ["run-id", "attempt", "lone"]) {
+    assertEquals(
+      relay.jobs.decide.outputs?.[output],
+      `\${{ steps.decide.outputs.${output} }}`,
+    );
+    assertEquals(
+      relayed.with?.[output],
+      `\${{ needs.decide.outputs.${output} }}`,
+    );
+  }
+
+  // The decision asks for nothing that reaches the network.
+  const decide = await parsedAction("test-records-relay-decide");
+  const decision = namedStep(decide, "🔎 Decide whether the run ships").run!;
+  assertStringIncludes(decision, "records-relay --decide");
+  assertEquals(decision.match(/--allow-net\S*/g), null);
+});
+
+test("a dispatched relay ships the attempt its decision read, not the run's latest", async () => {
+  // A dispatch that names no attempt decides on the run's latest, and a
+  // rerun can start a later one before the relay job runs. So the decision
+  // passes on the attempt it read (`records-relay --decide` prints it), and
+  // the relay asks for that attempt's description rather than the run's,
+  // and only for a dispatch, whose event payload names no run.
+  const decide = await parsedAction("test-records-relay-decide");
+  assertEquals(decide.outputs?.attempt, "${{ steps.decide.outputs.attempt }}");
+  const resolve = namedStep(decide, "🔍 Resolve the run to ship").run!;
+  const fetching = namedStep(
+    await parsedAction("test-records-relay"),
+    "🔍 Fetch the dispatched run",
+  );
+  assertEquals(fetching.if, "github.event_name == 'workflow_dispatch'");
+  const asked = async (
+    run: string,
+    env: Record<string, string>,
+  ): Promise<{ run: StepRun; paths: string }> => {
+    const temp = await Deno.makeTempDir({ prefix: "relay-attempt-" });
+    try {
+      const done = await runStep(run, {
+        GITHUB_REPOSITORY: "commonfabric/bakery",
+        RUNNER_TEMP: temp,
+        ...env,
+      }, { gh: `echo "$2" >> "${temp}/asked"; echo '{}'` });
+      return { run: done, paths: await Deno.readTextFile(`${temp}/asked`) };
+    } finally {
+      await Deno.remove(temp, { recursive: true });
+    }
+  };
+  const runPath = "repos/commonfabric/bakery/actions/runs/42";
+
+  for (const attempt of ["", "2"]) {
+    const resolved = await asked(resolve, {
+      DISPATCH_RUN_ID: "42",
+      DISPATCH_ATTEMPT: attempt,
+    });
+    assertStepCode(resolved.run, 0, "the resolve step failed");
+    assertEquals(
+      resolved.paths.split("\n")[0],
+      attempt === "" ? runPath : `${runPath}/attempts/2`,
+    );
+  }
+
+  const fetched = await asked(fetching.run!, { RUN_ID: "42", ATTEMPT: "3" });
+  assertStepCode(fetched.run, 0, "the fetch step failed");
+  assertEquals(fetched.paths, `${runPath}/attempts/3\n`);
+
+  // The relay reads that description in place of the payload only then.
+  const ship = namedStep(
+    await parsedAction("test-records-relay"),
+    "📤 Ship records to the store",
+  ).run!;
+  for (
+    const [event, json] of [["workflow_dispatch", true], [
+      "workflow_run",
+      false,
+    ]] as const
+  ) {
+    const shipped = await runStep(ship, {
+      EVENT: event,
+      RUNNER_TEMP: "/tmp/r",
+      DISPATCHER: "tasks/ci.ts",
+    }, { deno: 'printf "%s\\n" "$@"' });
+    assertStepCode(shipped, 0, `a ${event} relay failed`);
+    assertEquals(
+      shipped.stdout.includes("--run-json\n/tmp/r/test-records-run.json\n"),
+      json,
+      shipped.stdout,
+    );
+  }
+});
+
 test("the relay downloads every test-records artifact into a directory named after it", async () => {
   // The download action puts each of several artifacts in a directory named
   // after it, and a lone artifact's files in the path it is given. The relay
   // ships one directory per artifact under the directory's name, so a lone
-  // artifact is given a path ending in its own name.
-  const relay = (await parsedWorkflow("test-records-relay.yml")).jobs.relay;
-  const resolve = namedStep(relay, "🔍 Resolve the run to ship");
+  // artifact is given a path ending in its own name, which the decision
+  // names (`decideRun()` in base/ci/src/test-records-relay.ts) from the
+  // listing the resolve step writes.
+  const relay = await parsedAction("test-records-relay");
   const download = namedStep(relay, "📥 Download test-records artifacts");
   assertEquals(download.with?.pattern, "test-records-*");
   assertEquals(
     download.with?.path,
-    "test-records-artifacts/${{ steps.run.outputs.lone }}",
+    "${{ runner.temp }}/test-records-artifacts/${{ inputs.lone }}",
   );
   assertEquals(download.with?.["merge-multiple"], false);
-  assert(resolve.run, "the resolve step runs no script");
 
-  // The stand-in answers with what the listing's own filter leaves, which
-  // is every artifact whose name begins `test-records-`.
-  assertStringIncludes(
-    resolve.run!,
-    `--jq '.artifacts[].name | select(startswith("test-records-"))'`,
+  const resolve = namedStep(
+    await parsedAction("test-records-relay-decide"),
+    "🔍 Resolve the run to ship",
+  ).run!;
+  const resolved = async (gh: string) => {
+    const temp = await Deno.makeTempDir({ prefix: "relay-resolve-" });
+    try {
+      const run = await runStep(resolve, {
+        DISPATCH_RUN_ID: "",
+        EVENT_RUN_ID: "42",
+        RUNNER_TEMP: temp,
+        GITHUB_EVENT_PATH: "/event.json",
+      }, { gh });
+      const listing = await Deno.readTextFile(
+        `${temp}/test-records-artifacts.txt`,
+      ).catch(() => undefined);
+      return { run, listing };
+    } finally {
+      await Deno.remove(temp, { recursive: true });
+    }
+  };
+  const listed = await resolved(
+    "printf 'test-records-tests-1-a1\\nlane-coverage-tests-1\\n'",
   );
-  const resolved = (names: readonly string[]) =>
-    runStep(resolve.run!, { DISPATCH_RUN_ID: "", EVENT_RUN_ID: "42" }, {
-      gh: `printf '${names.map((name) => `${name}\\n`).join("")}'`,
-    });
-
-  const lone = await resolved(["test-records-tests-1-a1"]);
-  assertStepCode(lone, 0, "the resolve step failed over one artifact");
+  assertStepCode(listed.run, 0, "the resolve step failed");
+  assertEquals(listed.run.output, "payload=/event.json\nid=42\n");
   assertEquals(
-    lone.output,
-    "id=42\nartifact-count=1\nlone=test-records-tests-1-a1\n",
+    listed.listing,
+    "test-records-tests-1-a1\nlane-coverage-tests-1\n",
   );
-
-  const several = await resolved([
-    "test-records-tests-1-a1",
-    "test-records-tests-2-a1",
-  ]);
-  assertStepCode(several, 0, "the resolve step failed over two artifacts");
-  assertEquals(several.output, "id=42\nartifact-count=2\n");
-
-  const none = await resolved([]);
-  assertStepCode(none, 0, "the resolve step failed over no artifact");
-  assertEquals(none.output, "id=42\nartifact-count=0\n");
 
   // A listing that fails is not a run with no artifacts.
-  const unlisted = await runStep(resolve.run, {
-    DISPATCH_RUN_ID: "",
-    EVENT_RUN_ID: "42",
-  }, { gh: "exit 1" });
-  assertStepFailed(unlisted, "the resolve step passed a failed listing");
-  assertEquals(unlisted.output.includes("artifact-count"), false);
+  const unlisted = await resolved("exit 1");
+  assertStepFailed(unlisted.run, "the resolve step passed a failed listing");
 });
 
 test("every test-records artifact name is store-safe and unique", async () => {
@@ -1885,7 +2310,7 @@ test("the run in tomorrow's order runs once a seed, at a green head", async () =
   assertEquals(group(dispatched), `${tomorrow.name}-7`);
   assertEquals(tomorrow.concurrency!["cancel-in-progress"], false);
 
-  // tasks/test-order-tomorrow.ts decides whether the suites run, and finds
+  // The `test-order-tomorrow` tool decides whether the suites run, and finds
   // the runs of a seed by the name of their jobs. A run dispatched by hand
   // runs them without asking.
   assertEquals(seed.permissions?.actions, "read");
@@ -1893,8 +2318,10 @@ test("the run in tomorrow's order runs once a seed, at a green head", async () =
   const decide = seed.steps?.find((step) => step.id === "decide")?.run;
   assert(decide !== undefined, "no step decides whether the suites run");
   const echo = (answer: string) => `printf '%s\\n' "$@" >&2\necho ${answer}`;
-  const script = "run\n--allow-env\n--allow-net=api.github.com\n" +
-    "tasks/test-order-tomorrow.ts\n";
+  const script =
+    "run\n--unstable-lazy-dynamic-imports\n--allow-read=base,tasks\n" +
+    "--allow-env\n--allow-net=api.github.com\ntasks/ci.ts\n" +
+    "test-order-tomorrow\n";
   for (const event of ["workflow_run", "schedule"]) {
     const asked = await runStep(decide, { EVENT: event, SEED: "20261029" }, {
       deno: echo("false"),
@@ -1977,8 +2404,8 @@ test("the run in tomorrow's order runs the CI suites and ships nothing", async (
     "status can run in a called run",
   );
   // A called run is not a pull request, so it runs every test: the plan's
-  // count says `--full` for any event but a pull request, which the test of
-  // that step holds.
+  // count says `--full` for any event but a pull request or a push, which
+  // the test of that step holds.
 
   // The relay follows a workflow by its own name, and a called run belongs to
   // its caller, so the relay names this workflow as well as the CI workflow

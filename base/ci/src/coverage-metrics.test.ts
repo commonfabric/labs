@@ -536,6 +536,164 @@ test("collectMeasuredSetDebt charges a nested member to itself", async () => {
   });
 });
 
+test("collectMeasuredSetDebt gives a listed file to its member and not its directory's", async () => {
+  await withMembers(["runtime/bakery"], async (rootDir) => {
+    // A flat directory split between two members: one names the directory,
+    // the other a file in it, and the deeper listing owns the file.
+    await Deno.writeTextFile(
+      path.join(rootDir, "runtime/bakery/src/oven.ts"),
+      "const a = 1;\nconst b = 2;\n",
+    );
+    const members: CoverageMember[] = [
+      { name: "bakery", scope: "bakery", sources: ["runtime/bakery/src"] },
+      {
+        name: "oven",
+        scope: "bakery",
+        sources: ["runtime/bakery/src/oven.ts"],
+      },
+    ];
+    const score = async (name: string) =>
+      (await collectMeasuredSetDebt({
+        rootDir,
+        lcov: "",
+        member: name,
+        members,
+        sources: SOURCES,
+      })).uncoveredLines;
+    expect(await score("bakery")).toBe(4);
+    expect(await score("oven")).toBe(2);
+    // With no member naming the file, the directory's member owns it.
+    expect(
+      (await collectMeasuredSetDebt({
+        rootDir,
+        lcov: "",
+        member: "bakery",
+        members: [members[0]!],
+        sources: SOURCES,
+      })).uncoveredLines,
+    ).toBe(6);
+  });
+});
+
+test("collectMeasuredSetDebt gives each file to the longest listed path holding it", async () => {
+  await withMembers(["runtime/bakery"], async (rootDir) => {
+    // A file under one member's deeper path and another's shallower one
+    // belongs to whichever listed path is longest, so every file has
+    // exactly one owner.
+    const sub = path.join(rootDir, "runtime/bakery/src/sub");
+    await Deno.mkdir(sub);
+    await Deno.writeTextFile(path.join(sub, "x.ts"), "const x = 1;\n");
+    await Deno.writeTextFile(
+      path.join(sub, "y.ts"),
+      "const y = 1;\nconst z = 2;\n",
+    );
+    const members: CoverageMember[] = [
+      {
+        name: "outer",
+        scope: "bakery",
+        sources: ["runtime/bakery", "runtime/bakery/src/sub/x.ts"],
+      },
+      { name: "inner", scope: "bakery", sources: ["runtime/bakery/src/sub"] },
+    ];
+    const score = async (name: string) =>
+      (await collectMeasuredSetDebt({
+        rootDir,
+        lcov: "",
+        member: name,
+        members,
+        sources: SOURCES,
+      })).uncoveredLines;
+    expect(await score("outer")).toBe(5);
+    expect(await score("inner")).toBe(2);
+  });
+});
+
+test("collectMeasuredSetDebt gives the whole tree to a member listing it", async () => {
+  await withMembers([
+    "runtime/bakery",
+    "runtime/cellar",
+  ], async (rootDir) => {
+    // `.` holds every file, so it owns those no deeper listing holds, and
+    // one written `./` is the same path rather than a path holding none.
+    for (const whole of [".", "./", ""]) {
+      const members: CoverageMember[] = [
+        { name: "everything", scope: "bakery", sources: [whole] },
+        member("runtime/cellar"),
+      ];
+      const score = async (name: string) =>
+        (await collectMeasuredSetDebt({
+          rootDir,
+          lcov: "",
+          member: name,
+          members,
+          sources: SOURCES,
+        })).uncoveredLines;
+      expect(await score("everything")).toBe(4);
+      expect(await score("runtime/cellar")).toBe(4);
+    }
+    await assertRejects(
+      () =>
+        collectMeasuredSetDebt({
+          rootDir,
+          lcov: "",
+          member: "everything",
+          members: [
+            { name: "everything", scope: "bakery", sources: ["."] },
+            { name: "all", scope: "bakery", sources: ["./"] },
+          ],
+          sources: SOURCES,
+        }),
+      Error,
+      ". is listed by both everything and all",
+    );
+  });
+});
+
+test("collectMeasuredSetDebt refuses a path two members list", async () => {
+  await withMembers(["runtime/bakery"], async (rootDir) => {
+    // Charging the path's lines to both would count each line twice.
+    const score = (other: string) =>
+      collectMeasuredSetDebt({
+        rootDir,
+        lcov: "",
+        member: "runtime/bakery",
+        members: [
+          member("runtime/bakery"),
+          { name: "twin", scope: "twin", sources: [other] },
+        ],
+        sources: SOURCES,
+      });
+    await expect(score("./runtime/bakery/")).rejects.toThrow(
+      "runtime/bakery is listed by both runtime/bakery and twin",
+    );
+    expect((await score("runtime/bakery/src")).uncoveredLines).toBe(0);
+  });
+});
+
+test("collectMeasuredSetDebt refuses a listed file its sources do not count", async () => {
+  await withMembers(["runtime/bakery"], async (rootDir) => {
+    // The member would otherwise score nothing uncovered over a file
+    // nothing measures.
+    await Deno.writeTextFile(
+      path.join(rootDir, "runtime/bakery/src/main.test.ts"),
+      "const untested = 1;\n",
+    );
+    const score = (listed: string) =>
+      collectMeasuredSetDebt({
+        rootDir,
+        lcov: "",
+        member: "file",
+        members: [{ name: "file", scope: "file", sources: [listed] }],
+        sources: SOURCES,
+      });
+    await expect(score("runtime/bakery/src/main.test.ts")).rejects.toThrow(
+      "runtime/bakery/src/main.test.ts is listed for the member file " +
+        "and not counted",
+    );
+    expect((await score("runtime/bakery/src/main.ts")).uncoveredLines).toBe(4);
+  });
+});
+
 test("collectMeasuredSetDebt charges a file no test loaded in full", async () => {
   await withMembers(["runtime/bakery"], async (rootDir) => {
     assertEquals(
@@ -548,6 +706,30 @@ test("collectMeasuredSetDebt charges a file no test loaded in full", async () =>
       })).uncoveredLines,
       4,
     );
+  });
+});
+
+test("collectMeasuredSetDebt fails on a missing record where its sources say every file is reported", async () => {
+  await withMembers(["runtime/bakery"], async (rootDir) => {
+    // A producer that reports every file it measures leaves none out, so a
+    // file missing from its report is an error rather than a debt.
+    const strict: CoverageSources = {
+      ...SOURCES,
+      owes(_content, at) {
+        throw new Error(`no record of ${at}`);
+      },
+    };
+    const score = (lcov: string) =>
+      collectMeasuredSetDebt({
+        rootDir,
+        lcov,
+        member: "runtime/bakery",
+        members: [member("runtime/bakery")],
+        sources: strict,
+      });
+    await expect(score("")).rejects.toThrow("no record of");
+    const main = path.join(rootDir, "runtime/bakery/src/main.ts");
+    expect((await score(lcovFor(main, 4, 3))).uncoveredLines).toBe(1);
   });
 });
 
@@ -565,7 +747,7 @@ test("collectMeasuredSetDebt refuses a member with no tree", async () => {
           sources: SOURCES,
         }),
       Error,
-      "no directory runtime/nowhere for the member runtime/nowhere",
+      "no file or directory runtime/nowhere for the member runtime/nowhere",
     );
   });
 });

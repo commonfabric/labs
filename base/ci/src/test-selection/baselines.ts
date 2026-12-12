@@ -47,9 +47,12 @@ export function splitMeasuredSet(
  * branch does not carry, so it is not something a later change should be
  * held to.
  */
-export function baselinesOf(report: StoredReportGroup): CoverageBaseline[] {
+export function baselinesOf(
+  report: StoredReportGroup,
+  defaultBranch: string,
+): CoverageBaseline[] {
   const context = report.context;
-  if (context === undefined || !isMainRun(context)) return [];
+  if (context === undefined || !isMainRun(context, defaultBranch)) return [];
   return baselinesFrom(
     coverageFiguresOf(report.records),
     context.commit,

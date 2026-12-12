@@ -1,0 +1,12 @@
+{"line": "result", "file": "test_a.py", "name": ["t"], "outcome": "pass", "durationMs": 1}
+{"line": "result", "file": "up/test_a.py", "name": ["t"], "outcome": "pass", "durationMs": 1}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["t"], "outcome": "pass", "durationMs": 1}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["a", "b"], "outcome": "pass", "durationMs": 1}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["t"], "outcome": "fail", "durationMs": 1}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["t"], "outcome": "pass", "durationMs": 0}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["t"], "outcome": "pass", "durationMs": 1}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["t"], "outcome": "skip", "durationMs": 0, "listed": true}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["t"], "outcome": "pass", "durationMs": 1, "container": true}
+{"line": "registered", "file": "tests/tools/test_parse.py", "names": [["t"]]}
+{"line": "registered", "file": "tests/tools/test_parse.py", "names": [["t"]]}
+{"line": "result", "file": "tests/tools/test_parse.py", "name": ["t"], "outcome": "pass", "durationMs": 1}

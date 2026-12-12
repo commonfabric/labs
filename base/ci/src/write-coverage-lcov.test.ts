@@ -8,13 +8,15 @@ import { join, toFileUrl } from "@std/path";
 import { stub } from "@std/testing/mock";
 import { test } from "@commonfabric/test-support/test";
 import {
-  collectCoverageProfileFiles,
+  collectCoverageFiles,
+  isCheckoutFile,
   isTrackedFile,
   main,
   normalizeLcovInstancePaths,
   parseFilesMissingTranspiledSource,
   parseFilesWithNoSource,
   relativeLcovSourcePaths,
+  writeLcovReport,
 } from "./write-coverage-lcov.ts";
 
 /**
@@ -127,6 +129,7 @@ test("write-coverage-lcov writes an empty report when the profile dir is absent"
     const result = await convert([join(root, "missing"), output]);
     assertEquals(result.code, 0);
     assertEquals(await Deno.readTextFile(output), "");
+    assertStringIncludes(result.stderr, "wrote an empty LCOV report");
   } finally {
     await Deno.remove(root, { recursive: true });
   }
@@ -231,6 +234,133 @@ test("write-coverage-lcov converts real profiles to a normalized LCOV report", a
       "instance query survived normalization",
     );
     assertStringIncludes(result.stdout, "Wrote LCOV");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("write-coverage-lcov joins a runner's own report to the converted profiles", async () => {
+  // A runner that writes LCOV itself, such as coverage.py, leaves its report
+  // among the profiles. The one report names both producers' files relative
+  // to the root, and the runner's report needs no profile beside it.
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    const rawDir = await generateSampleProfiles(root);
+    await Deno.writeTextFile(join(root, "tool.py"), "a = 1\nb = 2\n");
+    const runner = `SF:${join(root, "tool.py")}\nDA:1,1\nDA:2,0\nend_of_record`;
+    await Deno.writeTextFile(join(rawDir, "runner.lcov"), runner);
+
+    const output = join(root, "out.lcov");
+    const result = await convert([rawDir, output], root);
+
+    assertEquals(result.code, 0);
+    const lcov = await Deno.readTextFile(output);
+    assertStringIncludes(lcov, "SF:sample.ts\n");
+    assertStringIncludes(lcov, "SF:tool.py\nDA:1,1\nDA:2,0\nend_of_record\n");
+    assert(!lcov.includes(root), "a path inside the root stayed absolute");
+
+    const alone = join(root, "alone");
+    await Deno.mkdir(alone);
+    await Deno.writeTextFile(join(alone, "runner.lcov"), runner);
+    const aloneOutput = join(root, "alone.lcov");
+    const aloneResult = await convert([alone, aloneOutput], root);
+    assertEquals(aloneResult.code, 0);
+    assertEquals(
+      await Deno.readTextFile(aloneOutput),
+      "SF:tool.py\nDA:1,1\nDA:2,0\nend_of_record\n",
+    );
+    assert(
+      !aloneResult.stderr.includes("empty LCOV report"),
+      "a directory holding a runner's report was called empty",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("write-coverage-lcov refuses a runner's report naming a file the repository does not hold", async () => {
+  // A reader in another checkout resolves each path against its own root, so
+  // a path outside this one, or one naming nothing, would charge or credit a
+  // file no reader can find.
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    await Deno.writeTextFile(join(root, "tool.py"), "a = 1\n");
+    const dir = join(root, "raw");
+    await Deno.mkdir(dir);
+    const deps = { root, tracks: () => true };
+    const write = async (source: string) => {
+      await Deno.writeTextFile(
+        join(dir, "runner.lcov"),
+        `SF:${source}\nDA:1,1\nend_of_record\n`,
+      );
+      return writeLcovReport(dir, join(root, "out.lcov"), deps);
+    };
+    for (const source of ["/elsewhere/b.py", "../tool.py", "gone.py"]) {
+      await assertRejects(
+        () => write(source),
+        Error,
+        `runner.lcov:1 names ${source}, which is not a file of the repository`,
+      );
+    }
+    await Deno.writeTextFile(
+      join(dir, "runner.lcov"),
+      "SF:tool.py\nDA:1,1\nend_of_record\nSF:gone.py\nDA:1,1\nend_of_record\n",
+    );
+    await assertRejects(
+      () => writeLcovReport(dir, join(root, "out.lcov"), deps),
+      Error,
+      "runner.lcov:4 names gone.py,",
+    );
+    assertEquals(await write("tool.py"), { ok: true });
+    assertEquals(await write(join(root, "tool.py")), { ok: true });
+    assertEquals(
+      await Deno.readTextFile(join(root, "out.lcov")),
+      "SF:tool.py\nDA:1,1\nend_of_record\n",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("isCheckoutFile holds only for a file inside the checkout", async () => {
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    await Deno.mkdir(join(root, "tool"));
+    await Deno.writeTextFile(join(root, "tool", "a.py"), "a = 1\n");
+    for (const source of ["tool/a.py", join(root, "tool", "a.py")]) {
+      assert(await isCheckoutFile(source, root), source);
+    }
+    for (
+      const source of [
+        "tool",
+        "tool/gone.py",
+        "tool/../tool/a.py",
+        `../${root.split("/").at(-1)}/tool/a.py`,
+        join(root, "..", "elsewhere.py"),
+        `${root}-sibling/tool/a.py`,
+      ]
+    ) {
+      assert(!(await isCheckoutFile(source, root)), source);
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("write-coverage-lcov fails loudly on a runner's report it cannot read", async () => {
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    const loop = join(root, "loop.lcov");
+    await Deno.symlink(loop, loop);
+    await assertRejects(
+      () =>
+        writeLcovReport(root, join(root, "out", "out.lcov"), {
+          root,
+          tracks: () => true,
+        }),
+      Deno.errors.FilesystemLoop,
+      "loop.lcov",
+    );
   } finally {
     await Deno.remove(root, { recursive: true });
   }
@@ -487,7 +617,7 @@ function dirEntry(name: string, isDirectory: boolean): Deno.DirEntry {
 // walk that appends into one shared array does not, whatever the stack size.
 //
 
-test("collectCoverageProfileFiles gathers a directory larger than the argument limit", async () => {
+test("collectCoverageFiles gathers a directory larger than the argument limit", async () => {
   const COUNT = 200_000;
   const root = "/coverage-root";
   const sub = join(root, "sub");
@@ -502,14 +632,14 @@ test("collectCoverageProfileFiles gathers a directory larger than the argument l
     return entries();
   };
 
-  const files = await collectCoverageProfileFiles(root, readDir);
+  const files = (await collectCoverageFiles(root, readDir)).profiles;
 
   assertEquals(files.length, COUNT);
   assertEquals(files[0], join(sub, "p0.json"));
   assertEquals(files.at(-1), join(sub, `p${COUNT - 1}.json`));
 });
 
-test("collectCoverageProfileFiles walks nested directories and keeps only .json", async () => {
+test("collectCoverageFiles walks nested directories and tells profiles from reports", async () => {
   const root = await Deno.makeTempDir({ prefix: "write-lcov-collect-" });
   try {
     await Deno.writeTextFile(join(root, "top.json"), "{}");
@@ -519,27 +649,34 @@ test("collectCoverageProfileFiles walks nested directories and keeps only .json"
     await Deno.writeTextFile(join(nested, "leaf.json"), "{}");
     await Deno.writeTextFile(join(nested, "notes.md"), "");
 
-    const files = await collectCoverageProfileFiles(root);
+    await Deno.writeTextFile(join(nested, "runner.lcov"), "");
 
-    assertEquals(files.sort(), [
+    const files = await collectCoverageFiles(root);
+    assertEquals(files.profiles.sort(), [
       join(root, "nested", "deeper", "leaf.json"),
       join(root, "top.json"),
+    ]);
+    assertEquals(files.reports, [
+      join(root, "nested", "deeper", "runner.lcov"),
     ]);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
 });
 
-test("collectCoverageProfileFiles returns empty for a missing directory", async () => {
+test("collectCoverageFiles returns empty for a missing directory", async () => {
   const root = await Deno.makeTempDir({ prefix: "write-lcov-collect-" });
   try {
-    assertEquals(await collectCoverageProfileFiles(join(root, "missing")), []);
+    assertEquals(await collectCoverageFiles(join(root, "missing")), {
+      profiles: [],
+      reports: [],
+    });
   } finally {
     await Deno.remove(root, { recursive: true });
   }
 });
 
-test("collectCoverageProfileFiles surfaces a directory that cannot be read", async () => {
+test("collectCoverageFiles surfaces a directory that cannot be read", async () => {
   // Only a directory that is not there reads as empty. One that is there and
   // refuses to be read would otherwise drop its profiles from the report.
   const readDir = (): AsyncIterable<Deno.DirEntry> => ({
@@ -549,7 +686,7 @@ test("collectCoverageProfileFiles surfaces a directory that cannot be read", asy
   });
 
   await assertRejects(
-    () => collectCoverageProfileFiles("/coverage-root", readDir),
+    () => collectCoverageFiles("/coverage-root", readDir),
     Deno.errors.PermissionDenied,
     "refused",
   );

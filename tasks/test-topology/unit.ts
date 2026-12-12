@@ -47,11 +47,11 @@ import {
   type Location,
   type MeasuredSet,
   measuringInto,
-  skipListOf,
   type Suite,
   type UnitRequest,
   writeBatchSkipList,
 } from "@commonfabric/ci/suite";
+import { skipListOf } from "@commonfabric/test-support/records";
 import type { CoverageMember } from "@commonfabric/ci/repository";
 import type { CoverageExclusion } from "@commonfabric/ci/selection/policy";
 import { packageDirOf, withoutPackageParent } from "../package-layout.ts";

@@ -11,6 +11,7 @@ import {
   momentArgument,
   parseIdentityArgument,
   planLines,
+  platformArgument,
   verdictFor,
 } from "./test-selection.ts";
 import type { TestIdentity } from "@commonfabric/test-support/records";
@@ -27,11 +28,13 @@ import {
   sampleEntry,
   sampleManifest,
   TEST_DIALS,
+  TEST_PLATFORM,
   testRepository,
 } from "./test-selection/testing.ts";
 import type { Manifest, ManifestEntry } from "./test-selection/manifest.ts";
 import { alarms } from "./test-selection/health.ts";
 import type { Suite } from "./test-topology/suite.ts";
+import { platform } from "./ci-capabilities.ts";
 import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
 import {
   type CoverageExclusion,
@@ -113,7 +116,7 @@ function suiteHolding(units: readonly string[]): Suite {
   return {
     id: "workspace-unit",
     recordSurfaces: [{ kind: "unit", scope: "memory" }],
-    needs: ["deno"],
+    needs: ["deno", TEST_PLATFORM.id],
     units: [...units],
     unavailable: [],
     whole: [],
@@ -485,7 +488,8 @@ describe("test-selection", () => {
         ),
       )
         .toContain(
-          'gate ["gate","memory","coverage-gate workspace-unit"] by full, ' +
+          'gate ["gate","memory","coverage-gate workspace-unit/runtime/memory"] ' +
+            "by full, " +
             "run in whatever lanes hold what it judges",
         );
       expect(
@@ -654,7 +658,11 @@ describe("coverageLines()", () => {
   it("names the score of a set's gate", async () => {
     const manifest = sampleManifest({
       entries: [sampleEntry(
-        { k: "gate", s: "memory", n: "coverage-gate workspace-unit" },
+        {
+          k: "gate",
+          s: "memory",
+          n: "coverage-gate workspace-unit/runtime/memory",
+        },
         {
           suite: "coverage-gate",
           unit: "workspace-unit/runtime/memory",
@@ -776,6 +784,15 @@ describe("momentArgument()", () => {
   it("rejects what is not a moment, including a missing value", () => {
     expect(momentArgument(["coverage", "--at", "soon"])).toBe("invalid");
     expect(momentArgument(["coverage", "--at"])).toBe("invalid");
+  });
+});
+
+describe("platformArgument()", () => {
+  it("is the name after the flag, nothing without the flag, and invalid without a name", () => {
+    expect(platformArgument(["plan", "--platform", "kiln"])).toBe("kiln");
+    expect(platformArgument(["plan"])).toBeUndefined();
+    expect(platformArgument(["plan", "--platform"])).toBe("invalid");
+    expect(platformArgument(["plan", "--platform", "--lane"])).toBe("invalid");
   });
 });
 
@@ -1356,6 +1373,38 @@ describe("main()", () => {
     const zero = await ran(["plan", "--lane", "0"]);
     expect(zero.code).toBe(2);
     expect(zero.err).toContain("whole number from 1");
+  });
+
+  it("plans the platform named, and stops on one named badly", async () => {
+    const named = await ran(["plan", "--platform", TEST_PLATFORM.id]);
+    expect(named.code).toBe(0);
+    expect(named.out).toEqual((await ran(["plan"])).out);
+    const bare = await ran(["plan", "--platform"]);
+    expect(bare.code).toBe(2);
+    expect(bare.err).toContain("--platform takes a platform's name");
+    await expect(ran(["plan", "--platform", "kiln"])).rejects.toThrow(
+      "no suite runs on kiln",
+    );
+  });
+
+  it("plans the only platform unnamed, and no platform where there are several", async () => {
+    const kiln = platform("kiln", "the kiln's runners", "nightly");
+    const two = {
+      repository: {
+        ...REPOSITORY,
+        capabilities: new Map([...REPOSITORY.capabilities, ["kiln", kiln]]),
+        topology: () =>
+          Promise.resolve([
+            ...TOPOLOGY,
+            { ...suiteHolding([]), id: "pots", needs: ["deno", "kiln"] },
+          ]),
+      },
+    };
+    expect((await ran(["plan", "--platform", "kiln"], two)).code).toBe(0);
+    await expect(ran(["plan"], two)).rejects.toThrow(
+      `the suites run on the platforms ${TEST_PLATFORM.id}, kiln, so a lane ` +
+        "names the one it runs with --platform",
+    );
   });
 
   it("verifies the manifest against the tree", async () => {

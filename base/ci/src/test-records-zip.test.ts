@@ -1,7 +1,7 @@
 import { expect } from "@std/expect";
 
 import { readZip } from "./test-records-zip.ts";
-import { buildZipForTestingOnly } from "@commonfabric/ci/for-testing-only";
+import { buildZipForTestingOnly } from "./for-testing-only.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 describe("test-records-zip", () => {

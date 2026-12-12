@@ -1,14 +1,17 @@
 import { expect } from "@std/expect";
 import { exists } from "@std/fs";
 import { parse as parseJsonc } from "@std/jsonc";
-import { basename, dirname, fromFileUrl, relative, resolve } from "@std/path";
+import { basename, fromFileUrl, relative, resolve } from "@std/path";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { shuffleNotice } from "@commonfabric/test-support/shuffle";
 import {
+  parseSkipList,
   type RegisteredLine,
   type ResultLine,
   RESULTS_PREFIX,
   RESULTS_SUFFIX,
+  type ResultsDeclaration,
+  SKIP_LIST_VARIABLE,
   type TestIdentity,
   testIdentityKey,
   type TestRecord,
@@ -19,6 +22,8 @@ import {
   type Capability,
   CAPABILITY_LOG_TAIL_LINES,
   COMMON_CAPABILITIES,
+  exported,
+  platform,
 } from "./ci-capabilities.ts";
 import { capabilitiesBySuite, wholeUnits } from "./test-topology.ts";
 
@@ -48,7 +53,9 @@ import {
   type Execution,
   gainedSince,
   landedFiles,
+  LANE_CAPABILITIES_OUTPUT,
   type LaneDeps,
+  type LaneExit,
   type LaneOptions,
   lanePlan,
   LaneStop,
@@ -59,7 +66,6 @@ import {
   type Missed,
   parseLaneArgs,
   planOver,
-  relativizeUnscoredCoverage,
   repeatSettled,
   reportLane,
   requestedRun,
@@ -69,10 +75,10 @@ import {
   runInvocation,
   runLane,
   runLanes,
+  RUNNER_REPORT_DIR,
   spoolRecords,
   stopOnSignals,
   unitsForRun,
-  UNSCORED_COVERAGE_DIR,
   unsettled,
 } from "./ci-lane.ts";
 import {
@@ -83,6 +89,7 @@ import {
   type LaneMeasurementKind,
   laneMeasurementName,
   MEASURED_BATCH_SUFFIX,
+  PARTIAL_MEASUREMENT_NAME,
   RERUN_MEASUREMENT_NAME,
 } from "./lane-measurement.ts";
 import {
@@ -93,10 +100,15 @@ import {
 } from "./test-selection/census.ts";
 import type { CoverageGateSelection } from "./test-selection/coverage.ts";
 import { coverageGateSuite } from "./test-topology/coverage-gates.ts";
-import type {
-  CommandContext,
-  Suite,
-  UnitRequest,
+import { collectSetReports } from "./coverage-gate.ts";
+import {
+  type CommandContext,
+  commandSuite,
+  coverageMemberDirectory,
+  fileSuite,
+  type Invocation,
+  type Suite,
+  type UnitRequest,
 } from "./test-topology/suite.ts";
 import {
   plan,
@@ -111,6 +123,7 @@ import {
 import {
   repositoryCommittedAt,
   TEST_DIALS,
+  TEST_PLATFORM,
   testRepository,
 } from "./test-selection/testing.ts";
 import { duration } from "./test-selection/duration.ts";
@@ -188,7 +201,10 @@ function noAliasesFrom(root: string): string {
 const BAKERY = testRepository({
   aliases: noAliasesFrom(REPOSITORY),
   capabilities: new Map(
-    COMMON_CAPABILITIES.map((capability) => [capability.id, capability]),
+    [...COMMON_CAPABILITIES, TEST_PLATFORM].map((capability) => [
+      capability.id,
+      capability,
+    ]),
   ),
   coverage: {
     members: () => Promise.resolve([]),
@@ -227,16 +243,16 @@ function writingResults(
   ];
 }
 
-/** How many lanes `runLanes` counts for a run. */
+/** How many lanes `runLanes` counts for a run on `TEST_PLATFORM`. */
 async function lanesOf(options: LaneOptions, deps: LaneDeps): Promise<number> {
-  return (await runLanes(options, deps)).of;
+  return (await runLanes(options, deps))[TEST_PLATFORM.id]?.of ?? NaN;
 }
 
 /** A suite holding exactly what a case describes. */
 function suite(partial: Partial<Suite> & { id: string }): Suite {
   return {
     recordSurfaces: [{ kind: "unit", scope: "bakery" }],
-    needs: ["deno"],
+    needs: ["deno", TEST_PLATFORM.id],
     units: [],
     unavailable: [],
     whole: [],
@@ -444,6 +460,46 @@ describe("reading the lane's command line", () => {
     expect(parseLaneArgs(["--described", "--dry-run"], "/repo"))
       .toBeUndefined();
   });
+
+  it("takes the platform a lane runs, which the count names for itself", () => {
+    expect(parseLaneArgs(["--platform", "kiln"], "/repo")?.platform)
+      .toBe("kiln");
+    expect(parseLaneArgs([], "/repo")?.platform).toBeUndefined();
+    expect(parseLaneArgs(["--lane-count", "--platform", "kiln"], "/repo"))
+      .toBeUndefined();
+  });
+
+  it("takes a push only to count, beside the commit before it", () => {
+    const push = ["--lane-count", "--push", "--base", "b".repeat(40)];
+    expect(parseLaneArgs(push, "/repo")?.push).toBe(true);
+    expect(parseLaneArgs(["--lane-count", "--full"], "/repo")?.push)
+      .toBeUndefined();
+    for (
+      const refused of [
+        push.slice(1),
+        push.slice(0, 2),
+        [...push, "--full"],
+        [...push, "--scale", "1"],
+        [...push, "--label", "ci: full"],
+      ]
+    ) {
+      expect(parseLaneArgs(refused, "/repo")).toBeUndefined();
+    }
+  });
+  it("takes a lane running part of its platform's share only where it plans a change", () => {
+    expect(parseLaneArgs(["--base", "b", "--partial"], "/repo")?.partial)
+      .toBe(true);
+    expect(parseLaneArgs(["--base", "b"], "/repo")?.partial).toBeUndefined();
+    for (
+      const refused of [
+        ["--partial"],
+        ["--base", "b", "--full", "--partial"],
+        ["--lane-count", "--base", "b", "--partial"],
+      ]
+    ) {
+      expect(parseLaneArgs(refused, "/repo")).toBeUndefined();
+    }
+  });
 });
 
 describe("what a pull request's labels ask of its run", () => {
@@ -533,7 +589,13 @@ describe("what a pull request's labels ask of its run", () => {
 });
 
 describe("the moment a lane resolves its manifest at", () => {
-  const lane = { lane: 1, of: 5, full: false, dryRun: false, laneCount: false };
+  const lane = {
+    lane: 1,
+    of: 5,
+    full: false,
+    dryRun: false,
+    laneCount: false,
+  };
   const roots: string[] = [];
 
   afterEach(async () => {
@@ -1204,8 +1266,8 @@ describe("how many lanes a run asks for", () => {
             TEST_DIALS.LANE_BUDGET_SECONDS,
         ),
       );
-      // A lane however little there is to run.
-      expect(await lanes(0)).toBe(1);
+      // None where there is nothing to run, so that a workflow starts none.
+      expect(await lanes(0)).toBe(0);
     });
 
     it("says what its tests chosen by score lose where the cap binds", async () => {
@@ -1232,10 +1294,15 @@ describe("how many lanes a run asks for", () => {
     });
 
     it("hands the lanes its base and its scale", async () => {
+      const words = ["--base", "HEAD"];
       expect(await runLanes({ ...change, scale: 2.5 }, corpus(10, 1)))
-        .toEqual({ of: 1, args: ["--base", "HEAD", "--scale", "2.5"] });
+        .toEqual({
+          [TEST_PLATFORM.id]: { of: 1, args: [...words, "--scale", "2.5"] },
+        });
       expect(await runLanes(change, corpus(10, 1)))
-        .toEqual({ of: 1, args: ["--base", "HEAD", "--scale", "1"] });
+        .toEqual({
+          [TEST_PLATFORM.id]: { of: 1, args: [...words, "--scale", "1"] },
+        });
     });
 
     /** What `main` printed and returned, and whether it read the store. */
@@ -1277,17 +1344,19 @@ describe("how many lanes a run asks for", () => {
       const doubled = await counted("ci: 2x", "bug");
       expect(doubled.status).toBe(0);
       expect(doubled.out.map((line) => JSON.parse(line))).toEqual([{
-        of: Math.ceil(
-          2 * TEST_DIALS.DISCRETIONARY_SECONDS /
-            TEST_DIALS.LANE_BUDGET_SECONDS,
-        ),
-        args: ["--base", "HEAD", "--scale", "2"],
+        [TEST_PLATFORM.id]: {
+          of: Math.ceil(
+            2 * TEST_DIALS.DISCRETIONARY_SECONDS /
+              TEST_DIALS.LANE_BUDGET_SECONDS,
+          ),
+          args: ["--base", "HEAD", "--scale", "2"],
+        },
       }]);
       const full = await counted("ci: full");
       expect(full.status).toBe(0);
       // The base goes on, for the job that judges which gates the change
       // reaches.
-      expect(JSON.parse(full.out[0]!).args).toEqual([
+      expect(JSON.parse(full.out[0]!)[TEST_PLATFORM.id].args).toEqual([
         "--base",
         "HEAD",
         "--full",
@@ -1317,7 +1386,11 @@ describe("how many lanes a run asks for", () => {
     expect(full.lanes).toBe(60);
     expect(full.said).not.toContain("needs more than");
     const { laid } = await lanePlan(
-      { ...options, of: full.lanes },
+      {
+        ...options,
+        laneCount: false,
+        of: full.lanes,
+      },
       await deps.repository.topology(),
       deps,
       TEST_DIALS,
@@ -1328,8 +1401,9 @@ describe("how many lanes a run asks for", () => {
     expect(placed.length).toBe(120);
     expect(new Set(placed).size).toBe(120);
     expect(laid.overBudgetSeconds).toBe(0);
+    // A pull request can hold none of these, so it starts no lane.
     const selected = await saying(deps, { ...options, full: false });
-    expect(selected.lanes).toBe(1);
+    expect(selected.lanes).toBe(0);
     expect(selected.said).not.toContain("needs more than");
   });
 
@@ -1358,7 +1432,8 @@ describe("how many lanes a run asks for", () => {
     );
     expect(capped.lanes).toBe(TEST_DIALS.FULL_LANES_MAX);
     expect(capped.said).toContain(
-      `needs more than ${TEST_DIALS.FULL_LANES_MAX} lanes and takes ${TEST_DIALS.FULL_LANES_MAX}, ` +
+      `needs more than ${TEST_DIALS.FULL_LANES_MAX} lanes on ` +
+        `${TEST_PLATFORM.id} and takes ${TEST_DIALS.FULL_LANES_MAX}, ` +
         "the most FULL_LANES_MAX allows",
     );
     // And says nothing of the cap where the run fits under it.
@@ -1389,6 +1464,7 @@ describe("how many lanes a run asks for", () => {
       suite({ id: "cli-core", needs: ["deno", "toolshed"], units: [] }),
     ].map((s, i) => ({
       ...s,
+      needs: [...s.needs, TEST_PLATFORM.id],
       units: Array.from({ length: 40 }, (_, u) => `s${i}/unit-${u}.test.ts`),
     }));
     const entries = suites.flatMap((s, i) =>
@@ -1606,7 +1682,8 @@ describe("how many lanes a run asks for", () => {
     );
     expect(lanes).toBe(TEST_DIALS.LANES_MAX);
     expect(said).toContain(
-      `needs more than ${TEST_DIALS.LANES_MAX} lanes and takes ${TEST_DIALS.LANES_MAX}`,
+      `needs more than ${TEST_DIALS.LANES_MAX} lanes on ${TEST_PLATFORM.id} ` +
+        `and takes ${TEST_DIALS.LANES_MAX}`,
     );
   });
 
@@ -1627,7 +1704,8 @@ describe("how many lanes a run asks for", () => {
     });
     expect(lanes).toBe(TEST_DIALS.FULL_LANES_MAX);
     expect(said).toContain(
-      `needs more than ${TEST_DIALS.FULL_LANES_MAX} lanes and takes ${TEST_DIALS.FULL_LANES_MAX}`,
+      `needs more than ${TEST_DIALS.FULL_LANES_MAX} lanes on ` +
+        `${TEST_PLATFORM.id} and takes ${TEST_DIALS.FULL_LANES_MAX}`,
     );
   });
 
@@ -1727,7 +1805,11 @@ describe("how many lanes a run asks for", () => {
       console.log = log;
     }
     expect(status).toBe(0);
-    expect(lines).toEqual([JSON.stringify({ of: 1, args: ["--full"] })]);
+    expect(lines).toEqual([
+      JSON.stringify({
+        [TEST_PLATFORM.id]: { of: 1, args: ["--full"] },
+      }),
+    ]);
   });
 
   it("says what each lane it asks for is projected to take, off the answer", async () => {
@@ -1762,7 +1844,7 @@ describe("how many lanes a run asks for", () => {
     await Deno.remove(summary);
     expect(status).toBe(0);
     expect(out).toHaveLength(1);
-    const lanes = JSON.parse(out[0]!).of;
+    const lanes = JSON.parse(out[0]!)[TEST_PLATFORM.id].of;
     expect(Number.isInteger(lanes)).toBe(true);
 
     const seen = pricedForRun(
@@ -1877,6 +1959,229 @@ describe("how many lanes a run asks for", () => {
             } +│`,
         ),
       );
+    }
+  });
+});
+
+describe("a run over two platforms", () => {
+  // The bakery's suite runs on the hearth, whole on every push, and the
+  // kiln's on the kiln, whole only in the nightly run. The kiln's slow unit
+  // is more than a pull request's lane can hold, and its quick one is not.
+  const KILN = platform("kiln", "the kiln's runners", "nightly");
+  const bakeryUnits = ["runtime/bakery/a.test.ts", "runtime/bakery/b.test.ts"];
+  const [quick, slow] = [
+    "runtime/kiln/quick.test.ts",
+    "runtime/kiln/slow.test.ts",
+  ];
+  const suites = [
+    suite({ id: "workspace-unit", units: bakeryUnits }),
+    suite({
+      id: "kiln-unit",
+      needs: ["deno", KILN.id],
+      units: [quick!, slow!],
+    }),
+  ];
+  const deps: LaneDeps = {
+    repository: {
+      ...BAKERY,
+      capabilities: new Map([...BAKERY.capabilities, [KILN.id, KILN]]),
+      topology: () => Promise.resolve(suites),
+    },
+    manifest: () =>
+      Promise.resolve({
+        manifest: manifestOf([
+          ...bakeryUnits.map((unit) => ({
+            test: { k: "unit", s: "bakery", n: unit },
+            unit,
+          })),
+          {
+            test: { k: "unit", s: "kiln", n: "quick" },
+            suite: "kiln-unit",
+            unit: quick!,
+          },
+          {
+            test: { k: "unit", s: "kiln", n: "slow" },
+            suite: "kiln-unit",
+            unit: slow!,
+            cost: TEST_DIALS.FULL_LANE_BUDGET_SECONDS * 0.45,
+          },
+        ]),
+        objectName: "manifest-fixture.json.gz",
+      }),
+  };
+  const run: LaneOptions = {
+    lane: 1,
+    full: true,
+    dryRun: true,
+    laneCount: true,
+    root: REPOSITORY,
+  };
+
+  /** The units a plan of `options` places, in order. */
+  async function placed(options: LaneOptions): Promise<string[]> {
+    const { laid } = await lanePlan(
+      { ...options, laneCount: false },
+      suites,
+      deps,
+      TEST_DIALS,
+    );
+    return laid.lanes.flatMap((lane) =>
+      lane.selections.map((selection) => selection.entry.unit)
+    ).sort();
+  }
+
+  /** What `body` resolves to, with the lanes' tables kept off the console. */
+  async function quietly<T>(body: () => Promise<T>): Promise<T> {
+    const error = console.error;
+    console.error = () => {};
+    try {
+      return await body();
+    } finally {
+      console.error = error;
+    }
+  }
+
+  it("counts each platform's lanes, and plans one run whole only nightly as a pull request would on a push", async () => {
+    // The push brought nothing, measured against the commit it names.
+    const push = { ...run, full: false, push: true, base: "HEAD" };
+    expect(await quietly(() => runLanes(push, deps))).toEqual({
+      [TEST_PLATFORM.id]: { of: 1, args: ["--full"] },
+      kiln: { of: 1, args: ["--base", "HEAD", "--scale", "1", "--partial"] },
+    });
+    // A push's lane of the kiln runs what a pull request would, which
+    // leaves out the unit no such lane can hold.
+    expect(
+      await placed({ ...run, platform: "kiln", full: false, base: "HEAD" }),
+    ).toEqual([quick]);
+  });
+
+  it("plans one run whole only nightly whole on a push whose before commit it cannot measure against", async () => {
+    // A first or forced push names a commit that is not an ancestor, or
+    // none at all, and so does a checkout too shallow to hold it.
+    for (const base of ["0".repeat(40), "no-such-ref"]) {
+      const push = { ...run, full: false, push: true, base };
+      expect(await quietly(() => runLanes(push, deps))).toEqual({
+        [TEST_PLATFORM.id]: { of: 1, args: ["--full"] },
+        kiln: { of: 1, args: ["--full"] },
+      });
+    }
+    // A force push leaves a commit the repository holds that the pushed
+    // one does not descend from; the commit it does descend from is
+    // measured against.
+    const repo = await Deno.makeTempDir({ prefix: "lane-forced-" });
+    const git = async (...args: string[]) =>
+      new TextDecoder().decode(
+        (await new Deno.Command("git", {
+          args: ["-c", "commit.gpgsign=false", ...args],
+          cwd: repo,
+          env: {
+            ...Deno.env.toObject(),
+            GIT_AUTHOR_NAME: "A",
+            GIT_AUTHOR_EMAIL: "a@example.com",
+            GIT_COMMITTER_NAME: "A",
+            GIT_COMMITTER_EMAIL: "a@example.com",
+          },
+          stdout: "piped",
+          stderr: "null",
+        }).output()).stdout,
+      ).trim();
+    try {
+      await git("init", "-q");
+      await git("commit", "-q", "--allow-empty", "-m", "root");
+      const root = await git("rev-parse", "HEAD");
+      await git("commit", "-q", "--allow-empty", "-m", "pushed, then forced");
+      const forced = await git("rev-parse", "HEAD");
+      await git("checkout", "-q", "--detach", root);
+      await git("commit", "-q", "--allow-empty", "-m", "forced over it");
+      const counted = (base: string) =>
+        quietly(() =>
+          runLanes({ ...run, root: repo, full: false, push: true, base }, deps)
+        );
+      expect((await counted(forced))["kiln"]).toEqual({
+        of: 1,
+        args: ["--full"],
+      });
+      expect((await counted(root))["kiln"]?.args).toContain("--partial");
+    } finally {
+      await Deno.remove(repo, { recursive: true });
+    }
+  });
+
+  it("plans every platform whole in a full run, the nightly one or a pull request's asking for it", async () => {
+    expect(await quietly(() => runLanes(run, deps))).toEqual({
+      [TEST_PLATFORM.id]: { of: 1, args: ["--full"] },
+      kiln: { of: 1, args: ["--full"] },
+    });
+    const labelled = await quietly(() =>
+      runLanes({ ...run, base: "HEAD" }, deps)
+    );
+    expect(labelled["kiln"]).toEqual({
+      of: 1,
+      args: ["--base", "HEAD", "--full"],
+    });
+    expect(await placed({ ...run, platform: "kiln" })).toEqual([quick, slow]);
+  });
+
+  it("gives each lane its own platform's share and nothing of the other's", async () => {
+    expect(await placed({ ...run, platform: TEST_PLATFORM.id })).toEqual(
+      bakeryUnits,
+    );
+    // A lane opens its own platform and nothing of the other's.
+    const output = await Deno.makeTempFile({ prefix: "lane-output-" });
+    const restore = setEnv({ GITHUB_OUTPUT: output });
+    const log = console.log;
+    console.log = () => {};
+    try {
+      expect(
+        await runLane({
+          ...run,
+          laneCount: false,
+          of: 1,
+          platform: "kiln",
+        }, deps),
+      ).toBe(true);
+    } finally {
+      console.log = log;
+      restore();
+    }
+    expect(await Deno.readTextFile(output)).toBe(
+      `${LANE_CAPABILITIES_OUTPUT}=["deno","kiln"]\n`,
+    );
+    await Deno.remove(output);
+  });
+
+  it("starts no lane on a platform with nothing to run", async () => {
+    // Nothing is mandatory, and the scale leaves nothing to choose.
+    const idle = { ...run, full: false, base: "HEAD", scale: 0 };
+    const counted = await quietly(() => runLanes(idle, deps));
+    expect([counted[TEST_PLATFORM.id]?.of, counted["kiln"]?.of]).toEqual([
+      0,
+      0,
+    ]);
+    // A lane packed again at the one lane counted holds nothing.
+    expect(await placed({ ...idle, platform: "kiln", of: 1 })).toEqual([]);
+  });
+
+  it("refuses to plan where the platform is not named, or names none the suites run on", async () => {
+    await expect(placed(run)).rejects.toThrow(
+      `ci-lane: the suites run on the platforms ${TEST_PLATFORM.id}, kiln, ` +
+        "so a lane names the one it runs with --platform",
+    );
+    await expect(placed({ ...run, platform: "attic" })).rejects.toThrow(
+      `no suite runs on attic; the platforms are ${TEST_PLATFORM.id}, kiln`,
+    );
+  });
+
+  it("refuses a suite a lane runs naming no platform, or two", async () => {
+    for (const needs of [["deno"], [TEST_PLATFORM.id, KILN.id]]) {
+      await expect(
+        lanePlan(
+          { ...run, laneCount: false, platform: "kiln" },
+          [...suites, suite({ id: "loose", needs })],
+          deps,
+          TEST_DIALS,
+        ),
+      ).rejects.toThrow("loose names");
     }
   });
 });
@@ -2004,7 +2309,7 @@ describe("running a lane's work", () => {
     const recording: Suite = {
       id: "workspace-unit",
       recordSurfaces: [{ kind: "unit", scope: "bakery" }],
-      needs: [],
+      needs: [TEST_PLATFORM.id],
       units: ["runtime/bakery/glaze.test.ts"],
       unavailable: [],
       whole: [],
@@ -2032,7 +2337,6 @@ describe("running a lane's work", () => {
     );
     expect(given?.coverageDir).toBe("/cov/workspace-unit");
     expect([...(given?.measuredMembers ?? [])]).toEqual(["runtime/bakery"]);
-    expect(given?.unscoredCoverageDir).toBeUndefined();
     await Deno.remove(workDir, { recursive: true });
   });
 
@@ -2042,7 +2346,7 @@ describe("running a lane's work", () => {
     const recording: Suite = {
       id: "workspace-unit",
       recordSurfaces: [{ kind: "unit", scope: "bakery" }],
-      needs: [],
+      needs: [TEST_PLATFORM.id],
       units: ["runtime/bakery/glaze.test.ts"],
       unavailable: [],
       whole: [],
@@ -2063,14 +2367,103 @@ describe("running a lane's work", () => {
       workDir,
       undefined,
       {},
-      {
-        coverageDir: "/cov/workspace-unit",
-        unscoredCoverageDir: "/cov/unscored/workspace-unit",
-      },
+      { coverageDir: "/cov/workspace-unit" },
     );
     expect(given?.coverageDir).toBe("/cov/workspace-unit");
     expect(given?.measuredMembers).toBeUndefined();
-    expect(given?.unscoredCoverageDir).toBe("/cov/unscored/workspace-unit");
+    await Deno.remove(workDir, { recursive: true });
+  });
+
+  it("records a check from its command's exit status", async () => {
+    const workDir = await Deno.makeTempDir({ prefix: "lane-batch-" });
+    const checks = commandSuite({
+      id: "checks",
+      needs: [],
+      scope: "repo",
+      checks: [
+        {
+          name: "green",
+          kind: "gate",
+          reachedBy: [],
+          command: () => [Deno.execPath(), "eval", "Deno.exit(0)"],
+        },
+        {
+          name: "red",
+          kind: "lint",
+          reachedBy: [],
+          command: () => [Deno.execPath(), "eval", "Deno.exit(3)"],
+        },
+      ],
+    });
+    const result = await runBatch(
+      {
+        suite: checks,
+        units: [{ unit: "green", skip: [] }, { unit: "red", skip: [] }],
+        runs: new Map([["green", 1], ["red", 1]]),
+        projected: 0,
+      },
+      lane,
+      workDir,
+      undefined,
+      {},
+    );
+    expect(result.ok).toBe(false);
+    expect(
+      result.records.map(({ test, outcome }) => [test.k, test.n, outcome]),
+    ).toEqual([["gate", "green", "pass"], ["lint", "red", "fail"]]);
+    // The failure is the check's own, so nothing is left unexplained.
+    expect(result.unexplained).toBe(0);
+    await Deno.remove(workDir, { recursive: true });
+  });
+
+  it("records nothing for a check a stop cut short, and records one that exited first", async () => {
+    // A command a stop ended neither passed nor failed its check, whatever
+    // it exited with. One that had exited by itself before the stop arrived
+    // did.
+    class StoppingOnStart extends LaneStop {
+      override wait(child: Deno.ChildProcess): Promise<LaneExit> {
+        const waiting = super.wait(child);
+        this.receive("SIGTERM");
+        return waiting;
+      }
+    }
+    class StoppingOnExit extends LaneStop {
+      override async wait(child: Deno.ChildProcess): Promise<LaneExit> {
+        const exit = await super.wait(child);
+        this.receive("SIGTERM");
+        return exit;
+      }
+    }
+    const workDir = await Deno.makeTempDir({ prefix: "lane-batch-" });
+    const checks = commandSuite({
+      id: "checks",
+      needs: [],
+      scope: "repo",
+      checks: [{
+        name: "green",
+        kind: "gate",
+        reachedBy: [],
+        command: () => [Deno.execPath(), "eval", "Deno.exit(0)"],
+      }],
+    });
+    const run = async (stop: LaneStop) =>
+      (await runBatch(
+        {
+          suite: checks,
+          units: [{ unit: "green", skip: [] }],
+          runs: new Map([["green", 1]]),
+          projected: 0,
+        },
+        lane,
+        workDir,
+        undefined,
+        {},
+        undefined,
+        stop,
+      )).records.map(({ test, outcome }) => [test.n, outcome]);
+    expect(await run(new StoppingOnStart())).toEqual([]);
+    expect(await run(new StoppingOnExit())).toEqual([["green", "pass"]]);
+    expect(await run(new LaneStop())).toEqual([["green", "pass"]]);
     await Deno.remove(workDir, { recursive: true });
   });
 
@@ -2197,7 +2590,7 @@ describe("running a lane's work", () => {
       }).spawn();
     const waited = stop.wait(hanging());
     stop.receive("SIGTERM");
-    expect((await waited).signal).toBe("SIGTERM");
+    expect(await waited).toMatchObject({ signal: "SIGTERM", stopped: true });
     expect(stop.signal).toBe("SIGTERM");
     // A command started once the lane was told to stop is sent the
     // signal the lane was sent, and a later signal changes nothing.
@@ -2212,6 +2605,7 @@ describe("running a lane's work", () => {
       success: true,
       code: 0,
       signal: null,
+      stopped: false,
     });
   });
 
@@ -3092,7 +3486,7 @@ describe("a lane told to stop", () => {
     let asked = 0;
     return suite({
       id,
-      needs: [],
+      needs: [TEST_PLATFORM.id],
       units: [unit],
       locate: () => ({ level: "unit" as const, unit }),
       command: (_units, context) => {
@@ -3246,6 +3640,58 @@ describe("a lane told to stop", () => {
       "Stopped by SIGINT while rerunning failures, with every batch run.",
     );
     expect(printed).not.toContain("before finishing its plan");
+  });
+});
+
+describe("what a lane's dry run names for its job", () => {
+  it("names every capability its share opens, and none it does not, as a step output", async () => {
+    // The oven is built on Deno, so a lane opening it opens both. The suite
+    // needing jq has nothing to run, so no lane opens jq.
+    const oven: Capability = {
+      id: "oven",
+      description: "an oven",
+      needs: ["deno"],
+      open: () => Promise.resolve(exported({})),
+    };
+    const output = await Deno.makeTempFile({ prefix: "lane-output-" });
+    const restore = setEnv({ GITHUB_OUTPUT: output });
+    const log = console.log;
+    console.log = () => {};
+    try {
+      expect(
+        await runLane({
+          lane: 1,
+          of: 1,
+          full: true,
+          dryRun: true,
+          laneCount: false,
+          root: REPOSITORY,
+          at: "2026-09-01T00:00:00Z",
+        }, {
+          repository: {
+            ...BAKERY,
+            capabilities: new Map([...BAKERY.capabilities, ["oven", oven]]),
+            topology: () =>
+              Promise.resolve([
+                suite({
+                  id: "workspace-unit",
+                  needs: ["oven", TEST_PLATFORM.id],
+                  units: ["runtime/bakery/glaze.test.ts"],
+                }),
+                suite({ id: "jq-checks", needs: ["jq", TEST_PLATFORM.id] }),
+              ]),
+          },
+          manifest: () => Promise.resolve({ manifest: manifestOf([{}]) }),
+        }),
+      ).toBe(true);
+    } finally {
+      console.log = log;
+      restore();
+    }
+    expect(await Deno.readTextFile(output)).toBe(
+      `${LANE_CAPABILITIES_OUTPUT}=["${TEST_PLATFORM.id}","deno","oven"]\n`,
+    );
+    await Deno.remove(output);
   });
 });
 
@@ -3428,7 +3874,14 @@ describe("planning a lane the manifest chose", () => {
     console.log = (line: string) => lines.push(line);
     try {
       await runLane(
-        { lane: 1, of: 5, full: false, dryRun: true, laneCount: false, root },
+        {
+          lane: 1,
+          of: 5,
+          full: false,
+          dryRun: true,
+          laneCount: false,
+          root,
+        },
         {
           repository,
           manifest: () =>
@@ -3463,7 +3916,14 @@ describe("planning a lane the manifest chose", () => {
     // from lays out a different plan: a test each plan puts in the
     // other's lanes runs in neither.
     const refused = runLane(
-      { lane: 1, of: 5, full: false, dryRun: true, laneCount: false, root },
+      {
+        lane: 1,
+        of: 5,
+        full: false,
+        dryRun: true,
+        laneCount: false,
+        root,
+      },
       unreachable,
     );
     await expect(refused).rejects.toThrow(
@@ -3498,12 +3958,23 @@ describe("the lane's own housekeeping", () => {
       import { main } from ${
       JSON.stringify(import.meta.resolve("./ci-lane.ts"))
     };
-      import { testRepository } from ${
+      import { TEST_PLATFORM, testRepository } from ${
       JSON.stringify(import.meta.resolve("./test-selection/testing.ts"))
     };
       await Deno.permissions.revoke({ name: "net" });
       Deno.exitCode = await main(["--full", "--lane-count"], {
         repository: testRepository({
+          // A platform to count lanes on, whose plan reads the manifest.
+          topology: () => Promise.resolve([{
+            id: "probe",
+            recordSurfaces: [],
+            needs: [TEST_PLATFORM.id],
+            units: [],
+            unavailable: [],
+            whole: [],
+            locate: () => undefined,
+            command: () => Promise.resolve([]),
+          }]),
           store: {
             bucket: "oven-bucket",
             records: "oven/test-records",
@@ -3573,7 +4044,7 @@ describe("the lane's own housekeeping", () => {
 
   it("reads the two flags that carry no value", () => {
     const options = parseLaneArgs(
-      ["--full", "--dry-run", "--lane", "2"],
+      ["--platform", "kiln", "--full", "--dry-run", "--lane", "2"],
       "/repo",
     );
     expect(options?.full).toBe(true);
@@ -3715,7 +4186,14 @@ describe("the lane's own housekeeping", () => {
     console.log = () => {};
     try {
       describePlan(
-        { lane: 1, of: 5, full: false, dryRun: true, laneCount: false, root },
+        {
+          lane: 1,
+          of: 5,
+          full: false,
+          dryRun: true,
+          laneCount: false,
+          root,
+        },
         [],
         [],
         { objectName: "manifest-x.json.gz" },
@@ -3752,7 +4230,14 @@ describe("the lane's own housekeeping", () => {
     }));
     try {
       describePlan(
-        { lane: 1, of: 5, full: false, dryRun: true, laneCount: false, root },
+        {
+          lane: 1,
+          of: 5,
+          full: false,
+          dryRun: true,
+          laneCount: false,
+          root,
+        },
         [],
         [],
         { objectName: "manifest-x.json.gz" },
@@ -3792,7 +4277,7 @@ describe("the lane's own housekeeping", () => {
     const bare: Suite = {
       id: "workspace-unit",
       recordSurfaces: [{ kind: "unit", scope: "bakery" }],
-      needs: [],
+      needs: [TEST_PLATFORM.id],
       units: [],
       unavailable: [],
       whole: [],
@@ -3841,7 +4326,7 @@ describe("the lane's own housekeeping", () => {
     const wanting: Suite = {
       id: "wanting",
       recordSurfaces: [{ kind: "unit", scope: "wanting" }],
-      needs: ["nothing-opens-this"],
+      needs: ["nothing-opens-this", TEST_PLATFORM.id],
       units: ["runtime/bakery/glaze.test.ts"],
       unavailable: [],
       whole: [],
@@ -3893,7 +4378,7 @@ describe("the lane's own housekeeping", () => {
         const unit = `runtime/bakery/${id}.test.ts`;
         return suite({
           id,
-          needs,
+          needs: [...needs, TEST_PLATFORM.id],
           units: [unit],
           locate: () => ({ level: "unit" as const, unit }),
           command: (_units, context) => {
@@ -3943,7 +4428,10 @@ describe("the lane's own housekeeping", () => {
                 running("wanting", ["cf"]),
                 running("needing-nothing", []),
               ]),
-            capabilities: new Map<string, Capability>([["cf", {
+            capabilities: new Map<string, Capability>([[
+              TEST_PLATFORM.id,
+              TEST_PLATFORM,
+            ], ["cf", {
               id: "cf",
               description: "a capability a case decides about",
               open: cf,
@@ -4004,7 +4492,7 @@ describe("the lane's own housekeeping", () => {
       const unit = "runtime/bakery/firing.test.ts";
       const firing = suite({
         id: "firing",
-        needs,
+        needs: [...needs, TEST_PLATFORM.id],
         units: [unit],
         locate: () => ({ level: "unit" as const, unit }),
         command: (_units, context) => {
@@ -4048,7 +4536,10 @@ describe("the lane's own housekeeping", () => {
         repository: {
           ...BAKERY,
           topology: () => Promise.resolve([firing]),
-          capabilities: new Map<string, Capability>([[kiln, {
+          capabilities: new Map<string, Capability>([[
+            TEST_PLATFORM.id,
+            TEST_PLATFORM,
+          ], [kiln, {
             id: kiln,
             description: "a capability only this repository declares",
             open: () => {
@@ -4095,7 +4586,7 @@ describe("the lane's own housekeeping", () => {
     const root = await Deno.makeTempDir({ prefix: "lane-close-" });
     const suites = [suite({
       id: "workspace-unit",
-      needs: ["cf"],
+      needs: ["cf", TEST_PLATFORM.id],
       units: ["packages/bakery/glaze.test.ts"],
       locate: () => ({
         level: "unit" as const,
@@ -4122,7 +4613,7 @@ describe("the lane's own housekeeping", () => {
       },
     })];
     const closing = (close: () => Promise<void>) =>
-      new Map<string, Capability>([["cf", {
+      new Map<string, Capability>([[TEST_PLATFORM.id, TEST_PLATFORM], ["cf", {
         id: "cf",
         description: "a capability that closes as told",
         open: () => Promise.resolve({ env: {}, close }),
@@ -4147,13 +4638,15 @@ describe("the lane's own housekeeping", () => {
     /**
      * Runs a lane over one suite needing `cf`, which records a passing test,
      * with `cf` closing as `close` says, given the lane's stop. Returns the
-     * lane's verdict and what it printed.
+     * lane's verdict and what it printed. The lane runs in `checkout`, which
+     * the caller removes, or else in a directory of its own.
      */
     async function closingLane(
       close: (stop: LaneStop) => Promise<void>,
-      coverageDir?: string,
+      checkout?: string,
     ): Promise<{ ok: boolean; printed: string }> {
-      const root = await Deno.makeTempDir({ prefix: "lane-closing-" });
+      const root = checkout ??
+        await Deno.makeTempDir({ prefix: "lane-closing-" });
       const unit = "runtime/bakery/glaze.test.ts";
       const stop = new LaneStop();
       const lines: string[] = [];
@@ -4174,14 +4667,13 @@ describe("the lane's own housekeeping", () => {
           laneCount: false,
           root,
           at: "2026-09-01T00:00:00Z",
-          ...(coverageDir === undefined ? {} : { coverageDir }),
         }, {
           repository: {
             ...BAKERY,
             topology: () =>
               Promise.resolve([suite({
                 id: "workspace-unit",
-                needs: ["cf"],
+                needs: ["cf", TEST_PLATFORM.id],
                 units: [unit],
                 locate: () => ({ level: "unit" as const, unit }),
                 command: (_units, context) => {
@@ -4204,7 +4696,10 @@ describe("the lane's own housekeeping", () => {
                   }]);
                 },
               })]),
-            capabilities: new Map<string, Capability>([["cf", {
+            capabilities: new Map<string, Capability>([[
+              TEST_PLATFORM.id,
+              TEST_PLATFORM,
+            ], ["cf", {
               id: "cf",
               description: "a capability that closes as a case says",
               open: () =>
@@ -4220,7 +4715,9 @@ describe("the lane's own housekeeping", () => {
       } finally {
         console.log = log;
         restore();
-        await Deno.remove(root, { recursive: true });
+        if (checkout === undefined) {
+          await Deno.remove(root, { recursive: true });
+        }
       }
     }
 
@@ -4263,26 +4760,112 @@ describe("the lane's own housekeeping", () => {
       expect(printed).not.toContain("Stopped by SIGTERM");
     });
 
-    it("fails, and says why, where an unscored report cannot be rewritten", async () => {
-      const coverageDir = await Deno.makeTempDir({ prefix: "lane-loop-" });
-      const at = `${coverageDir}/${UNSCORED_COVERAGE_DIR}`;
-      await Deno.mkdir(at, { recursive: true });
-      await Deno.symlink(`${at}/loop.lcov`, `${at}/loop.lcov`);
-      try {
-        const { ok, printed } = await closingLane(
-          () => Promise.resolve(),
-          coverageDir,
+    describe("a runner's own report", () => {
+      /**
+       * A checkout holding `tool/a.py`, and a report a runner wrote of it
+       * among the lane's profiles, naming it by its absolute path.
+       */
+      async function checkoutWithReport(): Promise<string> {
+        const root = await Deno.makeTempDir({ prefix: "lane-closing-" });
+        await Deno.mkdir(`${root}/tool`);
+        await Deno.writeTextFile(`${root}/tool/a.py`, "a = 1\n");
+        const dir = `${root}/coverage${COVERAGE_PROFILE_SUFFIX}/pytest/tool`;
+        await Deno.mkdir(dir, { recursive: true });
+        await Deno.writeTextFile(
+          `${dir}/one.lcov`,
+          `SF:${root}/tool/a.py\nDA:1,1\nend_of_record\n`,
         );
-        expect(ok).toBe(false);
-        expect(printed).toMatch(
-          /ci-lane: Too many levels of symbolic links[^\n]*loop\.lcov/,
-        );
-        expect(printed).toMatch(
-          /test summary[^]*Too many levels of symbolic links[^\n]*loop\.lcov/,
-        );
-      } finally {
-        await Deno.remove(coverageDir, { recursive: true });
+        return root;
       }
+
+      it("stays in the uploaded directory, named relative to the checkout, when the lane is told to stop", async () => {
+        // A lane told to stop converts nothing, and the job uploads the
+        // coverage directory however the lane ends.
+        const root = await checkoutWithReport();
+        try {
+          const { ok } = await closingLane((stop) => {
+            stop.receive("SIGTERM");
+            return Promise.resolve();
+          }, root);
+          expect(ok).toBe(false);
+          expect(
+            await Deno.readTextFile(
+              `${root}/coverage/${RUNNER_REPORT_DIR}/pytest/tool/one.lcov`,
+            ),
+          ).toBe("SF:tool/a.py\nDA:1,1\nend_of_record\n");
+          expect(await exists(`${root}/coverage/${COVERAGE_REPORT_DIR}`))
+            .toBe(false);
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("joins the set's report, and is not kept apart, where the lane converts", async () => {
+        const root = await checkoutWithReport();
+        try {
+          const { ok } = await closingLane(() => Promise.resolve(), root);
+          expect(ok).toBe(true);
+          expect(
+            await Deno.readTextFile(
+              `${root}/coverage/${COVERAGE_REPORT_DIR}/pytest/tool/` +
+                COVERAGE_REPORT_FILE,
+            ),
+          ).toBe("SF:tool/a.py\nDA:1,1\nend_of_record\n");
+          expect(await exists(`${root}/coverage/${RUNNER_REPORT_DIR}`))
+            .toBe(false);
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("fails the lane, naming its line, and the lane still sums up, where it names a file the checkout does not hold", async () => {
+        const root = await checkoutWithReport();
+        const at = `${root}/coverage${COVERAGE_PROFILE_SUFFIX}/pytest/tool/` +
+          "two.lcov";
+        await Deno.writeTextFile(
+          at,
+          `SF:${root}/tool/a.py\nDA:1,1\nend_of_record\n` +
+            "SF:/elsewhere/b.py\nDA:1,1\nend_of_record\n",
+        );
+        try {
+          const { ok, printed } = await closingLane(
+            () => Promise.resolve(),
+            root,
+          );
+          expect(ok).toBe(false);
+          expect(printed).toContain(
+            `ci-lane: ${at}:4 names /elsewhere/b.py, which is not a file`,
+          );
+          expect(printed).toMatch(
+            /test summary[^]*two\.lcov:4 names \/elsewhere\/b\.py/,
+          );
+          expect(printed).toContain("FAILED: 0 failed, 1 passed");
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
+
+      it("fails the lane, and says why, where it cannot be read", async () => {
+        const root = await Deno.makeTempDir({ prefix: "lane-closing-" });
+        const dir = `${root}/coverage${COVERAGE_PROFILE_SUFFIX}/pytest/tool`;
+        await Deno.mkdir(dir, { recursive: true });
+        await Deno.symlink(`${dir}/loop.lcov`, `${dir}/loop.lcov`);
+        try {
+          const { ok, printed } = await closingLane((stop) => {
+            stop.receive("SIGTERM");
+            return Promise.resolve();
+          }, root);
+          expect(ok).toBe(false);
+          expect(printed).toMatch(
+            /ci-lane: Too many levels of symbolic links[^\n]*loop\.lcov/,
+          );
+          expect(printed).toMatch(
+            /test summary[^]*Too many levels of symbolic links[^\n]*loop\.lcov/,
+          );
+        } finally {
+          await Deno.remove(root, { recursive: true });
+        }
+      });
     });
   });
 
@@ -4360,6 +4943,68 @@ describe("the lane's own housekeeping", () => {
     await Deno.remove(spool, { recursive: true });
   });
 
+  it("records that it ran part of its platform's share, and only when told so", async () => {
+    // A reader takes a run of the default branch whose lane records this
+    // as one that did not run everything, so neither a lane that ran its
+    // share whole nor a pull request's lane, whose run is not the default
+    // branch's, records it.
+    const spooled = async (full: boolean, partial?: true) => {
+      const spool = await Deno.makeTempDir({ prefix: "lane-spool-" });
+      const log = console.log;
+      console.log = () => {};
+      try {
+        expect(
+          await runLane({
+            lane: 1,
+            of: 1,
+            full,
+            ...(partial === undefined ? {} : { partial, base: "HEAD" }),
+            dryRun: false,
+            laneCount: false,
+            root,
+            coverageDir: `${spool}/coverage`,
+          }, {
+            repository: {
+              ...BAKERY,
+              topology: () => Promise.resolve([suite({ id: "idle" })]),
+            },
+            manifest: ({ at }) =>
+              Promise.resolve({ absent: `no manifest at ${at}: held out` }),
+            spool: () => spool,
+          }),
+        ).toBe(true);
+        return {
+          records: (await Promise.all(
+            (await Array.fromAsync(Deno.readDir(spool)))
+              .filter((entry) => entry.isFile)
+              .map((entry) => Deno.readTextFile(`${spool}/${entry.name}`)),
+          )).join(""),
+          incomparable: await Deno.readTextFile(
+            `${spool}/coverage/lcov/${COVERAGE_INCOMPARABLE_FILE}`,
+          ).catch(() => undefined),
+        };
+      } finally {
+        console.log = log;
+        await Deno.remove(spool, { recursive: true });
+      }
+    };
+    const marker = JSON.stringify(PARTIAL_MEASUREMENT_NAME);
+    const partial = await spooled(false, true);
+    const change = await spooled(false);
+    const whole = await spooled(true);
+    expect(partial.records).toContain(marker);
+    expect(change.records).not.toContain(marker);
+    expect(whole.records).not.toContain(marker);
+    // What it measured is part of what the repository-wide figure counts,
+    // so the coverage report reads that figure as incomparable.
+    expect(partial.incomparable).toBe(
+      `${TEST_PLATFORM.id}: the lane ran part of the platform's share, as ` +
+        "a pull request would\n",
+    );
+    expect(change.incomparable).toBeUndefined();
+    expect(whole.incomparable).toBeUndefined();
+  });
+
   /**
    * Runs the only lane of a full run over `suites` in `root`, quietly,
    * and says whether it passed. It runs as it would outside a job unless
@@ -4434,7 +5079,7 @@ describe("the lane's own housekeeping", () => {
     return {
       suites: [suite({
         id: "workspace-unit",
-        needs: ["deno", "proofer", "kiln"],
+        needs: ["deno", "proofer", "kiln", TEST_PLATFORM.id],
         units: ["runtime/bakery/glaze.test.ts"],
       })],
       capabilities: new Map([
@@ -4494,7 +5139,7 @@ describe("the lane's own housekeeping", () => {
     })];
     const refusing = [suite({
       id: "workspace-unit",
-      needs: ["nothing-opens-this"],
+      needs: ["nothing-opens-this", TEST_PLATFORM.id],
       units: ["runtime/bakery/glaze.test.ts"],
     })];
     const throwing = [suite({
@@ -4540,7 +5185,9 @@ describe("the lane's own housekeeping", () => {
     })];
     const lanes = () => laneDirectoriesIn(temp);
     try {
-      expect(await onlyLane(root, [], { RUNNER_TEMP: temp })).toBe(true);
+      expect(
+        await onlyLane(root, [suite({ id: "idle" })], { RUNNER_TEMP: temp }),
+      ).toBe(true);
       expect(await lanes()).toEqual([]);
       expect(
         await onlyLane(root, failing, { TMPDIR: temp }),
@@ -4724,7 +5371,7 @@ describe("the lane's own housekeeping", () => {
   });
 
   it("ends a passing lane with one line", async () => {
-    const { ok, summary } = await closingSummary([]);
+    const { ok, summary } = await closingSummary([suite({ id: "idle" })]);
 
     expect(ok).toBe(true);
     expect(summary).toHaveLength(1);
@@ -6251,9 +6898,13 @@ describe("what a batch reads of what a whole run registered", () => {
 
   /**
    * Runs a batch of one unit that holds every file of a package's browser
-   * tests, whose process leaves the mark `run` describes.
+   * tests, whose process leaves the mark `run` describes and whose results
+   * `results` declares.
    */
-  async function registeredBy(run: Record<string, unknown>) {
+  async function registeredBy(
+    run: Record<string, unknown>,
+    results?: ResultsDeclaration,
+  ) {
     const dir = await Deno.makeTempDir({ prefix: "lane-whole-run-" });
     const mark = JSON.stringify(run);
     const batch = {
@@ -6276,6 +6927,7 @@ describe("what a batch reads of what a whole run registered", () => {
               });`,
             ],
             cwd: context.root,
+            ...(results === undefined ? {} : { results }),
           }]),
       }),
       units: [{ unit: UNIT, skip: [] }],
@@ -6326,6 +6978,33 @@ describe("what a batch reads of what a whole run registered", () => {
     ).toEqual(new Map([[UNIT, new Set()]]));
   });
 
+  it("qualifies the names a mark holds by their files where the results are", async () => {
+    // The records of such a unit are qualified by file, so a name the mark
+    // left bare would read as one the unit never registered.
+    const tests = {
+      "runtime/bakery/a.browser.test.ts": ["renders"],
+      "runtime/bakery/b.browser.test.ts": ["renders"],
+    };
+    const mark = { kind: "browser", scope: "bakery", tests };
+    expect(
+      await registeredBy(mark, {
+        kind: "browser",
+        scope: "bakery",
+        qualifiedByFile: true,
+      }),
+    ).toEqual(
+      new Map([[
+        UNIT,
+        new Set([
+          "runtime/bakery/a.browser.test.ts::renders",
+          "runtime/bakery/b.browser.test.ts::renders",
+        ]),
+      ]]),
+    );
+    expect(await registeredBy(mark, { kind: "browser", scope: "bakery" }))
+      .toEqual(new Map([[UNIT, new Set(["renders"])]]));
+  });
+
   it("gives no unit a mark whose records would belong to none", async () => {
     expect(
       await registeredBy({
@@ -6334,6 +7013,93 @@ describe("what a batch reads of what a whole run registered", () => {
         tests: { "runtime/pantry/a.browser.test.ts": ["renders"] },
       }),
     ).toEqual(new Map());
+  });
+});
+
+describe("two files of one scope whose tests share a name", () => {
+  it("records, registers and skips each test under its own file", async () => {
+    // The purpose of qualifying names by file: two files of one scope may
+    // name a test alike and still be two identities, from the results the
+    // runner writes through the records and registrations the lane reads
+    // to the skip list it hands the runner back.
+    const dir = await Deno.makeTempDir({ prefix: "lane-qualified-" });
+    const [a, b] = ["tools/test/a.test.ts", "tools/test/b.test.ts"];
+    const real = fileSuite({
+      id: "tools",
+      needs: ["deno"],
+      parts: [{
+        packageDir: "tools",
+        flags: [],
+        records: { kind: "unit", scope: "tools", qualifiedByFile: true },
+        files: [a, b],
+      }],
+    });
+    const handed: Invocation[] = [];
+    const lines: (RegisteredLine | ResultLine)[] = [a, b].flatMap((file) => [
+      {
+        line: "registered" as const,
+        file,
+        names: [["parse"], ["parse", "empty"], ["parse", "slowly"]],
+      },
+      {
+        line: "result" as const,
+        file,
+        name: ["parse", "empty"],
+        outcome: file === a ? "pass" as const : "fail" as const,
+        durationMs: 1,
+      },
+    ]);
+    const batch = {
+      suite: {
+        ...real,
+        // The suite's own invocation, with a process standing in for
+        // `deno test` that writes what the two files would.
+        command: async (
+          units: readonly UnitRequest[],
+          context: CommandContext,
+        ) =>
+          (await real.command(units, context)).map((invocation) => {
+            handed.push(invocation);
+            return { ...invocation, command: writingResults(lines), cwd: dir };
+          }),
+      },
+      units: [
+        { unit: a, skip: [] },
+        { unit: b, skip: [`${b}::parse > slowly`] },
+      ],
+      runs: new Map([[a, 1], [b, 1]]),
+      projected: 0,
+    };
+    const log = console.log;
+    console.log = () => {};
+    try {
+      const [execution] = (await runBatch(
+        batch,
+        { root: dir } as LaneOptions,
+        dir,
+        undefined,
+        {},
+      )).executions;
+      expect(
+        execution!.records.map((record) => [record.test.n, record.outcome]),
+      ).toEqual(
+        expect.arrayContaining([
+          [`${a}::parse > empty`, "pass"],
+          [`${b}::parse > empty`, "fail"],
+        ]),
+      );
+      expect(execution!.registered.get(b)).toEqual(
+        new Set([`${b}::parse`, `${b}::parse > empty`, `${b}::parse > slowly`]),
+      );
+      expect(
+        parseSkipList(
+          await Deno.readTextFile(handed[0]!.env![SKIP_LIST_VARIABLE]!),
+        ),
+      ).toEqual({ [b]: ["parse > slowly"] });
+    } finally {
+      console.log = log;
+      await Deno.remove(dir, { recursive: true });
+    }
   });
 });
 
@@ -6727,7 +7493,7 @@ describe("what a lane does with the batches it was given", () => {
     const reporting = (id: string, needs: readonly string[]) =>
       suite({
         id,
-        needs,
+        needs: [...needs, TEST_PLATFORM.id],
         units: [`runtime/bakery/${id}.test.ts`],
         command: (_units, context) =>
           Promise.resolve([{
@@ -6801,6 +7567,67 @@ describe("what a lane does with the batches it was given", () => {
       console.log = log;
       restore();
       await Deno.remove(dir, { recursive: true }).catch(() => {});
+    }
+  });
+
+  it("names to each batch's commands the root of the working tree it tests", async () => {
+    // The test module names each test file relative to this root, which is
+    // the lane's and not that of the checkout the module was loaded from.
+    const dir = await Deno.makeTempDir({ prefix: "lane-root-" });
+    const root = `${dir}/tree`;
+    const restore = outsideJob();
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await runLane(
+        {
+          lane: 1,
+          of: 1,
+          full: false,
+          dryRun: false,
+          laneCount: false,
+          root,
+          at: "2026-09-01T00:00:00Z",
+        },
+        {
+          repository: {
+            ...BAKERY,
+            aliases: noAliasesFrom(root),
+            topology: () =>
+              Promise.resolve([suite({
+                id: "asked",
+                units: ["runtime/bakery/asked.test.ts"],
+                command: () =>
+                  Promise.resolve([{
+                    command: [
+                      Deno.execPath(),
+                      "eval",
+                      `Deno.writeTextFileSync(${
+                        JSON.stringify(`${dir}/seen`)
+                      }, Deno.env.get("CF_TEST_ROOT") ?? "");`,
+                    ],
+                    cwd: dir,
+                  }]),
+              })]),
+          },
+          manifest: () =>
+            Promise.resolve({
+              manifest: manifestOf([{
+                test: { k: "unit", s: "bakery", n: "asked > runs" },
+                suite: "asked",
+                unit: "runtime/bakery/asked.test.ts",
+              }]),
+              objectName: "manifest-fixture.json.gz",
+            }),
+          spool: () => undefined,
+        },
+      );
+      expect(await Deno.readTextFile(`${dir}/seen`)).toBe(root);
+      expect(root).not.toBe(REPOSITORY);
+    } finally {
+      console.log = log;
+      restore();
+      await Deno.remove(dir, { recursive: true });
     }
   });
 
@@ -7617,20 +8444,6 @@ describe("what a lane measures", () => {
     expect(coverage?.measuredMembers).toBeUndefined();
     expect(coverage?.coverageDir)
       .toBe(`/repo/coverage${COVERAGE_PROFILE_SUFFIX}/runner-unit`);
-    // A runner that writes reports of its own writes them where the
-    // lane's upload carries them to the repository-wide figure.
-    expect(coverage?.unscoredCoverageDir)
-      .toBe(`/repo/coverage/${UNSCORED_COVERAGE_DIR}/runner-unit`);
-  });
-
-  it("collects no unscored coverage for a pull request", () => {
-    // Only the full run publishes the figure it would feed.
-    const coverage = batchCoverage(
-      options,
-      "workspace-unit",
-      gated("runtime/bakery"),
-    );
-    expect(coverage?.unscoredCoverageDir).toBeUndefined();
   });
 
   it("puts coverage where the command line said", () => {
@@ -7666,7 +8479,11 @@ describe("what a lane measures", () => {
         sources: ["runtime/bakery"],
       }]),
     ];
-    const gate = { k: "gate", s: "bakery", n: "coverage-gate workspace-unit" };
+    const gate = {
+      k: "gate",
+      s: "bakery",
+      n: "coverage-gate workspace-unit/runtime/bakery",
+    };
     const manifest = manifestOf([
       {
         test: gate,
@@ -7799,6 +8616,124 @@ describe("what a lane measures", () => {
       expect(laid.lanes[0]!.projectedSeconds).toBe(30);
     });
   });
+
+  it("marks, in a partial lane, the report of every set whose gate its plan did not choose", async () => {
+    // The lane's one suite measures two members, its runner writes a
+    // profile for each, and the change reaches only the bakery, so the
+    // plan chooses only the bakery's gate and runs only that set whole.
+    const repo = await Deno.makeTempDir({ prefix: "lane-partial-" });
+    const work = await Deno.makeTempDir({ prefix: "lane-partial-out-" });
+    const git = (...args: string[]) =>
+      new Deno.Command("git", {
+        args: ["-c", "commit.gpgsign=false", ...args],
+        cwd: repo,
+        env: {
+          ...Deno.env.toObject(),
+          GIT_AUTHOR_NAME: "A",
+          GIT_AUTHOR_EMAIL: "a@example.com",
+          GIT_COMMITTER_NAME: "A",
+          GIT_COMMITTER_EMAIL: "a@example.com",
+        },
+        stdout: "null",
+        stderr: "null",
+      }).output();
+    const members = ["runtime/bakery", "runtime/oven"];
+    const measured = suite({
+      id: "workspace-unit",
+      units: members.map((member) => `${member}/one.test.ts`),
+      measured: members.map((member) => ({
+        member,
+        reachedBy: [`${member}/`],
+        units: [`${member}/one.test.ts`],
+      })),
+      command: async (_units, context) => {
+        for (const member of members) {
+          if (context.coverageDir === undefined) continue;
+          await Deno.mkdir(
+            `${context.coverageDir}/${coverageMemberDirectory(member)}`,
+            { recursive: true },
+          );
+        }
+        return [];
+      },
+    });
+    const suites = [
+      measured,
+      coverageGateSuite(
+        [measured],
+        members.map((name) => ({
+          name,
+          scope: basename(name),
+          sources: [name],
+        })),
+      ),
+    ];
+    // The oven's one test costs more than a lane holds, so its gate,
+    // which would run it, is chosen nowhere.
+    const manifest = manifestOf([
+      ...members.map((member) => ({
+        test: {
+          k: "gate",
+          s: basename(member),
+          n: "coverage-gate workspace-unit",
+        },
+        suite: "coverage-gate",
+        unit: `workspace-unit/${member}`,
+        cost: 0,
+        score: 0.9,
+      })),
+      ...members.map((member, i) => ({
+        test: { k: "unit", s: "bakery", n: member },
+        unit: `${member}/one.test.ts`,
+        cost: i === 0 ? 10 : TEST_DIALS.LANE_BUDGET_SECONDS * 10,
+      })),
+    ]);
+    const log = console.log;
+    console.log = () => {};
+    try {
+      await git("init", "-q");
+      await Deno.writeTextFile(`${repo}/kept.ts`, "a");
+      await git("add", ".");
+      await git("commit", "-q", "-m", "one");
+      await git("branch", "base");
+      await Deno.mkdir(`${repo}/runtime/bakery`, { recursive: true });
+      await Deno.writeTextFile(`${repo}/runtime/bakery/glaze.ts`, "b");
+      await git("add", ".");
+      await git("commit", "-q", "-m", "two");
+      const marked = async (partial: boolean) => {
+        const coverageDir = `${work}/${partial ? "partial" : "change"}`;
+        await runLane({
+          lane: 1,
+          of: 1,
+          full: false,
+          base: "base",
+          at: "2026-09-01T00:00:00.000Z",
+          ...(partial ? { partial } : {}),
+          dryRun: false,
+          laneCount: false,
+          root: repo,
+          coverageDir,
+        }, {
+          repository: {
+            ...BAKERY,
+            aliases: noAliasesFrom(repo),
+            topology: () => Promise.resolve(suites),
+          },
+          manifest: () => Promise.resolve({ manifest }),
+          spool: () => undefined,
+        });
+        return (await collectSetReports(coverageDir)).marked;
+      };
+      // The figures leave out the oven's set, and only a partial lane
+      // marks it.
+      expect([...await marked(true)]).toEqual(["workspace-unit/runtime__oven"]);
+      expect([...await marked(false)]).toEqual([]);
+    } finally {
+      console.log = log;
+      await Deno.remove(repo, { recursive: true });
+      await Deno.remove(work, { recursive: true });
+    }
+  });
 });
 
 describe("planOver()", () => {
@@ -7909,33 +8844,54 @@ describe("converting what a lane collected", () => {
     expect((await Deno.stat(at)).isFile).toBe(true);
   });
 
-  it("names each file of the checkout in an unscored report relative to it", async () => {
+  it("puts a runner's own report in the set's report, named relative to the checkout", async () => {
     // The jobs that read the reports run from the workspace, which is not
     // the directory the lane ran from, so a report naming a file by its
     // absolute path names a file they do not have.
 
     const root = await collected([]);
-    const at =
-      `${root}/coverage/${UNSCORED_COVERAGE_DIR}/runner-unit/coverage.lcov`;
-    await Deno.mkdir(dirname(at), { recursive: true });
+    const dir = `${root}/coverage${COVERAGE_PROFILE_SUFFIX}/pytest/tool`;
+    await Deno.mkdir(dir, { recursive: true });
+    await Deno.mkdir(`${root}/tool`);
+    await Deno.writeTextFile(`${root}/tool/a.py`, "a = 1\n");
+    await Deno.writeTextFile(`${root}/tool/b.py`, "b = 1\n");
     await Deno.writeTextFile(
-      at,
-      `SF:${root}/runtime/bakery/a.ts\nend_of_record\nSF:/elsewhere/b.ts\n`,
+      `${dir}/one.lcov`,
+      `SF:${root}/tool/a.py\nDA:1,1\nend_of_record\n`,
     );
-    await relativizeUnscoredCoverage({ ...options(root) });
-    expect(await Deno.readTextFile(at)).toBe(
-      "SF:runtime/bakery/a.ts\nend_of_record\nSF:/elsewhere/b.ts\n",
+    await Deno.writeTextFile(
+      `${dir}/two.lcov`,
+      "SF:tool/b.py\nDA:1,0\nend_of_record\n",
+    );
+    const converted = await convertCoverage(
+      options(root),
+      BAKERY.coverage.sources.tracks,
+    );
+    expect(converted).toEqual({ ok: true, reports: ["pytest/tool"] });
+    expect(
+      await Deno.readTextFile(
+        `${root}/coverage/${COVERAGE_REPORT_DIR}/pytest/tool/` +
+          COVERAGE_REPORT_FILE,
+      ),
+    ).toBe(
+      "SF:tool/a.py\nDA:1,1\nend_of_record\n" +
+        "SF:tool/b.py\nDA:1,0\nend_of_record\n",
     );
   });
 
-  it("throws where an unscored report cannot be read, and returns where there are none", async () => {
+  it("throws where a runner's report names a file the checkout does not hold", async () => {
+    // A report naming such a file would charge or credit a file no reader
+    // of the set's report can find.
     const root = await collected([]);
-    await relativizeUnscoredCoverage({ ...options(root) });
-    const at = `${root}/coverage/${UNSCORED_COVERAGE_DIR}`;
-    await Deno.mkdir(at, { recursive: true });
-    await Deno.symlink(`${at}/loop.lcov`, `${at}/loop.lcov`);
-    await expect(relativizeUnscoredCoverage({ ...options(root) })).rejects
-      .toThrow(Deno.errors.FilesystemLoop);
+    const dir = `${root}/coverage${COVERAGE_PROFILE_SUFFIX}/pytest/tool`;
+    await Deno.mkdir(dir, { recursive: true });
+    await Deno.writeTextFile(
+      `${dir}/one.lcov`,
+      "SF:/elsewhere/b.py\nDA:1,0\nend_of_record\n",
+    );
+    await expect(
+      convertCoverage(options(root), BAKERY.coverage.sources.tracks),
+    ).rejects.toThrow("names /elsewhere/b.py, which is not a file");
   });
 
   it("converts a directory no measured set names", async () => {
@@ -7952,7 +8908,7 @@ describe("converting what a lane collected", () => {
 
   it("takes the directory its coverage goes under from the command line", () => {
     const options = parseLaneArgs(
-      ["--coverage-dir", "/somewhere/coverage"],
+      ["--platform", "kiln", "--coverage-dir", "/somewhere/coverage"],
       "/repo",
     );
     expect(options?.coverageDir).toBe("/somewhere/coverage");
@@ -8074,6 +9030,35 @@ describe("converting what a lane collected", () => {
       expect(
         (await Array.fromAsync(Deno.readDir(dir))).map((entry) => entry.name),
       ).toEqual([COVERAGE_FAILURE_MARKER]);
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
+  });
+
+  it("marks a set a partial lane ran in part, and no other", async () => {
+    // A partial lane ran whole only the sets whose gates its plan chose,
+    // so what it measured of any other set is no baseline.
+    const root = await Deno.makeTempDir({ prefix: "lane-coverage-" });
+    try {
+      const marked = await markMeasuredFailures(
+        options(root),
+        [
+          measuring("workspace-unit", "runtime/bakery", ["one.test.ts"]),
+          measuring("runner-unit", "runtime/runner", ["two.test.ts"]),
+        ],
+        new Set(),
+        new Set(["workspace-unit/runtime__bakery"]),
+      );
+      expect(marked).toEqual(["workspace-unit/runtime/bakery"]);
+      const sets = `${root}/coverage/${COVERAGE_REPORT_DIR}`;
+      expect(
+        await Deno.readTextFile(
+          `${sets}/workspace-unit/runtime__bakery/${COVERAGE_FAILURE_MARKER}`,
+        ),
+      ).toBe("(ran in part)\n");
+      await expect(
+        Deno.stat(`${sets}/runner-unit/runtime__runner`),
+      ).rejects.toThrow();
     } finally {
       await Deno.remove(root, { recursive: true });
     }
@@ -8297,8 +9282,12 @@ describe("what a lane hands the children it spawns", () => {
           ...BAKERY,
           topology: () =>
             Promise.resolve([
-              reporting("repo-gates", ["deno", "github-api"], at),
-              reporting("workspace-unit", ["deno"], at),
+              reporting(
+                "repo-gates",
+                ["deno", "github-api", TEST_PLATFORM.id],
+                at,
+              ),
+              reporting("workspace-unit", ["deno", TEST_PLATFORM.id], at),
             ]),
         },
         manifest: () =>
@@ -8327,6 +9316,114 @@ describe("what a lane hands the children it spawns", () => {
     // The lane itself holds nothing for a child to inherit, which is
     // what leaves the declaration as the only way one gets a token.
     expect(heldAfter).toEqual([undefined, undefined]);
+  });
+
+  describe("the signals a child sees", () => {
+    /**
+     * A script that has a shell send itself SIGINT, and another SIGTERM,
+     * and writes into the file it is given each signal's name beside that
+     * shell's status: 130 and 143 where the signal ended it, which is the
+     * default, and 0 where the shell outlived it.
+     */
+    const PROBE = `for signal in INT TERM; do
+  sh -c 'kill -'"$signal"' $$'
+  echo "$signal $?"
+done > "$1"
+`;
+
+    /**
+     * Runs `command` from the root of this checkout, in a shell started
+     * ignoring SIGINT and SIGTERM, recording into no spool.
+     */
+    function ignoring(command: string[]) {
+      return new Deno.Command("sh", {
+        args: ["-c", 'trap "" INT TERM; exec "$@"', "sh", ...command],
+        cwd: REPOSITORY,
+        env: { CF_TEST_RECORDS_DIR: "", CF_TEST_SKIP_LIST: "" },
+        stdout: "piped",
+        stderr: "piped",
+      }).output();
+    }
+
+    it("leaves both at their defaults in a child of a lane started ignoring them", async () => {
+      // A job's shell can hand a step's process either signal ignored, and
+      // a test process that inherited that would outlive the stop a job
+      // sends it at its bound. The lane listens for both before it starts
+      // anything, its planning's `git` included, and a signal a process
+      // handles is at its default in the processes it starts.
+      const dir = await Deno.makeTempDir({ prefix: "lane-signals-" });
+      try {
+        await Deno.writeTextFile(`${dir}/probe.sh`, PROBE);
+        const program = `
+          import { main } from ${
+          JSON.stringify(import.meta.resolve("./ci-lane.ts"))
+        };
+          import { TEST_PLATFORM, testRepository } from ${
+          JSON.stringify(import.meta.resolve("./test-selection/testing.ts"))
+        };
+          Deno.exitCode = await main(
+            ["--lane", "1", "--of", "1", "--full", "--described", "--at",
+              "2026-09-01T00:00:00Z", "--coverage-dir",
+              ${JSON.stringify(`${dir}/coverage`)}],
+            {
+              repository: testRepository({
+                topology: () => Promise.resolve([{
+                  id: "probe",
+                  recordSurfaces: [{ kind: "unit", scope: "probe" }],
+                  needs: [TEST_PLATFORM.id],
+                  units: ["probe.sh"],
+                  unavailable: [],
+                  whole: [],
+                  locate: () => undefined,
+                  command: () => Promise.resolve([{
+                    command: ["sh", "probe.sh", "lane.out"],
+                    cwd: ${JSON.stringify(dir)},
+                  }]),
+                }]),
+              }),
+              root: ${JSON.stringify(dir)},
+              manifest: () => Promise.resolve({ absent: "held out here" }),
+              pinSeed: () => {},
+              spool: () => undefined,
+            },
+          );`;
+        // A copy of the lock file, so that nothing the program resolves
+        // writes into this checkout's.
+        await Deno.copyFile(`${REPOSITORY}/deno.lock`, `${dir}/deno.lock`);
+        const lane = await ignoring([
+          Deno.execPath(),
+          "eval",
+          `--lock=${dir}/deno.lock`,
+          program,
+        ]);
+        const said = new TextDecoder().decode(lane.stderr) +
+          new TextDecoder().decode(lane.stdout);
+        expect(
+          await Deno.readTextFile(`${dir}/lane.out`).catch(() => said),
+        ).toBe("INT 130\nTERM 143\n");
+        // On Linux the described line says what the shell handed the lane:
+        // both ignored, which are bits 2 and 15 of the mask.
+        if (Deno.build.os === "linux") {
+          const ignored = said.match(/SigIgn:([0-9a-f]+)/)?.[1];
+          expect(BigInt(`0x${ignored}`) & 0x4002n, said).toBe(0x4002n);
+          expect(said).toMatch(/SigBlk:[0-9a-f]+/);
+        }
+
+        // Started the same way without the lane between, the probe inherits
+        // both ignored, so the lane is what made the difference.
+        const bare = await ignoring([
+          "sh",
+          `${dir}/probe.sh`,
+          `${dir}/bare.out`,
+        ]);
+        expect(bare.code).toBe(0);
+        expect(await Deno.readTextFile(`${dir}/bare.out`)).toBe(
+          "INT 0\nTERM 0\n",
+        );
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
   });
 });
 

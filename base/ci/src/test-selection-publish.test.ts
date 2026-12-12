@@ -892,7 +892,11 @@ describe("publish()", () => {
         units: [UNIT],
       }],
     };
-    const gate = { k: "gate", s: "memory", n: "coverage-gate workspace-unit" };
+    const gate = {
+      k: "gate",
+      s: "memory",
+      n: "coverage-gate workspace-unit/runtime/memory",
+    };
     const objects = seed();
     objects[CI(DAY, "3")] = buildObjectBody(
       ciContext("report-c2-gate", "c2", "2026-08-20T02:00:00.000Z"),
@@ -1254,6 +1258,78 @@ describe("publish()", () => {
     const manifest = await publishedManifest(created);
     expect(manifest.calibration.setupCost).toEqual({});
     expect(manifest.calibration.suites).toEqual({});
+  });
+
+  it("builds a manifest from test records alone, charging lanes by the dials", async () => {
+    // Every lane reads the manifest, so a store holding test records and
+    // no lane measurement still yields one: its entries cost what the
+    // tests' passing runs took, and a lane is charged only the prologue
+    // the dials set. The prologue is set apart from `TEST_DIALS` so that
+    // a constant would not pass for the dial.
+
+    const dials = { ...TEST_DIALS, LANE_PROLOGUE_SECONDS: 31 };
+    const record = (
+      name: string,
+      outcome: TestRecord["outcome"],
+      durationMs: number,
+    ): TestRecord => ({
+      line: "record",
+      test: { k: "unit", s: "memory", n: name },
+      outcome,
+      durationMs,
+    });
+    const objects = {
+      [CI(DAY, "1")]: buildObjectBody(
+        ciContext("report-c1", "c1", "2026-08-20T01:00:00.000Z"),
+        [record("space > writes", "fail", 9_000)],
+      ),
+      [CI(DAY, "2")]: buildObjectBody(
+        ciContext("report-c2", "c2", "2026-08-20T02:00:00.000Z"),
+        [
+          record("space > writes", "pass", 1_200),
+          record("space > reads", "pass", 300),
+        ],
+      ),
+    };
+    const published = async (from: Record<string, string>) => {
+      const { store, created } = fakeStore(from);
+      expect(
+        await publish(["--bootstrap", "--days", "1"], {
+          store,
+          now: NOW,
+          repository: { ...BAKERY, dials },
+          previousManifest: noPrevious,
+        }),
+      ).toBe(0);
+      return await publishedManifest(created);
+    };
+    // To the millisecond, since a cost is the top of the duration bucket
+    // its passing runs fell in, a little over what they took.
+    const costs = (manifest: Awaited<ReturnType<typeof published>>) =>
+      manifest.entries.map((entry) => [
+        entry.test.n,
+        Math.round(entry.cost * 1000) / 1000,
+      ]).sort();
+    const fallback = {
+      setupCost: {},
+      suites: {},
+      suitesWithCoverage: {},
+      prologue: 31,
+    };
+
+    const unmeasured = await published(objects);
+    expect(costs(unmeasured)).toEqual([
+      ["space > reads", 0.304],
+      ["space > writes", 1.218],
+    ]);
+    expect(unmeasured.calibration).toEqual(fallback);
+
+    const measured = await published({
+      ...objects,
+      [CI(DAY, "3")]: laneObject("c3", "2026-08-20T03:00:00.000Z"),
+    });
+    expect(costs(measured)).toEqual(costs(unmeasured));
+    expect(measured.calibration).not.toEqual(fallback);
   });
 
   it("leaves out an identity no suite claims, and says how many", async () => {
@@ -2333,6 +2409,7 @@ describe("publish() over a day that has been compacted", () => {
       new AliasResolver([]),
       "2026-08-20",
       TEST_DIALS,
+      "main",
     );
     await whole.addUnordered(
       ReadableStream.from(
@@ -2443,6 +2520,7 @@ describe("publish() over a day that has been compacted", () => {
         new AliasResolver([]),
         "2026-08-20",
         TEST_DIALS,
+        "main",
       );
       await whole.addUnordered(
         ReadableStream.from(
@@ -2705,7 +2783,7 @@ describe("publish() over an aggregate holding a test renamed in its file", () =>
     expect(after.states[RENAMED]!.flakesByDay).toEqual({ "2026-08-19": 10 });
   });
 
-  it("says how many tests main has stopped recording", async () => {
+  it("says how many tests the default branch has stopped recording", async () => {
     const { store } = fakeStore(today());
     const said = await saying(() =>
       publish(["--days", "1"], {
@@ -2718,7 +2796,9 @@ describe("publish() over an aggregate holding a test renamed in its file", () =>
         previousManifest: noPrevious,
       })
     );
-    expect(said).toContain("main has stopped recording 1 identities");
+    expect(said).toContain(
+      "the default branch has stopped recording 1 identities",
+    );
     expect(said).toContain("unit:memory 1");
   });
 
@@ -2738,7 +2818,9 @@ describe("publish() over an aggregate holding a test renamed in its file", () =>
       })
     );
     expect(said).toContain("1 identities have left the tree");
-    expect(said).not.toMatch(/main has stopped recording \d+ identities/);
+    expect(said).not.toMatch(
+      /the default branch has stopped recording \d+ identities/,
+    );
     const written = [...created.keys()].find((name) =>
       name.includes("/state/")
     )!;

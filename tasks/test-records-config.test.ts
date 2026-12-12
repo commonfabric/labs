@@ -5,22 +5,17 @@ import {
   ALIAS_DIRECTORY,
   CI_WORKFLOW,
   DATASET_PREFIXES,
+  LABS_KEY_BROKER,
   LABS_STORE,
-  parsePersonalKeyFile,
   REPO,
   REPORTING_REPOSITORIES,
 } from "./test-records-config.ts";
+import { LABS } from "./ci-repository.ts";
 import { ALIAS_FILE_SUFFIX } from "@commonfabric/test-support/records";
 import { describe, it } from "@commonfabric/test-support/test";
 
 /** The root of this checkout. */
 const ROOT = fromFileUrl(new URL("..", import.meta.url));
-
-const KEY = {
-  client_email: "test-records-gh-octocat@proj.iam.gserviceaccount.com",
-  private_key: "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n",
-  token_uri: "https://oauth2.googleapis.com/token",
-};
 
 describe("test-records-config", () => {
   describe("REPO", () => {
@@ -69,54 +64,39 @@ describe("test-records-config", () => {
     });
   });
 
+  describe("LABS_KEY_BROKER", () => {
+    it("names a minting workflow of this checkout's", async () => {
+      // The key tool dispatches it with a recipient and collects the
+      // delivery it seals to that recipient.
+      expect(LABS_KEY_BROKER.repository).toBe(REPO);
+      const text = await Deno.readTextFile(
+        join(ROOT, ".github/workflows", LABS_KEY_BROKER.mintWorkflow),
+      );
+      expect(text).toContain("workflow_dispatch");
+      expect(text).toContain("test-records-key-${{");
+    });
+
+    it("dispatches the minting workflow at this repository's default branch", () => {
+      expect(LABS_KEY_BROKER.ref).toBe(LABS.defaultBranch);
+    });
+
+    it("names the task that runs the key tool through the dispatcher", async () => {
+      // The tool's messages repeat the command, so a person can type it.
+      const task = LABS_KEY_BROKER.command.match(/^deno task (\S+)$/)?.[1];
+      expect(task).toBeDefined();
+      const tasks = (await Deno.readTextFile(join(ROOT, "deno.jsonc")))
+        .split("\n").filter((line) => line.includes(`"${task}":`));
+      expect(tasks.length).toBe(1);
+      expect(tasks[0]).toMatch(/\.\/tasks\/ci\.ts test-records-key"/);
+    });
+  });
+
   describe("CI_WORKFLOW", () => {
     it("names a workflow this checkout holds that runs the lanes", async () => {
       const text = await Deno.readTextFile(
         join(ROOT, ".github/workflows", CI_WORKFLOW),
       );
       expect(text).toContain("tasks/ci.ts lane");
-    });
-  });
-
-  describe("parsePersonalKeyFile()", () => {
-    it("returns the key with the username field it carries", () => {
-      const parsed = parsePersonalKeyFile(
-        JSON.stringify({ ...KEY, cf_username: "long-name-with-hash" }),
-      );
-      expect(parsed?.cf_username).toBe("long-name-with-hash");
-    });
-
-    it("returns the username parsed from the account email otherwise", () => {
-      expect(parsePersonalKeyFile(JSON.stringify(KEY))?.cf_username).toBe(
-        "octocat",
-      );
-    });
-
-    it("returns undefined for a key with no derivable username", () => {
-      const parsed = parsePersonalKeyFile(
-        JSON.stringify({ ...KEY, client_email: "other@proj.example" }),
-      );
-      expect(parsed).toBeUndefined();
-    });
-
-    it("returns undefined for malformed JSON", () => {
-      expect(parsePersonalKeyFile("{nope")).toBeUndefined();
-    });
-
-    it("returns undefined for JSON that is not an object", () => {
-      expect(parsePersonalKeyFile('"octocat"')).toBeUndefined();
-      expect(parsePersonalKeyFile("null")).toBeUndefined();
-    });
-
-    it("returns undefined for any token endpoint but Google's", () => {
-      expect(parsePersonalKeyFile(JSON.stringify({
-        ...KEY,
-        token_uri: "http://oauth2.googleapis.com/token",
-      }))).toBeUndefined();
-      expect(parsePersonalKeyFile(JSON.stringify({
-        ...KEY,
-        token_uri: "https://oauth2.example/token",
-      }))).toBeUndefined();
     });
   });
 });

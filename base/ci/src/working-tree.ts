@@ -11,13 +11,16 @@ import {
 } from "@commonfabric/test-support/records";
 import type { RecordsRepository } from "./record-store.ts";
 
-/** The root of the working tree the current directory lies in, or throws. */
+/**
+ * The root of the working tree the current directory lies in, with every
+ * symbolic link resolved, as `CF_TEST_ROOT` names it, or throws.
+ */
 export function workingTreeRoot(): string {
   const root = repositoryRoot();
   if (root === undefined) {
     throw new Error(`\`${Deno.cwd()}\` is inside no working tree`);
   }
-  return root;
+  return Deno.realPathSync(root);
 }
 
 /**

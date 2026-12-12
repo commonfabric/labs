@@ -1,0 +1,71 @@
+name: Compact a repository's test records
+description: >-
+  The steps of a repository's test-records compactor: take the store's
+  credential from the repository's Workload Identity Federation provider,
+  and roll each closed day of raw records up into a handful of shards.
+  Deno must be on the path, and the job must be granted `id-token: write`.
+  `base/ci/README.md` says what it may run from.
+
+inputs:
+  dispatcher:
+    description: >-
+      The repository's dispatcher script, relative to the working directory,
+      whose `records-compact` tool runs the compactor with the repository's
+      records value (`tasks/ci.ts` in labs).
+    required: true
+  days:
+    description: How far back to look, in days; the compactor's default where empty.
+    required: false
+    default: ""
+  project-id:
+    description: The Google Cloud project the provider belongs to.
+    required: true
+  workload-identity-provider:
+    description: The provider the compactor's identity is federated through.
+    required: true
+  service-account:
+    description: The service account that may create rollup shards.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    # Pinned to an immutable commit, so a moved tag cannot alter the one
+    # privileged write path.
+    - name: 🔑 Authenticate to Google Cloud
+      id: auth
+      uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+      with:
+        project_id: ${{ inputs.project-id }}
+        workload_identity_provider: ${{ inputs.workload-identity-provider }}
+        service_account: ${{ inputs.service-account }}
+        token_format: access_token
+        create_credentials_file: false
+
+    # The window reaches the shell through the environment rather than
+    # through expansion into the script. An expansion is substituted
+    # before the shell parses the line, so a crafted value would run as
+    # part of this step, which is the step holding the access token. The
+    # window is quoted, then checked against the one shape it may take
+    # before it becomes an argument.
+    - name: 📊 Compact closed days
+      shell: bash
+      env:
+        DISPATCHER: ${{ inputs.dispatcher }}
+        TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
+        COMPACT_DAYS: ${{ inputs.days }}
+      run: |
+        set -euo pipefail
+        args=()
+        if [ -n "${COMPACT_DAYS}" ]; then
+          case "${COMPACT_DAYS}" in
+            ''|*[!0-9]*)
+              echo "days must be a whole number of days" >&2
+              exit 1
+              ;;
+          esac
+          args+=(--days "${COMPACT_DAYS}")
+        fi
+        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env \
+          --allow-net=storage.googleapis.com \
+          "$DISPATCHER" records-compact "${args[@]}"

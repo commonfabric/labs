@@ -175,17 +175,20 @@ export interface RunContext {
 
 /**
  * Whether a report ran code the default branch carries: a run of the head
- * of `main` that the fork flag does not mark. A push, a scheduled run, a
- * run dispatched by hand and a run another workflow's run started each
- * check out the head of the branch they name, where a pull request's run
- * checks out a merge commit no branch carries. The flag also marks a
- * run the relay could not place, so neither kind is a run of the default
- * branch.
+ * of `defaultBranch`, the default branch of the repository the report is
+ * of, that the fork flag does not mark. A push, a scheduled run, a run
+ * dispatched by hand and a run another workflow's run started each check
+ * out the head of the branch they name, where a pull request's run checks
+ * out a merge commit no branch carries. The flag also marks a run the
+ * relay could not place, so neither kind is a run of the default branch.
  */
-export function isMainRun(context: RunContext): boolean {
+export function isMainRun(
+  context: RunContext,
+  defaultBranch: string,
+): boolean {
   return ["push", "schedule", "workflow_dispatch", "workflow_run"].includes(
     context.ci?.event ?? "",
-  ) && context.branch === "main" && context.ci?.fork !== true;
+  ) && context.branch === defaultBranch && context.ci?.fork !== true;
 }
 
 const OUTCOMES = new Set(["pass", "fail", "skip"]);

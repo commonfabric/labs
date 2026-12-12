@@ -197,6 +197,29 @@ export interface Plan {
   gates: Selection[];
 }
 
+/** What every platform's plan of one run holds, together. */
+export type JoinedPlan = Pick<
+  Plan,
+  | "lanes"
+  | "gates"
+  | "withheld"
+  | "nonGating"
+  | "unschedulable"
+  | "heldWithUnit"
+>;
+
+/** The plans of a run's platforms, as one: each list they hold, joined. */
+export function joinPlans(plans: readonly Plan[]): JoinedPlan {
+  return {
+    lanes: plans.flatMap((plan) => plan.lanes),
+    gates: plans.flatMap((plan) => plan.gates),
+    withheld: plans.flatMap((plan) => plan.withheld),
+    nonGating: plans.flatMap((plan) => plan.nonGating),
+    unschedulable: plans.flatMap((plan) => plan.unschedulable),
+    heldWithUnit: plans.flatMap((plan) => plan.heldWithUnit),
+  };
+}
+
 /**
  * A gate a plan may choose: a verdict reached over every identity of the
  * units it judges, once the lanes have run them.

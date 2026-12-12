@@ -1,0 +1,35 @@
+{
+  "records": [
+    {
+      "line": "record",
+      "test": {
+        "k": "unit",
+        "s": "tools",
+        "n": "tests/tools/test_broken.py"
+      },
+      "outcome": "fail",
+      "durationMs": 0,
+      "file": "tests/tools/test_broken.py"
+    },
+    {
+      "line": "record",
+      "test": {
+        "k": "unit",
+        "s": "tools",
+        "n": "tests/tools/test_parse.py::test_empty"
+      },
+      "outcome": "pass",
+      "durationMs": 4,
+      "file": "tests/tools/test_parse.py"
+    }
+  ],
+  "listed": [],
+  "failures": {
+    "tests/tools/test_broken.py": "ModuleNotFoundError: No module named 'missing'"
+  },
+  "registered": {
+    "tests/tools/test_parse.py": [
+      "tests/tools/test_parse.py::test_empty"
+    ]
+  }
+}

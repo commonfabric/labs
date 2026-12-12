@@ -75,18 +75,24 @@ and leans on everything shared.
    tooling — never derived from git remotes, which clones and forks get
    wrong. See `tasks/test-records-config.ts` here for the shape.
 4. **A relay workflow.** A `workflow_run` follower on the workflows that
-   run tests, holding `id-token: write`, authenticating against the
-   repository's own provider, downloading every `test-records-*` artifact
-   of the triggering run, and shipping one object per artifact with
-   deterministic names. Copy `.github/workflows/test-records-relay.yml`,
-   and an entry point like the `records-relay` tool of `tasks/ci.ts`,
+   run tests, in two jobs: one holding no credential that decides whether
+   the run ships, with the `test-records-relay-decide` composite action, and
+   one holding `id-token: write`, run only where the first said yes, that
+   authenticates against the repository's own provider, downloads every
+   `test-records-*` artifact of the triggering run, and ships one object per
+   artifact with deterministic names, with the `test-records-relay`
+   composite action. Copy `.github/workflows/test-records-relay.yml`, which
+   uses both actions from the checkout of the default branch, and an entry
+   point like the `records-relay` tool of `tasks/ci.ts`,
    which hands `main` from `@commonfabric/ci/records-relay` the
    repository's `RecordsRepository` value: its name, store, and alias
    directory, the part of its `Repository` the relay reads. The tool holds
    the store's write credentials, so it loads that subset alone and nothing
    of the repository's topology. The only repository-specific parts are
    that value and the watched workflow names. The relay, publisher, and
-   compactor hold write access to the store, so run them only on runners
+   compactor hold write access to the store, so run their composite actions
+   (`test-selection-publish`, `test-records-compact`) only from the checkout
+   of the default branch, as `base/ci/README.md` states, and only on runners
    that take one job each and are then discarded: GitHub's hosted runners,
    or a self-hosted fleet built that way.
 5. **An identity table.** For each test surface: its kind, its scope, what
@@ -98,16 +104,20 @@ and leans on everything shared.
 6. **Producers.** Three classes cover every surface:
    - Deno test files: register every test through
      `@commonfabric/test-support/test`, which writes how each test went
-     into the spool `CF_TEST_RECORDS_DIR` names. The runner that starts
-     the tests reads those lines back with `readResults`, giving the kind
-     and scope, and gets one record per test. A group (a `describe`, or a
-     test that runs steps) becomes a record only when it failed on its own
+     into the spool `CF_TEST_RECORDS_DIR` names, each test file named
+     relative to the working tree `CF_TEST_ROOT` names. The lane sets both
+     for every command a suite hands it. The runner that starts the tests
+     reads those lines back with `readResults`, placing each file's under a
+     kind and scope, and gets one record per test. A group (a `describe`, or
+     a test that runs steps) becomes a record only when it failed on its own
      account, as the record spec's "CI movement" section describes.
    - Harnesses with per-result callbacks: append through the library's
      `FragmentWriter`, gated on `CF_TEST_RECORDS_DIR`.
-   - Command-level checks: wrap with a `run-recorded`-style task that
-     spools one record from the exit code.
-   Each job points `CF_TEST_RECORDS_DIR` at a workspace spool and ends
+   - Command-level checks: declare them as the checks of a suite
+     `commandSuite()` (`@commonfabric/ci/suite`) builds, and the lane
+     records each from its command's exit status.
+   Each job points `CF_TEST_RECORDS_DIR` at a workspace spool, naming
+   the workspace's real path as `CF_TEST_ROOT` in the same step, and ends
    with the credential-free gather-and-upload step, `if: always()`. Set the
    step's `variant` input only for a stable non-default configuration whose
    history must remain separate.
@@ -122,10 +132,26 @@ and leans on everything shared.
    surface](test-records.md#covering-a-new-test-surface)). An adopting
    repository without such a topology uses the ship step's own inputs.
 7. **Local ownership.** The task entry points that people actually run
-   stamp a spool when `CF_TEST_RECORDS_KEY_FILE` is present, ship it at
-   the end, and sweep the spool root for orphans; see
-   `tasks/test-records.ts` here for the exact lifecycle, including why
-   the exit call must come after the shipping step.
+   stamp a spool when the personal key the lookup picks exists (the file
+   `CF_TEST_RECORDS_KEY_FILE` names; with it unset, the one the key tool
+   installs; with it empty, none), ship it at the end, and sweep the spool
+   root for orphans. `./records-local` of `@commonfabric/ci` is that
+   lifecycle, handed the repository's `RecordsRepository`, its
+   `topology()`, and the `KeyNames` its key broker names, with which shipping records the results files a spool
+   holds as a lane running each test file would. A TypeScript entry point
+   calls `startRunRecording()` and `finishRunRecording()`
+   around its run, as `tasks/run-recorded.ts` here does, and any other
+   wraps its command in the module's `main()`: the repository adds a
+   `records-local` tool to its own dispatcher that calls
+   `main(args, { repository })` with its `LocalRepository`, as cfs does, and
+   wraps a command as `<dispatcher> records-local -- <command...>`, which runs
+   it in the dispatcher's working directory. Shipping comes before the process
+   exits, since nothing ships a spool whose owner exited first but a
+   later sweep. `./records-key` is the key tool, handed a `KeyBroker` naming labs'
+   minting workflow, the branch it runs from, and the command the
+   repository's people type to run the tool (`LABS_KEY_BROKER` in
+   `tasks/test-records-config.ts` here), so the key tool works from the
+   checkout of every reporting repository and mints the same key in each.
 
 ## The rules that are not optional
 

@@ -1,0 +1,5 @@
+{"line": "registered", "file": "base/bakery/test/oven.test.ts", "names": [["oven"], ["oven", "heats"], ["oven", "cools"], ["oven", "bakes"]]}
+{"line": "result", "file": "base/bakery/test/oven.test.ts", "name": ["oven", "heats"], "outcome": "pass", "durationMs": 12}
+{"line": "result", "file": "base/bakery/test/oven.test.ts", "name": ["oven", "cools"], "outcome": "fail", "durationMs": 3, "failure": "Error: still warm"}
+{"line": "result", "file": "base/bakery/test/oven.test.ts", "name": ["oven", "bakes"], "outcome": "skip", "durationMs": 0, "listed": true}
+{"line": "result", "file": "base/bakery/test/oven.test.ts", "name": ["oven"], "outcome": "pass", "durationMs": 20, "container": true}

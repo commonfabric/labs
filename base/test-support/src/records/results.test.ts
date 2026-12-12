@@ -9,6 +9,7 @@ import {
   type RegisteredLine,
   type ResultLine,
   ResultsWriter,
+  unqualifiedName,
 } from "./results.ts";
 
 const FILE = "base/bakery/test/oven.test.ts";
@@ -49,6 +50,7 @@ describe("results", () => {
       };
       const failed = result(["oven", "heats"], "fail", 3, {
         failure: "Error: cold",
+        variant: "hot",
       });
       expect(parseResultsLine(JSON.stringify(registered))).toEqual(registered);
       expect(parseResultsLine(JSON.stringify(failed))).toEqual(failed);
@@ -70,6 +72,8 @@ describe("results", () => {
           JSON.stringify({ ...result(["a"], "pass", 1), durationMs: -1 }),
           JSON.stringify({ ...result(["a"], "pass", 1), container: false }),
           JSON.stringify({ ...result(["a"], "pass", 1), failure: 3 }),
+          JSON.stringify({ ...result(["a"], "pass", 1), variant: "" }),
+          JSON.stringify({ ...result(["a"], "pass", 1), variant: 1 }),
           JSON.stringify({ line: "registered", file: FILE, names: [[]] }),
           JSON.stringify({ line: "registered", file: FILE, names: "a" }),
         ]
@@ -87,8 +91,7 @@ describe("results", () => {
       ]);
       try {
         const { records } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         expect(records).toEqual([
           {
@@ -111,6 +114,45 @@ describe("results", () => {
       }
     });
 
+    it("records each file's tests where it is placed in the variant they ran in, and leaves out those placed nowhere", async () => {
+      const dir = await spoolOf([
+        result(["oven", "heats"], "pass", 4),
+        result(["oven", "bakes"], "pass", 5, { variant: "hot" }),
+        result(["oven", "cools"], "pass", 6, { variant: "hot" }),
+        result(["oven"], "fail", 9, { container: true, variant: "cold" }),
+        { ...result(["toaster"], "pass", 1), file: "base/bakery/toast.ts" },
+      ]);
+      try {
+        const asked: [string, string | undefined][] = [];
+        const { records, hooks } = await readResults(dir, {
+          place: (file, variant) => {
+            asked.push([file, variant]);
+            if (variant === "cold") return undefined;
+            return Promise.resolve(
+              variant === undefined
+                ? { kind: "unit", scope: file === FILE ? "bakery" : "toast" }
+                : { kind: "unit", scope: "bakery-hot", variant },
+            );
+          },
+        });
+        expect(asked).toEqual([
+          [FILE, undefined],
+          [FILE, "hot"],
+          [FILE, "cold"],
+          ["base/bakery/toast.ts", undefined],
+        ]);
+        expect(records.map(({ test }) => test)).toEqual([
+          { k: "unit", s: "bakery", n: "oven > heats" },
+          { k: "unit", s: "bakery-hot", n: "oven > bakes", v: "hot" },
+          { k: "unit", s: "bakery-hot", n: "oven > cools", v: "hot" },
+          { k: "unit", s: "toast", n: "toaster" },
+        ]);
+        expect(hooks).toEqual([]);
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
+
     it("records a group that failed on its own, with the time outside what it holds", async () => {
       const dir = await spoolOf([
         result(["oven", "heats"], "pass", 4),
@@ -120,8 +162,7 @@ describe("results", () => {
       ]);
       try {
         const { records, failures } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         expect(records.map((record) => [record.test.n, record.durationMs]))
           .toEqual([["oven > heats", 4], ["oven", 6], ["pantry > stocks", 2]]);
@@ -142,8 +183,7 @@ describe("results", () => {
       ]);
       try {
         const { records } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
           known: (test, file) => test.n === "oven" && file === FILE,
         });
         expect(records.map((record) => record.test.n)).toEqual([
@@ -165,8 +205,7 @@ describe("results", () => {
       ]);
       try {
         const { hooks } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         // 20 less the 3 and 4 the two tests hold: the inner group's 2 is
         // hook time as well.
@@ -191,8 +230,7 @@ describe("results", () => {
         );
         await Deno.writeTextFile(join(dir, "fragment-01.ndjson"), "ignored\n");
         const { records, warnings } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         expect(records.map((record) => record.test.n)).toEqual(["oven"]);
         expect(warnings).toEqual([
@@ -213,8 +251,7 @@ describe("results", () => {
       ]);
       try {
         const { records, hooks, warnings } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         // A passing group is no record, and its time is its hooks'.
         expect(records).toEqual([]);
@@ -239,8 +276,7 @@ describe("results", () => {
       });
       try {
         const { hooks } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         expect(hooks.map((record) => record.durationMs)).toEqual([6, 2]);
       } finally {
@@ -255,8 +291,7 @@ describe("results", () => {
       ]);
       try {
         const { records, warnings } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         expect(records.map((record) => record.outcome)).toEqual(["pass"]);
         expect(warnings).toEqual([
@@ -274,8 +309,7 @@ describe("results", () => {
       });
       try {
         const { records } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
           ignoring: new Set(["results-01.ndjson"]),
         });
         expect(records.map((record) => record.test.n)).toEqual(["toaster"]);
@@ -287,7 +321,11 @@ describe("results", () => {
     it("throws for a spool that is not a directory", async () => {
       const file = await Deno.makeTempFile({ prefix: "results-test-" });
       try {
-        await expect(readResults(file, { kind: "unit", scope: "bakery" }))
+        await expect(
+          readResults(file, {
+            place: () => ({ kind: "unit", scope: "bakery" }),
+          }),
+        )
           .rejects.toThrow();
       } finally {
         await Deno.remove(file);
@@ -297,7 +335,11 @@ describe("results", () => {
     it("reads a spool that does not exist as holding nothing", async () => {
       const dir = await Deno.makeTempDir({ prefix: "results-test-" });
       await Deno.remove(dir);
-      expect(await readResults(dir, { kind: "unit", scope: "bakery" }))
+      expect(
+        await readResults(dir, {
+          place: () => ({ kind: "unit", scope: "bakery" }),
+        }),
+      )
         .toEqual({
           records: [],
           listed: [],
@@ -326,6 +368,53 @@ describe("results", () => {
       } finally {
         await Deno.remove(dir, { recursive: true });
       }
+    });
+  });
+
+  describe("unqualifiedName()", () => {
+    it("returns the runner's own name of a test qualified by its file", () => {
+      expect(unqualifiedName(FILE, `${FILE}::oven > heats`)).toBe(
+        "oven > heats",
+      );
+    });
+
+    it("throws for a name another file qualifies, or none does", () => {
+      expect(() => unqualifiedName(FILE, "base/other.test.ts::oven"))
+        .toThrow("is not qualified by");
+      expect(() => unqualifiedName(FILE, "oven > heats"))
+        .toThrow("is not qualified by");
+    });
+  });
+
+  describe("names qualified by file", () => {
+    it("puts the file before the outermost name of every result and registration", async () => {
+      const dir = await spoolOf([
+        {
+          line: "registered",
+          file: FILE,
+          names: [["oven"], ["oven", "heats"]],
+        },
+        result(["oven", "heats"], "pass", 2),
+        result(["oven"], "fail", 5, { container: true }),
+      ]);
+      const declaration = { kind: "unit", scope: "bakery" };
+      const qualified = await readResults(dir, {
+        place: () => ({ ...declaration, qualifiedByFile: true }),
+      });
+      const plain = await readResults(dir, { place: () => declaration });
+
+      expect(qualified.records.map((record) => record.test.n)).toEqual([
+        `${FILE}::oven > heats`,
+        `${FILE}::oven`,
+      ]);
+      expect(plain.records.map((record) => record.test.n)).toEqual([
+        "oven > heats",
+        "oven",
+      ]);
+      expect([
+        ...(await readRegistered(dir, { qualifiedByFile: true })).get(FILE)!,
+      ]).toEqual([`${FILE}::oven`, `${FILE}::oven > heats`]);
+      await Deno.remove(dir, { recursive: true });
     });
   });
 
@@ -360,10 +449,49 @@ describe("results", () => {
         writer!.close();
         writer!.write(result(["toaster"], "pass", 1));
         const { records } = await readResults(dir, {
-          kind: "unit",
-          scope: "bakery",
+          place: () => ({ kind: "unit", scope: "bakery" }),
         });
         expect(records.map((record) => record.test.n)).toEqual(["oven"]);
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
+
+    it("marks the results it writes with the variant the run names, and nothing else", async () => {
+      const dir = await Deno.makeTempDir({ prefix: "results-test-" });
+      try {
+        /** The lines a writer opened where the run names `variant` writes. */
+        const written = async (variant: string | undefined) => {
+          const spool = join(dir, `spool-${variant}`);
+          const writer = ResultsWriter.openForRun((name) =>
+            name === "CF_TEST_RECORDS_DIR"
+              ? spool
+              : name === "CF_TEST_RECORDS_VARIANT"
+              ? variant
+              : undefined
+          );
+          writer!.write({ line: "registered", file: FILE, names: [["oven"]] });
+          writer!.write(result(["oven"], "pass", 1));
+          writer!.close();
+          const [file] = await Array.fromAsync(Deno.readDir(spool));
+          return (await Deno.readTextFile(join(spool, file!.name))).trimEnd()
+            .split("\n").map((line) => parseResultsLine(line));
+        };
+        const registered = {
+          line: "registered",
+          file: FILE,
+          names: [["oven"]],
+        };
+        expect(await written("hot")).toEqual([
+          registered,
+          result(["oven"], "pass", 1, { variant: "hot" }),
+        ]);
+        for (const none of ["", undefined]) {
+          expect(await written(none)).toEqual([
+            registered,
+            result(["oven"], "pass", 1),
+          ]);
+        }
       } finally {
         await Deno.remove(dir, { recursive: true });
       }
