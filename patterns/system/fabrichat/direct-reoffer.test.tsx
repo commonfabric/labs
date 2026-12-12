@@ -55,6 +55,7 @@ import {
   type ChatIndexEntry,
   type ChatManagerNotice,
   type ChatManagerProfile,
+  type ChatProfile,
   type ChatRequestOutcome,
   type ChatRoomLink,
   type ProfileCell,
@@ -209,6 +210,14 @@ const participantsOf = (
   held: Cell<{ room?: Cell<HeldRoom> }>,
 ): readonly ProfileCell[] => held.key("room").get()?.get()?.participants ?? [];
 
+/** The room's stream that lists a profile on its roster, as a visit uses it. */
+function rosterStreamOf(
+  room: Cell<unknown>,
+): Cell<{ addParticipant: Stream<{ profile: Cell<ChatProfile> }> }>;
+function rosterStreamOf(room: Cell<unknown>): unknown {
+  return room;
+}
+
 // Points her profile at her private inbox, and sends the first message. Then
 // finds Bob's room offered in her inbox once, by his second start.
 export const alice = pattern<{ setup: Setup }>(({ setup }) => {
@@ -263,7 +272,8 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
 });
 
 // Points her profile at an inbox of her own, sends the second message, and
-// joins the direct room Bob creates with her before he names her profile.
+// joins the direct room Bob creates with her before he names her profile, as a
+// visit joins it: her manager lists it, and she lists herself on its roster.
 export const carol = pattern<{ setup: Setup }>(({ setup }) => {
   const inbox = PrivateInbox({ offers: [] });
   const counting = CountingInbox({ inbox });
@@ -296,6 +306,11 @@ export const carol = pattern<{ setup: Setup }>(({ setup }) => {
       room: setup.carolRoom.key("room").resolveAsCell(),
     })
   );
+  const action_list_carol = action(() =>
+    rosterStreamOf(setup.carolRoom.key("room").resolveAsCell()).key(
+      "addParticipant",
+    ).send({ profile })
+  );
 
   return {
     [TESTS]: [
@@ -309,8 +324,9 @@ export const carol = pattern<{ setup: Setup }>(({ setup }) => {
       },
       { label: "carol-sent" },
       { await: "carol-room" },
-      // Joining the room lists her among its participants.
+      // Joining the room lists it, and lists her among its participants.
       { action: action_join },
+      { action: action_list_carol },
       {
         assertion: assert(() =>
           requests.get()["j-carol"]?.status === "done" &&

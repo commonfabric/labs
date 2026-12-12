@@ -11,14 +11,14 @@
  * recomputed from the edited text.
  */
 
-import { basename, dirname } from "@std/path";
+import { basename, dirname, join } from "@std/path";
 
 import { spliceAll } from "@commonfabric/collections/splice";
 import { maxOf } from "@commonfabric/collections/math";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
 import type { PendingParses } from "./backgroundparse.ts";
-import type { BlameRequest, BlameTarget } from "./blame.ts";
+import type { BlameTarget, FileBlameRequest } from "./blame.ts";
 import type { Document, Line, Span, ViewMode } from "./model.ts";
 import { cpLen } from "./ansi.ts";
 import {
@@ -2468,13 +2468,17 @@ function mutableHunks(
 }
 
 /**
- * What `git blame` attributes each new-side line of a diff to. A file that
- * follows a commit header is blamed as it stands in that commit. Any other
- * file is blamed as it stands in the working tree, a hunk at a time, and only
- * while the file still holds the hunk's new side at the hunk's lines. A target
- * carries its line's text, which the blamed file's line must also have. A file
- * the workspace no longer has is found at its path under `root()`, the top of
- * the repository, when a commit header precedes it. A commit header, and the
+ * What `git blame` attributes each line of a diff to. A new-side line of a
+ * file that follows a commit header is blamed as the file stands in that
+ * commit. Any other new-side line is blamed as its file stands in the working
+ * tree, a hunk at a time, and only while the file still holds the hunk's new
+ * side at the hunk's lines. A removed line is blamed as its file stands in the
+ * commit's parent that the header names, or else its first parent, or, with
+ * no commit header, in the checked-out commit; and only when the diff names
+ * the object the file is on its old side. A target carries its line's
+ * text, which the blamed file's line must also have. A file the workspace no
+ * longer has is found at its path under `root()`, the top of the repository,
+ * when it is blamed as of a commit. A commit header, and the
  * lines after it that are not part of a diff, hold the commit's metadata and
  * message. Each of those lines is attributed to that commit while it is
  * unchanged from the same commit's lines in `saved`, the text as last loaded
@@ -2507,44 +2511,52 @@ function diffBlameTargets(
       );
     }
   }
-  for (const file of model.files) {
-    const path = file.newPath;
-    if (path === undefined) continue;
-    const rev = commits.findLast((commit) => commit.line < file.headerLine)
-      ?.sha;
+  // The file at `path` as of `rev`, found where the workspace has it, and
+  // otherwise at `path` under the top of the repository; or the file as the
+  // working tree has it when `rev` is absent.
+  const fileAt = (
+    path: string | undefined,
+    rev?: string,
+    object?: string,
+  ): FileBlameRequest | null => {
+    if (path === undefined) return null;
     const absPath = ws.resolve(path);
-    const inWorkspace = absPath === null
+    if (absPath !== null) {
+      return { cwd: dirname(absPath), path: basename(absPath), rev, object };
+    }
+    const top = rev === undefined ? null : root();
+    return top === null ? null : { cwd: top, path, rev, object };
+  };
+  for (const file of model.files) {
+    const commit = commits.findLast((commit) => commit.line < file.headerLine);
+    const newSide = fileAt(file.newPath, commit?.sha);
+    const oldSide = file.oldObject === undefined ? null : fileAt(
+      file.oldPath,
+      commit ? commit.parent ?? `${commit.sha}^` : "HEAD",
+      file.oldObject,
+    );
+    const onDisk = commit || newSide === null
       ? null
-      : { cwd: dirname(absPath), path: basename(absPath) };
-    let workspaceLines: readonly string[] | null | undefined;
-    const onDisk = (line: number, text: string): boolean => {
-      workspaceLines ??= absPath === null
-        ? null
-        : ws.read(absPath)?.split("\n") ?? null;
-      return workspaceLines !== null &&
-        withoutTransportCR(workspaceLines[line] ?? "") ===
-          withoutTransportCR(text);
-    };
+      : ws.read(join(newSide.cwd, newSide.path))?.split("\n") ?? null;
     for (const hunk of file.hunks) {
-      const rows: { row: number; line: number; text: string }[] = [];
+      const added: { row: number; line: number; text: string }[] = [];
       for (let row = hunk.headerLine + 1; row <= hunk.endLine; row++) {
-        const line = model.lines[row]?.newLine;
-        if (line !== undefined) {
-          rows.push({ row, line, text: lines[row].slice(1) });
+        const { newLine, oldLine } = model.lines[row];
+        const text = lines[row].slice(1);
+        if (newLine !== undefined) added.push({ row, line: newLine, text });
+        else if (oldLine !== undefined && oldSide) {
+          targets[row] = { request: oldSide, line: oldLine, text };
         }
       }
-      const top = rev !== undefined && inWorkspace === null ? root() : null;
-      const request: BlameRequest | null = rev !== undefined
-        ? inWorkspace
-          ? { ...inWorkspace, rev }
-          : top === null
-          ? null
-          : { cwd: top, path, rev }
-        : rows.every(({ line, text }) => onDisk(line, text))
-        ? inWorkspace
+      const request = commit ||
+          added.every(({ line, text }) =>
+            onDisk !== null &&
+            withoutTransportCR(onDisk[line] ?? "") === withoutTransportCR(text)
+          )
+        ? newSide
         : null;
       if (request === null) continue;
-      for (const { row, line, text } of rows) {
+      for (const { row, line, text } of added) {
         targets[row] = { request, line, text };
       }
     }

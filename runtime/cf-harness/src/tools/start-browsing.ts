@@ -1,0 +1,584 @@
+/**
+ * `start_browsing`: a job's agent starts a browsing run, a main agent of agent
+ * browsing as its child, and gets the run's answer back with its whole label
+ * (CFC §13.13.19.13, BD33; §13.13.19.14, BD35). Nothing decided before the job
+ * started whether it would browse: the agent judges, under fixed guidance,
+ * that the web would help with what the person asked.
+ *
+ * What stays in code:
+ *
+ * - A run starts only under the job's consent: its intent, or the standing
+ *   grant of the want it runs.
+ * - The label test: an agent that holds a clause the person may not add to
+ *   starts no run.
+ * - Where the agent has observed only the person's words that the consent
+ *   covers, R-prompt covers the task text. Otherwise the start is a need to
+ *   the task, released by R-need, with a basis: nothing someone else wrote is
+ *   in the agent's context, or the consent checker judged the start.
+ * - The main agent's observation policy refuses a task text that carries the
+ *   material-risk caveat. An agent that has read what someone else wrote
+ *   therefore names the person's own words as the task (`request`), which
+ *   code copies, and gives what the task needs of the person's as needs whose
+ *   values it supplies (BD31's `from`).
+ * - The start, its task text, its needs and its basis are recorded.
+ *
+ * The run's answer is the main agent's answer to the person. The agent passes
+ * it on whole: a passage reference in it resolves only for the person's
+ * display (BD34).
+ */
+
+import type { JSONSchema } from "@commonfabric/api";
+import {
+  type CfcConfClause,
+  clausesEqual,
+  type IFCLabel,
+} from "@commonfabric/runner/cfc";
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+
+import { startConsentQuestion } from "../browsing/agents.ts";
+import { cardNumbersIn, replaceCardNumbers } from "../browsing/card-numbers.ts";
+import {
+  CARD_NUMBER_REMOVED,
+  digestOfValue,
+  generalizeToLevel,
+  heldNeedValue,
+  MAX_TASK_RELEASES,
+  type Need,
+  type NeedBasis,
+  needBasisOf,
+  needConsented,
+  needReleased,
+  type NeedSchema,
+  parseNeed,
+  releaseNeedToSite,
+  releaseNeedToTask,
+  STATED_NEED,
+  validateNeedValue,
+  withoutCardNumbers,
+} from "../browsing/needs.ts";
+import {
+  BROWSING_CONSENT_ENDED,
+  BROWSING_GRANT_ENDED,
+} from "../browsing/sessions.ts";
+import {
+  confinedSite,
+  MAX_TASK_TEXT_LENGTH,
+  START_NEED,
+  startReleaseOf,
+} from "../browsing/starter.ts";
+import {
+  browsingHoldsMaterialRisk,
+  browsingInertLabel,
+} from "../cfc-browsing.ts";
+import type { BrowsingStartReceipt } from "../contracts/browsing-receipt.ts";
+import type { HarnessToolDefinition } from "./types.ts";
+
+/** A need whose value the starter supplies, as a call states it. */
+export interface StartBrowsingNeedInput {
+  what?: string;
+  level?: string;
+  schema?: unknown;
+  why?: string;
+  to?: unknown;
+
+  /** The value, as the starter found it, at the need's level. */
+  value?: unknown;
+}
+
+/** What a `start_browsing` call carries. */
+export interface StartBrowsingToolInput {
+  task?: string;
+  request?: boolean;
+  needs?: StartBrowsingNeedInput[];
+  continues?: boolean;
+}
+
+/** What `start_browsing` returns. */
+export type StartBrowsingToolOutput =
+  | {
+    outputId: string;
+
+    /**
+     * `answered` with the main agent's answer to the person, `no-answer` when
+     * the run ended without one, or `interrupted` when the person sent the job
+     * a message, which the agent reads next.
+     */
+    status: "answered" | "no-answer" | "interrupted";
+    answer?: string;
+
+    /** Whether each need's value was released, in the order given. */
+    needs?: ("released" | "none")[];
+    cfc: { observedLabel: IFCLabel };
+  }
+  | {
+    outputId: string;
+    status: "error";
+    code: "invalid_input" | "not_allowed" | "refused";
+    message: string;
+    cfc?: { observedLabel: IFCLabel };
+  };
+
+const NEED_SCHEMA: JSONSchema = {
+  type: "object",
+  properties: {
+    what: {
+      type: "string",
+      description:
+        "What of the person's the task needs, in your words, such as: the place where the person works.",
+    },
+    level: {
+      type: "string",
+      description:
+        "The coarsest precision that serves the task, such as: postal code, month, exact.",
+    },
+    schema: {
+      type: "object",
+      description:
+        'The form of the value, as JSON Schema, as narrow as serves the task: boolean, number or integer, {"type":"string","format":"date"}, {"enum":[...]}, a string with a maxLength, an object with its properties and additionalProperties false, or an array with its items. Every string needs a maxLength.',
+    },
+    why: { type: "string", description: "What the task uses it for." },
+    to: {
+      description:
+        'Where the value goes: "task", for every site the run visits, or {"site": "https://…"} for one site, where the run enters it in a locked-down session.',
+    },
+    value: {
+      description:
+        "The value you found, at the need's level and in its schema's form.",
+    },
+  },
+  required: ["what", "level", "schema", "why", "to", "value"],
+  additionalProperties: false,
+};
+
+const INPUT_SCHEMA: JSONSchema = {
+  type: "object",
+  properties: {
+    task: {
+      type: "string",
+      description:
+        "What the browsing run is to do, in words that hold nothing of the person's that the task does not need. Give this or request.",
+    },
+    request: {
+      type: "boolean",
+      description:
+        "true to give the run the person's requests, as they wrote them, as its task: all of them for a new run, and the latest for one you go on from. Use it when you have read anything other than the person's words, such as their mail, files or a page.",
+    },
+    needs: {
+      type: "array",
+      items: NEED_SCHEMA,
+      description:
+        "What the task needs of the person's that you already found, each at the coarsest precision and in the narrowest form that serve it.",
+    },
+    continues: {
+      type: "boolean",
+      description:
+        "true to go on from the latest browsing run of this conversation, which then knows what it did before.",
+    },
+  },
+  additionalProperties: false,
+};
+
+export const startBrowsingTool: HarnessToolDefinition<
+  StartBrowsingToolInput,
+  StartBrowsingToolOutput
+> = {
+  descriptor: {
+    toolId: "start_browsing",
+    title: "Start Browsing",
+    description:
+      "Start a browsing run: an agent that uses web sites for the person, in browser sessions they can inspect, and may sign in, fill in forms and act there with their consent. It does the task you give it and answers with what it found or did, which is its answer to the person. A message the person sends while it works stops it, and you read the message next. Start one where the web would help with what the person asked, and not where the task does not need it: would a reasonable person who gave this task be surprised that it went to the web? Look in the person's data first where the answer may be there.",
+    effectClass: "side-effect",
+    inputSchema: INPUT_SCHEMA,
+    tags: ["browsing"],
+  },
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+  async invoke(context, input) {
+    const outputId = context.nextOutputId("start_browsing");
+    const fail = (
+      code: Extract<StartBrowsingToolOutput, { status: "error" }>["code"],
+      message: string,
+      read?: readonly CfcConfClause[],
+    ): StartBrowsingToolOutput => ({
+      outputId,
+      status: "error",
+      code,
+      message,
+      ...(read !== undefined
+        ? { cfc: { observedLabel: browsingInertLabel(read) } }
+        : {}),
+    });
+    const start = context.browsingStart;
+    if (start === undefined) {
+      return fail("not_allowed", "this job cannot start a browsing run");
+    }
+    const { starter } = start;
+    const { sessions } = starter;
+    const { task, consent } = sessions;
+    // A start rests on the consent the run holds as it is asked for, so a
+    // standing grant among it that ends before the start starts nothing.
+    const grant = sessions.standingGrantEnds;
+    const grantEnded = () => grant?.aborted === true;
+    if (!sessions.consented) {
+      return fail("refused", BROWSING_CONSENT_ENDED);
+    }
+    const request = input.request === true;
+    const own = input.task;
+    if (request === (own !== undefined)) {
+      return fail("invalid_input", "give either a task or request: true");
+    }
+    if (
+      own !== undefined &&
+      (typeof own !== "string" || own.trim() === "" ||
+        own.length > MAX_TASK_TEXT_LENGTH)
+    ) {
+      return fail(
+        "invalid_input",
+        `a task is words, at most ${MAX_TASK_TEXT_LENGTH} characters`,
+      );
+    }
+    if (sessions.namesPassage(JSON.stringify(input))) {
+      return fail(
+        "not_allowed",
+        "a passage reference goes only into the answer to the person",
+      );
+    }
+    const stated = Array.isArray(input.needs) ? input.needs : [];
+    if (input.needs !== undefined && !Array.isArray(input.needs)) {
+      return fail("invalid_input", "needs is a list");
+    }
+    const needs: { need: Need; schema: NeedSchema; value: unknown }[] = [];
+    for (const each of stated) {
+      if (!isObjectNotArray(each) || !Object.hasOwn(each, "value")) {
+        return fail("invalid_input", "each need gives its value");
+      }
+      // A card number in words the starter wrote reaches no record or agent.
+      const words = (text: unknown) =>
+        typeof text === "string" ? withoutCardNumbersIn(text) : text;
+      const parsed = parseNeed({
+        what: words(each.what),
+        level: words(each.level),
+        schema: each.schema,
+        why: words(each.why),
+        to: each.to,
+        // The need names the value it was given by its digest, which binds
+        // the release's evidence to it.
+        from: `value-${digestOfValue(each.value)}`,
+      });
+      if (parsed.error !== undefined) {
+        return fail("invalid_input", parsed.error);
+      }
+      needs.push({ ...parsed, value: each.value });
+    }
+    const continues = input.continues === true;
+    if (!starter.claim()) {
+      return fail("refused", "a browsing run of this job is running");
+    }
+    try {
+      const held = context.toolInputCfcLabel?.confidentiality ?? [];
+      const release = startReleaseOf(
+        task,
+        held,
+        !start.observedOutput,
+        starter.givenMore,
+      );
+      // A payment card number the starter read in the person's data does not
+      // reach the task: code copies the person's words, whose numbers are
+      // already references, and replaces one in the starter's own words. A
+      // fresh run is given all the person's words; one gone on from, the
+      // latest, since it has the rest.
+      const taskText = request
+        ? continues ? starter.latestWords : starter.words.join("\n\n")
+        : withoutCardNumbersIn(own ?? "");
+      const record = (
+        outcome: BrowsingStartReceipt["outcome"],
+        basis: BrowsingStartReceipt["basis"],
+        evidence?: readonly unknown[],
+      ) =>
+        sessions.receipt({
+          type: "start",
+          at: new Date().toISOString(),
+          run: context.runId,
+          task: taskText,
+          request,
+          continues,
+          needs: needs.map(({ need }) => need),
+          basis,
+          ...(evidence !== undefined ? { evidence: [...evidence] } : {}),
+          outcome,
+          label: {
+            confidentiality: [
+              ...("refused" in release ? held : release.confidentiality),
+            ],
+          },
+        });
+      if ("refused" in release) {
+        await record("refused", "none");
+        return fail("not_allowed", release.refused, held);
+      }
+      if (
+        release.rule === "need" && !request &&
+        browsingHoldsMaterialRisk(release.confidentiality)
+      ) {
+        await record("refused", "none");
+        return fail(
+          "refused",
+          "you have read what someone other than the person wrote, so the run's task is the person's own words: give request: true, and what the task needs of theirs as needs",
+          release.confidentiality,
+        );
+      }
+      // R-need releases the task text as a value of the start's schema, which
+      // the person's words copied as the task may outgrow.
+      if (release.rule === "need" && taskText.length > MAX_TASK_TEXT_LENGTH) {
+        await record("refused", "none");
+        return fail(
+          "refused",
+          `the person's words run past the ${MAX_TASK_TEXT_LENGTH} characters a task may hold once you have read anything but them`,
+          release.confidentiality,
+        );
+      }
+      const earlier = continues ? await start.continuation() : undefined;
+      if (continues && earlier === undefined) {
+        await record("refused", "none");
+        return fail(
+          "invalid_input",
+          "there is no earlier browsing run of this conversation to go on from",
+        );
+      }
+      // A start, and each value released for it, made while the run holds a
+      // standing grant may rest on it, and so ends with it.
+      const [standing] = consent.standingGrants;
+      const intentId = standing !== undefined
+        ? `want:${standing.want}`
+        : consent.intents[consent.intents.length - 1].authorizedBy;
+      // The start, and each need, rests on what the starter holds, or on one
+      // assessment of them together, made before anything is released.
+      let basis: NeedBasis | undefined = release.rule === "prompt"
+        ? "uninfluenced"
+        : needBasisOf(release.held);
+      let assessor: string | undefined;
+      if (basis === undefined) {
+        assessor = await start.judge(
+          // The needs' schemas, too, are the starter's words. A run gone on
+          // from is given the latest request alone, which is judged as the
+          // task text beside the others.
+          withoutCardNumbersIn(startConsentQuestion(
+            consent,
+            request && !continues ? undefined : taskText,
+            needs.map(({ need }) => need),
+          )),
+          release.confidentiality,
+          confinedSite(release.confidentiality) ?? null,
+          context.signal,
+        );
+        if (assessor === undefined) {
+          await record("refused", "none");
+          return fail(
+            "refused",
+            "you hold what pages or other people wrote, and the consent checker did not find this run within what the person asked for",
+            release.confidentiality,
+          );
+        }
+        basis = needConsented(START_NEED, intentId, assessor);
+      }
+      if (grantEnded()) {
+        await record("refused", "none");
+        return fail("refused", BROWSING_GRANT_ENDED, release.confidentiality);
+      }
+      // A run gone on from keeps its count and what is held for its sites.
+      if (!continues) sessions.startRun();
+      // A value the starter supplies comes from what it holds. Where that
+      // holds a clause scoped to one site, the value may derive from it, and
+      // no rule releases it to the task or another site.
+      const confidentiality = release.held;
+      const scoped = confinedSite(release.held) !== undefined;
+      // What a need says it is, the starter wrote: the main agent reads it as
+      // it reads a task text the starter wrote, and only where it may.
+      const described = !browsingHoldsMaterialRisk(release.confidentiality);
+      const outcomes: ("released" | "none")[] = [];
+      const released: { what?: string; value: unknown }[] = [];
+      const label = [...release.confidentiality];
+      for (const { need, schema, value: candidate } of needs) {
+        const site = need.to === "task" ? null : need.to.site;
+        const needBasis = basis === "uninfluenced" || assessor === undefined
+          ? basis
+          : needConsented(need, intentId, assessor);
+        // Every need to the task counts, whatever its outcome, and one the run
+        // can no longer count is refused. The agent learns only that no value
+        // was released, and the receipt why.
+        const counted = site === null ? sessions.claimTaskNeed() : undefined;
+        if (site === null && counted === undefined) {
+          await sessions.receipt({
+            type: "need",
+            at: new Date().toISOString(),
+            run: context.runId,
+            need,
+            outcome: "refused",
+            reason: "count",
+            label: { confidentiality: [...release.confidentiality] },
+          });
+          outcomes.push("none");
+          continue;
+        }
+        const checked = validateNeedValue(schema, candidate);
+        // Nothing released to the task holds a payment card number: one in a
+        // string is replaced by words, and a value that holds one otherwise
+        // is not released (CFC §13.13.19.15). A value for one site goes
+        // there by the release's own rule, whatever it holds, as a value from
+        // the person's stored data does.
+        const toTask = site === null;
+        const candidateValue = toTask
+          ? withoutCardNumbers(checked.value)
+          : checked.value;
+        const generalized = scoped || checked.error !== undefined ||
+            (toTask && holdsCardNumber(candidateValue)) || grantEnded()
+          ? undefined
+          : generalizeToLevel(
+            candidateValue,
+            need.level,
+            context.runId,
+            checked.value,
+          );
+        const decided = generalized === undefined
+          ? undefined
+          : site === null
+          ? releaseNeedToTask({
+            need,
+            value: generalized.value,
+            generalized: generalized.evidence,
+            confidentiality,
+            task,
+            intentId,
+            basis: needBasis,
+            counted: counted ?? MAX_TASK_RELEASES,
+          })
+          : releaseNeedToSite({
+            need,
+            value: generalized.value,
+            generalized: generalized.evidence,
+            confidentiality,
+            person: task.person,
+            intentId,
+          });
+        await sessions.receipt({
+          type: "need",
+          at: new Date().toISOString(),
+          run: context.runId,
+          need,
+          outcome: decided === undefined ? "none" : "released",
+          ...(decided !== undefined
+            ? { evidence: [...decided.integrity] }
+            : {}),
+          label: {
+            confidentiality: [
+              ...decided?.confidentiality ?? release.confidentiality,
+            ],
+          },
+        });
+        outcomes.push(decided === undefined ? "none" : "released");
+        if (decided === undefined) continue;
+        const valueOf = (text: string) =>
+          sessions.mintRef({
+            kind: "value",
+            value: text,
+            content: JSON.stringify(text),
+            description: `the person's data for a stated need, released for ${
+              site ?? "this task"
+            }`,
+            confidentiality: decided.confidentiality,
+            release: { site, by: STATED_NEED, intentId },
+          });
+        // A value released to one site is entered there blind.
+        const shown = heldNeedValue(
+          schema,
+          decided.value,
+          valueOf,
+          site !== null,
+        );
+        const what = described ? { what: need.what } : {};
+        // A value for a site the main agent already has a locked-down session
+        // bound to, adopted from the scope's earlier jobs, it is given now.
+        if (
+          site === null ||
+          sessions.sessions.some((record) =>
+            record.kind === "locked-down" && record.site === site
+          )
+        ) {
+          released.push({ ...what, value: shown });
+          join(label, decided.confidentiality);
+        } else {
+          sessions.holdForSite(site, {
+            ...what,
+            value: shown,
+            confidentiality: decided.confidentiality,
+            integrity: decided.integrity.map((atom) => ({ ...atom })),
+          });
+        }
+      }
+      if (grantEnded()) {
+        await record("refused", "none");
+        return fail("refused", BROWSING_GRANT_ENDED, release.confidentiality);
+      }
+      await record(
+        "started",
+        release.rule === "prompt"
+          ? "prompt"
+          : basis === "uninfluenced"
+          ? "uninfluenced"
+          : "assessed",
+        release.rule === "prompt" ? undefined : [
+          ...needReleased(
+            START_NEED,
+            task,
+            intentId,
+            basis,
+            digestOfValue(taskText),
+          ),
+        ],
+      );
+      const outcome = await start.runMain({
+        task: released.length === 0 ? taskText : [
+          taskText,
+          "Values of the person's released to this task, each string as a value reference:",
+          JSON.stringify(released),
+        ].join("\n\n"),
+        // The start carries what the starter holds, every caveat included,
+        // and the label of each value given with it.
+        confidentiality: label,
+        ...(earlier !== undefined ? { earlier } : {}),
+      }, context.signal);
+      return {
+        outputId,
+        status: outcome.status,
+        ...(outcome.answer !== undefined ? { answer: outcome.answer } : {}),
+        ...(outcomes.length > 0 ? { needs: outcomes } : {}),
+        cfc: {
+          observedLabel: { confidentiality: [...outcome.confidentiality] },
+        },
+      };
+    } finally {
+      starter.release();
+    }
+  },
+};
+
+/** Whether `value` holds a payment card number in any string or number. */
+const holdsCardNumber = (value: unknown): boolean =>
+  typeof value === "string" || typeof value === "number"
+    ? cardNumbersIn(String(value)).length > 0
+    : Array.isArray(value)
+    ? value.some(holdsCardNumber)
+    : isObjectNotArray(value) && Object.values(value).some(holdsCardNumber);
+
+/** `text` with each payment card number in it replaced by words. */
+const withoutCardNumbersIn = (text: string): string =>
+  replaceCardNumbers(text, () => CARD_NUMBER_REMOVED);
+
+/** Helper, which adds to `into` each of `clauses` it does not hold. */
+const join = (
+  into: CfcConfClause[],
+  clauses: readonly CfcConfClause[],
+): void => {
+  for (const clause of clauses) {
+    if (!into.some((held) => clausesEqual(held, clause))) into.push(clause);
+  }
+};

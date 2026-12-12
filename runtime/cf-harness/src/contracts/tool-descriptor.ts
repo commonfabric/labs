@@ -47,6 +47,7 @@ export type BuiltinToolId =
   | "ask_agent"
   | "loom_search_released"
   | "state_need"
+  | "start_browsing"
   | "browse"
   | "page"
   | "answer";
@@ -293,6 +294,9 @@ export interface HarnessToolBackingAvailability {
 
   /** Whether the run manages a browser host's sessions as the main agent. */
   browsingAvailable?: boolean;
+
+  /** Whether the run's agent may start browsing runs (CFC BD33). */
+  browsingStartAvailable?: boolean;
 }
 
 /** The gated tools this run cannot back, and so does not offer. */
@@ -325,6 +329,7 @@ export const withheldToolIds = (
     ...(availability.progressAvailable ? [] : ["report_progress" as const]),
     ...(availability.clientActionsAvailable ? [] : CLIENT_ACTION_TOOL_IDS),
     ...(availability.browsingAvailable ? [] : BROWSING_MAIN_TOOL_IDS),
+    ...(availability.browsingStartAvailable ? [] : ["start_browsing" as const]),
     ...(availability.browsingAvailable && availability.loomCommandsAvailable
       ? []
       : ["loom_search_released" as const, "state_need" as const]),
@@ -364,6 +369,7 @@ export const parentToolIdsForBacking = (
     ...(availability.progressAvailable ? ["report_progress" as const] : []),
     ...(availability.clientActionsAvailable ? CLIENT_ACTION_TOOL_IDS : []),
     ...(availability.browsingAvailable ? BROWSING_MAIN_TOOL_IDS : []),
+    ...(availability.browsingStartAvailable ? ["start_browsing" as const] : []),
   ].filter((toolId, index, ids) =>
     !withheld.has(toolId) && ids.indexOf(toolId) === index
   );

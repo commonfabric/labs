@@ -20,6 +20,9 @@ import {
 import { plainTextLanguage } from "../lib/view/languages/plain-text/language.ts";
 import { rustLanguage } from "../lib/view/languages/rust/language.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 function contextLines(path: string, lines: readonly string[]) {
   return languageForFile(path).highlightLines(lines.join("\n"), path);

@@ -169,6 +169,12 @@ export type ServingWorkerInit = {
   readonly spaceHostOrigins?: readonly string[];
 
   /**
+   * The spaces at a host the launch names, each with that host
+   * (`ServingRuntimeFactoryOptions.spaceHostMap`); absent, none.
+   */
+  readonly spaceHostMap?: Readonly<Record<string, string>>;
+
+  /**
    * Whether the worker's serving runtimes compile on the server's thread,
    * through `compiler.compile`, in the compile workers the process shares.
    * Absent or false, they compile where the worker's entry module says.

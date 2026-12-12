@@ -22,8 +22,11 @@ export const MESSAGE_INDENT = "    ";
 // An object id is 40 hex characters in a SHA-1 repository and 64 in a SHA-256
 // one; Git accepts abbreviated ids with a minimum length of four characters.
 const OBJECT_ID = "[0-9a-f]{4,64}";
-const COMMIT_RE = new RegExp(`^commit (${OBJECT_ID})\\b`);
-const ONELINE_COMMIT_RE = new RegExp(`^(${OBJECT_ID})\\s+\\S`);
+// `git log -m` names the parent each copy of a merge's diff compares with,
+// after the parents that `--parents` lists.
+const FROM_PARENT = `(?: ${OBJECT_ID})*(?: \\(from (${OBJECT_ID})\\))?`;
+const COMMIT_RE = new RegExp(`^commit (${OBJECT_ID})\\b${FROM_PARENT}`);
+const ONELINE_COMMIT_RE = new RegExp(`^(${OBJECT_ID})${FROM_PARENT}\\s+\\S`);
 // The subject text of a compact one-line header: everything after the hash.
 const ONELINE_SUBJECT_RE = new RegExp(`^${OBJECT_ID}\\s+(\\S.*)$`);
 const EMAIL_COMMIT_RE = new RegExp(
@@ -70,6 +73,10 @@ export interface CommitHeader {
 
   /** The 0-based line index of the `commit` header. */
   readonly line: number;
+
+  /** The parent the diff after the header compares with, when the header
+   * names one, as `git log -m` does for each parent of a merge. */
+  readonly parent?: string;
 }
 
 /** Locate commit headers independently of whether they have a message body. */
@@ -99,7 +106,8 @@ export function findCommitHeaders(lines: readonly string[]): CommitHeader[] {
       }
     }
     if (match) {
-      headers.push({ sha: match[1], line: index });
+      const [, sha, parent] = match;
+      headers.push({ sha, line: index, ...parent && { parent } });
       sawContent = true;
       sawEmailPatch = false;
       continue;

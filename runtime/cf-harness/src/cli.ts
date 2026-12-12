@@ -47,6 +47,7 @@ import {
   mainBrowsingAccess,
   type MainBrowsingInputs,
 } from "./browsing/access.ts";
+import { BrowsingStarter } from "./browsing/starter.ts";
 import {
   readHarnessRunArtifacts,
   resolveHarnessRunPaths,
@@ -479,8 +480,9 @@ export interface RunCfHarnessCliDependencies
 
   /**
    * What the embedder knows about the person for the main agent's browsing:
-   * the run's consent, the person's DID, and where receipts go. With
-   * {@link browserHost}, it gives the run the host's sessions.
+   * the run's consent, the person's DID, and where receipts go. It gives the
+   * run {@link browserHost}'s sessions, and a run given it without a host
+   * does not start.
    */
   browsing?: MainBrowsingInputs;
 
@@ -3869,56 +3871,63 @@ export const runCfHarnessCli = async (
         }
       }
       : undefined;
-    const browsing =
-      deps.browserHost === undefined || deps.browsing === undefined
-        ? undefined
-        : mainBrowsingAccess(
-          deps.browserHost,
-          deps.browsing,
-          parsed.promptSlotRole === "direct-command"
-            ? parsed.prompt
-            : undefined,
-        );
-    if (deps.browsing !== undefined && browsing === undefined) {
+    // The job's agent starts browsing runs as its children (CFC BD33), under
+    // the person's consent to the words that started the job; a job without
+    // that consent starts none. A run with a browser host and no browsing
+    // inputs takes the older one-page path, which this leaves as it is until
+    // that path is deleted. Browsing inputs without a host to browse in are
+    // an embedder's mistake, which starts no run.
+    if (deps.browsing !== undefined && deps.browserHost === undefined) {
       throw new Error(
-        "a run is given browser sessions only with the person's consent to its prompt",
+        "a run is given browsing inputs only with a browser host",
       );
     }
-    // A run with a browser host and no sessions takes the older one-page
-    // path, which this leaves as it is until that path is deleted.
-    if (browsing !== undefined && quotedContext !== undefined) {
-      throw new Error(
-        "a run that browses is given the person's words and nothing else of theirs",
+    const access = deps.browserHost === undefined || deps.browsing === undefined
+      ? undefined
+      : mainBrowsingAccess(
+        deps.browserHost,
+        deps.browsing,
+        parsed.promptSlotRole === "direct-command" ? parsed.prompt : undefined,
       );
-    }
-    // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
-    // In a run that browses, no model reads a payment card number the person
-    // wrote: the prompt, which the person consented to, holds a reference to
-    // each instead, and the earlier prompts its instructions quote, which no
-    // consent of the run covers, words that say what each was. A run with a
-    // browser host but no sessions takes the older one-page path, which this
-    // leaves as it is until that path is deleted.
-    const words = browsing === undefined ? parsed : {
+    // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+    // In a job that may browse, no model reads a payment card number the
+    // person wrote: the prompt, which the person consented to, holds a
+    // reference to each instead, and the instructions, which no consent of the
+    // job covers, words that say what each was.
+    const words = access === undefined ? parsed : {
       ...parsed,
       ...(parsed.prompt !== undefined
-        ? { prompt: browsing.sessions.referenceCards(parsed.prompt, true) }
+        ? { prompt: access.sessions.referenceCards(parsed.prompt, true) }
         : {}),
       ...(parsed.systemPrompt !== undefined
         ? {
-          systemPrompt: browsing.sessions.referenceCards(
+          systemPrompt: access.sessions.referenceCards(
             parsed.systemPrompt,
             false,
           ),
         }
         : {}),
     };
+    const browsingStarter = access === undefined || words.prompt === undefined
+      ? undefined
+      : new BrowsingStarter({
+        sessions: access.sessions,
+        words: words.prompt,
+        // A result schema is the caller's text, and a continued run holds
+        // what it was given and read.
+        givenMore: parsed.systemPrompt !== undefined ||
+          quotedContext !== undefined || parsed.imageAttachments.length > 0 ||
+          parsed.inputCells.length > 0 ||
+          parsed.structuredResult !== undefined ||
+          parsed.continueRun !== undefined,
+      });
     const sessionOptions = {
       ...harnessSessionEngineOptions(parsed),
       patternPreview:
         parsed.allowedToolIds?.includes("pattern_preview") === true,
-      ...(browsing !== undefined
-        ? { browsing }
-        : deps.browserHost !== undefined
+      ...(browsingStarter !== undefined
+        ? { browsingStarter }
+        : deps.browserHost !== undefined && deps.browsing === undefined
         ? { browserHost: deps.browserHost }
         : {}),
     };
@@ -3957,15 +3966,11 @@ export const runCfHarnessCli = async (
         rethrowArtifactFailure,
       );
       assertHarnessRootSource(artifacts.runState, mode);
-      // A run that browses goes on only as another that does, and is not
-      // resumed.
-      const browsed = artifacts.runState.browses !== undefined;
-      if (
-        browsed !== (browsing !== undefined) ||
-        (browsed && mode === "resume")
-      ) {
+      // A run that browsed in sessions is gone on from only by the job's
+      // agent that started it, as a browsing run (CFC BD33).
+      if (artifacts.runState.browses !== undefined) {
         throw refuse(
-          "a run that browses continues and is continued only by another, and is not resumed",
+          "a run that browsed in sessions is not continued or resumed as a job",
         );
       }
       // The engine refuses this too: a run recorded on the Docker driver, or

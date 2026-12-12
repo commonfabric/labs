@@ -28,6 +28,9 @@ import {
 import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
 import { Session } from "../lib/view/session.ts";
 import { describe, it, test } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 /** A workspace backed by a real temp dir. */
 function tempWs(

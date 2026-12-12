@@ -186,6 +186,16 @@ that `check.sh` and the `deno-setup` action both still read `mise.toml` rather
 than a hardcoded version, and that the action holds no version literal that
 disagrees with the pin.
 
+Every Deno on a machine shares one cache directory, unless `DENO_DIR` names
+another. A Deno of another version that opens one of its SQLite caches empties
+it: the type-check, fast-check, lint, format, module-analysis, and
+CommonJS-analysis caches, and V8's compiled-code cache. So where another
+repository on the same machine pins another version, each run of that
+repository's Deno makes the next labs command type-check, analyze, and compile
+everything again, and `cf` starts without compiled code. When the pin here
+changes, the pins of the other Common Fabric repositories worked on alongside
+this one, such as infra and web-weaver, should change with it.
+
 ### GitHub Actions
 
 Every step under `.github/` that names an action outside this repository
@@ -427,6 +437,25 @@ and the lowered form is not folded. esbuild fixed the underlying bug in 0.28.1.
 grammar packages its languages load. Its own guide, beside its source, says
 why each is pinned and how to roll it:
 [`runtime/cli/lib/view/DEPENDENCIES.md`](../../runtime/cli/lib/view/DEPENDENCIES.md).
+
+### SES
+
+`runtime/runner` pins `ses` to an exact release, because a range reaches
+releases whose lockdown fails under Deno. The lockfile alone does not hold the
+version: a process started with `deno run --no-lock` resolves each range to the
+newest release its Deno cache knows, and several tests start such processes, as
+does the documented external invocation of `runtime/pattern-index/cli.ts`.
+
+`ses` 2.4.0 is one such release. Its `lockdown()` deletes every property it does
+not permit from the intrinsics it walks, and Deno puts a non-configurable
+`Symbol([[NotSerializable]])` on `URLSearchParams.prototype`, so lockdown throws
+`Cannot delete property 'Symbol([[NotSerializable]])' of [object
+URLSearchParams]` before any pattern compiles. Releases through 2.3.1 lock down
+cleanly.
+
+To roll the pin, run a bare `lockdown()` under the repository's Deno with the
+candidate release (`import "npm:ses@<version>"`, run with `--no-lock`), and move
+only to a release that locks down without throwing.
 
 ### KaTeX
 

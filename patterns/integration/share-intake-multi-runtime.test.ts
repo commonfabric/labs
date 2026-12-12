@@ -79,19 +79,24 @@ describe("share intake across runtimes", () => {
   /** The two joins can arrive in either order. Both profiles must be present once. */
   const expectRoomMembers = async (
     room: PieceAddress,
-    field: "participants" | "roster",
     invited: PieceAddress,
   ) => {
     await harness.settleUntil(async () =>
-      (await sender.read([field, "length"], { piece: room })) === 2
+      (await sender.read(["participants", "length"], { piece: room })) === 2
     );
     const entries = await Promise.all([0, 1].map(async (index) => {
-      const { id, space } = await sender.link([field, index], { piece: room });
-      const name = await sender.read([field, index, "name"], { piece: room });
+      const { id, space } = await sender.link(["participants", index], {
+        piece: room,
+      });
+      const name = await sender.read(["participants", index, "name"], {
+        piece: room,
+      });
       return { id, space, name };
     }));
     const creator = await sender.link(["senderProfile"]);
-    expect(await sender.read([field, "length"], { piece: room })).toBe(2);
+    expect(await sender.read(["participants", "length"], { piece: room })).toBe(
+      2,
+    );
     expect(entries).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: invited.id, space: invited.space }),
@@ -327,7 +332,7 @@ describe("share intake across runtimes", () => {
     // again, which the roster holds once. The join is an event the serving
     // runtime sends into the room's space, which `settle()` does not wait
     // for, so this waits on the roster itself.
-    await expectRoomMembers(room, "participants", profile);
+    await expectRoomMembers(room, profile);
 
     // The owner's start with the room's creator finds it in `direct` rather
     // than creating another.
@@ -388,9 +393,8 @@ describe("share intake across runtimes", () => {
       "Profiled group",
     );
 
-    // The group's roster holds its creator and the owner, read through the
-    // field a manager's link declares.
-    await expectRoomMembers(room, "roster", profile);
+    // The group's participants are its creator and the owner.
+    await expectRoomMembers(room, profile);
   });
 
   it("registers an offer arriving while the owner's worker runs, without a restart", async () => {
@@ -523,10 +527,11 @@ describe("share intake across runtimes", () => {
       kind: "loom",
     });
     // No manager accepted the Loom, which would have joined the owner's
-    // profile to its participants.
+    // profile to its participants, so it lists none.
     await harness.settle();
-    expect(await sender.read(["participants", "length"], { piece: root }))
-      .toBe(0);
+    expect(
+      await sender.read(["participants", "length"], { piece: root }) ?? 0,
+    ).toBe(0);
   });
 
   it("registers a `loom` offer of a Loom space that declares no kind", async () => {

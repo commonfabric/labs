@@ -5,7 +5,9 @@
 // store — wired to the co-hosted memory server: the admission-side observer (plane b) activates spaces, lease
 // writes ride the direct engine plane (plane c), and the serving
 // runtimes' storage sessions are in-process loopback connections with the
-// SAME signed session-open production clients present (plane a). OFF,
+// SAME signed session-open production clients present (plane a), but for a
+// space whose host `SERVER_EXECUTION_SPACE_HOSTS` or its owner's host record
+// names, whose sessions go to that host. OFF,
 // whether selected by the default or an explicit override, nothing here
 // runs, and `indexed-collection-host.ts` keeps the spaces' indexed
 // collections current instead.
@@ -28,6 +30,10 @@ import {
   parseSpaceHostOrigins,
   type SpaceHostOrigins,
 } from "@commonfabric/runner/executor/owner-space-hosts";
+import {
+  parseSeededSpaceHosts,
+  type SeededSpaceHosts,
+} from "@commonfabric/runner/executor/seeded-space-hosts";
 import {
   DEFAULT_CURRENCY_EPOCH,
   DEFAULT_FLUSH_DEADLINE_MS,
@@ -743,6 +749,7 @@ export function startServerExecutionHost(options: {
     );
   }
   const spaceHostOrigins = spaceHostOriginsFromEnv(envGet, memoryUrl);
+  const spaceHostMap = spaceHostMapFromEnv(envGet, memoryUrl);
   const fileStore = options.store?.protocol === "file:";
   // One set of compile workers for every serving runtime of this process,
   // and one cache for every process on the host.
@@ -791,6 +798,7 @@ export function startServerExecutionHost(options: {
       collectBeforeEnding: garbageCollectorExposed(),
       ...(memoryUrl === undefined ? {} : { route: memoryUrl }),
       ...(spaceHostOrigins === undefined ? {} : { spaceHostOrigins }),
+      ...(spaceHostMap === undefined ? {} : { spaceHostMap }),
       moduleCompiler,
       ...(compile.compileCacheDir === undefined
         ? {}
@@ -842,6 +850,7 @@ export function startServerExecutionHost(options: {
         identity: options.identity,
         apiUrl: options.apiUrl,
         ...(options.fetch !== undefined ? { fetch: options.fetch } : {}),
+        ...(spaceHostMap === undefined ? {} : { spaceHostMap }),
         experimental,
         // One cache for every process on the host. A space's root pattern
         // compiles into that space's own storage closure, which a fresh space
@@ -920,6 +929,45 @@ export function spaceHostOriginsFromEnv(
       " (SERVER_EXECUTION_SPACE_HOST_ORIGINS)",
   );
   return parsed.origins;
+}
+
+/**
+ * The spaces `SERVER_EXECUTION_SPACE_HOSTS` names at a host of their own
+ * (serving-loop.md §2, "A space at a host the launch names"), or `undefined`
+ * where it names none. The value is a comma-separated list of entries, each a
+ * space's DID, `=`, and an HTTPS origin, or an HTTP origin on this machine.
+ *
+ * @throws Error When an entry is not one, or when owner routing has no
+ * `memoryUrl` to route through: such a space's writes are refused on the
+ * route, so a loop without one is not started.
+ */
+export function spaceHostMapFromEnv(
+  envGet: EnvReader,
+  memoryUrl: URL | undefined,
+): SeededSpaceHosts | undefined {
+  const parsed = parseSeededSpaceHosts(
+    envGet("SERVER_EXECUTION_SPACE_HOSTS"),
+  );
+  if (parsed === undefined) return undefined;
+  if ("refused" in parsed) {
+    throw new Error(
+      `SERVER_EXECUTION_SPACE_HOSTS is refused: ${parsed.refused}`,
+    );
+  }
+  if (memoryUrl === undefined) {
+    throw new Error(
+      "SERVER_EXECUTION_SPACE_HOSTS needs owner routing with a memory " +
+        "endpoint (SERVER_EXECUTION_OWNER_ROUTING on and MEMORY_URL set)",
+    );
+  }
+  console.log(
+    "Server-execution v2: serving runtimes read " +
+      Object.entries(parsed.hosts).map(([space, host]) => `${space} at ${host}`)
+        .join(", ") +
+      " in ordinary sessions signed by this process's key, and write into " +
+      "none of them (SERVER_EXECUTION_SPACE_HOSTS)",
+  );
+  return parsed.hosts;
 }
 
 /**

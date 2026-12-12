@@ -9,8 +9,6 @@ import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isol
 import { describe, it } from "@commonfabric/test-support/test";
 
 import {
-  BROWSING_MAX_SCOPES,
-  BROWSING_SCOPE_MAX_LENGTH,
   type LocalJob,
   type LocalJobEvent,
   type LocalJobRequest,
@@ -420,122 +418,58 @@ describe("local-jobs/store", () => {
         }
       });
 
-      it("keeps nothing of a scope that has grown too long, and leaves the jobs that hold it as they were", () => {
-        const store = openStore();
-        try {
-          const record = store.openBrowsingScope(PERSON, "want-1");
-          record.opened(shop);
-          record.join("site-1", ["a"]);
-          record.join(undefined, ["x".repeat(BROWSING_SCOPE_MAX_LENGTH)]);
-          record.closed("site-1");
-          record.opened(bank);
-
-          expect(record.sessions()).toEqual([bank]);
-          expect(record.labelOf("site-1")).toEqual(["a"]);
-          expect(record.labelOf(undefined)).toHaveLength(1);
-          record[Symbol.dispose]();
-          record.join(undefined, ["late"]);
-          holding(store, "want-1", (again) => {
-            expect(again.sessions()).toEqual([]);
-            expect(again.labelOf(undefined)).toEqual([]);
-            again.opened(shop);
-          });
-          holding(store, "want-1", (again) => {
-            expect(again.sessions()).toEqual([shop]);
-          });
-        } finally {
-          store.close();
-        }
-      });
-
-      it("keeps a scope again once what made it too long has closed", () => {
-        const store = openStore();
-        try {
-          holding(store, "want-1", (record) => {
-            record.opened(shop);
-            record.opened(bank);
-            record.join("site-2", ["x".repeat(BROWSING_SCOPE_MAX_LENGTH)]);
-            record.closed("site-2");
-          });
-          holding(store, "want-1", (record) => {
-            expect(record.sessions()).toEqual([shop]);
-            expect(record.labelOf("site-2")).toEqual([]);
-          });
-        } finally {
-          store.close();
-        }
-      });
-
-      it("keeps the scopes last written, those with an open session first", () => {
-        const store = openStore();
-        const sessionsOf = (scope: string) =>
-          holding(store, scope, (record) => record.sessions().length);
-        const labelOf = (scope: string) =>
-          holding(store, scope, (record) => record.labelOf(undefined).length);
-        try {
-          for (let index = 0; index < BROWSING_MAX_SCOPES - 1; index += 1) {
-            holding(store, `want-${index}`, (record) => record.opened(shop));
-          }
-          holding(store, "empty-0", (record) => record.join(undefined, ["a"]));
-          holding(store, "want-0", (record) => record.join("site-1", ["a"]));
-          const before = labelOf("empty-0");
-          holding(store, "empty-1", (record) => record.join(undefined, ["a"]));
-
-          expect(before).toBe(1);
-          expect(labelOf("empty-0")).toBe(0);
-          expect(labelOf("empty-1")).toBe(1);
-          expect(sessionsOf("want-1")).toBe(1);
-          holding(store, "want-new", (record) => record.opened(shop));
-          holding(store, "want-newer", (record) => record.opened(shop));
-          expect(labelOf("empty-1")).toBe(0);
-          expect(sessionsOf("want-0")).toBe(1);
-          expect(sessionsOf("want-1")).toBe(0);
-          expect(sessionsOf("want-2")).toBe(1);
-          holding(
-            store,
-            "theirs",
-            (record) => record.opened(shop),
-            "did:key:z",
-          );
-          expect(sessionsOf("want-2")).toBe(1);
-        } finally {
-          store.close();
-        }
-      });
-
-      it("drops no scope that a job holds, and writes nothing for one that has not changed", async () => {
+      it("keeps a scope however long its record grows, and writes nothing for one that has not changed", async () => {
         const dir = await Deno.makeTempDir({ prefix: "local-jobs-store-" });
         const path = join(dir, "jobs.sqlite");
         const store = LocalJobStore.open(path);
         const database = new Database(path);
-        const rows = () =>
-          (database.prepare("SELECT scope FROM browsing_scopes").all() as {
-            scope: string;
-          }[]).map(({ scope }) => scope);
-        const written = () =>
-          database.prepare("SELECT max(used) AS used FROM browsing_scopes")
-            .get();
+        const version = () =>
+          database.prepare("PRAGMA data_version").get() as {
+            data_version: number;
+          };
         try {
-          const held = store.openBrowsingScope(PERSON, "want-held");
-          held.opened(shop);
-          const before = written();
-          held.join("web-1", ["a"]);
-          const unchanged = written();
-          for (let index = 0; index < BROWSING_MAX_SCOPES; index += 1) {
-            holding(store, `want-${index}`, (record) => record.opened(shop));
-          }
-          const holdingIt = rows();
-          held[Symbol.dispose]();
-          holding(store, "want-new", (record) => record.opened(shop));
+          const long = "x".repeat(1 << 21);
+          holding(store, "want-1", (record) => {
+            record.opened(shop);
+            record.join(undefined, [long]);
+          });
+          holding(store, "want-1", (record) => {
+            const before = version();
+            record.join(undefined, [long]);
+            record.join("site-1", []);
 
-          expect(unchanged).toEqual(before);
-          expect(holdingIt).toContain("want-held");
-          expect(rows()).not.toContain("want-held");
-          expect(rows()).toHaveLength(BROWSING_MAX_SCOPES);
+            expect(version()).toEqual(before);
+            record.join("site-1", ["a"]);
+            expect(version()).not.toEqual(before);
+          });
+          holding(store, "want-1", (record) => {
+            expect(record.sessions()).toEqual([shop]);
+            expect(record.labelOf(undefined)).toEqual([long]);
+            expect(record.labelOf("site-1")).toEqual(["a"]);
+          });
         } finally {
           database.close();
           store.close();
           await Deno.remove(dir, { recursive: true });
+        }
+      });
+
+      it("keeps every one of a person's scopes, however many there are", () => {
+        const store = openStore();
+        try {
+          holding(store, "want-1", (record) => record.opened(shop));
+          for (let index = 0; index < 101; index += 1) {
+            holding(
+              store,
+              `want-${index + 2}`,
+              (record) => record.opened(bank),
+            );
+          }
+          holding(store, "want-1", (record) => {
+            expect(record.sessions()).toEqual([shop]);
+          });
+        } finally {
+          store.close();
         }
       });
 
@@ -575,6 +509,29 @@ describe("local-jobs/store", () => {
 
         expect(store.get("job-1")?.browses).toBe(true);
         expect(store.get("job-2")).not.toHaveProperty("browses");
+      } finally {
+        store.close();
+      }
+    });
+
+    it("lists the receipts of a job that has any, though it never started a browsing run, and none of one that has none", () => {
+      const store = openStore();
+      try {
+        store.enqueue("cfs:weaver", "ask", "refused", request());
+        store.enqueue("cfs:weaver", "ask", "quiet", request());
+        store.claimNext();
+        store.claimNext();
+        const receipt = {
+          type: "start",
+          task: "Find blue socks.",
+          outcome: "refused",
+        };
+
+        store.report("job-1", "receipt", receipt);
+
+        expect(store.get("job-1")?.receipts).toEqual([receipt]);
+        expect(store.get("job-1")).not.toHaveProperty("browses");
+        expect(store.get("job-2")).not.toHaveProperty("receipts");
       } finally {
         store.close();
       }
@@ -1129,6 +1086,168 @@ describe("local-jobs/store", () => {
     });
   });
 
+  describe("wantChanged()", () => {
+    const shop = { name: "site-1", site: "https://shop.example" };
+
+    /** A job of `person`'s want `want`, in `scope`, holding the want's grant. */
+    const wantJob = (
+      want: string,
+      scope: string | undefined,
+      person = PERSON,
+    ): LocalJobRequest => ({
+      ...request(),
+      ...SESSIONS,
+      context: {
+        person,
+        wants: [want],
+        ...(scope !== undefined ? { browsingScope: scope } : {}),
+        standingGrants: [{ want, text: request().task }],
+      },
+    });
+
+    /** What the command host says of `person`'s want `want`. */
+    const change = (
+      want: string,
+      live: boolean,
+      grant: string | null,
+      person = PERSON,
+    ) => ({ want, person, live, grant });
+
+    /** The words of the grant every job here holds. */
+    const WORDS = request().task;
+
+    it("names the running jobs whose grant has ended, and gives every job of the want its grant only when the latest word gives it for its words", () => {
+      const store = openStore();
+      try {
+        const add = (key: string, job: LocalJobRequest) =>
+          store.enqueue("cfs:weaver", "ask", key, job);
+        add("running", wantJob("want-1", "want-1"));
+        add("queued", wantJob("want-1", "want-1"));
+        add("other", wantJob("want-2", "want-1"));
+        add("theirs", wantJob("want-1", "want-1", "did:key:zSomeoneElse"));
+        add("unheard", wantJob("want-3", "want-3"));
+        store.claimNext();
+        const flagged = () =>
+          store.list(10).filter((job) => store.standingGrantEnded(job.request))
+            .map((job) => job.idempotencyKey);
+        const ended = (live: boolean, grant: string | null) =>
+          store.wantChanged(change("want-1", live, grant));
+
+        expect(ended(true, WORDS)).toEqual({ grantEnded: [], scopeEnded: [] });
+        expect(flagged()).toEqual([]);
+        expect(ended(true, null).grantEnded).toEqual(["job-1"]);
+        expect(flagged()).toEqual(["queued", "running"]);
+        expect(ended(true, WORDS).grantEnded).toEqual([]);
+        expect(flagged()).toEqual([]);
+        expect(ended(true, "reorder wool socks").grantEnded).toEqual(["job-1"]);
+        expect(flagged()).toEqual(["queued", "running"]);
+        ended(true, WORDS);
+        expect(ended(false, WORDS)).toEqual({
+          grantEnded: ["job-1"],
+          scopeEnded: [],
+        });
+        add("later", wantJob("want-1", "want-1"));
+        expect(flagged()).toEqual(["later", "queued", "running"]);
+        const next = store.claimNext();
+        expect(next?.idempotencyKey).toBe("queued");
+        expect(next && store.standingGrantEnded(next.request)).toBe(true);
+      } finally {
+        store.close();
+      }
+    });
+
+    it("ends each scope whose latest job runs a want that is no longer live, and names the running jobs of those scopes", () => {
+      const store = openStore();
+      const sessionsOf = (scope: string, person = PERSON) => {
+        using record = store.openBrowsingScope(person, scope);
+        return record.sessions();
+      };
+      try {
+        store.enqueue(
+          "cfs:weaver",
+          "ask",
+          "first",
+          wantJob("want-1", "want-1"),
+        );
+        store.enqueue(
+          "cfs:weaver",
+          "ask",
+          "reply",
+          wantJob("want-2", "want-1"),
+        );
+        store.enqueue(
+          "cfs:weaver",
+          "ask",
+          "again",
+          wantJob("want-2", "want-2"),
+        );
+        store.enqueue("cfs:weaver", "ask", "own", wantJob("want-3", undefined));
+        store.claimNext();
+        for (const scope of ["want-1", "want-2", "want-3"]) {
+          using record = store.openBrowsingScope(PERSON, scope);
+          record.opened(shop);
+        }
+
+        const unended = [
+          store.wantChanged(change("want-1", false, null)),
+          store.wantChanged(change("want-2", true, null)),
+          store.wantChanged(change("want-2", false, null, "did:key:zOther")),
+        ];
+        const before = sessionsOf("want-1");
+        const ended = store.wantChanged(change("want-2", false, null));
+
+        expect(unended.map(({ scopeEnded }) => scopeEnded)).toEqual([
+          [],
+          [],
+          [],
+        ]);
+        expect(before).toEqual([shop]);
+        expect(ended).toEqual({ grantEnded: [], scopeEnded: ["job-1"] });
+        expect(sessionsOf("want-1")).toEqual([]);
+        expect(sessionsOf("want-2")).toEqual([]);
+        expect(sessionsOf("want-3")).toEqual([shop]);
+        const over = (scope: string) => store.browsingScopeEnded(PERSON, scope);
+        expect([over("want-1"), over("want-2"), over("want-3")])
+          .toEqual([true, true, false]);
+        store.wantChanged(change("want-3", false, null));
+        expect(sessionsOf("want-3")).toEqual([]);
+        expect(over("want-3")).toBe(true);
+        expect(store.browsingScopeEnded("did:key:zOther", "want-3")).toBe(
+          false,
+        );
+      } finally {
+        store.close();
+      }
+    });
+
+    it("leaves a job that holds an ended scope's record adding to it no more, and starts a later job afresh", () => {
+      const store = openStore();
+      try {
+        store.enqueue(
+          "cfs:weaver",
+          "ask",
+          "first",
+          wantJob("want-1", "want-1"),
+        );
+        const held = store.openBrowsingScope(PERSON, "want-1");
+        held.opened(shop);
+
+        store.wantChanged(change("want-1", false, null));
+        held.opened({ name: "site-2", site: "https://bank.example" });
+        const during = store.openBrowsingScope(PERSON, "want-1");
+        held[Symbol.dispose]();
+        during.opened(shop);
+        during[Symbol.dispose]();
+        using after = store.openBrowsingScope(PERSON, "want-1");
+
+        expect(held.sessions()).toHaveLength(2);
+        expect(after.sessions()).toEqual([shop]);
+      } finally {
+        store.close();
+      }
+    });
+  });
+
   describe("reading", () => {
     it("returns `undefined` for a job it does not hold", () => {
       expect(openStore().get("job-404")).toBeUndefined();
@@ -1431,6 +1550,84 @@ describe("local-jobs/store", () => {
       });
       expect(store.get("job-2")?.state).toBe("queued");
       expect(store.recover()).toEqual([]);
+    });
+
+    it("holds the queued jobs that read the person's consent until a command host that sends wants has sent what it owed, and no other", () => {
+      const store = openStore();
+      store.enqueue("cfs:weaver", "ask", "consent", {
+        ...request(),
+        ...SESSIONS,
+        context: { person: PERSON },
+      });
+      store.enqueue("cfs:weaver", "ask", "plain", request());
+
+      store.recover(new Set(), true);
+      store.enqueue("cfs:weaver", "ask", "later", {
+        ...request(),
+        ...SESSIONS,
+        context: { person: PERSON },
+      });
+      const before = [store.claimNext()?.id, store.claimNext()?.id];
+      const none = store.claimNext();
+      const delivered = [store.wantsDelivered(), store.wantsDelivered()];
+
+      expect(before).toEqual(["job-2", "job-3"]);
+      expect(none).toBeUndefined();
+      expect(delivered).toEqual([true, false]);
+      expect(store.claimNext()?.id).toBe("job-1");
+    });
+
+    it("holds the follow-up it opens for a job it ends", () => {
+      const store = openStore();
+      store.enqueue("cfs:weaver", "ask", "consent", {
+        ...request(),
+        ...SESSIONS,
+        context: { directCommand: { person: PERSON } },
+      });
+      store.claimNext();
+      store.acceptMessage("job-1", {
+        caller: "cfs:weaver",
+        idempotencyKey: "then",
+        message: "And the red ones?",
+        directCommand: { person: PERSON },
+      });
+
+      store.recover(new Set(["job-1"]), true);
+      const followUp = store.get("job-1")?.continuedBy;
+      const held = store.claimNext();
+      store.wantsDelivered();
+
+      expect(followUp).toBeDefined();
+      expect(held).toBeUndefined();
+      expect(store.claimNext()?.id).toBe(followUp);
+    });
+
+    it("holds nothing when the command host does not say it sends wants", () => {
+      const store = openStore();
+      store.enqueue("cfs:weaver", "ask", "consent", {
+        ...request(),
+        ...SESSIONS,
+        context: { person: PERSON },
+      });
+
+      store.recover();
+
+      expect(store.claimNext()?.id).toBe("job-1");
+    });
+
+    it("holds nothing when the command host said so before it ran", () => {
+      const store = openStore();
+      store.enqueue("cfs:weaver", "ask", "consent", {
+        ...request(),
+        ...SESSIONS,
+        context: { person: PERSON },
+      });
+
+      const delivered = store.wantsDelivered();
+      store.recover(new Set(), true);
+
+      expect(delivered).toBe(false);
+      expect(store.claimNext()?.id).toBe("job-1");
     });
   });
 

@@ -49,12 +49,6 @@ env:
   # Empty unless a caller names a seed, and an empty value leaves every runner
   # on the seed of the commit under test.
   CF_TEST_SHUFFLE_SEED: ${{ inputs.shuffle-seed }}
-  # Where the record store and the selection manifests are, as every
-  # workflow reading or writing them names it. An unset variable leaves the
-  # default in place.
-  TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
-  TEST_RECORDS_PREFIX: ${{ vars.TEST_RECORDS_PREFIX }}
-  TEST_SELECTION_PREFIX: ${{ vars.TEST_SELECTION_PREFIX }}
   # The image every job here runs on. GitHub moves the label to each later
   # Ubuntu release, and the jobs of one run can have different releases while
   # it does. A binary that one job builds runs on the release of any other:
@@ -66,7 +60,8 @@ env:
   WORK_TIMEOUT_MINUTES: &work-timeout 30
   JOB_TIMEOUT_MINUTES: &job-timeout 40
   # A lane of the full run is packed to finish inside FULL_LANE_BOUND_SECONDS
-  # in tasks/test-selection/policy.ts, so the lanes' bounds sit above that.
+  # in LABS_DIALS (tasks/ci-repository.ts), so the lanes' bounds sit above
+  # that.
   LANE_WORK_TIMEOUT_MINUTES: &lane-work-timeout 60
   LANE_JOB_TIMEOUT_MINUTES: &lane-job-timeout 70
 
@@ -89,7 +84,7 @@ jobs:
   # ---------------------------------------------------------------------------
   # The tests. Every test the repository has is declared in the test topology
   # (tasks/test-topology.ts), and a lane runs its share of them through
-  # tasks/ci-lane.ts. Nothing here names a suite: adding a test, a kind of
+  # `tasks/ci.ts lane`. Nothing here names a suite: adding a test, a kind of
   # test, or a configuration of existing tests is a change to the topology and
   # never to this file. docs/development/test-selection.md is the guide.
   #
@@ -145,7 +140,7 @@ jobs:
           else
             set -- --full
           fi
-          run=$(deno run -A tasks/ci-lane.ts --lane-count "$@")
+          run=$(deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane --lane-count "$@")
           of=$(jq -er '.of | numbers' <<< "$run")
           args=$(jq -er '.args | join(" ")' <<< "$run")
           lanes=$(jq -cn --argjson of "$of" '[range(1; $of + 1)]')
@@ -215,7 +210,7 @@ jobs:
         working-directory: ${{ env.CHECKOUT }}
         run: |
           # shellcheck disable=SC2086
-          deno run -A tasks/ci-lane.ts $LANE_ARGS --dry-run
+          deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --dry-run
 
       - name: 🧮 Resolve what the lanes' binaries are built from
         id: binary-cache-key
@@ -287,7 +282,7 @@ jobs:
           ulimit -c unlimited
           sudo sysctl -w kernel.core_pattern="$RUNNER_TEMP/ci-lane-cores/core.%e.%p"
           # shellcheck disable=SC2086
-          exec deno run -A tasks/ci-lane.ts $LANE_ARGS --described
+          exec deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts lane $LANE_ARGS --described
 
       # A lane that failed, or that excused a failure too flaky to fail the
       # run for, keeps its directory. One that excused a failure passes, so
@@ -306,11 +301,11 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-      # The whole of what the lane converted, rather than its reports alone:
-      # a measured set the lane saw fail is marked by a file beside its
-      # report, and the file saying whether the compile cache was restored
-      # sits beside the reports. A re-run of the lane replaces what the
-      # attempt before it uploaded, so Status reads each lane once.
+      # The whole of what the lane converted, rather than its reports alone: a
+      # measured set the lane saw fail is marked by a file beside its report,
+      # and the file saying which capability made the lane's coverage
+      # incomparable sits beside the reports. A re-run of the lane replaces what
+      # the attempt before it uploaded, so Status reads each lane once.
       #
       # An artifact is rooted at the directory its path names, and the
       # readers find a set's report by the layout under the coverage
@@ -460,7 +455,7 @@ jobs:
           if [[ "$(jq -r '.tests.result' <<< "$JOB_RESULTS")" != success ]]; then
             args+=(--tests-failed)
           fi
-          deno run -A tasks/coverage-gate.ts "${args[@]}"
+          deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts coverage-gate "${args[@]}"
 
       # A fork's pull request gets a read-only token here, so the gate writes
       # the comment it wants posted to an artifact, and the Pull Request
@@ -481,7 +476,9 @@ jobs:
       - name: 📊 Report the run's coverage
         if: ${{ !cancelled() && github.event_name == 'push' }}
         timeout-minutes: *work-timeout
-        run: deno run -A tasks/coverage-report.ts --reports lane-coverage
+        run: >-
+          deno run -A --unstable-lazy-dynamic-imports tasks/ci.ts coverage-report
+          --reports lane-coverage
 
       # The record of each coverage gate this run judged, for the
       # test-selection publisher, which scores them, and for the run report,

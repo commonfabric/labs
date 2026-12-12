@@ -125,11 +125,12 @@ describe("fabrichat offers to an inbox that takes none", () => {
     room: CellAddress,
     profile: CellAddress,
   ): Promise<boolean> => {
-    const length = (await ada.read(["roster", "length"], { piece: room })) as
-      | number
-      | undefined ?? 0;
+    const length =
+      (await ada.read(["participants", "length"], { piece: room })) as
+        | number
+        | undefined ?? 0;
     for (let index = 0; index < length; index++) {
-      const known = await ada.link(["roster", index], { piece: room });
+      const known = await ada.link(["participants", index], { piece: room });
       if (known.id === profile.id && known.space === profile.space) return true;
     }
     return false;

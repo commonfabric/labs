@@ -140,11 +140,30 @@ describe("cf agent runner local jobs", () => {
         });
     });
 
+    it("declares that the command host sends wants only when it says so", () => {
+      const local = {
+        maxConcurrent: 1,
+        leaseSeconds: 300,
+        localJobsSocket: "/run/jobs.sock",
+        localJobProfiles: "/run/profiles.json",
+      };
+      const env = { env: () => undefined };
+
+      expect(resolveLocalJobsConfig({ ...local, hostSendsWants: true }, env))
+        .toMatchObject({ hostSendsWants: true });
+      expect(resolveLocalJobsConfig(local, env)).not.toHaveProperty(
+        "hostSendsWants",
+      );
+    });
+
     it("throws a validation error for a local flag without a socket, a socket without profiles, or a concurrency below one", () => {
       const base = { maxConcurrent: 1, leaseSeconds: 300 };
       const env = { env: () => undefined };
       expect(() => resolveLocalJobsConfig({ ...base, localOnly: true }, env))
         .toThrow(`"--local-only" needs "--local-jobs-socket".`);
+      expect(() =>
+        resolveLocalJobsConfig({ ...base, hostSendsWants: true }, env)
+      ).toThrow(`"--host-sends-wants" needs "--local-jobs-socket".`);
       expect(() =>
         resolveLocalJobsConfig({ ...base, localJobProfiles: "/p.json" }, env)
       ).toThrow(ValidationError);

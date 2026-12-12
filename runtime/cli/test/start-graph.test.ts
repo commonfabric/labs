@@ -120,6 +120,29 @@ describe("what starting a command reads", () => {
     });
   }
 
+  for (
+    const entry of [
+      "runtime/cli/commands/view.ts",
+      "runtime/cli/lib/view/parseworker.ts",
+      // Shell completion reads the view's language names on every Tab.
+      "runtime/cli/lib/completion/static.ts",
+    ]
+  ) {
+    it(`reads no TypeScript compiler for ${entry}`, async () => {
+      expect(reachedAmong(await startGraph(entry), ["npm:/typescript@"]))
+        .toEqual([]);
+    });
+  }
+
+  it("reads the TypeScript compiler for the parser `cf view` loads on selection", async () => {
+    const graph = await startGraph(
+      "runtime/cli/lib/view/languages/typescript/parse.ts",
+    );
+    expect(reachedAmong(graph, ["npm:/typescript@"])).toEqual([
+      "npm:/typescript@",
+    ]);
+  });
+
   it("reads a fraction of the runner for the Topics client", async () => {
     const graph = await startGraph("patterns/apps/topics/tools/topics.ts");
     expect(reachedAmong(graph, [

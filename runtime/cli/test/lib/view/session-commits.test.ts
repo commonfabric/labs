@@ -12,6 +12,10 @@ import { overlayBox } from "../../../lib/view/render.ts";
 import { Session } from "../../../lib/view/session.ts";
 import { wrappedRowAt } from "../../../lib/view/wrap.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../../../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../../../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 const FIRST = "commit aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SECOND = "commit bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

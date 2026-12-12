@@ -40,8 +40,7 @@ import {
   type RecordSurface,
   type Suite,
   type UnitRequest,
-} from "./suite.ts";
-import type { CapabilityId } from "../ci-capabilities.ts";
+} from "@commonfabric/ci/suite";
 import {
   collectVintages,
   VINTAGE_GATE,
@@ -92,6 +91,31 @@ export interface Gate {
    */
   reachedBy: ReachedBy;
 }
+
+/** The iframe patterns whose directories hold a guest bundle. */
+export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [
+  "patterns/examples/iframe-cursor-canvas/",
+  "patterns/examples/iframe-donut-menu/",
+  "patterns/examples/iframe-verb-list/",
+  "patterns/showcase/iframe-firebreak-commons/",
+  "patterns/showcase/iframe-impossible-machine/",
+  "patterns/showcase/iframe-orbital-salvage-yard/",
+  "patterns/showcase/iframe-ring-loops/",
+  "patterns/showcase/iframe-shared-tape-lab/",
+  "patterns/showcase/iframe-signal-atlas/",
+];
+
+/** The workspace packages whose sources the guest bundles inline. */
+const IFRAME_BUNDLE_PACKAGES: readonly string[] = [
+  "base/bytes",
+  "base/collections",
+  "base/content-hash",
+  "base/data-model",
+  "base/iframe-sandbox",
+  "base/js-values",
+  "base/platform",
+  "base/text",
+];
 
 /** The gates that read nothing but the working tree. */
 export const WORKING_TREE_GATES: readonly Gate[] = [
@@ -267,6 +291,33 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
       "tasks/check-pattern-tiers.ts",
       "tasks/pattern-files.ts",
       "tasks/pattern-tiers.ts",
+    ],
+  },
+  {
+    name: "check-iframe-bundles",
+    kind: "gate",
+    run: ["task", "check-iframe-bundles"],
+    // What a guest bundle inlines: the iframe patterns holding one, the
+    // module of another pattern one of them imports, the sources of the
+    // workspace packages the bundles draw on, and the lockfile pinning
+    // the rest. The manifests decide what each import resolves to, and
+    // the bundler is Deno's own, so the pin on Deno's version reaches the
+    // gate too. `gates.test.ts` holds the patterns listed here to the
+    // directories holding a bundle.
+    reachedBy: [
+      ...IFRAME_BUNDLE_PATTERNS,
+      "patterns/apps/shared-note/participant-name.ts",
+      "patterns/deno.jsonc",
+      ...IFRAME_BUNDLE_PACKAGES.flatMap((member) => [
+        `${member}/deno.jsonc`,
+        `${member}/src/`,
+      ]),
+      "deno.jsonc",
+      "deno.lock",
+      "mise.toml",
+      "tasks/check-iframe-bundles.ts",
+      "tasks/iframe-guest-bundles.ts",
+      "tasks/pattern-files.ts",
     ],
   },
   {
@@ -476,6 +527,28 @@ export const HISTORY_GATES: readonly Gate[] = [
 ];
 
 /**
+ * The command that runs `deno <run…>` under `run-recorded`, which records
+ * the run as the identity `name` of kind `kind` in the `repo` scope.
+ */
+export function recordedCommand(
+  kind: string,
+  name: string,
+  run: readonly string[],
+): string[] {
+  return [
+    Deno.execPath(),
+    "task",
+    "run-recorded",
+    kind,
+    "repo",
+    name,
+    "--",
+    Deno.execPath(),
+    ...run,
+  ];
+}
+
+/**
  * A suite of repository gates. Each gate is one unit holding one
  * identity, and running it is the whole of what a lane does with it, so
  * there is nothing finer to reach.
@@ -483,7 +556,7 @@ export const HISTORY_GATES: readonly Gate[] = [
 function gateSuite(
   id: string,
   gates: readonly Gate[],
-  needs: readonly CapabilityId[],
+  needs: readonly string[],
 ): Suite {
   const byName = new Map(gates.map((gate) => [gate.name, gate]));
   const recordSurfaces: RecordSurface[] = [
@@ -519,18 +592,10 @@ function gateSuite(
         const gate = byName.get(request.unit);
         if (gate === undefined) continue;
         invocations.push({
-          command: [
-            Deno.execPath(),
-            "task",
-            "run-recorded",
-            gate.kind,
-            "repo",
-            gate.name,
-            "--",
-            Deno.execPath(),
+          command: recordedCommand(gate.kind, gate.name, [
             ...gate.run,
             ...gate.args?.({ base }) ?? [],
-          ],
+          ]),
           cwd: gate.cwd === undefined
             ? context.root
             : `${context.root}/${gate.cwd}`,
@@ -643,19 +708,11 @@ async function cfcheckSuite(root: string): Promise<Suite> {
         .filter((unit) => known.has(unit));
       if (chosen.length === 0) return Promise.resolve([]);
       return Promise.resolve([{
-        command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "typecheck",
-          "repo",
-          name,
-          "--",
-          Deno.execPath(),
+        command: recordedCommand("typecheck", name, [
           "task",
           name,
           ...onlyArguments(chosen, chosen.length === units.length),
-        ],
+        ]),
         cwd: context.root,
       }]);
     },
@@ -710,22 +767,11 @@ async function patternCompatSuite(root: string): Promise<Suite> {
       if (keys.length === 0) return Promise.resolve([]);
       const whole = keys.length === units.length;
       return Promise.resolve([{
-        command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "gate",
-          "repo",
-          name,
-          "--",
-          Deno.execPath(),
+        command: recordedCommand("gate", name, [
           "task",
           name,
-          ...onlyArguments(
-            keys.map((key) => byKey.get(key)!),
-            whole,
-          ),
-        ],
+          ...onlyArguments(keys.map((key) => byKey.get(key)!), whole),
+        ]),
         cwd: context.root,
       }]);
     },
@@ -837,19 +883,11 @@ async function patternVintageSuite(root: string): Promise<Suite> {
         .filter((unit) => known.has(unit));
       if (chosen.length === 0) return Promise.resolve([]);
       return Promise.resolve([{
-        command: [
-          Deno.execPath(),
-          "task",
-          "run-recorded",
-          "gate",
-          "repo",
-          VINTAGE_GATE,
-          "--",
-          Deno.execPath(),
+        command: recordedCommand("gate", VINTAGE_GATE, [
           "task",
           VINTAGE_GATE,
           ...onlyArguments(chosen, chosen.length === units.length),
-        ],
+        ]),
         cwd: context.root,
       }]);
     },

@@ -75,8 +75,6 @@ jobs:
       - name: 📊 Compact closed days
         env:
           TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
-          TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
-          TEST_RECORDS_PREFIX: ${{ vars.TEST_RECORDS_PREFIX }}
           COMPACT_DAYS: ${{ inputs.days }}
         run: |
           set -euo pipefail
@@ -87,9 +85,9 @@ jobs:
                 exit 1
                 ;;
             esac
-            deno run --allow-read --allow-env --allow-net \
-              tasks/test-records-compact.ts --days "${COMPACT_DAYS}"
+            deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
+              tasks/ci.ts records-compact --days "${COMPACT_DAYS}"
           else
-            deno run --allow-read --allow-env --allow-net \
-              tasks/test-records-compact.ts
+            deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
+              tasks/ci.ts records-compact
           fi

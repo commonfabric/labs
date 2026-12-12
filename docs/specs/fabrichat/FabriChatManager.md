@@ -43,7 +43,8 @@ loads a room when one of its reads reaches the room. The
 derivations that read rooms, `people` from the listed rooms' rosters, for a
 session that has sent `askForPeople`, and the notices with nothing left to
 tell from each notice's room's roster, first
-re-type the links to `ChatRoomLink`, which declares the rosters; nothing else
+re-type the links to `ChatRoomLink`, which declares each room's `participants`,
+a link to its roster; nothing else
 reads them. `outgoingNotices` leaves those notices out in a derivation of its
 own, which also leaves out a notice of a room the catalog says is deleted, and
 which reads no room, so that a change to the catalog, such as a new room,
@@ -132,8 +133,14 @@ one exception is a `joinRoom` marked `messageAct`, which a room sends with
 every message and reaction: none of those changes the title, so the manager
 reads nothing of the room for one. A message's carries its `activity`, which
 the membership takes where it differs, so the user's own messages keep their
-entry current while reading no room. The member who retitles a room tells
-their manager at once; another member's entry follows on their manager's next
+entry current while reading no room. A room marks every join it sends for a
+write in it, a message, a reaction or a retitle, `ifListed` (a `messageAct`
+join counts as one whether or not it says so): such a join brings a room the
+user's chats list up to date, and does nothing at all for any other, so
+writing in a room the user reached by its link, or forgot, leaves it unlisted
+or forgotten. The member who retitles a room tells their manager at once,
+where their chats list it; another member's entry follows on their manager's
+next
 event for that room other than a message or a reaction: their own retitle, an
 acceptance, a client's `joinRoom` when they open it, or the `joinRoom` their
 host sends for a notice in their share inbox that the room changed. Another
@@ -152,30 +159,24 @@ rest of Home's housekeeping has started (`adoptCatalogRoomsOf()` in
 `runtime/piece/src/ops/adopt-catalog-rooms.ts`): it vets the space as a visit
 does, and sends the manager's `joinRoom` for the room the space declares,
 under a request id naming the entry and its revision, so the manager records
-the outcome, a membership or a refusal, once per revision. A joined room joins
-the user to it, as a visit does: a user who saved a room has joined it. A
+the outcome, a membership or a refusal, once per revision. A user who saved a
+room has joined it, so the room is listed as a visit's join lists it. A
 space that declares no room, or that vetting refuses, is sent a `joinRoom`
 naming no room, which the manager refuses without reading anything, and which
-keeps the entry from being tried again until it changes; a visit to the room
-still joins it. An entry whose vetting fails otherwise is tried again at a
-later bring-up, and holds back no other entry. A membership adopted this way
+keeps the entry from being tried again until it changes, or until the manager
+discards the refusal
+([how long outcomes are kept](#how-long-outcomes-are-kept)), after which the
+next bring-up tries it once more; a visit to the room still joins it. An
+entry whose vetting fails otherwise is tried again at a later bring-up, and
+holds back no other entry. A membership adopted this way
 keeps the catalog entry's admission time as its `since`, so the room keeps its
-place in the list. The manager's handling of the join adds the user to the
-room's roster, and that event starts the room's piece on the host, as an event
-to a piece that isn't running does. The host adopts five entries at a time.
-After each five, once the scheduler is idle and its commits have landed, and
-once more after the last five, it stops each piece an event's delivery started
-since adoption began in the space of a room it joined
-(`Runner.releaseEventStart()`). It leaves running a piece that ran before, one
-that something else has since started, run or taken as a child, one with a
-start of it in flight, and one the scheduler holds an event for. So the room
-pieces running at once, and their scheduler nodes, are bounded by the five
-rather than by the catalog. The host then asks for the release of the
-documents nothing reads; a stopped room's documents stay loaded until a
-release pass that runs after its cells are garbage-collected, which nothing in
-adoption asks for. Stopping a room's piece does not undo what its start wrote
-into the room's space. Once every entry is adopted, adopting reads only Home's
-own records.
+place in the list. The manager's handling of the join writes only Home's
+records and sends the room no event, so adopting starts no room's piece; the
+user is listed on the room's roster by whoever offered them the room, or by
+their own visit to it. The host adopts five entries at a time, and after each
+five asks for the release of the documents nothing reads, so what vetting
+loads from the rooms' spaces is bounded by the five rather than by the
+catalog. Once every entry is adopted, adopting reads only Home's own records.
 
 `direct` holds one entry per counterpart, including forgotten rooms, for direct
 rooms this manager created or accepted. `openDirect` finds a direct room there
@@ -207,7 +208,9 @@ acceptance made on the user's behalf, with `keepArchived`, leaves it archived.
 `joinRoom` shares `accept`'s handling, with two differences: a join is always
 the user's own choice, so it restores an archived entry whatever it says of
 `keepArchived`, and it lists a direct room this user created, which `accept`
-refuses, without changing `direct`. A join of a room the catalog keeps as saved
+refuses, without changing `direct`. A join marked `ifListed` takes neither
+handling for a room the user's chats don't list as saved: it lists nothing and
+restores nothing. A join of a room the catalog keeps as saved
 that names no `requestId` changes no membership and records nothing; it brings
 the entry's title up to the room's, as described below, unless it is marked
 `messageAct`. A room offered to the
@@ -220,13 +223,61 @@ entry too. A room's successful message or reaction supplies this declaration
 when its space's root names that room. A manager given no catalog keeps one of
 its own.
 
-Creating, accepting, or joining a room also adds this user's profile to the
-room's participants, through the room's `addParticipant`, from an event of its
-own that follows. Accepting or joining a room needs no profile: one accepted
-before the user's profile resolves is recorded all the same, and the user
-isn't added.
+Creating a room also adds this user's profile to the room's participants,
+through the room's `addParticipant`, from an event of its own that follows.
 Offering a new room to a member adds that member's profile the same way (see
-[first contact](#first-contact)).
+[first contact](#first-contact)). Accepting or joining a room writes nothing in
+the room's space and needs no profile: a member offered the room by a profile
+is on its roster already, and a host lists a member the roster misses when
+they open the room
+([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)).
+
+### How long outcomes are kept
+
+Every outcome the manager records in `requests` is dated with the handler
+clock's reading, as `at`. Each time it records one, by any act, it sends an
+event of its own (`pruneOutcomes`) that discards each `done` or `refused`
+outcome dated more than fifteen days before (`OUTCOME_RETENTION_NSEC` in
+`manager.tsx`), and, of those left, all but the latest 200 with the new one
+among them (`OUTCOME_COUNT_CAP`): the earliest dated go first, and among
+outcomes dated alike, the greatest ids. The new one is never discarded. The
+outcome of a catalog entry's adoption, under the adoption request id for the
+entry the catalog holds at its current revision (`marksAdoption()`), is not
+counted, and is discarded only by age: it marks the entry tried, and an account
+with more such entries than the count would otherwise discard its markers, and
+every other outcome, as each bring-up tried the entries again. An outcome under
+an id of that form that marks no entry the catalog holds, at a revision it no
+longer has or for a space it doesn't list, is counted like any other, so the
+outcomes left uncounted are at most one per catalog entry. Discarding reads the
+catalog for that. An outcome it finds undated is dated then, so it is kept for
+fifteen days from that event, unless the count discards it at once; for such an
+outcome, `at` is when it was found. A `pending` outcome is neither dated nor
+discarded. So `requests` holds at most a little over 200 outcomes besides
+adoptions', and two records apart by more than fifteen days leave none of the
+earlier's outcomes behind. Discarding reads every outcome, and an outcome
+recorded from labeled data carries that label, so it runs apart from the act
+that sent it: a start that read every outcome would be held to each one's label,
+and refused its write into the new room's space.
+
+What reads a discarded outcome reads it as never recorded. A start sent again
+under its id starts afresh, as
+[`ChatManagerOutput`](ChatManagerOutput.md#facts) says. A room's add whose
+verdict is discarded shows no `delivery` again
+([`ChatRoomOutput`](ChatRoomOutput.md#facts)). A catalog entry whose adoption
+refusal is discarded, fifteen days after it was recorded, is tried again at
+the next bring-up ([adopting](#adopting-the-catalogs-rooms)), and its refusal
+recorded anew.
+
+Each start's outcome is also shown to the session that sent it, in that
+session's `startOutcomes`, which holds the latest sixteen
+(`START_OUTCOMES_KEPT`), each a copy of the outcome as recorded. The start
+sends it there in an event of its own (`listStartOutcome`), which runs as the
+session that sent the start, so that no start reads the outcomes listed
+before it, for the same reason. A start sent again under an id already
+decided changes nothing else, and is shown its outcome again, so a session
+that resends a start learns its outcome there while `requests` keeps it; a
+refusal shows the recorded reason, which for a counterpart that is no
+principal leaves out the text the session sent.
 
 ## Creating a room
 

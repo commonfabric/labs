@@ -31,16 +31,13 @@ import {
 } from "@commonfabric/test-support/records";
 import { pinShuffleSeed } from "@commonfabric/test-support/shuffle";
 import { maxOf } from "@commonfabric/collections/math";
+import { cachedBinaries, type LabsCapability } from "./ci-capabilities.ts";
 import {
-  cachedBinaries,
-  CAPABILITIES,
-  type Capability,
-  type CapabilityId,
   openCapabilities,
   type OpenedCapabilities,
   resolveCapabilities,
   takeGithubToken,
-} from "./ci-capabilities.ts";
+} from "@commonfabric/ci/capabilities";
 import {
   addLaneResults,
   batchesOf,
@@ -59,31 +56,40 @@ import {
   runBatch,
   spoolRecords,
   stopOnSignals,
-} from "./ci-lane.ts";
+} from "@commonfabric/ci/lane";
 import { defaultBase, gitIn } from "./repository-files.ts";
 import {
   finishRunRecording,
   type RunRecording,
   startRunRecording,
 } from "./test-records.ts";
-import { pricedForRun, type PricedManifest } from "./test-selection/census.ts";
-import { duration } from "./test-selection/duration.ts";
-import type { Manifest, ManifestEntry } from "./test-selection/manifest.ts";
+import {
+  pricedForRun,
+  type PricedManifest,
+} from "@commonfabric/ci/selection/census";
+import { duration } from "@commonfabric/ci/selection/duration";
+import type {
+  Manifest,
+  ManifestEntry,
+} from "@commonfabric/ci/selection/manifest";
 import {
   excused,
   type Plan,
   type Selection,
   suiteCharge,
-} from "./test-selection/plan.ts";
-import { fetchManifest } from "./test-selection/store.ts";
+} from "@commonfabric/ci/selection/plan";
+import { deriveDials } from "@commonfabric/ci/selection/policy";
+import { fetchManifest } from "@commonfabric/ci/selection/store";
 import {
   type FailedCommand,
   printSummary,
   type RunSummary,
   type TestResult,
   testTitle,
-} from "./test-summary.ts";
-import { loadTopology, type Suite } from "./test-topology.ts";
+} from "@commonfabric/ci/test-summary";
+import type { Suite } from "@commonfabric/ci/suite";
+import { wholeUnits } from "@commonfabric/ci/topology";
+import { LABS } from "./ci-repository.ts";
 import { BUILDING_SUITE } from "./test-topology/binaries.ts";
 import { changeReach, MODULE_EXTENSIONS } from "./typecheck.ts";
 
@@ -198,15 +204,9 @@ export function unitSources(
 export function sourceModules(
   sources: ReadonlyMap<string, readonly string[]>,
 ): string[] {
-  const modules = new Set<string>();
-  for (const files of sources.values()) {
-    for (const file of files) {
-      if (MODULE_EXTENSIONS.some((extension) => file.endsWith(extension))) {
-        modules.add(file);
-      }
-    }
-  }
-  return [...modules].sort();
+  return [...new Set([...sources.values()].flat())]
+    .filter((file) => MODULE_EXTENSIONS.some((ext) => file.endsWith(ext)))
+    .sort();
 }
 
 /**
@@ -294,8 +294,8 @@ export interface Gap {
  * rest are as they are.
  */
 export function workstationRegistry(
-  registry: ReadonlyMap<CapabilityId, Capability>,
-): Map<CapabilityId, Capability> {
+  registry: ReadonlyMap<string, LabsCapability>,
+): Map<string, LabsCapability> {
   return new Map(
     [...registry].map(([id, capability]) => [
       id,
@@ -316,10 +316,10 @@ export function workstationRegistry(
  * as each one's `missing` says. Nothing is changed by asking.
  */
 export async function machineLacks(
-  registry: ReadonlyMap<CapabilityId, Capability>,
+  registry: ReadonlyMap<string, LabsCapability>,
   root: string,
-): Promise<Map<CapabilityId, string>> {
-  const lacking = new Map<CapabilityId, string>();
+): Promise<Map<string, string>> {
+  const lacking = new Map<string, string>();
   for (const [id, capability] of registry) {
     const reason = await capability.missing?.({ root });
     if (reason !== undefined) lacking.set(id, reason);
@@ -333,9 +333,12 @@ export async function machineLacks(
  * it, and, for one that builds a binary, what the test building that binary
  * takes, since such a run builds it afresh where a lane mostly restores it.
  */
-export function setupCosts(manifest: Manifest): Map<CapabilityId, number> {
-  const costs = new Map<CapabilityId, number>();
-  for (const [id, capability] of CAPABILITIES) {
+export function setupCosts(
+  manifest: Manifest,
+  registry: ReadonlyMap<string, LabsCapability>,
+): Map<string, number> {
+  const costs = new Map<string, number>();
+  for (const [id, capability] of registry) {
     costs.set(
       id,
       capability.preparesRunner === true
@@ -344,7 +347,7 @@ export function setupCosts(manifest: Manifest): Map<CapabilityId, number> {
     );
   }
   for (const entry of manifest.entries) {
-    for (const [id, capability] of CAPABILITIES) {
+    for (const [id, capability] of registry) {
       if (capability.builds === undefined) continue;
       if (
         entry.suite === BUILDING_SUITE[capability.builds] &&
@@ -362,11 +365,14 @@ export function setupCosts(manifest: Manifest): Map<CapabilityId, number> {
  * needing `needs` is projected to take, at `costs`.
  */
 function setupSeconds(
-  costs: ReadonlyMap<CapabilityId, number>,
-  needs: Iterable<CapabilityId>,
+  costs: ReadonlyMap<string, number>,
+  needs: Iterable<string>,
+  registry: ReadonlyMap<string, LabsCapability>,
 ): number {
   let seconds = 0;
-  for (const id of resolveCapabilities(needs)) seconds += costs.get(id) ?? 0;
+  for (const id of resolveCapabilities(needs, registry)) {
+    seconds += costs.get(id) ?? 0;
+  }
   return seconds;
 }
 
@@ -388,46 +394,38 @@ export function gapOf(input: {
   reached: ReadonlyMap<string, number>;
   budgetSeconds: number;
 
+  /** Every capability a suite may need, by name. */
+  registry: ReadonlyMap<string, LabsCapability>;
+
   /** What this machine lacks, by capability, as `machineLacks()` says. */
-  lacking?: ReadonlyMap<CapabilityId, string>;
+  lacking?: ReadonlyMap<string, string>;
 }): Gap {
+  const keyOf = (entry: ManifestEntry) => `${entry.suite}\t${entry.unit}`;
   // A unit its suite runs whole runs every test it holds once the plan
   // selects any of them.
-  const whole = new Map(
-    input.suites.map((suite) => [suite.id, new Set(suite.whole)]),
-  );
+  const whole = wholeUnits(input.suites);
   const running = new Set<string>();
   const runWhole = new Set<string>();
   for (const lane of input.ci.lanes) {
     for (const { entry } of lane.selections) {
       running.add(testIdentityKey(entry.test));
-      if (whole.get(entry.suite)?.has(entry.unit)) {
-        runWhole.add(`${entry.suite}\t${entry.unit}`);
-      }
+      if (whole.has(keyOf(entry))) runWhole.add(keyOf(entry));
     }
   }
-  const inUnit = new Map<
-    string,
-    { suite: string; unit: string; hops: number; entries: ManifestEntry[] }
-  >();
-  for (const entry of input.manifest.entries) {
-    const key = `${entry.suite}\t${entry.unit}`;
-    const hops = input.reached.get(key);
-    if (hops === undefined) continue;
-    const held = inUnit.get(key);
-    if (held !== undefined) held.entries.push(entry);
-    else {
-      inUnit.set(key, {
-        suite: entry.suite,
-        unit: entry.unit,
-        hops,
-        entries: [entry],
-      });
-    }
-  }
+  const inUnit = Map.groupBy(
+    input.manifest.entries.filter((entry) => input.reached.has(keyOf(entry))),
+    keyOf,
+  );
   let covered = 0;
-  const units: { unit: GapUnit; entries: ManifestEntry[]; best: number }[] = [];
-  for (const [key, { suite, unit, hops, entries }] of inUnit) {
+  const units: {
+    key: string;
+    unit: GapUnit;
+    entries: ManifestEntry[];
+    best: number;
+  }[] = [];
+  for (const [key, entries] of inUnit) {
+    const { suite, unit } = entries[0]!;
+    const hops = input.reached.get(key)!;
     const left = runWhole.has(key)
       ? []
       : entries.filter((entry) => !running.has(testIdentityKey(entry.test)));
@@ -436,6 +434,7 @@ export function gapOf(input: {
       continue;
     }
     units.push({
+      key,
       unit: {
         suite,
         unit,
@@ -453,29 +452,31 @@ export function gapOf(input: {
   }
   units.sort((a, b) =>
     a.unit.hops - b.unit.hops || b.best - a.best ||
-    (a.unit.suite < b.unit.suite ? -1 : a.unit.suite > b.unit.suite ? 1 : 0) ||
-    (a.unit.unit < b.unit.unit ? -1 : a.unit.unit > b.unit.unit ? 1 : 0)
+    (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
   );
   // What each suite's share is charged is worked out again only for the
   // suite a unit adds to. The tests around a selection are read from the
   // entries of its unit, so each suite is priced over the entries of the
   // units it holds.
   const suites = new Map(input.suites.map((suite) => [suite.id, suite]));
-  const costs = setupCosts(input.manifest);
+  const costs = setupCosts(input.manifest, input.registry);
   const held = new Map<
     string,
     { selections: Selection[]; entries: ManifestEntry[]; seconds: number }
   >();
   let tests = 0;
-  let needs = new Set<CapabilityId>();
+  let needs = new Set<string>();
   const chosen: GapUnit[] = [];
   const over: GapUnit[] = [];
   const apart: Gap["apart"] = [];
   let projected = 0;
   for (const { unit, entries } of units) {
-    const reasons = resolveCapabilities(suites.get(unit.suite)?.needs ?? [])
+    const reasons = resolveCapabilities(
+      suites.get(unit.suite)?.needs ?? [],
+      input.registry,
+    )
       .flatMap((id) =>
-        CAPABILITIES.get(id)?.sharesCheckout === true
+        input.registry.get(id)?.sharesCheckout === true
           ? ["its servers share the checkout with its owner's own"]
           : input.lacking?.get(id) ?? []
       );
@@ -485,20 +486,21 @@ export function gapOf(input: {
     }
     const was = held.get(unit.suite) ??
       { selections: [], entries: [], seconds: 0 };
+    const selections = [...was.selections, ...unit.selections];
+    const shareEntries = [...was.entries, ...entries];
     const share = {
-      selections: [...was.selections, ...unit.selections],
-      entries: [...was.entries, ...entries],
-      seconds: 0,
+      selections,
+      entries: shareEntries,
+      seconds: suiteCharge(
+        { ...input.manifest, entries: shareEntries },
+        unit.suite,
+        selections,
+      ),
     };
-    share.seconds = suiteCharge(
-      { ...input.manifest, entries: share.entries },
-      unit.suite,
-      share.selections,
-    );
     const opening = new Set(needs);
     for (const need of suites.get(unit.suite)?.needs ?? []) opening.add(need);
     const trying = tests - was.seconds + share.seconds +
-      setupSeconds(costs, opening);
+      setupSeconds(costs, opening, input.registry);
     if (trying > input.budgetSeconds) {
       over.push(unit);
       continue;
@@ -539,10 +541,10 @@ function unitLine(unit: GapUnit): string {
  * those the budget left out, and those a workstation runs none of.
  */
 function leftOutLines(gap: Gap): string[] {
-  const named = (units: readonly GapUnit[]) => {
-    const rest = units.length - NAMED_LEFT_OUT;
+  const named = <T>(items: readonly T[], line: (item: T) => string) => {
+    const rest = items.length - NAMED_LEFT_OUT;
     return [
-      ...units.slice(0, NAMED_LEFT_OUT).map(unitLine),
+      ...items.slice(0, NAMED_LEFT_OUT).map((item) => line(item)),
       ...(rest > 0 ? [`  and ${rest} more`] : []),
     ];
   };
@@ -551,17 +553,12 @@ function leftOutLines(gap: Gap): string[] {
       `test-gap: left out ${gap.over.length} test unit(s) the change ` +
       `reaches, which would take the run past its ` +
       `${duration(gap.budgetSeconds)} budget; --seconds raises it:`,
-      ...named(gap.over),
+      ...named(gap.over, unitLine),
     ]),
     ...(gap.apart.length === 0 ? [] : [
       `test-gap: left out ${gap.apart.length} test unit(s) the change ` +
       `reaches that this machine does not run:`,
-      ...gap.apart.slice(0, NAMED_LEFT_OUT).map(({ unit, reason }) =>
-        `${unitLine(unit)}: ${reason}`
-      ),
-      ...(gap.apart.length > NAMED_LEFT_OUT
-        ? [`  and ${gap.apart.length - NAMED_LEFT_OUT} more`]
-        : []),
+      ...named(gap.apart, ({ unit, reason }) => `${unitLine(unit)}: ${reason}`),
     ]),
   ];
 }
@@ -731,8 +728,11 @@ export interface GapContext {
   /** The GitHub token, for the suites that declare they ask the API. */
   githubToken?: string;
 
-  /** Every capability, by name. Defaults to `CAPABILITIES`. */
-  registry?: ReadonlyMap<CapabilityId, Capability>;
+  /** Every capability, by name. */
+  registry: ReadonlyMap<string, LabsCapability>;
+
+  /** What gives a failing test the command that runs it again. */
+  rerun: (record: TestRecord) => Promise<string | undefined>;
 }
 
 /**
@@ -757,13 +757,10 @@ export async function runGap(gap: Gap, context: GapContext): Promise<GapRun> {
   const flaky = new Set(
     excused(context.manifest).map((held) => testIdentityKey(held.test)),
   );
-  const registry = workstationRegistry(context.registry ?? CAPABILITIES);
+  const registry = workstationRegistry(context.registry);
   const workDir = await Deno.makeTempDir({ prefix: "test-gap-" });
   const batches = batchesOf(context.suites, context.manifest, selections);
-  const needs = new Set<CapabilityId>();
-  for (const batch of batches) {
-    for (const need of batch.suite.needs) needs.add(need);
-  }
+  const needs = new Set(batches.flatMap((batch) => batch.suite.needs));
   const lane: LaneOptions = {
     lane: 1,
     full: false,
@@ -900,7 +897,7 @@ export async function runGap(gap: Gap, context: GapContext): Promise<GapRun> {
       }
     }
   }
-  await rerunCommands(context.root)(tests.values());
+  await rerunCommands(context.rerun)(tests.values());
   run.summary = {
     tests: [...tests.values()],
     commands,
@@ -935,7 +932,10 @@ export function afterSummaryLines(gap: Gap, run: GapRun): string[] {
 }
 
 /** What the command reads besides the working tree. */
-export interface GapDeps extends Pick<LaneDeps, "manifest" | "topology"> {
+export interface GapDeps extends Pick<LaneDeps, "manifest"> {
+  /** The repository whose tests run. */
+  repository: typeof LABS;
+
   /** Where the run's test records go, and how they are sent once it ends. */
   recording: () => Promise<RunRecording>;
 
@@ -947,9 +947,6 @@ export interface GapDeps extends Pick<LaneDeps, "manifest" | "topology"> {
    * anything is planned or run, as a lane takes it.
    */
   githubToken?: string;
-
-  /** Every capability, by name. Defaults to `CAPABILITIES`. */
-  registry?: ReadonlyMap<CapabilityId, Capability>;
 }
 
 /**
@@ -970,7 +967,8 @@ export async function main(
   }
   const base = options.base ?? await defaultBase(gitIn(root));
   const changed = await localChanges(root, base);
-  const suites = await (deps.topology ?? loadTopology)(root);
+  const { repository } = deps;
+  const suites = await repository.topology(root);
   const fetched = await resolveManifest({ root }, deps);
   if (fetched.unreachable) {
     throw new Error(
@@ -985,6 +983,8 @@ export async function main(
     changed,
     landed,
     full: false,
+    dials: deriveDials(repository.dials),
+    excluded: repository.coverage.excluded,
   });
   // A pull request prices the suites of the coverage gates it chose as run
   // with coverage on. This run measures nothing, so it prices none so.
@@ -997,7 +997,8 @@ export async function main(
     ci: laid,
     reached: unitsReached(changed, reach(changed), sources),
     budgetSeconds: options.seconds,
-    lacking: await machineLacks(deps.registry ?? CAPABILITIES, root),
+    registry: repository.capabilities,
+    lacking: await machineLacks(repository.capabilities, root),
   });
   for (const line of describeGap(gap, changed.size, base)) console.log(line);
   if (options.dryRun || gap.chosen.length === 0) return 0;
@@ -1018,7 +1019,8 @@ export async function main(
       ...(deps.githubToken === undefined
         ? {}
         : { githubToken: deps.githubToken }),
-      ...(deps.registry === undefined ? {} : { registry: deps.registry }),
+      registry: repository.capabilities,
+      rerun: repository.rerunCommand(root),
     });
   } finally {
     await finishRunRecording(recording);
@@ -1035,7 +1037,8 @@ if (import.meta.main) {
   const githubToken = takeGithubToken();
   Deno.exitCode = await main(Deno.args, Deno.cwd(), {
     ...(githubToken === undefined ? {} : { githubToken }),
-    manifest: fetchManifest,
+    manifest: ({ at }) => fetchManifest({ at, store: LABS.store }),
+    repository: LABS,
     recording: () => startRunRecording(),
     stop: stopOnSignals,
   });

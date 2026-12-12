@@ -94,6 +94,18 @@ describe("ServingWorkerPool", () => {
       );
     });
 
+    it("starts each worker's host with the spaces at a host the launch names", async () => {
+      const started = start({
+        spareWorkers: 1,
+        route: new URL("http://localhost:8000"),
+        spaceHostMap: { [alpha]: "https://estuary.example" },
+      });
+      await started.ready;
+      expect(workers()[0].spaceHostMap).toEqual({
+        [alpha]: "https://estuary.example",
+      });
+    });
+
     it("starts no worker while no space has anything to serve", async () => {
       start();
       await clock.settle();

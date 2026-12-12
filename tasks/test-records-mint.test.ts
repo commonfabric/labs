@@ -16,7 +16,7 @@ import {
   usernameOfDisplayName,
 } from "./test-records-mint.ts";
 import { generateIdentity, open } from "./test-records-crypto.ts";
-import { parsePersonalKeyFile } from "./test-records-config.ts";
+import { LABS_STORE, parsePersonalKeyFile } from "./test-records-config.ts";
 import {
   afterEach,
   beforeEach,
@@ -116,7 +116,7 @@ describe("test-records-mint", () => {
         ),
       }, "octocat");
       expect(email).toBe(
-        "test-records-gh-octocat@commontools-core.iam.gserviceaccount.com",
+        "test-records-gh-octocat@cf-test-record-keys.iam.gserviceaccount.com",
       );
       expect(log.length).toBe(2);
       expect(log[1]?.method).toBe("POST");
@@ -583,27 +583,6 @@ describe("test-records-mint", () => {
       expect(log).toEqual([]);
     });
 
-    it("refuses a store prefix no key can write under before touching anything", async () => {
-      const log: string[] = [];
-      const identity = await generateIdentity();
-      await expect(runMint({
-        recipient: identity.recipient,
-        username: "octocat",
-        out,
-        client: {
-          token: "t",
-          awaitVisibility: noWait,
-          fetchImpl: mintFetch(log),
-        },
-        env: (name) =>
-          name === "TEST_RECORDS_PREFIX" ? "elsewhere/records" : undefined,
-      })).rejects.toThrow(
-        "the configured store prefix elsewhere/records is not in " +
-          "DATASET_PREFIXES",
-      );
-      expect(log).toEqual([]);
-    });
-
     it("refuses a malformed username before touching anything", async () => {
       const log: string[] = [];
       const identity = await generateIdentity();
@@ -665,7 +644,7 @@ describe("test-records-mint", () => {
       }) as typeof fetch;
     }
 
-    it("mints into the bucket the environment names and reports the fingerprint", async () => {
+    it("mints into the bucket of this repository's store and reports the fingerprint", async () => {
       const identity = await generateIdentity();
       const githubOutput = join(out, "github-output.txt");
       const env: Record<string, string> = {
@@ -693,8 +672,12 @@ describe("test-records-mint", () => {
       );
       expect(code).toBe(0);
       expect(waits).toEqual([]);
+      // The store is this repository's whatever the environment says.
+      expect(
+        requests.some((line) => line.includes(`/b/${LABS_STORE.bucket}/`)),
+      ).toBe(true);
       expect(requests.some((line) => line.includes("/b/probe-bucket/")))
-        .toBe(true);
+        .toBe(false);
       const fingerprint = (await Deno.readTextFile(githubOutput))
         .match(/^fingerprint=([0-9a-f]{32})\n$/)?.[1];
       expect(fingerprint).toBeDefined();
@@ -731,7 +714,7 @@ describe("test-records-mint", () => {
             return Promise.resolve(
               new Response(
                 JSON.stringify(
-                  "test-records-gh-octocat@commontools-core." +
+                  "test-records-gh-octocat@cf-test-record-keys." +
                     "iam.gserviceaccount.com does not exist",
                 ),
                 { status: 404 },

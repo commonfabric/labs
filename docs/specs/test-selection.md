@@ -8,10 +8,25 @@ use them, and [the archived plan this comes
 from](../history/plans/pull-request-test-selection.md) records the
 reasoning behind it. It rests on
 [test-run records](test-records.md), whose store it reads and beside whose
-dataset area it writes. The implementation is `tasks/test-selection/`, and
+dataset area it writes. The implementation is the workspace package
+`@commonfabric/ci` (`base/ci`), under `base/ci/src/test-selection/`, and
 the manifest format itself is
 `base/test-support/src/records/selection.ts`, beside the record schema
 it is the counterpart of.
+
+Nothing here is particular to one repository. A repository describes itself
+with one `Repository` value (`base/ci/src/repository.ts`), which carries its
+name, its dials, its topology, its capabilities, and its coverage members,
+exclusions, and source rules, and every repository's record store is derived
+from its name. This repository is one consumer, whose value is `LABS` in
+`tasks/ci-repository.ts`: its dials are `LABS_DIALS` there, its coverage
+exclusions `EXCLUDED_FROM_COVERAGE_GATE` in `tasks/test-topology/unit.ts`, its
+coverage source rules `LABS.coverage.sources`, which states `owes()` and
+takes the rest from `tasks/coverage-paths.ts` (the paths the figures count,
+their groups, and the LCOV test names its instrumenting producers write),
+and its capabilities in `tasks/ci-capabilities.ts`. Where this document names a dial's value, or
+says what a suite or member of this repository does, it is describing that
+consumer.
 
 ## What the score measures
 
@@ -835,7 +850,8 @@ A pull request's scale is one unless a label says otherwise. Every label
 whose name begins `ci:`, in any spelling or capitalization, says how much
 the pull request runs, and each must be one of two forms:
 
-- `FULL_RUN_LABEL`, `ci: full`, which makes the run the full one;
+- `ci: full`, the same label in every repository, which makes the run
+  the full one;
 - `ci: <n>x`, where `<n>` is a non-negative decimal written as digits
   with an optional fraction or as a fraction alone, which makes the scale
   `n`. At a scale of zero the run holds its mandatory work and nothing
@@ -907,7 +923,8 @@ every package member with tests that run under Deno alone, at
 whatever depth the member sits, reached by its own tree less the trees of
 members nested inside it. The repository's `tasks` and `scripts` trees
 carry none. That suite leaves a member out only where the member is named,
-with a reason, on `EXCLUDED_FROM_COVERAGE_GATE`.
+with a reason, among the repository's coverage exclusions, which here are
+`EXCLUDED_FROM_COVERAGE_GATE`.
 
 ### A gate is a test
 

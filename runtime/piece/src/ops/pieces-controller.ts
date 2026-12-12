@@ -124,9 +124,9 @@ import {
   PieceInputPathError,
 } from "./piece-input-path.ts";
 import {
-  type JoinVisitDecision,
-  joinVisitedRoomOf,
-} from "./join-visited-room.ts";
+  joinVisitedSpaceOf,
+  type SocialSpaceVisit,
+} from "./join-social-space.ts";
 import {
   type DeletionMarkDecision,
   markDeletedSpaceOf,
@@ -2396,20 +2396,18 @@ export class PiecesController<T = unknown> {
   /**
    * Has the identity's chat manager adopt each room Home's catalog lists with
    * no membership, a few rooms at a time, as `adoptCatalogRoomsOf()` says, so
-   * that the manager, which lists a room by its membership alone, lists it,
-   * stopping the room pieces the adoption started. This controller must be
-   * over the identity's Home space.
+   * that the manager, which lists a room by its membership alone, lists it.
+   * This controller must be over the identity's Home space.
    *
    * Resolves once every entry has been tried, or once `signal` aborts or the
-   * runtime begins disposal, after the batch under way, with how many pieces
-   * the adoption stopped; an entry that fails to adopt is logged and tried
-   * again later. Rejects when Home cannot be brought up, or when reading its
-   * records fails.
+   * runtime begins disposal, after the batch under way; an entry that fails
+   * to adopt is logged and tried again later. Rejects when Home cannot be
+   * brought up, or when reading its records fails.
    */
-  async adoptCatalogRooms(signal?: AbortSignal): Promise<number> {
+  async adoptCatalogRooms(signal?: AbortSignal): Promise<void> {
     this.#assertHomeSpace("adopt its catalog's rooms");
     const home = (await this.ensureDefaultPattern()).getCell();
-    return await adoptCatalogRoomsOf(
+    await adoptCatalogRoomsOf(
       this.runtime,
       home,
       this.runtime.userIdentityDID,
@@ -2468,20 +2466,24 @@ export class PiecesController<T = unknown> {
   }
 
   /**
-   * Tells the identity's chat manager that the identity has joined the
-   * FabriChat room declared by `space`, when the space passes vetting, as
-   * `joinVisitedRoomOf()` says. This controller must be over the identity's
-   * Home space, and Home is brought up, created where it has no root, so a
-   * caller that must not create Home checks first that it exists.
+   * Joins the identity to `space`, a space it visits, as
+   * `joinVisitedSpaceOf()` says: Home lists a social space its catalog holds
+   * no entry for, the identity is listed on the roster of one it holds an
+   * entry for where none of its profiles is, and the identity's chat manager
+   * is told of the room the space declares. This controller must be over the identity's Home space,
+   * and Home is brought up, created where it has no root, so a caller that
+   * must not create Home checks first that it exists.
    *
-   * Resolves with what was decided, once any event is sent, which is before
-   * the manager has handled it. Rejects when Home cannot be brought up, or when
-   * reading what vetting needs fails other than by a refusal of access.
+   * Resolves with what came of it, once the join's calls have settled and any
+   * event is sent, which is before the manager has handled it. Rejects when
+   * Home cannot be brought up, when reading what vetting needs fails other
+   * than by a refusal of access, or when the host cannot tell the space's
+   * kind.
    */
-  async joinVisitedRoom(space: DID): Promise<JoinVisitDecision> {
+  async joinVisitedRoom(space: DID): Promise<SocialSpaceVisit> {
     this.#assertHomeSpace("join a visited room");
     const home = (await this.ensureDefaultPattern()).getCell();
-    return await joinVisitedRoomOf(
+    return await joinVisitedSpaceOf(
       this.runtime,
       home,
       this.runtime.userIdentityDID,

@@ -11,6 +11,7 @@ import {
   startRunRecording,
   sweepSpools,
 } from "./test-records.ts";
+import { LABS_STORE, REPO } from "./test-records-config.ts";
 import {
   createRunSpool,
   FRAGMENT_PREFIX,
@@ -75,7 +76,10 @@ describe("test-records", () => {
 
   describe("buildLocalContext()", () => {
     it("returns this repository's commit, branch, and machine facts", async () => {
-      const context = await buildLocalContext(Deno.cwd(), () => undefined);
+      const context = await buildLocalContext(
+        Deno.cwd(),
+        () => undefined,
+      );
       expect(context.repo).toBe("commonfabric/labs");
       expect(context.commit).toMatch(/^[0-9a-f]{40}$/);
       expect(context.env).toBe("local");
@@ -231,8 +235,8 @@ describe("test-records", () => {
 
   describe("startRunRecording()", () => {
     it("joins an enclosing run when the records variable is set", async () => {
-      const recording = await startRunRecording((name) =>
-        name === "CF_TEST_RECORDS_DIR" ? "/some/spool" : undefined
+      const recording = await startRunRecording(
+        (name) => name === "CF_TEST_RECORDS_DIR" ? "/some/spool" : undefined,
       );
       expect(recording).toEqual({ mode: "join", dir: "/some/spool" });
       expect(recordingChildEnv(recording)).toEqual({});
@@ -256,8 +260,8 @@ describe("test-records", () => {
     it("is off when no spool root can be derived at all", async () => {
       const keyPath = join(root, "key.json");
       await Deno.writeTextFile(keyPath, JSON.stringify(KEY));
-      const recording = await startRunRecording((name) =>
-        name === "CF_TEST_RECORDS_KEY_FILE" ? keyPath : undefined
+      const recording = await startRunRecording(
+        (name) => name === "CF_TEST_RECORDS_KEY_FILE" ? keyPath : undefined,
       );
       expect(recording).toEqual({ mode: "off" });
     });
@@ -287,7 +291,7 @@ describe("test-records", () => {
     it("leaves a spool with no readable context in place", async () => {
       const dir = join(root, "run-01NOCONTEXT0000000000000");
       await Deno.mkdir(dir);
-      const shipped = await shipSpool(dir, KEY, () => undefined, {
+      const shipped = await shipSpool(dir, KEY, {
         mintToken: () => Promise.resolve("stub-token"),
         fetchImpl: okFetch([]),
       });
@@ -308,7 +312,7 @@ describe("test-records", () => {
       spool.close();
 
       const requests: { url: string; body: Uint8Array }[] = [];
-      const shipped = await shipSpool(spool.dir, KEY, () => undefined, {
+      const shipped = await shipSpool(spool.dir, KEY, {
         mintToken: () => Promise.resolve("stub-token"),
         fetchImpl: okFetch(requests),
       });
@@ -339,21 +343,15 @@ describe("test-records", () => {
       spool.close();
 
       const warned: string[] = [];
-      const warn = console.warn;
-      console.warn = (line: string) => warned.push(line);
       const requests: { url: string; body: Uint8Array }[] = [];
-      let shipped: boolean;
-      try {
-        shipped = await shipSpool(spool.dir, KEY, () => undefined, {
-          mintToken: () => Promise.resolve("stub-token"),
-          fetchImpl: okFetch(requests),
-        });
-      } finally {
-        console.warn = warn;
-      }
+      const shipped = await shipSpool(spool.dir, KEY, {
+        mintToken: () => Promise.resolve("stub-token"),
+        fetchImpl: okFetch(requests),
+        warn: (message) => warned.push(message),
+      });
       expect(shipped).toBe(true);
       expect(warned).toEqual([
-        `test records: dropped a torn final line in ${FRAGMENT_PREFIX}torn${FRAGMENT_SUFFIX}`,
+        `dropped a torn final line in ${FRAGMENT_PREFIX}torn${FRAGMENT_SUFFIX}`,
       ]);
       const payload = findGzipStart(requests[0]!.body);
       const ndjson = await gunzipToText(
@@ -366,23 +364,17 @@ describe("test-records", () => {
       const spool = await createRunSpool(root, CONTEXT);
       spool.close();
       const warned: string[] = [];
-      const warn = console.warn;
-      console.warn = (line: string) => warned.push(line);
-      let shipped: boolean;
-      try {
-        shipped = await shipSpool(spool.dir, KEY, () => undefined, {
-          mintToken: () => Promise.resolve("stub-token"),
-          fetchImpl: (() =>
-            Promise.resolve(
-              new Response("precondition failed", { status: 412 }),
-            )) as typeof fetch,
-        });
-      } finally {
-        console.warn = warn;
-      }
+      const shipped = await shipSpool(spool.dir, KEY, {
+        mintToken: () => Promise.resolve("stub-token"),
+        fetchImpl: (() =>
+          Promise.resolve(
+            new Response("precondition failed", { status: 412 }),
+          )) as typeof fetch,
+        warn: (message) => warned.push(message),
+      });
       expect(shipped).toBe(true);
       expect(warned).toEqual([
-        "test records: labs/test-records/submissions/local/octocat/" +
+        "labs/test-records/submissions/local/octocat/" +
         "v1/2026/08/17/01SHIPTEST00000000000000-main.ndjson was already " +
         "in the store; treating it as shipped",
       ]);
@@ -396,23 +388,17 @@ describe("test-records", () => {
       const spool = await createRunSpool(root, CONTEXT);
       spool.close();
       const warned: string[] = [];
-      const warn = console.warn;
-      console.warn = (line: string) => warned.push(line);
-      let shipped: boolean;
-      try {
-        shipped = await shipSpool(spool.dir, KEY, () => undefined, {
-          fetchImpl: (() => {
-            throw new Error("nothing must ship");
-          }) as unknown as typeof fetch,
-        });
-      } finally {
-        console.warn = warn;
-      }
+      const shipped = await shipSpool(spool.dir, KEY, {
+        fetchImpl: (() => {
+          throw new Error("nothing must ship");
+        }) as unknown as typeof fetch,
+        warn: (message) => warned.push(message),
+      });
       expect(shipped).toBe(false);
       expect(warned.length).toBe(1);
       expect(warned[0]).toMatch(
         new RegExp(
-          `^test records: shipping ${spool.dir} failed; it stays for a later sweep: `,
+          `^shipping ${spool.dir} failed; it stays for a later sweep: `,
         ),
       );
       expect(await listSpools(root)).toEqual([spool.dir]);
@@ -421,7 +407,7 @@ describe("test-records", () => {
     it("leaves the spool in place when the create fails", async () => {
       const spool = await createRunSpool(root, CONTEXT);
       spool.close();
-      const shipped = await shipSpool(spool.dir, KEY, () => undefined, {
+      const shipped = await shipSpool(spool.dir, KEY, {
         mintToken: () => Promise.resolve("stub-token"),
         fetchImpl: (() =>
           Promise.resolve(
@@ -446,7 +432,7 @@ describe("test-records", () => {
       });
 
       const requests: { url: string; body: Uint8Array }[] = [];
-      await sweepSpools(root, KEY, own.dir, () => undefined, {
+      await sweepSpools(root, KEY, own.dir, {
         mintToken: () => Promise.resolve("stub-token"),
         fetchImpl: okFetch(requests),
       });
@@ -455,11 +441,36 @@ describe("test-records", () => {
       own.close();
     });
 
+    it("leaves a released spool stamped with another repository's name", async () => {
+      const foreign = await createRunSpool(root, {
+        ...CONTEXT,
+        reportId: "01FOREIGN000000000000000",
+        repo: "commonfabric/bakery",
+      });
+      foreign.close();
+      const orphan = await createRunSpool(root, {
+        ...CONTEXT,
+        reportId: "01ORPHAN0000000000000000",
+      });
+      orphan.close();
+
+      const requests: { url: string; body: Uint8Array }[] = [];
+      await sweepSpools(root, KEY, undefined, {
+        mintToken: () => Promise.resolve("stub-token"),
+        fetchImpl: okFetch(requests),
+      });
+      expect(requests.length).toBe(1);
+      expect(new TextDecoder().decode(requests[0]!.body)).toContain(
+        "01ORPHAN0000000000000000",
+      );
+      expect(await listSpools(root)).toEqual([foreign.dir]);
+    });
+
     it("leaves a spool whose owner still holds it", async () => {
       const live = await createRunSpool(root, CONTEXT);
       const requests: { url: string; body: Uint8Array }[] = [];
       try {
-        await sweepSpools(root, KEY, undefined, () => undefined, {
+        await sweepSpools(root, KEY, undefined, {
           mintToken: () => Promise.resolve("stub-token"),
           fetchImpl: okFetch(requests),
         });
@@ -481,7 +492,7 @@ describe("test-records", () => {
       const owner = await tryAdoptSpool(held);
       assert(owner !== undefined);
       try {
-        await sweepSpools(root, KEY, undefined, () => undefined, {
+        await sweepSpools(root, KEY, undefined, {
           mintToken: () => Promise.resolve("stub-token"),
           fetchImpl: okFetch([]),
         });
@@ -504,20 +515,18 @@ describe("test-records", () => {
         await Deno.mkdir(abandoned);
         await Deno.chmod(root, 0o555);
         const warned: string[] = [];
-        const warn = console.warn;
-        console.warn = (line: string) => warned.push(line);
         try {
-          await sweepSpools(root, KEY, undefined, () => undefined, {
+          await sweepSpools(root, KEY, undefined, {
             mintToken: () => Promise.resolve("stub-token"),
             fetchImpl: okFetch([]),
+            warn: (message) => warned.push(message),
           });
         } finally {
-          console.warn = warn;
           await Deno.chmod(root, 0o755);
         }
         expect(warned.length).toBe(1);
         expect(warned[0]).toMatch(
-          new RegExp(`^test records: deleting abandoned ${abandoned} failed: `),
+          new RegExp(`^deleting abandoned ${abandoned} failed: `),
         );
         expect(await listStagingSpools(root)).toEqual([abandoned]);
       },
@@ -537,7 +546,7 @@ describe("test-records", () => {
       assert(recording.mode === "own");
 
       const requests: { url: string; body: Uint8Array }[] = [];
-      await finishRunRecording(recording, env, {
+      await finishRunRecording(recording, {
         mintToken: () => Promise.resolve("stub-token"),
         fetchImpl: okFetch(requests),
       });
@@ -550,6 +559,11 @@ describe("test-records", () => {
       const context = JSON.parse(ndjson.trimEnd().split("\n")[0]!);
       expect(context.line).toBe("context");
       expect(context.env).toBe("local");
+      expect(context.repo).toBe(REPO);
+      expect(requests[0]!.url).toContain(`/b/${LABS_STORE.bucket}/o?`);
+      expect(new TextDecoder().decode(requests[0]!.body)).toMatch(
+        /"name":"labs\/test-records\/submissions\/local\/octocat\//,
+      );
       expect(await listSpools(root)).toEqual([]);
     });
   });

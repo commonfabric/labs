@@ -6,6 +6,7 @@ import * as path from "@std/path";
 import { parse as parseJsonc } from "@std/jsonc";
 import { decode, encode } from "@commonfabric/text/utf8";
 import {
+  enclosingNames,
   FragmentWriter,
   readEnv,
   readResults,
@@ -28,10 +29,23 @@ import {
   type FailedCommand,
   passed,
   printSummary,
+  shellQuote,
   type TestResult,
   testResults,
-  unitRerun,
-} from "./test-summary.ts";
+} from "@commonfabric/ci/test-summary";
+
+/**
+ * A command that runs a unit test of the workspace member at `member`, a
+ * path as the workspace lists it, again. `deno test --filter` selects tests
+ * by the name they are registered under, which for a test inside a
+ * `describe()` is the outermost `describe()`, so the command runs that
+ * whole block.
+ */
+export function unitRerun(member: string, name: string): string {
+  const registered = enclosingNames(name)[0] ?? name;
+  return `cd ${shellQuote(member.replace(/^\.\//, ""))} && ` +
+    `deno task test --filter ${shellQuote(registered)}`;
+}
 
 export function getPackageName(memberPath: string): string {
   return withoutPackageParent(memberPath.replace(/^\.\//, ""));
@@ -55,31 +69,19 @@ export async function initializeDb(cwd: string = Deno.cwd()): Promise<boolean> {
   return true;
 }
 
-/** How one member's test task went. */
-export interface PackageResult {
-  memberPath: string;
-  packageName: string;
-  packagePath: string;
-  durationMs: number;
-  success: boolean;
-
-  /** The file holding everything the task printed. */
-  log: string;
-}
-
 /**
  * Runs a member's `test` task with everything it prints written to `log`,
- * standard output and standard error together in the order they arrive.
+ * standard output and standard error together in the order they arrive, and
+ * says whether it passed.
  */
 export async function testPackage(
-  memberPath: string,
   packageName: string,
   packagePath: string,
   coverageRoot: string | undefined,
   log: string,
   extraEnv?: Record<string, string>,
   recording: readonly string[] = [],
-): Promise<PackageResult> {
+): Promise<boolean> {
   const startedAt = Date.now();
   const env: Record<string, string> = { ENV: "test", ...extraEnv };
   if (coverageRoot) {
@@ -127,19 +129,11 @@ export async function testPackage(
     file.close();
   }
 
-  const durationMs = Date.now() - startedAt;
-  const duration = (durationMs / 1000).toFixed(1);
+  const duration = ((Date.now() - startedAt) / 1000).toFixed(1);
   console.log(
     `Finished ${packageName} in ${duration}s (${success ? "ok" : "failed"})`,
   );
-  return {
-    memberPath,
-    packageName,
-    packagePath,
-    durationMs,
-    success,
-    log,
-  };
+  return success;
 }
 
 /**
@@ -231,6 +225,11 @@ function directoryUrl(root: string | URL): URL {
  */
 type TaskDefinition = string | { command?: string };
 
+/** The command line `task` runs, where it is defined with one. */
+function commandOf(task: TaskDefinition | undefined): string | undefined {
+  return typeof task === "string" ? task : task?.command;
+}
+
 /** The manifest Deno resolves for a member, and its `test` task. */
 interface MemberManifest {
   /** Path to the manifest, relative to the workspace root. */
@@ -281,7 +280,11 @@ async function memberManifest(
 const MEMBER_TEST_RUNNER = "run-member-tests.ts";
 
 /**
- * The command a member's appended flags reach.
+ * The command a member's appended flags reach, where the manifest Deno
+ * resolves for the member defines its `test` task with a command. A task
+ * defined by its `dependencies` alone carries no command and reads as
+ * `undefined` here, the same as a member defining no `test` task at all;
+ * `assertMemberTestTasksDefined()` is what tells those two apart.
  *
  * `deno task` appends to the `test` task's own command line, so for most
  * members that command is the one. A member running the wrapper above is
@@ -298,29 +301,15 @@ export async function leafTask(
   member: string,
   root: string | URL = Deno.cwd(),
 ): Promise<string | undefined> {
-  const task = await memberTestTask(member, root);
+  const task = commandOf((await memberManifest(member, root)).testTask);
   if (task === undefined) return undefined;
   const runs = task.split(/\s+/).some((word) =>
     word.endsWith(`/${MEMBER_TEST_RUNNER}`)
   );
   if (!runs) return task;
-  const { testTask } = await memberManifest(member, root, DENO_TEST_TASK);
-  return typeof testTask === "string" ? testTask : testTask?.command;
-}
-
-/**
- * The command line a member's `test` task runs, when the manifest Deno
- * resolves for that member defines the task with a command. A task defined
- * by its `dependencies` alone carries no command and reads as `undefined`
- * here, the same as a member defining no `test` task at all;
- * `assertMemberTestTasksDefined()` is what tells those two apart.
- */
-export async function memberTestTask(
-  member: string,
-  root: string | URL = Deno.cwd(),
-): Promise<string | undefined> {
-  const { testTask } = await memberManifest(member, root);
-  return typeof testTask === "string" ? testTask : testTask?.command;
+  return commandOf(
+    (await memberManifest(member, root, DENO_TEST_TASK)).testTask,
+  );
 }
 
 /**
@@ -528,12 +517,12 @@ export async function runTests(
       const packagePath = path.resolve(workspaceCwd, memberPath);
       const slug = memberSlug(packageName);
       const memberSpool = path.join(logDir, `${slug}.records`);
-      const result = await testPackage(
-        memberPath,
+      const log = path.join(logDir, `${slug}.log`);
+      const success = await testPackage(
         packageName,
         packagePath,
         coverageRoot,
-        path.join(logDir, `${slug}.log`),
+        log,
         {
           [RECORDS_DIR_VARIABLE]: memberSpool,
           ...(skipList === undefined ? {} : { [SKIP_LIST_VARIABLE]: skipList }),
@@ -553,14 +542,14 @@ export async function runTests(
         (record) => unitRerun(memberPath, record.test.n),
       );
       for (const test of results) tests.push(test);
-      if (result.success && results.length === 0) unreported.push(packageName);
-      if (!result.success) {
+      if (success && results.length === 0) unreported.push(packageName);
+      if (!success) {
         if (coverageRoot === undefined) stopped = true;
         if (results.every(({ record }) => record.outcome !== "fail")) {
           commands.push({
             label: packageName,
-            output: await Deno.readTextFile(result.log),
-            log: result.log,
+            output: await Deno.readTextFile(log),
+            log,
           });
         }
       }

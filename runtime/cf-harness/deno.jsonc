@@ -58,7 +58,6 @@
     "./contracts/browser-host": "./src/contracts/browser-host.ts",
     "./contracts/browsing-receipt": "./src/contracts/browsing-receipt.ts",
     "./browsing/access": "./src/browsing/access.ts",
-    "./browsing/browsing-task": "./src/browsing/browsing-task.ts",
     "./cfc-browsing": "./src/cfc-browsing.ts",
     "./browsing/host-sessions": "./src/browsing/host-sessions.ts",
     "./browsing/scope-record": "./src/browsing/scope-record.ts",

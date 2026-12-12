@@ -14,7 +14,7 @@ import * as path from "@std/path";
 import { PATTERN_TREES } from "../pattern-files.ts";
 import { SERVER_EXECUTION_ON_SKIPS } from "../server-execution-on-skips.ts";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
-import { memberTestFiles, taskEnvironment } from "./deno-task.ts";
+import { filesIn, memberTestFiles, taskEnvironment } from "./deno-task.ts";
 import {
   type CommandContext,
   fileSuite,
@@ -23,29 +23,10 @@ import {
   reachedByChange,
   type Suite,
   unavailableFrom,
-} from "./suite.ts";
+} from "@commonfabric/ci/suite";
 
-/** Test files directly inside a directory, repository-relative and sorted. */
-async function filesIn(
-  root: string,
-  directory: string,
-  suffix = ".test.ts",
-): Promise<string[]> {
-  const found: string[] = [];
-  try {
-    for await (const entry of Deno.readDir(path.join(root, directory))) {
-      if (entry.isFile && entry.name.endsWith(suffix)) {
-        found.push(`${directory}/${entry.name}`);
-      }
-    }
-  } catch (error) {
-    // A directory the tree does not hold contributes nothing, which is
-    // what a package without integration tests looks like. Anything else
-    // would silently take tests out of the topology, so it is raised.
-    if (!(error instanceof Deno.errors.NotFound)) throw error;
-  }
-  return found.sort();
-}
+/** Where the authored-pattern instrumentation writes the LCOV it records. */
+const PATTERN_COVERAGE_VARIABLE = "CF_PATTERN_COVERAGE_DIR";
 
 /** Every `.test.tsx` pattern the unit suite runs, repository-relative. */
 async function patternTestFiles(root: string): Promise<string[]> {
@@ -95,54 +76,40 @@ async function patternIntegrationSuites(
     HEADLESS: "1",
   };
   const on = unavailableFrom(SERVER_EXECUTION_ON_SKIPS.patterns, packageDir);
-  const defaultLane = serverExecutionCiLane("default", defaultEnabled);
-  const oppositeLane = serverExecutionCiLane("opposite", defaultEnabled);
-  return [
-    fileSuite({
-      id: "pattern-integration",
-      // The baked server rather than one run from source: these drive a
-      // browser at the shell, and the shell is a bundle inside the
-      // binary. A source run answers the API and serves no shell.
-      needs: ["deno", "toolshed-baked", "browser", "compile-cache"],
+  // The baked server rather than one run from source: these drive a
+  // browser at the shell, and the shell is a bundle inside the binary. A
+  // source run answers the API and serves no shell.
+  const needs = {
+    default: ["deno", "toolshed-baked", "browser", "compile-cache"],
+    opposite: ["deno", "toolshed-baked-opposite", "browser", "compile-cache"],
+  } as const;
+  return (["default", "opposite"] as const).map((role) => {
+    const lane = serverExecutionCiLane(role, defaultEnabled);
+    const suffix = role === "default" ? "" : "-opposite";
+    return fileSuite({
+      id: `pattern-integration${suffix}`,
+      variant: lane.recordVariant,
+      needs: needs[role],
       // Authored-pattern instrumentation compiles each pattern a second
       // way, and what the browser worker records is the whole of what ran
       // only where that worker is the sole compiler. Server execution puts
       // another one on the server, so the arm running it leaves the
       // authored-pattern measurement to the arm that does not.
-      patternCoverage: !defaultLane.enabled,
+      unscoredCoverageVariable: lane.enabled
+        ? undefined
+        : PATTERN_COVERAGE_VARIABLE,
       parts: [{
         packageDir,
         flags,
-        env: { ...env, ...defaultLane.environment },
+        env: { ...env, ...lane.environment },
         records,
-        files: defaultLane.enabled
+        files: lane.enabled
           ? files.filter((file) => !on.excluded.has(file))
           : files,
-        unavailable: defaultLane.enabled ? on.unavailable : [],
+        unavailable: lane.enabled ? on.unavailable : [],
       }],
-    }),
-    fileSuite({
-      id: "pattern-integration-opposite",
-      variant: oppositeLane.recordVariant,
-      patternCoverage: !oppositeLane.enabled,
-      needs: [
-        "deno",
-        "toolshed-baked-opposite",
-        "browser",
-        "compile-cache",
-      ],
-      parts: [{
-        packageDir,
-        flags,
-        env: { ...env, ...oppositeLane.environment },
-        records,
-        files: oppositeLane.enabled
-          ? files.filter((file) => !on.excluded.has(file))
-          : files,
-        unavailable: oppositeLane.enabled ? on.unavailable : [],
-      }],
-    }),
-  ].map((suite) => ({
+    });
+  }).map((suite) => ({
     ...suite,
     unitsForChange(changed: ReadonlySet<string>) {
       // Catalog conflict and receipt behavior is exercised by the compiled
@@ -198,9 +165,9 @@ function coverageEnv(
     ...(context.coverageDir === undefined
       ? {}
       : { DENO_COVERAGE_DIR: path.join(context.coverageDir, slug) }),
-    ...(context.patternCoverageDir === undefined
+    ...(context.unscoredCoverageDir === undefined
       ? {}
-      : { CF_PATTERN_COVERAGE_DIR: context.patternCoverageDir }),
+      : { [PATTERN_COVERAGE_VARIABLE]: context.unscoredCoverageDir }),
   };
 }
 

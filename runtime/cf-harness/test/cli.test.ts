@@ -44,7 +44,6 @@ import {
   parseCfHarnessCliArgs,
   runCfHarnessCli,
 } from "./support/on-linux.ts";
-import type { BrowsingAccess } from "../src/browsing/access.ts";
 import type { HarnessBrowserHost } from "../src/contracts/browser-host.ts";
 import { CFC_PROMPT_SLOT_BOUND_ATOM_TYPE } from "../src/contracts/prompt-slot.ts";
 import { HarnessControlError } from "../src/control-errors.ts";
@@ -3132,14 +3131,14 @@ test("runCfHarnessCli hands an embedder's browser host to the run's engine", asy
   assertEquals(createdOptions?.allowedSubagentProfiles, ["browser"]);
 });
 
-test("runCfHarnessCli gives the run's main agent an embedder's browser sessions, with the consent it supplied", async () => {
-  const { io } = createIoBuffers();
+test("runCfHarnessCli gives the job's agent the means to start browsing runs in an embedder's browser sessions only under the person's consent to its prompt, and no browser host", async () => {
   const browserHost: HarnessBrowserHost = {
     perform: () =>
       Promise.resolve({ status: "session-ended", message: "never used" }),
   };
   const run = async (role: "direct-command" | "context") => {
-    let createdOptions: Record<string, unknown> | undefined;
+    const { io } = createIoBuffers();
+    let engine: CfHarnessEngine | undefined;
     const exitCode = await runCfHarnessCli(
       [
         "--model-provider",
@@ -3159,7 +3158,7 @@ test("runCfHarnessCli gives the run's main agent an embedder's browser sessions,
         browserHost,
         browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
         createPromptLoop: (options) => {
-          createdOptions = options as Record<string, unknown>;
+          engine = options.engine;
           return {
             runPrompt: () =>
               Promise.reject(new Error("the loop is not run in this test")),
@@ -3169,26 +3168,81 @@ test("runCfHarnessCli gives the run's main agent an embedder's browser sessions,
         },
       },
     );
-    assertEquals(exitCode, 1);
-    return (createdOptions?.engine as { browsing?: BrowsingAccess })
-      ?.browsing;
+    expect(exitCode).toBe(1);
+    return engine;
   };
 
   const direct = await run("direct-command");
   const context = await run("context");
 
-  assertEquals(direct?.role, "main");
-  assertEquals(direct?.sessions.consent, {
+  const starter = direct?.browsingStarter;
+  expect(starter?.sessions.consent).toEqual({
     intents: [{ authorizedBy: "intent-1", prompt: "Find the opening hours" }],
     standingGrants: [],
   });
-  assertEquals(direct?.sessions.person, "did:key:zPerson");
-  // Without the person's command, the run does not start.
-  assertEquals(context, undefined);
+  expect(starter?.sessions.person).toBe("did:key:zPerson");
+  expect(starter?.latestWords).toBe("Find the opening hours");
+  expect(starter?.givenMore).toBe(false);
+  expect(direct?.browsing).toBeUndefined();
+  expect(direct?.browserHost).toBeUndefined();
+  // Without the person's command, the job starts, and browses nowhere.
+  expect(context).toBeDefined();
+  expect(context?.browsingStarter).toBeUndefined();
+  expect(context?.browsing).toBeUndefined();
+  expect(context?.browserHost).toBeUndefined();
 });
 
-test("runCfHarnessCli gives a run that browses its prompt and instructions with each payment card number held as a reference, and an ordinary run its words as written", async () => {
-  const { io } = createIoBuffers();
+test("runCfHarnessCli starts no run given browsing inputs without a browser host, and starts one given neither", async () => {
+  const run = async (browsing: boolean) => {
+    const { io, stderr } = createIoBuffers();
+    let created = false;
+    const exitCode = await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Find the opening hours",
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        ...(browsing
+          ? {
+            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+          }
+          : {}),
+        createPromptLoop: () => {
+          created = true;
+          return {
+            runPrompt: () =>
+              Promise.reject(new Error("the loop is not run in this test")),
+            runTranscript: () =>
+              Promise.reject(new Error("unexpected resume path")),
+          };
+        },
+      },
+    );
+    return { exitCode, created, stderr: stderr.join("") };
+  };
+
+  const refused = await run(true);
+  const ordinary = await run(false);
+
+  expect(refused.exitCode).not.toBe(0);
+  expect(refused.created).toBe(false);
+  expect(refused.stderr).toContain(
+    "a run is given browsing inputs only with a browser host",
+  );
+  expect(ordinary.created).toBe(true);
+});
+
+test("runCfHarnessCli gives a job that may browse its prompt and instructions with each payment card number held as a reference, and an ordinary job its words as written", async () => {
   const browserHost: HarnessBrowserHost = {
     perform: () =>
       Promise.resolve({ status: "session-ended", message: "never used" }),
@@ -3196,8 +3250,9 @@ test("runCfHarnessCli gives a run that browses its prompt and instructions with 
   const PROMPT = "Buy socks on amazon.com with 4111 1111 1111 1111";
   const EARLIER = "> Buy them with 5555 5555 5555 4444";
   const run = async (browses: boolean) => {
+    const { io } = createIoBuffers();
     let given: RunHarnessPromptOptions | undefined;
-    let createdOptions: Record<string, unknown> | undefined;
+    let engine: CfHarnessEngine | undefined;
     await runCfHarnessCli(
       [
         "--model-provider",
@@ -3223,7 +3278,7 @@ test("runCfHarnessCli gives a run that browses its prompt and instructions with 
           }
           : {}),
         createPromptLoop: (options) => {
-          createdOptions = options as Record<string, unknown>;
+          engine = options.engine;
           return {
             runPrompt: (options) => {
               given = options;
@@ -3235,11 +3290,7 @@ test("runCfHarnessCli gives a run that browses its prompt and instructions with 
         },
       },
     );
-    return {
-      given,
-      browsing: (createdOptions?.engine as { browsing?: BrowsingAccess })
-        ?.browsing,
-    };
+    return { given, starter: engine?.browsingStarter };
   };
 
   const browsing = await run(true);
@@ -3247,35 +3298,35 @@ test("runCfHarnessCli gives a run that browses its prompt and instructions with 
 
   const prompt = browsing.given?.prompt ?? "";
   const token = prompt.match(/card-[0-9a-f-]+/)?.[0] ?? "no token";
-  assertEquals(
-    prompt,
+  expect(prompt).toBe(
     `Buy socks on amazon.com with [the payment card number the person wrote, ending 1111: ${token}]`,
   );
-  assertEquals(browsing.given?.openingResearchTask, prompt);
-  assertEquals(browsing.browsing?.sessions.consent.intents[0].prompt, prompt);
-  assertEquals(
-    browsing.browsing?.sessions.cardRef(token)?.digits,
+  expect(browsing.given?.openingResearchTask).toBe(prompt);
+  expect(browsing.starter?.sessions.consent.intents[0].prompt).toBe(prompt);
+  expect(browsing.starter?.latestWords).toBe(prompt);
+  expect(browsing.starter?.sessions.cardRef(token)?.digits).toBe(
     "4111111111111111",
   );
   const instructions = browsing.given?.systemPrompt ?? "";
-  assertStringIncludes(
-    instructions,
+  expect(instructions).toContain(
     "[the payment card number the person wrote, ending 4444, which this run cannot enter]",
   );
-  assertEquals(instructions.includes("5555"), false);
-  assertEquals(ordinary.given?.prompt, PROMPT);
-  assertStringIncludes(ordinary.given?.systemPrompt ?? "", EARLIER);
+  expect(instructions).not.toContain("5555");
+  expect(ordinary.starter).toBeUndefined();
+  expect(ordinary.given?.prompt).toBe(PROMPT);
+  expect(ordinary.given?.systemPrompt ?? "").toContain(EARLIER);
 });
 
-test("runCfHarnessCli refuses to start a run that browses when it is handed a screen snapshot, and starts one that does not browse", async () => {
+test("runCfHarnessCli starts a job that may browse when it is handed a screen snapshot, as one given more than the person's words", async () => {
   const browserHost: HarnessBrowserHost = {
     perform: () =>
       Promise.resolve({ status: "session-ended", message: "never used" }),
   };
-  const run = async (browses: boolean) => {
-    const { io, stderr } = createIoBuffers();
+  const run = async (quoted: boolean) => {
+    const { io } = createIoBuffers();
+    let engine: CfHarnessEngine | undefined;
     let started = false;
-    const exitCode = await runCfHarnessCli(
+    await runCfHarnessCli(
       [
         "--model-provider",
         "openai-compatible-gateway",
@@ -3291,36 +3342,80 @@ test("runCfHarnessCli refuses to start a run that browses when it is handed a sc
       {
         io,
         env: { CF_HARNESS_API_KEY: "test-key" },
-        quotedContext: { screen: "card 4111 1111 1111 1111" },
-        ...(browses
-          ? {
-            browserHost,
-            browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
-          }
+        ...(quoted
+          ? { quotedContext: { screen: "card 4111 1111 1111 1111" } }
           : {}),
-        createPromptLoop: () => ({
-          runPrompt: () => {
-            started = true;
-            return Promise.reject(new Error("the loop stops here"));
-          },
-          runTranscript: () =>
-            Promise.reject(new Error("unexpected resume path")),
-        }),
+        browserHost,
+        browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+        createPromptLoop: (options) => {
+          engine = options.engine;
+          return {
+            runPrompt: () => {
+              started = true;
+              return Promise.reject(new Error("the loop stops here"));
+            },
+            runTranscript: () =>
+              Promise.reject(new Error("unexpected resume path")),
+          };
+        },
       },
     );
-    return { exitCode, started, stderr: stderr.join("") };
+    return { started, givenMore: engine?.browsingStarter?.givenMore };
   };
 
-  const browsing = await run(true);
-  const ordinary = await run(false);
+  expect(await run(true)).toEqual({ started: true, givenMore: true });
+  expect(await run(false)).toEqual({ started: true, givenMore: false });
+});
 
-  assertEquals(browsing.exitCode, 1);
-  assertEquals(browsing.started, false);
-  assertStringIncludes(
-    browsing.stderr,
-    "a run that browses is given the person's words and nothing else of theirs",
-  );
-  assertEquals(ordinary.started, true);
+test("runCfHarnessCli starts a job that may browse with a result schema as one given more than the person's words", async () => {
+  const browserHost: HarnessBrowserHost = {
+    perform: () =>
+      Promise.resolve({ status: "session-ended", message: "never used" }),
+  };
+  const givenMoreWith = async (args: string[]) => {
+    const { io } = createIoBuffers();
+    let engine: CfHarnessEngine | undefined;
+    await runCfHarnessCli(
+      [
+        "--model-provider",
+        "openai-compatible-gateway",
+        "--workspace",
+        "/tmp/project",
+        "--prompt",
+        "Find the opening hours",
+        "--prompt-slot-role",
+        "direct-command",
+        "--model",
+        "gpt-5.4",
+        ...args,
+      ],
+      {
+        io,
+        env: { CF_HARNESS_API_KEY: "test-key" },
+        browserHost,
+        browsing: { authorizedBy: "intent-1", person: "did:key:zPerson" },
+        createPromptLoop: (options) => {
+          engine = options.engine;
+          return {
+            runPrompt: () => Promise.reject(new Error("the loop stops here")),
+            runTranscript: () =>
+              Promise.reject(new Error("unexpected resume path")),
+          };
+        },
+      },
+    );
+    return engine?.browsingStarter?.givenMore;
+  };
+
+  expect(
+    await givenMoreWith([
+      "--structured-result-path",
+      "out/result.json",
+      "--structured-result-schema",
+      JSON.stringify({ type: "object" }),
+    ]),
+  ).toBe(true);
+  expect(await givenMoreWith([])).toBe(false);
 });
 
 test("runCfHarnessCli executes the prompt loop and prints result metadata", async () => {
@@ -9959,99 +10054,93 @@ describe("cli", () => {
       }
     });
 
-    for (
-      const { recorded, host, resumed, admitted } of [
-        { recorded: true, host: true, resumed: false, admitted: true },
-        { recorded: false, host: false, resumed: false, admitted: true },
-        { recorded: false, host: false, resumed: true, admitted: true },
-        { recorded: true, host: false, resumed: false, admitted: false },
-        { recorded: false, host: true, resumed: false, admitted: false },
-        { recorded: true, host: true, resumed: true, admitted: false },
-        { recorded: true, host: false, resumed: true, admitted: false },
-        { recorded: false, host: true, resumed: true, admitted: false },
-        // A run whose browser is a child's is one that does not browse.
-        { recorded: false, host: "child", resumed: false, admitted: true },
-        { recorded: true, host: "child", resumed: false, admitted: false },
-      ]
-    ) {
-      it(
-        `${admitted ? "lets" : "does not let"} a run that ${
-          host === "child"
-            ? "has a browser child"
-            : host
-            ? "browses"
-            : "does not browse"
-        } ${resumed ? "resume" : "continue"} one that ${
-          recorded ? "browsed" : "did not browse"
-        }`,
-        async () => {
-          const workspace = await Deno.realPath(
-            await Deno.makeTempDir({ prefix: "cf-harness-cli-browsing-" }),
-          );
-          try {
-            const prior = join(workspace, ".cf-harness-artifacts", "prior");
-            await Deno.mkdir(prior, { recursive: true });
-            const { io, stderr } = createIoBuffers();
-            await runCfHarnessCli(
-              resumed ? ["--resume-run", prior] : [
-                "--continue-run",
-                prior,
-                "--prompt",
-                "Next task",
-                "--prompt-slot-role",
-                "direct-command",
-              ],
-              {
-                io,
-                cwd: workspace,
-                env: { CF_HARNESS_API_KEY: "test-key" },
-                ...(host !== false
-                  ? {
-                    browserHost: {
-                      perform: () => Promise.reject(new Error("never asked")),
-                    },
-                  }
-                  : {}),
-                ...(host === true
-                  ? {
-                    browsing: {
-                      authorizedBy: "intent-1",
-                      person: "did:key:zPerson",
-                      browsingScope: "want-1",
-                    },
-                  }
-                  : {}),
-                readRunArtifacts: () =>
-                  Promise.resolve({
-                    ...recordedArtifacts({
-                      status: "completed",
-                      ...(recorded
-                        ? {
-                          browses: {
-                            person: "did:key:zPerson",
-                            browsingScope: "want-1",
-                          },
-                        }
-                        : {}),
-                    }),
-                    runRoot: prior,
-                  }),
-                createPromptLoop: () => {
-                  throw new Error("reached the loop");
-                },
-              },
-            );
+    for (const recorded of [true, false]) {
+      for (const host of [true, false, "child"] as const) {
+        for (const resumed of [false, true]) {
+          it(
+            `${recorded ? "does not let" : "lets"} a job that ${
+              host === "child"
+                ? "has a browser child"
+                : host
+                ? "may browse"
+                : "does not browse"
+            } ${resumed ? "resume" : "continue"} one that ${
+              recorded ? "browsed in sessions" : "did not browse"
+            }`,
+            async () => {
+              // A run that browsed in sessions is gone on from only by the
+              // job's agent that started it.
 
-            // A run resumed holds no prompt, and so no consent to one.
-            expect(
-              /a run that browses continues|only with the person's consent/
-                .test(stderr.join("")),
-            ).toBe(!admitted);
-          } finally {
-            await Deno.remove(workspace, { recursive: true });
-          }
-        },
-      );
+              const workspace = await Deno.realPath(
+                await Deno.makeTempDir({ prefix: "cf-harness-cli-browsing-" }),
+              );
+              try {
+                const prior = join(workspace, ".cf-harness-artifacts", "prior");
+                await Deno.mkdir(prior, { recursive: true });
+                const { io, stderr } = createIoBuffers();
+                await runCfHarnessCli(
+                  resumed ? ["--resume-run", prior] : [
+                    "--continue-run",
+                    prior,
+                    "--prompt",
+                    "Next task",
+                    "--prompt-slot-role",
+                    "direct-command",
+                  ],
+                  {
+                    io,
+                    cwd: workspace,
+                    env: { CF_HARNESS_API_KEY: "test-key" },
+                    ...(host !== false
+                      ? {
+                        browserHost: {
+                          perform: () =>
+                            Promise.reject(new Error("never asked")),
+                        },
+                      }
+                      : {}),
+                    ...(host === true
+                      ? {
+                        browsing: {
+                          authorizedBy: "intent-1",
+                          person: "did:key:zPerson",
+                          browsingScope: "want-1",
+                        },
+                      }
+                      : {}),
+                    readRunArtifacts: () =>
+                      Promise.resolve({
+                        ...recordedArtifacts({
+                          status: "completed",
+                          ...(recorded
+                            ? {
+                              browses: {
+                                person: "did:key:zPerson",
+                                browsingScope: "want-1",
+                              },
+                            }
+                            : {}),
+                        }),
+                        runRoot: prior,
+                      }),
+                    createPromptLoop: () => {
+                      throw new Error("reached the loop");
+                    },
+                  },
+                );
+
+                expect(
+                  stderr.join("").includes(
+                    "a run that browsed in sessions is not continued or resumed as a job",
+                  ),
+                ).toBe(recorded);
+              } finally {
+                await Deno.remove(workspace, { recursive: true });
+              }
+            },
+          );
+        }
+      }
     }
 
     it("exits nonzero for a Loom Codex run recorded without its owner", async () => {

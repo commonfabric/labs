@@ -8,13 +8,14 @@
  * decides. A room a manager creates is its space's root, and keeps the space's
  * participants itself: the profiles of those who joined, each added through
  * `addParticipant`, the roster's one writer (`../loom/participants.tsx`). A
- * room in some other social space, which isn't its space's root, lists that
- * space's participants as the root lists them (`wish("#default")`), then those
- * who joined the room itself. The room shows every author alongside them.
+ * room in some other social space, which isn't its space's root, keeps none:
+ * its participants are that space's, as its container, the root, offers them
+ * (`FabriChatRoom` finds the container with `wish("#default")`), and someone
+ * joining the room joins the space, through the root's own `addParticipant`.
  * Its members are its space's: each principal the space's access list names,
  * with the participants whose profiles are theirs (`memberSet()`, in
  * `../social-space/member-set.ts`), read the way every social space reads
- * them.
+ * them. The room shows its members, not its participants.
  *
  * `FabriChatRoomCore` takes the viewer's profile as an input, so a test can
  * supply a stand-in. The default export, `FabriChatRoom`, resolves the real
@@ -60,10 +61,14 @@ import {
 import { FileStoreView } from "../fabrifile/view.tsx";
 import {
   addParticipant,
+  type ParticipantProfile,
   type ParticipantRosterCell,
   rosterProfiles,
 } from "../loom/participants.tsx";
+import { joinAsViewer } from "../social-space/join-as-viewer.ts";
 import { memberSet, type SpaceMember } from "../social-space/member-set.ts";
+import { participantsLink } from "../social-space/participants.ts";
+import { shortDid } from "../social-space/short-did.ts";
 import {
   sameNameMarks,
   type ShownIn,
@@ -157,26 +162,6 @@ import {
   type SetTitleOutcome,
 } from "./schemas.tsx";
 
-/**
- * The room's participants: those listed, then every author not among them,
- * each once, in the order each first appears. Two are the same person when
- * their profiles are the same cell. `authors` holds each author once already,
- * so what is compared here is the listed profiles against each other and
- * against the authors, which is as many comparisons as the room has people,
- * however many messages it holds.
- */
-export const participantsOf = (
-  listed: readonly ProfileCell[],
-  authors: readonly ProfileCell[],
-): ProfileCell[] =>
-  [...listed, ...authors].reduce<ProfileCell[]>(
-    (found, profile) =>
-      found.some((known) => equals(known, profile))
-        ? found
-        : [...found, profile],
-    [],
-  );
-
 /** What joining a room asks: the profile to add to its participants. */
 export interface JoinRoomEvent {
   /** The profile, as the live cell in its own space. */
@@ -198,10 +183,10 @@ export interface StartDirectEvent {
   };
 }
 
-/** What a participant's chip needs. */
-export interface ParticipantChipInput {
-  /** The participant's profile. */
-  participant: ProfileCell;
+/** What a member's chip needs. */
+export interface MemberChipInput {
+  /** The member, as the room's `members` lists them. */
+  member: SpaceMember;
 
   /** The viewer's profile, which holds no value while it is unknown. */
   myProfile: ProfileCell | undefined;
@@ -213,70 +198,97 @@ export interface ParticipantChipInput {
   startDirect?: Stream<StartDirectEvent>;
 }
 
-/** What a participant's chip provides. */
-export interface ParticipantChipOutput {
-  /** The participant's badge, and the control that starts a chat with them. */
+/** What a member's chip provides. */
+export interface MemberChipOutput {
+  /** The member's badge, and the control that starts a chat with them. */
   [UI]: VNode;
 }
 
 /**
- * One participant, shown by their profile, with a control that starts a direct
- * chat with them. The control shows for someone other than the viewer, whose
- * profile attests a principal, to a viewer with a profile. Whether the viewer
- * has a manager is not read here. The chip's display is a computed cell in the
- * room's space, and the viewer's manager lives in their Home's space: a
- * computed that reads labeled data from another space is held to what the
- * room's space admits, which a manager carrying its person's `PersonalSpace`
- * label does not fit, so a display that read the manager would be refused. So
- * the control shows while the viewer's `#chatManager` wish has yet to find a
- * manager, and to a viewer whose Home has none, and a click then reaches no
- * one. It names the participant to the manager by their profile, bound as the
- * control's `name`, which crosses into the click's event as the profile's own
- * cell; the manager reads whom it names as the principal whose own profile it
- * is (`profileOwnerOf()`), and offers the room through the share inbox the
- * profile points at.
+ * One member of the room's space, shown by the first of their profiles, or by
+ * their principal, shortened (`shortDid()`), while they have none, with a
+ * control that starts a direct chat with them. The control shows for a member
+ * other than the viewer, who has a profile, to a viewer whose profile is
+ * known to be their own (`profileOwnerOf()`). Whether the viewer has a
+ * manager is not read here. The chip's display is a computed cell in the
+ * room's space, and the viewer's manager lives in their Home's space: a computed that reads labeled data from another space is held
+ * to what the room's space admits, which a manager carrying its person's
+ * `PersonalSpace` label does not fit, so a display that read the manager
+ * would be refused. So the control shows while the viewer's `#chatManager`
+ * wish has yet to find a manager, and to a viewer whose Home has none, and a
+ * click then reaches no one. It names the member to the manager by their
+ * profile, bound as the control's `name`, which crosses into the click's
+ * event as the profile's own cell; the manager reads whom it names as the
+ * principal whose own profile it is (`profileOwnerOf()`), and offers the room
+ * through the share inbox the profile points at.
  */
-export const ParticipantChip = pattern<
-  ParticipantChipInput,
-  ParticipantChipOutput
->(({ participant, myProfile, startDirect }) => {
-  const counterpart = computed(() => profileOwnerOf(participant) ?? "");
-  // Who may start a chat differs by viewer, so the control is hidden by a
-  // prop rather than built as a different tree (see `FabriChatMessageRow`),
-  // and the prop is derived once for each user. The binding's name is its
-  // cause, the identity of the document that stores it, so renaming it moves
-  // its data.
-  const chatDisplayForUser = computed((): PerUser<ChatDisplay> =>
-    myProfile?.get() !== undefined && !equals(participant, myProfile) &&
-      counterpart !== ""
-      ? "inline-flex"
-      : "none"
-  );
+export const MemberChip = pattern<MemberChipInput, MemberChipOutput>(
+  ({ member, myProfile, startDirect }) => {
+    // `cf-profile-badge` resolves the cell bound to its `$profile` once, when
+    // it is bound, and follows no link that appears there later; and a member
+    // is listed before the owner of a profile of theirs is known. So the
+    // badge that shows a profile is mapped from a list that holds the profile
+    // only once it is known, and is bound to it from the start; the one that
+    // shows the principal is mapped from a list that holds it only while there
+    // is no profile.
+    // TODO(profile-badge): Bind `member.profiles[0]` directly once the badge
+    // resolves its profile again when the link at its bound cell changes.
+    const faces = computed((): ParticipantProfile[] =>
+      member.profiles.slice(0, 1)
+    );
+    const faceless = computed((): string[] =>
+      member.profiles.length === 0 ? [shortDid(member.principal)] : []
+    );
+    // Who may start a chat differs by viewer, so the control is hidden by a
+    // prop rather than built as a different tree (see `FabriChatMessageRow`),
+    // and the prop is derived once for each user. The binding's name is its
+    // cause, the identity of the document that stores it, so renaming it
+    // moves its data.
+    const chatDisplayForUser = computed((): PerUser<ChatDisplay> => {
+      const viewer = viewerProfileOf(myProfile);
+      const principal = viewer === undefined
+        ? undefined
+        : profileOwnerOf(viewer);
+      return principal !== undefined && principal !== member.principal
+        ? "inline-flex"
+        : "none";
+    });
 
-  return {
-    [UI]: (
-      <span style={{ display: "inline-flex", gap: "0.25rem" }}>
-        <cf-profile-badge variant="chip" $profile={participant} />
+    return {
+      [UI]: (
         <span
-          data-ui-pattern={CHAT_START_SURFACE}
-          data-ui-event-integrity={CHAT_START_SURFACE}
-          hidden
-          style={{ display: chatDisplayForUser }}
+          style={{ display: "inline-flex", gap: "0.25rem" }}
+          title={member.principal}
         >
-          <cf-button
-            data-ui-action={CHAT_START_ACTION}
-            $name={participant}
-            size="sm"
-            variant="ghost"
-            onClick={startDirect}
-          >
-            Chat
-          </cf-button>
+          {faces.map((face) => (
+            <span style={{ display: "inline-flex", gap: "0.25rem" }}>
+              <cf-profile-badge variant="chip" $profile={face} />
+              <span
+                data-ui-pattern={CHAT_START_SURFACE}
+                data-ui-event-integrity={CHAT_START_SURFACE}
+                hidden
+                style={{ display: chatDisplayForUser }}
+              >
+                <cf-button
+                  data-ui-action={CHAT_START_ACTION}
+                  $name={face}
+                  size="sm"
+                  variant="ghost"
+                  onClick={startDirect}
+                >
+                  Chat
+                </cf-button>
+              </span>
+            </span>
+          ))}
+          {faceless.map((shown) => (
+            <cf-profile-badge variant="chip" fallbackName={shown} />
+          ))}
         </span>
-      </span>
-    ),
-  };
-});
+      ),
+    };
+  },
+);
 
 /**
  * What adding a member asks of a room: the person to admit, by their chat
@@ -331,7 +343,7 @@ export interface OfferRoomRequest {
 
 /**
  * The part of the viewer's manager a room reaches: what it tells a member it
- * admits through, and what it tells of the viewer joining it.
+ * admits through, and what it tells of the viewer writing in it.
  */
 export interface RoomManager extends JoiningManager {
   /** Offers the room to a member, and records how it told them. */
@@ -368,7 +380,8 @@ export type AddRequestsCell = Writable<
  * the one the viewer's manager decided for it, which `requests` records under
  * `addMemberOfferId()`: its `delivery`, or, where the manager refused to tell
  * the member, `access-only`, with the manager's reason as
- * `deliveryRefusal`. An add whose verdict hasn't landed keeps none.
+ * `deliveryRefusal`. An add whose verdict hasn't landed, or that the
+ * manager has discarded, keeps none.
  *
  * Every outcome is a copy of the viewer's record, never the record itself,
  * which would be stored as a link into the viewer's records. CFC derives a
@@ -1084,12 +1097,12 @@ export const AddMember = pattern<AddMemberInput, AddMemberOutput>(
 /**
  * What the room derives from its messages, in one walk of the list. Each
  * derivation over the whole list — the entries, their places, the main
- * conversation, the authors, and the message facts the view offers — re-runs
- * when the list changes, so they are one computation rather than several that
- * each read the entries again: the list's records are read once, into
- * `entries`, and everything else is derived from those plain values in the
- * same run. A view that needs one of these reads that one, and a row reads its
- * own message's place by key.
+ * conversation, and the message facts the view offers — re-runs when the
+ * list changes, so they are one computation rather than several that each
+ * read the entries again: the list's records are read once, into `entries`,
+ * and everything else is derived from those plain values in the same run. A
+ * view that needs one of these reads that one, and a row reads its own
+ * message's place by key.
  */
 export interface MessageFacts {
   /**
@@ -1111,12 +1124,6 @@ export interface MessageFacts {
    * message outside the main conversation has no row there.
    */
   main: MessageCell[];
-
-  /**
-   * Every author, each once, in the order each first appears, as
-   * `messageEntries()` finds them.
-   */
-  authors: ProfileCell[];
 
   /** What the view offers of the room's messages, besides its windows. */
   list: ChatMessageListFacts;
@@ -1189,9 +1196,7 @@ export const messageFacts = (
   messages: Cell<MessagesValue>,
   titles: Readonly<Record<string, string>> = {},
 ): MessageFacts => {
-  const { entries, authors, records, legacyReplies } = messageEntries(
-    messages,
-  );
+  const { entries, records, legacyReplies } = messageEntries(messages);
   const places = viewPlaces(entries);
   const mainEntries = entries.filter((entry) => entry.inMain);
   const main = mainEntries.map((entry) => entry.cell);
@@ -1211,7 +1216,6 @@ export const messageFacts = (
     entries,
     places,
     main,
-    authors,
     list: {
       count: entries.length,
       ...(first === undefined ? {} : { oldestAt: epochNsec(first.sentAt) }),
@@ -1377,41 +1381,45 @@ export interface ChatRoomView {
   replyShape: ChatReplyShape;
 
   /**
-   * The room's participants: for a room that is its space's root, those who
-   * joined it; for any other, its space's participants as the space's root
-   * lists them, then those who joined the room itself; and then any author
-   * neither lists.
+   * The room's space's participants, in the order they were added: for a room
+   * that is its space's root, those who joined it, and for any other, its
+   * space's participants as the space's root offers them. Absent until someone
+   * joins, and in a room nobody can join. It is a link to the roster the
+   * space's root stores (`participantsLink()`), so a reader reads what is
+   * stored, whether or not any runtime has derived anything of the room since.
+   * Any participant may add any profile, so an entry is a claim, not proof of
+   * access.
    */
-  participants: ProfileCell[];
-
-  /**
-   * Those who joined the room itself, each added once through
-   * `addParticipant`, in the order they were added; absent until someone
-   * joins, and in a room nobody can join. Unlike `participants`, it lists no
-   * author it doesn't hold, and no participant of another space: it is a link
-   * to the roster the room stores, so a reader reads what is stored, whether
-   * or not any runtime has derived anything of the room since. Like
-   * `participants`, it is a claim, not proof of access.
-   */
-  roster?: ProfileCell[];
+  participants?: ProfileCell[];
 
   /**
    * The members of the room's space (`memberSet()`): one for each principal
    * its access list names, sorted by DID, with the level the list grants
-   * them, and those of the profiles `participants` lists ahead of the authors
-   * that are their own, in that order. The list's `"*"` entry adds no member,
-   * and a profile that is no one's, or whose owner the list doesn't name,
-   * counts toward no one. So does a profile the reader can't read, so it is
-   * derived for each reader. Absent while the reader can't read the list.
+   * them, and those of the profiles `participants` lists that are their own,
+   * in that order. The list's `"*"` entry adds no member, and a profile that
+   * is no one's, or whose owner the list doesn't name, counts toward no one.
+   * So does a profile the reader can't read, so it is derived for each
+   * reader. Absent while the reader can't read the list.
    */
   members?: PerUser<SpaceMember[]>;
 
   /**
-   * Adds a profile to those who joined the room, once. Any participant may add
-   * any profile, so an entry is a claim: it does not say that the profile's
-   * principal holds access to the room's space.
+   * Adds a profile to the room's space's participants, once: to the room's own
+   * roster, for a room that is its space's root, and otherwise through the
+   * root's `addParticipant`, for a root that offers one. Any participant may
+   * add any profile, so an entry is a claim: it does not say that the
+   * profile's principal holds access to the room's space.
    */
   addParticipant: Stream<JoinRoomEvent>;
+
+  /**
+   * Lists the sender among the room's space's participants: adds the sender's
+   * own profile through `addParticipant`. Nothing is listed while that profile is
+   * unresolved, so a host that admits its user to the room sends it when they
+   * join, on each open, and again while `members` shows them with no profile
+   * of theirs.
+   */
+  joinAsViewer: Stream<void>;
 
   /** The room's messages. */
   messages: ChatMessageList;
@@ -1550,9 +1558,30 @@ const ensureSpaceFileStore = handler<
   else if (rootKeeps) root.send();
 });
 
+/**
+ * Adds the event's profile to the room's space's participants: through `own`,
+ * the room's own roster's writer, for a room that is its space's root, and
+ * otherwise through `root`, the root's `addParticipant`, which a root that
+ * keeps no roster doesn't offer, and then the profile is added to nothing.
+ */
+const joinSpace = handler<
+  JoinRoomEvent,
+  {
+    ownSpace: boolean;
+    own: Stream<JoinRoomEvent>;
+    root: Stream<JoinRoomEvent> | undefined;
+  }
+>(({ profile }, { ownSpace, own, root }) => {
+  if (ownSpace) own.send({ profile });
+  else root?.send({ profile });
+});
+
 /** What a room stores, and who is looking at it. */
 export interface FabriChatRoomCoreInput {
-  /** The space's root, which may explicitly declare this conversation. */
+  /**
+   * The space's root, which may explicitly declare this conversation, and
+   * whose participants a room that isn't that root lists and joins.
+   */
   container?: Cell<ChatContainer>;
 
   /**
@@ -1597,7 +1626,11 @@ export interface FabriChatRoomCoreInput {
    */
   threadInfo?: ThreadInfoCell;
 
-  /** Those who joined the room; absent for a room nobody can join. */
+  /**
+   * Those who joined the room, for a room that is its space's root; absent for
+   * a room nobody can join. A room that isn't its space's root neither reads
+   * nor writes its own.
+   */
   roster?: ParticipantRosterCell;
 
   /**
@@ -1879,17 +1912,20 @@ export const FabriChatRoomCore = pattern<
     messageFacts(messages, threadTitles(threadInfo))
   );
   const places = facts.places;
-  // The space's participants as its root lists them, for a room that isn't
-  // that root. A root room's `#default` is the room itself, so it reads only
-  // its own; a space whose root isn't there yet lists none.
-  const space = wish<{ participants?: ProfileCell[] }>({ query: "#default" });
-  const joined = computed(() =>
-    roster === undefined ? [] : rosterProfiles(roster)
-  );
+  // A room that is its space's root lists its own roster; any other lists
+  // the space's participants as its root offers them, and a space whose root
+  // isn't there yet lists none.
   const listed = computed((): ProfileCell[] =>
-    ownSpace ? [...joined] : [...(space.result?.participants ?? []), ...joined]
+    ownSpace
+      ? (roster === undefined ? [] : rosterProfiles(roster))
+      : [...(container?.key("participants").get() ?? [])]
   );
-  const participants = computed(() => participantsOf(listed, facts.authors));
+  // A link to the roster the space's root stores, never a copy: the manager
+  // reads the participants of every room it lists, and a copy would be current
+  // only as of the last runtime that derived the room.
+  const participants = ownSpace
+    ? participantsLink(roster)
+    : container?.key("participants");
   // Only a member may read the space's access list, and a profile lives in
   // its owner's own space, which may refuse a reader. Both are the reader's
   // principal's, so the members are derived per user: one instance for every
@@ -1899,7 +1935,24 @@ export const FabriChatRoomCore = pattern<
   const membersForUser = computed((): PerUser<SpaceMember[]> | undefined =>
     memberSet(listed, spaceMembers(messages))
   );
-  const join = addParticipant({ roster });
+  // The room shows its members, each by a chip of their own. The members are
+  // the user's own, so the chips, and the view they make, are too; while the
+  // reader can't read the access list, they show none.
+  const chipMembersForUser = computed((): PerUser<SpaceMember[]> =>
+    membersForUser ?? []
+  );
+  const chipsForUser = chipMembersForUser.map((member) =>
+    MemberChip({ member, myProfile, startDirect })
+  );
+  const chipViewsForUser = computed((): PerUser<VNode[]> =>
+    chipsForUser.map((chip) => chip[UI])
+  );
+  const join = joinSpace({
+    ownSpace,
+    own: addParticipant({ roster }),
+    root: container?.key("addParticipant"),
+  });
+  const joinViewer = joinAsViewer({ join, profile: myProfile });
   // What the room says about its reader, `canSend`, `viewer` and
   // `messageRights`, is each session's own, derived from the profile the
   // session finds for itself. A session's profile can resolve later than
@@ -2280,9 +2333,9 @@ export const FabriChatRoomCore = pattern<
     about: aboutView,
     replyShape: CHAT_REPLY_SHAPE,
     participants,
-    roster: roster.key("items"),
     members: membersForUser,
     addParticipant: join,
+    joinAsViewer: joinViewer,
     messages: {
       count: facts.list.count,
       oldestAt: facts.list.oldestAt,
@@ -2369,6 +2422,7 @@ export const FabriChatRoomCore = pattern<
             and would cut off the badges' verified glow. */
         }
         <div
+          id="fabrichat-members"
           style={{
             display: "flex",
             gap: "0.5rem",
@@ -2376,13 +2430,7 @@ export const FabriChatRoomCore = pattern<
             flexWrap: "wrap",
           }}
         >
-          {participants.map((participant) => (
-            <ParticipantChip
-              participant={participant}
-              myProfile={myProfile}
-              startDirect={startDirect}
-            />
-          ))}
+          {chipViewsForUser}
         </div>
         {addMember[UI]}
 
@@ -2614,8 +2662,9 @@ export interface FabriChatRoomInput {
   threadInfo?: ThreadInfoCell;
 
   /**
-   * Those who joined the room. It changes only through `addParticipant`, the
-   * one writer its write contract admits.
+   * Those who joined the room, for a room that is its space's root; a room
+   * that isn't neither reads nor writes it. It changes only through
+   * `addParticipant`, the one writer its write contract admits.
    */
   participants?: ParticipantRosterCell;
 
@@ -2689,9 +2738,9 @@ const FabriChatRoom = pattern<FabriChatRoomInput, ChatRoomOutput>(
       about: room.about,
       replyShape: room.replyShape,
       participants: room.participants,
-      roster: room.roster,
       members: room.members,
       addParticipant: room.addParticipant,
+      joinAsViewer: room.joinAsViewer,
       messages: room.messages,
       canSend: room.canSend,
       viewer: room.viewer,

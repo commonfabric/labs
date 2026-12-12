@@ -514,19 +514,13 @@ export interface MessageEntry extends ViewItem {
   authorKey?: string;
 }
 
-/** The entries of a room's messages, and every author among them. */
+/** The entries of a room's messages. */
 export interface MessageEntries {
   /**
    * Every stored message the room can read (see `readableMessage()`), in
    * the order recorded.
    */
   entries: MessageEntry[];
-
-  /**
-   * Every author, each once, in the order each first appears, by the link
-   * each message stores; an obliterated message names none.
-   */
-  authors: ProfileCell[];
 
   /** Each entry's record, by its key. */
   records: ReadonlyMap<string, MessageRecord>;
@@ -631,19 +625,16 @@ export const readableReactions = (
 
 /**
  * Every stored message of `messages` the room can read (see
- * `readableMessage()`), as an entry, with the authors among them, in one walk
- * of the list. A message it can't read is one no handler stores, and has no
- * entry, so the other messages' entries don't depend on it. It writes nothing,
- * which its parameter declares by being a `Cell` where `MessagesCell` is a
- * `Writable`: a computation that hands a cell to a helper of another module is
- * scheduled as a writer of that cell when the helper's parameter is a
- * `Writable`.
+ * `readableMessage()`), as an entry, in one walk of the list. A message it
+ * can't read is one no handler stores, and has no entry, so the other
+ * messages' entries don't depend on it. It writes nothing, which its
+ * parameter declares by being a `Cell` where `MessagesCell` is a `Writable`:
+ * a computation that hands a cell to a helper of another module is scheduled
+ * as a writer of that cell when the helper's parameter is a `Writable`.
  */
 export const messageEntries = (
   messages: Cell<MessagesValue>,
 ): MessageEntries => {
-  const authorKeys = new Set<string>();
-  const authors: ProfileCell[] = [];
   const records = new Map<string, MessageRecord>();
   let legacyReplies = 0;
   const entries = indexesOf(messages).flatMap(
@@ -684,12 +675,6 @@ export const messageEntries = (
       };
       const author = record.authorProfile;
       const authorKey = author === undefined ? undefined : profileKeyOf(author);
-      if (author !== undefined && authorKey !== undefined) {
-        if (!authorKeys.has(authorKey)) {
-          authorKeys.add(authorKey);
-          authors.push(author);
-        }
-      }
       return [{
         ...item,
         cell,
@@ -699,7 +684,7 @@ export const messageEntries = (
       }];
     },
   );
-  return { entries, authors, records, legacyReplies };
+  return { entries, records, legacyReplies };
 };
 
 /** What `messageRightsOf()` reads of a message: its author and its body. */
@@ -943,6 +928,13 @@ export interface JoinRoomRequest {
   room: Cell<ChatRoomLink>;
 
   /**
+   * Whether the join only brings a room the viewer's chats list up to date,
+   * and makes no other room one of their chats, as every join a write in the
+   * room sends does.
+   */
+  ifListed?: boolean;
+
+  /**
    * Whether the viewer joined the room by sending a message or a reaction, as
    * `JoinedEvent` says.
    */
@@ -1069,7 +1061,10 @@ export interface MessageActState extends ActState {
 
 /** What `commitEdit` is bound to. */
 export interface EditState extends MessageActState {
-  /** Whether a rendered row shows its editor, which its edit closes. */
+  /**
+   * Whether a rendered row shows its editor, which an edit of the row's
+   * `message` closes.
+   */
   editing?: Writable<boolean>;
 
   /**
@@ -1138,7 +1133,7 @@ export interface AddReactionState extends ReactionState {
 
 /** The part of the viewer's manager `tellManagerJoined` reaches. */
 export interface JoiningManager {
-  /** Makes a room the viewer has joined one of their chats. */
+  /** Brings a room the viewer's chats list up to date with a write in it. */
   joinRoom?: Stream<JoinRoomRequest>;
 }
 
@@ -1167,14 +1162,15 @@ export interface ManagerJoinState {
 }
 
 /**
- * Tells the viewer's manager the viewer has joined the room. The manager's
- * own event checks its private catalog, so catalog reads stay in the
- * manager's event. For an already listed room it changes no membership, and
- * brings the title its catalog lists the room under, and where the
- * conversation stands, up to the room's, except for a join marked
- * `messageAct`, which leaves the title as it is, and notes where a message
- * leaves the conversation. A room's acts send it an event once they have
- * recorded what the viewer wrote, saying whether that was a message or a
+ * Tells the viewer's manager the viewer has written in the room, in a join
+ * marked `ifListed`. The manager's own event checks its private catalog, so
+ * catalog reads stay in the manager's event. For a room the viewer's chats
+ * list it changes no membership, and brings the title its catalog lists the
+ * room under, and where the conversation stands, up to the room's, except
+ * for a join marked `messageAct`, which leaves the title as it is, and notes
+ * where a message leaves the conversation. A room the chats don't list, or
+ * list as forgotten, stays as it is. A room's acts send it an event once they
+ * have recorded what the viewer wrote, saying whether that was a message or a
  * reaction, and for a message where it leaves the conversation, which it
  * passes on.
  *
@@ -1192,6 +1188,7 @@ export const tellManagerJoined = handler<JoinedEvent, ManagerJoinState>(
     if (joinRoom === undefined) return;
     joinRoom.send({
       room: self,
+      ifListed: true,
       ...(container !== undefined && { container }),
       ...(event?.messageAct === true ? { messageAct: true } : {}),
       ...(event?.activity !== undefined && { activity: event.activity }),
@@ -1931,8 +1928,8 @@ export const commitReply = handler<RoomStreamEvent, ReplyState>(
  * Records a new version of the sender's message, from `ChatEditSurface`: the
  * event's text, in place of the current one, empty only where the message has
  * attachments, which an edit leaves as they are. An edit closes the editor
- * it is bound to, and the reader's open editor where that one edits the same
- * message.
+ * it is bound to where that one edits the same message, and likewise the
+ * reader's open editor.
  */
 export const commitEdit = handler<RoomStreamEvent, EditState>(
   (event, { myProfile, room, message, editing, openEditor }) => {
@@ -1957,7 +1954,9 @@ export const commitEdit = handler<RoomStreamEvent, EditState>(
     }
     target.key("body").set(body);
     target.key("editedAt").set(now());
-    editing?.set(false);
+    if (message !== undefined && equals(message, target)) {
+      editing?.set(false);
+    }
     const open = openEditor?.get();
     if (open !== undefined && equals(open.message, target)) {
       open.open.set(false);
@@ -2202,11 +2201,11 @@ export interface SetTitleState {
   refusal: Writable<string>;
 
   /**
-   * Tells the viewer's manager the viewer has joined the room, as
+   * Tells the viewer's manager the viewer has written in the room, as
    * `tellManagerJoined` does, in an event of its own, which brings the title
-   * the manager's catalog lists the room under up to the new one; absent where
-   * nothing is told. The retitle's own transaction reads nothing of the
-   * manager.
+   * the manager's catalog lists the room under up to the new one where the
+   * viewer's chats list the room; absent where nothing is told. The retitle's
+   * own transaction reads nothing of the manager.
    */
   joined?: Stream<JoinedEvent>;
 }
@@ -2217,7 +2216,8 @@ export interface SetTitleState {
  * room or a direct one. The outcome is recorded under the event's
  * `requestId` in the sender's own outcomes, and a refusal leaves the title as
  * it is. A retitle that takes effect then tells the sender's manager, as a
- * write in the room does, so the catalog lists the room under the new title.
+ * write in the room does, so a catalog listing the room lists it under the
+ * new title.
  */
 export const commitSetTitle = handler<SetTitleEvent, SetTitleState>(
   (event, { titles, ownSpace, messages, outcomes, refusal, joined }) => {

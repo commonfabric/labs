@@ -235,6 +235,13 @@ describe("actions", () => {
         ],
         outcome: "performed",
       })]);
+      // The checkers read the shop's page, so the verdicts carry its caveats.
+      expect(receipts[0].label?.confidentiality).toEqual(
+        outcome.confidentiality,
+      );
+      expect(receipts[0].label?.confidentiality).toContainEqual(
+        browsingPageCaveat(SHOP, CFC_CONCEPT_KIND.PromptInfluence),
+      );
     });
 
     it("runs the goal checker alone for a typed value typed into a plain field", async () => {
@@ -1357,8 +1364,16 @@ describe("actions", () => {
         expect(receipts.at(-1)).toMatchObject({
           action: kind,
           outcome: "failed",
+          verdicts: [],
+          label: {
+            confidentiality: sessions.confidentialityOf(
+              sessions.session(shop)!,
+              undefined,
+            ),
+          },
         });
         expect(receipts.at(-1)).not.toHaveProperty("handoff");
+        expect(receipts.at(-1)).not.toHaveProperty("proposalDigest");
         expect(
           (await sessions.perform(shop, { action: "get", kind: "title" }))
             .status,
@@ -1713,6 +1728,146 @@ describe("actions", () => {
     });
   });
 
+  describe("a standing grant that ends while the run goes on", () => {
+    const GRANT = { want: "want-1", text: "reorder wool socks" };
+
+    /** A run holding the grant and `intents`, and the grant's end. */
+    const granted = async (
+      intents: BrowsingSessionsOptions["consent"]["intents"] = [],
+    ) => {
+      const ends = new AbortController();
+      sessions = scope({
+        consent: { intents, standingGrants: [GRANT] },
+        standingGrantEnds: ends.signal,
+      });
+      shop = await open("locked-down", `${SHOP}/cart`);
+      host.setElement(shop, "@e3", PLAIN_LINK);
+      return ends;
+    };
+    const click = (overrides: Partial<BlindActionDeps> = {}) =>
+      performBlindAction(deps(overrides), {
+        action: "click",
+        session: shop,
+        node: nodeOn(shop),
+        goal: "open the next page",
+      });
+
+    it("withdraws the request to the person made under it, and sends nothing more for a run it was the only consent of", async () => {
+      const ends = await granted();
+      const before = await click();
+      const person = host.keepPersonWaiting();
+      const waiting = performHandOff(deps(), {
+        session: shop,
+        reason: "choice",
+        purpose: "pay for the socks",
+      });
+      await person.asked;
+      ends.abort();
+      const outcome = await waiting;
+      const requests = host.requests.length;
+      const after = await sessions.perform(shop, {
+        action: "get",
+        kind: "url",
+      });
+
+      expect(before).toMatchObject({ outcome: "performed" });
+      expect(outcome).toMatchObject({ outcome: "failed", code: "failed" });
+      expect(after).toEqual({
+        status: "failed",
+        message: "the person's consent to this run has ended",
+      });
+      expect(host.requests.length).toBe(requests);
+      expect(sessions.holdsConsent("want:want-1")).toBe(false);
+      expect(sessions.consent.standingGrants).toEqual([]);
+    });
+
+    it("sends nothing whose consent was judged while the run held it, and judges what follows by the consent that remains", async () => {
+      const ends = await granted([{
+        authorizedBy: "intent-1",
+        prompt: "buy blue socks",
+      }]);
+      const requests = host.requests.length;
+      const judgedUnder = await click({
+        runAgent: (spec) => {
+          if (spec.role === "consent-checker") ends.abort();
+          return runAgent(spec);
+        },
+      });
+      const sent = host.requests.length;
+      const later = await click();
+      const question = asked.findLast((spec) =>
+        spec.role === "consent-checker"
+      );
+
+      expect(judgedUnder).toMatchObject({ outcome: "failed", code: "failed" });
+      expect(sent).toBe(requests + 1);
+      expect(host.actionsOn(shop).slice(-2)).toEqual(["describe", "click"]);
+      expect(later).toMatchObject({ outcome: "performed" });
+      expect(question?.role === "consent-checker" && question.question)
+        .not.toContain(GRANT.text);
+      expect(sessions.holdsConsent("intent-1")).toBe(true);
+      expect(sessions.holdsConsent("want:want-1")).toBe(false);
+    });
+
+    it("gives a run whose grant ended before it started none of it", async () => {
+      const ends = new AbortController();
+      ends.abort();
+      sessions = scope({
+        consent: { intents: [], standingGrants: [GRANT] },
+        standingGrantEnds: ends.signal,
+      });
+      const requests = host.requests.length;
+
+      expect(
+        await sessions.perform(undefined, {
+          action: "site-of",
+          hosts: ["a.example"],
+        }),
+      ).toMatchObject({ status: "failed" });
+      expect(host.requests.length).toBe(requests);
+      expect(sessions.standingGrantEnds).toBeUndefined();
+    });
+  });
+
+  describe("a browsing scope that ends while the run goes on", () => {
+    it("lists, finds, reaches and opens none of the scope's locked-down sessions from then on, and keeps the job's read-only ones", async () => {
+      const ends = new AbortController();
+      sessions = scope({ scopeEnds: ends.signal });
+      shop = await open("locked-down", `${SHOP}/cart`);
+      const web = await open("read-only", "https://news.example/");
+      const before = sessions.sessions.map(({ name }) => name);
+
+      ends.abort();
+      const requests = host.requests.length;
+      const locked = await sessions.perform(shop, {
+        action: "get",
+        kind: "url",
+      });
+      const another = await sessions.perform(
+        sessions.newSessionName("locked-down"),
+        { action: "session-open", kind: "locked-down", url: `${SHOP}/` },
+      );
+      const sent = host.requests.length;
+      const read = await sessions.perform(web, {
+        action: "get",
+        kind: "title",
+      });
+
+      expect(before).toEqual([shop, web]);
+      expect(sessions.sessions.map(({ name }) => name)).toEqual([web]);
+      expect(sessions.session(shop)).toBeUndefined();
+      expect(sessions.session(web)?.kind).toBe("read-only");
+      for (const refused of [locked, another]) {
+        expect(refused).toEqual({
+          status: "failed",
+          message: "the browsing scope has ended",
+        });
+      }
+      expect(sent).toBe(requests);
+      expect(read.status).toBe("ok");
+    });
+  });
+
   describe("the digest of an action", () => {
     it("differs between two proposals of the same action, as the proposal's does, and covers the facts described", async () => {
       for (let index = 0; index < 2; index += 1) {
@@ -1794,6 +1949,36 @@ describe("actions", () => {
         "or [the payment card number the person wrote, ending 4444, which this run cannot enter]",
       );
       expect(sessions.valueRef(token)).toBeUndefined();
+    });
+
+    it("names no number of a standing grant's words once the grant ends, unless the person's other words hold it too", () => {
+      const ends = new AbortController();
+      const granted = scope({
+        consent: {
+          intents: [{ authorizedBy: "intent-1", prompt: "buy socks" }],
+          standingGrants: [{
+            want: "want-1",
+            text:
+              "buy socks monthly with 5555 5555 5555 4444 or 4111 1111 1111 1111",
+          }],
+        },
+        standingGrantEnds: ends.signal,
+      });
+      const [only = "none", shared = "none"] =
+        granted.consent.standingGrants[0].text.match(/card-[0-9a-f-]+/g) ?? [];
+      granted.addIntent({
+        authorizedBy: "intent-2",
+        prompt: "the card ending 1111 is 4111 1111 1111 1111",
+      });
+      const before = [granted.cardRef(only), granted.cardRef(shared)];
+      ends.abort();
+
+      expect(before.map((ref) => ref?.digits)).toEqual([
+        "5555555555554444",
+        CARD,
+      ]);
+      expect(granted.cardRef(only)).toBeUndefined();
+      expect(granted.cardRef(shared)?.digits).toBe(CARD);
     });
 
     it("holds a number in a follow-up, and in a standing grant's words", () => {

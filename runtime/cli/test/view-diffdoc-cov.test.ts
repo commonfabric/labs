@@ -11,6 +11,10 @@ import {
   WorkspaceCache,
 } from "../lib/view/diffdoc.ts";
 import { describe, it, test } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 /** A workspace stub over a prepared root directory. */
 function stubWs(root: string): DiffWorkspace {

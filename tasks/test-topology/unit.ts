@@ -31,7 +31,6 @@
  */
 
 import * as path from "@std/path";
-import { parse as parseJsonc } from "@std/jsonc";
 import {
   memberTasks,
   memberTestFiles,
@@ -48,15 +47,15 @@ import {
   type Location,
   type MeasuredSet,
   measuringInto,
-  type RecordSurface,
   skipListOf,
   type Suite,
   type UnitRequest,
   writeBatchSkipList,
-} from "./suite.ts";
-import type { CapabilityId } from "../ci-capabilities.ts";
-import { EXCLUDED_FROM_COVERAGE_GATE } from "../test-selection/policy.ts";
+} from "@commonfabric/ci/suite";
+import type { CoverageMember } from "@commonfabric/ci/repository";
+import type { CoverageExclusion } from "@commonfabric/ci/selection/policy";
 import { packageDirOf, withoutPackageParent } from "../package-layout.ts";
+import { readWorkspaceMembers } from "../workspace-tests.ts";
 
 /** The member the runner suite owns; every other member is the other one. */
 const RUNNER_MEMBER = "./runtime/runner";
@@ -70,6 +69,56 @@ const BROWSER_SUFFIX = "#browser-test";
  * that shape this does not list, and on an entry for any other member.
  */
 export const RUNS_WHOLE: ReadonlyMap<string, string> = new Map();
+
+/**
+ * Workspace members that carry no measured set, each with why. A list
+ * rather than a rule that measures each member and decides, because such a
+ * rule can take a member's gate away for a change nobody meant as a change
+ * to coverage, and a gate that silently stops gating is worse than no gate.
+ */
+export const EXCLUDED_FROM_COVERAGE_GATE: ReadonlyMap<
+  string,
+  CoverageExclusion
+> = new Map([
+  ["runtime/generated-patterns", {
+    kind: "source",
+    reason: "Its test task defines no tests. Its test files run in the " +
+      "`generated-patterns` suite.",
+  }],
+  ["base/home-schemas", { kind: "source", reason: "It has no tests." }],
+  ["patterns", {
+    kind: "source",
+    reason: "Authored pattern code is measured by transformer " +
+      "instrumentation in the pattern unit and integration suites. The " +
+      "package's own `deno test` ignores the pattern files deliberately.",
+  }],
+  ["runtime/runner", {
+    kind: "size",
+    reason: "Its whole set is past what the most lanes a run may take " +
+      "hold together.",
+  }],
+  ["runtime/cli", {
+    kind: "source",
+    reason: "The command line's real coverage comes from the integration " +
+      "script rather than from these tests, so a gate on them would fail " +
+      "a change whose lines only the integration script runs.",
+  }],
+  ["runtime/deno-web-test", {
+    kind: "source",
+    reason: "Its tests drive the browser harness end to end.",
+  }],
+  ["runtime/toolshed", {
+    kind: "source",
+    reason: "Its tests want the service's own environment and its " +
+      "initialized database.",
+  }],
+  ["runtime/integration", {
+    kind: "source",
+    reason: "The coverage metric counts none of its lines, since it " +
+      "leaves out every path with an `integration` directory in it, so a " +
+      "set over it would measure nothing.",
+  }],
+]);
 
 /** What one member contributes to a unit suite. */
 interface Member {
@@ -111,12 +160,19 @@ export function memberScope(memberPath: string): string {
   return withoutPackageParent(memberPath.replace(/^\.\//, ""));
 }
 
-/** The members the workspace declares. */
-async function workspaceMembers(root: string): Promise<string[]> {
-  const manifest = parseJsonc(
-    await Deno.readTextFile(path.join(root, "deno.jsonc")),
-  ) as { workspace: string[] };
-  return manifest.workspace;
+/**
+ * The members a measured set may be declared over in the tree at `root`:
+ * the workspace members inside a package directory, since `tasks` is one
+ * coverage group rather than a tree of them and `scripts` is outside
+ * coverage accounting. Each is named by its path, owns that one directory,
+ * and records under its own scope.
+ */
+export async function coverageMembers(root: string): Promise<CoverageMember[]> {
+  return (await readWorkspaceMembers(path.join(root, "deno.jsonc")))
+    .map((member) => member.replace(/^\.\//, ""))
+    .filter((member) => packageDirOf(member) !== undefined)
+    .sort()
+    .map((name) => ({ name, scope: memberScope(name), sources: [name] }));
 }
 
 /**
@@ -268,7 +324,7 @@ function measuredSetOf(
  */
 function unitSuite(
   id: string,
-  needs: readonly CapabilityId[],
+  needs: readonly string[],
   members: readonly Member[],
 ): Suite {
   const byUnit = new Map<string, Member>();
@@ -297,11 +353,10 @@ function unitSuite(
     }
   }
 
-  const recordSurfaces: RecordSurface[] = [];
-  for (const member of members) {
-    recordSurfaces.push({ kind: "unit", scope: member.scope });
-    recordSurfaces.push({ kind: "browser", scope: member.scope });
-  }
+  const recordSurfaces = members.flatMap(({ scope }) => [
+    { kind: "unit", scope },
+    { kind: "browser", scope },
+  ]);
 
   const sources = members.flatMap((member) => member.browserFiles);
   const measured = members
@@ -353,16 +408,13 @@ function unitSuite(
       requests: readonly UnitRequest[],
       context: CommandContext,
     ): Promise<Invocation[]> {
-      const byMember = new Map<Member, UnitRequest[]>();
-      for (const request of requests) {
-        const member = byUnit.get(request.unit);
-        if (member === undefined) continue;
-        const group = byMember.get(member);
-        if (group === undefined) byMember.set(member, [request]);
-        else group.push(request);
-      }
+      const byMember = Map.groupBy(
+        requests,
+        (request) => byUnit.get(request.unit),
+      );
       const invocations: Invocation[] = [];
       for (const [member, group] of byMember) {
+        if (member === undefined) continue;
         const memberDir = path.resolve(context.root, member.memberPath);
         const slug = member.scope.replaceAll("/", "__");
         const whole = wholeUnit(member);
@@ -448,7 +500,7 @@ export async function loadUnitSuites(
   root: string,
   runsWhole: ReadonlyMap<string, string> = new Map(),
 ): Promise<Suite[]> {
-  const memberPaths = await workspaceMembers(root);
+  const memberPaths = await readWorkspaceMembers(path.join(root, "deno.jsonc"));
   const strays = [...runsWhole.keys()]
     .filter((memberPath) => !memberPaths.includes(memberPath));
   if (strays.length > 0) {

@@ -3484,23 +3484,30 @@ export async function dispatchQueuedEvent(state: {
         };
         const routeProvenNoCommitFailure = (): void => {
           if (served === undefined || error === undefined) return;
-          const rowLabelRefusal = error.name === "RowLabelCommitError";
+          // A refusal of the committed data itself: the store refused the
+          // write by a row-label rule, or the boundary codec refused a value
+          // it holds.
+          const dataRefusalEpoch = error.name === "RowLabelCommitError"
+            ? "row-label-verdict"
+            : error.name === "UnencodableValueError"
+            ? "unencodable-value"
+            : undefined;
           const aclRevision = (error as { aclRevision?: unknown }).aclRevision;
           const authorizationRefusal = error.name === "AuthorizationError" &&
             (error as { permanentEvidence?: unknown }).permanentEvidence ===
               true &&
             typeof aclRevision === "number";
-          if (!rowLabelRefusal && !authorizationRefusal) return;
+          if (dataRefusalEpoch === undefined && !authorizationRefusal) return;
           reportServedEventFailure(served, {
             kind: "deferred",
             cause: "delivery-failure",
             role: "failed-head",
             phase: "commit-finalization",
             failure: {
-              failureClass: rowLabelRefusal ? "protocol" : "authorization",
-              recoveryEpoch: rowLabelRefusal
-                ? "row-label-verdict"
-                : `acl:${aclRevision}`,
+              failureClass: dataRefusalEpoch !== undefined
+                ? "protocol"
+                : "authorization",
+              recoveryEpoch: dataRefusalEpoch ?? `acl:${aclRevision}`,
               permanentEvidence: true,
             },
           });
@@ -3512,7 +3519,7 @@ export async function dispatchQueuedEvent(state: {
         // choice, and a lost receipt race means the same invocation already
         // committed, so neither is reported.
         const reportRefusedClientCommit = (
-          rejection: "non-retryable" | "permanent",
+          rejection: EventCommitRefusedError["rejection"],
         ): void => {
           if (served !== undefined || !clientDeliversItsEvents(state)) return;
           if (isExplicitTransactionAbort(error)) return;
@@ -3605,11 +3612,13 @@ export async function dispatchQueuedEvent(state: {
             );
             break;
           case "terminal":
-            // A deterministic commit-rule refusal: run the final callback and
-            // stop. No retry (would recompute the identical refused write) and no
-            // handleError — the rejection is observable via the commit telemetry
-            // marker (`terminal: "rule"`), and a CFC refusal through the dropped-
-            // write report below.
+            // A deterministic refusal of the committed data: run the final
+            // callback and stop. No retry (it would recompute the identical
+            // refused write). The rejection is observable via the commit
+            // telemetry marker (`terminal: "rule"`), and a CFC refusal through
+            // the dropped-write report below. Of the terminal refusals, only
+            // the boundary codec's refusal of a client event's write also goes
+            // to the error channel.
             // A CFC boundary refusal is classified terminal rather than
             // give-up, so both of the give-up path's CFC obligations have to
             // hold here too: seal the served entry's error consequence, and
@@ -3629,6 +3638,9 @@ export async function dispatchQueuedEvent(state: {
                 "not retrying",
               { error, handlerId },
             );
+            if (error?.name === "UnencodableValueError") {
+              reportRefusedClientCommit("terminal");
+            }
             break;
           case "permanent":
             runFinalCommitCallback();

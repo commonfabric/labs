@@ -6174,6 +6174,8 @@ function validateStaticData(value: unknown): void {
  * cell was made, and hands that frame here. The `Runtime` constructor pushes a
  * frame that nothing pops until that runtime is disposed, so a cell made while
  * a runtime is alive always carries one and this always hands back a source.
+ * That frame's counter starts at zero in every runtime, so its ids carry the
+ * frame's own prefix (`Frame.anchorIdPrefix`).
  * Making the cell inside a handler or a lift puts that frame's counter behind
  * the ids instead, and making it inside a builtin's run puts `written` behind
  * them (`Frame.builtinRun`). Where the cell was made is what decides, not where
@@ -6185,7 +6187,14 @@ export function frameAnchorIds(
   extending?: readonly unknown[],
 ): (() => string | number) | undefined {
   if (frame === undefined) return undefined;
-  if (frame.builtinRun !== true) return () => frame.generatedIdCounter++;
+  if (frame.builtinRun !== true) {
+    // A runtime's default frame puts its own prefix before the count, so two
+    // runtimes do not mint one document for different elements.
+    const prefix = frame.anchorIdPrefix;
+    return prefix === undefined
+      ? () => frame.generatedIdCounter++
+      : () => `${prefix}/${frame.generatedIdCounter++}`;
+  }
   // Under a builtin's run the seeds come from the write: what it writes (with,
   // for an append, the stored array it extends) and a count from zero within it. A builtin's run restarts its frame's counter, and its stores
   // are read back and written again by its later runs, so seeding from the

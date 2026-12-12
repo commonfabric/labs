@@ -59,6 +59,7 @@ import type {
   WorkerHeartbeat,
 } from "./serving-port-protocol.ts";
 import type { SpaceHostOrigins } from "./owner-space-hosts.ts";
+import type { SeededSpaceHosts } from "./seeded-space-hosts.ts";
 import {
   emptyServingLoopStats,
   registerServingLoopStatsProvider,
@@ -186,6 +187,13 @@ export type ServingWorkerPoolOptions = {
    * worker's host is given.
    */
   spaceHostOrigins?: SpaceHostOrigins;
+
+  /**
+   * The spaces at a host the launch names, each with that host
+   * (`ServingRuntimeFactoryOptions.spaceHostMap`), which each worker's
+   * serving runtimes are built with.
+   */
+  spaceHostMap?: SeededSpaceHosts;
 
   /**
    * The compile workers this process shares, which every serving worker's
@@ -1307,6 +1315,9 @@ export class ServingWorkerPool {
       ...(this.#options.spaceHostOrigins === undefined
         ? {}
         : { spaceHostOrigins: this.#options.spaceHostOrigins.configured }),
+      ...(this.#options.spaceHostMap === undefined
+        ? {}
+        : { spaceHostMap: this.#options.spaceHostMap }),
       compileOnHost: this.#options.moduleCompiler !== undefined,
       compileCacheDir: this.#options.compileCacheDir,
       runBeacon: started.beacon,

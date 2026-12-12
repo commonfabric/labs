@@ -14,6 +14,7 @@
 
 import { expect } from "@std/expect";
 import { join } from "@std/path";
+import { FabricEpochNsec } from "@commonfabric/data-model/fabric-primitives";
 import { Identity } from "@commonfabric/identity";
 import {
   afterEach,
@@ -75,7 +76,7 @@ describe("fabrichat stamped records across runtimes", () => {
     await harness.settle();
     await ada.send("recordOffers", {});
     await harness.settle();
-    expect(await ada.read(["requests", "offer-1"])).toEqual({
+    expect(await ada.read(["requests", "offer-1"])).toMatchObject({
       status: "refused",
       reason: "Labeled",
     });
@@ -110,5 +111,53 @@ describe("fabrichat stamped records across runtimes", () => {
     const room = await ada.link(["requests", "d-cy", "entry", "room"]);
     expect(await ada.read(["about", "kind"], { piece: room })).toBe("direct");
     expect(await ada.read(["outgoingNotices", 0, "recipient"])).toBe(CY);
+  });
+
+  it("creates a group under the id of an outcome the manager discarded", async () => {
+    // An outcome dated long past the retention period, which the next record
+    // has discarded by an event that also read the labeled outcome.
+    await ada.set(["requests", "g-again"], {
+      status: "refused",
+      reason: "Seeded.",
+      at: new FabricEpochNsec(1_000_000_000n),
+    });
+    expect(await ada.read(["requests", "g-again", "status"])).toBe("refused");
+    await ada.send("createGroup", {
+      requestId: "g-first",
+      title: "First",
+      members: [],
+    }, START_ACTION);
+    await harness.settle();
+    expect(await ada.read(["requests", "g-first", "status"])).toBe("done");
+    expect(await ada.read(["requests", "g-again"])).toBeUndefined();
+
+    await ada.send("createGroup", {
+      requestId: "g-again",
+      title: "Again",
+      members: [],
+    }, START_ACTION);
+    await harness.settle();
+    expect(await ada.read(["requests", "g-again", "status"])).toBe("done");
+  });
+
+  it("creates a group after a start sent again under a labeled outcome's id", async () => {
+    // A start sent under the id of the labeled outcome is decided already,
+    // and lists that outcome in the session's `startOutcomes`.
+    await ada.send("openDirect", {
+      requestId: "offer-1",
+      counterpart: CY,
+    }, START_ACTION);
+    await harness.settleUntil(async () =>
+      (await ada.read(["startOutcomes", 0, "requestId"])) === "offer-1"
+    );
+
+    await ada.send("createGroup", {
+      requestId: "g-after",
+      title: "After",
+      members: [],
+    }, START_ACTION);
+    await harness.settle();
+    expect(await ada.read(["requests", "g-after", "status"])).toBe("done");
+    expect(await ada.read(["startOutcomes", 0, "requestId"])).toBe("g-after");
   });
 });

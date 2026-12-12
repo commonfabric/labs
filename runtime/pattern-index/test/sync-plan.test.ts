@@ -87,13 +87,18 @@ const git = async (cwd: string, ...args: string[]) => {
 describe("sync-plan", () => {
   let repo: string;
 
-  /** Runs the plan step with the grants the action gives it. */
+  /**
+   * Runs the plan step with the grants the action gives it, held to the
+   * repository's lockfile as the action holds it. Without the lockfile, the
+   * dependencies resolve to whatever the registry offers newest within their
+   * ranges, and an unpinned release of a dependency then decides the outcome.
+   */
   const runPlan = async (args: readonly string[]) => {
     const output = await new Deno.Command(Deno.execPath(), {
       cwd: repo,
       args: [
         "run",
-        "--no-lock",
+        "--frozen",
         "--config",
         `${root}/deno.jsonc`,
         "--allow-read",

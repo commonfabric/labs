@@ -143,7 +143,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       { await: "alice-done" },
       { await: "dave-joined" },
       // Three participants: Alice's profile, the unclaimed one and Dave's.
-      { assertion: assert(() => setup.loom.participants.length === 3) },
+      { assertion: assert(() => (setup.loom.participants ?? []).length === 3) },
       // Two members: everyone the access list names, in DID order, and not
       // Dave, whose profile is on the roster all the same.
       {
@@ -172,7 +172,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
             memberOf(setup.loom.members, setup.aliceDid.get())?.profiles ??
               [];
           return own.length === 1 &&
-            equals(own[0], setup.loom.participants[0]) &&
+            equals(own[0], (setup.loom.participants ?? [])[0]) &&
             memberOf(setup.loom.members, setup.bobDid.get())?.profiles
                 .length === 0;
         }),

@@ -25,6 +25,7 @@ import {
   loomSearchTool,
 } from "./loom-retrieval.ts";
 import { loomSearchReleasedTool } from "./loom-search-released.ts";
+import { startBrowsingTool } from "./start-browsing.ts";
 import { stateNeedTool } from "./state-need.ts";
 import { bashTool } from "./bash.ts";
 import { browseTool } from "./browse.ts";
@@ -119,6 +120,7 @@ const ORDINARY_TOOL_TABLE = {
   pattern_preview: patternPreviewTool,
   report_progress: reportProgressTool,
   submit_result: submitResultTool,
+  start_browsing: startBrowsingTool,
 } satisfies Partial<BuiltinToolTable>;
 
 const BUILTIN_TOOL_TABLE: BuiltinToolTable = {

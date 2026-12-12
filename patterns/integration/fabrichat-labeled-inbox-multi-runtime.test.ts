@@ -97,11 +97,12 @@ describe("fabrichat labeled inbox pointer across runtimes", () => {
 
   /** Whether the roster of `room` lists Grace's profile. */
   const rosterListsGrace = async (room: CellAddress): Promise<boolean> => {
-    const length = (await ada.read(["roster", "length"], { piece: room })) as
-      | number
-      | undefined ?? 0;
+    const length =
+      (await ada.read(["participants", "length"], { piece: room })) as
+        | number
+        | undefined ?? 0;
     for (let index = 0; index < length; index++) {
-      const known = await ada.link(["roster", index], { piece: room });
+      const known = await ada.link(["participants", index], { piece: room });
       if (known.id === graceProfile.id && known.space === graceProfile.space) {
         return true;
       }

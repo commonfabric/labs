@@ -1,8 +1,10 @@
 /**
- * What adopting a room someone offered a person does to the room's roster,
- * when the person's Home registered the offer and its acceptance did not
- * land: the catalog lists the room with no membership, and adopting it puts
- * the person on the roster, once, however many people adopt it at once.
+ * What adopting a room someone offered a person does, when the person's Home
+ * registered the offer and its acceptance did not land: the catalog lists the
+ * room with no membership, and adopting it lists the room for the person and
+ * leaves its roster as it is, however many people adopt it at once. The
+ * person is put on the roster by whoever offers them the room, or by their own
+ * visit to it.
  *
  * Each scenario has fresh people of its own, and is set up when the first of
  * its tests reads it. `fabrichat-room-list-fixture.ts` holds the server and
@@ -27,7 +29,6 @@ import {
   identityNamed,
   RoomListServer,
   rosterOf,
-  serving,
 } from "./fabrichat-room-list-fixture.ts";
 import { once } from "./multi-runtime-harness.ts";
 
@@ -43,8 +44,8 @@ describe("fabrichat-room-list-offered", () => {
   });
 
   describe("adopting a room whose roster lacks the person", () => {
-    // Ivan makes the room with the person as a member, so its roster lists
-    // Ivan alone until the person joins it, which adopting it does.
+    // Ivan makes the room with the person as a member by principal alone, so
+    // its roster lists Ivan alone, and adopting the room leaves it so.
 
     const adopting = once(async () => {
       const { person } = await fabric.personWithRooms("hana", 0);
@@ -78,12 +79,12 @@ describe("fabrichat-room-list-offered", () => {
       );
 
       const client = await fabric.bootClient({ adopt: false, person });
-      const stopped = await client.controller.adoptCatalogRooms();
+      await client.controller.adoptCatalogRooms();
       await fabric.settle(client.controller);
       const [outcome] = await adoptedRooms(client, [room]);
 
       const second = await fabric.bootClient({ adopt: false, person });
-      const secondStopped = await second.controller.adoptCatalogRooms();
+      await second.controller.adoptCatalogRooms();
       await fabric.settle(second.controller);
       // The documents the room's space delivered to `second` as it adopted.
       const arrivedWhileAdopting = arrivedIn(second, [room]);
@@ -94,10 +95,8 @@ describe("fabrichat-room-list-offered", () => {
         profileSpace,
         rosterBefore,
         client,
-        stopped,
         outcome,
         rosterAfter,
-        secondStopped,
         arrivedWhileAdopting,
       };
     });
@@ -110,8 +109,8 @@ describe("fabrichat-room-list-offered", () => {
       expect(rosterBefore).not.toContain(profileSpace);
     });
 
-    it("records the room's adoption, and stops the room's piece", async () => {
-      const { roomCell, client, stopped, outcome } = await adopting();
+    it("records the room's adoption, and leaves the room's piece unstarted", async () => {
+      const { roomCell, client, outcome } = await adopting();
       const runtime = client.controller.runtime;
       expect(outcome.status).toBe("done");
       expect(
@@ -119,10 +118,6 @@ describe("fabrichat-room-list-offered", () => {
           runtime.getCellFromLink(roomCell.getAsNormalizedFullLink()),
         ),
       ).toBe(false);
-      // As for the rooms of `fabrichat-room-list-adoption`: under server
-      // execution a client starts the room's piece only where its echo of the
-      // join reaches the room.
-      if (!serving) expect(stopped).toBe(1);
     });
 
     it("lists the room for the person", async () => {
@@ -131,23 +126,21 @@ describe("fabrichat-room-list-offered", () => {
       expect(rows.map((row) => row.room.space)).toContain(room);
     });
 
-    it("leaves the person on the room's roster", async () => {
+    it("leaves the room's roster as it is", async () => {
       const { profileSpace, rosterBefore, rosterAfter } = await adopting();
-      expect(rosterAfter).toEqual([...rosterBefore, profileSpace]);
+      expect(rosterAfter).toEqual(rosterBefore);
+      expect(rosterAfter).not.toContain(profileSpace);
     });
 
-    it("adopts nothing at a later boot, and receives no document from the room's space", async () => {
-      const { secondStopped, arrivedWhileAdopting } = await adopting();
-      expect(secondStopped).toBe(0);
+    it("receives no document from the room's space at a later boot", async () => {
+      const { arrivedWhileAdopting } = await adopting();
       expect(arrivedWhileAdopting).toEqual([0]);
     });
   });
 
   describe("two people adopting one room at once", () => {
-    // Ivan makes the room with both as members, and each one's Home lists it
-    // with no membership. Both clients adopt it at once, so with server
-    // execution off each client's join writes the room's roster, and one of
-    // the two commits meets the other's.
+    // Ivan makes the room with both as members by principal alone, and each
+    // one's Home lists it with no membership. Both clients adopt it at once.
 
     const adopting = once(async () => {
       const people = [await identityNamed("kim"), await identityNamed("lee")];
@@ -212,12 +205,13 @@ describe("fabrichat-room-list-offered", () => {
       expect(outcomes.map(({ status }) => status)).toEqual(["done", "done"]);
     });
 
-    it("leaves both on the room's roster", async () => {
+    it("leaves the room's roster as it is", async () => {
       const { rosterBefore, profileSpaces, rosterAfter } = await adopting();
       expect(rosterBefore.length).toBe(1);
-      expect([...rosterAfter].sort()).toEqual(
-        [...rosterBefore, ...profileSpaces].sort(),
-      );
+      expect(rosterAfter).toEqual(rosterBefore);
+      for (const space of profileSpaces) {
+        expect(rosterAfter).not.toContain(space);
+      }
     });
   });
 });
