@@ -43,7 +43,9 @@ change either:
 - A request outcome's `delivery` stays declared; no act records it.
 
 Each kept piece carries a `TODO(manager-member-surface)` naming the condition
-for its removal.
+for its removal: `offerRoom` and its act, the event's `member`, `members` and
+`joinableByLink`, the outcome's `delivery`, `people`, the group form's draft,
+and `createRoom`'s grants, offers and notices for other members.
 
 ## What the gate reports
 

@@ -318,6 +318,9 @@ export interface ManagerStreamEvent {
   profile?: Cell<ChatManagerProfile>;
 
   /** The DIDs of a new group room's other members. */
+  // TODO(manager-member-surface): Remove, with `profiles`, once a native
+  // client creates a group and then offers its space, in the change that
+  // takes both out of the manager's output and Home's contract with them.
   members?: string[];
 
   /**
@@ -418,6 +421,8 @@ export interface GroupDraft {
   title: string;
 
   /** The other members' DIDs, one per line or separated by spaces. */
+  // TODO(manager-member-surface): Remove, with `picked` and `pickMember`,
+  // once `createGroup` no longer takes `members` or `profiles`.
   members: string;
 
   /**
@@ -1417,6 +1422,9 @@ const createRoom = (
   );
   // A member named by principal alone has no profile to offer the room
   // through, so `offerRooms` queues a notice for them.
+  // TODO(manager-member-surface): Grant, offer and notice no one but this
+  // user once `createGroup` no longer takes `members` or `profiles` and a
+  // direct start names its counterpart's profile.
   const offered = offerTo.map(({ recipient }) => recipient);
   const told: OfferedMember[] = [
     ...offerTo,
