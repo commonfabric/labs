@@ -38,7 +38,7 @@ impl Pipeline {
 impl Frame {
     /// Appends the item parameter before existing instructions and shifts
     /// their result slots. Nested blocks retain their own numbering.
-    fn item_parameter(&mut self, ty: TypeId) -> Result<Value> {
+    pub(super) fn item_parameter(&mut self, ty: TypeId) -> Result<Value> {
         let at = self.block.parameters.len();
         let shift = |v: &mut ValueId| {
             if v.0 as usize >= at {
@@ -64,7 +64,11 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
-    fn window(&mut self, offset: Option<QueryArgument>, end: Option<QueryArgument>) -> Window {
+    pub(super) fn window(
+        &mut self,
+        offset: Option<QueryArgument>,
+        end: Option<QueryArgument>,
+    ) -> Window {
         let count = end.unwrap_or_else(|| {
             let ty = self.ty(TypeDef::Unit);
             QueryArgument::Constant {
@@ -327,6 +331,16 @@ impl<'a> Lower<'a, '_> {
         }
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };
+        if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
+            return Ok(pipe.add(
+                ty,
+                Operator::Map {
+                    from,
+                    function,
+                    sub_key: None,
+                },
+            ));
+        }
         Ok(pipe.add(
             ty,
             Operator::Project {
@@ -420,6 +434,7 @@ impl<'a> Lower<'a, '_> {
             );
             let function = match n.operator {
                 Operator::Project { function, .. }
+                | Operator::Map { function, .. }
                 | Operator::RecomputedSearch { function, .. } => function,
                 Operator::Sort { compare, .. } => compare,
                 _ => continue,

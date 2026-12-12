@@ -1338,3 +1338,65 @@ fn mixed_board_creates_orders_and_moves_cards_through_shared_status_fields() {
         [ship.id, test.id]
     );
 }
+
+#[test]
+fn selected_discussion_reads_only_matching_rows_beyond_one_array() {
+    let mut app = Survey::new("topics", "main.ts");
+    app.bind_profile("displayName", true);
+    let signature = Value::Union {
+        tag: 0,
+        payload: app.value(app.record(vec![text("agent"), text("Alice")])),
+    };
+    app.send(
+        "file",
+        vec![text("Details"), signature.clone(), text("Agenda")],
+    );
+    let first = app.only_row("topics");
+    let field = app.field(first.relation, "number");
+    let mut last = first.clone();
+    for n in 2..=4222u32 {
+        let mut id = [2; 32];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        last.id = Id::from_bytes(id);
+        let mut row = app.world.rows[&first].clone();
+        row.fields
+            .insert(field, app.value(Value::Some(app.value(number(n as f64)))));
+        app.world.rows.insert(last.clone(), row);
+    }
+    let action = Value::Union {
+        tag: 0,
+        payload: app.value(app.record(vec![text("add"), text("A reply")])),
+    };
+    let target = Value::Reference(Reference::Row(last));
+    app.send("comment", vec![action, signature, target.clone()]);
+    let reply = app.only_row("comments");
+    let parent = app.field(reply.relation, "topic");
+    for n in 2..=4222u32 {
+        let mut id = [3; 32];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        let mut row = app.world.rows[&reply].clone();
+        row.fields.insert(
+            parent,
+            app.value(Value::Reference(Reference::Row(first.clone()))),
+        );
+        app.world.rows.insert(
+            RowKey {
+                relation: reply.relation,
+                id: Id::from_bytes(id),
+            },
+            row,
+        );
+    }
+    app.send("selectTopic", vec![number(4222.)]);
+    let Value::Some(selected) = app.output("selected") else {
+        panic!()
+    };
+    assert_eq!(*selected.value, target);
+    let Value::Array(replies) = app.output("comments") else {
+        panic!()
+    };
+    assert_eq!(replies.len(), 1);
+    assert_eq!(*replies[0].value, Value::Reference(Reference::Row(reply)));
+    app.send("selectTopic", vec![number(2.)]);
+    assert_eq!(app.output("comments"), Value::Array(vec![]));
+}

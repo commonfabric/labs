@@ -409,7 +409,18 @@ pub(crate) fn derive(
                                 .ok_or_else(|| {
                                     Error::error("", "PLAN-45", "missing reference argument")
                                 })?;
-                            to.entry(ParameterId(arg.0)).or_default().extend(fields);
+                            // A resolved local handle has no parameter number. Its
+                            // stored fields are covered by the callee's relation
+                            // effects. Keep possible parameter origins as for RowGet.
+                            if (arg.0 as usize) < block.parameters.len() {
+                                to.entry(ParameterId(arg.0)).or_default().extend(fields);
+                            } else {
+                                for (i, &ty) in block.parameters.iter().enumerate() {
+                                    if ty == types[arg.0 as usize] {
+                                        to.entry(ParameterId(i as u32)).or_default().extend(fields);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

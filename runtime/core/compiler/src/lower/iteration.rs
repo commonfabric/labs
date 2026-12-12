@@ -213,6 +213,165 @@ impl<'a> Lower<'a, '_> {
         Ok((self.finish(f, number, false)?, trace))
     }
 
+    // A helper can take a snapshot of a collection. Keep its relation binding
+    // only when the sole use is a membership test at entry, before any writes.
+    pub(super) fn probes_parameter(
+        &self,
+        file: &str,
+        body: Body<'a>,
+        index: usize,
+        arguments: &[Argument],
+    ) -> bool {
+        // A later argument must not mutate the relation between evaluation
+        // of the snapshot and entry into the helper.
+        fn read(e: &Expression) -> bool {
+            match e.get_inner_expression() {
+                Expression::Identifier(_) => true,
+                Expression::StaticMemberExpression(field) => read(&field.object),
+                _ => false,
+            }
+        }
+        if !arguments[index + 1..]
+            .iter()
+            .all(|arg| arg.as_expression().is_some_and(read))
+        {
+            return false;
+        }
+        let Some(param) = body
+            .params
+            .items
+            .get(index)
+            .and_then(|p| p.pattern.get_binding_identifier())
+            .and_then(|p| p.symbol_id.get())
+        else {
+            return false;
+        };
+        let expr = match body.body.statements.first() {
+            Some(Statement::VariableDeclaration(d)) => {
+                d.declarations.first().and_then(|d| d.init.as_ref())
+            }
+            Some(Statement::ReturnStatement(r)) => r.argument.as_ref(),
+            _ if body.expression => body.returned(),
+            _ => None,
+        };
+        let Some(Expression::CallExpression(call)) = expr.map(Expression::get_inner_expression)
+        else {
+            return false;
+        };
+        let Some(member) = call.callee.as_member_expression() else {
+            return false;
+        };
+        let Expression::Identifier(receiver) = member.object().get_inner_expression() else {
+            return false;
+        };
+        let Ok(Ty::Method(_, method)) = self.graph.operation(file, call) else {
+            return false;
+        };
+        if !matches!(method.as_str(), "find" | "findLast" | "includes")
+            || self.probe_target(file, call, method).is_none()
+        {
+            return false;
+        }
+        let span = body.body.span;
+        self.graph.sources[file]
+            .refs
+            .range(span.start..span.end)
+            .filter(|(_, symbol)| **symbol == param)
+            .map(|(offset, _)| *offset)
+            .eq([receiver.span.start])
+    }
+
+    fn probe_target(
+        &self,
+        file: &str,
+        call: &'a CallExpression<'a>,
+        method: &str,
+    ) -> Option<&'a Expression<'a>> {
+        if method == "includes" {
+            match call.arguments.as_slice() {
+                [arg] => arg.as_expression(),
+                _ => None,
+            }
+        } else {
+            let body = self.graph.callback(file, call).ok()?;
+            let [param] = body.params.items.as_slice() else {
+                return None;
+            };
+            let symbol = param.pattern.get_binding_identifier()?.symbol_id.get()?;
+            let Some(Expression::BinaryExpression(test)) =
+                body.returned().map(Expression::get_inner_expression)
+            else {
+                return None;
+            };
+            if body.body.statements.len() != 1 || test.operator.as_str() != "===" {
+                return None;
+            }
+            let item = |e: &Expression| {
+                matches!(e.get_inner_expression(), Expression::Identifier(id)
+                    if self.graph.sources[file].refs.get(&id.span.start) == Some(&symbol))
+            };
+            if item(&test.left) {
+                Some(&test.right)
+            } else if item(&test.right) {
+                Some(&test.left)
+            } else {
+                None
+            }
+        }
+    }
+
+    // Only an identity comparison against an already bound row is a point
+    // read. A predicate with additional tests still needs its callback.
+    fn membership(
+        &mut self,
+        f: &mut Frame,
+        call: &'a CallExpression<'a>,
+        method: &str,
+        source: &str,
+    ) -> Result<Option<Value>> {
+        let Some(target) = self.probe_target(&f.file, call, method) else {
+            return Ok(None);
+        };
+        let ty = match self.binding(f, target) {
+            Some(Binding::Local(v)) => v.ty,
+            Some(Binding::EventField(name)) if f.events.contains_key(&name) => f.events[&name].1,
+            _ => return Ok(None),
+        };
+        let relation = self.state[source].relation;
+        let rel = &self.plan.relations[&relation];
+        if !matches!(self.plan.types[ty.0 as usize],TypeDef::Reference{kind:RefKind::RowRef{row_type}} if row_type==rel.row_type)
+        {
+            return Ok(None);
+        }
+        let membership = self.influence(
+            f,
+            source,
+            call.span,
+            rel.policies.existence,
+            rel.policies.write_ceiling != rel.policies.declared_floor,
+        );
+        let mut probe = self.expr(f, target)?;
+        probe.trace.insert(membership);
+        f.branch.extend(probe.trace.iter().cloned());
+        let found = f.push(
+            self.optional(ty),
+            Operation::RowResolve {
+                relation,
+                row: probe.id,
+            },
+            probe.trace,
+        );
+        Ok(Some(if method == "includes" {
+            f.push(
+                self.ty(TypeDef::Bool),
+                Operation::OptionalIsSome { value: found.id },
+                found.trace,
+            )
+        } else {
+            found
+        }))
+    }
+
     pub(super) fn intrinsic(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Value> {
         let args = c
             .arguments
@@ -287,6 +446,14 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             _ => {}
+        }
+        if !f.pure
+            && matches!(name.as_str(), "find" | "findLast" | "includes")
+            && let Some(Binding::Field(source)) = self.binding(f, m.object())
+            && self.state.get(&source).is_some_and(|s| s.field.is_none())
+            && let Some(value) = self.membership(f, c, &name, &source)?
+        {
+            return Ok(value);
         }
         let mut array = self.expr(f, m.object())?;
         if name == "has" || name == "get" || name == "set" {

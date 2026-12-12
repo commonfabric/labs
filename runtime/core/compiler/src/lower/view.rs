@@ -3,6 +3,7 @@
 use super::*;
 mod application;
 mod list;
+mod selection;
 
 struct Projection {
     item: bool,
@@ -703,6 +704,7 @@ impl<'a> Lower<'a, '_> {
             let exports = fields;
             let mut fields = Map::new();
             let mut entries = vec![];
+            let output = projection.values.first().map(|(_, v)| (v.id, e));
             for (id, v) in projection.values {
                 if fields.insert(id, field_type(v.ty)).is_some() {
                     return Err(f.fail("duplicate projection field"));
@@ -731,7 +733,7 @@ impl<'a> Lower<'a, '_> {
             f.block.exit = Exit::Return {
                 value: Some(array.id),
             };
-            compact(&mut f.block, &mut inputs, &mut parameters)?;
+            let live = compact(&mut f.block, &mut inputs, &mut parameters)?;
             // The projection record immediately precedes the result array.
             let mut site = f.site();
             site.instruction -= 2;
@@ -745,7 +747,6 @@ impl<'a> Lower<'a, '_> {
                 ceiling,
                 dynamic,
             });
-            let function = self.finish(f, result, false)?;
             let query = QueryId(id);
             let mut nodes = vec![];
             let mut sources = vec![];
@@ -775,6 +776,16 @@ impl<'a> Lower<'a, '_> {
                 }
                 true
             });
+            if template.is_none() {
+                self.select_sources(
+                    &base,
+                    output,
+                    &live,
+                    &mut f.block,
+                    (&mut nodes, &mut sources, query),
+                )?;
+            }
+            let function = self.finish(f, result, false)?;
             for &relation in &self.plan.functions[function.0 as usize]
                 .effects
                 .reads
@@ -887,7 +898,7 @@ fn compact(
     block: &mut Block,
     inputs: &mut Set<ViewInput>,
     parameters: &mut Vec<Parameter>,
-) -> Result<()> {
+) -> Result<Map<ValueId, ValueId>> {
     let ids = compact_block(block, None)?;
     parameters.retain_mut(|p| {
         if let Some(new) = ids.get(&ValueId(p.id.0)) {
@@ -903,7 +914,7 @@ fn compact(
             false
         }
     });
-    Ok(())
+    Ok(ids)
 }
 
 // Before compaction, child parameters have the same IDs as their
