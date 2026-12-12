@@ -343,6 +343,22 @@ fn empty_policy() -> PolicyDef {
     }
 }
 
+/// Keeps the connective only when its arity affects the requirement.
+fn canonical_integrity(expr: IntegrityExpr) -> IntegrityExpr {
+    match expr {
+        IntegrityExpr::All { mut terms } | IntegrityExpr::Any { mut terms } if terms.len() == 1 => {
+            canonical_integrity(terms.pop().unwrap())
+        }
+        IntegrityExpr::All { terms } => IntegrityExpr::All {
+            terms: terms.into_iter().map(canonical_integrity).collect(),
+        },
+        IntegrityExpr::Any { terms } => IntegrityExpr::Any {
+            terms: terms.into_iter().map(canonical_integrity).collect(),
+        },
+        leaf => leaf,
+    }
+}
+
 fn current_principal(kind: u32) -> PolicyAtom {
     PolicyAtom {
         kind,
@@ -445,7 +461,8 @@ impl Lower<'_, '_> {
         Ok(Some(self.install_policy(path, "authorizedWriters", policy)))
     }
 
-    fn install_policy(&mut self, path: &str, role: &str, policy: PolicyDef) -> PolicyId {
+    fn install_policy(&mut self, path: &str, role: &str, mut policy: PolicyDef) -> PolicyId {
+        policy.integrity = canonical_integrity(policy.integrity);
         let id = PolicyId(self.lock.policies.active[&policy_path(Some(&self.lock), path, role)]);
         self.plan.policies.insert(id, policy);
         id
@@ -975,5 +992,34 @@ impl Lower<'_, '_> {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singleton_connectives_disappear_inside_compound_requirements() {
+        let atom = IntegrityExpr::Atom {
+            atom: current_principal(atom_kind::AUTHORED_BY),
+        };
+        let wrapped = IntegrityExpr::Any {
+            terms: vec![IntegrityExpr::All {
+                terms: vec![atom.clone()],
+            }],
+        };
+        let empty = IntegrityExpr::All { terms: vec![] };
+        let other = IntegrityExpr::Any {
+            terms: vec![atom.clone(), empty],
+        };
+        assert_eq!(
+            canonical_integrity(IntegrityExpr::All {
+                terms: vec![wrapped, other.clone()]
+            }),
+            IntegrityExpr::All {
+                terms: vec![atom, other]
+            }
+        );
     }
 }
