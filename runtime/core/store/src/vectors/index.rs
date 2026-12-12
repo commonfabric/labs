@@ -121,12 +121,14 @@ impl Index {
             "INSERT INTO vector_origins(idx,source,dimension) VALUES(?,?,?)",
             params![self.site(), key.source(), key.components().len()],
         )?;
+        // A rowid table lets SQLite keep larger blobs on the leaf page.
+        // The separate primary key index still selects each part in row order.
         let table = self.table(db.last_insert_rowid());
         db.execute_batch(&format!(
             "CREATE TABLE {table} (
             part INTEGER NOT NULL, row_n INTEGER NOT NULL, ord BLOB NOT NULL,
             key_label INTEGER NOT NULL, vec BLOB NOT NULL,
-            PRIMARY KEY(part, row_n)) WITHOUT ROWID;"
+            PRIMARY KEY(part, row_n));"
         ))?;
         Ok(table)
     }
