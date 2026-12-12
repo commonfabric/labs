@@ -307,6 +307,133 @@ class ResultsTest(unittest.TestCase):
         self.assertIn("Investigate", rows[0][-1])
 
 
+class MatchedComparisonTest(unittest.TestCase):
+    def setUp(self):
+        self.floors, self.controls = fixture()
+        self.label = next(iter(self.controls))
+        self.rows, self.documents = [
+            observation(results.required_target_counts(TARGETS[self.label])) | {
+                "target": self.label, "arm": arm, "revision": REVISION,
+                "dirty": False, "referenceQualified": True,
+            } for arm in ("rows", "documents")
+        ]
+        for figure in (self.rows, self.documents):
+            figure["counts"].update(events_checked=2, authorization_decisions=3, syncs=1, full_syncs=1)
+
+    def compare(self, *records, gate=False):
+        figures, documents = results.storage_arms(records)
+        return results.report(
+            self.floors, {self.label: self.controls[self.label]}, figures,
+            {self.label: TARGETS[self.label]}, sqlite_vectors="vec0",
+            check_targets=gate, documents=documents,
+        )
+
+    def test_gate_reports_both_arms_and_allows_different_storage_work_and_timings(self):
+        self.documents["counts"].update(rowsRead=100, syncs={"min": 1, "max": 1})
+        self.documents.update(samples=[42.0] * 300, medianMs=42, p95Ms=42)
+        rows, _ = self.compare(self.documents, self.rows, gate=True)
+        self.assertIn("Rows: 1.495 / 2.84 ms", rows[0][-2])
+        self.assertIn("Documents: 42 / 42 ms", rows[0][-2])
+        self.assertIn("rowsRead=100", rows[0][-2])
+
+    def test_each_counter_must_be_matched_even_outside_the_target_gate(self):
+        for field in ("events_checked", "authorization_decisions", "syncs", "full_syncs"):
+            with self.subTest(field=field):
+                counts = self.documents["counts"].copy()
+                counts[field] += 1
+                with self.assertRaisesRegex(ValueError, f"T-TGT-13 .*{field} differs"):
+                    self.compare(self.rows, self.documents | {"counts": counts})
+
+    def test_missing_unknown_or_inexact_counts_do_not_establish_parity(self):
+        for value in (None, True, -1, {"min": 0, "max": 2}):
+            with self.subTest(value=value):
+                for record in (self.rows, self.documents):
+                    if value is None:
+                        del record["counts"]["events_checked"]
+                    else:
+                        record["counts"]["events_checked"] = value
+                with self.assertRaisesRegex(ValueError, "events_checked"):
+                    self.compare(self.rows, self.documents)
+        self.rows["counts"]["events_checked"] = 2
+        self.documents["counts"]["events_checked"] = 2
+        with self.assertRaisesRegex(ValueError, "events_checked"):
+            self.compare(self.rows, self.documents | {"events_checked": 4})
+
+    def test_refuses_unpaired_duplicate_and_unknown_arms(self):
+        for records, message in (
+            ((self.rows,), "missing documents"),
+            ((self.documents,), "missing rows"),
+            ((self.rows, self.rows, self.documents), "duplicate rows"),
+            ((self.rows, self.documents, self.documents), "duplicate documents"),
+            ((self.rows, self.documents | {"arm": "control"}), "unknown arm"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.compare(*records)
+        del self.rows["arm"]
+        self.compare(self.rows)
+        with self.assertRaisesRegex(ValueError, "missing documents"):
+            self.compare(self.rows, gate=True)
+
+    def test_gate_requires_matched_conditions_and_qualified_documents(self):
+        for change, message in (
+            ({"endpoint": "earlier"}, "endpoint differs"),
+            ({"hardware": "other"}, "hardware differs"),
+            ({"referenceQualified": False}, "reference-hardware"),
+            ({"samples": [1.0] * 301, "count": 301, "medianMs": 1, "p95Ms": 1}, "samples differ"),
+        ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.compare(self.rows, self.documents | change, gate=True)
+
+    def test_publication_rejects_unmatched_jsonl_before_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "floors").write_text(json.dumps([
+                record | {"floor": key, "revision": REVISION, "dirty": False}
+                for key, record in self.floors.items()
+            ]))
+            (path / "controls").write_text(json.dumps([
+                record | {"target": key} for key, record in self.controls.items()
+            ]))
+            for change, message in (
+                ({"dirty": True}, "clean-tree evidence"),
+                ({"revision": MAIN_REVISION}, "differs from checkout"),
+                ({"counts": self.documents["counts"] | {"full_syncs": 0}}, "full_syncs differs"),
+                ({}, None),
+            ):
+                (path / "figures").write_text(json.dumps(self.rows) + "\n" + json.dumps(self.documents | change))
+                with (
+                    self.subTest(change=change),
+                    patch.object(results.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, MAIN_REVISION)),
+                    patch.object(results.subprocess, "check_output", side_effect=[REVISION, ""]),
+                    contextlib.redirect_stdout(io.StringIO()) as output,
+                    contextlib.redirect_stderr(io.StringIO()) as error,
+                ):
+                    status = results.main([
+                        "--floor", str(path / "floors"), "--control", str(path / "controls"),
+                        "--figures", str(path / "figures"), "--expected-main-revision", MAIN_REVISION,
+                    ])
+                    self.assertEqual(status, int(bool(message)))
+                    if message:
+                        self.assertIn(message, error.getvalue())
+                        self.assertEqual(output.getvalue(), "")
+                    else:
+                        self.assertIn("Documents:", output.getvalue())
+
+    def test_native_jsonl_checks_the_harness_case_key_and_all_four_counters(self):
+        path = Path(__file__).parent / "workloads/document_control/figures.release.jsonl"
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(results.main(["--check-matched", str(path)]), 0)
+        self.assertIn("matched trace counts", output.getvalue())
+        _, row, document, *_ = results.read_records(path.read_text())
+        for field in ("events_checked", "authorization_decisions", "syncs", "full_syncs", "samples",
+                      "workload", "operation", "size", "plans"):
+            with self.subTest(field=field):
+                value = document[field]
+                changed = value + ("_other" if isinstance(value, str) else 1)
+                with self.assertRaisesRegex(ValueError, "T-TGT-13"):
+                    results.check_native_pairs([row, document | {field: changed}])
+
+
 class WasmSizeTest(unittest.TestCase):
     def test_report_only_warns_and_explicit_enforcement_fails_above_budget(self):
         with tempfile.TemporaryDirectory() as directory:

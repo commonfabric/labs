@@ -74,6 +74,7 @@
     "check-action-pins": "deno run --allow-read --allow-net=api.github.com --allow-env ./tasks/check-action-pins.ts",
     "check-single-copy-deps": "deno run --allow-read ./tasks/check-single-copy-deps.ts",
     "check-package-cycles": "deno run --allow-read --allow-run=git ./tasks/check-package-cycles.ts",
+    "check-host-boundary": "deno run --allow-read ./tasks/check-host-boundary.ts",
     "check-dependency-direction": "deno run --allow-read --allow-run=git ./tasks/check-dependency-direction.ts",
     "cfcheck": "deno run -A ./tasks/cfcheck.ts",
     "pattern-compat": "deno run -A ./tasks/pattern-compat.ts",

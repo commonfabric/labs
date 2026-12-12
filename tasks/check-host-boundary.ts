@@ -1,0 +1,101 @@
+/**
+ * Checks the compiled row runtime's production sources for application names
+ * (SERVER-6) and host adapters for signs of interpreting executable plans.
+ * The rules match source text, including comments and string literals.
+ */
+
+import { walkSync } from "@std/fs";
+import { join, relative } from "@std/path";
+
+const root = join(import.meta.dirname!, "..");
+const crates = [
+  "kernel",
+  "ir",
+  "oplib",
+  "verify",
+  "store",
+  "exec",
+  "abi",
+  "wasm",
+  "server",
+];
+const roots = [
+  ...crates.map((crate) => `runtime/core/${crate}/src`),
+  "runtime/row-client/src",
+];
+
+// A pattern reference's home and a renderer's list are generic concepts.
+// Match the distinctive names and literal application keys.
+const names = [
+  /lunch[-_ ]?poll|topics|fabri[-_ ]?chat|mixed[-_ ]?(?:board|list)/i,
+  /Home[A-Z]|\bHOME\b/,
+  /home[-_ ]?(?:overview|item[-_ ]?shelf|favorites)/i,
+  /votes|voters|favorites|showSummaries|defaultAppUrl|discoveryTags|userTags/i,
+  /\b(?:PROFILES|OPTIONS|CONTROL|COMMENTS|LINKS|MENTIONS|COUNTERS|MESSAGES)\b/,
+  /["'`](?:home|profiles|options|control|comments|links|mentions|counters|messages)["'`]/i,
+  /["'`](?:managed|shared|selection|directory|titles|reactions)["'`]/i,
+];
+
+const commonRules = [
+  ...names,
+  /ssa[-_ ]?slots?|\bslots?\s*(?:\[\s*\d|[!=]==?\s*\d|\.get\(\s*\d)/i,
+];
+
+// The verifier, evaluator and scalar ABI projection work with instructions
+// directly. Hosts receive handles and must leave function bodies to the core.
+const host =
+  /^runtime\/(?:row-client|core\/(?:server|wasm|abi\/src\/browser))\//;
+const hostRules = [
+  ...commonRules,
+  /(?:interpret|evaluate|execute)_?plan\b|\bssa\b/i,
+  /\b(?:ValueId|Instruction|Operation|Exit|Op)\s*(?:\(|::)/,
+  /\.\s*(?:instructions|opcode|op|ops|blocks)\b/,
+  /\.\s*functions\s*(?:\[|\.\s*(?:get|iter|values|entries|at)\b)/,
+  /\b(?:match|switch)\s*\(?\s*(?:slot|instruction|opcode|op)\b/,
+];
+
+/** Reads every source tree, failing if any is missing or empty. */
+export function* hostSources(): Generator<[string, string]> {
+  for (const directory of roots) {
+    let found = false;
+    for (
+      const entry of walkSync(join(root, directory), { includeDirs: false })
+    ) {
+      if (!entry.isFile) {
+        throw new Error(`Unexpected source link ${entry.path}`);
+      }
+      found = true;
+      yield [
+        relative(root, entry.path).replaceAll("\\", "/"),
+        Deno.readTextFileSync(entry.path),
+      ];
+    }
+    if (!found) throw new Error(`Empty source directory ${directory}`);
+  }
+}
+
+/** Throws with the location and matched text of a host boundary violation. */
+export function checkHostBoundary(sources: Iterable<[string, string]>): number {
+  let count = 0;
+  for (const [path, source] of sources) {
+    count++;
+    const rules = host.test(path) ? hostRules : commonRules;
+    for (const rule of rules) {
+      const match = rule.exec(source);
+      if (!match) continue;
+      const line = source.slice(0, match.index).split("\n").length;
+      const reason = names.includes(rule)
+        ? "workload name"
+        : "plan interpretation";
+      throw new Error(`${path}:${line} forbidden ${reason} \`${match[0]}\``);
+    }
+  }
+  return count;
+}
+
+if (import.meta.main) {
+  const count = checkHostBoundary(hostSources());
+  console.log(
+    `Checked ${count} files in ${roots.length} source trees for SERVER-6.`,
+  );
+}
