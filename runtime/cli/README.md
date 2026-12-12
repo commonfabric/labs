@@ -1828,13 +1828,69 @@ before it checks the pin, and an update refused inside its window has compiled
 and stored it. That changes nothing the piece runs. `--check` takes the pin too,
 and refuses a piece off it with exit status 3.
 
+`--expect-revision <revision>` pins the update to the revision the piece's
+source log ends at, as `cf piece getsrc --json` and
+`cf piece inspect --pattern-identity --json` report it (`revisionId`), or to an
+empty log with `none` (a piece whose `getsrc --json` prints no `revisionId`).
+Every write to a piece's source appends a revision with an id of its own, so
+this pin catches what the pattern pin cannot: a piece another writer moved off
+the pattern and back since the caller read it, or wrote again on the same
+pattern before the update read it. It is compared when the update reads the
+piece, and the commit then refuses any write to the source after that read, as
+for `--expect`; a refusal is the same line on stderr with exit status 3, naming
+where the log ends when the read finds it moved. It says nothing about who wrote
+a revision, and nothing about a write that changes a piece's pattern without
+appending a revision, which is why a caller that pins the revision also pins the
+pattern. It may be given with `--expect` or alone, and `--check` takes it too.
+
+`--revision-id <id>` records the update as the revision with that id in place of
+a fresh random one: 1 to 128 letters, digits, `.`, `_`, `:` or `-`, starting
+with a letter or a digit, and not `none`. Any other id is a usage error, and
+nothing is sent. A piece whose source log already holds the id is refused with
+exit status 3 and `revision-exists`, leaving the piece's source as it was. The
+update checks the id when it reads the piece, before either pin, and again when
+another write inside its window refuses it, so a held id is what a refused
+update reports whatever its pins say. A caller that chose the id before writing
+knows, after losing the answer, whether the write landed: the id is in the log
+(`cf piece restore --json`) if and only if it did, unless another writer chose
+the same id, and it is the log's end (`getsrc --json`'s `revisionId`) if nothing
+wrote after it. Retrying the same write, with the pins it first carried or
+without them, is refused as `revision-exists`. The id is the caller's word, not
+a proof of who wrote: another writer may choose any id the log does not hold
+yet, so a caller that finds its id held and needs to know the revision is its
+own compares the revision's pattern in the log with the one it sent. `--check`
+refuses an id the log holds, also before either pin.
+
+On a serving deployment both flags travel with the `setsrc` verb, and the
+serving runtime checks them as this process does. A deployment whose memory
+server does not advertise `patternLifecycleRevisions` would drop both, so the
+command sends nothing to it, refuses as `revision-unsupported`, and ends with
+exit status 5, which no other `cf` refusal uses: every retry against that
+deployment is refused the same way. The flag is checked on the connection the
+update goes out on, so a deployment that answered one connection with it and the
+sending one without it is refused too. `--check` with either flag asks the
+deployment too, and refuses the same way before reading the piece.
+
 `--json` prints the receipt on stdout as JSON in place of the success line:
 `piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,
 `origin` when the update records one, and `refresh`, which is
 `{ "status": "completed" }`, or `{ "status": "failed", "warning": … }` when the
 piece did not start after the commit. A receipt on stdout means the source was
 committed, whatever the exit status: a failed refresh exits 1 over a durable
-commit, so a caller that retries on a non-zero exit reads the receipt first.
+commit, so a caller that retries on a non-zero exit reads the receipt first. An
+update that prints no receipt prints, under `--json`, one object on stdout in
+its place, `{ "code": …, "message": … }`, beside the line on stderr. `code` is
+stable, and a script branches on it and the exit status rather than on the
+message:
+
+| `code`                 | Exit status         | What happened                                                                                                                                                                                                    |
+| ---------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `source-moved`         | 3                   | A pin (`--expect`, `--expect-revision`) did not hold, or another write changed the source inside the update's window. The piece's source is unchanged; the candidate program may already be stored in the space. |
+| `revision-exists`      | 3                   | The source log already holds the `--revision-id`. This command did not append it; the piece's source is as the log says, and the candidate program may already be stored in the space.                           |
+| `revision-unsupported` | 5                   | The serving deployment, or the connection the update would go out on, takes neither revision flag. Nothing was sent.                                                                                             |
+| `invalid-arguments`    | a usage error's own | The command's arguments were refused before anything was read or sent.                                                                                                                                           |
+| `outcome-unknown`      | 1                   | Any other failure. The command does not say whether the source changed: read the log (`cf piece restore --json`) for the `--revision-id`.                                                                        |
+
 `cf piece getsrc --json` prints the source state the saved files were read at
 under the same names, without `revisionId` for a piece that keeps no source log
 and without `origin` for a detached one. The state is read once and the files

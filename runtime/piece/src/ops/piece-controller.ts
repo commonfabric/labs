@@ -449,6 +449,24 @@ export class PieceSourceChangedError extends Error {
 }
 
 /**
+ * A source update refused because the piece's source log already holds the
+ * revision id its caller chose for it ({@link PatternUpdateOptions.revisionId}).
+ * Nothing was written. A caller that retries a write whose answer it lost
+ * reads this as that write's id being in the log: its own earlier write, or
+ * another's that chose the same id.
+ *
+ * A {@link PieceSourceChangedError}, because to a caller it is the same kind
+ * of answer: a precondition it named does not hold, and the piece's source is
+ * as it was.
+ */
+export class PieceSourceRevisionExistsError extends PieceSourceChangedError {
+  constructor(message: string) {
+    super(message);
+    this.name = "PieceSourceRevisionExistsError";
+  }
+}
+
+/**
  * What loading a piece's current pattern throws when the piece carries no
  * pattern pointer: a document running no pattern, which no pin describes. A
  * pinned caller tells it from every other load failure by its type, and
@@ -462,20 +480,69 @@ class PieceMissingPatternError extends Error {
 }
 
 /**
- * Helper for `checkPattern()` and `#updatePattern()`: the pin refusal a
- * pinned call over a piece running no pattern meets, or `failure` itself when
- * the call is unpinned or the load failed for another reason.
+ * The form a caller-chosen source revision id takes: 1 to 128 characters of
+ * letters, digits, `.`, `_`, `:` and `-`, starting with a letter or a digit,
+ * and not `none`, which `--expect-revision` reads as an empty log. A UUID is
+ * one; so is a prefixed one like `cfs-<uuid>`.
+ */
+const CALLER_SOURCE_REVISION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+
+/**
+ * Whether `id` is a string in the form a caller may choose a source revision
+ * id in ({@link PatternUpdateOptions.revisionId}). The type is checked first:
+ * the pattern would read `123` as its text, and the number is what the log
+ * would store, which no reader of the log accepts.
+ */
+export function isCallerSourceRevisionId(id: unknown): id is string {
+  return typeof id === "string" && CALLER_SOURCE_REVISION_ID.test(id) &&
+    id !== "none";
+}
+
+/** {@link isCallerSourceRevisionId}'s rule, in words for a refusal. */
+export const CALLER_SOURCE_REVISION_ID_FORM =
+  "1 to 128 letters, digits, '.', '_', ':' or '-', starting with a letter " +
+  "or a digit, and not 'none'";
+
+/**
+ * Helper for `checkPattern()` and `#updatePattern()`, which refuses a
+ * caller's revision id that is given and not in the form
+ * {@link isCallerSourceRevisionId} accepts, so a check refuses every id the
+ * update it previews would.
+ */
+function assertCallerSourceRevisionId(id: unknown): void {
+  if (id === undefined || isCallerSourceRevisionId(id)) return;
+  throw new Error(
+    debugStr`A source revision id is ${CALLER_SOURCE_REVISION_ID_FORM}, ` +
+      debugStr`not $quote,long${id}.`,
+  );
+}
+
+/**
+ * Helper for `checkPattern()` and `#updatePattern()`: the pin refusal a call
+ * pinned to a pattern or a revision meets over a piece running no pattern,
+ * which carries no source state for a pin to describe, or `failure` itself
+ * when the call is unpinned or the load failed for another reason.
  */
 function noPatternPinRefusal(
   failure: unknown,
-  pinned: { identity: string; symbol: string } | undefined,
+  pins: {
+    expectedPattern?: { identity: string; symbol: string };
+    expectedRevision?: string | null;
+  } | undefined,
 ): unknown {
-  if (pinned === undefined || !(failure instanceof PieceMissingPatternError)) {
+  const { expectedPattern, expectedRevision } = pins ?? {};
+  if (
+    (expectedPattern === undefined && expectedRevision === undefined) ||
+    !(failure instanceof PieceMissingPatternError)
+  ) {
     return failure;
   }
   return new PieceSourceChangedError(
-    `The piece runs no pattern, not the ${pinned.identity}#${pinned.symbol} ` +
-      `this call was given.`,
+    expectedPattern === undefined
+      ? "The piece runs no pattern and keeps no source log for the revision " +
+        "pin this call was given."
+      : `The piece runs no pattern, not the ${expectedPattern.identity}#` +
+        `${expectedPattern.symbol} this call was given.`,
   );
 }
 
@@ -632,6 +699,29 @@ export interface PatternUpdateOptions {
 
   /** The pattern the update was proved against; a piece on another refuses. */
   expectedPattern?: { identity: string; symbol: string };
+
+  /**
+   * The revision the piece's source log must still end at, `null` for a log
+   * that must still be empty: a piece whose log ends elsewhere when the update
+   * reads it refuses with {@link PieceSourceChangedError}, and the commit
+   * refuses any write to the source after that read. Unlike the pattern pin,
+   * it catches a piece moved away and back to the same pattern, since every
+   * source write appends a revision with an id of its own.
+   */
+  expectedRevision?: string | null;
+
+  /**
+   * The id the revision this update appends gets, in place of a fresh random
+   * one, in the form {@link isCallerSourceRevisionId} accepts. A log that
+   * already holds it refuses with {@link PieceSourceRevisionExistsError},
+   * checked when the update reads the piece, before either pin, and again
+   * when another write landing inside the update's window refuses it. That
+   * answer says only that the id is in the log: a caller that lost the
+   * answer to a write and retries it learns the write landed when nobody
+   * else could have chosen the id, and otherwise reads the log
+   * ({@link getPieceSourceRevisions}) for the revision's pattern.
+   */
+  revisionId?: string;
 
   /**
    * The origin the piece follows from then on, a `system:` ref or a fabric
@@ -4909,15 +4999,7 @@ export class PieceController<T = unknown> {
       );
     }
     const pinnedRevision = pins.expectedRevision;
-    if (
-      pinnedRevision !== undefined && expected.revisionId !== pinnedRevision
-    ) {
-      throw new PieceSourceChangedError(
-        `The piece's source log ${sourceLogState(expected.revisionId)}, but ` +
-          `this change was proved against one that ` +
-          `${sourceLogState(pinnedRevision)}.`,
-      );
-    }
+    assertRevisionPin(expected, pinnedRevision, "change");
     // What a pinned caller proved the piece runs: past the checks above it is
     // the snapshot's pattern, which a move inside the write is refused off.
     const proved = pinned === undefined && pinnedRevision === undefined
@@ -5652,35 +5734,34 @@ export class PieceController<T = unknown> {
    * server-demand semantics. Apply validates retained input and source currency
    * again at commit time.
    *
-   * With `options.expectedPattern`, the pattern the verdict is about has to be
-   * that one: the pin is compared with the pattern this call loaded to judge
-   * the candidate against, so a piece that moves off it before that read is
-   * refused rather than judged on another pattern.
+   * The preconditions an update would be given are checked as it checks
+   * them, against the state this call reads with the pattern it judges the
+   * candidate against, so the verdict is about the piece they describe:
+   * `options.revisionId` already in the source log refuses with
+   * {@link PieceSourceRevisionExistsError}, before either pin;
+   * `options.expectedPattern` other than the pattern loaded for the review, or
+   * `options.expectedRevision` other than where the log ends, refuses with
+   * {@link PieceSourceChangedError}.
    *
-   * @throws PieceSourceChangedError when the pattern the review would read is
-   * not `options.expectedPattern`, a piece running no pattern included.
+   * @throws PieceSourceRevisionExistsError, PieceSourceChangedError as above;
+   * a pinned check of a piece running no pattern, PieceSourceChangedError.
    */
   async checkPattern(
     program: RuntimeProgram,
-    options: { expectedPattern?: { identity: string; symbol: string } } = {},
+    options: {
+      expectedPattern?: { identity: string; symbol: string };
+      expectedRevision?: string | null;
+      revisionId?: string;
+    } = {},
   ): Promise<PatternCompatibilityReport> {
+    assertCallerSourceRevisionId(options.revisionId);
     await this.#loadResult();
-    const pinned = options.expectedPattern;
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false })
       .catch((failure) => {
-        throw noPatternPinRefusal(failure, pinned);
+        throw noPatternPinRefusal(failure, options);
       });
-    if (
-      pinned !== undefined &&
-      (previous.ref.identity !== pinned.identity ||
-        previous.ref.symbol !== pinned.symbol)
-    ) {
-      throw new PieceSourceChangedError(
-        `The piece is on ${previous.ref.identity}#${previous.ref.symbol}, ` +
-          `not the ${pinned.identity}#${pinned.symbol} this check was given.`,
-      );
-    }
+    this.#assertCheckPreconditions(previous.ref, options);
     const candidate = await this.#pieces.runtime.patternManager.compilePattern(
       program,
       { space: this.#pieces.getSpace(), persist: false },
@@ -5706,6 +5787,85 @@ export class PieceController<T = unknown> {
         ? {}
         : { message: pieceSourceCompatibilityMessage(review.issues) }),
     };
+  }
+
+  /**
+   * Helper for {@link checkPattern}, which refuses a check whose
+   * preconditions do not hold over the piece as it stands with `reviewed`,
+   * the pattern the review judges the candidate against. The source state is
+   * read only when a precondition needs it, so a check without one does not
+   * depend on the source log validating.
+   */
+  #assertCheckPreconditions(
+    reviewed: { identity: string; symbol: string },
+    options: {
+      expectedPattern?: { identity: string; symbol: string };
+      expectedRevision?: string | null;
+      revisionId?: string;
+    },
+  ): void {
+    const { expectedPattern: pinned, expectedRevision, revisionId } = options;
+    if (
+      pinned === undefined && expectedRevision === undefined &&
+      revisionId === undefined
+    ) {
+      return;
+    }
+    const state = getPieceSourceSnapshot(
+      this.#metaView(),
+      this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
+    );
+    if (
+      revisionId !== undefined &&
+      getPieceSourceRevisions(this.#metaView()).some((revision) =>
+        revision.revisionId === revisionId
+      )
+    ) {
+      throw new PieceSourceRevisionExistsError(
+        `The piece's source log already holds revision ${revisionId}, which ` +
+          `this check was given as the id of the revision to append.`,
+      );
+    }
+    // The state the pins are compared with has to be the one the review
+    // loaded, whichever pin is given: a piece that moved while the pattern
+    // loaded would have its new state checked against the pins and its old
+    // pattern judged, and a revision pin satisfied by the move would approve
+    // a verdict about a pattern the piece no longer runs.
+    const current = state?.pattern;
+    if (
+      (pinned !== undefined || expectedRevision !== undefined) &&
+      (current?.identity !== reviewed.identity ||
+        current.symbol !== reviewed.symbol)
+    ) {
+      throw new PieceSourceChangedError(
+        `The piece moved to ${
+          current === undefined
+            ? "no pattern"
+            : `${current.identity}#${current.symbol}`
+        } while this check loaded ${reviewed.identity}#${reviewed.symbol}.`,
+      );
+    }
+    if (
+      pinned !== undefined &&
+      (reviewed.identity !== pinned.identity ||
+        reviewed.symbol !== pinned.symbol)
+    ) {
+      throw new PieceSourceChangedError(
+        `The piece is on ${reviewed.identity}#${reviewed.symbol}, not the ` +
+          `${pinned.identity}#${pinned.symbol} this check was given.`,
+      );
+    }
+    if (expectedRevision !== undefined) {
+      const head = state?.revisionId ?? null;
+      const where = (revision: string | null) =>
+        revision === null ? "is empty" : `ends at revision ${revision}`;
+      if (head !== expectedRevision) {
+        throw new PieceSourceChangedError(
+          `The piece's source log ${where(head)}, not the one that ` +
+            `${where(expectedRevision)} this check was given.`,
+        );
+      }
+    }
   }
 
   /**
@@ -5799,9 +5959,15 @@ export class PieceController<T = unknown> {
       ? null
       : normalizePieceSourceOrigin(this.#pieces.runtime, this.#cell, origin)
         .origin;
+    const chosenRevisionId = options?.revisionId;
+    assertCallerSourceRevisionId(chosenRevisionId);
     const mutationVersion = ++this.#mutationVersion;
     let transition: PieceSourceTransition | undefined;
     let commit: PatternSetupCommitReceipt | undefined;
+    // What a pinned caller proved the piece runs, once the pins hold at the
+    // read: the snapshot's pattern, which a move inside the write is refused
+    // off.
+    let proved: { identity: string; symbol: string } | undefined;
     try {
       await this.#runMutation(mutationVersion, async () => {
         // A piece whose current pattern cannot load is exactly the piece a
@@ -5828,7 +5994,7 @@ export class PieceController<T = unknown> {
         const previous = await this.#loadCurrentPatternOrPointer({
           repairCache: options?.served === undefined,
         }).catch((failure) => {
-          throw noPatternPinRefusal(failure, options?.expectedPattern);
+          throw noPatternPinRefusal(failure, options);
         });
         const previousPattern = previous.pattern;
         const previousRef = previous.ref;
@@ -5839,8 +6005,21 @@ export class PieceController<T = unknown> {
         if (expected === undefined) {
           throw new Error("piece missing source state");
         }
-        // The caller's precondition comes before what this runtime can do
-        // with the piece: a piece that moved off the pin onto a pattern that
+        // The held id first, whatever the pins say: a caller retrying a
+        // write whose answer it lost hears that its id is in the log, which
+        // its pins, now stale, would not tell it.
+        if (
+          chosenRevisionId !== undefined &&
+          getPieceSourceRevisions(this.#cell).some((revision) =>
+            revision.revisionId === chosenRevisionId
+          )
+        ) {
+          throw new PieceSourceRevisionExistsError(
+            revisionExistsMessage(chosenRevisionId, expected.revisionId),
+          );
+        }
+        // The caller's preconditions come before what this runtime can do
+        // with the piece: a piece that moved off a pin onto a pattern that
         // does not load here is refused as moved, which is what the caller
         // acts on, not as a load failure.
         const pinned = options?.expectedPattern;
@@ -5854,6 +6033,12 @@ export class PieceController<T = unknown> {
               `${expected.pattern.symbol}, not the ${pinned.identity}#` +
               `${pinned.symbol} this write was proved against.`,
           );
+        }
+        assertRevisionPin(expected, options?.expectedRevision, "write");
+        if (
+          pinned !== undefined || options?.expectedRevision !== undefined
+        ) {
+          proved = expected.pattern;
         }
         if (previous.pattern === undefined) {
           if (!options?.dangerouslyAllowIncompatibleSchema) {
@@ -5898,7 +6083,15 @@ export class PieceController<T = unknown> {
         // carrying its origin could be repointed afterwards to whatever that
         // origin ships, which is not what this caller named unless it named
         // that origin.
-        transition = pieceSourceTransition(expected, "edit", origin, baseline);
+        transition = pieceSourceTransition(
+          expected,
+          "edit",
+          origin,
+          baseline,
+          chosenRevisionId === undefined
+            ? {}
+            : { revisionId: chosenRevisionId },
+        );
         try {
           const result = await executePatternUpdate(
             this.#pieces,
@@ -5973,7 +6166,25 @@ export class PieceController<T = unknown> {
           refresh: { status: "failed", warning },
         };
       }
-      throw pinnedSourceMoved(error, options?.expectedPattern);
+      // This update's setup did not commit (`commit` is unset). When the
+      // source log holds the caller's id, the id is what the caller hears, as
+      // it would at the read: another write landed it while this update was
+      // in flight, or an earlier attempt did. What decides is the log alone,
+      // never the failure's text, which a compiler diagnostic or a schema
+      // message over the candidate could quote; the log only grows, so an id
+      // it holds now was held when this update failed.
+      if (
+        chosenRevisionId !== undefined &&
+        !(error instanceof PieceSourceRevisionExistsError) &&
+        getPieceSourceRevisions(this.#cell).some((revision) =>
+          revision.revisionId === chosenRevisionId
+        )
+      ) {
+        throw new PieceSourceRevisionExistsError(
+          revisionExistsMessage(chosenRevisionId),
+        );
+      }
+      throw pinnedSourceMoved(error, proved);
     }
     // The mutation assigns `transition` before the write it belongs to, and
     // holds the accepted transaction's receipt in `commit`; every earlier exit
@@ -6757,13 +6968,50 @@ function originFailure(error: unknown): PieceOriginError {
 }
 
 /**
- * Helper for `changeSource()`'s revision pin, which says where a source log
- * stands: empty, or ending at the revision `revisionId` names.
+ * Helper for the revision pin, which says where a source log stands: empty,
+ * or ending at the revision `revisionId` names.
  */
 function sourceLogState(revisionId: string | null): string {
   return revisionId === null
     ? "is empty"
-    : debugStr`ends at revision $quote${revisionId}`;
+    : debugStr`ends at revision $quote,long${revisionId}`;
+}
+
+/**
+ * Helper for `#sourceChangeBasis()` and `#updatePattern()`, which refuses
+ * with {@link PieceSourceChangedError}, naming where the log stands, a piece
+ * whose source log does not end at `pinned` (`null`: is not empty). No pin,
+ * no check.
+ */
+function assertRevisionPin(
+  expected: PieceSourceSnapshot,
+  pinned: string | null | undefined,
+  what: "change" | "write",
+): void {
+  if (pinned === undefined || expected.revisionId === pinned) return;
+  throw new PieceSourceChangedError(
+    `The piece's source log ${sourceLogState(expected.revisionId)}, but ` +
+      `this ${what} was proved against one that ${sourceLogState(pinned)}.`,
+  );
+}
+
+/**
+ * Helper for `#updatePattern()`, which says that the source log already holds
+ * `revisionId`, the id the caller chose for the revision the write would
+ * append, and, when known, where the log ends.
+ */
+function revisionExistsMessage(
+  revisionId: string,
+  head?: string | null,
+): string {
+  const where = head === undefined
+    ? ""
+    : head === revisionId
+    ? " as its latest revision"
+    : `, and ${sourceLogState(head)}`;
+  return debugStr`The piece's source log already holds revision ` +
+    debugStr`$quote,long${revisionId}${where}, so this write, which would ` +
+    "append it, did not commit.";
 }
 
 function pieceSourceTransition(
@@ -6772,6 +7020,7 @@ function pieceSourceTransition(
   origin: string | null,
   baseline: PieceSourceTransitionBaseline,
   options: {
+    revisionId?: string;
     selectedRevisionId?: string;
     releasedAt?: number;
     requireLaterRelease?: boolean;
@@ -6779,7 +7028,7 @@ function pieceSourceTransition(
 ): PieceSourceTransition {
   const timestamp = Date.now();
   return {
-    revisionId: crypto.randomUUID(),
+    revisionId: options.revisionId ?? crypto.randomUUID(),
     baseline,
     timestamp,
     operation,

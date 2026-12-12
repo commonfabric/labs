@@ -161,6 +161,14 @@ export const NO_OPTION_CANDIDATES = new Map<string, string>([
     "the pattern the caller read the piece running",
   ],
   [
+    "piece setsrc:expect-revision",
+    "the revision head the caller read, or none",
+  ],
+  [
+    "piece setsrc:revision-id",
+    "an id the caller mints for the revision the update appends",
+  ],
+  [
     "piece setsrc:origin",
     "a `system:` ref or fabric URL the caller names for the piece to follow",
   ],

@@ -2770,12 +2770,15 @@ export class StorageManager implements IStorageManager {
     space: MemorySpace,
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options: {
+      requires?: readonly MemoryV2Client.PatternLifecycleRequirement[];
+    } = {},
   ): Promise<FabricPlainObject> {
     const replica = this.open(space).replica;
     if (replica.runPatternLifecycle === undefined) {
       throw new Error("storage replica does not run pattern-lifecycle verbs");
     }
-    return await replica.runPatternLifecycle(verb, body);
+    return await replica.runPatternLifecycle(verb, body, options);
   }
 
   /** @inheritDoc */
@@ -8708,11 +8711,14 @@ export class SpaceReplica
   async runPatternLifecycle(
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options: {
+      requires?: readonly MemoryV2Client.PatternLifecycleRequirement[];
+    } = {},
   ): Promise<FabricPlainObject> {
     const { session } = await this.#activeSessionHandle();
     // A verb changes the space, so a late host hint may no longer move it.
     this.#markRouteWriteIssued();
-    return await session.runPatternLifecycle(verb, body);
+    return await session.runPatternLifecycle(verb, body, options);
   }
 
   /** @inheritDoc */

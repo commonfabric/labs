@@ -79,6 +79,33 @@ describe("main()", () => {
     expect(printed).toEqual([]);
   });
 
+  it("prints `piece setsrc --json`'s `invalid-arguments` object on stdout for a command line the parser refuses, then exits 2", async () => {
+    // The parser refuses `--revision-id` without its value before the
+    // command's handler runs, so the object has to come from the parse.
+    const log = console.log;
+    const stdout: string[] = [];
+    console.log = (...args: unknown[]) => {
+      stdout.push(args.map(String).join(" "));
+    };
+    const exits: number[] = [];
+    try {
+      await main(["piece", "setsrc", "--json", "--revision-id"], {
+        exit: (code) => {
+          exits.push(code);
+        },
+      });
+    } finally {
+      console.log = log;
+    }
+
+    expect(exits).toEqual([2]);
+    expect(stdout).toHaveLength(1);
+    const printed = JSON.parse(stdout[0]);
+    expect(printed.code).toBe("invalid-arguments");
+    expect(printed.message).toContain("--revision-id");
+    expect(printed.message).toBe(printed.message.trim());
+  });
+
   it("ends 0 when the command left the default", async () => {
     const exits: number[] = [];
 

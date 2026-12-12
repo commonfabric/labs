@@ -5,6 +5,16 @@
 
 import { expect } from "@std/expect";
 import type { MemorySpace } from "@commonfabric/memory/interface";
+import type { ServerMessage } from "@commonfabric/memory/v2";
+import {
+  connect,
+  loopback,
+  type SessionOpenAuthFactory,
+} from "@commonfabric/memory/v2/client";
+import {
+  type PatternLifecycleCall,
+  Server,
+} from "@commonfabric/memory/v2/server";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
   followPieceOnServer,
@@ -176,6 +186,245 @@ describe("pattern-lifecycle client", () => {
         body: { piece: "p1", program: PROGRAM },
       }]);
     });
+
+    it("carries a revision pin and a revision id to a deployment that takes them", async () => {
+      const { cfg, sent } = sessionConfig(() =>
+        Promise.resolve({
+          pieceId: "p1",
+          pattern: { identity: "i", symbol: "s" },
+          revisionId: "cfs-r2",
+          seq: 8,
+          detachedOrigin: null,
+        })
+      );
+      cfg.takesRevisions = () => Promise.resolve(true);
+      await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        program: PROGRAM,
+        expectedPattern: { identity: "i0", symbol: "s" },
+        expectedRevision: "cfs-r1",
+        revisionId: "cfs-r2",
+      });
+      await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        program: PROGRAM,
+        expectedRevision: null,
+      });
+      expect(sent.map(({ body }) => body)).toEqual([{
+        piece: "p1",
+        program: PROGRAM,
+        expectedPattern: { identity: "i0", symbol: "s" },
+        expectedRevision: "cfs-r1",
+        revisionId: "cfs-r2",
+      }, {
+        piece: "p1",
+        program: PROGRAM,
+        expectedRevision: null,
+      }]);
+    });
+
+    it("refuses a revision pin as `revision-unsupported` before a scope or an origin the deployment does not take either, as `setsrc --check` does", async () => {
+      const { cfg, sent } = sessionConfig(() => Promise.resolve({}));
+      cfg.takesRevisions = () => Promise.resolve(false);
+      cfg.takesScopes = () => Promise.resolve(false);
+      cfg.takesOrigins = () => Promise.resolve(false);
+
+      const failure = await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        scope: "user",
+        program: PROGRAM,
+        origin: "system:followed.tsx",
+        expectedRevision: "cfs-r1",
+      }).then(() => undefined, (error) => error);
+
+      expect(failure).toBeInstanceOf(ServedLifecycleError);
+      expect(failure.code).toBe("revision-unsupported");
+      expect(sent).toEqual([]);
+    });
+
+    it("refuses a revision pin as `revision-unsupported`, sending nothing, on a connection whose server does not advertise revisions, though another connection said the deployment takes them", async () => {
+      // A mixed deployment: the connection the CLI asked answered that
+      // `setsrc` takes revisions, and the one the update goes out on reaches a
+      // server built before it did, which reads past both fields.
+      const PRINCIPAL = "did:key:z6Mk-mixed-deployment-principal";
+      const server = new Server({
+        store: new URL(`memory://mixed-deployment-${crypto.randomUUID()}`),
+        subscriptionRefreshDelayMs: 0,
+        authorizeSessionOpen: () => PRINCIPAL,
+        sessionOpenAuth: { audience: "did:key:z6Mk-mixed-deployment" },
+      });
+      const calls: PatternLifecycleCall[] = [];
+      server.setPatternLifecycleHandler((call) => {
+        calls.push(call);
+        return Promise.resolve({
+          ok: {
+            pieceId: "p1",
+            pattern: { identity: "i", symbol: "s" },
+            revisionId: "a-revision-the-server-chose",
+            seq: 1,
+            detachedOrigin: null,
+          },
+        });
+      });
+      const older = {
+        connect: (
+          send: (message: ServerMessage, payload?: string) => void,
+          ...rest: unknown[]
+        ) =>
+          (server.connect as (...args: unknown[]) => {
+            receive(payload: string): Promise<void>;
+            close(): void;
+          })((message: ServerMessage, payload?: string) => {
+            if (message.type !== "hello.ok") return send(message, payload);
+            const { patternLifecycleRevisions: _, ...flags } = message.flags;
+            send({ ...message, flags } as ServerMessage);
+          }, ...rest),
+      };
+      const auth: SessionOpenAuthFactory = (_space, _session, context) => ({
+        invocation: {
+          aud: context.audience,
+          challenge: context.challenge.value,
+        },
+        authorization: {},
+      });
+      const client = await connect({ transport: loopback(older) });
+      try {
+        const session = await client.mount(SPACE_DID, {}, auth);
+        const cfg: LifecycleClientConfig = {
+          session: (_space, verb, body, requires) =>
+            session.runPatternLifecycle(verb, body, { requires }),
+          takesRevisions: () => Promise.resolve(true),
+        };
+
+        const failure = await setPieceSourceOnServer(cfg, {
+          space: SPACE_DID,
+          piece: "p1",
+          program: PROGRAM,
+          expectedRevision: "cfs-r1",
+          revisionId: "cfs-r2",
+        }).then(() => undefined, (error) => error);
+
+        expect(failure).toBeInstanceOf(ServedLifecycleError);
+        expect(failure.code).toBe("revision-unsupported");
+        expect(calls).toEqual([]);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+
+    it("refuses a revision pin as `revision-unsupported`, sending nothing, on a connection whose server serves no lifecycle verb, though another connection said the deployment takes revisions", async () => {
+      // The connection the update goes out on advertises no lifecycle flag at
+      // all. It takes revisions no more than one that advertises the verbs
+      // without them, and the caller hears the same definite refusal.
+      const PRINCIPAL = "did:key:z6Mk-lifecycle-less-principal";
+      const server = new Server({
+        store: new URL(`memory://lifecycle-less-${crypto.randomUUID()}`),
+        subscriptionRefreshDelayMs: 0,
+        authorizeSessionOpen: () => PRINCIPAL,
+        sessionOpenAuth: { audience: "did:key:z6Mk-lifecycle-less" },
+      });
+      const calls: PatternLifecycleCall[] = [];
+      server.setPatternLifecycleHandler((call) => {
+        calls.push(call);
+        return Promise.resolve({
+          ok: {
+            pieceId: "p1",
+            pattern: { identity: "i", symbol: "s" },
+            revisionId: "a-revision-the-server-chose",
+            seq: 1,
+            detachedOrigin: null,
+          },
+        });
+      });
+      const older = {
+        connect: (
+          send: (message: ServerMessage, payload?: string) => void,
+          ...rest: unknown[]
+        ) =>
+          (server.connect as (...args: unknown[]) => {
+            receive(payload: string): Promise<void>;
+            close(): void;
+          })((message: ServerMessage, payload?: string) => {
+            if (message.type !== "hello.ok") return send(message, payload);
+            const flags = Object.fromEntries(
+              Object.entries(message.flags).filter(([flag]) =>
+                !flag.startsWith("patternLifecycle")
+              ),
+            );
+            send({ ...message, flags } as ServerMessage);
+          }, ...rest),
+      };
+      const auth: SessionOpenAuthFactory = (_space, _session, context) => ({
+        invocation: {
+          aud: context.audience,
+          challenge: context.challenge.value,
+        },
+        authorization: {},
+      });
+      const client = await connect({ transport: loopback(older) });
+      try {
+        const session = await client.mount(SPACE_DID, {}, auth);
+        const cfg: LifecycleClientConfig = {
+          session: (_space, verb, body, requires) =>
+            session.runPatternLifecycle(verb, body, { requires }),
+          takesRevisions: () => Promise.resolve(true),
+        };
+
+        const failure = await setPieceSourceOnServer(cfg, {
+          space: SPACE_DID,
+          piece: "p1",
+          program: PROGRAM,
+          expectedRevision: "cfs-r1",
+          revisionId: "cfs-r2",
+        }).then(() => undefined, (error) => error);
+
+        expect(failure).toBeInstanceOf(ServedLifecycleError);
+        expect(failure.code).toBe("revision-unsupported");
+        expect(calls).toEqual([]);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+
+    for (
+      const [server, takes] of [
+        ["an older server, which does not advertise them", false],
+        ["a connection that cannot ask", undefined],
+      ] as const
+    ) {
+      it(`refuses a revision pin or a revision id as \`revision-unsupported\`, sending nothing, to ${server}`, async () => {
+        const { cfg, sent } = sessionConfig(() => Promise.resolve({}));
+        cfg.takesRevisions = () => Promise.resolve(takes);
+        for (
+          const extra of [{ expectedRevision: "cfs-r1" }, {
+            expectedRevision: null,
+          }, { revisionId: "cfs-r2" }]
+        ) {
+          const failure = await setPieceSourceOnServer(cfg, {
+            space: SPACE_DID,
+            piece: "p1",
+            program: PROGRAM,
+            ...extra,
+          }).then(() => undefined, (error) => error);
+          expect(failure).toBeInstanceOf(ServedLifecycleError);
+          expect(failure.code).toBe("revision-unsupported");
+          expect(failure.refused).toBe(true);
+        }
+        expect(sent).toEqual([]);
+        // Without either, the update goes as before.
+        await setPieceSourceOnServer(cfg, {
+          space: SPACE_DID,
+          piece: "p1",
+          program: PROGRAM,
+        });
+        expect(sent).toHaveLength(1);
+      });
+    }
 
     it("raises the server's refusal with its code", async () => {
       const { cfg } = sessionConfig(() =>

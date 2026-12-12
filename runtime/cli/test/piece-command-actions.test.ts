@@ -319,6 +319,251 @@ describe("piece-command-actions", () => {
     });
   });
 
+  describe("applyPieceSourceCommandAction() with `expectRevision` and `revisionId`", () => {
+    /** `CARD` with its view's text changed, so its pattern differs. */
+    const revised = (text: string) =>
+      program(CARD.files[0].contents.replace("tagged", text));
+
+    /**
+     * Runs `setsrc` over `source`, written to a file of its own, with
+     * `options`, and returns what it printed and the exit status it set.
+     */
+    async function setsrc(
+      piece: string,
+      source: RuntimeProgram,
+      options: Record<string, unknown>,
+    ) {
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, source.files[0].contents);
+      const out: string[] = [];
+      const errors: string[] = [];
+      const codes: number[] = [];
+      try {
+        await applyPieceSourceCommandAction(
+          { ...target(piece), json: true, indexVersion: false, ...options },
+          mainPath,
+          {
+            setPieceSourceFromCommand: (o, m, d) =>
+              setPieceSourceFromCommand(o, m, {
+                ...d,
+                setPiecePattern: (config, entry, opts) =>
+                  setPiecePattern(config, entry, opts, deps),
+              }),
+            render: (message) => out.push(message),
+            printError: (message) => errors.push(message),
+            hint: () => {},
+            warn: () => {},
+            setExitCode: (code) => codes.push(code),
+          },
+        );
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+      await pieces.synced();
+      return { out, errors, codes };
+    }
+
+    /** Where `card`'s source log ends, as `getsrc --json` reports it. */
+    const head = (card: PieceController) =>
+      getPieceSourceSnapshot(card.getCell())!.revisionId;
+
+    it("prints a receipt naming the caller's revision id, and ends a second writer on the revision both read with exit status 3 and `source-moved`, naming that id", async () => {
+      const card = await create(CARD, { title: "Pinned" });
+      const read = head(card) ?? "none";
+
+      const first = await setsrc(card.id, revised("first"), {
+        expectRevision: read,
+        revisionId: "cfs-first",
+      });
+      expect(first.codes).toEqual([]);
+      expect(JSON.parse(first.out[0]).revisionId).toBe("cfs-first");
+      expect(head(card)).toBe("cfs-first");
+
+      const second = await setsrc(card.id, revised("second"), {
+        expectRevision: read,
+        revisionId: "cfs-second",
+      });
+      expect(second.codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+      expect(second.out.map((line) => JSON.parse(line))).toEqual([{
+        code: "source-moved",
+        message: expect.stringContaining("cfs-first"),
+      }]);
+      expect(second.errors).toHaveLength(1);
+      expect(second.errors[0]).toContain("cfs-first");
+      expect(head(card)).toBe("cfs-first");
+    });
+
+    it("ends with exit status 3 a write pinned on a piece's pattern and revision after the piece moved off the pattern and back, which `expect` alone lets through", async () => {
+      const card = await create(CARD, { title: "Moved back" });
+      const pattern = getPieceSourceSnapshot(card.getCell())!.pattern;
+      const read = head(card) ?? "none";
+      const pin = `${pattern.identity}#${pattern.symbol}`;
+      await setsrc(card.id, revised("elsewhere"), {});
+      const back = await setsrc(card.id, CARD, {});
+      expect(JSON.parse(back.out[0]).patternIdentity).toBe(pattern.identity);
+
+      const pinned = await setsrc(card.id, revised("mine"), {
+        expect: pin,
+        expectRevision: read,
+      });
+      expect(pinned.codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+      expect(JSON.parse(pinned.out[0]).code).toBe("source-moved");
+
+      const patternOnly = await setsrc(card.id, revised("mine"), {
+        expect: pin,
+      });
+      expect(patternOnly.codes).toEqual([]);
+      expect(patternOnly.out).toHaveLength(1);
+    });
+
+    it("ends with exit status 3 and `revision-exists` a write whose revision id the log already holds, writing nothing", async () => {
+      const card = await create(CARD, { title: "Duplicate" });
+      await setsrc(card.id, revised("first"), { revisionId: "cfs-once" });
+
+      const again = await setsrc(card.id, revised("again"), {
+        revisionId: "cfs-once",
+      });
+
+      expect(again.codes).toEqual([PIN_REFUSED_EXIT_CODE]);
+      expect(again.out.map((line) => JSON.parse(line))).toEqual([{
+        code: "revision-exists",
+        message: expect.stringContaining("already holds revision"),
+      }]);
+      expect(again.errors[0]).toContain("already holds revision");
+      expect(head(card)).toBe("cfs-once");
+    });
+
+    it("throws a `ValidationError` for a revision id out of form, before updating", async () => {
+      const card = await create(CARD, { title: "Malformed" });
+      const before = head(card);
+
+      for (const revisionId of ["has space", "none", "-dash", ""]) {
+        await expect(setsrc(card.id, revised("x"), { revisionId })).rejects
+          .toThrow(ValidationError);
+      }
+      expect(head(card)).toBe(before);
+    });
+
+    it("refuses a revision id with surrounding space as given, rather than recording it trimmed", async () => {
+      const card = await create(CARD, { title: "Spaced" });
+      const before = head(card);
+
+      await expect(setsrc(card.id, revised("x"), { revisionId: " cfs-write " }))
+        .rejects.toThrow(ValidationError);
+
+      expect(head(card)).toBe(before);
+    });
+
+    it("prints `invalid-arguments` on stdout under `json` for arguments refused before anything is sent, version options among them", async () => {
+      const card = await create(CARD, { title: "Refused arguments" });
+      const before = head(card);
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      try {
+        for (
+          const options of [
+            { indexVersion: false, versionEntry: "sample" },
+            { indexVersion: false, revisionId: "has space" },
+            { indexVersion: false, expect: "no-symbol" },
+          ]
+        ) {
+          const out: string[] = [];
+          await expect(applyPieceSourceCommandAction(
+            { ...target(card.id), json: true, ...options },
+            mainPath,
+            {
+              setPieceSourceFromCommand: (o, m, d) =>
+                setPieceSourceFromCommand(o, m, {
+                  ...d,
+                  setPiecePattern: (config, entry, opts) =>
+                    setPiecePattern(config, entry, opts, deps),
+                }),
+              render: (message) => out.push(message),
+              printError: () => {},
+              hint: () => {},
+              warn: () => {},
+              setExitCode: () => {},
+            },
+          )).rejects.toThrow(ValidationError);
+
+          expect(out.map((line) => JSON.parse(line).code)).toEqual([
+            "invalid-arguments",
+          ]);
+        }
+        expect(head(card)).toBe(before);
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("ends a check with exit status 3 for a stale revision pin or a held revision id, naming the held id before any pin, and reports a piece that passes both", async () => {
+      const card = await create(CARD, { title: "Checked" });
+      await setsrc(card.id, revised("first"), { revisionId: "cfs-held" });
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      const printed: string[] = [];
+      const codes: number[] = [];
+      class ExitSentinel extends Error {}
+      const checkDeps = {
+        checkPiecePattern: (
+          ...[config, entry, options]: Parameters<typeof checkPiecePattern>
+        ) => checkPiecePattern(config, entry, options, deps),
+        exit: {
+          printError: (message: string) => printed.push(message),
+          exit: (code: number): never => {
+            codes.push(code);
+            throw new ExitSentinel();
+          },
+        },
+      };
+      try {
+        for (
+          const options of [
+            { expectRevision: "none" },
+            { revisionId: "cfs-held" },
+            {
+              expect: `${"Z".repeat(43)}#default`,
+              expectRevision: "none",
+              revisionId: "cfs-held",
+            },
+          ]
+        ) {
+          await expect(checkPieceSourceFromCommand(
+            { ...target(card.id), ...options },
+            mainPath,
+            checkDeps,
+          )).rejects.toThrow(ExitSentinel);
+        }
+        expect(codes).toEqual([
+          PIN_REFUSED_EXIT_CODE,
+          PIN_REFUSED_EXIT_CODE,
+          PIN_REFUSED_EXIT_CODE,
+        ]);
+        expect(printed[0]).toContain("ends at revision cfs-held");
+        expect(printed[1]).toContain("already holds revision cfs-held");
+        // A held id is named before pins that do not hold, as the update
+        // names it.
+        expect(printed[2]).toContain("already holds revision cfs-held");
+
+        const { report } = await checkPieceSourceFromCommand(
+          {
+            ...target(card.id),
+            expectRevision: "cfs-held",
+            revisionId: "cfs-next",
+          },
+          mainPath,
+          checkDeps,
+        );
+        expect(report.compatible).toBe(true);
+      } finally {
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+  });
+
   describe("checkPieceSourceFromCommand() while the piece moves", () => {
     it("ends with exit status 3 when the piece moves off the `expect` pin before the check reads it", async () => {
       const card = await create(CARD, { title: "Moving" });

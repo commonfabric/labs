@@ -186,6 +186,17 @@ const lifecycleRefusal = (code: string, message: string): Error => {
 };
 
 /**
+ * A flag a pattern-lifecycle request depends on: the request goes only on a
+ * connection whose server advertised `flag`, and is refused as `code`, with
+ * `message`, before it is sent on any other.
+ */
+export type PatternLifecycleRequirement = {
+  flag: keyof MemoryProtocolFlags;
+  code: string;
+  message: string;
+};
+
+/**
  * A `ServedRequestRefusal` raised before a request is sent, shaped as the
  * server's own refusal arrives: `.code` names the reason.
  */
@@ -2567,7 +2578,8 @@ export class Client {
     this.#helloPending = ack;
     // `sessionReportV1`, `watchRemoveV1`, `watchSetPartsV1`,
     // `patternLifecycle`, `patternLifecycleOrigins`,
-    // `patternLifecycleScopes`, `servedRequests`, `spaceInvites`,
+    // `patternLifecycleScopes`, `patternLifecycleRevisions`,
+    // `servedRequests`, `spaceInvites`,
     // `spaceInvitesRevision`, `instanceNameMark` and `branches` are the
     // server's capabilities alone: the client reads them from `hello.ok` and
     // never offers them. Other flags an endpoint does not know are ignored
@@ -2580,6 +2592,7 @@ export class Client {
       patternLifecycle: _lifecycleServerOnly,
       patternLifecycleOrigins: _lifecycleOriginsServerOnly,
       patternLifecycleScopes: _lifecycleScopesServerOnly,
+      patternLifecycleRevisions: _lifecycleRevisionsServerOnly,
       servedRequests: _servedServerOnly,
       spaceInvites: _invitesServerOnly,
       spaceInvitesRevision: _invitesRevisionServerOnly,
@@ -4130,25 +4143,26 @@ export class SpaceSession {
    * run, however long that takes.
    *
    * @throws `PatternLifecycleRefusal`, with the server's stable reason as
-   *   `.code`, when the server refuses the verb. Two codes are raised here,
-   *   before anything is sent: `lifecycle-unsupported` when the server does
-   *   not advertise `patternLifecycle`, and `payload-too-large` when the
-   *   request takes more than `PATTERN_LIFECYCLE_MAX_BYTES`, or more than
-   *   the connection takes in one request (`ROUTED_QUEUE_LIMIT` when
-   *   routed). A connection lost before the answer throws a
+   *   `.code`, when the server refuses the verb. Codes raised here are
+   *   raised before anything is sent. `payload-too-large`: the request takes
+   *   more than `PATTERN_LIFECYCLE_MAX_BYTES`, or more than the connection
+   *   takes in one request (`ROUTED_QUEUE_LIMIT` when routed). The rest are
+   *   decided by the flags of the connection the request goes out on, once
+   *   it is encoded for it and nothing else could still stop it there: a
+   *   body field a server does not know it reads past, so whether the field
+   *   holds is decided by the connection that carries it, not by one asked
+   *   earlier. Each of `options.requires` whose flag that connection's
+   *   server did not advertise refuses with its own code, first; then
+   *   `lifecycle-unsupported` when it does not advertise
+   *   `patternLifecycle`. A connection lost before the answer throws a
    *   `ConnectionError`, and the verb's outcome is then unknown.
    */
   async runPatternLifecycle(
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options: { requires?: readonly PatternLifecycleRequirement[] } = {},
   ): Promise<FabricPlainObject> {
     await this.#ensureSessionRestored();
-    if (this.#client.serverFlags?.patternLifecycle !== true) {
-      throw lifecycleRefusal(
-        "lifecycle-unsupported",
-        "The memory server does not advertise `patternLifecycle`",
-      );
-    }
     const message = {
       type: "pattern.lifecycle",
       requestId: crypto.randomUUID(),
@@ -4170,7 +4184,27 @@ export class SpaceSession {
           `this connection, and this one takes ${bytes}`,
       );
     }
-    return await this.#client.request<FabricPlainObject>(message);
+    const requires = options.requires ?? [];
+    return await this.#client.request<FabricPlainObject>(message, {
+      beforeSend: () => {
+        // Every flag is read off the connection the request goes out on.
+        // A server that serves no lifecycle verb takes none of the fields a
+        // requirement names either, so a requirement's own refusal comes
+        // first: it is the definite answer its caller documents.
+        const flags = this.#client.serverFlags;
+        for (const requirement of requires) {
+          if (flags?.[requirement.flag] !== true) {
+            throw lifecycleRefusal(requirement.code, requirement.message);
+          }
+        }
+        if (flags?.patternLifecycle !== true) {
+          throw lifecycleRefusal(
+            "lifecycle-unsupported",
+            "The memory server does not advertise `patternLifecycle`",
+          );
+        }
+      },
+    });
   }
 
   /**

@@ -4,9 +4,11 @@ import type { CellScope, FabricValue } from "@commonfabric/api";
 import {
   type ApplyReport,
   type ApplyRow,
+  CALLER_SOURCE_REVISION_ID_FORM,
   decodePlan,
   diffPlan,
   encodePlan,
+  isCallerSourceRevisionId,
   type PatternCompatibilityReport,
   type PatternRef,
   type PatternUpdateReceipt,
@@ -15,6 +17,7 @@ import {
   type PiecePlan,
   type PieceSelector,
   PieceSourceChangedError,
+  PieceSourceRevisionExistsError,
   type PlanDiff,
   type RepairReport,
   type RepairRow,
@@ -51,6 +54,7 @@ import {
   runSurvey,
 } from "../lib/bulk.ts";
 import { addressArgument, VerbInputValidationError } from "../lib/callable.ts";
+import { ServedLifecycleError } from "../lib/pattern-lifecycle.ts";
 import { refuseSectionMarker } from "../lib/section-marker.ts";
 import { suppressDeferredSkewNote } from "../lib/version-check.ts";
 import {
@@ -74,7 +78,10 @@ import { toCompactDebugString } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
-import { reservesStdoutForCommandOutput } from "../lib/json-output.ts";
+import {
+  hasJsonArgument,
+  reservesStdoutForCommandOutput,
+} from "../lib/json-output.ts";
 import {
   isReference,
   normalizeLLMFriendlyRef,
@@ -125,6 +132,7 @@ import {
   setCellCfcLabel,
   setCellValue,
   setPiecePattern,
+  type SetPiecePatternOptions,
   setPieceSlug,
   SpaceConfig,
   stepPiece,
@@ -2790,7 +2798,15 @@ piece on another pattern when the update reads it, or whose source any other
 write changes between that read and the commit, is refused, leaving the
 piece's source as it was, with exit status 3. A serving deployment whose
 runtime predates this refuses the second case as a failure, with exit status
-1. --json prints the update's receipt as JSON.`),
+1. --expect-revision does the same for the revision the piece's source log
+ends at ('getsrc --json' reports it as revisionId; none for an empty log),
+which also catches a piece moved off a pattern and back. --revision-id gives
+the revision the update appends the caller's id; a log that already holds it
+is refused with exit status 3. A serving deployment that does not take these
+two is sent nothing, and the command exits 5. --json prints the update's
+receipt as JSON, or in its place an object whose code says why there is none:
+source-moved or revision-exists (exit 3), revision-unsupported (exit 5),
+invalid-arguments (refused before anything was sent), or outcome-unknown.`),
   )
   .usage(`${pieceUsage} <main>`)
   .example(
@@ -2810,6 +2826,12 @@ runtime predates this refuses the second case as a failure, with exit status
       `cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --expect <identity>#default --json ./main.tsx`,
     ),
     `Update the source only while "${EX_PIECE}" runs that pattern, and print the receipt as JSON.`,
+  )
+  .example(
+    cliText(
+      `cf piece setsrc ${EX_ID} ${EX_COMP_PIECE} --expect <identity>#default --expect-revision <revision> --revision-id <new-id> --json ./main.tsx`,
+    ),
+    `Update the source only while "${EX_PIECE}" runs that pattern at that revision, recording the update as revision <new-id>.`,
   )
   .option("-c,--cell, --piece <cell:string>", PIECE_OPTION_HELP)
   .option(
@@ -2852,15 +2874,24 @@ runtime predates this refuses the second case as a failure, with exit status
     "Update only while the piece runs this pattern, as <identity>#<symbol>, and no other write changes its source during the update.",
   )
   .option(
+    "--expect-revision <revision:string>",
+    "Update only while the piece's source log ends at this revision, or is empty for none, and no other write changes its source during the update.",
+  )
+  .option(
+    "--revision-id <id:string>",
+    "Record the update as the source revision with this id (1 to 128 letters, digits, '.', '_', ':' or '-'), refused if the piece's source log already holds it.",
+  )
+  .option(
     "--check",
     "Report whether the source could replace the piece's current one, without issuing storage writes. Exits non-zero when it could not.",
   )
   .option(
     "--json",
-    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status.",
+    "Print the update's receipt as JSON: piece, patternIdentity, symbol, revisionId, seq, origin when the piece follows one, and refresh. A receipt means the source was committed, whatever the exit status. Without one, prints { code, message }, code being source-moved, revision-exists, revision-unsupported, invalid-arguments or outcome-unknown.",
     { conflicts: ["check"] },
   )
   .arguments("<main:string>")
+  .error(printSetsrcUsageErrorJson)
   .action(setsrcFromCommand)
   /* piece follow */
   .command(
@@ -3770,6 +3801,15 @@ export interface PieceCLIOptions {
    * `<identity>#<symbol>`.
    */
   expect?: string;
+
+  /**
+   * `setsrc` and `follow`: the revision the piece's source log must still
+   * end at, or `none`.
+   */
+  expectRevision?: string;
+
+  /** `setsrc`: the id the revision the update appends gets. */
+  revisionId?: string;
 
   /** `setsrc` and `new`: `false` under `--no-index-version`. */
   indexVersion?: boolean;
@@ -6019,8 +6059,9 @@ export interface CheckPieceSourceCommandDependencies {
 }
 
 /**
- * Run the `piece setsrc --check` preflight. Applies nothing. A piece off the
- * `--expect` pin is refused with the exit status the update would end with.
+ * Run the `piece setsrc --check` preflight. Applies nothing. A piece off a
+ * pin, a held revision id, and a deployment that takes neither revision flag
+ * are refused with the exit status the update would end with.
  *
  * Deliberately parses the same options `setsrc` does, so the check is aimed at
  * the piece and entry the apply would have used — a preflight against a
@@ -6045,18 +6086,17 @@ export async function checkPieceSourceFromCommand(
     report = await (deps.checkPiecePattern ?? checkPiecePattern)(
       config,
       localPatternEntry(mainPath, options),
-      options.expect === undefined
-        ? {}
-        : { expectedPattern: parsePatternPin(options.expect) },
+      setsrcPins(options),
     );
   } catch (error) {
-    if (!(error instanceof PieceSourceChangedError)) throw error;
+    const refusal = setsrcRefusal(error);
+    if (refusal === undefined) throw error;
     // The refusal the update would give, with the update's exit status.
     (deps.exit?.printError ?? console.error)(
       `${mainPath} cannot replace the source for piece ${config.piece}: ` +
-        error.message,
+        refusal.message,
     );
-    return (deps.exit?.exit ?? Deno.exit)(PIN_REFUSED_EXIT_CODE);
+    return (deps.exit?.exit ?? Deno.exit)(refusal.exitCode);
   }
   if (!report.compatible) {
     // A refusal is a data condition — this source and this piece's stored
@@ -6098,9 +6138,7 @@ export async function setPieceSourceFromCommand(
     {
       dangerouslyAllowIncompatibleSchema:
         options.dangerouslyAllowIncompatibleSchema,
-      ...(options.expect === undefined
-        ? {}
-        : { expectedPattern: parsePatternPin(options.expect) }),
+      ...setsrcPins(options),
       ...(options.origin === undefined ? {} : { origin: options.origin }),
       ...(deps.onDeployed === undefined ? {} : { onDeployed: deps.onDeployed }),
     },
@@ -6108,12 +6146,34 @@ export async function setPieceSourceFromCommand(
   return { config, update };
 }
 
+/**
+ * The preconditions `setsrc`'s flags name, as a source update and its check
+ * take them: `--expect`, `--expect-revision` and `--revision-id`.
+ *
+ * @throws ValidationError for a value any of them cannot take.
+ */
+function setsrcPins(
+  options: PieceCLIOptions,
+): Pick<
+  SetPiecePatternOptions,
+  "expectedPattern" | "expectedRevision" | "revisionId"
+> {
+  return {
+    ...(options.expect === undefined
+      ? {}
+      : { expectedPattern: parsePatternPin(options.expect) }),
+    ...(options.expectRevision === undefined
+      ? {}
+      : { expectedRevision: parseRevisionPin(options.expectRevision) }),
+    ...(options.revisionId === undefined
+      ? {}
+      : { revisionId: parseRevisionId(options.revisionId) }),
+  };
+}
+
 /** The flags `cf piece follow` takes beyond the shared piece flags. */
 export interface FollowPieceSourceCLIOptions extends PieceCLIOptions {
   quiet?: boolean;
-
-  /** The revision the piece's source log must still end at, or `none`. */
-  expectRevision?: string;
 }
 
 /**
@@ -6121,6 +6181,107 @@ export interface FollowPieceSourceCLIOptions extends PieceCLIOptions {
  * pin: nothing was written, and a script can tell that from a failure.
  */
 export const PIN_REFUSED_EXIT_CODE = 3;
+
+/**
+ * Exit status of a `setsrc` refused as `revision-unsupported`: it carried
+ * `--expect-revision` or `--revision-id` to a serving deployment that takes
+ * neither, so nothing was sent, and every retry against that deployment is
+ * refused the same way. Its own status so that a script can stop retrying
+ * without reading the message; `cf` ends a usage error with 2, a pin refusal
+ * with 3 and a `profile repair-root` refusal over server execution with 4.
+ */
+export const REVISION_UNSUPPORTED_EXIT_CODE = 5;
+
+/**
+ * The `code` `piece setsrc --json` prints on stdout in place of a receipt.
+ * `source-moved`: a pin (`--expect`, `--expect-revision`) did not hold, or
+ * another write changed the source inside the update's window.
+ * `revision-exists`: the source log holds the `--revision-id`.
+ * `revision-unsupported`: the deployment takes neither revision flag.
+ * `invalid-arguments`: the command's arguments were refused before anything
+ * was read or sent. Those four wrote nothing. `outcome-unknown`: any other
+ * failure, after which the command does not say whether the source changed.
+ */
+export type SetsrcFailureCode =
+  | "source-moved"
+  | "revision-exists"
+  | "revision-unsupported"
+  | "invalid-arguments"
+  | "outcome-unknown";
+
+/**
+ * The parser's error handler for `piece setsrc`: under `--json`, a command
+ * line the parser refuses prints its `invalid-arguments` object on stdout,
+ * as every failure the handler meets does, since the parser refuses it
+ * before the handler runs. The error is then thrown on, so the message goes
+ * to stderr and the command ends with the usage error's status, without the
+ * help screen that would otherwise share stdout with the object.
+ */
+export function printSetsrcUsageErrorJson(
+  error: Error,
+  command: { getMainCommand(): { getRawArgs(): string[] } },
+  printOut: (line: string) => void = console.log,
+): void {
+  if (!hasJsonArgument(command.getMainCommand().getRawArgs())) return;
+  if (error instanceof ValidationError) {
+    printOut(
+      safeStringify(setsrcFailureJson("invalid-arguments", error.message)),
+    );
+  }
+  throw error;
+}
+
+/**
+ * What `piece setsrc --json` prints on stdout for an update that printed no
+ * receipt: the failure's {@link SetsrcFailureCode} and its message.
+ */
+export function setsrcFailureJson(
+  code: SetsrcFailureCode,
+  message: string,
+): { code: SetsrcFailureCode; message: string } {
+  return { code, message };
+}
+
+/**
+ * The refusal a failed `setsrc` ends with, with its code and exit status;
+ * `undefined` for a failure that leaves the outcome unknown. A pinned served
+ * update's `source-moved` and `revision-exists` arrive here already as the
+ * in-process errors (`updateOnServer`), so an unpinned `source-moved`, a
+ * lost race, stays a failure.
+ */
+function setsrcRefusal(error: unknown):
+  | {
+    code: Exclude<SetsrcFailureCode, "outcome-unknown">;
+    message: string;
+    exitCode: number;
+  }
+  | undefined {
+  if (error instanceof PieceSourceRevisionExistsError) {
+    return {
+      code: "revision-exists",
+      message: error.message,
+      exitCode: PIN_REFUSED_EXIT_CODE,
+    };
+  }
+  if (error instanceof PieceSourceChangedError) {
+    return {
+      code: "source-moved",
+      message: error.message,
+      exitCode: PIN_REFUSED_EXIT_CODE,
+    };
+  }
+  if (
+    error instanceof ServedLifecycleError &&
+    error.code === "revision-unsupported"
+  ) {
+    return {
+      code: "revision-unsupported",
+      message: error.message,
+      exitCode: REVISION_UNSUPPORTED_EXIT_CODE,
+    };
+  }
+  return undefined;
+}
 
 /** Injectable effects for {@link followPieceSourceAction}. */
 export interface FollowPieceSourceCommandDependencies {
@@ -6254,6 +6415,25 @@ export function parseRevisionPin(spec: string): string | null {
 }
 
 /**
+ * Parses `--revision-id`: the id the revision a source update appends gets,
+ * in the form a source update takes one. The id is taken exactly as given,
+ * with nothing trimmed, since a caller looks for it in the log by the value
+ * it chose; one the form refuses is refused here as the controller and the
+ * wire refuse it.
+ *
+ * @throws ValidationError for an id not in that form.
+ */
+export function parseRevisionId(id: string): string {
+  if (!isCallerSourceRevisionId(id)) {
+    throw new ValidationError(
+      `--revision-id takes ${CALLER_SOURCE_REVISION_ID_FORM}, got "${id}".`,
+      { exitCode: 1 },
+    );
+  }
+  return id;
+}
+
+/**
  * The receipt `piece setsrc --json` prints, named as
  * `cf piece inspect --pattern-identity --json` names a piece's source pin.
  * `refresh` is the receipt's own: a receipt is printed only for a committed
@@ -6292,31 +6472,50 @@ export async function applyPieceSourceCommandAction(
   mainPath: string,
   deps: ApplyPieceSourceCommandDependencies = {},
 ): Promise<void> {
-  const version = versionRecorder(
-    options.indexVersion === false ? skipIndexVersion : deps.recordVersion ??
-      ((deployed) =>
-        recordVersionInIndex(parseSpaceOptions(options).identity, deployed)),
-    versionEntryOf(options, mainPath),
-    options.origin,
-    deps.warn ?? note,
-    versionFactsOf(options),
-  );
   const setExitCode = deps.setExitCode ?? ((code: number) => {
     Deno.exitCode = code;
   });
+  let version: ReturnType<typeof versionRecorder>;
   let applied: Awaited<ReturnType<typeof setPieceSourceFromCommand>>;
+  // Everything up to the receipt runs inside this one handler, the parsing
+  // of the version options included, so that under `--json` every failure
+  // prints its object on stdout.
   try {
+    version = versionRecorder(
+      options.indexVersion === false ? skipIndexVersion : deps.recordVersion ??
+        ((deployed) =>
+          recordVersionInIndex(parseSpaceOptions(options).identity, deployed)),
+      versionEntryOf(options, mainPath),
+      options.origin,
+      deps.warn ?? note,
+      versionFactsOf(options),
+    );
     applied = await (
       deps.setPieceSourceFromCommand ?? setPieceSourceFromCommand
     )(options, mainPath, { onDeployed: version.onDeployed });
   } catch (error) {
-    if (!(error instanceof PieceSourceChangedError)) throw error;
-    // A refusal the caller asked for rather than a failure, as `follow`'s.
+    const refusal = setsrcRefusal(error);
+    if (options.json) {
+      // Without a receipt, a script reads what happened from this object's
+      // `code` rather than from the prose on stderr. Arguments are parsed
+      // and refused before anything is read or sent, which a usage error
+      // says by its type.
+      (deps.render ?? render)(safeStringify(setsrcFailureJson(
+        refusal?.code ??
+          (error instanceof ValidationError
+            ? "invalid-arguments"
+            : "outcome-unknown"),
+        error instanceof Error ? error.message : String(error),
+      )));
+    }
+    if (refusal === undefined) throw error;
+    // A refusal the caller asked for, or one no retry against this
+    // deployment escapes, rather than a failure: nothing was written.
     (deps.printError ?? console.error)(
       `${parsePieceOptions(options).piece} was not set to ${mainPath}: ` +
-        error.message,
+        refusal.message,
     );
-    setExitCode(PIN_REFUSED_EXIT_CODE);
+    setExitCode(refusal.exitCode);
     return;
   }
   const { config, update } = applied;

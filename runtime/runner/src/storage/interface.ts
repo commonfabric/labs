@@ -63,6 +63,7 @@ import type {
 } from "@commonfabric/memory/v2";
 import type {
   InviteAdministration,
+  PatternLifecycleRequirement,
   PresenceEvent,
   PresenceMembership,
 } from "@commonfabric/memory/v2/client";
@@ -1098,13 +1099,14 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * manager's memory session there and as its principal, and returns the
    * verb's receipt. The memory server behind that session owns the space, so
    * the verb runs where the space is served. Absent from a manager with no
-   * memory sessions; errors are the memory client's
-   * `runPatternLifecycle()`'s.
+   * memory sessions; errors, and what `options.requires` does, are the
+   * memory client's `runPatternLifecycle()`'s.
    */
   runPatternLifecycle?(
     space: MemorySpace,
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options?: { requires?: readonly PatternLifecycleRequirement[] },
   ): Promise<FabricPlainObject>;
 
   /**
@@ -4420,6 +4422,7 @@ export interface ISpaceReplica extends ISpace {
   runPatternLifecycle?(
     verb: PatternLifecycleVerb,
     body: FabricPlainObject,
+    options?: { requires?: readonly PatternLifecycleRequirement[] },
   ): Promise<FabricPlainObject>;
 
   /** Like `IStorageManager.administerInvites()`, for this replica's space. */
