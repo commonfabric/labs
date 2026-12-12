@@ -97,3 +97,29 @@ The compiler groups an option-correlated filter once, collects each group's
 members in source order, and left joins those groups to the outer options. An
 unmatched option receives an empty array. Checked bigint reductions retain their
 source order and intermediate overflow behavior.
+
+## Compiling a pattern
+
+Use `compilePattern(program, options)` with an existing strict TypeScript
+program, or `compilePatternSource(files, entry, options)` with source strings
+and the pinned authoring declarations. A successful compile returns the
+executable plan, its canonical bytes, a separate debug frame, the reconciled
+lock, and work recorded at source sites. A source refusal returns diagnostics
+with end-exclusive spans.
+
+Run the file-based compiler from the workspace root.
+
+```sh
+deno run --allow-read --allow-write \
+  --allow-env='TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV' \
+  base/pattern-compiler/src/cli/compile.ts entry.tsx \
+  --out-plan entry.plan --out-debug entry.debug --out-lock entry.lock
+```
+
+Use `--lock entry.lock` on subsequent compiles. Supplying both `--lock` and
+`--out-lock` allows the compiler to update permanent IDs. The `.plan` file holds
+the executable frame. The optional debug file is bound to that frame's hash.
+
+The current profile compiles one pattern entry and reports a source error for
+unsupported composition bindings, issuer-keyed statement writes, and stored
+collection edits that need authenticated occurrence references.

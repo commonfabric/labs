@@ -1,0 +1,556 @@
+/** Checks compiler-emitted handler bytes against the native reference interpreter. */
+
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import {
+  type CompiledPattern,
+  compilePatternSource,
+  decodeDebugFrame,
+  decodeExecutablePlan,
+  deriveSiteId,
+  encodeExecutablePlan,
+  evaluatePlainSource,
+  serializePlanLock,
+} from "../src/mod.ts";
+import type { Block, Operation } from "../src/plan/schema.ts";
+import { runNativePlan } from "./harness/native.ts";
+
+const entry = "app.tsx";
+const imports = `
+  import {
+    handler, pattern, UI, type Default, type PatternState, type PerSpace,
+    type Principal, type WriteAuthorizedBy,
+  } from "@commonfabric/pattern-language";
+`;
+
+const helpers = `
+  function increment(state: PatternState<Pick<State, "count">>): void {
+    function apply(): void { state.count += 1; }
+    apply();
+  }
+`;
+
+const create =
+  `({ name, at }: Event, state: PatternState<State>, { issuer, time, utcDay }: HandlerContext) => {
+  increment(state);
+  state.note = undefined;
+  state.things.push({name, author: issuer, at: time, day: utcDay});
+  if (at < 0) throw new Error("invalid event");
+}`;
+
+const declaration = `
+  interface Item { name: string; author: Principal; at: number; day: number }
+  interface State {
+    things: PerSpace<Default<Item[], []>>;
+    count: Default<number, 0>;
+    note?: string;
+  }
+  interface Event { name: string; at: number }
+`;
+
+const main = `
+  const add = handler<Event, State>(${create.replace(": HandlerContext", "")});
+  const bump = handler<void, Pick<State, "count">>((_, state) => { increment(state); });
+  export const App = pattern((state: PatternState<State>) => {
+    const addHere = add(state);
+    return {
+      count: state.count, things: state.things, add: addHere,
+      [UI]: <section><h1>{state.count}</h1><button onClick={bump(state)}>Bump</button>
+        <ul>{state.things.map((row) => <li>{row.name}</li>)}</ul></section>,
+    };
+  });
+`;
+
+const source = imports + declaration + helpers + main;
+
+function compile(text = source, path = entry): CompiledPattern {
+  const result = compilePatternSource({ [path]: text }, path);
+  if (!result.accepted) throw new Error(JSON.stringify(result.diagnostics));
+  return result;
+}
+
+function ops(block: Block): Operation[] {
+  return block.instructions.flatMap(({ operation }) => {
+    if (operation.variant === "If") {
+      return [operation, ...ops(operation.yes.body), ...ops(operation.no.body)];
+    }
+    if (operation.variant === "Block") {
+      return [operation, ...ops(operation.arm.body)];
+    }
+    if (operation.variant === "Loop") {
+      return [operation, ...ops(operation.body)];
+    }
+    return [operation];
+  });
+}
+
+function handlerFor(result: CompiledPattern, name: string) {
+  const entry = [...result.plan.interface.verbs.values()].find((
+    { name: verb },
+  ) => verb.current === name);
+  if (!entry) throw new Error(`Missing handler ${name}`);
+  return {
+    id: entry.handler,
+    definition: result.plan.handlers.get(entry.handler)!,
+  };
+}
+
+interface NativeRun {
+  readonly fault: string | null;
+  readonly public: boolean;
+  readonly visible: string;
+  readonly rows: readonly {
+    id: string;
+    relation: number;
+    fields: Record<string, unknown>;
+  }[];
+  readonly changes: readonly Record<string, unknown>[];
+}
+
+describe("lowerHandlers", () => {
+  it("verifies the public compiler’s plans and keyed JSX with the real Rust verifier", async () => {
+    const result = compile();
+    expect(encodeExecutablePlan(decodeExecutablePlan(result.planBytes)).bytes)
+      .toEqual(result.planBytes);
+    expect(decodeDebugFrame(result.debugBytes, result.planHash)).toEqual(
+      result.debug,
+    );
+    expect(result.plan.handlers.size).toBe(2);
+    expect(result.plan.templates.size).toBe(2);
+    const root =
+      result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
+    expect(root.variant).toBe("Element");
+    if (root.variant !== "Element") {
+      throw new Error("Expected the entry element");
+    }
+    const [, button, list] = root.children.filter(({ variant }) =>
+      variant === "Element"
+    );
+    if (button.variant !== "Element" || list.variant !== "Element") {
+      throw new Error("Expected controls and list");
+    }
+    expect(button.events.get("click")?.target.variant).toBe("Handler");
+    expect(list.children[0].variant).toBe("List");
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
+  it("reconciles allocation IDs across formatting and rejects a frozen-lock change", () => {
+    const first = compile();
+    const formatted = source.replace(
+      "push({name, author: issuer, at: time, day: utcDay})",
+      "push( { name,  author: issuer, at: time, day: utcDay } )",
+    );
+    const second = compilePatternSource({ [entry]: formatted }, entry, {
+      lock: first.lock,
+    });
+    expect(second.accepted).toBe(true);
+    if (!second.accepted) throw new Error(JSON.stringify(second.diagnostics));
+    expect(second.planBytes).toEqual(first.planBytes);
+    expect(serializePlanLock(second.lock)).toBe(serializePlanLock(first.lock));
+    const sites = Object.keys(first.lock.derivedSites.active).filter((key) =>
+      key.includes("/row-create:")
+    );
+    expect(sites.length).toBe(1);
+    const { definition } = handlerFor(first, "add");
+    const allocation = ops(first.plan.functions[definition.function].body).find(
+      (op) => op.variant === "RowCreate",
+    );
+    expect(allocation?.site).toEqual(deriveSiteId(first.lock, sites[0]));
+    const edited = source.replace(
+      "state.things.push",
+      'state.things.push({name: "new", author: issuer, at: time, day: utcDay}); state.things.push',
+    );
+    const changed = compilePatternSource({ [entry]: edited }, entry, {
+      lock: first.lock,
+    });
+    expect(changed.accepted).toBe(false);
+    expect(changed.diagnostics.some(({ rule }) => rule === "PLAN-11")).toBe(
+      true,
+    );
+    const updated = compilePatternSource({ [entry]: edited }, entry, {
+      lock: first.lock,
+      updateLock: true,
+    });
+    expect(updated.accepted).toBe(true);
+    if (!updated.accepted) throw new Error(JSON.stringify(updated.diagnostics));
+    expect(deriveSiteId(updated.lock, sites[0])).toEqual(
+      deriveSiteId(first.lock, sites[0]),
+    );
+  });
+
+  it("traces nested helper writes, uses trusted event context, and atomically stages faults", async () => {
+    const result = compile();
+    const { id, definition } = handlerFor(result, "add");
+    const lock = result.lock;
+    const relations = Object.entries(lock.relations.active);
+    const [itemsPath, items] = relations.find(([path]) =>
+      path.endsWith(".things")
+    )!;
+    const [singletonPath, singleton] = relations.find(([path]) =>
+      path.endsWith("/PerSpace")
+    )!;
+    const fields = lock.fields[items].active;
+    const state = lock.fields[singleton].active;
+    const argument = { 0: 123, 1: "Noodles" };
+    const stateRef = { relation: singleton, id: 1 };
+    const args = [
+      argument,
+      ...[...definition.state].sort(([a], [b]) => a - b).map(() => stateRef),
+    ];
+    expect(itemsPath).toContain("#App");
+    expect(singletonPath).toContain("#App");
+    expect([...definition.effects.context].map(({ variant }) => variant).sort())
+      .toEqual(["Principal", "Time"]);
+    expect(
+      [...definition.effects.writesThroughParameters.values()].flatMap((
+        value,
+      ) => [...value]).sort(),
+    ).toEqual(
+      [state.count, state.note].sort(),
+    );
+    const rejected = {
+      handler: id,
+      args: [{ ...argument, 0: -1 }, ...args.slice(1)],
+      ingress: 1,
+    };
+    const event = {
+      handler: id,
+      args,
+      issuer: "alice",
+      time: 86_405,
+      ingress: 2,
+    };
+    const native = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      rows: [{
+        ...stateRef,
+        fields: { [state.count]: 0, [state.note]: "draft" },
+      }],
+      handlerRuns: [rejected, { ...event, apply: false }, event, {
+        ...event,
+        ingress: 3,
+      }],
+    });
+    const plainState = { count: 0, note: "draft", things: [] };
+    const oracle =
+      `(event, state, ctx) => { ${helpers} return (${create})(event, state, ctx); }`;
+    expect(() =>
+      evaluatePlainSource([
+        { name: "Noodles", at: -1 },
+        structuredClone(plainState),
+        {},
+      ], oracle)
+    )
+      .toThrow("invalid event");
+    expect(native[0].fault).toContain("invalid event");
+    expect(native[0].changes).toEqual([]);
+    expect(native[0].rows[0].fields[state.note]).toBe("draft");
+    for (const run of native.slice(1)) expect(run.fault).toBe(null);
+    expect(native[1].changes).toEqual(native[2].changes);
+    expect(native[2].changes.find((change) => "create" in change)).not.toEqual(
+      native[3].changes.find((change) => "create" in change),
+    );
+
+    for (const run of native.slice(2)) {
+      evaluatePlainSource([{ name: "Noodles", at: 123 }, plainState, {
+        issuer: "alice",
+        time: 86_405,
+        utcDay: 1,
+      }], oracle);
+      const rows = run.rows.filter(({ relation }) => relation === items);
+      expect(rows.map(({ fields: row }) => ({
+        name: row[fields.name],
+        author: row[fields.author],
+        at: row[fields.at],
+        day: row[fields.day],
+      }))).toEqual(plainState.things);
+      const current = run.rows.find(({ relation }) => relation === singleton)!;
+      expect(current.fields[state.count]).toBe(plainState.count);
+      expect(current.fields[state.note]).toBe(null);
+      expect(plainState.note).toBe(undefined);
+      expect(run.public).toBe(true);
+    }
+  });
+
+  it("preserves the branch label on an early return and refusal", async () => {
+    const result = compile(
+      imports + `
+      const branch = handler<{secret: boolean}, {}>(({secret}) => {
+        const chosen = secret && true;
+        if (!chosen) return;
+        throw new Error("secret");
+      });
+      export const App = pattern((state: PatternState<{}>) => ({ branch: branch(state) }));
+    `,
+    );
+    const { id } = handlerFor(result, "branch");
+    const native = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      handlerRuns: [true, false].map((secret) => ({
+        handler: id,
+        args: [{ 0: secret }],
+        ingress: 1,
+        secretEvent: true,
+      })),
+    });
+    expect(native[0].fault).toContain("secret");
+    expect(native[1].fault).toBe(null);
+    expect(native.map(({ public: readable }) => readable)).toEqual([
+      false,
+      false,
+    ]);
+    expect(native[0].visible).toBe(native[1].visible);
+  });
+
+  it("rolls back a loop over 10,000 items when the event exhausts fuel", async () => {
+    const result = compile(
+      imports + `
+      interface Item { name: string }
+      interface State { items: PerSpace<Default<Item[], []>> }
+      const create = handler<{names: string[]}, State>(({names}, state) => {
+        for (const name of names) state.items.push({name});
+      });
+      export const App = pattern((state: PatternState<State>) => ({ create: create(state) }));
+    `,
+    );
+    const { id } = handlerFor(result, "create");
+    const [refused, accepted] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      handlerRuns: [
+        {
+          handler: id,
+          args: [{
+            0: Array.from({ length: 10_000 }, (_, index) => String(index)),
+          }],
+          ingress: 1,
+          fuel: 2_000,
+        },
+        { handler: id, args: [{ 0: ["a", "b", "c"] }], ingress: 1 },
+      ],
+    });
+    expect(refused.fault).toBe("ResourceLimit");
+    expect(refused.changes).toEqual([]);
+    expect(refused.rows).toEqual([]);
+    expect(accepted.fault).toBe(null);
+    expect(accepted.rows.length).toBe(3);
+  });
+
+  it("applies a row patch and clears an optional field through an authenticated binding", async () => {
+    const result = compile(
+      imports + `
+      interface Item { title: string; note?: string }
+      interface State { items: PerSpace<Default<Item[], []>>; selected: Item }
+      function patch(row: Item, title: string) { Object.assign(row, { title, note: undefined }); }
+      const edit = handler<{ title: string }, State>(({title}, state) => {
+        patch(state.selected, title);
+      });
+      const remove = handler<void, State>((_, state) => {
+        state.items.remove(state.selected);
+      });
+      export const App = pattern((state: PatternState<State>) => ({
+        edit: edit(state), remove: remove(state),
+      }));
+    `,
+    );
+    const edit = handlerFor(result, "edit");
+    const remove = handlerFor(result, "remove");
+    const relation = [...result.plan.relations.keys()].find((id) =>
+      Object.keys(result.lock.fields[id].active).includes("title")
+    )!;
+    const row = { relation, id: 1 };
+    const fields = result.lock.fields[relation].active;
+    const [edited, removed] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      rows: [{
+        ...row,
+        fields: { [fields.title]: "Before", [fields.note]: "Draft" },
+      }],
+      handlerRuns: [
+        { handler: edit.id, args: [{ 0: "After" }, row], ingress: 1 },
+        { handler: remove.id, args: [{}, row], ingress: 2 },
+      ],
+    });
+    expect(edited.fault).toBe(null);
+    expect(edited.rows[0].fields).toEqual({
+      [fields.title]: "After",
+      [fields.note]: null,
+    });
+    expect(removed.fault).toBe(null);
+    expect(removed.rows).toEqual([]);
+  });
+
+  it("stages local sends with row creation and discards both on refusal", async () => {
+    const result = compile(
+      imports + `
+      interface Item { title: string }
+      interface State { items: PerSpace<Default<Item[], []>> }
+      const notify = handler<{title: string}, State>(() => {});
+      const create = handler<{fail: boolean}, State>(({fail}, state) => {
+        const send = notify(state);
+        state.items.push({title: "one"}, {title: "two"}, {title: "three"});
+        send({title: "Ready"});
+        if (fail) throw new Error("no commit");
+      });
+      export const App = pattern((state: PatternState<State>) => ({ create: create(state) }));
+    `,
+    );
+    const { id, definition } = handlerFor(result, "create");
+    expect(definition.effects.sends.size).toBe(1);
+    const [refused, committed] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      handlerRuns: [true, false].map((fail) => ({
+        handler: id,
+        args: [{ 0: fail }],
+        ingress: 1,
+      })),
+    });
+    expect(refused.fault).toBe("no commit");
+    expect(refused.changes).toEqual([]);
+    expect(refused.rows).toEqual([]);
+    expect(committed.fault).toBe(null);
+    expect(committed.rows.length).toBe(3);
+    expect(committed.changes.filter((change) => "send" in change).length).toBe(
+      1,
+    );
+  });
+
+  it("refuses an issuer-keyed statement write before emitting a plan", () => {
+    const text = imports + `
+      import type { Statement } from "@commonfabric/pattern-language";
+      interface Subject { title: string }
+      interface Vote extends Statement { subject: Subject; approved: boolean }
+      interface State {
+        subjects: PerSpace<Default<Subject[], []>>;
+        votes: PerSpace<Default<Vote[], []>>;
+      }
+      const vote = handler<{ subject: Subject }, State>(({subject}, state) => {
+        state.votes.push({subject, approved: true});
+      });
+      export const App = pattern((state: PatternState<State>) => ({ vote: vote(state) }));
+    `;
+    const result = compilePatternSource({ [entry]: text }, entry);
+    expect(result.accepted).toBe(false);
+    expect("planBytes" in result).toBe(false);
+    const problem = result.diagnostics.find(({ message }) =>
+      message.includes("issuer-keyed")
+    );
+    expect(problem && text.slice(problem.start.offset, problem.end.offset))
+      .toBe(
+        "state.votes.push({subject, approved: true})",
+      );
+  });
+
+  it("verifies separate scalar payload and reference handle bindings", async () => {
+    const result = compile(
+      imports + `
+      interface Item { title: string }
+      interface State { items: PerSpace<Default<Item[], []>> }
+      const open = handler<{ title: string; item: Item }, State>(() => {});
+      export const App = pattern((state: PatternState<State>) => ({
+        [UI]: <button onClick={open(state)}>Open</button>,
+      }));
+    `,
+    );
+    const root =
+      result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
+    if (root.variant !== "Element") throw new Error("Expected a button");
+    const event = root.events.get("click")!;
+    expect([...event.arguments.values()]).toEqual([
+      { variant: "Handle", name: "item" },
+      { variant: "Payload", name: "title" },
+    ]);
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
+  it("reports an ordering edit at its occurrence-binding boundary", () => {
+    const text = imports + `
+      interface Item { title: string }
+      interface State { items: PerSpace<Default<Item[], []>>; first: Item; second: Item }
+      const reorder = handler<void, State>((_, state) => {
+        state.items.moveAfter(state.first, state.second);
+      });
+      export const App = pattern((state: PatternState<State>) => ({ reorder: reorder(state) }));
+    `;
+    const result = compilePatternSource({ [entry]: text }, entry);
+    expect(result.accepted).toBe(false);
+    expect("planBytes" in result).toBe(false);
+    const problem = result.diagnostics.find(({ message }) =>
+      message.includes("occurrence")
+    );
+    expect(problem && text.slice(problem.start.offset, problem.end.offset))
+      .toBe(
+        "state.items.moveAfter(state.first, state.second)",
+      );
+  });
+
+  it("retains the locked handler ID in a declared writer policy", async () => {
+    const result = compile(
+      imports + `
+      const update = handler<void, { note: string }>((_, state) => { state.note = "new"; });
+      interface State { note: WriteAuthorizedBy<string, typeof update> }
+      export const App = pattern((state: PatternState<State>) => ({ update: update(state) }));
+    `,
+    );
+    const { id } = handlerFor(result, "update");
+    const atoms = [...result.plan.policies.values()].flatMap((policy) =>
+      [...policy.authorizedWriters?.clauses ?? []].flatMap((
+        { alternatives },
+      ) => [...alternatives])
+    );
+    expect(atoms.length).toBe(1);
+    expect(atoms[0]).toMatchObject({
+      kind: 5,
+      parameters: [{ variant: "Int", value: BigInt(id) }],
+    });
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
+  it("reports a destructured write at the exact assignment target", () => {
+    const text = imports + `
+      interface State { note: string }
+      const change = handler<void, State>((_, state) => {
+        let { note } = state;
+        note = "copy";
+      });
+      export const App = pattern((state: PatternState<State>) => ({ change: change(state) }));
+    `;
+    const result = compilePatternSource({ [entry]: text }, entry);
+    expect(result.accepted).toBe(false);
+    const diagnostic = result.diagnostics.find(({ message }) =>
+      message.includes("destructured")
+    )!;
+    expect(text.slice(diagnostic.start.offset, diagnostic.end.offset)).toBe(
+      "note",
+    );
+    expect("planBytes" in result).toBe(false);
+  });
+
+  for (
+    const [name, line, extension] of [["lunch-poll", 36, "tsx"], [
+      "topics",
+      91,
+      "ts",
+    ]] as const
+  ) {
+    it(`reports the unresolved integrity atom in the unmodified ${name} survey`, () => {
+      const file = `survey/${name}/main.${extension}`;
+      const contents = Deno.readTextFileSync(
+        new URL(`../../pattern-language/${file}`, import.meta.url),
+      );
+      const result = compilePatternSource({ [file]: contents }, file);
+      expect(result.accepted).toBe(false);
+      expect("planBytes" in result).toBe(false);
+      expect(
+        result.diagnostics.map((
+          { rule, start, message },
+        ) => [rule, start.line, message]),
+      ).toEqual([[
+        "LANG-27",
+        line,
+        "Policy atom `represents-principal` has no registered portable representation.",
+      ]]);
+    });
+  }
+});

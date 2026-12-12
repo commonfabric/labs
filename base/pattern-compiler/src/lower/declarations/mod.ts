@@ -107,6 +107,8 @@ export interface LowerDeclarationsOptions {
   >;
   /** Additional permanent sites discovered by later lowering stages. */
   readonly sites?: ReadonlyMap<string, ts.Node>;
+  /** Reserves the input IDs that bind handlers to owned singleton fields. */
+  readonly handlerState?: boolean;
 }
 
 /** The declared bindings used to build executable label derivations. */
@@ -187,12 +189,16 @@ export interface DeclarationSymbols {
   readonly fieldByPath: ReadonlyMap<string, FieldUse>;
   readonly inputByName: ReadonlyMap<string, InputId>;
   readonly inputByPath: ReadonlyMap<string, InputId>;
+  readonly handlerStateByPath: ReadonlyMap<string, InputId>;
   readonly policyById: ReadonlyMap<PolicyId, PolicyDef>;
   readonly exportFieldByPath: ReadonlyMap<string, ExportFieldId>;
   readonly exportQueryByPath: ReadonlyMap<string, ExportQueryId>;
   readonly verbByPath: ReadonlyMap<string, VerbId>;
   readonly handlerBySymbol: ReadonlyMap<ts.Symbol, VerbId>;
   readonly siteByPath: ReadonlyMap<string, SiteId>;
+  readonly rowTypes: ReadonlyMap<RelationId, TypeId>;
+  readonly rowFieldNames: ReadonlyMap<RelationId, ReadonlyMap<string, number>>;
+  readonly handlerCalls: ReadonlyMap<number, ts.CallExpression>;
   readonly keptByPath: ReadonlyMap<string, KeptDeclaration>;
 }
 
@@ -214,6 +220,12 @@ export interface LoweredDeclarations {
   internType(type: ts.Type, location?: ts.Node): TypeId;
   /** Interns an already typed plan constant. */
   internConstant(value: Constant): ConstantId;
+  /** Interns an executable type constructed by a later lowering pass. */
+  internTypeDef(value: TypeDef): TypeId;
+  /** Finds a named member of an authored structural record. */
+  recordField(type: TypeId, name: string): number | undefined;
+  /** Gives an event record a row layout distinct from stored and projected rows. */
+  eventRow(record: TypeId): TypeId;
 }
 
 /** Lowers the authored pattern declarations against one lineage's lock. */
@@ -269,10 +281,14 @@ export function lowerDeclarations(
   const owners = new Map<string, string>();
   const fieldByPath = new Map<string, FieldUse>();
   const inputByPath = new Map<string, InputId>();
+  const handlerStateByPath = new Map<string, InputId>();
   const exportFieldByPath = new Map<string, ExportFieldId>();
   const exportQueryByPath = new Map<string, ExportQueryId>();
   const verbByPath = new Map<string, VerbId>();
   const handlerBySymbol = new Map<ts.Symbol, VerbId>();
+  const handlerCalls = new Map<number, ts.CallExpression>();
+  const rowTypesByRelation = new Map<RelationId, TypeId>();
+  const rowFieldNames = new Map<RelationId, ReadonlyMap<string, number>>();
   const siteByPath = new Map<string, SiteId>();
   const keptByPath = new Map<string, KeptDeclaration>();
   const relationAliases: [string, RelationId][] = [];
@@ -333,6 +349,7 @@ export function lowerDeclarations(
   const patternOrder = () =>
     [...patterns.values()].sort((a, b) => utf8Compare(a.path, b.path));
 
+  const eventRows = new Map<TypeId, TypeId>();
   const tables = typeTables({
     symbols: authoring,
     effectByName: options.effectByName ?? new Map(),
@@ -387,10 +404,14 @@ export function lowerDeclarations(
         rowByRelation,
         fieldByPath,
         inputByPath,
+        handlerStateByPath,
         exportFieldByPath,
         exportQueryByPath,
         verbByPath,
         handlerBySymbol,
+        handlerCalls,
+        rowTypesByRelation,
+        rowFieldNames,
         siteByPath,
         keptByPath,
       ]
@@ -432,13 +453,31 @@ export function lowerDeclarations(
       fieldByPath,
       inputByName: uniqueNames(inputAliases),
       inputByPath,
+      handlerStateByPath,
       policyById: policies,
       exportFieldByPath,
       exportQueryByPath,
       verbByPath,
       handlerBySymbol,
+      handlerCalls,
+      rowTypes: rowTypesByRelation,
+      rowFieldNames,
       siteByPath,
       keptByPath,
+    },
+    internTypeDef: tables.addType,
+    recordField: (type, name) => tables.recordFields.get(type)?.get(name),
+    eventRow(record) {
+      const prior = eventRows.get(record);
+      if (prior !== undefined) return prior;
+      const type = tables.types[record];
+      if (type.variant !== "Record") {
+        throw new TypeError("An event requires a record type.");
+      }
+      const row = tables.types.push({ variant: "Row", fields: type.fields }) -
+        1;
+      eventRows.set(record, row);
+      return row;
     },
     internType(
       type,
@@ -1435,8 +1474,13 @@ export function lowerDeclarations(
       handlers: [...handlers.keys()],
       exports: [
         ...exports.keys(),
+        ...(options.handlerState
+          ? [...stateFields.keys()].filter((path) => !rowCollections.has(path))
+            .map((path) => `state:${path}`)
+          : []),
         ...Object.keys(initial.exports.active).filter((path) =>
-          !/^(input|output|query|verb):/u.test(path)
+          !/^(input|output|query|verb):/u.test(path) &&
+          (!options.handlerState || !path.startsWith("state:"))
         ),
       ],
       policies: [...policySites].flatMap(([path, sources]) =>
@@ -1623,7 +1667,9 @@ export function lowerDeclarations(
     ) {
       const id = lock.handlers.active[key];
       handlerBySymbol.set(symbol, id);
-      handlerIds.set(nodeByPath.get(key)!, id);
+      const call = nodeByPath.get(key) as ts.CallExpression;
+      handlerIds.set(call, id);
+      handlerCalls.set(id, call);
     }
     /** Resolves a handler factory or a verb bound to that factory. */
     const resolveHandler = (query: ts.TypeQueryNode): VerbId | undefined => {
@@ -1696,7 +1742,9 @@ export function lowerDeclarations(
       if (!row.collection && row.storage) {
         for (const field of row.fields) relationAliases.push([field.name, id]);
       }
-      rowTypes.set(row.path, tables.reserveRow(row.fields.length));
+      const type = tables.reserveRow(row.fields.length);
+      rowTypes.set(row.path, type);
+      rowTypesByRelation.set(id, type);
     }
     for (const [symbol, paths] of rowPathsBySymbol) {
       for (const path of paths) {
@@ -1723,6 +1771,13 @@ export function lowerDeclarations(
         case "verb":
           verbByPath.set(path, id);
           break;
+      }
+    }
+    if (options.handlerState) {
+      for (const [name, id] of Object.entries(lock.exports.active)) {
+        if (name.startsWith("state:")) {
+          handlerStateByPath.set(name.slice(6), id);
+        }
       }
     }
     for (const path of Object.keys(lock.derivedSites.active)) {
@@ -1770,6 +1825,13 @@ export function lowerDeclarations(
     const namespace = lock.fields[relation].active;
     const fieldId = (path: string) => namespace[lockFieldName(row, path)];
     const fields = new Map<number, FieldDef>();
+    rowFieldNames.set(
+      relation,
+      new Map(row.fields.map((field) => [
+        field.name,
+        fieldId(field.path),
+      ])),
+    );
     const getShape = (
       source: SourceType,
       path: string,

@@ -1,13 +1,13 @@
-//! Verifies compiler-emitted plan bytes and runs query snapshots for Deno tests.
+//! Verifies compiler plans and runs query and handler fixtures for Deno tests.
 
 use std::{collections::BTreeMap, io::Read};
 
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{
-    Clearance, LabelDictionary, MemoPosition, TimedLabel, make_principal,
+    Atom, Clearance, Label, LabelDictionary, MemoPosition, TimedLabel, make_principal,
 };
 use commonfabric_core_reference::plan_exec::*;
-use commonfabric_core_verify::verify_plan;
+use commonfabric_core_verify::{BootstrapLibraryOp, verify_plan};
 use serde_json::{Value as Json, json};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,6 +23,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     verify_plan(&plan)?;
 
     let mut labels = LabelDictionary::new();
+    if let Some(runs) = request["handlerRuns"].as_array() {
+        println!(
+            "{}",
+            handler_runs(&plan, &request["rows"], runs, &mut labels)?
+        );
+        return Ok(());
+    }
     let public = labels.public();
     let clearance = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
     let identity = SpaceIdentity::new(&[1; 32]);
@@ -31,46 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for run in request["runs"].as_array().unwrap() {
         let query = QueryId(id(&run["query"]));
         let entry = FunctionId(id(&run["entry"]));
-        let mut world = World {
-            existence: plan
-                .relations
-                .keys()
-                .map(|&id| (id, public.clone()))
-                .collect(),
-            field_labels: plan
-                .relations
-                .iter()
-                .flat_map(|(&relation, definition)| {
-                    definition
-                        .fields
-                        .keys()
-                        .map(move |&field| (relation, field))
-                })
-                .map(|field| (field, public.clone()))
-                .collect(),
-            ..World::default()
-        };
-        for row in run["rows"].as_array().into_iter().flatten() {
-            let key = row_key(row);
-            let relation = &plan.relations[&key.relation];
-            let input = datum(&plan, relation.row_type, &row["fields"], &public);
-            let Value::Record(fields) = &*input.value else {
-                unreachable!()
-            };
-            world.rows.insert(
-                key.clone(),
-                Row {
-                    existence: public.clone(),
-                    fields: fields
-                        .iter()
-                        .map(|(&id, v)| (FieldId(id), v.clone()))
-                        .collect(),
-                },
-            );
-            if let Some(order) = row["order"].as_u64() {
-                world.row_order.insert(key, (order, public.clone()));
-            }
-        }
+        let mut world = fixture_world(&plan, &run["rows"], &public);
         for (input, value) in run["inputs"].as_object().into_iter().flatten() {
             let input = InputId(input.parse()?);
             world
@@ -119,6 +87,184 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn fixture_world(plan: &ExecutablePlan, rows: &Json, public: &TimedLabel) -> World {
+    let mut world = World {
+        existence: plan
+            .relations
+            .keys()
+            .map(|&id| (id, public.clone()))
+            .collect(),
+        field_labels: plan
+            .relations
+            .iter()
+            .flat_map(|(&relation, definition)| {
+                definition
+                    .fields
+                    .keys()
+                    .map(move |&field| (relation, field))
+            })
+            .map(|field| (field, public.clone()))
+            .collect(),
+        ..World::default()
+    };
+    for row in rows.as_array().into_iter().flatten() {
+        let key = row_key(row);
+        let relation = &plan.relations[&key.relation];
+        let input = datum(&plan, relation.row_type, &row["fields"], public);
+        let Value::Record(fields) = &*input.value else {
+            unreachable!()
+        };
+        world.rows.insert(
+            key.clone(),
+            Row {
+                existence: public.clone(),
+                fields: fields
+                    .iter()
+                    .map(|(&id, v)| (FieldId(id), v.clone()))
+                    .collect(),
+            },
+        );
+        if let Some(order) = row["order"].as_u64() {
+            world.row_order.insert(key, (order, public.clone()));
+        }
+    }
+    world
+}
+
+fn handler_runs(
+    plan: &ExecutablePlan,
+    rows: &Json,
+    runs: &[Json],
+    labels: &mut LabelDictionary,
+) -> Result<Json, Box<dyn std::error::Error>> {
+    let public = labels.public();
+    let mut world = fixture_world(plan, rows, &public);
+    for (&relation, def) in &plan.relations {
+        let fields = def
+            .fields
+            .keys()
+            .map(|&field| Destination::Field(relation, field));
+        for destination in std::iter::once(Destination::Membership(relation)).chain(fields) {
+            world.destinations.insert(
+                destination,
+                WritePolicy {
+                    ceiling: public.clone(),
+                    integrity: None,
+                },
+            );
+        }
+    }
+    for id in plan.handlers.keys() {
+        world.destinations.insert(
+            Destination::Handler(*id),
+            WritePolicy {
+                ceiling: public.clone(),
+                integrity: None,
+            },
+        );
+    }
+    let library = BTreeMap::from([(
+        LibraryOpId(BootstrapLibraryOp::MathFloor as u32),
+        LibraryOp::Numeric("floor"),
+    )]);
+    let identity = SpaceIdentity::new(&[1; 32]);
+    let owner = Atom::User("fixture-owner".into());
+    let secret = labels.intern(Label {
+        confidentiality: vec![vec![owner.clone()]],
+        integrity: Vec::new(),
+    })?;
+    let actor = Clearance::new(&make_principal(0, &[owner]), &[], MemoPosition::default());
+    let observer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
+    let mut results = Vec::new();
+    for step in runs {
+        let handler = HandlerId(id(&step["handler"]));
+        let definition = &plan.handlers[&handler];
+        let function = &plan.functions[definition.function.0 as usize];
+        let input = step["args"].as_array().unwrap();
+        assert_eq!(function.body.parameters.len(), input.len());
+        let arguments = function
+            .body
+            .parameters
+            .iter()
+            .zip(input)
+            .enumerate()
+            .map(|(index, (&ty, value))| {
+                let label = if index == 0 && step["secretEvent"] == true {
+                    &secret
+                } else {
+                    &public
+                };
+                datum(plan, ty, value, label)
+            })
+            .collect();
+        let issuer = Text::from(step["issuer"].as_str().unwrap_or("fixture-owner"));
+        world.context.insert(
+            ContextValue::Principal,
+            Datum::new(Value::Principal(issuer), public.clone()),
+        );
+        let time = step["time"].as_i64().unwrap_or_default();
+        world.context.insert(
+            ContextValue::Time,
+            Datum::new(Value::Time(time), public.clone()),
+        );
+        let environment = Environment {
+            world: &world,
+            clearance: &actor,
+            reader: None,
+            library: &library,
+            identity: &identity,
+            ingress: step["ingress"].as_u64().unwrap(),
+        };
+        let run = interpret_handler(
+            plan,
+            handler,
+            arguments,
+            &environment,
+            labels,
+            step["fuel"].as_u64().unwrap_or(1_000_000),
+        )?;
+        let visible = run.visible_to(&observer, labels)?;
+        let (value, fault, label) = match &run.result {
+            Ok(v) => (output(v), None, &v.label),
+            Err(f) => {
+                let reason = match &f.fault {
+                    RunFault::FailedAssertion(text) => String::from_utf16(&text.to_utf16())?,
+                    other => format!("{other:?}"),
+                };
+                (Json::Null, Some(reason), &f.label)
+            }
+        };
+        let changes = run.changes.iter().map(|entry| match &entry.change {
+            Change::Create(key, row) => json!({"create": key.id.to_string(), "relation": key.relation.0, "fields": row_fields(row)}),
+            Change::Set(key, field, value) => json!({"set": key.id.to_string(), "field": field.0, "value": output(value)}),
+            Change::Remove(key) => json!({"remove": key.id.to_string()}),
+            Change::Send(id, event) => json!({"send": id.0, "event": output(event)}),
+            other => panic!("unsupported fixture change {other:?}"),
+        }).collect::<Vec<_>>();
+        if step["apply"] != false {
+            run.apply_rows(&mut world);
+        }
+        let rows = world.rows.iter().map(|(key, row)| {
+            json!({"id": key.id.to_string(), "relation": key.relation.0, "fields": row_fields(row)})
+        }).collect::<Vec<_>>();
+        results.push(json!({
+            "value": value, "fault": fault, "changes": changes, "rows": rows,
+            "public": labels.can_access_id(&observer, label)?,
+            "visible": format!("{visible:?}"),
+        }));
+    }
+    Ok(Json::Array(results))
+}
+
+fn row_fields(row: &Row) -> Json {
+    Json::Object(
+        row.fields
+            .iter()
+            .map(|(id, datum)| (id.0.to_string(), output(datum)))
+            .collect(),
+    )
+}
+
 fn id(json: &Json) -> u32 {
     u32::try_from(json.as_u64().unwrap()).unwrap()
 }
@@ -126,7 +272,10 @@ fn id(json: &Json) -> u32 {
 fn row_key(json: &Json) -> RowKey {
     RowKey {
         relation: RelationId(id(&json["relation"])),
-        id: format!("cfrow1:{:064x}", id(&json["id"])).parse().unwrap(),
+        id: match json["id"].as_str() {
+            Some(id) => id.parse().unwrap(),
+            None => format!("cfrow1:{:064x}", id(&json["id"])).parse().unwrap(),
+        },
     }
 }
 
@@ -147,6 +296,7 @@ fn datum(plan: &ExecutablePlan, ty: TypeId, json: &Json, label: &TimedLabel) -> 
         TypeDef::String => Value::Text(text()),
         TypeDef::Principal => Value::Principal(text()),
         TypeDef::Date => Value::Date(json.as_i64().unwrap()),
+        TypeDef::Time => Value::Time(json.as_i64().unwrap()),
         TypeDef::Opaque => Value::Opaque(Bytes(json.as_str().unwrap().as_bytes().to_vec())),
         TypeDef::Enum { cases } => {
             let tag = id(json);
@@ -156,6 +306,18 @@ fn datum(plan: &ExecutablePlan, ty: TypeId, json: &Json, label: &TimedLabel) -> 
         TypeDef::Reference {
             kind: RefKind::RowRef { .. },
         } => Value::Reference(Reference::Row(row_key(json))),
+        TypeDef::Reference {
+            kind: RefKind::Writable { field, .. } | RefKind::FieldRef { field, .. },
+        } => Value::Reference(Reference::Field {
+            row: row_key(json),
+            field: *field,
+            writable: matches!(
+                plan.types[ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Writable { .. }
+                }
+            ),
+        }),
         TypeDef::Vector {
             source: VectorSource::Numbers,
         } => Value::Vector {
@@ -206,7 +368,9 @@ fn output(datum: &Datum) -> Json {
         Value::Int(value) => json!(value.to_string()),
         Value::Bool(value) => json!(value),
         Value::Number(value) => json!(f64::from_bits(value.bits())),
-        Value::Text(value) => json!(String::from_utf16(&value.to_utf16()).unwrap()),
+        Value::Text(value) | Value::Principal(value) => {
+            json!(String::from_utf16(&value.to_utf16()).unwrap())
+        }
         Value::Vector { components, .. } => json!(
             components
                 .iter()

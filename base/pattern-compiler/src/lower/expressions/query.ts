@@ -158,6 +158,25 @@ export function buildQuery(
   return new QueryBuilder(context, diagnostics).build(value, kept);
 }
 
+/** A single-row projection over the dependencies of several authored expressions. */
+export interface QueryProjection {
+  readonly sources: readonly ts.Expression[];
+  readonly type: TypeId;
+  readonly emit: (
+    scope: BodyScope,
+  ) => ReturnType<BodyScope["expression"]>;
+}
+
+/** Builds a shared dependency graph for the columns of a view or scalar output. */
+export function buildProjection(
+  context: ExpressionLowerContext,
+  node: ts.Expression,
+  projection: QueryProjection,
+  diagnostics: LowerDiagnostic[],
+): QueryDef {
+  return new QueryBuilder(context, diagnostics).project(node, projection);
+}
+
 /** Collects dependencies and work accounting in operator dependency order. */
 class QueryBuilder {
   readonly #context: ExpressionLowerContext;
@@ -245,6 +264,13 @@ class QueryBuilder {
         )
         : undefined,
     };
+  }
+
+  /** Projects one row from all of the columns' source dependencies. */
+  project(node: ts.Expression, projection: QueryProjection): QueryDef {
+    return this.#definition(
+      this.#apply(node, undefined, undefined, projection),
+    );
   }
 
   #definition(result: Collection): QueryDef {
@@ -1553,6 +1579,7 @@ class QueryBuilder {
     node: ts.Expression,
     element: TypeId | undefined,
     reason?: string,
+    projection?: QueryProjection,
   ): Collection {
     const dependencies = new Map<ts.Symbol | ts.Expression, Dependency>();
     const collectionCalls = new Map<ts.Node, string>();
@@ -1680,9 +1707,9 @@ class QueryBuilder {
       }
       ts.forEachChild(part, visit);
     };
-    visit(node);
+    (projection?.sources ?? [node]).forEach(visit);
     const sources = [...dependencies.values()];
-    const rowType = element ?? this.#type(node);
+    const rowType = projection?.type ?? element ?? this.#type(node);
     const result = this.#array(rowType);
     const scalars = [...values.values()];
     const parameters = [
@@ -1714,7 +1741,8 @@ class QueryBuilder {
           else scope.bind(node, value);
         }
         if (element !== undefined) return scope.expression(node, result);
-        const value = scope.expression(node, rowType);
+        const value = projection?.emit(scope) ??
+          scope.expression(node, rowType);
         return scope.emit({
           variant: "ArrayNew",
           elements: [scope.slot(value)],
