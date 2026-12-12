@@ -134,10 +134,14 @@ impl FixedColumn {
     fn get(&self, slot: Slot) -> Option<&[u8]> {
         let chunk = self.chunks.get(slot.chunk())?;
         let offset = slot.offset();
-        chunk
-            .present
-            .get(offset)
-            .then(|| &chunk.bytes[offset * self.width..(offset + 1) * self.width])
+        chunk.present.get(offset).then(|| {
+            let bytes = &chunk.bytes[offset * self.width..(offset + 1) * self.width];
+            if self.kind == Kind::Number && bytes[8] == 0 {
+                &bytes[..8]
+            } else {
+                bytes
+            }
+        })
     }
 
     fn set(&mut self, arena: &MemoryAccounting, slot: Slot, bytes: Option<&[u8]>) {
@@ -165,11 +169,6 @@ impl FixedColumn {
 
     fn value(&self, slot: Slot) -> Option<Value> {
         let bytes = self.get(slot)?;
-        let bytes = if self.kind == Kind::Number && bytes[8] == 0 {
-            &bytes[..8]
-        } else {
-            bytes
-        };
         Some(self.kind.load(bytes).expect("Validated fixed column bytes"))
     }
 }
@@ -304,17 +303,8 @@ impl RefColumn {
         }
     }
 
-    pub(super) fn pointing_to(
-        &self,
-        id: Option<RowId>,
-    ) -> impl Iterator<Item = (RowId, Slot)> + '_ {
-        let entries = match id {
-            Some(id) => self.by_target.range_from(&(id, Slot(0))),
-            None => self.by_target.iter(),
-        };
-        entries
-            .map(|(key, ())| *key)
-            .take_while(move |(target, _)| id.is_none_or(|id| *target == id))
+    pub(super) fn references(&self) -> impl Iterator<Item = (RowId, Slot)> + '_ {
+        self.by_target.iter().map(|(key, ())| *key)
     }
 
     fn bytes(&self) -> usize {

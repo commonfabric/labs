@@ -13,7 +13,7 @@ use std::{
 
 /// Counts the owned allocations of one space's loaded images, including
 /// historical versions. Sizes include buffer capacities and allocation
-/// layouts, excluding allocator bookkeeping and the space's control plane.
+/// layouts, excluding allocator bookkeeping and temporary work buffers.
 #[derive(Clone, Default)]
 pub struct MemoryAccounting(Arc<Arena>);
 
@@ -240,6 +240,22 @@ impl<K, V> Clone for Map<K, V> {
 }
 
 impl<K, V> Map<K, V> {
+    pub(super) fn shares_root(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn first(&self) -> Option<(&K, &V)> {
+        let mut node = self.0.as_deref()?;
+        while let Some(left) = node.left.as_deref() {
+            node = left;
+        }
+        Some((&node.key, &node.value))
+    }
+
     pub(super) fn node_bytes() -> usize {
         Allocation::<Node<K, V>>::arc_bytes()
     }
@@ -324,6 +340,11 @@ impl<K: Ord + Clone, V: Clone> Map<K, V> {
 
     pub(super) fn insert(&mut self, accounting: &MemoryAccounting, key: K, value: V) {
         insert(&mut self.0, accounting, key, value);
+    }
+
+    pub(super) fn pop_first(&mut self) -> Option<(K, V)> {
+        self.0.as_ref()?;
+        Some(remove_first(&mut self.0))
     }
 
     pub(super) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q)

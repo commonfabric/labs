@@ -22,6 +22,7 @@ fn id(number: u32) -> RowId {
 fn t_store_18_and_21_walk_two_hops_and_reclaim_the_wasm_compatible_arena() {
     let mut image = MemoryImage::new(Positions::default());
     let arena = image.accounting();
+    let baseline = arena.total_bytes();
     let spec = RelationColumnSpec {
         fields: BTreeMap::from([(7, FieldKind::Ref(RELATION))]),
         ..RelationColumnSpec::default()
@@ -41,7 +42,7 @@ fn t_store_18_and_21_walk_two_hops_and_reclaim_the_wasm_compatible_arena() {
     let held = reader.durable();
     let loaded = held.relation(RELATION).unwrap();
     let bytes = arena.total_bytes();
-    assert_eq!(bytes, held.relation_bytes(RELATION));
+    assert_eq!(bytes - baseline, held.relation_bytes(RELATION));
     for number in 0..2_000 {
         let start = loaded.slot(&id(number)).unwrap();
         let (_, first) = held.follow_ref(RELATION, start, 7).unwrap();
@@ -52,11 +53,12 @@ fn t_store_18_and_21_walk_two_hops_and_reclaim_the_wasm_compatible_arena() {
     assert_eq!(arena.total_bytes(), bytes);
 
     assert_eq!(image.drop_unused_relations(5, 5).unwrap(), [RELATION]);
-    assert_eq!(arena.total_bytes(), bytes);
+    let retained = arena.total_bytes();
+    assert_eq!(retained, bytes + arc_bytes::<Root>());
     drop(bindings);
-    assert_eq!(arena.total_bytes(), bytes);
+    assert_eq!(arena.total_bytes(), retained);
     drop(held);
-    assert_eq!(arena.total_bytes(), 0);
+    assert_eq!(arena.total_bytes(), baseline);
 }
 
 #[test]

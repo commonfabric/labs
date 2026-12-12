@@ -1,20 +1,61 @@
 //! Registers exact roots for SQLite transactions and publishes durable heads.
 
 use std::{
-    collections::BTreeMap,
+    mem,
     ops::Deref,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
-use super::{Positions, Root, Stamp};
+use super::{
+    Positions, Root, Stamp,
+    storage::{Allocation, Charge, Map, MemoryAccounting},
+};
+
+type RootKey = (Stamp, usize);
 
 #[derive(Default)]
-struct Retained(BTreeMap<Stamp, (Arc<Root>, usize)>);
+struct Registry {
+    admitting: Map<Stamp, usize>,
+    history: Map<Stamp, Arc<Root>>,
+    retained: Map<RootKey, (Arc<Root>, usize)>,
+}
 
+/// The handoff holds only pointer swaps and the flag that requests old roots.
 struct Published {
     root: Arc<Root>,
-    admitting: BTreeMap<Stamp, usize>,
-    history: BTreeMap<Stamp, Arc<Root>>,
+    capture: bool,
+    pending: Pending,
+}
+
+#[derive(Default)]
+struct Pending(Option<Box<PendingRoot>>);
+
+struct PendingRoot {
+    root: Arc<Root>,
+    next: Option<Box<PendingRoot>>,
+    _charge: Charge,
+}
+
+impl Pending {
+    fn push(&mut self, arena: &MemoryAccounting, root: Arc<Root>) {
+        self.0 = Some(Box::new(PendingRoot {
+            root,
+            next: self.0.take(),
+            _charge: Charge::new(arena, size_of::<PendingRoot>()),
+        }));
+    }
+
+    fn pop(&mut self) -> Option<Arc<Root>> {
+        let mut entry = self.0.take()?;
+        self.0 = entry.next.take();
+        Some(entry.root)
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        while self.pop().is_some() {}
+    }
 }
 
 /// Protects every durable position a transaction can establish while opening.
@@ -27,45 +68,55 @@ pub struct SnapshotAdmission {
 impl SnapshotAdmission {
     /// Pins the transaction's exact root once its batch has been published.
     pub fn retain_for_snapshot(&self, positions: &Positions) -> Option<SnapshotGuard> {
-        (positions.stamp() >= self.basis)
-            .then(|| self.reader.retain_for_snapshot(positions))
-            .flatten()
+        if positions.stamp() < self.basis {
+            return None;
+        }
+        self.reader.retain_for_snapshot(positions)
     }
 }
 
 impl Drop for SnapshotAdmission {
     fn drop(&mut self) {
-        let retired = {
-            let mut published = self
-                .reader
-                .durable
-                .lock()
-                .expect("Durable root is available");
-            let count = published
-                .admitting
-                .get_mut(&self.basis)
-                .expect("Registered admission");
-            *count -= 1;
-            if *count > 0 {
-                return;
-            }
-            published.admitting.remove(&self.basis);
-            let keep = published
-                .admitting
-                .first_key_value()
-                .map(|(&stamp, _)| stamp);
-            let history =
-                keep.map_or_else(BTreeMap::new, |stamp| published.history.split_off(&stamp));
-            std::mem::replace(&mut published.history, history)
+        let mut registry = self
+            .reader
+            .registry
+            .lock()
+            .expect("Snapshot registry is available");
+        let count = registry
+            .admitting
+            .get_mut(&self.basis)
+            .expect("Registered admission");
+        *count -= 1;
+        if *count > 0 {
+            return;
+        }
+        registry.admitting.remove(&self.basis);
+        let keep = registry.admitting.first().map(|(&stamp, _)| stamp);
+        let pending = {
+            let mut published = self.reader.published();
+            published.capture = keep.is_some();
+            mem::take(&mut published.pending)
         };
-        drop(retired);
+        if let Some(keep) = keep {
+            self.reader.record_history(&mut registry, pending, keep);
+            while registry
+                .history
+                .first()
+                .is_some_and(|(&stamp, _)| stamp < keep)
+            {
+                registry.history.pop_first();
+            }
+        } else {
+            registry.history = Map::default();
+            drop(pending);
+        }
     }
 }
 
 /// A pinned root matched to a SQLite read transaction's full positions.
-/// Dropping the last guard for a position releases the registry's root.
+/// Each root instance remains registered until its last guard drops.
 pub struct SnapshotGuard {
-    retained: Arc<Mutex<Retained>>,
+    registry: Arc<Allocation<Mutex<Registry>>>,
     root: Arc<Root>,
 }
 
@@ -79,68 +130,123 @@ impl Deref for SnapshotGuard {
 
 impl Drop for SnapshotGuard {
     fn drop(&mut self) {
-        let mut retained = self
-            .retained
+        let mut registry = self
+            .registry
             .lock()
             .expect("Snapshot registry is available");
-        let stamp = self.root.positions().stamp();
-        let count = &mut retained.0.get_mut(&stamp).expect("Registered snapshot").1;
+        let key = root_key(&self.root);
+        let (_, count) = registry
+            .retained
+            .get_mut(&key)
+            .expect("Registered snapshot");
         *count -= 1;
         if *count == 0 {
-            retained.0.remove(&stamp);
+            registry.retained.remove(&key);
         }
     }
+}
+
+fn root_key(root: &Arc<Root>) -> RootKey {
+    (root.positions().stamp(), Arc::as_ptr(root) as usize)
 }
 
 /// Gives readers access to durable roots independently of the sequencer.
 #[derive(Clone)]
 pub struct ImageReader {
-    durable: Arc<Mutex<Published>>,
-    retained: Arc<Mutex<Retained>>,
+    published: Arc<Allocation<Mutex<Published>>>,
+    registry: Arc<Allocation<Mutex<Registry>>>,
+    arena: MemoryAccounting,
 }
 
 impl ImageReader {
-    pub(super) fn new(root: Arc<Root>) -> Self {
+    pub(super) fn new(arena: &MemoryAccounting, root: Arc<Root>) -> Self {
         Self {
-            durable: Arc::new(Mutex::new(Published {
-                root,
-                admitting: BTreeMap::new(),
-                history: BTreeMap::new(),
-            })),
-            retained: Arc::new(Mutex::new(Retained::default())),
+            published: arena.allocate(
+                Mutex::new(Published {
+                    root,
+                    capture: false,
+                    pending: Pending::default(),
+                }),
+                0,
+            ),
+            registry: arena.allocate(Mutex::new(Registry::default()), 0),
+            arena: arena.clone(),
         }
+    }
+
+    fn published(&self) -> MutexGuard<'_, Published> {
+        self.published.lock().expect("Durable root is available")
     }
 
     /// Clones the published pointer in a short critical section. All reads
     /// through the returned root are independent of publication.
     pub fn durable(&self) -> Arc<Root> {
-        self.durable
-            .lock()
-            .expect("Durable root is available")
-            .root
-            .clone()
+        self.published().root.clone()
     }
 
     /// Registers before starting a SQLite transaction that may race publication.
     pub fn admit_snapshot(&self) -> SnapshotAdmission {
-        let mut published = self.durable.lock().expect("Durable root is available");
-        let basis = published.root.positions().stamp();
-        *published.admitting.entry(basis).or_default() += 1;
+        let mut registry = self
+            .registry
+            .lock()
+            .expect("Snapshot registry is available");
+        let basis = {
+            let mut published = self.published();
+            published.capture = true;
+            published.root.positions().stamp()
+        };
+        if let Some(count) = registry.admitting.get_mut(&basis) {
+            *count += 1;
+        } else {
+            registry.admitting.insert(&self.arena, basis, 1);
+        }
         SnapshotAdmission {
             reader: self.clone(),
             basis,
         }
     }
 
-    /// Pins the current durable position for an image read.
+    /// Pins the current durable root for an image read.
     pub fn pin_durable(&self) -> SnapshotGuard {
-        self.retain(None).expect("Current root exists")
+        let mut registry = self
+            .registry
+            .lock()
+            .expect("Snapshot registry is available");
+        self.pin(&mut registry, self.durable())
     }
 
-    /// Pins exact positions if they are current or already registered.
+    /// Pins exact positions from the current root or snapshot history.
     /// Start with `admit_snapshot` when a SQLite transaction races publication.
     pub fn retain_for_snapshot(&self, positions: &Positions) -> Option<SnapshotGuard> {
-        self.retain(Some(positions))
+        let mut registry = self
+            .registry
+            .lock()
+            .expect("Snapshot registry is available");
+        let (current, pending) = {
+            let mut published = self.published();
+            (published.root.clone(), mem::take(&mut published.pending))
+        };
+        if let Some((&keep, _)) = registry.admitting.first() {
+            self.record_history(&mut registry, pending, keep);
+        }
+        let stamp = positions.stamp();
+        let root = if positions == current.positions() {
+            current
+        } else if let Some(root) = registry
+            .history
+            .get(&stamp)
+            .filter(|root| positions == root.positions())
+        {
+            root.clone()
+        } else {
+            let (_, (root, _)) = registry
+                .retained
+                .range_from(&(stamp, 0))
+                .take_while(|((candidate, _), _)| *candidate == stamp)
+                .find(|(_, (root, _))| positions == root.positions())?;
+            root.clone()
+        };
+        Some(self.pin(&mut registry, root))
     }
 
     /// Releases a snapshot registration. Dropping its guard has the same effect.
@@ -148,62 +254,80 @@ impl ImageReader {
         drop(token);
     }
 
-    fn retain(&self, positions: Option<&Positions>) -> Option<SnapshotGuard> {
-        let mut retained = self
-            .retained
-            .lock()
-            .expect("Snapshot registry is available");
-        let candidate = {
-            let published = self.durable.lock().expect("Durable root is available");
-            match positions {
-                None => Some(published.root.clone()),
-                Some(positions) if positions == published.root.positions() => {
-                    Some(published.root.clone())
-                }
-                Some(positions) => published.history.get(&positions.stamp()).cloned(),
-            }
-        };
-        let stamp = positions.map_or_else(
-            || {
-                candidate
-                    .as_ref()
-                    .expect("Current root")
-                    .positions()
-                    .stamp()
-            },
-            Positions::stamp,
-        );
-        let (root, count) = match retained.0.entry(stamp) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let root = candidate
-                    .filter(|root| positions.is_none_or(|position| position == root.positions()))?;
-                entry.insert((root, 0))
-            }
-        };
-        if positions.is_some_and(|positions| positions != root.positions()) {
-            return None;
+    fn pin(&self, registry: &mut Registry, root: Arc<Root>) -> SnapshotGuard {
+        let key = root_key(&root);
+        if let Some((_, count)) = registry.retained.get_mut(&key) {
+            *count += 1;
+        } else {
+            registry
+                .retained
+                .insert(&self.arena, key, (root.clone(), 1));
         }
-        *count += 1;
-        Some(SnapshotGuard {
-            retained: self.retained.clone(),
-            root: root.clone(),
-        })
+        SnapshotGuard {
+            registry: self.registry.clone(),
+            root,
+        }
+    }
+
+    fn record_history(&self, registry: &mut Registry, mut pending: Pending, keep: Stamp) {
+        while let Some(root) = pending.pop() {
+            let stamp = root.positions().stamp();
+            if stamp >= keep {
+                registry.history.insert(&self.arena, stamp, root);
+            }
+        }
     }
 
     pub(super) fn publish(&self, root: Arc<Root>) {
-        let (old, displaced) = {
-            let mut published = self.durable.lock().expect("Durable root is available");
-            let old = std::mem::replace(&mut published.root, root);
-            let stamp = old.positions().stamp();
-            let displaced =
-                if !published.admitting.is_empty() && stamp != published.root.positions().stamp() {
-                    published.history.insert(stamp, old.clone())
-                } else {
-                    None
-                };
-            (old, displaced)
-        };
-        drop((old, displaced));
+        let stamp = root.positions().stamp();
+        let mut published = self.published();
+        let old = mem::replace(&mut published.root, root);
+        if published.capture && old.positions().stamp() != stamp {
+            published.pending.push(&self.arena, old);
+        } else {
+            drop(published);
+            drop(old);
+        }
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn t_store_10_publication_completes_while_snapshot_bookkeeping_is_paused() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use super::{DeltaBatch, MemoryImage, PositionDelta};
+
+    let mut image = MemoryImage::new(Positions::default());
+    let reader = image.reader();
+    let admission = reader.admit_snapshot();
+    image
+        .sequence(DeltaBatch {
+            positions: PositionDelta {
+                batch: 1,
+                ..PositionDelta::default()
+            },
+            changes: Vec::new(),
+        })
+        .unwrap();
+    thread::scope(|scope| {
+        let bookkeeping = reader.registry.lock().unwrap();
+        let (published, observed) = mpsc::channel();
+        scope.spawn(move || {
+            image.publish_durable();
+            published.send(()).unwrap();
+        });
+        let result = observed.recv_timeout(Duration::from_secs(5));
+        drop(bookkeeping);
+        result.unwrap();
+        assert_eq!(reader.durable().positions().batch, 1);
+        assert_eq!(
+            admission
+                .retain_for_snapshot(&Positions::default())
+                .unwrap()
+                .positions()
+                .batch,
+            0
+        );
+    });
 }

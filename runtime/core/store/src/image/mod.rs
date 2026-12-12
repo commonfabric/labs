@@ -15,6 +15,7 @@ mod sqlite;
 mod tests;
 
 use std::{
+    cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
@@ -31,7 +32,7 @@ pub use relation::RelationImage;
 pub use snapshots::{ImageReader, SnapshotAdmission, SnapshotGuard};
 pub use storage::{Allocation, MemoryAccounting};
 
-use storage::Map;
+use storage::{Charge, Map, arc_bytes};
 
 /// The number of row slots in each column chunk.
 pub const CHUNK_ROWS: usize = 256;
@@ -49,6 +50,105 @@ pub struct Positions {
     pub generation: u64,
     pub batch: u64,
     pub space_position: u64,
+    pub partitions: PartitionPositions,
+}
+
+/// A persistent map of user partition positions.
+#[derive(Clone, Default)]
+pub struct PartitionPositions {
+    entries: Map<u32, u64>,
+    arena: Option<MemoryAccounting>,
+}
+
+impl PartitionPositions {
+    /// Returns a user partition's position.
+    pub fn get(&self, id: &u32) -> Option<&u64> {
+        self.entries.get(id)
+    }
+
+    /// Visits user partition positions in partition order.
+    pub fn iter(&self) -> impl Iterator<Item = (&u32, &u64)> {
+        self.entries.iter()
+    }
+
+    /// Sets a user partition's position, sharing untouched paths with clones.
+    pub fn insert(&mut self, id: u32, position: u64) {
+        if self.get(&id) != Some(&position) {
+            self.entries.insert(
+                self.arena.get_or_insert_with(MemoryAccounting::default),
+                id,
+                position,
+            );
+        }
+    }
+
+    fn in_arena(&self, arena: &MemoryAccounting) -> Self {
+        if self
+            .arena
+            .as_ref()
+            .is_some_and(|previous| previous.same_space(arena))
+        {
+            return self.clone();
+        }
+        let mut result = Self {
+            entries: Map::default(),
+            arena: Some(arena.clone()),
+        };
+        for (&id, &position) in self.iter() {
+            result.insert(id, position);
+        }
+        result
+    }
+}
+
+impl FromIterator<(u32, u64)> for PartitionPositions {
+    fn from_iter<T: IntoIterator<Item = (u32, u64)>>(iter: T) -> Self {
+        let mut positions = Self::default();
+        for (id, position) in iter {
+            positions.insert(id, position);
+        }
+        positions
+    }
+}
+
+impl fmt::Debug for PartitionPositions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_map().entries(self.iter()).finish()
+    }
+}
+
+impl PartialEq for PartitionPositions {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.shares_root(&other.entries) || self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for PartitionPositions {}
+
+impl Ord for PartitionPositions {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.entries.shares_root(&other.entries) {
+            Ordering::Equal
+        } else {
+            self.iter().cmp(other.iter())
+        }
+    }
+}
+
+impl PartialOrd for PartitionPositions {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The position of a batch and the resulting positions of its touched user partitions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PositionDelta {
+    pub generation: u64,
+    pub batch: u64,
+    pub space_position: u64,
+
+    /// User partition positions supplied by the batch. Omitted positions carry forward.
     pub partitions: BTreeMap<u32, u64>,
 }
 
@@ -59,25 +159,30 @@ impl Positions {
         (self.generation, self.batch)
     }
 
-    fn check_successor(&self, next: &Self) -> Result<()> {
+    fn advance(&self, next: &PositionDelta) -> Result<Self> {
         let valid_advance =
             |before: u64, after| after == before || Some(after) == before.checked_add(1);
         if self.generation != next.generation
             || self.batch.checked_add(1) != Some(next.batch)
             || !valid_advance(self.space_position, next.space_position)
-            || self
-                .partitions
-                .keys()
-                .any(|id| !next.partitions.contains_key(id))
-            || next.partitions.iter().any(|(id, &position)| {
-                !valid_advance(self.partitions.get(id).copied().unwrap_or(0), position)
-            })
         {
             return Err(Error::Format(
                 "Positions do not describe the next batch in this generation",
             ));
         }
-        Ok(())
+        let mut partitions = self.partitions.clone();
+        for (&id, &position) in &next.partitions {
+            if id == 0 || !valid_advance(self.partitions.get(&id).copied().unwrap_or(0), position) {
+                return Err(Error::Format("Invalid user partition position"));
+            }
+            partitions.insert(id, position);
+        }
+        Ok(Self {
+            generation: next.generation,
+            batch: next.batch,
+            space_position: next.space_position,
+            partitions,
+        })
     }
 }
 
@@ -180,7 +285,7 @@ impl RowChange {
 /// The row changes and resulting positions of one sequenced or committed batch.
 #[derive(Clone, Debug)]
 pub struct DeltaBatch {
-    pub positions: Positions,
+    pub positions: PositionDelta,
     pub changes: Vec<RowChange>,
 }
 
@@ -217,7 +322,8 @@ type Dependents = Map<(RelationKey, Option<(RelationKey, u32)>), ()>;
 /// One immutable state of the space's loaded relations.
 #[derive(Clone)]
 pub struct Root {
-    positions: Arc<Positions>,
+    positions: Arc<Allocation<Positions>>,
+    _charge: Charge,
     relations: Relations,
     dependents: Dependents,
 }
@@ -267,31 +373,24 @@ impl Root {
         Arc::make_mut(self.relations.get_mut(&key).expect("Loaded relation"))
     }
 
-    fn apply(&mut self, batch: DeltaBatch) -> Result<()> {
-        self.positions.check_successor(&batch.positions)?;
+    fn apply(&mut self, arena: &MemoryAccounting, batch: DeltaBatch) -> Result<Box<[RelationKey]>> {
+        let positions = self.positions.advance(&batch.positions)?;
         let mut groups = BTreeMap::<_, Vec<_>>::new();
-        for change in batch.changes {
-            groups.entry(change.relation()).or_default().push(change);
-        }
-        let mut targets = BTreeSet::new();
         let mut sources = BTreeSet::new();
-        for (key, changes) in groups {
-            if self.relations.get(&key).is_none() {
-                continue;
-            }
-            let relation = self.relation_mut(key);
-            relation.fork_orders();
-            for change in changes {
-                let id = change.id();
-                let before = relation.lookup_slot(&id);
-                relation.apply(&change)?;
-                if relation.lookup_slot(&id) != before {
-                    targets.insert((key, id));
-                }
+        for change in batch.changes {
+            let key = change.relation();
+            if self.relations.get(&key).is_some() {
                 if matches!(change, RowChange::Upsert { .. }) {
-                    sources.insert((key, id));
+                    sources.insert((key, change.id()));
                 }
+                groups.entry(key).or_default().push(change);
             }
+        }
+        let changed = groups.keys().copied().collect();
+        for (key, changes) in groups {
+            let before = self.relations.get(&key).expect("Loaded relation").clone();
+            self.relation_mut(key)
+                .apply_changes(&before, changes.iter())?;
         }
         for (key, id) in sources {
             let relation = self.relations.get(&key).expect("Loaded source");
@@ -302,11 +401,8 @@ impl Root {
                 }
             }
         }
-        for (key, id) in targets {
-            self.rebind_target(key, Some(id));
-        }
-        self.positions = Arc::new(batch.positions);
-        Ok(())
+        self.positions = arena.allocate(positions, 0);
+        Ok(changed)
     }
 
     fn bind_reference(&mut self, source: RelationKey, field: u32, slot: Slot) {
@@ -327,7 +423,7 @@ impl Root {
         }
     }
 
-    fn rebind_target(&mut self, target: RelationKey, id: Option<RowId>) {
+    fn rebind_target(&mut self, target: RelationKey) {
         let fields: Vec<_> = self
             .dependents
             .range_from(&(target, None))
@@ -335,11 +431,11 @@ impl Root {
             .map(|((_, source), ())| source.expect("Registered reference column"))
             .collect();
         for (source, field) in fields {
-            self.rebind_column(source, field, id);
+            self.rebind_column(source, field);
         }
     }
 
-    fn rebind_column(&mut self, source: RelationKey, field: u32, id: Option<RowId>) {
+    fn rebind_column(&mut self, source: RelationKey, field: u32) {
         let column = self
             .relations
             .get(&source)
@@ -347,11 +443,10 @@ impl Root {
             .expect("Declared reference column");
         let target = self.relations.get(&column.target);
         let lookup = |id| target.and_then(|image| image.lookup_slot(&id));
-        let known_slot = id.map(lookup);
         let edits: Vec<_> = column
-            .pointing_to(id)
+            .references()
             .filter_map(|(id, slot)| {
-                let resolved = known_slot.unwrap_or_else(|| lookup(id));
+                let resolved = lookup(id);
                 (column.get(slot).expect("Live reference").slot != resolved)
                     .then_some((slot, resolved))
             })
@@ -376,10 +471,10 @@ impl Root {
         self.relations.insert(&arena, key, loaded);
         for (field, target) in fields {
             if target != key {
-                self.rebind_column(key, field, None);
+                self.rebind_column(key, field);
             }
         }
-        self.rebind_target(key, None);
+        self.rebind_target(key);
     }
 
     fn remove_relations(&mut self, removed: &[RelationKey]) {
@@ -390,9 +485,6 @@ impl Root {
             }
             self.relations.remove(&key);
         }
-        for &key in removed {
-            self.rebind_target(key, None);
-        }
     }
 }
 
@@ -400,21 +492,29 @@ impl Root {
 pub struct MemoryImage {
     reader: ImageReader,
     sequenced: Arc<Root>,
+    staged_relations: Option<Arc<Allocation<Box<[RelationKey]>>>>,
     arena: MemoryAccounting,
 }
 
 impl MemoryImage {
     /// Creates an image with no loaded relations at the space's durable position.
     pub fn new(positions: Positions) -> Self {
+        let arena = MemoryAccounting::default();
+        let positions = Positions {
+            partitions: positions.partitions.in_arena(&arena),
+            ..positions
+        };
         let root = Arc::new(Root {
-            positions: Arc::new(positions),
+            positions: arena.allocate(positions, 0),
+            _charge: Charge::new(&arena, arc_bytes::<Root>()),
             relations: Map::default(),
             dependents: Map::default(),
         });
         Self {
-            reader: ImageReader::new(root.clone()),
+            reader: ImageReader::new(&arena, root.clone()),
             sequenced: root,
-            arena: MemoryAccounting::default(),
+            staged_relations: None,
+            arena,
         }
     }
 
@@ -447,7 +547,11 @@ impl MemoryImage {
     pub fn sequence(&mut self, batch: DeltaBatch) -> Result<()> {
         self.require_durable()?;
         let mut next = (*self.sequenced).clone();
-        next.apply(batch)?;
+        let changed = next.apply(&self.arena, batch)?;
+        if !changed.is_empty() {
+            let buffers = size_of_val(&*changed);
+            self.staged_relations = Some(self.arena.allocate(changed, buffers));
+        }
         self.sequenced = Arc::new(next);
         Ok(())
     }
@@ -455,10 +559,20 @@ impl MemoryImage {
     /// Publishes the sequenced root after the matching store batch is durable.
     pub fn publish_durable(&mut self) {
         self.reader.publish(self.sequenced.clone());
+        if let Some(changed) = self.staged_relations.take() {
+            for key in changed.iter() {
+                self.sequenced
+                    .relations
+                    .get(key)
+                    .expect("Staged relation")
+                    .inherit_orders();
+            }
+        }
     }
 
     /// Discards the unpublished root of a failed batch.
     pub fn abort_sequenced(&mut self) {
+        self.staged_relations = None;
         self.sequenced = self.reader.durable();
     }
 
@@ -467,8 +581,8 @@ impl MemoryImage {
         self.arena.advance_tick(tick);
     }
 
-    /// Installs an off-sequencer load after applying every intervening
-    /// durable batch. The supplied base positions name the loader's snapshot.
+    /// Installs materialized rows at their known base position, applying any
+    /// intervening durable batches before publication.
     pub fn install_relation(
         &mut self,
         mut loaded: Arc<RelationImage>,
@@ -484,29 +598,26 @@ impl MemoryImage {
                 "Relation was loaded in another space's arena",
             ));
         }
-        let mut positions = base;
+        let mut positions = base.clone();
         for batch in catch_up {
-            positions.check_successor(&batch.positions)?;
-            positions = &batch.positions;
+            positions = positions.advance(&batch.positions)?;
         }
-        if positions != self.sequenced.positions() {
+        if &positions != self.sequenced.positions() {
             return Err(Error::Format(
                 "Relation load does not reach the durable position",
             ));
         }
         if !catch_up.is_empty() {
-            let loaded = Arc::make_mut(&mut loaded);
-            loaded.fork_orders();
-            let key = loaded.key;
-            for batch in catch_up {
-                for change in batch
-                    .changes
+            let before = loaded.clone();
+            let key = before.key;
+            Arc::make_mut(&mut loaded).apply_changes(
+                &before,
+                catch_up
                     .iter()
-                    .filter(|change| change.relation() == key)
-                {
-                    loaded.apply(change)?;
-                }
-            }
+                    .flat_map(|batch| &batch.changes)
+                    .filter(|change| change.relation() == key),
+            )?;
+            loaded.inherit_orders();
         }
         let mut next = (*self.sequenced).clone();
         next.insert_relation(loaded);

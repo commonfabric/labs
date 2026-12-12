@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use commonfabric_core_ir::plan::{LineageId, RelationId};
 use commonfabric_core_store::{
     image::{
-        DeltaBatch, Error, FieldKind, MemoryImage, OrderColumn, OrderKey, Positions,
+        DeltaBatch, Error, FieldKind, MemoryImage, OrderColumn, OrderKey, PositionDelta, Positions,
         ReferenceLabels, RelationColumnSpec, Root, Row, RowChange, Slot, Window,
     },
     schema::{Index, RelationKey, Value, key::Kind},
@@ -50,13 +50,18 @@ fn positions(batch: u64) -> Positions {
         generation: 4,
         batch,
         space_position: batch,
-        partitions: BTreeMap::new(),
+        partitions: Default::default(),
     }
 }
 
 fn batch(batch: u64, changes: impl IntoIterator<Item = RowChange>) -> DeltaBatch {
     DeltaBatch {
-        positions: positions(batch),
+        positions: PositionDelta {
+            generation: 4,
+            batch,
+            space_position: batch,
+            partitions: BTreeMap::new(),
+        },
         changes: changes.into_iter().collect(),
     }
 }
@@ -133,6 +138,52 @@ fn store_34_shares_seven_of_eight_chunks_after_one_row_update() {
     );
     assert_eq!(row(&old, RELATION, 300), Some(score_row(300, 300)));
     assert_eq!(row(&new, RELATION, 300), Some(score_row(300, -5)));
+}
+
+#[test]
+fn store_34_shares_unchanged_number_chunks_and_preserves_signed_zero() {
+    let mut spec = score_spec();
+    spec.fields.insert(REF, FieldKind::Value(Kind::Number));
+    let mut first = score_row(0, 1);
+    first.fields.insert(REF, Value::number(0.0));
+    let mut second = score_row(1, 2);
+    second.fields.insert(REF, Value::number(-0.0));
+
+    let mut image = MemoryImage::new(positions(0));
+    install(&mut image, RELATION, &spec, [first.clone(), second.clone()]);
+    let reader = image.reader();
+    let old = reader.durable();
+    first.fields.insert(SCORE, Value::Int(5));
+    second.fields.insert(SCORE, Value::Int(6));
+    commit(
+        &mut image,
+        batch(
+            1,
+            [upsert(RELATION, first.clone()), upsert(RELATION, second)],
+        ),
+    );
+    let current = reader.durable();
+    let number_chunk = |root: &Root| {
+        root.relation(RELATION)
+            .unwrap()
+            .fixed_chunk_for_testing_only(REF, 0)
+            .unwrap()
+            .clone()
+    };
+    assert!(Arc::ptr_eq(&number_chunk(&old), &number_chunk(&current)));
+
+    first.fields.insert(REF, Value::number(-0.0));
+    commit(&mut image, batch(2, [upsert(RELATION, first)]));
+    let next = reader.durable();
+    assert!(!Arc::ptr_eq(&number_chunk(&current), &number_chunk(&next)));
+    assert_eq!(
+        row(&current, RELATION, 0).unwrap().fields[&REF],
+        Value::Number(0.0_f64.to_bits())
+    );
+    assert_eq!(
+        row(&next, RELATION, 0).unwrap().fields[&REF],
+        Value::Number((-0.0_f64).to_bits())
+    );
 }
 
 #[test]
@@ -255,7 +306,7 @@ fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
             .relation(RELATION)
             .unwrap()
             .cached_ref_slot(slot, REF),
-        None
+        Some(first)
     );
     assert_eq!(deleted.follow_ref(RELATION, slot, REF), None);
     assert_eq!(old.follow_ref(RELATION, slot, REF), Some((TARGET, first)));
@@ -269,7 +320,7 @@ fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
     image.advance_tick(5);
     assert_eq!(
         new.relation(RELATION).unwrap().cached_ref_slot(slot, REF),
-        Some(second)
+        Some(first)
     );
     assert_eq!(image.drop_unused_relations(5, 5).unwrap(), [TARGET]);
     let evicted = reader.durable();
@@ -278,7 +329,7 @@ fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
             .relation(RELATION)
             .unwrap()
             .cached_ref_slot(slot, REF),
-        None
+        Some(first)
     );
     assert_eq!(evicted.follow_ref(RELATION, slot, REF), None);
     assert_eq!(new.follow_ref(RELATION, slot, REF), Some((TARGET, second)));
@@ -311,6 +362,50 @@ fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
         reloaded.follow_ref(RELATION, slot, REF),
         Some((TARGET, Slot(1)))
     );
+}
+
+#[test]
+fn store_34_target_delete_and_reinsert_leave_one_hundred_thousand_references_shared() {
+    let mut image = MemoryImage::new(positions(0));
+    install(&mut image, TARGET, &score_spec(), [score_row(0, 7)]);
+    let spec = RelationColumnSpec {
+        fields: BTreeMap::from([(REF, FieldKind::Ref(TARGET))]),
+        ..RelationColumnSpec::default()
+    };
+    install(
+        &mut image,
+        RELATION,
+        &spec,
+        (0..100_000).map(|number| Row {
+            id: id(number),
+            fields: BTreeMap::from([(REF, Value::Ref(id(0)))]),
+            ..Row::default()
+        }),
+    );
+    let reader = image.reader();
+    let initial = reader.durable();
+    let source = initial.relation(RELATION).unwrap();
+    let bytes = image.total_bytes();
+    commit(&mut image, batch(1, [delete(TARGET, 0)]));
+    let deleted = reader.durable();
+    commit(&mut image, batch(2, [upsert(TARGET, score_row(0, 9))]));
+    let reinserted = reader.durable();
+    assert!(std::ptr::eq(source, deleted.relation(RELATION).unwrap()));
+    assert!(std::ptr::eq(source, reinserted.relation(RELATION).unwrap()));
+    assert!(image.total_bytes() - bytes < 64 * 1024);
+    for number in [0, 50_000, 99_999] {
+        let slot = source.slot(&id(number)).unwrap();
+        assert_eq!(source.cached_ref_slot(slot, REF), Some(Slot(0)));
+        assert_eq!(
+            initial.follow_ref(RELATION, slot, REF),
+            Some((TARGET, Slot(0)))
+        );
+        assert_eq!(deleted.follow_ref(RELATION, slot, REF), None);
+        assert_eq!(
+            reinserted.follow_ref(RELATION, slot, REF),
+            Some((TARGET, Slot(1)))
+        );
+    }
 }
 
 #[test]
@@ -351,6 +446,7 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
         }],
     );
     let mut image = MemoryImage::new(positions(0));
+    let baseline = image.total_bytes();
     install(
         &mut image,
         RELATION,
@@ -368,15 +464,9 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
     let old = reader.durable();
     let loaded = old.relation(RELATION).unwrap();
     assert!(loaded.ordered_index(ORDERED).is_none());
-    assert_eq!(window(&old, false, &[], 10), [id(1), id(2), id(3)]);
-    assert_eq!(window(&old, true, &[None], 10), [id(3)]);
-    assert!(loaded.ordered_index(ORDERED).is_some());
-    let before = image.total_bytes();
-    assert_eq!(image.relation_bytes(RELATION), before);
 
-    commit(
-        &mut image,
-        batch(
+    image
+        .sequence(batch(
             1,
             [
                 upsert(RELATION, ordered_row(2, Some(7), CLASS)),
@@ -385,8 +475,13 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
                 upsert(RELATION, ordered_row(0, Some(6), CLASS)),
                 upsert(RELATION, ordered_row(2_005, None, CLASS)),
             ],
-        ),
-    );
+        ))
+        .unwrap();
+    assert_eq!(window(&old, false, &[], 10), [id(1), id(2), id(3)]);
+    assert_eq!(window(&old, true, &[None], 10), [id(3)]);
+    assert!(loaded.ordered_index(ORDERED).is_some());
+    let before = baseline + image.relation_bytes(RELATION);
+    image.publish_durable();
     let new = reader.durable();
     assert!(
         new.relation(RELATION)
@@ -420,7 +515,8 @@ fn store_46_and_47_stage_abort_and_retain_exact_positions() {
         ],
     );
     update.positions.partitions.insert(12, 15);
-    let staged_positions = update.positions.clone();
+    let mut staged_positions = positions(1);
+    staged_positions.partitions.insert(12, 15);
     let initial_guard = reader.pin_durable();
     image.sequence(update.clone()).unwrap();
     assert_eq!(row(image.sequenced(), RELATION, 0), Some(score_row(0, 8)));
@@ -456,9 +552,8 @@ fn store_46_and_47_stage_abort_and_retain_exact_positions() {
 
     let admission = reader.admit_snapshot();
     commit(&mut image, update);
-    let mut next = batch(2, []);
-    next.positions.partitions.insert(12, 15);
-    commit(&mut image, next);
+    commit(&mut image, batch(2, []));
+    assert_eq!(reader.durable().positions().partitions.get(&12), Some(&15));
     let previous = admission.retain_for_snapshot(&staged_positions).unwrap();
     drop(admission);
     assert_eq!(previous.positions(), &staged_positions);
@@ -477,6 +572,68 @@ fn store_46_and_47_stage_abort_and_retain_exact_positions() {
     assert!(reader.retain_for_snapshot(&initial).is_none());
     drop(previous);
     assert!(reader.retain_for_snapshot(&staged_positions).is_none());
+}
+
+#[test]
+fn store_40_and_47_pin_the_current_root_at_an_unchanged_position() {
+    let mut image = MemoryImage::new(positions(0));
+    let reader = image.reader();
+    let baseline = image.total_bytes();
+    let before_load = reader.pin_durable();
+    install(&mut image, RELATION, &score_spec(), [score_row(0, 7)]);
+    let loaded = reader.retain_for_snapshot(&positions(0)).unwrap();
+    assert!(before_load.relation(RELATION).is_none());
+    assert_eq!(row(&loaded, RELATION, 0), Some(score_row(0, 7)));
+
+    assert_eq!(image.drop_unused_relations(5, 5).unwrap(), [RELATION]);
+    let after_eviction = reader.pin_durable();
+    let matched = reader.retain_for_snapshot(&positions(0)).unwrap();
+    assert!(after_eviction.relation(RELATION).is_none());
+    assert!(matched.relation(RELATION).is_none());
+    assert_eq!(row(&loaded, RELATION, 0), Some(score_row(0, 7)));
+    drop((before_load, loaded));
+    let one_entry = image.total_bytes();
+    assert!(one_entry > baseline);
+    drop(after_eviction);
+    assert_eq!(image.total_bytes(), one_entry);
+    drop(matched);
+    assert_eq!(image.total_bytes(), baseline);
+}
+
+#[test]
+fn store_41_and_42_account_for_positions_and_snapshot_registrations_without_relations() {
+    let mut initial = positions(0);
+    initial.partitions = (1..=10_000).map(|id| (id, 24)).collect();
+    let mut image = MemoryImage::new(initial);
+    let reader = image.reader();
+    let baseline = image.total_bytes();
+    assert_eq!(image.relation_bytes(RELATION), 0);
+    assert!(baseline > 10_000 * std::mem::size_of::<u64>());
+
+    let admission = reader.admit_snapshot();
+    assert!(image.total_bytes() > baseline);
+    let old = reader.pin_durable();
+    let pinned = image.total_bytes();
+    let mut delta = batch(1, []);
+    delta.positions.partitions.insert(5_000, 26);
+    assert!(image.sequence(delta.clone()).is_err());
+    assert_eq!(image.total_bytes(), pinned);
+    delta.positions.partitions.insert(5_000, 25);
+    commit(&mut image, delta);
+    let retained = image.total_bytes();
+    assert!(retained > pinned);
+    assert!(retained - baseline < 8 * 1024);
+    assert_eq!(reader.durable().positions().partitions.get(&1), Some(&24));
+    assert_eq!(
+        reader.durable().positions().partitions.get(&5_000),
+        Some(&25)
+    );
+    assert_eq!(old.positions().partitions.get(&5_000), Some(&24));
+    drop(admission);
+    assert!(image.total_bytes() < retained);
+    assert!(image.total_bytes() > baseline);
+    drop(old);
+    assert_eq!(image.total_bytes(), baseline);
 }
 
 #[test]
@@ -502,7 +659,7 @@ fn t_store_18_accounts_for_buffers_until_the_last_root_drops() {
     let old = reader.durable();
     let loaded_bytes = arena.total_bytes();
     assert!(loaded_bytes >= 2_000 * 1_024);
-    assert_eq!(loaded_bytes, image.relation_bytes(RELATION));
+    assert_eq!(loaded_bytes - baseline, image.relation_bytes(RELATION));
 
     let loaded = old.relation(RELATION).unwrap();
     image.advance_tick(3);
@@ -511,7 +668,7 @@ fn t_store_18_accounts_for_buffers_until_the_last_root_drops() {
     assert_eq!(image.drop_unused_relations(8, 5).unwrap(), [RELATION]);
     assert!(reader.durable().relation(RELATION).is_none());
     assert_eq!(image.relation_bytes(RELATION), 0);
-    assert_eq!(arena.total_bytes(), loaded_bytes);
+    assert!(arena.total_bytes() > loaded_bytes);
 
     drop(old);
     assert_eq!(arena.total_bytes(), baseline);
@@ -620,7 +777,7 @@ fn t_store_10_concurrent_readers_see_only_complete_durable_batches() {
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod server {
-    use std::{sync::mpsc, thread};
+    use std::{path::Path, sync::mpsc, thread};
 
     use commonfabric_core_ir::plan::{
         Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef,
@@ -760,10 +917,34 @@ mod server {
         }
     }
 
+    fn persist_fixture_positions(path: &Path, head: &Positions, partitions: &[(u32, u64)]) {
+        let mut metadata = rusqlite::Connection::open(path).unwrap();
+        let tx = metadata.transaction().unwrap();
+        for (key, value) in [
+            ("generation", head.generation),
+            ("batch", head.batch),
+            ("space_position", head.space_position),
+        ] {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                rusqlite::params![key, value.to_le_bytes()],
+            )
+            .unwrap();
+        }
+        for &(part, position) in partitions {
+            tx.execute(
+                "INSERT INTO partitions VALUES (?, ?, ?) ON CONFLICT(part) DO UPDATE SET position = excluded.position",
+                rusqlite::params![part, id(part), position],
+            ).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
     #[test]
     fn store_38_loads_one_sqlite_snapshot_and_applies_intervening_durable_deltas() {
         let directory = tempfile::tempdir().unwrap();
-        let mut store = Store::open(directory.path().join("space.sqlite")).unwrap();
+        let path = directory.path().join("space.sqlite");
+        let mut store = Store::open(&path).unwrap();
         store.install_plan(&plan()).unwrap();
         let initial = [sql_row(1, 9.0, 0), sql_row(2, -0.0, 0), sql_row(3, 4.0, 0)];
         store
@@ -776,12 +957,16 @@ mod server {
             .unwrap();
 
         let spec = spec();
-        let mut image = MemoryImage::new(positions(0));
+        let mut base = positions(0);
+        base.partitions.insert(12, 70);
+        base.partitions.insert(99, 90);
+        persist_fixture_positions(&path, &base, &[(12, 70), (99, 90)]);
+        let mut image = MemoryImage::new(base.clone());
         let arena = image.accounting();
         let mut sqlite = store.reader().unwrap();
         let changed = sql_row(1, 0.0, 1);
         let inserted = sql_row(4, 18.0, 1);
-        let intervening = batch(
+        let mut intervening = batch(
             1,
             [
                 upsert(RELATION, changed.clone().into()),
@@ -789,6 +974,11 @@ mod server {
                 upsert(RELATION, inserted.clone().into()),
             ],
         );
+
+        intervening.positions.partitions.insert(12, 71);
+        let mut head = positions(1);
+        head.partitions.insert(12, 71);
+        head.partitions.insert(99, 90);
 
         let loaded = thread::scope(|scope| {
             let (opened, wait_opened) = mpsc::channel();
@@ -813,11 +1003,13 @@ mod server {
                     writer.upsert(RELATION, &inserted)
                 })
                 .unwrap();
+            persist_fixture_positions(&path, &head, &[(12, 71)]);
             image.publish_durable();
             committed.send(()).unwrap();
             loader.join().unwrap()
         });
-        let (loaded, work) = loaded;
+        let ((observed, loaded), work) = loaded;
+        assert_eq!(observed, base);
         assert_eq!(work.rows_decoded, initial.len() as u64);
         assert_eq!(
             loaded
@@ -830,16 +1022,23 @@ mod server {
         assert!(reader.durable().relation(RELATION).is_none());
         assert!(
             image
-                .install_relation(loaded.clone(), &positions(0), &[])
+                .install_loaded_relation((observed.clone(), loaded.clone()), &[])
+                .is_err()
+        );
+        let mut wrong_delta = intervening.clone();
+        wrong_delta.positions.partitions.clear();
+        assert!(
+            image
+                .install_loaded_relation((observed.clone(), loaded.clone()), &[wrong_delta])
                 .is_err()
         );
         image
-            .install_relation(loaded, &positions(0), &[intervening])
+            .install_loaded_relation((observed, loaded), &[intervening])
             .unwrap();
 
         let mut sqlite = store.reader().unwrap();
         let root = reader.durable();
-        assert_eq!(root.positions(), &positions(1));
+        assert_eq!(root.positions(), &head);
         let relation = root.relation(RELATION).unwrap();
         sqlite
             .read(|snapshot| {
@@ -907,22 +1106,37 @@ mod server {
             (0, 0, 0)
         );
 
+        let unrelated = sql_row(2, 11.0, 2);
+        store
+            .write(|writer| writer.upsert(RELATION, &unrelated))
+            .unwrap();
+        let mut delta = batch(2, [upsert(RELATION, unrelated.into())]);
+        delta.positions.partitions.insert(12, 72);
+        let mut basis = positions(2);
+        basis.partitions.insert(12, 72);
+        basis.partitions.insert(99, 90);
+        persist_fixture_positions(&path, &basis, &[(12, 72)]);
+        commit(&mut image, delta);
+
         let admission = reader.admit_snapshot();
         sqlite
             .read(|snapshot| {
                 let visible = snapshot.get(RELATION, &id(1))?.unwrap();
-                // In this fixture every batch writes just the space partition,
-                // so the persisted row version also identifies the snapshot batch.
-                let basis = positions(u64::try_from(visible.version).unwrap());
-                let replacement = sql_row(1, 20.0, 2);
+                assert_eq!(visible.version, 1);
+                let replacement = sql_row(1, 20.0, 3);
+                let mut next = positions(3);
+                next.partitions = basis.partitions.clone();
                 image
-                    .sequence(batch(2, [upsert(RELATION, replacement.clone().into())]))
+                    .sequence(batch(3, [upsert(RELATION, replacement.clone().into())]))
                     .unwrap();
                 store.write(|writer| writer.upsert(RELATION, &replacement))?;
-                assert!(reader.retain_for_snapshot(&positions(2)).is_none());
+                persist_fixture_positions(&path, &next, &[]);
+                assert!(reader.retain_for_snapshot(&next).is_none());
                 image.publish_durable();
 
-                let matched = admission.retain_for_snapshot(&basis).unwrap();
+                let observed = snapshot.image_positions()?;
+                assert_eq!(observed, basis);
+                let matched = admission.retain_for_snapshot(&observed).unwrap();
                 assert_eq!(matched.positions(), &basis);
                 assert_eq!(row(&matched, RELATION, 1), Some(visible.into()));
                 assert_eq!(

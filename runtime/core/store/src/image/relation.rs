@@ -1,9 +1,10 @@
 //! Stores the columns, slot identities, and ordered indexes of one relation.
 
 use std::{
+    collections::BTreeSet,
     mem::size_of_val,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
@@ -84,17 +85,100 @@ impl Layout {
 #[derive(Clone)]
 struct IndexState {
     visibility: Sparse<LabelClassId>,
-    order: Arc<Allocation<OnceLock<OrderedIndex>>>,
+    order: Arc<Allocation<OrderState>>,
 }
 
-impl IndexState {
-    fn fork_order(&mut self, arena: &MemoryAccounting) {
-        let order = self
-            .order
-            .get()
-            .cloned()
-            .map_or_else(OnceLock::new, OnceLock::from);
-        self.order = arena.allocate(order, 0);
+type IndexKeys = [Vec<u8>; 2];
+type IndexEdit = (Slot, Option<IndexKeys>, Option<IndexKeys>);
+
+/// Holds the predecessor's cache and the edits needed to reuse it.
+struct OrderPatch {
+    base: Arc<Allocation<OnceLock<OrderedIndex>>>,
+    edits: Box<[IndexEdit]>,
+}
+
+impl OrderPatch {
+    fn buffers(&self) -> usize {
+        size_of_val(&*self.edits)
+            + self
+                .edits
+                .iter()
+                .flat_map(|(_, before, after)| {
+                    before.iter().chain(after).flatten().map(Vec::capacity)
+                })
+                .sum::<usize>()
+    }
+
+    fn apply(&self, arena: &MemoryAccounting, base: &OrderedIndex) -> OrderedIndex {
+        let mut order = base.clone();
+        for (slot, before, after) in &self.edits {
+            order.replace(arena, *slot, before.clone(), after.clone());
+        }
+        order
+    }
+}
+
+/// Coordinates lazy construction among readers independently of publication.
+struct OrderState {
+    index: Arc<Allocation<OnceLock<OrderedIndex>>>,
+    patch: Mutex<Option<Arc<Allocation<OrderPatch>>>>,
+}
+
+impl OrderState {
+    fn new(arena: &MemoryAccounting, patch: Option<OrderPatch>) -> Arc<Allocation<Self>> {
+        let patch = patch.map(|patch| {
+            let buffers = patch.buffers();
+            arena.allocate(patch, buffers)
+        });
+        arena.allocate(
+            Self {
+                index: arena.allocate(OnceLock::new(), 0),
+                patch: Mutex::new(patch),
+            },
+            0,
+        )
+    }
+
+    fn get_or_build(
+        &self,
+        arena: &MemoryAccounting,
+        build: impl FnOnce() -> OrderedIndex,
+    ) -> &OrderedIndex {
+        if let Some(index) = self.index.get() {
+            return index;
+        }
+        let mut patch = self.patch.lock().expect("Ordered index state is available");
+        self.index.get_or_init(|| {
+            patch
+                .take()
+                .and_then(|patch| patch.base.get().map(|base| patch.apply(arena, base)))
+                .unwrap_or_else(build)
+        })
+    }
+
+    fn inherit(&self, arena: &MemoryAccounting) {
+        // A window inside this lock owns construction and can use the same patch.
+        if self.index.get().is_none()
+            && let Ok(mut pending) = self.patch.try_lock()
+            && let Some(patch) = pending.as_ref()
+            && let Some(base) = patch.base.get()
+        {
+            self.index.get_or_init(|| patch.apply(arena, base));
+            *pending = None;
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        let patch = self
+            .patch
+            .lock()
+            .expect("Ordered index state is available")
+            .clone();
+        self.index.bytes()
+            + self.index.get().map_or(0, OrderedIndex::bytes)
+            + patch.as_ref().map_or(0, |patch| {
+                patch.bytes() + patch.base.bytes() + patch.base.get().map_or(0, OrderedIndex::bytes)
+            })
     }
 }
 
@@ -136,7 +220,7 @@ impl RelationImage {
             .iter()
             .map(|_| IndexState {
                 visibility: Sparse::default(),
-                order: arena.allocate(OnceLock::new(), 0),
+                order: OrderState::new(arena, None),
             })
             .collect();
         let layout_bytes = layout.buffers();
@@ -226,7 +310,7 @@ impl RelationImage {
         self.fields.get(field)?.reference_labels.get(slot)
     }
 
-    /// Returns the cached target slot of a live row's reference.
+    /// Returns the slot hint on a live row's reference. Resolve it through the root.
     pub fn cached_ref_slot(&self, slot: Slot, field: u32) -> Option<Slot> {
         self.touch();
         self.header.live(slot).then_some(())?;
@@ -243,26 +327,23 @@ impl RelationImage {
             return Ok(Vec::new());
         }
         let state = &self.indexes[position];
-        if state.order.get().is_none() {
-            // Build outside the publication cell so concurrent readers can
-            // proceed independently and the sequencer only sees a complete index.
+        let order = state.order.get_or_build(&self.arena, || {
             let mut order = OrderedIndex::default();
             for slot in self.slots() {
                 let key = self.slot_keys(slot, layout, state);
                 order.replace(&self.arena, slot, None, Some(key));
             }
-            let _ = state.order.set(order);
-        }
-        Ok(state
-            .order
-            .get()
-            .expect("Published order")
-            .seek(&prefix, window.reverse, window.limit))
+            order
+        });
+        Ok(order.seek(&prefix, window.reverse, window.limit))
     }
 
     /// Returns the index if a window has initialized it.
     pub fn ordered_index(&self, index: Index) -> Option<&OrderedIndex> {
-        self.indexes[self.index_position(index).ok()?].order.get()
+        self.indexes[self.index_position(index).ok()?]
+            .order
+            .index
+            .get()
     }
 
     /// Bytes reachable from this relation version, counting shared data once.
@@ -278,9 +359,7 @@ impl RelationImage {
                 .indexes
                 .iter()
                 .map(|state| {
-                    state.visibility.bytes()
-                        + state.order.bytes()
-                        + state.order.get().map_or(0, OrderedIndex::bytes)
+                    state.visibility.bytes() + state.order.bytes() + OrderState::bytes(&state.order)
                 })
                 .sum::<usize>()
     }
@@ -340,20 +419,60 @@ impl RelationImage {
         column.resolve(&self.arena, source, target);
     }
 
-    /// Gives changed rows their own lazy index state for this version.
-    pub(super) fn fork_orders(&mut self) {
-        for state in Arc::make_mut(&mut self.indexes).iter_mut() {
-            state.fork_order(&self.arena);
+    /// Applies a relation's changes and prepares index edits from its prior version.
+    pub(super) fn apply_changes<'a>(
+        &mut self,
+        before: &Self,
+        changes: impl IntoIterator<Item = &'a RowChange>,
+    ) -> Result<()> {
+        let mut slots = BTreeSet::new();
+        for change in changes {
+            let id = change.id();
+            match change {
+                RowChange::Upsert { row, .. } => self.upsert(row)?,
+                RowChange::Delete { .. } => self.delete(&id),
+            }
+            if !self.indexes.is_empty() {
+                slots.extend(before.lookup_slot(&id));
+                slots.extend(self.lookup_slot(&id));
+            }
         }
+        if slots.is_empty() {
+            return Ok(());
+        }
+        for (position, layout) in self.layout.indexes.iter().enumerate() {
+            let previous = &before.indexes[position];
+            let current = &self.indexes[position];
+            let edits = slots
+                .iter()
+                .filter_map(|&slot| {
+                    let old = before
+                        .live_id(slot)
+                        .map(|_| before.slot_keys(slot, layout, previous));
+                    let new = self
+                        .live_id(slot)
+                        .map(|_| self.slot_keys(slot, layout, current));
+                    (old != new).then_some((slot, old, new))
+                })
+                .collect::<Box<[_]>>();
+            let state = &mut Arc::make_mut(&mut self.indexes)[position];
+            if !edits.is_empty() {
+                state.order = OrderState::new(
+                    &self.arena,
+                    Some(OrderPatch {
+                        base: previous.order.index.clone(),
+                        edits,
+                    }),
+                );
+            }
+        }
+        Ok(())
     }
 
-    pub(super) fn apply(&mut self, change: &RowChange) -> Result<()> {
-        match change {
-            RowChange::Upsert { row, .. } => self.upsert(row),
-            RowChange::Delete { id, .. } => {
-                self.delete(id);
-                Ok(())
-            }
+    /// Reuses indexes completed on the predecessor through the instant of publication.
+    pub(super) fn inherit_orders(&self) {
+        for state in self.indexes.iter() {
+            state.order.inherit(&self.arena);
         }
     }
 
@@ -375,7 +494,7 @@ impl RelationImage {
             self.by_id.insert(&self.arena, row.id, slot);
             (slot, false)
         };
-        self.update_indexes(slot, was_live, Some(row))?;
+        self.update_visibility(slot, Some(row));
         self.header.set(&self.arena, slot, row);
         for &(id, kind) in &self.layout.fields {
             let field = self
@@ -398,8 +517,7 @@ impl RelationImage {
         let Some(slot) = self.lookup_slot(id) else {
             return;
         };
-        self.update_indexes(slot, true, None)
-            .expect("Stored index keys are valid");
+        self.update_visibility(slot, None);
         for &(id, kind) in &self.layout.fields {
             if !matches!(
                 self.fields.get(id).expect("Declared field").value,
@@ -487,45 +605,44 @@ impl RelationImage {
         }
     }
 
-    fn update_indexes(&mut self, slot: Slot, was_live: bool, row: Option<&Row>) -> Result<()> {
-        for (position, layout) in self.layout.indexes.iter().enumerate() {
-            let prior = &self.indexes[position];
-            let change = if prior.order.get().is_some() {
-                let before = was_live.then(|| self.slot_keys(slot, layout, prior));
-                let after = row
-                    .map(|row| {
-                        let values = layout
-                            .columns
-                            .iter()
-                            .map(|column| {
-                                self.order_value(row, column.key.column, |field| {
-                                    row.fields.get(&field).cloned()
-                                })
-                            })
-                            .collect::<Vec<_>>();
-                        keys(
-                            row.visibility[&layout.index],
-                            &layout.columns,
-                            &values,
-                            row.id,
-                        )
-                    })
-                    .transpose()?;
-                Some((before, after))
-            } else {
-                None
-            };
-            let state = &mut Arc::make_mut(&mut self.indexes)[position];
-            if let Some((before, after)) = change {
-                let order = Arc::get_mut(&mut state.order)
-                    .expect("Edited rows own their index state")
-                    .get_mut()
-                    .expect("Previously built index");
-                order.replace(&self.arena, slot, before, after);
-            }
+    fn update_visibility(&mut self, slot: Slot, row: Option<&Row>) {
+        if self.layout.indexes.is_empty() {
+            return;
+        }
+        for (layout, state) in self
+            .layout
+            .indexes
+            .iter()
+            .zip(Arc::make_mut(&mut self.indexes).iter_mut())
+        {
             let class = row.map(|row| row.visibility[&layout.index]);
             state.visibility.set(&self.arena, slot, class);
         }
-        Ok(())
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn store_39_concurrent_readers_build_one_index() {
+    use std::{
+        sync::{Barrier, atomic::AtomicUsize},
+        thread,
+    };
+
+    let arena = MemoryAccounting::default();
+    let order = OrderState::new(&arena, None);
+    let builds = AtomicUsize::new(0);
+    let ready = Barrier::new(16);
+    thread::scope(|scope| {
+        for _ in 0..16 {
+            scope.spawn(|| {
+                ready.wait();
+                order.get_or_build(&arena, || {
+                    builds.fetch_add(1, Relaxed);
+                    OrderedIndex::default()
+                });
+            });
+        }
+    });
+    assert_eq!(builds.load(Relaxed), 1);
 }
