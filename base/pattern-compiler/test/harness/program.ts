@@ -25,14 +25,15 @@ import unicode from "../../../pattern-language/src/unicode-data.json" with {
   type: "json",
 };
 import cfc from "../../../static/assets/types/cfc.ts" with { type: "text" };
-// @ts-types="../fixtures/source-text.d.ts"
-import api from "../../../static/assets/types/commonfabric.d.ts" with {
-  type: "text",
-};
-// @ts-types="../fixtures/source-text.d.ts"
-import dom from "../../../static/assets/types/dom.d.ts" with { type: "text" };
-// @ts-types="../fixtures/source-text.d.ts"
-import es from "../../../static/assets/types/es2023.d.ts" with { type: "text" };
+const api = Deno.readTextFileSync(
+  new URL("../../../static/assets/types/commonfabric.d.ts", import.meta.url),
+);
+const dom = Deno.readTextFileSync(
+  new URL("../../../static/assets/types/dom.d.ts", import.meta.url),
+);
+const es = Deno.readTextFileSync(
+  new URL("../../../static/assets/types/es2023.d.ts", import.meta.url),
+);
 
 const jsx = `
   declare namespace JSX {
