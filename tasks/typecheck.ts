@@ -62,6 +62,7 @@ const DIRS = [
   "base/pattern-compiler",
   "base/pattern-contract",
   "base/pattern-language",
+  "base/ui-handles",
   "patterns/apps/annotation",
   "patterns/apps/annotation-manager",
   "patterns/apps/bookmarks",
