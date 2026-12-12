@@ -58,7 +58,8 @@ export async function checkBundle(survey: string) {
       }
     }
     expect(new Set(paths).size).toBe(3);
-    expect(config.plans).toEqual(paths);
+    expect(config.plans).toEqual([paths[0]]);
+    expect(config.libraries).toEqual(paths.slice(1));
     expect(config.bootstrap.inputs).toEqual(inputs);
     if (survey === "home") {
       expect(inputs.length).toBeGreaterThan(main.inputs.length);

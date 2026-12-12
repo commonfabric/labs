@@ -1,10 +1,19 @@
 {
-  "identities": [
+  "rows": [
     {
-      "selection": [3474901655, 603295149],
+      "relation": 3474901655,
+      "fields": {
+        "603295149": { "row": 540002363 }
+      },
+      "attest": [603295149]
+    },
+    {
       "relation": 540002363,
-      "principal": 393587729,
-      "display": 419965849
+      "each_principal": true,
+      "fields": {
+        "393587729": { "context": "principal" },
+        "419965849": { "context": "subject" }
+      }
     }
   ]
 }

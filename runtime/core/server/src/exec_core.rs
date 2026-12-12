@@ -66,6 +66,7 @@ use std::{
 pub struct Bootstrap {
     pub inputs: Vec<[u32; 3]>,
     pub rows: Vec<SeedRow>,
+    #[serde(deserialize_with = "u32_map")]
     pub members: BTreeMap<u32, MemberInput>,
 }
 
@@ -85,9 +86,25 @@ pub struct SeedRow {
     #[serde(default)]
     pub each_principal: bool,
     pub subject: Option<String>,
+    #[serde(deserialize_with = "u32_map")]
     pub fields: BTreeMap<u32, serde_json::Value>,
     #[serde(default)]
     pub attest: BTreeSet<u32>,
+}
+
+fn u32_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<u32, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    BTreeMap::<String, V>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(k, v)| {
+            k.parse::<u32>()
+                .map(|id| (id, v))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 struct Peer {

@@ -162,7 +162,8 @@ export async function build(
       {
         listen,
         space: lock.lineage,
-        plans: plans.map(({ file }) => resolve(output, file)),
+        plans: [resolve(output, plans[0].file)],
+        libraries: plans.slice(1).map(({ file }) => resolve(output, file)),
         database: resolve(output, "space.db"),
         static_dir: assets,
         bootstrap: { inputs, ...descriptor },
