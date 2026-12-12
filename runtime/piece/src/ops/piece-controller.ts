@@ -504,6 +504,20 @@ export const CALLER_SOURCE_REVISION_ID_FORM =
   "or a digit, and not 'none'";
 
 /**
+ * Helper for `checkPattern()` and `#updatePattern()`, which refuses a
+ * caller's revision id that is given and not in the form
+ * {@link isCallerSourceRevisionId} accepts, so a check refuses every id the
+ * update it previews would.
+ */
+function assertCallerSourceRevisionId(id: unknown): void {
+  if (id === undefined || isCallerSourceRevisionId(id)) return;
+  throw new Error(
+    debugStr`A source revision id is ${CALLER_SOURCE_REVISION_ID_FORM}, ` +
+      debugStr`not $quote,long${id}.`,
+  );
+}
+
+/**
  * Helper for `checkPattern()` and `#updatePattern()`: the pin refusal a call
  * pinned to a pattern or a revision meets over a piece running no pattern,
  * which carries no source state for a pin to describe, or `failure` itself
@@ -5740,6 +5754,7 @@ export class PieceController<T = unknown> {
       revisionId?: string;
     } = {},
   ): Promise<PatternCompatibilityReport> {
+    assertCallerSourceRevisionId(options.revisionId);
     await this.#loadResult();
     const previous = await this
       .#loadCurrentPatternOrPointer({ repairCache: false })
@@ -5945,15 +5960,7 @@ export class PieceController<T = unknown> {
       : normalizePieceSourceOrigin(this.#pieces.runtime, this.#cell, origin)
         .origin;
     const chosenRevisionId = options?.revisionId;
-    if (
-      chosenRevisionId !== undefined &&
-      !isCallerSourceRevisionId(chosenRevisionId)
-    ) {
-      throw new Error(
-        debugStr`A source revision id is ${CALLER_SOURCE_REVISION_ID_FORM}, ` +
-          debugStr`not $quote,long${chosenRevisionId}.`,
-      );
-    }
+    assertCallerSourceRevisionId(chosenRevisionId);
     const mutationVersion = ++this.#mutationVersion;
     let transition: PieceSourceTransition | undefined;
     let commit: PatternSetupCommitReceipt | undefined;

@@ -407,6 +407,8 @@ describe("setsrc revision pin", () => {
       expect(isCallerSourceRevisionId(id)).toBe(false);
       await expect(piece.setPattern(named("Q"), { revisionId: id }))
         .rejects.toThrow("A source revision id is");
+      await expect(piece.checkPattern(named("Q"), { revisionId: id }))
+        .rejects.toThrow("A source revision id is");
     }
     expect((await state(piece)).revisionId).toBe(before.revisionId);
     for (
