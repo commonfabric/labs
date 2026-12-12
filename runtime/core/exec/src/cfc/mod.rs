@@ -245,10 +245,10 @@ pub(crate) fn same_visibility(
             (Ok(left), Ok(right)) if left == right
         )
     };
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::Seen::new();
     fn walk(
         datum: &Datum,
-        seen: &mut std::collections::HashSet<*const Value>,
+        seen: &mut crate::Seen<*const Value>,
         compare: &mut impl FnMut(&TimedLabel) -> bool,
     ) -> bool {
         if !compare(&datum.label) {
@@ -261,7 +261,7 @@ pub(crate) fn same_visibility(
     }
     fn order(
         key: &crate::runtime::QueryOrder,
-        seen: &mut std::collections::HashSet<*const Value>,
+        seen: &mut crate::Seen<*const Value>,
         compare: &mut impl FnMut(&TimedLabel) -> bool,
     ) -> bool {
         use crate::runtime::QueryOrder::*;

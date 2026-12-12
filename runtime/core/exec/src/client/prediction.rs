@@ -305,7 +305,7 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
-        apply(world, &run.changes, replay.session.partition());
+        crate::runtime::apply_rows(world, &run.changes, replay.session.partition());
         Some(run)
     }
 

@@ -42,16 +42,43 @@ pub enum Refusal {
     Missing,
 }
 
-type Positions = std::collections::HashMap<commonfabric_core_ir::identity::Id, usize>;
+// Only lookup and first occurrence matter. Never enumerate these tables
+// to determine output order or charge execution fuel.
+commonfabric_core_oplib::select_build! {
+    browser {
+        use commonfabric_core_ir::plan::{PlanMap as Index, PlanSet as Seen};
 
-#[cfg_attr(target_arch = "wasm32", inline(never))]
-fn position(
-    positions: &mut Positions,
-    id: commonfabric_core_ir::identity::Id,
-    next: usize,
-) -> usize {
-    *positions.entry(id).or_insert(next)
+        fn positions<K>(_capacity: usize) -> Index<K, usize> {
+            Index::new()
+        }
+
+        #[inline(never)]
+        fn position<K: Ord>(positions: &mut Index<K, usize>, key: K, next: usize) -> usize {
+            if let Some(&previous) = positions.get(&key) {
+                return previous;
+            }
+            positions.insert(key, next);
+            next
+        }
+    }
+    full {
+        use std::collections::{HashMap as Index, HashSet as Seen};
+
+        fn positions<K>(capacity: usize) -> Index<K, usize> {
+            Index::with_capacity(capacity)
+        }
+
+        fn position<K: Eq + std::hash::Hash>(
+            positions: &mut Index<K, usize>,
+            key: K,
+            next: usize,
+        ) -> usize {
+            *positions.entry(key).or_insert(next)
+        }
+    }
 }
+
+type Positions = Index<commonfabric_core_ir::identity::Id, usize>;
 
 /// Converts bounded inputs in order, stopping at the first failure.
 /// A direct loop avoids specializing the fallible iterator adapters for

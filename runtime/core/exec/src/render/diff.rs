@@ -15,7 +15,7 @@ pub(crate) struct Mounted {
 }
 
 impl Mounted {
-    pub fn rekey(&mut self, from: Id, to: Id, batch: &mut RenderBatch) {
+    pub fn rekey(&mut self, from: Id, to: Id, changes: &mut Vec<Change>) {
         if from == to {
             return;
         }
@@ -29,7 +29,7 @@ impl Mounted {
                 && let Some((key, _)) = list.iter_mut().find(|(key, _)| *key == from)
             {
                 *key = to;
-                batch.changes.push(Change::Rekey {
+                changes.push(Change::Rekey {
                     list: ListRef {
                         instance: self.instance.clone(),
                         list: ordinal as u32,
@@ -39,12 +39,12 @@ impl Mounted {
                 });
             }
             for (_, child) in list {
-                child.rekey(from, to, batch);
+                child.rekey(from, to, changes);
             }
         }
         for (_, child) in &mut self.regions {
             if let Some(child) = child {
-                child.rekey(from, to, batch);
+                child.rekey(from, to, changes);
             }
         }
     }
@@ -104,7 +104,7 @@ impl Renderer {
             root.as_ref()
                 .is_none_or(|root| mount.plan != plan || mount.template != root.template)
         }) {
-            Self::remove(current, batch);
+            Self::remove(current, &mut batch.changes);
         }
         for (id, registration) in registrations {
             if self.registered.insert((plan, id)) {
@@ -122,9 +122,9 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn remove(current: &mut Option<Mounted>, batch: &mut RenderBatch) {
+    pub fn remove(current: &mut Option<Mounted>, changes: &mut Vec<Change>) {
         if let Some(current) = current.take() {
-            batch.changes.push(Change::Unmount {
+            changes.push(Change::Unmount {
                 instance: current.instance,
             });
         }
@@ -240,7 +240,7 @@ impl Renderer {
     ) -> Result<Vec<(Id, Mounted)>, Refusal> {
         // Index the desired keys once. Keep the mounts in desired
         // order so the reverse pass can move them directly into the result.
-        let mut positions = crate::Positions::with_capacity(desired.len());
+        let mut positions = crate::positions(desired.len());
         for (i, (key, _)) in desired.iter().enumerate() {
             crate::position(&mut positions, *key, i);
         }

@@ -336,6 +336,15 @@ pub struct Root {
 }
 
 impl Root {
+    fn empty(arena: &MemoryAccounting, positions: Positions) -> Self {
+        Self {
+            positions: arena.allocate(positions, 0),
+            _charge: Charge::new(arena, arc_bytes::<Root>()),
+            relations: Map::default(),
+            dependents: Map::default(),
+        }
+    }
+
     /// The complete position represented by this root.
     pub fn positions(&self) -> &Positions {
         &self.positions
@@ -386,9 +395,18 @@ impl Root {
         batch: DeltaBatch,
     ) -> Result<Box<[RelationKey]>> {
         let positions = self.positions.advance(&batch.positions)?;
+        let changed = self.apply_rows::<ORDERED>(batch.changes)?;
+        self.positions = arena.allocate(positions, 0);
+        Ok(changed)
+    }
+
+    fn apply_rows<const ORDERED: bool>(
+        &mut self,
+        changes: Vec<RowChange>,
+    ) -> Result<Box<[RelationKey]>> {
         let mut groups = PlanMap::<_, Vec<_>>::new();
         let mut sources = Vec::new();
-        for change in batch.changes {
+        for change in changes {
             let key = change.relation();
             if self.relations.get(&key).is_some() {
                 if matches!(change, RowChange::Upsert { .. }) {
@@ -397,7 +415,12 @@ impl Root {
                 groups.entry(key).or_default().push(change);
             }
         }
-        let changed = groups.keys().copied().collect();
+        // Only ordered publication needs to inherit index state.
+        let changed = if ORDERED {
+            groups.keys().copied().collect()
+        } else {
+            Box::default()
+        };
         for (key, changes) in groups {
             let before = self.relations.get(&key).expect("Loaded relation").clone();
             self.relation_mut(key)
@@ -412,7 +435,6 @@ impl Root {
                 }
             }
         }
-        self.positions = arena.allocate(positions, 0);
         Ok(changed)
     }
 
@@ -496,6 +518,88 @@ impl Root {
     }
 }
 
+/// A subscription loads all its relations together and never evicts a
+/// target independently. Bind the columns once after loading the whole
+/// set, without building the directory of dependents for later installs.
+pub struct SubscriptionImage {
+    current: Root,
+    staged: Option<Root>,
+    arena: MemoryAccounting,
+}
+
+impl SubscriptionImage {
+    /// Builds one unordered snapshot, including forward and cyclic references.
+    pub fn load(relations: Vec<(RelationKey, RelationColumnSpec, Vec<Row>)>) -> Result<Self> {
+        let arena = MemoryAccounting::default();
+        let mut current = Root::empty(&arena, Positions::default());
+        let mut references = Vec::new();
+        for (key, spec, rows) in relations {
+            if current.relations.get(&key).is_some() {
+                return Err(Error::Format("Relation is already loaded"));
+            }
+            let relation = arena.build::<false>(key, &spec, rows)?;
+            for (field, _) in relation.ref_fields() {
+                references.push((key, field));
+            }
+            current.relations.insert(&arena, key, relation);
+        }
+        for (key, field) in references {
+            current.rebind_column(key, field);
+        }
+        Ok(Self {
+            current,
+            staged: None,
+            arena,
+        })
+    }
+
+    fn sequenced(&self) -> &Root {
+        self.staged.as_ref().unwrap_or(&self.current)
+    }
+
+    /// Local sequence number, including any pending batch.
+    pub fn batch(&self) -> u64 {
+        self.sequenced().positions.batch
+    }
+
+    /// Borrows a relation with the pending batch applied.
+    pub fn relation(&self, key: RelationKey) -> Option<&RelationImage> {
+        self.sequenced().relation(key)
+    }
+
+    /// Stages the next local batch. The subscription owns the server positions.
+    pub fn stage(&mut self, changes: Vec<RowChange>) -> Result<()> {
+        if self.staged.is_some() {
+            return Err(Error::Format("An unpublished batch is pending"));
+        }
+        let mut next = self.current.clone();
+        let batch = next
+            .positions
+            .batch
+            .checked_add(1)
+            .ok_or(Error::Format("Batch counter exhausted"))?;
+        next.apply_rows::<false>(changes)?;
+        next.positions = self.arena.allocate(
+            Positions {
+                batch,
+                ..Default::default()
+            },
+            0,
+        );
+        self.staged = Some(next);
+        Ok(())
+    }
+
+    /// Publishes the pending root only if the whole frame succeeded.
+    pub fn finish(&mut self, committed: bool) {
+        if let Some(next) = self.staged.take()
+            && committed
+        {
+            self.current = next;
+        }
+    }
+}
+
 /// Sequences batches and publishes the durable image of a single space.
 pub type MemoryImage = Image<true>;
 
@@ -519,12 +623,7 @@ impl<const ORDERED: bool> Image<ORDERED> {
             partitions: positions.partitions.in_arena(&arena),
             ..positions
         };
-        let root = Arc::new(Root {
-            positions: arena.allocate(positions, 0),
-            _charge: Charge::new(&arena, arc_bytes::<Root>()),
-            relations: Map::default(),
-            dependents: Map::default(),
-        });
+        let root = Arc::new(Root::empty(&arena, positions));
         Self {
             reader: ImageReader::new(&arena, root.clone()),
             sequenced: root,

@@ -608,7 +608,7 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
         let mut order = crate::map_vec(&*rows, |r| r.id);
         // Track positions independently of the payloads so taking a row
         // leaves a reusable slot and never shifts other rows.
-        let mut positions = crate::Positions::with_capacity(rows.len());
+        let mut positions = crate::positions(rows.len());
         let mut by_id = Vec::with_capacity(rows.len());
         for row in rows.drain(..) {
             let i = crate::position(&mut positions, row.id, by_id.len());

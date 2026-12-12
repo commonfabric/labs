@@ -646,16 +646,14 @@ impl render::Snapshot for Library<'_> {
                 world.inputs.insert(input, (row, field.field));
             }
         }
-        for local in self.state {
-            if local.space == self.request.space && local.plan == hash && local.instance == instance
-            {
-                apply(
-                    &mut world,
-                    &local.edits,
-                    &self.policy.partition.to_le_bytes(),
-                );
-            }
-        }
+        apply_session(
+            &mut world,
+            self.state,
+            &self.request.space,
+            &instance,
+            hash,
+            self.policy.partition,
+        );
         let mut arrays = PlanTable::new();
         for (&input, datum) in inputs {
             if let Value::Array(items) = &*datum.value {

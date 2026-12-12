@@ -3,7 +3,7 @@
 use crate::try_map;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
-use std::{cmp::Ordering, collections::HashMap, rc::Rc};
+use std::{cmp::Ordering, rc::Rc};
 
 use crate::runtime::{ExecutionOrigin, QueryCursor, QueryOrder};
 use commonfabric_core_ir::{
@@ -255,26 +255,9 @@ impl Read<'_, '_> {
         let mut params = Vec::new();
         for parameter in &query.parameters {
             self.charge(1)?;
-            let value = match parameter.source {
-                ParameterSource::Caller => caller.next().cloned(),
-                ParameterSource::Input { input }
-                    if self.evaluator.world.inputs.contains_key(&input) =>
-                {
-                    Some(self.evaluator.input(input, self.labels)?)
-                }
-                _ => self
-                    .evaluator
-                    .session
-                    .parameter(&parameter.source, self.labels)
-                    .or_else(|| {
-                        self.evaluator
-                            .world
-                            .query_parameters
-                            .get(&(id, parameter.id))
-                            .cloned()
-                    }),
-            }
-            .ok_or(Refusal::InvalidInput)?;
+            let value = self
+                .evaluator
+                .query_parameter(id, parameter, &mut caller, self.labels)?;
             super::types::check(self.evaluator.plan(), parameter.ty, &value)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
@@ -1403,64 +1386,74 @@ impl Read<'_, '_> {
             (offset, count)
         };
         let limit = offset.saturating_add(count).min(rows.len());
-        if let Some((field, direction)) = sort {
-            // Extract each key once, including keys outside the returned prefix:
-            // every candidate can affect order and therefore the result label.
-            self.charge(rows.len())?;
-            let ranked = commonfabric_core_oplib::collections::sorted_prefix(
-                self,
-                rows.len(),
-                limit,
-                |this, i| {
-                    // A singleton never invokes the authored comparator.
-                    if rows.len() == 1 {
-                        return Ok((Some(0.0), i));
-                    }
-                    let row = &rows[i];
-                    this.observe(&row.record.label)?;
-                    let number = numeric_key(row, field, |key| this.value(key))?;
-                    Ok((number, i))
-                },
-                |this, (a, _), (b, _)| {
-                    this.charge(1)?;
-                    Ok(numeric_order(*a, *b, &direction))
-                },
-            )?;
-            return try_map(
-                ranked.into_iter().enumerate().skip(offset),
-                |(position, (_, i))| {
-                    let row = &rows[i];
-                    let input = Rc::new(QueryOrder::Ordinal(position as u64));
-                    let order =
-                        self.window_order(spec, row.id, input, |field| row.field(field).cloned())?;
-                    Ok(OutputRow {
-                        order,
-                        ..row.clone()
-                    })
-                },
-            );
+        // Compare only keys and carry the input index through the merge.
+        // The record and its identity are needed only for retained rows.
+        enum WindowKey {
+            Numeric(Option<f64>),
+            Ordered(Rc<QueryOrder>),
         }
-        let prefix = if matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice) {
-            limit
-        } else {
-            rows.len()
-        };
+        let prefix =
+            if sort.is_some() || matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice) {
+                limit
+            } else {
+                rows.len()
+            };
         self.charge(rows.len())?;
-        let mut sorted = commonfabric_core_oplib::collections::sorted_prefix(
+        let ranked = commonfabric_core_oplib::collections::sorted_prefix(
             self,
             rows.len(),
             prefix,
             |this, i| {
                 let row = &rows[i];
-                Ok(OutputRow {
-                    order: this.window_order(spec, row.id, row.order.clone(), |field| {
-                        row.field(field).cloned()
-                    })?,
-                    ..row.clone()
-                })
+                let key = match &sort {
+                    // A singleton never invokes the authored comparator.
+                    Some(_) if rows.len() == 1 => WindowKey::Numeric(Some(0.0)),
+                    Some((field, _)) => {
+                        this.observe(&row.record.label)?;
+                        WindowKey::Numeric(numeric_key(row, *field, |key| this.value(key))?)
+                    }
+                    None => WindowKey::Ordered(this.window_order(
+                        spec,
+                        row.id,
+                        row.order.clone(),
+                        &|field| row.field(field).cloned(),
+                    )?),
+                };
+                Ok((key, i))
             },
-            |this, a, b| order::compare(&a.order, &b.order, &mut this.fuel),
+            |this, (a, _), (b, _)| match (a, b, &sort) {
+                (WindowKey::Numeric(a), WindowKey::Numeric(b), Some((_, direction))) => {
+                    this.charge(1)?;
+                    Ok(numeric_order(*a, *b, direction))
+                }
+                (WindowKey::Ordered(a), WindowKey::Ordered(b), None) => {
+                    order::compare(a, b, &mut this.fuel)
+                }
+                _ => unreachable!("All rows use the same window ordering"),
+            },
         )?;
+        let skip = if sort.is_some() { offset } else { 0 };
+        let mut sorted = Vec::with_capacity(ranked.len().saturating_sub(skip));
+        for (position, (key, i)) in ranked.into_iter().enumerate().skip(skip) {
+            let row = &rows[i];
+            let order = match key {
+                WindowKey::Numeric(_) => self.window_order(
+                    spec,
+                    row.id,
+                    Rc::new(QueryOrder::Ordinal(position as u64)),
+                    &|field| row.field(field).cloned(),
+                )?,
+                WindowKey::Ordered(order) => order,
+            };
+            sorted.push(OutputRow {
+                id: row.id,
+                record: row.record.clone(),
+                order,
+            });
+        }
+        if sort.is_some() {
+            return Ok(sorted);
+        }
         let start = match &spec.anchor {
             WindowAnchor::Start | WindowAnchor::Slice => 0,
             WindowAnchor::End => {
@@ -1481,7 +1474,7 @@ impl Read<'_, '_> {
                     .get(token)
                     .ok_or(Refusal::Refused)?;
                 let position =
-                    self.window_order(spec, cursor.id, cursor.input_order.clone(), |field| {
+                    self.window_order(spec, cursor.id, cursor.input_order.clone(), &|field| {
                         cursor.fields.get(&field).cloned().ok_or(Refusal::Refused)
                     })?;
                 let mut start = 0;
@@ -1527,12 +1520,13 @@ impl Read<'_, '_> {
         Ok(relative_index(index, length))
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn window_order(
         &mut self,
         spec: &Window,
         id: Id,
         input: Rc<QueryOrder>,
-        field_value: impl Fn(FieldId) -> Result<Datum, Refusal>,
+        field_value: &dyn Fn(FieldId) -> Result<Datum, Refusal>,
     ) -> Result<Rc<QueryOrder>, Refusal> {
         let mut keys = Vec::with_capacity(spec.order.len() + 2);
         for key in &spec.order {
@@ -1689,7 +1683,7 @@ fn join_equal(
 }
 
 /// Borrowed equality keys for the scalar types admitted by the verifier.
-#[derive(Hash, Eq, PartialEq)]
+#[derive(Hash, Eq, Ord, PartialEq, PartialOrd)]
 enum Atom<'a> {
     Absent,
     Integer(i64),
@@ -1759,7 +1753,7 @@ impl JoinIndex {
         let mut size = 2;
         for key in on {
             let mut costs = vec![Prefix::default(); size];
-            let mut buckets = HashMap::with_capacity(right.len());
+            let mut buckets = crate::positions(right.len());
             let mut sample = None;
             for (row, group) in right.iter().zip(&mut groups) {
                 let (part, bytes) = atom(&row.field(key.right).ok()?.value, &mut sample)?;
@@ -1768,7 +1762,7 @@ impl JoinIndex {
                 cost.present += u64::from(part != Atom::Absent);
                 cost.bytes += bytes;
                 let next = buckets.len() + 1;
-                *group = *buckets.entry((*group, part)).or_insert(next);
+                *group = crate::position(&mut buckets, (*group, part), next);
             }
             for (row, (group, cost)) in left.iter().zip(&mut probes) {
                 if *group == 0 {
@@ -1939,6 +1933,33 @@ fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)
 }
 
 impl Evaluator<'_> {
+    /// Resolves graph and template arguments from the same authenticated sources.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn query_parameter(
+        &self,
+        id: QueryId,
+        parameter: &Parameter,
+        caller: &mut std::slice::Iter<'_, Datum>,
+        labels: &mut LabelDictionary,
+    ) -> Result<Datum, Refusal> {
+        match parameter.source {
+            ParameterSource::Caller => caller.next().cloned(),
+            ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
+                Some(self.input(input, labels)?)
+            }
+            _ => self
+                .session
+                .parameter(&parameter.source, labels)
+                .or_else(|| {
+                    self.world
+                        .query_parameters
+                        .get(&(id, parameter.id))
+                        .cloned()
+                }),
+        }
+        .ok_or(Refusal::InvalidInput)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn template_window(
         &self,
@@ -1960,22 +1981,7 @@ impl Evaluator<'_> {
         let mut args = caller.iter();
         let mut params = Vec::new();
         for parameter in &self.plan().queries[&query].parameters {
-            let value = match parameter.source {
-                ParameterSource::Caller => args.next().cloned(),
-                ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
-                    Some(self.input(input, labels)?)
-                }
-                _ => self
-                    .session
-                    .parameter(&parameter.source, labels)
-                    .or_else(|| {
-                        self.world
-                            .query_parameters
-                            .get(&(query, parameter.id))
-                            .cloned()
-                    }),
-            }
-            .ok_or(Refusal::InvalidInput)?;
+            let value = self.query_parameter(query, parameter, &mut args, labels)?;
             params.push((parameter.id, (parameter, value)));
         }
         let params: Params = params.into_iter().collect();

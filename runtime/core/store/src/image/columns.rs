@@ -224,11 +224,6 @@ impl FixedColumn {
             chunk.bytes[start + bytes.len()..start + self.width].fill(0);
         }
     }
-
-    fn value(&self, slot: Slot) -> Option<Value> {
-        let bytes = self.get(slot)?;
-        Some(self.kind.load(bytes).expect("Validated fixed column bytes"))
-    }
 }
 
 pub(super) struct VarChunk {
@@ -414,22 +409,17 @@ impl Column {
         value: Option<&Value>,
         was_live: bool,
     ) -> Result<()> {
-        match self {
-            Self::Fixed(column) => {
-                let bytes = value.map(|value| column.kind.store(value)).transpose()?;
-                column.set(arena, slot, bytes.as_deref());
-            }
+        let kind = match self {
+            Self::Fixed(column) => column.kind,
             Self::Var(kind, column) => {
-                // Ordinary UTF-8 is already canonical text. The full codec
-                // handles isolated UTF-16 surrogates and rejects malformed keys.
+                // Valid UTF-8 already has its canonical text encoding.
                 if let (Kind::Text, Some(Value::Text(bytes))) = (*kind, value)
                     && std::str::from_utf8(bytes).is_ok()
                 {
                     column.set(arena, slot, Some(bytes));
                     return Ok(());
                 }
-                let bytes = value.map(|value| kind.store(value)).transpose()?;
-                column.set(arena, slot, bytes.as_deref());
+                *kind
             }
             Self::Ref(column) => {
                 let id = match value {
@@ -438,30 +428,38 @@ impl Column {
                     _ => return Err(Error::InvalidValue),
                 };
                 column.set(arena, slot, id, was_live);
+                return Ok(());
             }
+        };
+        let bytes = value.map(|v| kind.store(v)).transpose()?;
+        match self {
+            Self::Fixed(column) => column.set(arena, slot, bytes.as_deref()),
+            Self::Var(_, column) => column.set(arena, slot, bytes.as_deref()),
+            Self::Ref(_) => unreachable!("Reference stored by identifier"),
         }
         Ok(())
     }
 
     pub(super) fn value(&self, slot: Slot) -> Option<Value> {
-        match self {
-            Self::Fixed(column) => column.value(slot),
+        let (kind, bytes) = match self {
+            Self::Fixed(column) => (column.kind, column.get(slot)?),
             // Writes validate canonical text with Kind::store. VarColumn
             // preserves those exact bytes, including unpaired surrogates.
             Self::Var(Kind::Text, column) => {
-                column.get(slot).map(|bytes| Value::Text(bytes.to_vec()))
+                return column.get(slot).map(|bytes| Value::Text(bytes.to_vec()));
             }
             // The image contains only canonical MessagePack produced by the
             // column writer. No second validation by re-encoding is needed.
             #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-            Self::Var(Kind::Compound, column) => column.get(slot).map(|bytes| {
-                rmp_serde::from_slice(bytes).expect("Validated compound column bytes")
-            }),
-            Self::Var(kind, column) => column
-                .get(slot)
-                .map(|bytes| kind.load(bytes).expect("Validated variable column bytes")),
-            Self::Ref(column) => column.get(slot).map(|reference| Value::Ref(reference.id)),
-        }
+            Self::Var(Kind::Compound, column) => {
+                return column.get(slot).map(|bytes| {
+                    rmp_serde::from_slice(bytes).expect("Validated compound column bytes")
+                });
+            }
+            Self::Var(kind, column) => (*kind, column.get(slot)?),
+            Self::Ref(column) => return column.get(slot).map(|reference| Value::Ref(reference.id)),
+        };
+        Some(kind.load(bytes).expect("Validated column bytes"))
     }
 
     pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) {

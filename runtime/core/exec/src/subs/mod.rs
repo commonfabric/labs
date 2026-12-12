@@ -216,7 +216,7 @@ impl SubscriptionManager {
 
 fn unmount(mut mounted: Option<Mounted>) -> RenderBatch {
     let mut batch = RenderBatch::default();
-    Renderer::remove(&mut mounted, &mut batch);
+    Renderer::remove(&mut mounted, &mut batch.changes);
     batch
 }
 
@@ -248,7 +248,7 @@ impl BrowserMounts {
             self.renderer.diff(&mut entry.mounted, scene, &mut batch)?;
             entry.refused = false;
         } else {
-            Renderer::remove(&mut entry.mounted, &mut batch);
+            Renderer::remove(&mut entry.mounted, &mut batch.changes);
             if !entry.refused {
                 batch.changes.push(Change::Refused { event: None });
             }
@@ -257,20 +257,20 @@ impl BrowserMounts {
         Ok(batch)
     }
 
-    pub(crate) fn unsubscribe(&mut self, id: u32) -> RenderBatch {
-        unmount(self.entries.remove(&id).and_then(|entry| entry.mounted))
+    pub(crate) fn unsubscribe(&mut self, id: u32, changes: &mut Vec<Change>) {
+        if let Some(mut entry) = self.entries.remove(&id) {
+            Renderer::remove(&mut entry.mounted, changes);
+        }
     }
 
-    pub(crate) fn rekey(&mut self, id: u32, from: Id, to: Id) -> RenderBatch {
-        let mut batch = RenderBatch::default();
+    pub(crate) fn rekey(&mut self, id: u32, from: Id, to: Id, changes: &mut Vec<Change>) {
         if let Some(mounted) = self
             .entries
             .get_mut(&id)
             .and_then(|entry| entry.mounted.as_mut())
         {
-            mounted.rekey(from, to, &mut batch);
+            mounted.rekey(from, to, changes);
         }
-        batch
     }
 
     pub(crate) fn mounted(&self, instance: &render::InstanceRef) -> Option<(u32, &Mounted)> {
@@ -514,7 +514,7 @@ fn refresh(
             entry.refused = false;
         }
         Err(_) => {
-            Renderer::remove(&mut entry.mounted, &mut delivery.render);
+            Renderer::remove(&mut entry.mounted, &mut delivery.render.changes);
             delivery.deltas = entry
                 .rows
                 .drain(..)

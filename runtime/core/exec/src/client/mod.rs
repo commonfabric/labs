@@ -169,12 +169,28 @@ pub struct Submission {
     pub event: Option<Event>,
 }
 
-#[derive(Clone)]
 struct SessionOverlay {
     space: Vec<u8>,
     instance: Vec<u8>,
     plan: PlanHash,
     edits: Vec<Staged>,
+}
+
+/// Applies only edits belonging to this mount in the active session.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn apply_session(
+    world: &mut World,
+    overlays: &[SessionOverlay],
+    space: &[u8],
+    instance: &[u8],
+    plan: PlanHash,
+    partition: u32,
+) {
+    for local in overlays {
+        if local.space == space && local.instance == instance && local.plan == plan {
+            crate::runtime::apply_rows(world, &local.edits, &partition.to_le_bytes());
+        }
+    }
 }
 
 struct Snapshot {
@@ -227,7 +243,9 @@ pub struct BrowserCore {
     trees: slots::Trees,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
-    staged: RenderBatch,
+    // Only paints register templates. Changes queued between paints
+    // survive a failed publication and precede the next diff.
+    staged: Vec<Change>,
     session: Option<BrowserSession>,
     last_sequence: u64,
     last_event: u64,
@@ -418,8 +436,7 @@ impl BrowserCore {
         let replaced = self.snapshots.insert(id, snapshot);
         if replaced.is_some() {
             self.trees.remove(id);
-            let batch = self.subscriptions.unsubscribe(id);
-            self.staged.append(batch);
+            self.subscriptions.unsubscribe(id, &mut self.staged);
         }
         self.session = Some(first.session);
         self.plans = plans;
@@ -677,11 +694,11 @@ impl BrowserCore {
                 if self.trees.contains(subscription) {
                     continue;
                 }
-                self.staged
-                    .append(self.subscriptions.rekey(subscription, old, new));
+                self.subscriptions
+                    .rekey(subscription, old, new, &mut self.staged);
             }
         }
-        self.staged.changes.extend(
+        self.staged.extend(
             rejected
                 .into_iter()
                 .map(|event| Change::Refused { event: Some(event) }),
@@ -732,10 +749,9 @@ impl BrowserCore {
                 }
                 snapshot.request_id = request;
             } else {
-                let batch = self.remove_subscription(sub);
-                self.staged.append(batch);
+                self.remove_subscription(sub);
             }
-            self.staged.changes.push(Change::Refused { event: None });
+            self.staged.push(Change::Refused { event: None });
         }
         self.last_sequence = sequence;
         Ok(())
@@ -760,7 +776,7 @@ impl BrowserCore {
                 .get(&hole)
                 && target.sink == SinkClass::Text
             {
-                self.staged.changes.push(Change::SetHole {
+                self.staged.push(Change::SetHole {
                     instance,
                     hole,
                     value: Datum::new(Value::Text(text), self.labels.public()),
@@ -926,7 +942,13 @@ impl BrowserCore {
                 || writes_session
             {
                 let run = if session_local {
-                    evaluator.run_handler(*id, args.clone(), ordinal, &mut self.labels, BUDGET)?
+                    evaluator.run_handler(
+                        *id,
+                        std::mem::take(&mut args),
+                        ordinal,
+                        &mut self.labels,
+                        BUDGET,
+                    )?
                 } else {
                     evaluator.predict_handler(
                         *id,
@@ -1108,7 +1130,7 @@ impl BrowserCore {
 
     /// Cancellations to stop retransmitting before the next paint.
     pub fn cancellations(&self) -> impl Iterator<Item = &[u8]> {
-        self.staged.changes.iter().filter_map(|c| match c {
+        self.staged.iter().filter_map(|c| match c {
             Change::Refused { event: Some(id) } => Some(id.as_slice()),
             _ => None,
         })
@@ -1136,27 +1158,44 @@ impl BrowserCore {
         now_ms: f64,
         publish: impl FnOnce(BrowserBatch) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
+        let (subscriptions, trees, batch) = self.prepare_tick(now_ms)?;
+        let result = publish(batch)?;
+        self.trees = trees;
+        self.subscriptions = subscriptions;
+        self.staged.clear();
+        Ok(result)
+    }
+
+    /// A failed paint or publisher leaves the current mounts and queue intact.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn prepare_tick(
+        &mut self,
+        now_ms: f64,
+    ) -> Result<(BrowserMounts, slots::Trees, BrowserBatch), Refusal> {
         seconds(now_ms)?;
         let mut subscriptions = self.subscriptions.clone();
         let mut trees = self.trees.clone();
         let mut batch = BrowserBatch {
-            roots: self.staged.clone(),
+            roots: RenderBatch {
+                changes: self.staged.clone(),
+                ..Default::default()
+            },
             ..Default::default()
         };
         self.refresh(&mut subscriptions, &mut trees, &mut batch, now_ms)?;
-        let result = publish(batch)?;
-        self.trees = trees;
-        self.subscriptions = subscriptions;
-        self.staged = RenderBatch::default();
-        Ok(result)
+        Ok((subscriptions, trees, batch))
     }
 
     /// Drops one subscription and releases its mounts.
     pub fn unsubscribe(&mut self, id: u32) -> RenderBatch {
-        self.remove_subscription(id)
+        self.remove_subscription(id);
+        RenderBatch {
+            changes: std::mem::take(&mut self.staged),
+            ..Default::default()
+        }
     }
 
-    fn remove_subscription(&mut self, id: u32) -> RenderBatch {
+    fn remove_subscription(&mut self, id: u32) {
         self.trees.remove(id);
         self.snapshots.remove(&id);
         let mut retired = PlanSet::new();
@@ -1169,9 +1208,7 @@ impl BrowserCore {
                 true
             }
         });
-        let mut batch = std::mem::take(&mut self.staged);
-        batch.append(self.subscriptions.unsubscribe(id));
-        batch
+        self.subscriptions.unsubscribe(id, &mut self.staged);
     }
 
     /// Ends the authenticated session and unmounts every subscription.
@@ -1185,7 +1222,7 @@ impl BrowserCore {
         }
         let mut batch = RenderBatch::default();
         for sub in std::mem::take(&mut self.snapshots).into_keys() {
-            batch.append(self.subscriptions.unsubscribe(sub));
+            self.subscriptions.unsubscribe(sub, &mut batch.changes);
         }
         *self = Self::default();
         Ok(batch)
@@ -1232,18 +1269,14 @@ impl BrowserCore {
             &mut self.labels,
             &self.classes,
         )?;
-        for local in &self.session_local {
-            if local.space == request.space
-                && local.instance == request.instance
-                && local.plan == request.plan
-            {
-                apply(
-                    &mut world,
-                    &local.edits,
-                    &snapshot.policy.partition.to_le_bytes(),
-                );
-            }
-        }
+        apply_session(
+            &mut world,
+            &self.session_local,
+            &request.space,
+            &request.instance,
+            request.plan,
+            snapshot.policy.partition,
+        );
         Ok(world)
     }
 
@@ -1641,8 +1674,6 @@ fn prediction_identity(browser: &BrowserSession) -> SpaceIdentity {
 fn same_target(request: &BrowserSubscription, event: &Pending) -> bool {
     request.space == event.space && request.instance == event.instance && request.plan == event.plan
 }
-
-use crate::runtime::apply_rows as apply;
 
 fn rewrite_reference(
     value: &mut Datum,
