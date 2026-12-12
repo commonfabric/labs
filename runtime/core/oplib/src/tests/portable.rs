@@ -473,3 +473,39 @@ fn regexp_exhausts_fuel_before_building_the_match_table() {
         Ok(Data::Scalar(ScalarValue::Bool(true)))
     );
 }
+
+#[test]
+fn profile_collections_preserve_results_and_fuel_at_the_boundary() {
+    use crate::profile::{BootstrapLibraryOp, operation};
+
+    for (id, family, name, input) in [
+        (
+            BootstrapLibraryOp::ArrayReverse,
+            Family::Array,
+            "reverse",
+            Data::Array(vec![Data::number(1.0), Data::number(2.0)]),
+        ),
+        (
+            BootstrapLibraryOp::RecordKeys,
+            Family::Record,
+            "Object.keys",
+            Data::Record(vec![(vec![65], Data::Null), (vec![49], Data::number(3.0))]),
+        ),
+    ] {
+        let op = operation(id as u32).unwrap();
+        let mut full = Fuel::new(10_000);
+        let result = collections::run(family, name, vec![input.clone()], &mut full).unwrap();
+        let cost = 10_000 - full.remaining();
+        for budget in [cost - 1, cost, cost + 1] {
+            let mut actual = Fuel::new(budget);
+            let value = op.run(vec![input.clone()], None, &mut actual);
+            if budget < cost {
+                assert_eq!(value, Err(Error::Fault(Fault::Fuel)));
+                assert_eq!(actual.remaining(), 0);
+            } else {
+                assert_eq!(value.as_ref(), Ok(&result));
+                assert_eq!(actual.remaining(), budget - cost);
+            }
+        }
+    }
+}

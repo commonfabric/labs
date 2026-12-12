@@ -3,6 +3,7 @@
 use super::*;
 
 impl InstructionCheck<'_, '_, '_> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn state(&self, operation: &Operation) -> Check<u128> {
         let s = self.schema();
         let effects = &self.body.function.effects;
@@ -523,7 +524,7 @@ impl InstructionCheck<'_, '_, '_> {
         )
     }
 
-    fn row_type(&self, value: Value, reference_required: bool) -> Check<TypeId> {
+    fn row_type(&self, value: &Value, reference_required: bool) -> Check<TypeId> {
         match self.schema().ty(value.ty)? {
             TypeDef::Reference {
                 kind: RefKind::RowRef { row_type },
@@ -533,14 +534,14 @@ impl InstructionCheck<'_, '_, '_> {
         }
     }
 
-    fn collection(&self, value: Value) -> Check<TypeId> {
+    fn collection(&self, value: &Value) -> Check<TypeId> {
         let RefKind::Collection { row_type } = self.schema().reference(value.ty)? else {
             return Err(InvalidReferenceKind);
         };
         Ok(*row_type)
     }
 
-    fn mutable_collection(&self, value: Value) -> Check<TypeId> {
+    fn mutable_collection(&self, value: &Value) -> Check<TypeId> {
         let row = self.collection(value)?;
         self.require_mutation_origin(value)?;
         Ok(row)
@@ -570,7 +571,7 @@ impl InstructionCheck<'_, '_, '_> {
         self.require_mutation_origin(value)
     }
 
-    fn require_mutation_origin(&self, value: Value) -> Check {
+    fn require_mutation_origin(&self, value: &Value) -> Check {
         let sources = value.provenance.origins;
         require_reference_origin(sources)?;
         self.body.mutation_origins.borrow_mut().required[self.body.id.0 as usize] |= sources;
@@ -588,7 +589,7 @@ impl InstructionCheck<'_, '_, '_> {
         )
     }
 
-    fn field_access(&self, value: Value, row: TypeId, field: FieldId, write: bool) -> Check {
+    fn field_access(&self, value: &Value, row: TypeId, field: FieldId, write: bool) -> Check {
         let effects = &self.body.function.effects;
         let s = self.schema();
         let reference = matches!(s.ty(value.ty)?, TypeDef::Reference { .. });
@@ -644,7 +645,7 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(())
     }
 
-    fn binding_read(&self, value: Value, row: TypeId) -> Check {
+    fn binding_read(&self, value: &Value, row: TypeId) -> Check {
         let s = self.schema();
         self.read_row(row)?;
         require(

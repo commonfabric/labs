@@ -2,14 +2,24 @@
 
 use crate::{
     Fuel,
-    collections::{self, Data, Error, Family},
+    collections::{self, Data, Error, ProfileCollection},
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
     value::ScalarValue,
 };
 
 type Result<T> = std::result::Result<T, Error>;
-type Execute = fn(Vec<Data>, Option<RegExp<'_>>, &mut Fuel) -> Result<Data>;
+/// Shared execution paths for operations that differ only by a selector.
+#[derive(Clone, Copy)]
+enum Execute {
+    Direct(fn(Vec<Data>, &mut Fuel) -> Result<Data>),
+    Collection(ProfileCollection, &'static str),
+    #[cfg(feature = "text")]
+    RegExp(&'static str),
+    Unary(Unary),
+    Predicate(Predicate),
+    Approximation(Approximation),
+}
 
 /// A type pattern over the plan's local value types. Repeated variables bind one type.
 #[derive(Clone, Copy)]
@@ -87,7 +97,21 @@ impl Operation {
         {
             return Err(Error::InvalidOperands);
         }
-        (self.execute)(args, regex, fuel)
+        match self.execute {
+            Execute::Direct(run) => run(args, fuel),
+            Execute::Collection(family, op) => family.run(op, args, fuel),
+            #[cfg(feature = "text")]
+            Execute::RegExp(op) => {
+                let mut args = args;
+                let regex = regex.ok_or(Error::InvalidOperands)?;
+                args.insert(0, units(regex.flags.to_vec()));
+                args.insert(0, units(regex.source.to_vec()));
+                collections::run_text(op, args, fuel)
+            }
+            Execute::Unary(op) => Ok(Data::number(op.apply(number(&args, 0)?, fuel)?)),
+            Execute::Predicate(op) => Ok(boolean(op.test(number(&args, 0)?, fuel)?)),
+            Execute::Approximation(op) => Ok(Data::number(op.apply(number(&args, 0)?, fuel)?)),
+        }
     }
 }
 
@@ -135,57 +159,11 @@ macro_rules! profile {
     };
 }
 
-macro_rules! collection {
-    ($family:ident, $op:literal) => {
-        |args, _, fuel| collections::run(Family::$family, $op, args, fuel)
-    };
-}
-
-#[cfg(feature = "text")]
-macro_rules! regexp {
-    ($op:literal) => {
-        |mut args, regex, fuel| {
-            let regex = regex.ok_or(Error::InvalidOperands)?;
-            args.insert(0, units(regex.flags.to_vec()));
-            args.insert(0, units(regex.source.to_vec()));
-            collections::run_text($op, args, fuel)
-        }
-    };
-}
-
-macro_rules! string {
-    (|$args:ident, $fuel:ident| $body:expr) => {
-        |$args, _, $fuel| $body
-    };
-}
-
-macro_rules! number_unary {
-    ($op:ident) => {
-        |args, _, fuel| Ok(Data::number(Unary::$op.apply(number(&args, 0)?, fuel)?))
-    };
-}
-
-macro_rules! number_predicate {
-    ($op:ident) => {
-        |args, _, fuel| Ok(boolean(Predicate::$op.test(number(&args, 0)?, fuel)?))
-    };
-}
-
-macro_rules! number_approximation {
-    ($op:ident) => {
-        |args, _, fuel| {
-            Ok(Data::number(
-                Approximation::$op.apply(number(&args, 0)?, fuel)?,
-            ))
-        }
-    };
-}
-
 profile! {
     0 => StringLength [String] [] None, Number, None,
-        string!(|args, fuel| Ok(Data::number(text(&args, 0)?.length(fuel)? as f64)));
+        Execute::Direct(|args, fuel| Ok(Data::number(text(&args, 0)?.length(fuel)? as f64)));
     1 => StringConcat [String, String] [] Some(String), String, None,
-        string!(|args, fuel| {
+        Execute::Direct(|args, fuel| {
             let mut output = text(&args, 0)?;
             for index in 1..args.len() {
                 output = output.concat(&text(&args, index)?, fuel)?;
@@ -193,181 +171,181 @@ profile! {
             Ok(string_value(output))
         });
     2 => StringCharAt [String, Number] [] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.char_at(number(&args, 1)?, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.char_at(number(&args, 1)?, fuel)?)));
     #[cfg(feature = "text")]
-    3 => RegExpTest [String] [] None, Bool, Any, regexp!("test");
+    3 => RegExpTest [String] [] None, Bool, Any, Execute::RegExp("test");
     #[cfg(feature = "text")]
-    4 => RegExpSearch [String] [] None, Number, Any, regexp!("search");
+    4 => RegExpSearch [String] [] None, Number, Any, Execute::RegExp("search");
     #[cfg(feature = "text")]
     5 => StringNormalize [String, String] [] None, String, None,
-        |args, _, fuel| collections::run_text("normalize", args, fuel);
+        Execute::Direct(|args, fuel| collections::run_text("normalize", args, fuel));
     #[cfg(feature = "text")]
-    6 => RegExpExec [String] [] None, Nullable(&MATCH), Any, regexp!("exec");
+    6 => RegExpExec [String] [] None, Nullable(&MATCH), Any, Execute::RegExp("exec");
     #[cfg(feature = "text")]
-    7 => RegExpMatch [String] [] None, Nullable(&MATCH), NonGlobal, regexp!("match");
+    7 => RegExpMatch [String] [] None, Nullable(&MATCH), NonGlobal, Execute::RegExp("match");
     #[cfg(feature = "text")]
-    8 => RegExpMatchGlobal [String] [] None, Nullable(&STRINGS), Global, regexp!("match");
+    8 => RegExpMatchGlobal [String] [] None, Nullable(&STRINGS), Global, Execute::RegExp("match");
     #[cfg(feature = "text")]
-    9 => RegExpMatchAll [String] [] None, Array(&MATCH), Global, regexp!("matchAll");
+    9 => RegExpMatchAll [String] [] None, Array(&MATCH), Global, Execute::RegExp("matchAll");
     #[cfg(feature = "text")]
-    10 => RegExpSplit [String] [Number] None, Array(&OPTIONAL_STRING), Any, regexp!("split");
+    10 => RegExpSplit [String] [Number] None, Array(&OPTIONAL_STRING), Any, Execute::RegExp("split");
     #[cfg(feature = "text")]
-    11 => RegExpReplace [String, String] [] None, String, Any, regexp!("replace");
+    11 => RegExpReplace [String, String] [] None, String, Any, Execute::RegExp("replace");
     #[cfg(feature = "text")]
-    12 => RegExpReplaceAll [String, String] [] None, String, Global, regexp!("replaceAll");
+    12 => RegExpReplaceAll [String, String] [] None, String, Global, Execute::RegExp("replaceAll");
     13 => StringIndex [String, Number] [] None, OPTIONAL_STRING, None,
-        string!(|args, fuel| Ok(maybe_text(text(&args, 0)?.index(number(&args, 1)?, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(maybe_text(text(&args, 0)?.index(number(&args, 1)?, fuel)?)));
     14 => StringAt [String, Number] [] None, OPTIONAL_STRING, None,
-        string!(|args, fuel| Ok(maybe_text(text(&args, 0)?.at(number(&args, 1)?, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(maybe_text(text(&args, 0)?.at(number(&args, 1)?, fuel)?)));
     15 => StringCharCodeAt [String, Number] [] None, Number, None,
-        string!(|args, fuel| Ok(Data::number(text(&args, 0)?.char_code_at(number(&args, 1)?, fuel)?
+        Execute::Direct(|args, fuel| Ok(Data::number(text(&args, 0)?.char_code_at(number(&args, 1)?, fuel)?
             .map_or(f64::NAN, f64::from))));
     16 => StringCodePointAt [String, Number] [] None, Optional(&Number), None,
-        string!(|args, fuel| Ok(text(&args, 0)?.code_point_at(number(&args, 1)?, fuel)?
+        Execute::Direct(|args, fuel| Ok(text(&args, 0)?.code_point_at(number(&args, 1)?, fuel)?
             .map_or(collections::UNDEFINED, |point| Data::number(f64::from(point)))));
     17 => StringSlice [String] [Number, Number] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.slice(
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.slice(
             number_or(&args, 1, 0.0)?, optional_number(&args, 2)?, fuel)?)));
     18 => StringSubstring [String, Number] [Number] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.substring(
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.substring(
             number(&args, 1)?, optional_number(&args, 2)?, fuel)?)));
     19 => StringIndexOf [String, String] [Number] None, Number, None,
-        string!(|args, fuel| Ok(index(text(&args, 0)?.index_of(
+        Execute::Direct(|args, fuel| Ok(index(text(&args, 0)?.index_of(
             &text(&args, 1)?, number_or(&args, 2, 0.0)?, fuel)?)));
     20 => StringLastIndexOf [String, String] [Number] None, Number, None,
-        string!(|args, fuel| Ok(index(text(&args, 0)?.last_index_of(
+        Execute::Direct(|args, fuel| Ok(index(text(&args, 0)?.last_index_of(
             &text(&args, 1)?, optional_number(&args, 2)?, fuel)?)));
     21 => StringIncludes [String, String] [Number] None, Bool, None,
-        string!(|args, fuel| Ok(boolean(text(&args, 0)?.index_of(
+        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.index_of(
             &text(&args, 1)?, number_or(&args, 2, 0.0)?, fuel)?.is_some())));
     22 => StringStartsWith [String, String] [Number] None, Bool, None,
-        string!(|args, fuel| Ok(boolean(text(&args, 0)?.starts_with(
+        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.starts_with(
             &text(&args, 1)?, number_or(&args, 2, 0.0)?, fuel)?)));
     23 => StringEndsWith [String, String] [Number] None, Bool, None,
-        string!(|args, fuel| Ok(boolean(text(&args, 0)?.ends_with(
+        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.ends_with(
             &text(&args, 1)?, optional_number(&args, 2)?, fuel)?)));
     24 => StringTrim [String] [] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.trim(true, true, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.trim(true, true, fuel)?)));
     25 => StringTrimStart [String] [] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.trim(true, false, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.trim(true, false, fuel)?)));
     26 => StringTrimEnd [String] [] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.trim(false, true, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.trim(false, true, fuel)?)));
     27 => StringLowerCase [String] [] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.case(false, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.case(false, fuel)?)));
     28 => StringUpperCase [String] [] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.case(true, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.case(true, fuel)?)));
     29 => StringPadStart [String, Number] [String] None, String, None,
-        string!(|args, fuel| pad(&args, true, fuel));
+        Execute::Direct(|args, fuel| pad(&args, true, fuel));
     30 => StringPadEnd [String, Number] [String] None, String, None,
-        string!(|args, fuel| pad(&args, false, fuel));
+        Execute::Direct(|args, fuel| pad(&args, false, fuel));
     31 => StringRepeat [String, Number] [] None, String, None,
-        string!(|args, fuel| Ok(string_value(text(&args, 0)?.repeat(number(&args, 1)?, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(string_value(text(&args, 0)?.repeat(number(&args, 1)?, fuel)?)));
     32 => StringSplit [String] [String, Number] None, STRINGS, None,
-        string!(|args, fuel| {
+        Execute::Direct(|args, fuel| {
             let separator = (args.len() > 1).then(|| text(&args, 1)).transpose()?;
             let limit = optional_number(&args, 2)?.map(|n| n.trunc().rem_euclid(4_294_967_296.0) as u32);
             Ok(strings(text(&args, 0)?.split(separator.as_ref(), limit, fuel)?))
         });
     33 => StringReplace [String, String, String] [] None, String, None,
-        string!(|args, fuel| replace(&args, false, fuel));
+        Execute::Direct(|args, fuel| replace(&args, false, fuel));
     34 => StringReplaceAll [String, String, String] [] None, String, None,
-        string!(|args, fuel| replace(&args, true, fuel));
+        Execute::Direct(|args, fuel| replace(&args, true, fuel));
     35 => StringCharacters [String] [] None, STRINGS, None,
-        string!(|args, fuel| Ok(strings(text(&args, 0)?.characters(fuel)?)));
+        Execute::Direct(|args, fuel| Ok(strings(text(&args, 0)?.characters(fuel)?)));
     36 => StringLess [String, String] [] None, Bool, None,
-        string!(|args, fuel| Ok(boolean(text(&args, 0)?.compare(&text(&args, 1)?, fuel)?.is_lt())));
+        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.compare(&text(&args, 1)?, fuel)?.is_lt())));
     37 => StringGreater [String, String] [] None, Bool, None,
-        string!(|args, fuel| Ok(boolean(text(&args, 0)?.compare(&text(&args, 1)?, fuel)?.is_gt())));
+        Execute::Direct(|args, fuel| Ok(boolean(text(&args, 0)?.compare(&text(&args, 1)?, fuel)?.is_gt())));
     38 => NumberConvert [SCALAR] [] None, Number, None,
-        |args, _, fuel| Ok(Data::number(numeric::number_from_scalar(scalar(&args, 0)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::number(numeric::number_from_scalar(scalar(&args, 0)?, fuel)?)));
     39 => NumberParseFloat [String] [] None, Number, None,
-        |args, _, fuel| Ok(Data::number(numeric::parse_float(&text(&args, 0)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::number(numeric::parse_float(&text(&args, 0)?, fuel)?)));
     40 => NumberParseInt [String, Number] [] None, Number, None,
-        |args, _, fuel| Ok(Data::number(numeric::parse_int(&text(&args, 0)?, number(&args, 1)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::number(numeric::parse_int(&text(&args, 0)?, number(&args, 1)?, fuel)?)));
     41 => NumberToFixed [Number, Number] [] None, String, None,
-        |args, _, fuel| Ok(string_value(numeric::to_fixed(number(&args, 0)?, number(&args, 1)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(string_value(numeric::to_fixed(number(&args, 0)?, number(&args, 1)?, fuel)?)));
     42 => NumberToString [Number] [] None, String, None,
-        |args, _, fuel| Ok(string_value(numeric::to_decimal(number(&args, 0)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(string_value(numeric::to_decimal(number(&args, 0)?, fuel)?)));
     43 => NumberToRadix [Number, Number] [] None, OPTIONAL_STRING, None,
-        |args, _, fuel| Ok(maybe_text(numeric::to_radix(number(&args, 0)?, number(&args, 1)?, fuel)?));
-    44 => NumberIsFinite [Number] [] None, Bool, None, number_predicate!(Finite);
-    45 => NumberIsInteger [Number] [] None, Bool, None, number_predicate!(Integer);
-    46 => NumberIsNaN [Number] [] None, Bool, None, number_predicate!(Nan);
-    47 => NumberIsSafeInteger [Number] [] None, Bool, None, number_predicate!(SafeInteger);
-    48 => MathAbs [Number] [] None, Number, None, number_unary!(Abs);
-    49 => MathCeil [Number] [] None, Number, None, number_unary!(Ceil);
-    50 => MathFloor [Number] [] None, Number, None, number_unary!(Floor);
-    51 => MathRound [Number] [] None, Number, None, number_unary!(Round);
-    52 => MathTrunc [Number] [] None, Number, None, number_unary!(Trunc);
-    53 => MathSign [Number] [] None, Number, None, number_unary!(Sign);
-    54 => MathSqrt [Number] [] None, Number, None, number_unary!(Sqrt);
-    55 => MathExp [Number] [] None, Number, None, number_approximation!(Exp);
-    56 => MathLog [Number] [] None, Number, None, number_approximation!(Log);
-    57 => MathLog2 [Number] [] None, Number, None, number_approximation!(Log2);
-    58 => MathLog10 [Number] [] None, Number, None, number_approximation!(Log10);
+        Execute::Direct(|args, fuel| Ok(maybe_text(numeric::to_radix(number(&args, 0)?, number(&args, 1)?, fuel)?)));
+    44 => NumberIsFinite [Number] [] None, Bool, None, Execute::Predicate(Predicate::Finite);
+    45 => NumberIsInteger [Number] [] None, Bool, None, Execute::Predicate(Predicate::Integer);
+    46 => NumberIsNaN [Number] [] None, Bool, None, Execute::Predicate(Predicate::Nan);
+    47 => NumberIsSafeInteger [Number] [] None, Bool, None, Execute::Predicate(Predicate::SafeInteger);
+    48 => MathAbs [Number] [] None, Number, None, Execute::Unary(Unary::Abs);
+    49 => MathCeil [Number] [] None, Number, None, Execute::Unary(Unary::Ceil);
+    50 => MathFloor [Number] [] None, Number, None, Execute::Unary(Unary::Floor);
+    51 => MathRound [Number] [] None, Number, None, Execute::Unary(Unary::Round);
+    52 => MathTrunc [Number] [] None, Number, None, Execute::Unary(Unary::Trunc);
+    53 => MathSign [Number] [] None, Number, None, Execute::Unary(Unary::Sign);
+    54 => MathSqrt [Number] [] None, Number, None, Execute::Unary(Unary::Sqrt);
+    55 => MathExp [Number] [] None, Number, None, Execute::Approximation(Approximation::Exp);
+    56 => MathLog [Number] [] None, Number, None, Execute::Approximation(Approximation::Log);
+    57 => MathLog2 [Number] [] None, Number, None, Execute::Approximation(Approximation::Log2);
+    58 => MathLog10 [Number] [] None, Number, None, Execute::Approximation(Approximation::Log10);
     59 => MathPower [Number, Number] [] None, Number, None,
-        |args, _, fuel| Ok(Data::number(numeric::power(number(&args, 0)?, number(&args, 1)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::number(numeric::power(number(&args, 0)?, number(&args, 1)?, fuel)?)));
     60 => MathMin [] [] Some(Number), Number, None,
-        |args, _, fuel| Ok(Data::number(numeric::extremum(&numbers(&args)?, false, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::number(numeric::extremum(&numbers(&args)?, false, fuel)?)));
     61 => MathMax [] [] Some(Number), Number, None,
-        |args, _, fuel| Ok(Data::number(numeric::extremum(&numbers(&args)?, true, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::number(numeric::extremum(&numbers(&args)?, true, fuel)?)));
     62 => MathHypot [] [] Some(Number), Number, None,
-        |args, _, fuel| Ok(Data::number(numeric::hypot(&numbers(&args)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::number(numeric::hypot(&numbers(&args)?, fuel)?)));
     63 => IntConvert [SCALAR] [] None, Int, None,
-        |args, _, fuel| Ok(Data::Scalar(ScalarValue::Int(numeric::integer_from_scalar(scalar(&args, 0)?, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(Data::Scalar(ScalarValue::Int(numeric::integer_from_scalar(scalar(&args, 0)?, fuel)?))));
     64 => IntToString [Int] [] None, String, None,
-        |args, _, fuel| Ok(Data::text(&numeric::format_integer(integer(&args, 0)?, fuel)?));
+        Execute::Direct(|args, fuel| Ok(Data::text(&numeric::format_integer(integer(&args, 0)?, fuel)?)));
     65 => IntAsInt64 [Int] [] None, Int, None,
-        |args, _, fuel| Ok(Data::Scalar(ScalarValue::Int(numeric::as_int64(integer(&args, 0)?, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(Data::Scalar(ScalarValue::Int(numeric::as_int64(integer(&args, 0)?, fuel)?))));
     66 => IntPower [Int, Int] [] None, Int, None,
-        |args, _, fuel| Ok(Data::Scalar(ScalarValue::Int(numeric::integer_power(
-            integer(&args, 0)?, integer(&args, 1)?, fuel)?)));
+        Execute::Direct(|args, fuel| Ok(Data::Scalar(ScalarValue::Int(numeric::integer_power(
+            integer(&args, 0)?, integer(&args, 1)?, fuel)?))));
     67 => IntShiftLeft [Int, Int] [] None, Int, None,
-        |args, _, fuel| int_shift(&args, true, fuel);
+        Execute::Direct(|args, fuel| int_shift(&args, true, fuel));
     68 => IntShiftRight [Int, Int] [] None, Int, None,
-        |args, _, fuel| int_shift(&args, false, fuel);
-    69 => ArrayFromArray [ARRAY] [] None, ARRAY, None, collection!(Array, "Array.from");
-    70 => ArrayFromString [String] [] None, STRINGS, None, collection!(Array, "Array.from");
-    71 => ArrayLiteral [ARRAY] [] None, ARRAY, None, collection!(Array, "literal");
-    72 => ArrayValues [ARRAY] [] None, ARRAY, None, collection!(Array, "values");
-    73 => ArraySpread [ARRAY] [] None, ARRAY, None, collection!(Array, "spread");
-    74 => ArrayLength [ARRAY] [] None, Number, None, collection!(Array, "length");
-    75 => ArrayKeys [ARRAY] [] None, Array(&Number), None, collection!(Array, "keys");
+        Execute::Direct(|args, fuel| int_shift(&args, false, fuel));
+    69 => ArrayFromArray [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "Array.from");
+    70 => ArrayFromString [String] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Array, "Array.from");
+    71 => ArrayLiteral [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "literal");
+    72 => ArrayValues [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "values");
+    73 => ArraySpread [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "spread");
+    74 => ArrayLength [ARRAY] [] None, Number, None, Execute::Collection(ProfileCollection::Array, "length");
+    75 => ArrayKeys [ARRAY] [] None, Array(&Number), None, Execute::Collection(ProfileCollection::Array, "keys");
     76 => ArrayEntries [ARRAY] [] None, Array(&Record(&[Number, ITEM])), None,
-        |args, _, fuel| entries(Family::Array, "entries", args, fuel);
-    77 => ArrayDestructure [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, collection!(Array, "destructure");
-    78 => ArrayIndex [ARRAY, Number] [] None, OPTIONAL_ITEM, None, collection!(Array, "index");
-    79 => ArrayAt [ARRAY, Number] [] None, OPTIONAL_ITEM, None, collection!(Array, "at");
-    80 => ArrayIncludes [Array(&SCALAR), SCALAR] [Number] None, Bool, None, collection!(Array, "includes");
-    81 => ArrayIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, collection!(Array, "indexOf");
-    82 => ArrayLastIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, collection!(Array, "lastIndexOf");
-    83 => ArraySortText [STRINGS] [] None, STRINGS, None, collection!(Array, "sortText");
-    84 => ArraySort [ARRAY] [] None, ARRAY, None, collection!(Array, "sort");
-    85 => ArrayToSorted [ARRAY] [] None, ARRAY, None, collection!(Array, "toSorted");
-    86 => ArrayReverse [ARRAY] [] None, ARRAY, None, collection!(Array, "reverse");
-    87 => ArrayToReversed [ARRAY] [] None, ARRAY, None, collection!(Array, "toReversed");
-    88 => ArrayPop [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, collection!(Array, "pop");
-    89 => ArrayShift [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, collection!(Array, "shift");
-    90 => ArraySlice [ARRAY] [Number, Number] None, ARRAY, None, collection!(Array, "slice");
-    91 => ArraySplice [ARRAY] [Number, Number] Some(ITEM), Record(&[ARRAY, ARRAY]), None, collection!(Array, "splice");
-    92 => ArrayToSpliced [ARRAY] [Number, Number] Some(ITEM), ARRAY, None, collection!(Array, "toSpliced");
-    93 => ArrayWith [ARRAY, Number, ITEM] [] None, ARRAY, None, collection!(Array, "with");
-    94 => ArrayConcat [ARRAY] [] Some(Either(&ARRAY, &NonArrayVariable)), ARRAY, None, collection!(Array, "concat");
-    95 => ArrayPush [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, collection!(Array, "push");
-    96 => ArrayUnshift [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, collection!(Array, "unshift");
-    97 => ArrayFill [ARRAY, ITEM] [Number, Number] None, ARRAY, None, collection!(Array, "fill");
-    98 => ArrayFlat [Array(&ARRAY)] [] None, ARRAY, None, collection!(Array, "flat");
-    99 => ArrayJoin [ARRAY] [String] None, String, None, collection!(Array, "join");
-    100 => RecordLiteral [RECORD] [] None, RECORD, None, collection!(Record, "literal");
-    101 => RecordSpread [RECORD] [] None, RECORD, None, collection!(Record, "spread");
-    102 => RecordRead [HOMOGENEOUS_RECORD, String] [] None, OPTIONAL_ITEM, None, collection!(Record, "read");
+        Execute::Direct(|args, fuel| entries(ProfileCollection::Array, "entries", args, fuel));
+    77 => ArrayDestructure [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "destructure");
+    78 => ArrayIndex [ARRAY, Number] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Array, "index");
+    79 => ArrayAt [ARRAY, Number] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Array, "at");
+    80 => ArrayIncludes [Array(&SCALAR), SCALAR] [Number] None, Bool, None, Execute::Collection(ProfileCollection::Array, "includes");
+    81 => ArrayIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, Execute::Collection(ProfileCollection::Array, "indexOf");
+    82 => ArrayLastIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, Execute::Collection(ProfileCollection::Array, "lastIndexOf");
+    83 => ArraySortText [STRINGS] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Array, "sortText");
+    84 => ArraySort [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "sort");
+    85 => ArrayToSorted [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "toSorted");
+    86 => ArrayReverse [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "reverse");
+    87 => ArrayToReversed [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "toReversed");
+    88 => ArrayPop [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "pop");
+    89 => ArrayShift [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "shift");
+    90 => ArraySlice [ARRAY] [Number, Number] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "slice");
+    91 => ArraySplice [ARRAY] [Number, Number] Some(ITEM), Record(&[ARRAY, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "splice");
+    92 => ArrayToSpliced [ARRAY] [Number, Number] Some(ITEM), ARRAY, None, Execute::Collection(ProfileCollection::Array, "toSpliced");
+    93 => ArrayWith [ARRAY, Number, ITEM] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "with");
+    94 => ArrayConcat [ARRAY] [] Some(Either(&ARRAY, &NonArrayVariable)), ARRAY, None, Execute::Collection(ProfileCollection::Array, "concat");
+    95 => ArrayPush [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "push");
+    96 => ArrayUnshift [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "unshift");
+    97 => ArrayFill [ARRAY, ITEM] [Number, Number] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "fill");
+    98 => ArrayFlat [Array(&ARRAY)] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "flat");
+    99 => ArrayJoin [ARRAY] [String] None, String, None, Execute::Collection(ProfileCollection::Array, "join");
+    100 => RecordLiteral [RECORD] [] None, RECORD, None, Execute::Collection(ProfileCollection::Record, "literal");
+    101 => RecordSpread [RECORD] [] None, RECORD, None, Execute::Collection(ProfileCollection::Record, "spread");
+    102 => RecordRead [HOMOGENEOUS_RECORD, String] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Record, "read");
     103 => RecordDestructure [HOMOGENEOUS_RECORD, String] [] None,
-        Record(&[OPTIONAL_ITEM, RecordRest]), None, collection!(Record, "destructure");
-    104 => RecordKeys [RECORD] [] None, STRINGS, None, collection!(Record, "Object.keys");
-    105 => RecordValues [HOMOGENEOUS_RECORD] [] None, ARRAY, None, collection!(Record, "Object.values");
+        Record(&[OPTIONAL_ITEM, RecordRest]), None, Execute::Collection(ProfileCollection::Record, "destructure");
+    104 => RecordKeys [RECORD] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Record, "Object.keys");
+    105 => RecordValues [HOMOGENEOUS_RECORD] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Record, "Object.values");
     106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Record(&[String, ITEM])), None,
-        |args, _, fuel| entries(Family::Record, "Object.entries", args, fuel);
-    107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, collection!(Record, "Object.assign");
+        Execute::Direct(|args, fuel| entries(ProfileCollection::Record, "Object.entries", args, fuel));
+    107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, Execute::Collection(ProfileCollection::Record, "Object.assign");
 }
 
 /// Looks up an operation by its portable profile ID.
@@ -380,8 +358,8 @@ pub fn operation(id: u32) -> Option<&'static Operation> {
 
 /// Executes an entries operation and encodes each pair as a profile record
 /// whose UTF-16 keys name the IR field IDs `0` (key) and `1` (value).
-fn entries(family: Family, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
-    let Data::Array(pairs) = collections::run(family, op, args, fuel)? else {
+fn entries(family: ProfileCollection, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    let Data::Array(pairs) = family.run(op, args, fuel)? else {
         return Err(Error::InvalidOperands);
     };
     // Each record adds two one-unit field names to the pair's weight.

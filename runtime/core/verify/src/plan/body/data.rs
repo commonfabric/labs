@@ -607,45 +607,38 @@ impl InstructionCheck<'_, '_, '_> {
     }
 
     fn record_fields(&self, ty: &TypeDef, entries: &[RecordEntry], complete: bool) -> Check<u128> {
-        let (count, field, required): (usize, _, Vec<_>) = match ty {
+        let (count, field, required) = match ty {
             TypeDef::Record { fields } => (
                 fields.len(),
                 RecordFields::Record(fields),
-                fields
-                    .iter()
-                    .filter_map(|(&id, field)| (!field.optional).then_some(id))
-                    .collect(),
+                fields.values().filter(|field| !field.optional).count(),
             ),
             TypeDef::Row { fields } if complete => (
                 fields.len(),
                 RecordFields::Row(fields),
-                fields
-                    .iter()
-                    .filter_map(|(&id, field)| (!field.optional).then_some(id.0))
-                    .collect(),
+                fields.values().filter(|field| !field.optional).count(),
             ),
             TypeDef::Reference { .. } => return Err(InvalidReferenceOrigin),
             _ => return Err(ResultType),
         };
         require(entries.len() <= count, OperandType)?;
-        let mut seen = std::collections::BTreeSet::new();
+        let duplicate = first_duplicate(entries.iter().map(|entry| entry.field));
+        let mut supplied = 0;
         let mut origins = 0;
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             let field = field
                 .get(entry.field)
                 .ok_or(UnknownField(FieldId(entry.field)))?;
-            require(seen.insert(entry.field), OperandType)?;
+            require(duplicate != Some(index), OperandType)?;
+            supplied += usize::from(!field.optional);
             let value = self.field_value(entry.value, field)?;
             origins |= value.provenance.origins;
         }
-        require(
-            !complete || required.iter().all(|slot| seen.contains(slot)),
-            OperandType,
-        )?;
+        require(!complete || supplied == required, OperandType)?;
         Ok(origins)
     }
 
-    fn array(&self, id: ValueId) -> Check<(Value, TypeId)> {
+    fn array(&self, id: ValueId) -> Check<(&Value, TypeId)> {
         let value = self.value(id)?;
         let TypeDef::Array { element } = self.schema().ty(value.ty)? else {
             return Err(OperandType);

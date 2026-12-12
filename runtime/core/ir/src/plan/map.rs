@@ -1,6 +1,6 @@
 //! Ordered tables for verified plans and browser state.
 
-use std::{borrow::Borrow, cmp::Ordering, mem, ops::Index, slice};
+use std::{borrow::Borrow, mem, ops::Index, slice};
 
 // Public constructors in tooling accept standard collections. The startup
 // module only exchanges bytes, so it can use flat tables throughout.
@@ -21,19 +21,23 @@ pub(super) fn sort_entries<K: Ord, V>(entries: &mut [(K, V)]) {
     stable_sort_by(entries, |a, b| a.0.cmp(&b.0));
 }
 
-/// Finds a matching key or the insertion point in a sorted table.
-#[inline(never)]
-fn search(mut end: usize, compare: &dyn Fn(usize) -> Ordering) -> Result<usize, usize> {
-    let mut start = 0;
-    while start < end {
-        let mid = start + (end - start) / 2;
-        match compare(mid) {
-            Ordering::Less => start = mid + 1,
-            Ordering::Greater => end = mid,
-            Ordering::Equal => return Ok(mid),
-        }
-    }
-    Err(start)
+/// Returns the first repeated ID's position in input order.
+///
+/// Validation visits entries in wire order, even when different checks fail
+/// at different positions. Stable sorting keeps the first occurrence of
+/// each ID ahead of all its duplicates.
+pub fn first_duplicate(ids: impl Iterator<Item = u32>) -> Option<usize> {
+    let mut indexed: Vec<_> = ids.enumerate().map(|(index, id)| (id, index)).collect();
+    first_repeat(&mut indexed)
+}
+
+fn first_repeat(indexed: &mut [(u32, usize)]) -> Option<usize> {
+    sort_entries(indexed);
+    indexed
+        .windows(2)
+        .filter(|pair| pair[0].0 == pair[1].0)
+        .map(|pair| pair[1].1)
+        .min()
 }
 
 /// A plan table stored contiguously in key order.
@@ -132,7 +136,8 @@ impl<K: Ord, V> PlanMap<K, V> {
     where
         K: Borrow<Q>,
     {
-        search(self.len(), &|index| self.0[index].0.borrow().cmp(key))
+        self.0
+            .binary_search_by(|(entry, _)| entry.borrow().cmp(key))
     }
 
     /// Visits entries in an inclusive key range.
@@ -196,11 +201,8 @@ impl<K: Ord, V> PlanMap<K, V> {
 
     /// Sorts decoded entries by key and rejects duplicate keys.
     pub fn from_unique(mut entries: Vec<(K, V)>) -> Option<Self> {
-        sort_entries(&mut entries);
-        if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
-            return None;
-        }
-        Some(Self(entries))
+        commonfabric_core_oplib::collections::sort_unique_by(&mut entries, |a, b| a.0.cmp(&b.0))
+            .then_some(Self(entries))
     }
 }
 
@@ -423,4 +425,12 @@ fn flat_tables_match_ordered_collections_for_repeated_and_sparse_keys() {
     assert!(keys.remove(&128));
     assert!(keys.is_subset(&PlanSet::from([1, 2, u32::MAX])));
     assert!(!keys.is_subset(&PlanSet::from([1, 2])));
+}
+
+#[test]
+fn duplicate_detection_reports_the_earliest_repeat_in_wire_order() {
+    for ids in [vec![], vec![0], vec![u32::MAX, 1, 0]] {
+        assert_eq!(first_duplicate(ids.into_iter()), None);
+    }
+    assert_eq!(first_duplicate([9, 1, 9, 1, 9].into_iter()), Some(2));
 }

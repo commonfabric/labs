@@ -541,15 +541,15 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         self.slots.get(id.0 as usize)
     }
 
-    fn value(&self, id: ValueId) -> Check<Value> {
-        self.slot(id).copied().ok_or(UndefinedValue(id))
+    fn value(&self, id: ValueId) -> Check<&Value> {
+        self.slot(id).ok_or(UndefinedValue(id))
     }
 
     fn ty(&self, id: ValueId) -> Check<&'p TypeDef> {
         self.schema().ty(self.value(id)?.ty)
     }
 
-    fn typed(&self, id: ValueId, ty: TypeId) -> Check<Value> {
+    fn typed(&self, id: ValueId, ty: TypeId) -> Check<&Value> {
         let value = self.value(id)?;
         require(value.ty == ty, OperandType)?;
         Ok(value)
@@ -567,11 +567,12 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         require(self.outcome()? == expected, ResultType)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn exact_result(&self, ty: Option<TypeId>) -> Check {
         require(self.result == ty, ResultType)
     }
 
-    fn field_value(&self, id: ValueId, field: &FieldType) -> Check<Value> {
+    fn field_value(&self, id: ValueId, field: &FieldType) -> Check<&Value> {
         let value = self.value(id)?;
         require(
             value.ty == field.ty
@@ -627,7 +628,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
             .map(|(&id, &ty)| {
                 let value = self.value(id)?;
                 require(value.ty == ty, rejection)?;
-                Ok(value)
+                Ok(*value)
             })
             .collect()
     }

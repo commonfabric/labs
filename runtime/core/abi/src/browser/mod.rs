@@ -452,14 +452,17 @@ fn optional<T>(
     boolean(read)?.then(|| f(read)).transpose()
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn optional_blob<'a>(read: &mut Reader<'a>) -> Result<Option<&'a [u8]>> {
     boolean(read)?.then(|| blob(read)).transpose()
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn positions(read: &mut Reader<'_>) -> Result<(u64, Option<u64>)> {
     Ok((read.u64()?, optional(read, |read| read.u64())?))
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn identifier<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
     let count = read.count(4096, 1)?;
     if count == 0 {
@@ -520,6 +523,7 @@ fn table<K: Ord, V>(
     unique(entries(read, min_bytes, entry)?)
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn blob<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
     let count = read.u32()?;
     read.take(count as usize)
@@ -530,6 +534,7 @@ fn blob_out(write: &mut Writer, bytes: &[u8]) -> Result<()> {
     write.bytes(bytes)
 }
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn read_text(read: &mut Reader<'_>) -> Result<Text> {
     Ok(Text::from_utf16(&wire::text(read.text_bytes()?)))
 }

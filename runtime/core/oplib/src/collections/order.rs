@@ -43,6 +43,18 @@ fn order_entries(len: usize, entries: &mut dyn Entries) {
     }
 }
 
+/// Sorts a table and checks for adjacent duplicates with the same comparator.
+pub fn sort_unique_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> Ordering) -> bool {
+    let len = values.len();
+    sort_unique(len, &mut (values, compare))
+}
+
+#[inline(never)]
+fn sort_unique(len: usize, entries: &mut dyn Entries) -> bool {
+    order_entries(len, entries);
+    (1..len).all(|i| !entries.compare(i - 1, i).is_eq())
+}
+
 /// Keeps equal values in their input order across all payload layouts.
 pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
     order_entries(values.len(), &mut (values, compare));
