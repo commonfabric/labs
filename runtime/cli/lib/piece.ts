@@ -2528,21 +2528,25 @@ function assertSourceTargetHere(
 /**
  * The piece a served `setsrc` or `follow` changes, which the address is
  * resolved to here once: the request, the refresh, the receipt and the
- * version record all name what this returns ({@link sourceTarget}).
+ * version record all name what this returns ({@link sourceTarget}), and
+ * `setsrc --check` reviews `cell`, the piece it resolved, rather than
+ * resolving the address again.
  *
  * @throws Error as {@link sourceTarget} does.
  */
 async function servedSourceTarget(
   pieces: PiecesController,
   resolvedConfig: PieceConfig,
-): Promise<{ id: string; scope: PieceConfig["pieceScope"] }> {
+): Promise<
+  { id: string; scope: PieceConfig["pieceScope"]; cell: Cell<unknown> }
+> {
   const cell = await pieces.getPieceCell(
     resolvedConfig.piece,
     false,
     undefined,
     resolvedConfig.pieceScope,
   );
-  return sourceTarget(pieces, cell, resolvedConfig.piece);
+  return { ...sourceTarget(pieces, cell, resolvedConfig.piece), cell };
 }
 
 /**
@@ -2998,8 +3002,11 @@ export async function checkPiecePattern(
       origin: false,
     }, "so the update would not be sent.");
   }
+  // Served, the piece whose scope was checked above is the piece reviewed:
+  // the address is not resolved again, since a slot moving in between would
+  // have each check pass on a different piece.
   const piece = await pieces.get(
-    resolvedConfig.piece,
+    target?.cell ?? resolvedConfig.piece,
     false,
     undefined,
     resolvedConfig.pieceScope,

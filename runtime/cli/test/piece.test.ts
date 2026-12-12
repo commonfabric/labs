@@ -6316,29 +6316,62 @@ describe("cli piece parsing", () => {
     // advertises the field flags its build has beside
     // `patternLifecycle: false`.
 
+    // `flags` is what each read of the deployment's flags answers, in turn,
+    // the last one from then on: a list is a deployment whose connections
+    // negotiated differently. The update's stand-in connection refuses as
+    // the real one does, by the flags it reads when it sends.
     const row = async (
-      flags: Record<string, boolean>,
+      flags: Record<string, boolean> | Record<string, boolean>[],
       options: Parameters<typeof checkPiecePattern>[2],
       scope?: "user",
     ) => {
       const passed = new Error("passed");
-      const deps = {
-        loadPieces: () =>
-          Promise.resolve({
-            runtime: {
-              experimental: { serverExecution: true },
-              storageManager: {
-                serverFlags: () => Promise.resolve({ ...flags }),
-                runPatternLifecycle: () => Promise.reject(passed),
+      const reads = Array.isArray(flags) ? flags : [flags];
+      const deps = () => {
+        let read = 0;
+        const next = () => ({ ...reads[Math.min(read++, reads.length - 1)] });
+        return {
+          loadPieces: () =>
+            Promise.resolve({
+              runtime: {
+                experimental: { serverExecution: true },
+                storageManager: {
+                  serverFlags: () => Promise.resolve(next()),
+                  runPatternLifecycle: (
+                    _space: unknown,
+                    _verb: unknown,
+                    _body: unknown,
+                    sent?: {
+                      requires?: { flag: string; code: string }[];
+                    },
+                  ) => {
+                    const on = next();
+                    const refused = (sent?.requires ?? []).find((
+                      { flag },
+                    ) => on.patternLifecycle !== true || on[flag] !== true)
+                      ?.code ??
+                      (on.patternLifecycle === true
+                        ? undefined
+                        : "lifecycle-unsupported");
+                    return Promise.reject(
+                      refused === undefined
+                        ? passed
+                        : Object.assign(new Error(refused), {
+                          name: "PatternLifecycleRefusal",
+                          code: refused,
+                        }),
+                    );
+                  },
+                },
               },
-            },
-            getSpace: () => SPACE_DID,
-            getPieceCell: () => Promise.resolve(servedPieceCell(scope)),
-            get: () => Promise.reject(passed),
-          } as any),
-        resolvePieceAddress: () => Promise.resolve(PIECE),
-        getPinnedProgramFromFile: () =>
-          Promise.resolve({ main: "/main.tsx", files: [] }),
+              getSpace: () => SPACE_DID,
+              getPieceCell: () => Promise.resolve(servedPieceCell(scope)),
+              get: () => Promise.reject(passed),
+            } as any),
+          resolvePieceAddress: () => Promise.resolve(PIECE),
+          getPinnedProgramFromFile: () =>
+            Promise.resolve({ main: "/main.tsx", files: [] }),
+        };
       };
       const config = {
         apiUrl: API_URL,
@@ -6357,14 +6390,14 @@ describe("cli piece parsing", () => {
           config,
           { mainPath: "/main.tsx" },
           options,
-          deps,
+          deps(),
         )
           .then(() => "returned", verdict),
         update: await setPiecePattern(
           config,
           { mainPath: "/main.tsx" },
           options,
-          deps,
+          deps(),
         )
           .then(() => "returned", verdict),
       };
@@ -6392,6 +6425,46 @@ describe("cli piece parsing", () => {
     expect(await row(unserved, { expectedRevision: "revision-1" }))
       .toEqual(both("revision-unsupported"));
     expect(await row(unserved, {})).toEqual(both("lifecycle-unsupported"));
+  });
+
+  it("checks one served target: the piece whose scope it checked is the piece whose compatibility it reviews (#10535 round 5, finding 2)", async () => {
+    // The alias resolves to a space-scoped piece whose review fails; a
+    // second lookup of the alias would find another piece, which passes.
+    const resolved = servedPieceCell();
+    const controller = (compatible: boolean) => ({
+      getCell: () => servedPieceCell(),
+      checkPattern: () =>
+        Promise.resolve({
+          compatible,
+          issues: {},
+          ...(compatible ? {} : { message: "the resolved piece refuses" }),
+          candidate: { identity: "C".repeat(43), symbol: "default" },
+        }),
+    });
+    const report = await checkPiecePattern(
+      { apiUrl: API_URL, space: SPACE, identity: ID, piece: "notes" },
+      { mainPath: "/main.tsx" },
+      {},
+      {
+        loadPieces: () =>
+          Promise.resolve({
+            runtime: {
+              experimental: { serverExecution: true },
+              storageManager: {
+                serverFlags: () => Promise.resolve({ patternLifecycle: true }),
+              },
+            },
+            getSpace: () => SPACE_DID,
+            getPieceCell: () => Promise.resolve(resolved),
+            get: (address: unknown) =>
+              Promise.resolve(controller(address !== resolved)),
+          } as any),
+        resolvePieceAddress: () => Promise.resolve(PIECE),
+        getPinnedProgramFromFile: () =>
+          Promise.resolve({ main: "/main.tsx", files: [] }),
+      },
+    );
+    expect(report.compatible).toBe(false);
   });
 
   it("ends a `setsrc --check` refused `revision-unsupported` with the update's exit status for it", async () => {
