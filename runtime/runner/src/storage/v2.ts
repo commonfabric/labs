@@ -8288,20 +8288,15 @@ export class SpaceReplica
     if (
       views.length > 0 && client.serverFlags?.viewScopedReplicationV1 !== true
     ) return false;
-    await session.viewSetSync(views, ({ view, precedingSyncs, sync }) => {
-      if (this.#closed) return;
-      this.#watchView = view;
-      for (const received of [...precedingSyncs, sync]) {
-        const frame = this.#withoutLocalSessionDocuments(received);
-        this.#applySessionSync(
-          isCurrent() ? frame : { ...frame, viewPlans: undefined },
-          "integrate",
-        );
-        // A document that only a replaced or released view covered leaves with
-        // the view, and a later read of it loads it again.
-        if (frame.removes.length > 0) this.#forgetRemoved(frame.removes);
-      }
-      this.#consumeWatchView(view);
+    await session.viewSetSync(views, (mutation) => {
+      // A retired owner's answer still brings its documents, but no plans.
+      const strip = (frame: SessionSync): SessionSync =>
+        isCurrent() ? frame : { ...frame, viewPlans: undefined };
+      this.#integrateRelease({
+        ...mutation,
+        precedingSyncs: mutation.precedingSyncs.map(strip),
+        sync: strip(mutation.sync),
+      });
     });
     return !this.#closed && isCurrent();
   }
@@ -9527,18 +9522,10 @@ export class SpaceReplica
     const roots = released.map((root) => root.address);
     this.#onWatchesReleased?.(roots);
     try {
-      const { view } = await session.watchRemoveSync(watchIds, (mutation) => {
-        if (this.#closed) return;
-        // A document something began to hold while the removal was on its
-        // way keeps its value and is watched again on its own; the answer to
-        // that watch brings it up to date.
-        const { sync: applied, held } = this.#keepHeld(
-          this.#withoutLocalSessionDocuments(mutation.sync),
-        );
-        this.#integrateWatchMutation({ ...mutation, sync: applied });
-        this.#forgetRemoved(applied.removes);
-        for (const remove of held) this.#watchAgain(remove);
-      });
+      const { view } = await session.watchRemoveSync(
+        watchIds,
+        (mutation) => this.#integrateRelease(mutation),
+      );
       if (this.#closed) view.close();
     } catch (error) {
       if (!this.#closed) {
@@ -9727,6 +9714,23 @@ export class SpaceReplica
     }
     applyResponse(sync);
     this.#consumeWatchView(view);
+  }
+
+  /**
+   * Integrates the answer to a watch mutation that lets documents go, unless
+   * the replica has closed. Each document the answer removes is dropped, so
+   * that a later read loads it again, except one that something holds: it
+   * keeps its value and is watched again on its own, and the answer to that
+   * watch brings it up to date.
+   */
+  #integrateRelease(mutation: MemoryV2Client.WatchMutationResult): void {
+    if (this.#closed) return;
+    const { sync, held } = this.#keepHeld(
+      this.#withoutLocalSessionDocuments(mutation.sync),
+    );
+    this.#integrateWatchMutation({ ...mutation, sync });
+    this.#forgetRemoved(sync.removes);
+    for (const remove of held) this.#watchAgain(remove);
   }
 
   async commitNative(
