@@ -1481,6 +1481,114 @@ describe("piece-command-actions", () => {
         await Deno.remove(directory, { recursive: true });
       }
     });
+
+    it("refuses `setsrc --check` as it refuses `setsrc`, served and in process, through a value-slot handle into another space, and neither piece changes", async () => {
+      // The slot is a direct handle: it resolves as typed and opens the
+      // foreign piece it holds a link to. The update refused it before
+      // dispatch; the check opened it and judged it against this space.
+      const pattern = await runtime.patternManager.compilePattern(CARD, {
+        space,
+      });
+      const other = (await Identity.generate()).did();
+      const address = runtime.getCell(space, "a slot target two spaces hold")
+        .getAsNormalizedFullLink().id;
+      const local = runtime.getCellFromEntityId(space, address);
+      const foreign = runtime.getCellFromEntityId(other, address);
+      await runtime.runSynced(local, pattern, {});
+      await runtime.runSynced(foreign, pattern, {});
+      const slot = runtime.getCell(space, "a slot into another space");
+      const write = await runtime.editWithRetry((tx) =>
+        slot.withTx(tx).set(foreign.getAsLink())
+      );
+      expect(write.error).toBeUndefined();
+      await pieces.synced();
+      const ref = runtime.patternManager.getArtifactEntryRef(pattern)!;
+      const servedStorage = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const sent: string[] = [];
+      const servedRuntime = new Runtime({
+        apiUrl: new URL("http://localhost:9999"),
+        storageManager: Object.assign(servedStorage, {
+          serverFlags: () =>
+            Promise.resolve({
+              patternLifecycle: true,
+              patternLifecycleScopes: true,
+              patternLifecycleOrigins: true,
+            }),
+          runPatternLifecycle: (_space: unknown, verb: string) => {
+            sent.push(verb);
+            return Promise.reject(new Error("no verb is sent here"));
+          },
+        }),
+        experimental: { serverExecution: true },
+      });
+      const servedPieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space }),
+        servedRuntime,
+      );
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      // A distinct candidate the piece's pattern accepts.
+      await Deno.writeTextFile(
+        mainPath,
+        `${CARD.files[0].contents}\n// the candidate\n`,
+      );
+      const config = {
+        apiUrl: "http://localhost:9999",
+        identity: "/nonexistent/keyfile",
+        space,
+        piece: entityRefToString(slot.entityId),
+      };
+      try {
+        await servedPieces.synced();
+        const verdicts: Record<string, string> = {};
+        const verdict = (work: Promise<unknown>) =>
+          work.then(
+            () => "passed",
+            (error: Error) =>
+              error.message.includes("redirects to a piece in space")
+                ? "foreign"
+                : `failed: ${error.message}`,
+          );
+        for (
+          const [lane, laneDeps] of [
+            ["served", {
+              ...deps,
+              loadPieces: () => Promise.resolve(servedPieces),
+              pullServed: () => Promise.resolve(),
+            }],
+            ["in process", deps],
+          ] as const
+        ) {
+          verdicts[`${lane} check`] = await verdict(
+            checkPiecePattern(config, { mainPath }, {
+              expectedPattern: ref,
+            }, laneDeps),
+          );
+          verdicts[`${lane} setsrc`] = await verdict(
+            setPiecePattern(config, { mainPath }, {
+              expectedPattern: ref,
+            }, laneDeps),
+          );
+        }
+
+        expect(verdicts).toEqual({
+          "served check": "foreign",
+          "served setsrc": "foreign",
+          "in process check": "foreign",
+          "in process setsrc": "foreign",
+        });
+        expect(sent).toEqual([]);
+        await pieces.synced();
+        expect(getPieceSourceSnapshot(local)?.pattern).toEqual(ref);
+        expect(getPieceSourceSnapshot(foreign)?.pattern).toEqual(ref);
+      } finally {
+        await servedRuntime.dispose();
+        await servedStorage.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
   });
 
   describe("untilInterrupted()", () => {

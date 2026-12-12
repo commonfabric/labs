@@ -2467,17 +2467,40 @@ async function resolveSlugSourceCell(
 }
 
 /**
- * The piece a served `setsrc` or `follow` changes: the one the address opens
- * in process, named by its own id and the scope of the instance it is. The
- * address is resolved here once, and the request, the refresh, the receipt
- * and the version record all name what this returns. A handle passes through
- * resolution as typed, and an alias (a value-link slot) opens the piece it
- * redirects to, whose instance may be at another scope than the slot's: an
- * id sent with the slot's scope names a different instance of the piece, or
- * none.
+ * The piece a source verb acts on, `cell` as the address `address` opened it:
+ * named by its own id and the scope of the instance it is. Every source verb
+ * runs this one validation on the cell it reads or writes, `setsrc --check`
+ * as well as `setsrc` and `follow`, served or in process, so the check
+ * refuses every target the update would. An alias (a value-link slot) opens
+ * the piece it redirects to, whose instance may be at another scope than the
+ * slot's: an id sent with the slot's scope names a different instance of the
+ * piece, or none.
  *
  * @throws Error when the address redirects to a piece in another space,
- * which a verb sent on this space's connection cannot name.
+ * which a verb on this space's connection cannot name, and which a check
+ * here would judge against this space's patterns.
+ */
+function sourceTarget(
+  pieces: PiecesController,
+  cell: Cell<unknown>,
+  address: string,
+): { id: string; scope: PieceConfig["pieceScope"] } {
+  const link = cell.getAsNormalizedFullLink();
+  if (link.space !== pieces.getSpace()) {
+    throw new Error(
+      `${address} redirects to a piece in space ${link.space}; ` +
+        `address that piece in its own space.`,
+    );
+  }
+  return { id: pieceId(cell), scope: link.scope ?? "space" };
+}
+
+/**
+ * The piece a served `setsrc` or `follow` changes, which the address is
+ * resolved to here once: the request, the refresh, the receipt and the
+ * version record all name what this returns ({@link sourceTarget}).
+ *
+ * @throws Error as {@link sourceTarget} does.
  */
 async function servedSourceTarget(
   pieces: PiecesController,
@@ -2489,14 +2512,7 @@ async function servedSourceTarget(
     undefined,
     resolvedConfig.pieceScope,
   );
-  const link = cell.getAsNormalizedFullLink();
-  if (link.space !== pieces.getSpace()) {
-    throw new Error(
-      `${resolvedConfig.piece} redirects to a piece in space ${link.space}; ` +
-        `address that piece in its own space.`,
-    );
-  }
-  return { id: pieceId(cell), scope: link.scope ?? "space" };
+  return sourceTarget(pieces, cell, resolvedConfig.piece);
 }
 
 /**
@@ -2693,6 +2709,7 @@ export async function followPieceSource(
     undefined,
     resolvedConfig.pieceScope,
   );
+  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
   const action = { kind: "repoint" as const, url: origin };
   const pins = followPins(options);
   const reviewed = await piece.changeSource(action, pins);
@@ -2863,6 +2880,7 @@ export async function setPiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
+  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
   const receipt = await piece.setPattern(program, {
     repository: entry.repository,
     ...(options.dangerouslyAllowIncompatibleSchema
@@ -2904,7 +2922,8 @@ export async function setPiecePattern(
  * neither revision option, either refuses as the update would, before the
  * piece is read.
  *
- * @throws PieceSourceChangedError when the piece is off
+ * @throws Error when the address redirects to a piece in another space, as
+ * the update would; PieceSourceChangedError when the piece is off
  * `options.expectedPattern` or `options.expectedRevision`;
  * `PieceSourceRevisionExistsError` when its log holds `options.revisionId`;
  * `ServedLifecycleError` (`revision-unsupported`) for either revision option
@@ -2945,6 +2964,8 @@ export async function checkPiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
+  // The target the update would refuse, this refuses.
+  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
   // The preconditions are compared with the state the review reads, so the
   // verdict is about the piece they describe.
   return await piece.checkPattern(program, {
