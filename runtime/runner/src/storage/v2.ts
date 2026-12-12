@@ -9650,13 +9650,13 @@ export class SpaceReplica
 
   /**
    * Watches on its own a document a release removed while something holds it.
-   * If that fails, the document keeps its value and the next pass
-   * tries again (`#owedWatches`), since a reader of it need not load it
-   * again. If the space refuses the watch outright, the document is removed
-   * as the release removed it, so that its readers meet the refusal rather
-   * than keep a value the session no longer keeps current; one with a local
-   * write pending keeps that write over an emptied base, as under any
-   * removal.
+   * If that fails, the document keeps its value, since a reader of it need
+   * not load it again, and the next pass tries again (`#owedWatches`) unless
+   * the server has retracted the document meanwhile (`#retractedHeld`). If
+   * the space refuses the watch outright, the document is removed as the
+   * release removed it, so that its readers meet the refusal rather than
+   * keep a value the session no longer keeps current; one with a local write
+   * pending keeps that write over an emptied base, as under any removal.
    */
   #watchAgain(remove: SessionSync["removes"][number]): void {
     const key = this.#docKeyOf(removedAddress(remove));
