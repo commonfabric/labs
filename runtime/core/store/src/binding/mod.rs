@@ -53,6 +53,10 @@ pub enum Error {
     Format(&'static str),
     WritePoisoned,
     WalBudgetExceeded,
+
+    /// A failed commit may be recovered because WAL cleanup was unconfirmed.
+    CommitOutcomeIndeterminate,
+
     CheckpointBusy,
     CheckpointClosed,
 }
@@ -71,6 +75,9 @@ impl fmt::Display for Error {
             }
             Self::WalBudgetExceeded => {
                 formatter.write_str("A write transaction exceeded the 512-frame WAL budget")
+            }
+            Self::CommitOutcomeIndeterminate => {
+                formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
             }
             Self::CheckpointBusy => {
                 formatter.write_str("A read snapshot is holding back the WAL checkpoint")
@@ -478,8 +485,12 @@ fn transaction<T>(
             Err(error)
         }
     };
-    if budget.finish() {
-        return Err(Error::WalBudgetExceeded);
+    match budget.finish() {
+        probe::WalStatus::AbortUnconfirmed => {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        probe::WalStatus::LimitHit => return Err(Error::WalBudgetExceeded),
+        probe::WalStatus::Ok => {}
     }
     if result.is_ok() {
         db.record_commit();
@@ -705,7 +716,10 @@ mod tests {
         };
         write(&mut store, "before").unwrap();
         store.take_work();
-        let error = probe::with_failed_fullfsync(|| write(&mut store, "failed")).unwrap_err();
+        let error = probe::with_failed_fullfsync(probe::FullSyncFailure::Commit, || {
+            write(&mut store, "failed")
+        })
+        .unwrap_err();
         assert!(
             matches!(error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
             if error.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC)
@@ -737,6 +751,28 @@ mod tests {
         std::fs::remove_file(dir.path().join("failed-fullfsync-shm")).unwrap();
         let reopened = Store::open(&path).unwrap();
         assert_eq!(read(&reopened.db), ["before"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn t_store_7_commit_outcome_is_indeterminate_if_wal_cleanup_fails() {
+        for failure in [
+            probe::FullSyncFailure::CommitAndCleanup,
+            probe::FullSyncFailure::CommitAndCleanupSync,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path().join("unconfirmed-abort")).unwrap();
+            write_position(&mut store, 1).unwrap();
+            store.take_work();
+
+            let error = probe::with_failed_fullfsync(failure, || write_position(&mut store, 2))
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::CommitOutcomeIndeterminate),
+                "{failure:?}: {error:?}"
+            );
+            assert_eq!(store.take_work().transactions, 0, "{failure:?}");
+        }
     }
 
     #[test]

@@ -29,7 +29,17 @@ pub(super) fn io_counts() -> [u64; 4] {
 }
 
 #[cfg(all(test, target_os = "macos"))]
-pub(super) fn with_failed_fullfsync<T>(write: impl FnOnce() -> T) -> T {
+#[derive(Clone, Copy, Debug)]
+#[repr(i32)]
+// Discriminants match the fault modes passed to `cf_store_fail_fullfsync()`.
+pub(super) enum FullSyncFailure {
+    Commit = 1,
+    CommitAndCleanup = 2,
+    CommitAndCleanupSync = 3,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn with_failed_fullfsync<T>(failure: FullSyncFailure, write: impl FnOnce() -> T) -> T {
     unsafe extern "C" {
         fn cf_store_fail_fullfsync(fail: i32);
     }
@@ -42,8 +52,15 @@ pub(super) fn with_failed_fullfsync<T>(write: impl FnOnce() -> T) -> T {
     }
     let _reset = Reset;
     // The commit runs on the calling thread.
-    unsafe { cf_store_fail_fullfsync(1) };
+    unsafe { cf_store_fail_fullfsync(failure as i32) };
     write()
+}
+
+/// Outcome of the WAL guard for one write transaction.
+pub(super) enum WalStatus {
+    Ok,
+    LimitHit,
+    AbortUnconfirmed,
 }
 
 pub(super) struct WalBudget<'a> {
@@ -65,10 +82,15 @@ impl<'a> WalBudget<'a> {
         })
     }
 
-    pub(super) fn finish(mut self) -> bool {
+    pub(super) fn finish(mut self) -> WalStatus {
         self.active = false;
         // The connection lives through the call and owns its WAL file.
-        unsafe { cf_store_budget_end(self.connection.handle()) != 0 }
+        match unsafe { cf_store_budget_end(self.connection.handle()) } {
+            0 => WalStatus::Ok,
+            1 => WalStatus::LimitHit,
+            2 => WalStatus::AbortUnconfirmed,
+            status => unreachable!("Unknown WAL guard status {status}"),
+        }
     }
 }
 

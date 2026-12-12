@@ -34,6 +34,7 @@ typedef struct {
     sqlite3_int64 wal_limit_bytes;
     sqlite3_int64 wal_first_frame;
     int wal_limit_hit;
+    int wal_abort_unconfirmed;
     int wal_pad_commit;
     int wal_commit_reserved;
 #ifdef __APPLE__
@@ -50,6 +51,7 @@ static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
 static _Thread_local uint64_t full_syncs;
 #ifdef __APPLE__
+enum { FAIL_COMMIT_SYNC = 1, FAIL_WAL_CLEANUP = 2, FAIL_WAL_CLEANUP_SYNC = 3 };
 static _Thread_local int fail_fullfsync;
 
 void cf_store_fail_fullfsync(int fail) {
@@ -152,18 +154,25 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
 }
 
 #ifdef __APPLE__
-/** Discards written WAL bytes that a failed full sync leaves recoverable. */
-static void discard_unsynced_wal(ObservedFile *file) {
+/** Persists removal or invalidation of a failed commit's WAL tail. */
+static int discard_unsynced_wal(ObservedFile *file, int fd) {
     sqlite3_file *inner = underlying(&file->file);
     sqlite3_int64 restore_size = file->last_synced_wal_size;
-    if (file->methods->xTruncate(inner, restore_size) == SQLITE_OK) return;
-
-    // Recovery stops at an invalid WAL magic number or frame page number.
-    const unsigned char zero[4] = {0};
-    int result = file->methods->xWrite(inner, zero, sizeof(zero), restore_size);
-    if (result != SQLITE_OK) {
-        sqlite3_log(result, "cannot discard unsynced WAL tail: %s", file->path);
+    if (fail_fullfsync == FAIL_WAL_CLEANUP ||
+        file->methods->xTruncate(inner, restore_size) != SQLITE_OK) {
+        // Recovery stops at an invalid WAL magic number or frame page number.
+        const unsigned char zero[4] = {0};
+        int result = fail_fullfsync == FAIL_WAL_CLEANUP ? SQLITE_IOERR_WRITE :
+            file->methods->xWrite(inner, zero, sizeof(zero), restore_size);
+        if (result != SQLITE_OK) return result;
     }
+
+    // Persist the cleanup so crash recovery cannot replay the failed commit.
+    if (fail_fullfsync == FAIL_WAL_CLEANUP_SYNC ||
+        fcntl(fd, F_FULLFSYNC, 0) != 0) {
+        return SQLITE_IOERR_FSYNC;
+    }
+    return SQLITE_OK;
 }
 #endif
 
@@ -181,7 +190,12 @@ static int Sync(sqlite3_file *file, int flags) {
             // these frames. Cleanup belongs to the writer holding the lock.
             if (observed->wal_frame_size != 0 &&
                 observed->wal_write_end > observed->last_synced_wal_size) {
-                discard_unsynced_wal(observed);
+                int result = discard_unsynced_wal(observed, fd);
+                if (result != SQLITE_OK) {
+                    observed->wal_abort_unconfirmed = 1;
+                    sqlite3_log(result, "Cannot persist WAL cleanup for %s",
+                                observed->path);
+                }
             }
             return SQLITE_IOERR_FSYNC;
         }
@@ -285,6 +299,7 @@ int cf_store_budget_begin(sqlite3 *db, int page_size, int frames) {
     file->wal_limit_bytes = (sqlite3_int64)frames * file->wal_frame_size;
     file->wal_first_frame = 0;
     file->wal_limit_hit = 0;
+    file->wal_abort_unconfirmed = 0;
     file->wal_commit_reserved = 0;
 #ifdef __APPLE__
     file->wal_write_end = 0;
@@ -296,13 +311,18 @@ int cf_store_budget_begin(sqlite3 *db, int page_size, int frames) {
     return SQLITE_OK;
 }
 
+enum { WAL_STATUS_OK = 0, WAL_LIMIT_HIT = 1, WAL_ABORT_UNCONFIRMED = 2 };
+
 int cf_store_budget_end(sqlite3 *db) {
     sqlite3_file *wal = NULL;
     int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &wal);
-    if (rc != SQLITE_OK || wal == NULL || wal->pMethods != &methods_v2) return 0;
+    if (rc != SQLITE_OK || wal == NULL || wal->pMethods != &methods_v2) {
+        return WAL_STATUS_OK;
+    }
     ObservedFile *file = (ObservedFile *)wal;
     file->wal_frame_size = 0;
-    return file->wal_limit_hit;
+    if (file->wal_abort_unconfirmed) return WAL_ABORT_UNCONFIRMED;
+    return file->wal_limit_hit ? WAL_LIMIT_HIT : WAL_STATUS_OK;
 }
 
 static _Thread_local int wal_frames;
