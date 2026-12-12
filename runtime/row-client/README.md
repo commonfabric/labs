@@ -25,14 +25,54 @@ includes the first delivery, registered components and worker assets in the
 navigation response. The worker verifies the first paint before adopting it.
 Development signers last for one server process.
 
-Both survey launchers compile the source module and start a disposable loopback
-server. The fixture loader resolves signer indices and loads ordered rows and
-tagged values against the compiled schema. Pass `--serve` to keep it running.
-With `--verify`, Chrome checks two viewers, including message windows, quotes
-and thread children in FabriChat, and owner tabs, the overview child and visitor
-redaction in Home. Add `--extended` to also exercise the private conversation
-editor or favorite removal. These checks fail if the server refuses the
-corresponding projection or write.
+Both survey launchers compile the source module and start a loopback server. The
+fixture loader resolves signer indices and loads ordered rows and tagged values
+against the compiled schema. With `--verify`, Chrome checks two viewers,
+including message windows, quotes and thread children in FabriChat, and owner
+tabs, the overview child and visitor redaction in Home. Add `--extended` to also
+exercise the private conversation editor or favorite removal. These checks fail
+if the server refuses the corresponding projection or write.
+
+## Live FabriChat and Home demos
+
+Run each launcher from the repository root in its own terminal. The examples use
+`bernis-macbook-pro.saga-castor.ts.net`. Substitute your machine's full tailnet
+name when running elsewhere.
+
+```sh
+deno run -A runtime/row-client/scripts/fabrichat-browser.ts --serve --port 8092 \
+  --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8092
+deno run -A runtime/row-client/scripts/home-browser.ts --serve --port 8093 \
+  --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8093
+```
+
+Open `http://127.0.0.1:8092/` for the Garden club conversation or
+`http://127.0.0.1:8093/` for the Home owner's overview, spaces and favorites.
+Append `?viewer=1` for a second participant or the Home visitor. Each launcher
+keeps its seeded database and signers alive until you stop it with Ctrl+C.
+Restarting creates a fresh fixture.
+
+Restrict the proxy to trusted tailnet users. Anyone who can reach a demo can
+select either development signer. To enable HTTPS, run these commands in another
+terminal and open the HTTPS URLs given to `--dev-origin`.
+
+```sh
+tailscale serve --bg --https=8092 http://127.0.0.1:8092
+tailscale serve --bg --https=8093 http://127.0.0.1:8093
+```
+
+The background proxies outlive the launchers. Remove these routes with
+`tailscale serve --https=8092 off` and `tailscale serve --https=8093 off`.
+
+The shell binds only to `127.0.0.1`. Each `--dev-origin ORIGIN` adds to the
+optional `dev_origins` array in `server.json`. Supply an exact HTTP or HTTPS
+origin with a host and optional port. Credentials, wildcards, paths (including a
+trailing slash), queries and fragments fail startup. A proxy can preserve the
+configured authority in `Host` or rewrite it to the loopback listener. The
+browser opens the relative live path using `ws` over HTTP or `wss` over HTTPS.
+Each socket requires the matching origin and the navigation's one-use cookie.
+
+## Compiler fixture
 
 The compiler test compares the current executable's handler and query traces
 with the reference. To replay the 97,704-byte compiler fixture under its
@@ -182,5 +222,6 @@ Run these commands from the repository root.
 
 ```sh
 deno task --cwd runtime/row-client test
+deno test -A runtime/row-client/integration/serve.test.ts
 deno check runtime/row-client/src/mod.ts runtime/row-client/test/*.test.ts
 ```

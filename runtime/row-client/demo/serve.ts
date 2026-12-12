@@ -1,6 +1,8 @@
 #!/usr/bin/env -S deno run -A
-/** Serves a private, prefilled navigation for each loopback development viewer. */
 
+/** Serves prefilled development sessions directly or through a loopback proxy. */
+
+import { parseArgs } from "@std/cli/parse-args";
 import { dirname, join } from "@std/path";
 
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
@@ -11,6 +13,7 @@ import {
   encodeMessage,
   FrameWriter,
 } from "../src/protocol/mod.ts";
+import { developmentOrigins } from "./origins.ts";
 import { openSession } from "./session.ts";
 
 // Deno supplies origin headers through its extended socket constructor.
@@ -42,7 +45,6 @@ function relay(upstream: WebSocket, remove: () => void) {
     connect(request: Request) {
       if (
         peer || !request.headers.get("cookie")?.split("; ").includes(cookie) ||
-        request.headers.get("origin") !== new URL(request.url).origin ||
         request.headers.get("upgrade")?.toLowerCase() !== "websocket"
       ) return new Response(null, { status: 403 });
       const { socket, response } = Deno.upgradeWebSocket(request);
@@ -60,7 +62,12 @@ function relay(upstream: WebSocket, remove: () => void) {
 }
 
 /** A development navigation selects a signer. Only its cookie can resume it. */
-async function handler(native: string, dir: string) {
+async function handler(
+  native: string,
+  dir: string,
+  origins: ReadonlyMap<string, string>,
+) {
+  const authorities = new Set(origins.values());
   const { root, plans } = JSON.parse(
     await Deno.readTextFile(join(dir, "manifest.json")),
   );
@@ -73,12 +80,25 @@ async function handler(native: string, dir: string) {
   const worker = (await Deno.readFile(join(assets, "worker.js"))).toBase64();
   const js = await Deno.readTextFile(join(assets, "main.js"));
   const sessions = new Map<string, ReturnType<typeof relay>>();
-  return async (request: Request) => {
-    const url = new URL(request.url);
-    if (url.hostname !== "127.0.0.1" || request.method !== "GET") {
+  return async (request: Request, port: number) => {
+    const host = request.headers.get("host");
+    const local = host === "127.0.0.1:" + port ||
+      (port === 80 && host === "127.0.0.1");
+    if (
+      !host || (!local && !authorities.has(host)) || request.method !== "GET"
+    ) {
       return new Response(null, { status: 403 });
     }
+    const url = new URL(request.url);
     if (url.pathname !== "/") {
+      // A proxy can preserve Host or rewrite it to the listener. Only the
+      // listener itself has an implicit HTTP origin.
+      const origin = request.headers.get("origin");
+      const allowed = origin &&
+        (local
+          ? origin === url.origin || origins.has(origin)
+          : origins.get(origin) === host);
+      if (!allowed) return new Response(null, { status: 403 });
       return sessions.get(url.pathname)?.connect(request) ??
         new Response(null, { status: 404 });
     }
@@ -157,10 +177,26 @@ async function handler(native: string, dir: string) {
 
 /** Reserves the configured port for the shell and keeps the native port private. */
 async function serve() {
-  const path = Deno.args.at(-1)!;
-  const config = JSON.parse(await Deno.readTextFile(path));
-  const match = /^127\.0\.0\.1:(\d+)$/.exec(config.listen);
-  if (!match) throw new Error("Expected a loopback listener");
+  const args = parseArgs(Deno.args, {
+    string: ["dev-origin", "dev-principals", "_"],
+    collect: ["dev-origin"],
+    unknown(arg) {
+      if (arg.startsWith("-")) throw new Error("Unknown shell option.");
+      return true;
+    },
+  });
+  const [path] = args._;
+  if (!path || args._.length !== 1) {
+    throw new Error("Expected one config path.");
+  }
+  const { dev_origins, ...config } = JSON.parse(await Deno.readTextFile(path));
+  const origins = developmentOrigins(args["dev-origin"], dev_origins);
+  const principals = args["dev-principals"];
+  const match = typeof config.listen === "string" &&
+    /^127\.0\.0\.1:(\d+)$/.exec(config.listen);
+  if (!match || Number(match[1]) > 65535) {
+    throw new Error("Expected a loopback listener");
+  }
   const local = await Deno.makeTempFile();
   await Deno.writeTextFile(
     local,
@@ -173,7 +209,9 @@ async function serve() {
         import.meta.url,
       ),
     {
-      args: [...Deno.args.slice(0, -1), local],
+      args: principals === undefined
+        ? [local]
+        : ["--dev-principals", principals, local],
       stderr: "piped",
     },
   ).spawn();
@@ -209,13 +247,13 @@ async function serve() {
     }),
   );
   try {
-    const handle = await handler(await ready.promise, dirname(path));
+    const handle = await handler(await ready.promise, dirname(path), origins);
     const server = Deno.serve({
       hostname: "127.0.0.1",
       port: Number(match[1]),
       onListen: ({ port }) =>
         console.error("Row shell listening on 127.0.0.1:" + port),
-    }, handle);
+    }, (request): Promise<Response> => handle(request, server.addr.port));
     await child.status;
     await server.shutdown();
   } finally {

@@ -1,6 +1,6 @@
 /**
- * Runs the unmodified survey on the local row server. Use --serve --port 8092
- * to leave the process attached, or --verify for two independent Chrome tabs.
+ * Runs the survey on the loopback row server. Use `--serve` to keep the
+ * fixture running or `--verify` for two independent Chrome tabs.
  */
 
 import { parseArgs } from "@std/cli/parse-args";
@@ -11,6 +11,7 @@ import { chromium, type Page } from "playwright-core";
 
 import type { CompiledPattern } from "@commonfabric/pattern-compiler";
 
+import { developmentOrigins } from "../demo/origins.ts";
 import { decodeServerMessage } from "../src/protocol/mod.ts";
 import { build } from "./build-browser.ts";
 
@@ -250,25 +251,37 @@ export async function launch(
 ) {
   const args = parseArgs(Deno.args, {
     boolean: ["serve", "verify", "extended"],
-    string: ["port"],
+    string: ["port", "dev-origin"],
+    collect: ["dev-origin"],
+    unknown() {
+      throw new Error("Unknown demo argument.");
+    },
   });
-  const port = Number(args.port ?? (args.serve ? defaultPort : 0));
+  const origins = developmentOrigins(args["dev-origin"]);
+  const port = args.port ?? String(args.serve ? defaultPort : 0);
   if (
-    args.serve && args.verify || args._.length || !Number.isInteger(port) ||
-    port < 0 || port > 65535
+    args.serve && args.verify || args._.length || !/^\d+$/.test(port) ||
+    Number(port) > 65535
   ) {
-    throw new Error("Choose --verify or --serve [--port PORT].");
+    throw new Error(
+      "Choose `--verify` or `--serve [--port PORT] [--dev-origin ORIGIN]...`.",
+    );
   }
   const dir = await Deno.makeTempDir();
   try {
     const [server, ...params] = await build(
       join(root, "base/pattern-language/survey", survey, "main.tsx"),
       dir,
-      "127.0.0.1:" + port,
+      "127.0.0.1:" + Number(port),
       (compiled) => bootstrap(compiled, rows),
     );
     const child = new Deno.Command(server, {
-      args: params,
+      args: [
+        ...Array.from(origins.keys()).flatMap((
+          origin,
+        ) => ["--dev-origin", origin]),
+        ...params,
+      ],
       env: { ROW_FIXTURE_SERVER: await fixtureServer(dir) },
       stderr: "piped",
     }).spawn();
@@ -306,7 +319,9 @@ export async function launch(
     Deno.addSignalListener("SIGTERM", stop);
     try {
       const origin = await ready.promise;
-      console.log(origin + "/?viewer=0", origin + "/?viewer=1");
+      for (const url of [origin, ...origins.keys()]) {
+        console.log(url + "/?viewer=0", url + "/?viewer=1");
+      }
       if (args.serve) {
         const result = await status;
         if (
