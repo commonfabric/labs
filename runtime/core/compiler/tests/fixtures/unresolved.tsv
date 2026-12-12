@@ -1,0 +1,407 @@
+case	file	line	column	Unresolved type
+lunch-poll	survey/lunch-poll/main.tsx	167	3	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	186	3	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	201	3	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	214	3	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	229	29	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	238	3	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	275	3	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	281	35	intersection; write a record or extend an interface
+lunch-poll	survey/lunch-poll/main.tsx	305	26	write type arguments for pattern
+topics	survey/topics/main.ts	159	24	intersection; write a record or extend an interface
+topics	survey/topics/main.ts	209	10	intersection; write a record or extend an interface
+topics	survey/topics/main.ts	213	5	intersection; write a record or extend an interface
+topics	survey/topics/main.ts	240	10	intersection; write a record or extend an interface
+topics	survey/topics/main.ts	244	5	intersection; write a record or extend an interface
+topics	survey/topics/main.ts	276	3	intersection; write a record or extend an interface
+topics	survey/topics/main.ts	323	23	write type arguments for pattern
+fabrichat	survey/fabrichat/main.tsx	63	3	intersection; write a record or extend an interface
+fabrichat	survey/fabrichat/main.tsx	174	36	write type arguments for pattern
+fabrichat	survey/fabrichat/main.tsx	241	40	write type arguments for pattern
+fabrichat	survey/fabrichat/main.tsx	305	26	write type arguments for pattern
+home	survey/home/main.tsx	125	3	intersection; write a record or extend an interface
+home	survey/home/main.tsx	202	29	write type arguments for pattern
+home	survey/home/main.tsx	236	30	write type arguments for pattern
+home	survey/home/main.tsx	261	21	write type arguments for pattern
+mixed-list	survey/mixed-list/main.tsx	55	32	write type arguments for pattern
+mixed-list	survey/mixed-list/main.tsx	117	26	write type arguments for pattern
+mixed-list	survey/mixed-list/main.tsx	196	15	intersection; write a record or extend an interface
+mixed-list	survey/mixed-list/main.tsx	200	35	write type arguments for pattern
+mixed-list	survey/mixed-list/main.tsx	203	7	intersection; write a record or extend an interface
+mixed-list	survey/mixed-list/main.tsx	209	37	write type arguments for pattern
+mixed-list	survey/mixed-list/main.tsx	210	24	intersection; write a record or extend an interface
+mixed-list	survey/mixed-list/main.tsx	215	34	write type arguments for pattern
+mixed-list	survey/mixed-list/main.tsx	218	7	intersection; write a record or extend an interface
+mixed-board	survey/mixed-board/main.tsx	76	18	intersection; write a record or extend an interface
+mixed-board	survey/mixed-board/main.tsx	108	3	intersection; write a record or extend an interface
+mixed-board	survey/mixed-board/main.tsx	118	3	intersection; write a record or extend an interface
+mixed-board	survey/mixed-board/main.tsx	125	3	intersection; write a record or extend an interface
+mixed-board	survey/mixed-board/main.tsx	147	3	intersection; write a record or extend an interface
+mixed-board	survey/mixed-board/main.tsx	189	31	write type arguments for pattern
+mixed-board	survey/mixed-board/main.tsx	202	27	write type arguments for pattern
+mixed-board	survey/mixed-board/main.tsx	373	26	write type arguments for pattern
+mixed-board	survey/mixed-board/main.tsx	384	30	write type arguments for pattern
+mixed-board	survey/mixed-board/main.tsx	387	7	intersection; write a record or extend an interface
+mixed-board	survey/mixed-board/main.tsx	399	17	intersection; write a record or extend an interface
+survey/topics/ui.tsx	survey/topics/ui.tsx	268	23	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	48	29	conditional type; write a concrete type
+test/authoring-types.tsx	test/authoring-types.tsx	52	16	intersection; write a record or extend an interface
+test/authoring-types.tsx	test/authoring-types.tsx	53	16	intersection; write a record or extend an interface
+test/authoring-types.tsx	test/authoring-types.tsx	54	15	intersection; write a record or extend an interface
+test/authoring-types.tsx	test/authoring-types.tsx	97	27	intersection; write a record or extend an interface
+test/authoring-types.tsx	test/authoring-types.tsx	228	38	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	278	33	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	381	39	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	383	45	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	387	45	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	392	10	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	528	18	write type arguments for pattern
+test/authoring-types.tsx	test/authoring-types.tsx	534	20	write type arguments for pattern
+syntax-0	fixture.tsx	1	23	write a parameter type
+syntax-1	fixture.tsx	1	36	write a string enum or tagged record union
+syntax-9	fixture.tsx	1	57	write a parameter type
+syntax-12	fixture.tsx	1	22	write a scalar, record or array type
+syntax-13	fixture.tsx	1	22	write a scalar, record or array type
+syntax-14	fixture.tsx	1	22	write a scalar, record or array type
+syntax-16	fixture.tsx	2	20	write a string enum or tagged record union
+syntax-21	fixture.tsx	6	40	write a scalar, record or array type
+syntax-23	fixture.tsx	3	23	intersection; write a record or extend an interface
+syntax-24	fixture.tsx	1	27	write a scalar, record or array type
+syntax-25	fixture.tsx	2	27	conditional type; write a concrete type
+syntax-25	fixture.tsx	3	21	write a concrete type or narrow the value
+syntax-26	fixture.tsx	1	12	write a concrete type or narrow the value
+syntax-28	fixture.tsx	1	23	write a named field
+syntax-29	fixture.tsx	1	19	write a concrete type or narrow the value
+syntax-30	fixture.tsx	1	21	write a named field
+syntax-31	fixture.tsx	3	85	write a scalar, record or array type
+syntax-34	fixture.tsx	1	30	write a concrete type or narrow the value
+syntax-35	fixture.tsx	1	1	write a record or function declaration
+syntax-36	fixture.tsx	1	13	unsupported expression
+syntax-37	fixture.tsx	5	23	intersection; write a record or extend an interface
+syntax-38	fixture.tsx	1	1	write a record or function declaration
+syntax-39	fixture.tsx	1	15	write a data field
+syntax-40	fixture.tsx	1	15	write a data field
+syntax-41	fixture.tsx	1	1	write a synchronous function
+syntax-42	fixture.tsx	1	1	write a synchronous function
+syntax-44	fixture.tsx	1	22	write a concrete type or narrow the value
+syntax-45	fixture.tsx	1	40	write a concrete type or narrow the value
+syntax-46	fixture.tsx	1	27	array hole
+syntax-48	fixture.tsx	1	41	unsupported statement
+syntax-50	fixture.tsx	1	19	unsupported statement
+syntax-51	fixture.tsx	1	19	unsupported statement
+syntax-52	fixture.tsx	1	19	unsupported statement
+syntax-53	fixture.tsx	1	1	write a record or function declaration
+syntax-54	fixture.tsx	1	1	write a record or function declaration
+syntax-59	fixture.tsx	1	21	unsupported type TemplateStringsArray; write a concrete type
+syntax-60	fixture.tsx	5	30	write a scalar, record or array type
+syntax-61	fixture.tsx	4	18	write a scalar, record or array type
+syntax-62	fixture.tsx	1	44	write a scalar, record or array type
+syntax-65	fixture.tsx	1	1	write one function implementation without overloads
+syntax-66	fixture.tsx	1	27	unsupported expression
+authoring-0	fixture.tsx	24	39	write a string enum or tagged record union
+authoring-7	fixture.tsx	4	60	write a supported AnyOf type with its arguments
+Array.[Symbol.iterator]	fixture.tsx	1	48	unresolved name Symbol
+Array.[Symbol.unscopables]	fixture.tsx	1	48	unresolved name Symbol
+Array.copyWithin	fixture.tsx	1	42	unsupported member copyWithin for Array
+Array.toLocaleString	fixture.tsx	1	42	unsupported member toLocaleString for Array
+Array.toString	fixture.tsx	1	42	unsupported member toString for Array
+ReadonlyArray.[Symbol.iterator]	fixture.tsx	1	57	unresolved name Symbol
+ReadonlyArray.[Symbol.unscopables]	fixture.tsx	1	57	unresolved name Symbol
+ReadonlyArray.toLocaleString	fixture.tsx	1	51	unsupported member toLocaleString for Array
+ReadonlyArray.toString	fixture.tsx	1	51	unsupported member toString for Array
+ArrayConstructor.[Symbol.species]	fixture.tsx	1	52	unresolved name Symbol
+ArrayConstructor.isArray	fixture.tsx	1	46	unsupported member isArray for Binding
+ArrayConstructor.of	fixture.tsx	1	46	unsupported member of for Binding
+ArrayConstructor.prototype	fixture.tsx	1	46	unsupported member prototype for Binding
+String.match	fixture.tsx	1	83	write an element type for the empty array
+String.[Symbol.iterator]	fixture.tsx	1	46	unresolved name Symbol
+String.anchor	fixture.tsx	1	40	unsupported member anchor for String
+String.big	fixture.tsx	1	40	unsupported member big for String
+String.blink	fixture.tsx	1	40	unsupported member blink for String
+String.bold	fixture.tsx	1	40	unsupported member bold for String
+String.fixed	fixture.tsx	1	40	unsupported member fixed for String
+String.fontcolor	fixture.tsx	1	40	unsupported member fontcolor for String
+String.fontsize	fixture.tsx	1	40	unsupported member fontsize for String
+String.italics	fixture.tsx	1	40	unsupported member italics for String
+String.link	fixture.tsx	1	40	unsupported member link for String
+String.localeCompare	fixture.tsx	1	40	unsupported member localeCompare for String
+String.small	fixture.tsx	1	40	unsupported member small for String
+String.strike	fixture.tsx	1	40	unsupported member strike for String
+String.sub	fixture.tsx	1	40	unsupported member sub for String
+String.substr	fixture.tsx	1	40	unsupported member substr for String
+String.sup	fixture.tsx	1	40	unsupported member sup for String
+String.toLocaleLowerCase	fixture.tsx	1	40	unsupported member toLocaleLowerCase for String
+String.toLocaleUpperCase	fixture.tsx	1	40	unsupported member toLocaleUpperCase for String
+String.toString	fixture.tsx	1	40	unsupported member toString for String
+String.trimLeft	fixture.tsx	1	40	unsupported member trimLeft for String
+String.trimRight	fixture.tsx	1	40	unsupported member trimRight for String
+String.valueOf	fixture.tsx	1	40	unsupported member valueOf for String
+StringConstructor.fromCharCode	fixture.tsx	1	47	unsupported member fromCharCode for Binding
+StringConstructor.fromCodePoint	fixture.tsx	1	47	unsupported member fromCodePoint for Binding
+StringConstructor.prototype	fixture.tsx	1	47	unsupported member prototype for Binding
+StringConstructor.raw	fixture.tsx	1	47	unsupported member raw for Binding
+Number.toExponential	fixture.tsx	1	40	unsupported member toExponential for Number
+Number.toLocaleString	fixture.tsx	1	40	unsupported member toLocaleString for Number
+Number.toPrecision	fixture.tsx	1	40	unsupported member toPrecision for Number
+Number.valueOf	fixture.tsx	1	40	unsupported member valueOf for Number
+NumberConstructor.EPSILON	fixture.tsx	1	47	unsupported member EPSILON for Binding
+NumberConstructor.MAX_SAFE_INTEGER	fixture.tsx	1	47	unsupported member MAX_SAFE_INTEGER for Binding
+NumberConstructor.MAX_VALUE	fixture.tsx	1	47	unsupported member MAX_VALUE for Binding
+NumberConstructor.MIN_SAFE_INTEGER	fixture.tsx	1	47	unsupported member MIN_SAFE_INTEGER for Binding
+NumberConstructor.MIN_VALUE	fixture.tsx	1	47	unsupported member MIN_VALUE for Binding
+NumberConstructor.NEGATIVE_INFINITY	fixture.tsx	1	47	unsupported member NEGATIVE_INFINITY for Binding
+NumberConstructor.NaN	fixture.tsx	1	47	unsupported member NaN for Binding
+NumberConstructor.POSITIVE_INFINITY	fixture.tsx	1	47	unsupported member POSITIVE_INFINITY for Binding
+NumberConstructor.prototype	fixture.tsx	1	47	unsupported member prototype for Binding
+BigInt.[Symbol.toStringTag]	fixture.tsx	1	46	unresolved name Symbol
+BigInt.toLocaleString	fixture.tsx	1	40	unsupported member toLocaleString for Int
+BigInt.toString	fixture.tsx	1	40	unsupported member toString for Int
+BigInt.valueOf	fixture.tsx	1	40	unsupported member valueOf for Int
+BigIntConstructor.asUintN	fixture.tsx	1	47	unsupported member asUintN for Binding
+BigIntConstructor.prototype	fixture.tsx	1	47	unsupported member prototype for Binding
+Boolean.valueOf	fixture.tsx	1	41	unsupported member valueOf for Bool
+BooleanConstructor.prototype	fixture.tsx	1	48	unsupported member prototype for Binding
+Math.E	fixture.tsx	1	45	unsupported member E for Binding
+Math.LN10	fixture.tsx	1	45	unsupported member LN10 for Binding
+Math.LN2	fixture.tsx	1	45	unsupported member LN2 for Binding
+Math.LOG10E	fixture.tsx	1	45	unsupported member LOG10E for Binding
+Math.LOG2E	fixture.tsx	1	45	unsupported member LOG2E for Binding
+Math.PI	fixture.tsx	1	45	unsupported member PI for Binding
+Math.SQRT1_2	fixture.tsx	1	45	unsupported member SQRT1_2 for Binding
+Math.SQRT2	fixture.tsx	1	45	unsupported member SQRT2 for Binding
+Math.[Symbol.toStringTag]	fixture.tsx	1	50	unresolved name Symbol
+Math.acos	fixture.tsx	1	45	unsupported member acos for Binding
+Math.acosh	fixture.tsx	1	45	unsupported member acosh for Binding
+Math.asin	fixture.tsx	1	45	unsupported member asin for Binding
+Math.asinh	fixture.tsx	1	45	unsupported member asinh for Binding
+Math.atan	fixture.tsx	1	45	unsupported member atan for Binding
+Math.atan2	fixture.tsx	1	45	unsupported member atan2 for Binding
+Math.atanh	fixture.tsx	1	45	unsupported member atanh for Binding
+Math.cbrt	fixture.tsx	1	45	unsupported member cbrt for Binding
+Math.clz32	fixture.tsx	1	45	unsupported member clz32 for Binding
+Math.cos	fixture.tsx	1	45	unsupported member cos for Binding
+Math.cosh	fixture.tsx	1	45	unsupported member cosh for Binding
+Math.expm1	fixture.tsx	1	45	unsupported member expm1 for Binding
+Math.fround	fixture.tsx	1	45	unsupported member fround for Binding
+Math.imul	fixture.tsx	1	45	unsupported member imul for Binding
+Math.log1p	fixture.tsx	1	45	unsupported member log1p for Binding
+Math.random	fixture.tsx	1	45	unsupported member random for Binding
+Math.sin	fixture.tsx	1	45	unsupported member sin for Binding
+Math.sinh	fixture.tsx	1	45	unsupported member sinh for Binding
+Math.tan	fixture.tsx	1	45	unsupported member tan for Binding
+Math.tanh	fixture.tsx	1	45	unsupported member tanh for Binding
+Object.constructor	fixture.tsx	1	23	unsupported type Object; write a concrete type
+Object.hasOwnProperty	fixture.tsx	1	23	unsupported type Object; write a concrete type
+Object.isPrototypeOf	fixture.tsx	1	23	unsupported type Object; write a concrete type
+Object.propertyIsEnumerable	fixture.tsx	1	23	unsupported type Object; write a concrete type
+Object.toLocaleString	fixture.tsx	1	23	unsupported type Object; write a concrete type
+Object.toString	fixture.tsx	1	23	unsupported type Object; write a concrete type
+Object.valueOf	fixture.tsx	1	23	unsupported type Object; write a concrete type
+ObjectConstructor.create	fixture.tsx	1	47	unsupported member create for Binding
+ObjectConstructor.defineProperties	fixture.tsx	1	47	unsupported member defineProperties for Binding
+ObjectConstructor.defineProperty	fixture.tsx	1	47	unsupported member defineProperty for Binding
+ObjectConstructor.freeze	fixture.tsx	1	47	unsupported member freeze for Binding
+ObjectConstructor.fromEntries	fixture.tsx	1	47	unsupported member fromEntries for Binding
+ObjectConstructor.getOwnPropertyDescriptor	fixture.tsx	1	47	unsupported member getOwnPropertyDescriptor for Binding
+ObjectConstructor.getOwnPropertyDescriptors	fixture.tsx	1	47	unsupported member getOwnPropertyDescriptors for Binding
+ObjectConstructor.getOwnPropertyNames	fixture.tsx	1	47	unsupported member getOwnPropertyNames for Binding
+ObjectConstructor.getOwnPropertySymbols	fixture.tsx	1	47	unsupported member getOwnPropertySymbols for Binding
+ObjectConstructor.getPrototypeOf	fixture.tsx	1	47	unsupported member getPrototypeOf for Binding
+ObjectConstructor.hasOwn	fixture.tsx	1	47	unsupported member hasOwn for Binding
+ObjectConstructor.is	fixture.tsx	1	47	unsupported member is for Binding
+ObjectConstructor.isExtensible	fixture.tsx	1	47	unsupported member isExtensible for Binding
+ObjectConstructor.isFrozen	fixture.tsx	1	47	unsupported member isFrozen for Binding
+ObjectConstructor.isSealed	fixture.tsx	1	47	unsupported member isSealed for Binding
+ObjectConstructor.preventExtensions	fixture.tsx	1	47	unsupported member preventExtensions for Binding
+ObjectConstructor.prototype	fixture.tsx	1	47	unsupported member prototype for Binding
+ObjectConstructor.seal	fixture.tsx	1	47	unsupported member seal for Binding
+ObjectConstructor.setPrototypeOf	fixture.tsx	1	47	unsupported member setPrototypeOf for Binding
+RegExp.exec	fixture.tsx	1	84	write an element type for the empty array
+RegExp.[Symbol.matchAll]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.[Symbol.match]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.[Symbol.replace]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.[Symbol.search]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.[Symbol.split]	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.compile	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.dotAll	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.flags	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.global	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.hasIndices	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.ignoreCase	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.lastIndex	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.multiline	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.source	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.sticky	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExp.unicode	fixture.tsx	1	23	unsupported type RegExp; write a concrete type
+RegExpConstructor.$&	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$'	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$+	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$1	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$2	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$3	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$4	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$5	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$6	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$7	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$8	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$9	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$_	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.$`	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.[Symbol.species]	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.input	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.lastMatch	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.lastParen	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.leftContext	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.prototype	fixture.tsx	1	30	unresolved name RegExp
+RegExpConstructor.rightContext	fixture.tsx	1	30	unresolved name RegExp
+Map.get	fixture.tsx	1	66	write a string enum or tagged record union
+Map.set	fixture.tsx	1	66	write a string enum or tagged record union
+Map.has	fixture.tsx	1	66	write a string enum or tagged record union
+Map.delete	fixture.tsx	1	66	write a string enum or tagged record union
+Map.size	fixture.tsx	1	66	write a string enum or tagged record union
+Map.entries	fixture.tsx	1	66	write a string enum or tagged record union
+Map.keys	fixture.tsx	1	66	write a string enum or tagged record union
+Map.values	fixture.tsx	1	66	write a string enum or tagged record union
+Map.[Symbol.iterator]	fixture.tsx	1	59	unresolved name Symbol
+Map.[Symbol.toStringTag]	fixture.tsx	1	59	unresolved name Symbol
+Map.clear	fixture.tsx	1	53	unsupported member clear for Map
+Map.forEach	fixture.tsx	1	53	unsupported member forEach for Map
+MapConstructor.[Symbol.species]	fixture.tsx	1	30	unresolved name Map
+MapConstructor.prototype	fixture.tsx	1	30	unresolved name Map
+ReadonlyMap.[Symbol.iterator]	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+ReadonlyMap.entries	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+ReadonlyMap.forEach	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+ReadonlyMap.get	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+ReadonlyMap.has	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+ReadonlyMap.keys	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+ReadonlyMap.size	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+ReadonlyMap.values	fixture.tsx	1	23	unsupported type ReadonlyMap; write a concrete type
+Set.[Symbol.iterator]	fixture.tsx	1	51	unresolved name Symbol
+Set.[Symbol.toStringTag]	fixture.tsx	1	51	unresolved name Symbol
+Set.clear	fixture.tsx	1	45	unsupported member clear for Set
+Set.forEach	fixture.tsx	1	45	unsupported member forEach for Set
+SetConstructor.[Symbol.species]	fixture.tsx	1	30	unresolved name Set
+SetConstructor.prototype	fixture.tsx	1	30	unresolved name Set
+ReadonlySet.[Symbol.iterator]	fixture.tsx	1	23	unsupported type ReadonlySet; write a concrete type
+ReadonlySet.entries	fixture.tsx	1	23	unsupported type ReadonlySet; write a concrete type
+ReadonlySet.forEach	fixture.tsx	1	23	unsupported type ReadonlySet; write a concrete type
+ReadonlySet.has	fixture.tsx	1	23	unsupported type ReadonlySet; write a concrete type
+ReadonlySet.keys	fixture.tsx	1	23	unsupported type ReadonlySet; write a concrete type
+ReadonlySet.size	fixture.tsx	1	23	unsupported type ReadonlySet; write a concrete type
+ReadonlySet.values	fixture.tsx	1	23	unsupported type ReadonlySet; write a concrete type
+JSON.[Symbol.toStringTag]	fixture.tsx	1	50	unresolved name Symbol
+Uint8Array.BYTES_PER_ELEMENT	fixture.tsx	1	44	unsupported member BYTES_PER_ELEMENT for Bytes
+Uint8Array.[Symbol.iterator]	fixture.tsx	1	50	unresolved name Symbol
+Uint8Array.[Symbol.toStringTag]	fixture.tsx	1	50	unresolved name Symbol
+Uint8Array.at	fixture.tsx	1	44	unsupported member at for Bytes
+Uint8Array.buffer	fixture.tsx	1	44	unsupported member buffer for Bytes
+Uint8Array.byteLength	fixture.tsx	1	44	unsupported member byteLength for Bytes
+Uint8Array.byteOffset	fixture.tsx	1	44	unsupported member byteOffset for Bytes
+Uint8Array.copyWithin	fixture.tsx	1	44	unsupported member copyWithin for Bytes
+Uint8Array.entries	fixture.tsx	1	44	unsupported member entries for Bytes
+Uint8Array.every	fixture.tsx	1	44	unsupported member every for Bytes
+Uint8Array.fill	fixture.tsx	1	44	unsupported member fill for Bytes
+Uint8Array.filter	fixture.tsx	1	44	unsupported member filter for Bytes
+Uint8Array.find	fixture.tsx	1	44	unsupported member find for Bytes
+Uint8Array.findIndex	fixture.tsx	1	44	unsupported member findIndex for Bytes
+Uint8Array.findLast	fixture.tsx	1	44	unsupported member findLast for Bytes
+Uint8Array.findLastIndex	fixture.tsx	1	44	unsupported member findLastIndex for Bytes
+Uint8Array.forEach	fixture.tsx	1	44	unsupported member forEach for Bytes
+Uint8Array.includes	fixture.tsx	1	44	unsupported member includes for Bytes
+Uint8Array.indexOf	fixture.tsx	1	44	unsupported member indexOf for Bytes
+Uint8Array.join	fixture.tsx	1	44	unsupported member join for Bytes
+Uint8Array.keys	fixture.tsx	1	44	unsupported member keys for Bytes
+Uint8Array.lastIndexOf	fixture.tsx	1	44	unsupported member lastIndexOf for Bytes
+Uint8Array.length	fixture.tsx	1	44	unsupported member length for Bytes
+Uint8Array.map	fixture.tsx	1	44	unsupported member map for Bytes
+Uint8Array.reduce	fixture.tsx	1	44	unsupported member reduce for Bytes
+Uint8Array.reduceRight	fixture.tsx	1	44	unsupported member reduceRight for Bytes
+Uint8Array.reverse	fixture.tsx	1	44	unsupported member reverse for Bytes
+Uint8Array.set	fixture.tsx	1	44	unsupported member set for Bytes
+Uint8Array.slice	fixture.tsx	1	44	unsupported member slice for Bytes
+Uint8Array.some	fixture.tsx	1	44	unsupported member some for Bytes
+Uint8Array.sort	fixture.tsx	1	44	unsupported member sort for Bytes
+Uint8Array.subarray	fixture.tsx	1	44	unsupported member subarray for Bytes
+Uint8Array.toLocaleString	fixture.tsx	1	44	unsupported member toLocaleString for Bytes
+Uint8Array.toReversed	fixture.tsx	1	44	unsupported member toReversed for Bytes
+Uint8Array.toSorted	fixture.tsx	1	44	unsupported member toSorted for Bytes
+Uint8Array.toString	fixture.tsx	1	44	unsupported member toString for Bytes
+Uint8Array.valueOf	fixture.tsx	1	44	unsupported member valueOf for Bytes
+Uint8Array.values	fixture.tsx	1	44	unsupported member values for Bytes
+Uint8Array.with	fixture.tsx	1	44	unsupported member with for Bytes
+Uint8ArrayConstructor.BYTES_PER_ELEMENT	fixture.tsx	1	30	unresolved name Uint8Array
+Uint8ArrayConstructor.from	fixture.tsx	1	30	unresolved name Uint8Array
+Uint8ArrayConstructor.of	fixture.tsx	1	30	unresolved name Uint8Array
+Uint8ArrayConstructor.prototype	fixture.tsx	1	30	unresolved name Uint8Array
+Date.[Symbol.toPrimitive]	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getDate	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getDay	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getFullYear	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getHours	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getMilliseconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getMinutes	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getMonth	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getSeconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getTime	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getTimezoneOffset	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCDate	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCDay	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCFullYear	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCHours	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCMilliseconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCMinutes	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCMonth	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.getUTCSeconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setDate	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setFullYear	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setHours	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setMilliseconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setMinutes	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setMonth	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setSeconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setTime	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setUTCDate	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setUTCFullYear	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setUTCHours	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setUTCMilliseconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setUTCMinutes	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setUTCMonth	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.setUTCSeconds	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toDateString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toISOString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toJSON	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toLocaleDateString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toLocaleString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toLocaleTimeString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toTimeString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.toUTCString	fixture.tsx	1	23	unsupported type Date; write a concrete type
+Date.valueOf	fixture.tsx	1	23	unsupported type Date; write a concrete type
+DateConstructor.UTC	fixture.tsx	1	30	unresolved name Date
+DateConstructor.now	fixture.tsx	1	30	unresolved name Date
+DateConstructor.parse	fixture.tsx	1	30	unresolved name Date
+DateConstructor.prototype	fixture.tsx	1	30	unresolved name Date
+stdlib-primitive conversions	fixture.tsx	1	36	write a string enum or tagged record union
+stdlib-string iteration and UTF-16 indexing	fixture.tsx	1	56	write a string enum or tagged record union
+stdlib-code point order	fixture.tsx	1	36	write a string enum or tagged record union
+stdlib-map and set iteration	fixture.tsx	1	64	write a string enum or tagged record union
+stdlib-dynamic RegExp construction	fixture.tsx	1	39	unsupported constructor RegExp
+stdlib-untyped array element	fixture.tsx	1	24	write a concrete type or narrow the value
+stdlib-dynamic flatten depth	fixture.tsx	1	40	write a constant depth
+stdlib-untyped JSON boundary	fixture.tsx	1	27	write the decoded type
+stdlib-host clock	fixture.tsx	1	27	unsupported constructor Date
+typing-outside_language-0	fixture.tsx	1	1	write one function implementation without overloads
+typing-outside_language-1	fixture.tsx	1	8	intersection; write a record or extend an interface
+typing-outside_language-2	fixture.tsx	1	11	conditional type; write a concrete type
+typing-outside_language-3	fixture.tsx	1	8	unsupported type Record; write a concrete type
+typing-outside_language-6	fixture.tsx	1	9	write an element type for the empty array
+typing-outside_language-7	fixture.tsx	1	1	write a record or function declaration
+typing-outside_language-8	fixture.tsx	1	8	write a concrete type or narrow the value
+typing-outside_language-9	fixture.tsx	1	8	write a scalar, record or array type
+typing-outside_language-10	fixture.tsx	1	10	write a concrete type or narrow the value
+typing-outside_language-11	fixture.tsx	1	8	write a string enum or tagged record union
+typing-outside_language-12	fixture.tsx	1	8	write a scalar, record or array type
+typing-outside_language-13	fixture.tsx	1	8	write a scalar, record or array type
+typing-outside_language-14	fixture.tsx	1	1	write a record or function declaration
+typing-written_types_and_inference-7	fixture.tsx	1	45	write explicit type arguments
+typing-substitutions_and_guards-2	fixture.tsx	1	69	write an explicit return type for each recursive function

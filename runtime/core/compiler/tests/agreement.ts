@@ -1,0 +1,311 @@
+/** Runs T-LANG-20 against the strict TypeScript oracle and the native checker. */
+
+// deno-lint-ignore no-external-import -- Match the authoring harness's pinned TypeScript.
+import ts from "npm:typescript@6.0.3";
+
+import { authoringMatrix } from "../../../../base/pattern-compiler/test/harness/authoring-matrix.ts";
+import { generatedPrograms } from "../../../../base/pattern-compiler/test/harness/generated.ts";
+import type { HarnessFixture } from "../../../../base/pattern-compiler/test/harness/mod.ts";
+import { createHarnessProgram } from "../../../../base/pattern-compiler/test/harness/program.ts";
+import {
+  stdlibContexts,
+  stdlibMatrix,
+} from "../../../../base/pattern-compiler/test/harness/stdlib-matrix.ts";
+import { surveyWorkloads } from "../../../../base/pattern-compiler/test/harness/survey.ts";
+import { syntaxMatrix } from "../../../../base/pattern-compiler/test/harness/syntax-matrix.ts";
+
+import typing from "./fixtures/typing.json" with { type: "json" };
+
+const jsx = Deno.readTextFileSync(
+  new URL("../../../html/src/jsx.d.ts", import.meta.url),
+);
+function planKind(c: ts.TypeChecker, t: ts.Type): string {
+  const f = ts.TypeFlags;
+  const alias = t.aliasSymbol?.name ?? t.getSymbol()?.name;
+  if (c.isTupleType(t)) return "Record";
+  if (alias === "CurrentPrincipal") return "CurrentPrincipal";
+  if (alias === "PerRowRef" || alias === "PatternRef" || alias === "Pattern") {
+    return "PatternRef";
+  }
+  if (alias === "Available") return "Available";
+  const brand = (name: string) =>
+    t.getProperties().some((p) => p.name.startsWith("__@" + name + "@"));
+  if (alias === "Verb" || brand("verb")) return "Verb";
+  if (alias === "InstanceRef" || brand("instance")) return "InstanceRef";
+  if (t.isIntersection() && brand("scope")) {
+    const base = t.types.find((x) => c.isArrayType(x));
+    if (base) return "Array";
+  }
+  if (
+    alias === "Collection" ||
+    t.isIntersection() && t.getProperty("moveBefore") && t.getProperty("remove")
+  ) return "Collection";
+  if (alias === "Writable") return "FieldRef";
+  if (alias === "Principal") return "Principal";
+  if (alias === "Vector") return "Vector";
+  if (alias === "JSXElement" || alias === "Element") return "Template";
+  if (alias === "Map" || alias === "Set" || alias === "RegExp") return alias;
+  if (alias === "Uint8Array") return "Bytes";
+  if (t.flags & f.StringLike) return "String";
+  if (t.flags & f.NumberLike) return "Number";
+  if (t.flags & f.BooleanLike) return "Bool";
+  if (t.flags & f.BigIntLike) return "Int";
+  if (t.flags & (f.Void | f.Undefined)) return "Unit";
+  if (t.flags & f.Unknown) return "Opaque";
+  if (t.isUnion()) {
+    if (t.types.some((x) => x.flags & f.Undefined)) return "Optional";
+    if (t.types.some((x) => x.flags & f.Null)) return "Nullable";
+    return t.types.every((x) => x.isStringLiteral()) ? "Enum" : "Union";
+  }
+  if (c.isArrayType(t)) return "Array";
+  const sig = t.getCallSignatures()[0];
+  if (sig) {
+    return sig.getReturnType().getProperties().some((p) =>
+        p.name.startsWith("__@verb")
+      )
+      ? "Handler"
+      : "Function";
+  }
+  if (
+    t.getSymbol()?.declarations?.some((d) =>
+      ts.isInterfaceDeclaration(d) &&
+      !["/search.ts", "/authoring.ts"].includes(d.getSourceFile().fileName)
+    )
+  ) {
+    return "Row";
+  }
+  return "Record";
+}
+function shape(
+  c: ts.TypeChecker,
+  t: ts.Type,
+  seen = new Set<ts.Type>(),
+  tagged = false,
+): string {
+  const kind = planKind(c, t);
+  if (seen.has(t)) return kind;
+  // Policy metadata travels separately from the value's storage type.
+  if (t.isIntersection() && t.getProperty("__ct_cfc__")) {
+    const value = t.types.find((x) => !x.getProperty("__ct_cfc__"));
+    if (value) return shape(c, value, seen);
+  }
+  const part = (child: ts.Type) => shape(c, child, new Set(seen).add(t));
+  if (c.isTupleType(t)) {
+    const fields = c.getTypeArguments(t as ts.TypeReference).map((item, i) =>
+      `"${i}":${part(item)}`
+    );
+    return `Record{${fields.join(",")}}`;
+  }
+  if (kind === "Array" || kind === "Collection") {
+    return kind + "<" + part(t.getNumberIndexType()!) + ">";
+  }
+  if (kind === "Record" || kind === "Row") {
+    const fields = t.getProperties().filter((x) => !x.name.startsWith("__@"))
+      .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+      .map((p) => {
+        const ty = c.getTypeOfSymbol(p);
+        return JSON.stringify(p.name) + ":" +
+          (tagged && ty.isStringLiteral()
+            ? JSON.stringify(ty.value)
+            : part(ty));
+      });
+    return kind + "{" + fields.join(",") + "}";
+  }
+  if (t.isUnion() && (kind === "Optional" || kind === "Nullable")) {
+    return kind + "<" + part(c.getNonNullableType(t)) + ">";
+  }
+  if (t.isUnion() && (kind === "Union" || kind === "Enum")) {
+    const members = t.types.map((x) =>
+      x.isStringLiteral()
+        ? JSON.stringify(x.value)
+        : shape(c, x, new Set(seen).add(t), true)
+    ).sort();
+    return kind + "<" + members.join(",") + ">";
+  }
+  if (["FieldRef", "Set", "Map"].includes(kind)) {
+    return kind + "<" +
+      c.getTypeArguments(t as ts.TypeReference).map(part).join(",") + ">";
+  }
+  return kind;
+}
+const cases = new Map<string, HarnessFixture>();
+for (const [name, { fixture }] of Object.entries(surveyWorkloads)) {
+  cases.set(name, fixture);
+}
+for (const file of ["survey/topics/ui.tsx", "test/authoring-types.tsx"]) {
+  cases.set(file, {
+    file: "/" + file,
+    source: Deno.readTextFileSync(
+      new URL("../../../../base/pattern-language/" + file, import.meta.url),
+    ),
+  });
+}
+for (const [i, c] of syntaxMatrix.entries()) {
+  cases.set("syntax-" + i, c.test.fixture);
+}
+for (const [i, c] of authoringMatrix.entries()) {
+  cases.set("authoring-" + i, c.test.fixture);
+}
+for (const c of stdlibMatrix) {
+  cases.set(c.owner + "." + c.member, c.test.fixture);
+}
+for (const [n, c] of Object.entries(stdlibContexts)) {
+  cases.set("stdlib-" + n, c.fixture);
+}
+for (const [i, c] of [...generatedPrograms()].entries()) {
+  cases.set("generated-" + i, c.fixture);
+}
+for (const [group, tests] of Object.entries(typing)) {
+  for (const [i, [, source]] of tests.entries()) {
+    cases.set("typing-" + group + "-" + i, { source });
+  }
+}
+const child = new Deno.Command("cargo", {
+  args: ["run", "--offline", "--locked", "--quiet", "--example", "agreement"],
+  cwd: new URL("../../", import.meta.url),
+  stdin: "piped",
+  stdout: "piped",
+}).spawn();
+const writer = child.stdin.getWriter();
+const output = child.output();
+const enc = new TextEncoder();
+for (const { file = "/fixture.tsx", source, modules } of cases.values()) {
+  const inputs = Object.fromEntries(
+    Object.entries({ ...modules, [file]: source }).map((
+      [k, v],
+    ) => [k.replace(/^\//, ""), v]),
+  );
+  await writer.write(
+    enc.encode(JSON.stringify([file.replace(/^\//, ""), inputs]) + "\n"),
+  );
+}
+await writer.close();
+const result = await output;
+if (!result.success) throw new Error("native checker failed");
+const responses = new TextDecoder().decode(result.stdout).trim().split("\n");
+const unresolved: string[] = [];
+// These probes deliberately use operators, arities or mutations that strict
+// TypeScript allows. A new rejection anywhere else requires review.
+const typeErrors = new Set([
+  "syntax-18",
+  "syntax-43",
+  "stdlib-bulk collection rewrites",
+  "stdlib-array length assignment",
+  "stdlib-number bitwise operator",
+  "stdlib-parseInt without radix",
+  "stdlib-JSON replacer",
+  "stdlib-stored Map",
+  "stdlib-stored Set",
+]);
+let compared = 0;
+let accepted = 0, strict = 0, bad = 0;
+for (const [name, { file = "/fixture.tsx", source, modules }] of cases) {
+  const p = createHarnessProgram(source, file, {
+    ...modules,
+    "/jsx.d.ts": jsx,
+  });
+  const errors = [...p.getSyntacticDiagnostics(), ...p.getSemanticDiagnostics()]
+    .filter((d) =>
+      d.file?.fileName === file ||
+      Object.hasOwn(modules ?? {}, d.file?.fileName ?? "")
+    );
+  const response = JSON.parse(responses.shift()!);
+  if (!errors.length) strict++;
+  if (response.Analyzed) {
+    accepted++;
+    const checker = p.getTypeChecker();
+    for (
+      const [filename, m] of Object.entries<{ types: Record<string, string> }>(
+        response.Analyzed.analysis,
+      )
+    ) {
+      const sf = p.getSourceFile("/" + filename)!;
+      const compare = (node: ts.Node) => {
+        const offset = enc.encode(sf.text.slice(0, node.getStart())).length;
+        const actual = m.types[offset];
+        if (!actual) {
+          bad++;
+          console.error("MISSING", name, node.getText());
+          return;
+        }
+        const type = checker.getTypeAtLocation(node);
+        const expected = shape(checker, type);
+        if (actual !== expected) {
+          bad++;
+          console.error(
+            "MISMATCH",
+            name,
+            node.getText().slice(0, 60),
+            actual,
+            expected,
+            checker.typeToString(type).slice(0, 100),
+          );
+        }
+        compared++;
+      };
+      const visit = (n: ts.Node) => {
+        if (ts.isVariableDeclaration(n) && ts.isIdentifier(n.name)) {
+          compare(n.name);
+        }
+        if (
+          ts.isFunctionDeclaration(n) || (ts.isInterfaceDeclaration(n) ||
+              ts.isTypeAliasDeclaration(n)) && !n.typeParameters
+        ) compare(n.name ?? n);
+        if (
+          ts.isCallExpression(n) && n.typeArguments &&
+          checker.getResolvedSignature(n)?.declaration?.getSourceFile()
+              .fileName === "/authoring.ts"
+        ) n.typeArguments.forEach(compare);
+        if (
+          ts.isExpressionWithTypeArguments(n) && ts.isHeritageClause(n.parent)
+        ) compare(n);
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+    }
+
+    if (errors.length) {
+      bad++;
+      console.error(
+        "FALSE ACCEPT",
+        name,
+        errors.map((d) => d.code),
+        source.slice(0, 200),
+      );
+    }
+  } else if (!errors.length) {
+    for (const d of response.Rejected) {
+      if (d.rule === "Unresolved type") {
+        unresolved.push([name, d.file, d.line, d.column, d.message].join("\t"));
+      } else if (
+        d.rule !== "Type error" ||
+        !(name.startsWith("typing-") || typeErrors.delete(name))
+      ) {
+        console.error("Unexpected rejection", name, d.rule, d.message);
+        bad++;
+      }
+    }
+  } else if (file.includes("survey") || file.includes("authoring-types")) {
+    console.error(name, errors.map((d) => [d.code, d.messageText]));
+    bad++;
+  }
+  if (name.startsWith("generated-") && !response.Analyzed) bad++;
+}
+const record = new URL("./fixtures/unresolved.tsv", import.meta.url);
+const report = ["case\tfile\tline\tcolumn\tUnresolved type", ...unresolved, ""]
+  .join("\n");
+if (Deno.args.includes("--record")) Deno.writeTextFileSync(record, report);
+else if (report !== Deno.readTextFileSync(record)) {
+  throw new Error("Review the changed Unresolved type list with --record");
+}
+console.log({
+  unresolved: unresolved.length,
+  total: cases.size,
+  compared,
+  strict,
+  accepted,
+  bad,
+});
+if (bad || responses.length || typeErrors.size) {
+  throw new Error("T-LANG-20 disagreement");
+}

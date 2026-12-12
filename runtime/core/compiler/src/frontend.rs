@@ -42,6 +42,8 @@ pub struct ModuleAnalysis {
     /// Bindings of calls resolved to the authoring module's pattern export.
     pub pattern_names: Vec<String>,
     pub symbols: usize,
+    /// LANG-100 type shapes by declaration or type argument byte offset.
+    pub types: BTreeMap<u32, String>,
     pub imports: Vec<String>,
     pub references: Vec<AuthoringReference>,
 }
@@ -109,7 +111,7 @@ macro_rules! diagnostic_offset {
     }};
 }
 
-fn literal(s: &StringLiteral<'_>) -> String {
+pub(crate) fn literal(s: &StringLiteral<'_>) -> String {
     #[cfg(feature = "oxc-0-158")]
     let text = s.value.as_str().unwrap_or_default();
     #[cfg(not(feature = "oxc-0-158"))]
@@ -117,14 +119,18 @@ fn literal(s: &StringLiteral<'_>) -> String {
     text.to_string()
 }
 
-fn parse(file: &str, text: &str, budget: &mut Budget) -> Result<Module, Diagnostic> {
-    let arena = Allocator::default();
+fn parse<'a>(
+    file: &str,
+    text: &'a str,
+    budget: &mut Budget,
+    arena: &'a Allocator,
+) -> Result<(Module, crate::types::Source<'a>), Diagnostic> {
     let ty = if file.ends_with(".tsx") {
         SourceType::tsx()
     } else {
         SourceType::ts()
     };
-    let parsed = Parser::new(&arena, text, ty).parse();
+    let parsed = Parser::new(arena, text, ty).parse();
     #[cfg(feature = "oxc-0-158")]
     let (errors, builder) = (
         parsed.diagnostics,
@@ -145,7 +151,8 @@ fn parse(file: &str, text: &str, budget: &mut Budget) -> Result<Module, Diagnost
             error.to_string(),
         ));
     }
-    let result = builder.build(&parsed.program);
+    let program = &*arena.alloc(parsed.program);
+    let result = builder.build(program);
     #[cfg(feature = "oxc-0-158")]
     let errors = result.diagnostics;
     #[cfg(not(feature = "oxc-0-158"))]
@@ -172,6 +179,7 @@ fn parse(file: &str, text: &str, budget: &mut Budget) -> Result<Module, Diagnost
             .requests
             .insert(specifier.to_string(), requests[0].span.start);
     }
+    let mut source = crate::types::Source::new(program);
     for entry in &record.import_entries {
         let name = match &entry.import_name {
             ImportImportName::Name(n) => Some(n.name.to_string()),
@@ -179,6 +187,9 @@ fn parse(file: &str, text: &str, budget: &mut Budget) -> Result<Module, Diagnost
             ImportImportName::NamespaceObject => None,
         };
         if let Some(id) = scopes.get_root_binding(entry.local_name.name.into()) {
+            if entry.is_type {
+                source.type_only.insert(id);
+            }
             module.imports.push((
                 id,
                 Import {
@@ -332,7 +343,10 @@ fn parse(file: &str, text: &str, budget: &mut Budget) -> Result<Module, Diagnost
             _ => {}
         }
     }
-    Ok(module)
+    for node in nodes.iter() {
+        source.index(node.kind(), scopes);
+    }
+    Ok((module, source))
 }
 
 fn resolve(
@@ -379,7 +393,7 @@ fn resolve(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Origin {
+pub(crate) enum Origin {
     Author(String),
     Namespace(String),
     Local(String, SymbolId),
@@ -397,9 +411,9 @@ impl Origin {
 }
 
 #[derive(Default)]
-struct Exports {
-    names: BTreeMap<String, Origin>,
-    author_star: bool,
+pub(crate) struct Exports {
+    pub(crate) names: BTreeMap<String, Origin>,
+    pub(crate) author_star: bool,
 }
 
 struct Linker<'a> {
@@ -542,6 +556,7 @@ impl Linker<'_> {
             ModuleAnalysis {
                 pattern_names,
                 symbols: module.symbols,
+                types: Default::default(),
                 imports: self.paths.values().cloned().collect(),
                 references: references.into_values().collect(),
             },
@@ -553,10 +568,14 @@ impl Linker<'_> {
 pub(crate) fn analyze(
     request: &CompileRequest,
     budget: &mut Budget,
-) -> Result<Analysis, Diagnostic> {
+    check: bool,
+) -> Result<Analysis, Vec<Diagnostic>> {
+    let arena = Allocator::default();
+    let mut sources = BTreeMap::new();
     let mut modules = BTreeMap::new();
     for (file, text) in &request.modules {
-        let module = parse(file, text, budget)?;
+        let (module, source) = parse(file, text, budget, &arena)?;
+        sources.insert(file.as_str(), source);
         let mut paths = BTreeMap::new();
         for (spec, start) in &module.requests {
             let path = resolve(request, file, spec, *start)?;
@@ -584,6 +603,7 @@ pub(crate) fn analyze(
                     locals: BTreeMap::new(),
                 };
                 let (exports, result) = linker.link(module, budget)?;
+                sources.get_mut(file.as_str()).unwrap().origins = linker.locals;
                 visiting.remove(&file);
                 analysis.insert(file.clone(), result);
                 linked.insert(file, exports);
@@ -602,12 +622,16 @@ pub(crate) fn analyze(
                             module.requests[spec] as usize,
                             "PLAN-3",
                             "cyclic import",
-                        ));
+                        )
+                        .into());
                     }
                     stack.push((path.clone(), false));
                 }
             }
         }
+    }
+    if check {
+        crate::types::check(&sources, &linked, &mut analysis, budget)?;
     }
     Ok(analysis)
 }

@@ -1,0 +1,699 @@
+//! Call targets, callback contexts and the write effect of a checked body.
+use super::*;
+type Args<'a> = [&'a Expression<'a>];
+impl<'a> Checker<'a, '_> {
+    fn args(&self, args: &'a [Argument<'a>]) -> Result<Vec<&'a Expression<'a>>> {
+        args.iter()
+            .map(|a| {
+                a.as_expression()
+                    .ok_or_else(|| self.bad(a.span(), "write positional arguments"))
+            })
+            .collect()
+    }
+    pub(super) fn construct(
+        &mut self,
+        n: &'a NewExpression<'a>,
+        expected: Option<&Ty>,
+    ) -> Result<Ty> {
+        let s = n.span;
+        let Expression::Identifier(id) = &n.callee else {
+            return Err(self.bad(s, "unsupported constructor"));
+        };
+        if self.symbol(id).is_some() {
+            return Err(self.bad(s, "unsupported constructor"));
+        }
+        if id.name == "RegExp"
+            && n.type_arguments.is_none()
+            && (1..=2).contains(&n.arguments.len())
+            && n.arguments
+                .iter()
+                .all(|a| matches!(a, Argument::StringLiteral(_)))
+        {
+            return Ok(T::Regex);
+        }
+        if !matches!(id.name.as_str(), "Map" | "Set" | "Error") {
+            return Err(self.bad(s, &format!("unsupported constructor {}", id.name)));
+        }
+        let args = self.args(&n.arguments)?;
+        let types = self.arguments(n.type_arguments.as_deref())?;
+        let item = match args.as_slice() {
+            [] => None,
+            [a] if id.name == "Error" => {
+                self.checked(a, &T::String)?;
+                return Ok(T::record([("message", T::String)]));
+            }
+            [a] => Some(
+                self.expr(a, None)?
+                    .item()
+                    .ok_or_else(|| self.error(s, "expected iterable"))?,
+            ),
+            _ => return Err(self.error(s, "wrong constructor arity")),
+        };
+        let result = match (id.name.as_str(), types.as_slice(), expected, &item) {
+            ("Map", [k, v], _, _) => T::Map(k.clone().into(), v.clone().into()),
+            ("Set", [t], _, _) => T::Set(t.clone().into()),
+            ("Map", [], Some(t @ T::Map(..)), _) | ("Set", [], Some(t @ T::Set(_)), _) => t.clone(),
+            ("Set", [], _, Some(t)) => T::Set(t.clone().into()),
+            ("Map", [], _, Some(T::Tuple(ts))) if ts.len() == 2 => {
+                T::Map(ts[0].clone().into(), ts[1].clone().into())
+            }
+            _ => return Err(self.bad(s, "write Map<K,V> or Set<T> type arguments")),
+        };
+        if let (Some(a), Some(b)) = (item, result.item()) {
+            self.require(&a, &b, s)?
+        }
+        Ok(result)
+    }
+    pub(super) fn call(
+        &mut self,
+        call: &'a CallExpression<'a>,
+        expected: Option<&Ty>,
+    ) -> Result<Ty> {
+        let s = call.span;
+        let args = self.args(&call.arguments)?;
+        let ts = self.arguments(call.type_arguments.as_deref())?;
+        if let Some(a) = &call.type_arguments {
+            for (node, ty) in a.params.iter().zip(&ts) {
+                self.save(node.span(), ty)?;
+            }
+        }
+        let mut callee = self.expr(&call.callee, None)?;
+        if let T::Optional(target) = &callee
+            && let T::Method(obj, n) = &**target
+        {
+            return Ok(self.method(obj, n, &args, s, expected)?.optional());
+        }
+        if let T::Generic(k) = callee {
+            callee = self.generic(k, &ts, &args, s)?
+        } else if !ts.is_empty() && !matches!(callee, T::Author(_)) {
+            return Err(self.error(s, "unexpected type arguments"));
+        }
+        let args = args.as_slice();
+        match (callee, args) {
+            (T::Author(n), _) => self.author(&n, &ts, args, s),
+            (T::Builtin(n), [x]) => {
+                let t = self.expr(x, None)?;
+                match n.as_str() {
+                    "Boolean" => Ok(T::Bool),
+                    "Number" | "BigInt" | "String"
+                        if matches!(t.wide(), T::Number | T::Bool | T::String | T::Int) =>
+                    {
+                        Ok(match n.as_str() {
+                            "Number" => T::Number,
+                            "BigInt" => T::Int,
+                            _ => T::String,
+                        })
+                    }
+                    _ => Err(self.error(s, "invalid scalar conversion")),
+                }
+            }
+            (T::Function(ps, r, writes), _) if ps.len() == args.len() => {
+                for (p, x) in ps.iter().zip(args) {
+                    self.checked(x, p)?;
+                }
+                if writes {
+                    self.write()
+                }
+                Ok((*r).clone())
+            }
+            (T::Verb(t), _) => {
+                match args {
+                    [] if matches!(*t, T::Void | T::Undefined) => {}
+                    [x] => {
+                        self.checked(x, &t)?;
+                    }
+                    _ => return Err(self.error(s, "expected one event")),
+                }
+                self.write();
+                Ok(T::Void)
+            }
+            (T::Handler(event, state), [x]) => {
+                self.checked(x, &state)?;
+                Ok(T::Verb(event))
+            }
+            (T::Pattern(input, output), [x]) => {
+                self.checked(x, &self.creation(&input, s)?)?;
+                Ok(T::Instance(output))
+            }
+            (T::Method(obj, n), _) => self.method(&obj, &n, args, s, expected),
+            _ => Err(self.error(s, "wrong number of arguments or target is not callable")),
+        }
+    }
+    pub(super) fn creation(&self, t: &Ty, s: Span) -> Result<Ty> {
+        let mut fs = t
+            .fields()
+            .ok_or_else(|| self.error(s, "expected a record"))?
+            .clone();
+        for f in fs.values_mut() {
+            if f.default {
+                f.ty = f.ty.clone().optional()
+            }
+        }
+        Ok(T::Record(fs.into()))
+    }
+    fn callback(
+        &mut self,
+        e: &'a Expression<'a>,
+        params: &[Ty],
+        result: Option<Ty>,
+    ) -> Result<(Ty, bool)> {
+        let ty = if let Expression::ArrowFunctionExpression(f) = e {
+            self.arrow(f, params, result.clone())?
+        } else {
+            self.expr(e, None)?
+        };
+        let T::Function(ps, r, w) = ty else {
+            return Err(self.error(e.span(), "expected a callback"));
+        };
+        if ps.len() > params.len() {
+            return Err(self.error(e.span(), "too many callback parameters"));
+        }
+        for (t, p) in params.iter().zip(ps.iter()) {
+            self.require(t, p, e.span())?
+        }
+        if let Some(t) = result {
+            self.require(&r, &t, e.span())?
+        }
+        Ok(((*r).clone(), w))
+    }
+    fn author(&mut self, n: &str, ts: &[Ty], args: &Args<'a>, s: Span) -> Result<Ty> {
+        Ok(match (n, ts, args) {
+            ("handler", [event, state], [cb]) => {
+                self.stored(event, s, "event")?;
+                let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
+                let fields = self.state(state, s)?;
+                self.callback(cb, &[event.clone(), fields, context], Some(T::Void))?;
+                T::Handler(
+                    event.clone().into(),
+                    T::Record(
+                        state
+                            .fields()
+                            .ok_or_else(|| self.error(s, "expected state fields"))?
+                            .clone()
+                            .into(),
+                    )
+                    .into(),
+                )
+            }
+            ("pattern", [input] | [input, _], [cb]) => {
+                let ctx = self.named(Origin::Author("PatternContext".into()), &[], s)?;
+                let state = self.state(input, s)?;
+                if let Some(output) = ts.get(1) {
+                    self.stored(output, s, "output")?;
+                }
+                let expected = ts
+                    .get(1)
+                    .map(|t| {
+                        t.fields()
+                            .cloned()
+                            .map(|f| T::Record(f.into()))
+                            .ok_or_else(|| self.error(s, "expected pattern output record"))
+                    })
+                    .transpose()?;
+                let (out, writes) = self.callback(cb, &[state, ctx], expected)?;
+                if writes {
+                    return Err(self.error(s, "write in a derived value"));
+                }
+                if out.fields().is_none() {
+                    return Err(self.error(s, "expected pattern output record"));
+                }
+                self.stored(&out, s, "output")?;
+                T::Pattern(
+                    input.clone().into(),
+                    ts.get(1).cloned().unwrap_or(out).into(),
+                )
+            }
+            (
+                "isReady" | "isUnavailable" | "isPending" | "isSyncing" | "isRefused"
+                | "isObsolete" | "hasError" | "hasIntegrity",
+                _,
+                [x],
+            ) => {
+                self.expr(x, None)?;
+                T::Bool
+            }
+            ("toVector", [], [x]) => {
+                self.checked(x, &T::Array(T::Number.into(), Mode::Readonly))?;
+                T::Vector(T::Literal("numbers".into()).into())
+            }
+            ("unavailable", _, [x]) => {
+                let reasons = Self::reasons();
+                let obj = self.checked(x, &reasons)?;
+                let reason = self.member(obj, "reason", s)?;
+                self.reason(&reason, s)?
+            }
+            ("embed", _, [x]) => {
+                let t = self.expr(x, None)?;
+                self.require(
+                    &t,
+                    &T::record([("sink", T::String), ("text", T::String)]),
+                    s,
+                )?;
+                let sink = self.member(t, "sink", s)?;
+                T::record([
+                    ("pending", T::Bool),
+                    ("result", T::Vector(sink.into()).optional()),
+                    ("error", T::String.optional()),
+                ])
+            }
+            ("searchText", _, [rows, q, options]) => {
+                let row = self
+                    .expr(rows, None)?
+                    .item()
+                    .ok_or_else(|| self.error(s, "expected search rows"))?;
+                self.checked(q, &T::String)?;
+                let opts = self.named(
+                    Origin::Author("TextSearchOptions".into()),
+                    std::slice::from_ref(&row),
+                    s,
+                )?;
+                self.checked(options, &opts)?;
+                self.named(Origin::Author("TextSearchResult".into()), &[row], s)?
+                    .array()
+            }
+            ("nearest", _, [rows, key, target, ..]) if args.len() <= 4 => {
+                let row = self
+                    .expr(rows, None)?
+                    .item()
+                    .ok_or_else(|| self.error(s, "expected vector rows"))?;
+                let (vector, _) = self.callback(key, std::slice::from_ref(&row), None)?;
+                if !matches!(vector.present(), T::Vector(_)) {
+                    return Err(self.error(s, "expected vector key"));
+                }
+                self.checked(target, &vector.optional())?;
+                if let Some(options) = args.get(3) {
+                    self.checked(
+                        options,
+                        &T::record([(
+                            "metric",
+                            T::Union(
+                                vec![T::Literal("cosine".into()), T::Literal("euclidean".into())]
+                                    .into(),
+                            )
+                            .optional(),
+                        )]),
+                    )?;
+                }
+                T::record([("row", row), ("distance", T::Number)]).array()
+            }
+            _ => return Err(self.bad(s, &format!("write the arguments and type arguments of {n}"))),
+        })
+    }
+    fn method(
+        &mut self,
+        obj: &Ty,
+        n: &str,
+        args: &Args<'a>,
+        s: Span,
+        expected: Option<&Ty>,
+    ) -> Result<Ty> {
+        let owner = match obj {
+            T::Array(_, Mode::Collection) if self.table.members["Collection"].contains_key(n) => {
+                "Collection"
+            }
+            T::Writable(_) => "Writable",
+            T::Pattern(..) => "PatternRef",
+            _ => obj.owner(),
+        };
+        let writes = self.table.writes(owner, n);
+        let result = match (obj, n, args) {
+            (T::Writable(t), "get", []) => (**t).clone(),
+            (T::Writable(t), "set", [x]) => {
+                self.checked(x, t)?;
+                T::Void
+            }
+            (T::Pattern(i, o), "bind", [x]) => {
+                let mut fs = i
+                    .fields()
+                    .ok_or_else(|| self.error(s, "expected inputs"))?
+                    .clone();
+                let mut partial = fs.clone();
+                for f in partial.values_mut() {
+                    f.ty = f.ty.clone().optional()
+                }
+                let bound = self.checked(x, &T::Record(partial.into()))?;
+                for k in bound
+                    .fields()
+                    .ok_or_else(|| self.error(s, "expected binding record"))?
+                    .keys()
+                {
+                    fs.remove(k);
+                }
+                T::Pattern(T::Record(fs.into()).into(), o.clone())
+            }
+            (T::Array(row, _), _, _) if owner == "Collection" => {
+                if n != "push" && args.len() != if n == "remove" { 1 } else { 2 } {
+                    return Err(self.error(s, "wrong collection method arity"));
+                }
+                for (i, x) in args.iter().enumerate() {
+                    if (n == "push" || i == 0 && n.starts_with("insert"))
+                        && matches!(x, Expression::ObjectExpression(_))
+                    {
+                        let mut t = self.creation(row, s)?;
+                        if let T::Record(fs) = &mut t {
+                            Rc::make_mut(fs).retain(|_, f| !(f.default && f.readonly));
+                        }
+                        self.checked(x, &t)?;
+                    } else {
+                        self.checked(x, row)?;
+                    }
+                }
+                if n == "push" { T::Number } else { T::Void }
+            }
+            _ => self.standard(obj, n, args, s, expected)?,
+        };
+        if writes {
+            self.write()
+        }
+        Ok(result)
+    }
+    // Signature tokens describe a positional argument, with '?' for an optional
+    // suffix and '*' for a repeated one. The receiver supplies item and key types.
+    fn standard(
+        &mut self,
+        obj: &Ty,
+        n: &str,
+        args: &Args<'a>,
+        s: Span,
+        expected: Option<&Ty>,
+    ) -> Result<Ty> {
+        let op = self
+            .table
+            .standard
+            .get(obj.owner())
+            .and_then(|m| m.get(n))
+            .ok_or_else(|| self.error(s, "invalid member arguments"))?;
+        let (params, result) = op
+            .signature
+            .split_once(':')
+            .ok_or_else(|| self.bad(s, "invalid signature"))?;
+        let mut item = match obj {
+            T::Map(_, v) => Some((**v).clone()),
+            _ => obj.item(),
+        };
+        let key = match obj {
+            T::Map(k, _) | T::Set(k) => (**k).clone(),
+            _ => T::Number,
+        };
+        let mut mapped = None;
+        let mut receiver = None;
+        let mut tokens = params.chars().peekable();
+        let mut pos = 0;
+        while let Some(token) = tokens.next() {
+            let suffix = tokens.next_if(|x| matches!(x, '?' | '*'));
+            if pos >= args.len() && suffix.is_none() {
+                return Err(self.error(s, "missing argument"));
+            }
+            while let Some(x) = args.get(pos) {
+                let element = || {
+                    item.clone()
+                        .ok_or_else(|| self.bad(s, "unresolved element"))
+                };
+                match token {
+                    'v' => {
+                        if obj.owner() == "Object" && n == "assign" && pos == 1 {
+                            let target = receiver
+                                .as_ref()
+                                .and_then(T::fields)
+                                .ok_or_else(|| self.error(s, "expected a record target"))?;
+                            let mut fields = target.clone();
+                            fields.retain(|_, f| !f.readonly);
+                            for field in fields.values_mut() {
+                                field.ty = field.ty.clone().optional();
+                            }
+                            let patch = self.checked(x, &T::Record(fields.clone().into()))?;
+                            if patch
+                                .fields()
+                                .is_none_or(|f| f.keys().any(|k| !fields.contains_key(k)))
+                            {
+                                return Err(self.error(
+                                    x.span(),
+                                    "patch contains an unknown or readonly field",
+                                ));
+                            }
+                            pos += 1;
+                            break;
+                        }
+                        let t = self.expr(x, None)?;
+                        if n == "from" {
+                            item = Some(
+                                t.item()
+                                    .ok_or_else(|| self.error(s, "expected an iterable"))?,
+                            )
+                        }
+                        if obj.owner() == "Object" && pos == 0 {
+                            let fields =
+                                t.fields().ok_or_else(|| self.error(s, "expected record"))?;
+                            if matches!(n, "values" | "entries") {
+                                let mut values = fields.values().map(|f| f.ty.clone());
+                                if let Some(first) = values.next() {
+                                    let mut ty = first;
+                                    for v in values {
+                                        ty = self.join(ty, v, s)?
+                                    }
+                                    item = Some(ty);
+                                }
+                            }
+                            receiver = Some(t);
+                        }
+                    }
+                    'r' => {
+                        if !matches!(self.expr(x, None)?.wide(), T::String | T::Regex) {
+                            return Err(
+                                self.error(x.span(), "expected string or regular expression")
+                            );
+                        }
+                    }
+                    'c' => {
+                        let v = element()?;
+                        let t = self.expr(x, None)?;
+                        self.require(&t.item().unwrap_or(t), &v, x.span())?
+                    }
+                    'f' => {
+                        let value = element()?;
+                        let mut ps = vec![value.clone(), T::Number, obj.clone()];
+                        let target = match n {
+                            "toSorted" | "sort" => {
+                                ps = vec![value.clone(), value];
+                                Some(T::Number)
+                            }
+                            "reduce" | "reduceRight" => {
+                                let acc = if let Some(init) = args.get(1) {
+                                    self.expr(init, None)?.wide()
+                                } else {
+                                    value
+                                };
+                                ps.insert(0, acc.clone());
+                                Some(acc)
+                            }
+                            "some" | "every" | "find" | "findLast" | "findIndex"
+                            | "findLastIndex" | "filter" => Some(T::Bool),
+                            _ => None,
+                        };
+                        let (t, w) = self.callback(x, &ps, target)?;
+                        if w {
+                            self.write()
+                        }
+                        mapped = Some(t);
+                    }
+                    _ => {
+                        let ty = match token {
+                            't' => element()?,
+                            'k' => key.clone(),
+                            'n' => T::Number,
+                            'i' => T::Int,
+                            's' => T::String,
+                            _ => return Err(self.bad(s, "invalid argument signature")),
+                        };
+                        self.checked(x, &ty)?;
+                    }
+                }
+                pos += 1;
+                if suffix != Some('*') {
+                    break;
+                }
+            }
+        }
+        if pos != args.len() {
+            return Err(self.error(s, "extra argument"));
+        }
+        let elem = || {
+            item.clone()
+                .ok_or_else(|| self.bad(s, "write an element type"))
+        };
+        Ok(match result {
+            "void" => T::Void,
+            "string" => T::String,
+            "string?" => T::String.optional(),
+            "number" => T::Number,
+            "number?" => T::Number.optional(),
+            "boolean" => T::Bool,
+            "bigint" => T::Int,
+            "item?" => elem()?.optional(),
+            "strings" => T::String.array(),
+            "array" | "values" => elem()?.array(),
+            "keys" => key.array(),
+            "entries" => T::Tuple(
+                vec![
+                    if obj.owner() == "Object" {
+                        T::String
+                    } else {
+                        key
+                    },
+                    elem()?,
+                ]
+                .into(),
+            )
+            .array(),
+            "self" => receiver.unwrap_or_else(|| obj.clone()),
+            "mapped" => mapped.unwrap_or(elem()?).array(),
+            "flatMapped" => {
+                let m = mapped.ok_or_else(|| self.bad(s, "write the callback result"))?;
+                m.item().unwrap_or(m).array()
+            }
+            "flat" => {
+                let mut t = elem()?;
+                let depth = match args {
+                    [] => 1,
+                    [Expression::NumericLiteral(x)] if x.value <= 128.0 => x.value as usize,
+                    _ => return Err(self.bad(s, "write a constant depth")),
+                };
+                for _ in 0..depth {
+                    if let T::Array(x, _) = t {
+                        t = (*x).clone()
+                    } else {
+                        break;
+                    }
+                }
+                t.array()
+            }
+            "acc" => mapped.ok_or_else(|| self.bad(s, "write the accumulator type"))?,
+            "decoded" => expected
+                .cloned()
+                .ok_or_else(|| self.bad(s, "write the decoded type"))?,
+            "matches" if n == "matchAll" => T::String.array().array(),
+            "matches" => T::Nullable(T::String.array().into()),
+            _ => return Err(self.bad(s, "unsupported operation result")),
+        })
+    }
+    fn generic(&mut self, k: Key, ts: &[Ty], args: &Args<'a>, s: Span) -> Result<Ty> {
+        let Some(AstKind::Function(f)) = self.sources[k.0.as_str()].decls.get(&k.1).copied() else {
+            return Err(self.bad(s, "expected a generic function"));
+        };
+        let Some(params) = &f.type_parameters else {
+            return Err(self.bad(s, "expected type parameters"));
+        };
+        let mut types = ts.to_vec();
+        if types.is_empty() {
+            let mut inferred = Map::new();
+            // Infer non-callback arguments first so an unannotated arrow can
+            // use a match from any position in the same call.
+            for callbacks in [false, true] {
+                for (p, x) in f.params.items.iter().zip(args) {
+                    let Some(a) = &p.type_annotation else {
+                        return Err(self.bad(s, "write parameter types"));
+                    };
+                    let arrow = matches!(x, Expression::ArrowFunctionExpression(_));
+                    if callbacks != arrow {
+                        continue;
+                    }
+                    let actual = if let (
+                        Expression::ArrowFunctionExpression(cb),
+                        TSType::TSFunctionType(sig),
+                    ) = (x, &a.type_annotation)
+                    {
+                        let context = self.at(&k.0, |c| {
+                            let prior = c.params.clone();
+                            c.params.extend(inferred.clone());
+                            let ps = c.parameters(&sig.params, &[]);
+                            c.params = prior;
+                            ps
+                        })?;
+                        self.arrow(cb, &context, None)?
+                    } else {
+                        self.expr(x, None)?.wide()
+                    };
+                    self.at(&k.0, |c| {
+                        c.infer(&a.type_annotation, &actual, &mut inferred)
+                    })?;
+                }
+            }
+            for p in &params.params {
+                let id = p
+                    .name
+                    .symbol_id
+                    .get()
+                    .ok_or_else(|| self.bad(s, "missing type parameter"))?;
+                types.push(
+                    inferred
+                        .remove(&(k.0.clone(), id))
+                        .ok_or_else(|| self.bad(s, "write explicit type arguments"))?,
+                )
+            }
+        }
+        self.at(&k.0, |c| {
+            if let Some(uses) = c.instantiations.get(&k) {
+                c.budget.charge(&c.file, uses.len())?;
+                if let Some((_, t)) = uses.iter().find(|(a, _)| a == &types) {
+                    return Ok(t.clone());
+                }
+            }
+            c.budget.charge(&c.file, c.values.len() + c.params.len())?;
+            let prior = c.params.clone();
+            let values = c.values.clone();
+            c.substitute(Some(params), &types, s)?;
+            c.active.insert(k.clone());
+            let ty = c.function(f)?;
+            c.params = prior;
+            c.values = values;
+            c.instantiations
+                .entry(k.clone())
+                .or_default()
+                .push((types, ty.clone()));
+            Ok(ty)
+        })
+    }
+    fn infer(&mut self, p: &'a TSType<'a>, t: &Ty, out: &mut Map<Key, Ty>) -> Result<()> {
+        self.step(|c| {
+            match p {
+                TSType::TSTypeReference(r) => {
+                    if let TSTypeName::IdentifierReference(i) = &r.type_name
+                        && let Some(k) = c.symbol(i)
+                        && out.insert(k, t.clone()).is_some_and(|prev| prev != *t)
+                    {
+                        return Err(c.bad(p.span(), "conflicting matches; write type arguments"));
+                    }
+                }
+                TSType::TSArrayType(a) => {
+                    if let T::Array(x, _) = t {
+                        c.infer(&a.element_type, x, out)?
+                    }
+                }
+                TSType::TSTypeLiteral(l) => {
+                    for prop in &l.members {
+                        if let TSSignature::TSPropertySignature(f) = prop
+                            && let Some(a) = &f.type_annotation
+                            && let Some(v) = t
+                                .fields()
+                                .and_then(|fs| fs.get(f.key.static_name()?.as_ref()))
+                        {
+                            c.infer(&a.type_annotation, &v.ty, out)?
+                        }
+                    }
+                }
+                TSType::TSFunctionType(f) => {
+                    if let T::Function(ps, r, _) = t {
+                        for (p, t) in f.params.items.iter().zip(ps.iter()) {
+                            if let Some(a) = &p.type_annotation {
+                                c.infer(&a.type_annotation, t, out)?
+                            }
+                        }
+                        c.infer(&f.return_type.type_annotation, r, out)?
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+}

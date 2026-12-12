@@ -1,0 +1,637 @@
+//! Contextual expression types and path-sensitive facts about narrowed reads.
+use super::*;
+impl<'a> Checker<'a, '_> {
+    pub(super) fn checked(&mut self, e: &'a Expression<'a>, want: &Ty) -> Result<Ty> {
+        let t = self.expr(e, Some(want))?;
+        self.require(&t, want, e.span())?;
+        Ok(t)
+    }
+    fn path(&self, mut e: &Expression) -> Option<Path> {
+        let mut names = vec![];
+        while let Some(m) = e.as_member_expression() {
+            let n = m.static_property_name()?;
+            #[cfg(feature = "oxc-0-158")]
+            let n = n.as_str()?;
+            names.push(n.to_string());
+            e = m.object();
+        }
+        let Expression::Identifier(id) = e else {
+            return None;
+        };
+        names.reverse();
+        Some((self.symbol(id)?, names))
+    }
+    pub(super) fn write(&mut self) {
+        self.flow.writes = true;
+        self.flow.facts.retain(|(_, path), _| path.is_empty());
+    }
+    pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
+        let Some(path) = self.path(e) else {
+            return Ok(());
+        };
+        let ty = self.expr(e, None)?;
+        let narrowed = match (&ty, v) {
+            (T::Optional(t), T::Undefined) | (T::Nullable(t), T::Null) => {
+                if equal {
+                    v.clone()
+                } else {
+                    (**t).clone()
+                }
+            }
+            (T::Union(parts), T::Literal(_)) => {
+                let keep: Vec<_> = parts
+                    .iter()
+                    .filter(|x| (*x == v) == equal)
+                    .cloned()
+                    .collect();
+                if keep.is_empty() {
+                    return Ok(());
+                }
+                self.union(keep, e.span())?
+            }
+            _ => return Ok(()),
+        };
+        if let Some(m) = e.as_member_expression()
+            && let Some((key, mut fields)) = self.path(e)
+            && let Some(n) = fields.pop()
+            && let T::Union(xs) = self.expr(m.object(), None)?
+        {
+            let keep: Vec<_> = xs
+                .iter()
+                .filter(|x| {
+                    x.fields()
+                        .and_then(|f| f.get(&n))
+                        .is_some_and(|f| (&f.ty == v) == equal)
+                })
+                .cloned()
+                .collect();
+            if !keep.is_empty() {
+                let t = self.union(keep, e.span())?;
+                self.flow.facts.insert((key, fields), t);
+            }
+        }
+        self.flow.facts.insert(path, narrowed);
+        Ok(())
+    }
+    pub(super) fn narrow(&mut self, e: &'a Expression<'a>, yes: bool) -> Result<()> {
+        match e {
+            Expression::ParenthesizedExpression(p) => self.narrow(&p.expression, yes)?,
+            Expression::UnaryExpression(u) if u.operator.as_str() == "!" => {
+                self.narrow(&u.argument, !yes)?
+            }
+            Expression::LogicalExpression(l)
+                if matches!((l.operator.as_str(), yes), ("&&", true) | ("||", false)) =>
+            {
+                self.narrow(&l.left, yes)?;
+                self.narrow(&l.right, yes)?
+            }
+            Expression::BinaryExpression(b) if matches!(b.operator.as_str(), "===" | "!==") => {
+                for (x, y) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                    if self.path(x).is_some()
+                        && matches!(
+                            y,
+                            Expression::Identifier(_)
+                                | Expression::NullLiteral(_)
+                                | Expression::StringLiteral(_)
+                        )
+                    {
+                        let v = self.expr(y, None)?;
+                        self.refine(x, &v, yes == (b.operator.as_str() == "==="))?;
+                    }
+                }
+            }
+            Expression::CallExpression(call) => {
+                if let Expression::Identifier(id) = &call.callee
+                    && let T::Author(n) = self.identifier(id)?
+                    && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
+                    && let Some(k) = self.path(arg)
+                {
+                    let t = self.expr(arg, None)?;
+                    let narrowed = match (n.as_str(), yes, t) {
+                        ("isReady", true, T::Available(x))
+                        | ("isUnavailable", false, T::Available(x)) => (*x).clone(),
+                        ("isUnavailable", true, _) | ("isReady", false, _) => Self::reasons(),
+                        (
+                            "isPending" | "isSyncing" | "isRefused" | "hasError" | "isObsolete",
+                            true,
+                            _,
+                        ) => {
+                            let tag = match n.as_str() {
+                                "isPending" => "pending",
+                                "isSyncing" => "syncing",
+                                "isRefused" => "refused",
+                                "hasError" => "error",
+                                _ => "obsolete",
+                            };
+                            self.reason(&T::Literal(tag.into()), call.span)?
+                        }
+                        _ => return Ok(()),
+                    };
+                    self.flow.facts.insert(k, narrowed);
+                }
+            }
+            _ => {
+                if yes && let Some(p) = self.path(e) {
+                    let ty = self.expr(e, None)?;
+                    self.flow.facts.insert(p, ty.present());
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn member(&mut self, obj: Ty, name: &str, s: Span) -> Result<Ty> {
+        self.step(|c| {
+            if let Some(f) = obj.fields().and_then(|fs| fs.get(name)) {
+                return Ok(f.ty.clone());
+            }
+            let owner = match &obj {
+                T::Author(n) if n == "cfcAtom" && name == "user" => {
+                    return Ok(T::Function(
+                        vec![T::String].into(),
+                        T::record([
+                            (
+                                "type",
+                                T::Literal("https://commonfabric.org/cfc/atom/User".into()),
+                            ),
+                            ("subject", T::String),
+                        ])
+                        .into(),
+                        false,
+                    ));
+                }
+                T::Namespace(file) => {
+                    return c.value(
+                        c.lookup(file, name)
+                            .ok_or_else(|| c.bad(s, "missing export"))?,
+                        s,
+                    );
+                }
+                T::Ref(k) => {
+                    let row = c
+                        .aliases
+                        .get(k)
+                        .cloned()
+                        .ok_or_else(|| c.bad(s, "unresolved recursive row"))?;
+                    return c.member(row, name, s);
+                }
+                T::Union(xs) => {
+                    let mut ts = vec![];
+                    for x in xs.iter() {
+                        ts.push(c.member(x.clone(), name, s)?)
+                    }
+                    if ts.windows(2).all(|w| w[0] == w[1])
+                        && let Some(t) = ts.first()
+                    {
+                        return Ok(t.clone());
+                    }
+                    return c.union(ts, s);
+                }
+                T::Optional(_) | T::Nullable(_) | T::Available(_) => {
+                    return Err(c.error(s, "narrow the receiver before reading this field"));
+                }
+                T::Tuple(_) if name == "length" => return Ok(T::Number),
+                T::Writable(_) => "Writable",
+                T::Pattern(..) => "PatternRef",
+                T::Array(_, Mode::Collection)
+                    if c.table.members["Collection"].contains_key(name) =>
+                {
+                    "Collection"
+                }
+                _ => obj.owner(),
+            };
+            if let Some(op) = c.table.standard.get(owner).and_then(|m| m.get(name)) {
+                if matches!(name, "size" | "length") {
+                    return Ok(T::Number);
+                }
+                if op.writes && matches!(obj, T::Array(_, Mode::Readonly | Mode::Collection)) {
+                    return Err(c.error(s, "array mutation is unavailable here"));
+                }
+            } else if !c
+                .table
+                .members
+                .get(owner)
+                .is_some_and(|m| m.contains_key(name))
+            {
+                if obj.fields().is_some() {
+                    return Err(c.error(s, &format!("unknown field {name}")));
+                }
+                return Err(c.bad(s, &format!("unsupported member {name} for {}", obj.plan())));
+            }
+            Ok(T::Method(obj.into(), name.into()))
+        })
+    }
+    pub(super) fn index(&mut self, obj: Ty, key: Ty, s: Span) -> Result<Ty> {
+        if let T::Literal(n) = key {
+            return self.member(obj, &n, s);
+        }
+        self.require(&key, &T::Number, s)?;
+        if let (T::Tuple(ts), T::Numeric(n)) = (&obj, &key)
+            && let Ok(i) = n.parse::<usize>()
+            && let Some(t) = ts.get(i)
+        {
+            return Ok(t.clone());
+        }
+        if matches!(obj, T::Array(..) | T::String | T::Literal(_))
+            && let Some(t) = obj.item()
+        {
+            return Ok(t);
+        }
+        Err(self.error(s, "expected an array or a constant key"))
+    }
+    fn read(&mut self, m: &'a MemberExpression<'a>, write: bool) -> Result<Ty> {
+        let mut obj = self.expr(m.object(), None)?;
+        let optional = m.optional() && matches!(obj, T::Optional(_) | T::Nullable(_));
+        if optional {
+            obj = obj.present()
+        }
+        if write
+            && let Some((_, f)) = m.static_property_info()
+            && obj
+                .fields()
+                .and_then(|fs| fs.get(f))
+                .is_none_or(|f| f.readonly)
+        {
+            return Err(self.error(m.span(), "field is not writable"));
+        }
+        let ty = match m {
+            MemberExpression::StaticMemberExpression(x) => {
+                self.member(obj, x.property.name.as_str(), x.span)?
+            }
+            MemberExpression::ComputedMemberExpression(x) => {
+                if write && matches!(obj, T::Array(_, Mode::Readonly | Mode::Collection)) {
+                    return Err(self.error(x.span, "index is not writable"));
+                }
+                let key = self.expr(&x.expression, None)?;
+                self.index(obj, key, x.span)?
+            }
+            MemberExpression::PrivateFieldExpression(x) => {
+                return Err(self.bad(x.span, "private field"));
+            }
+        };
+        if optional && matches!(ty, T::Optional(_)) {
+            return Err(self.error(
+                m.span(),
+                "narrow the lookup before reading an optional field",
+            ));
+        }
+        Ok(if optional { ty.optional() } else { ty })
+    }
+    fn target(&mut self, t: &'a SimpleAssignmentTarget<'a>) -> Result<Ty> {
+        if let SimpleAssignmentTarget::AssignmentTargetIdentifier(id) = t {
+            let k = self
+                .symbol(id)
+                .ok_or_else(|| self.bad(t.span(), "unknown assignment target"))?;
+            if self.source().constant.contains(&k.1) {
+                return Err(self.error(t.span(), "cannot assign to const"));
+            }
+            self.flow.facts.retain(|(root, _), _| root != &k);
+            return self.identifier(id);
+        }
+        let m = t
+            .as_member_expression()
+            .ok_or_else(|| self.bad(t.span(), "write a field or binding"))?;
+        self.read(m, true)
+    }
+    fn object(&mut self, o: &'a ObjectExpression<'a>, expected: Option<&Ty>) -> Result<Ty> {
+        let mut fs = Fields::new();
+        let mut want = expected.map(T::present);
+        if let Some(T::Union(xs)) = &want {
+            for prop in &o.properties {
+                if let ObjectPropertyKind::ObjectProperty(p) = prop
+                    && let Expression::StringLiteral(l) = &p.value
+                {
+                    let key = self.property_key(&p.key)?;
+                    if let Some(t) = xs.iter().find(|x| {
+                        x.fields()
+                            .and_then(|f| f.get(&key))
+                            .is_some_and(|f| f.ty == T::Literal(literal(l)))
+                    }) {
+                        want = Some(t.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        let fields = want.as_ref().and_then(T::fields);
+        for prop in &o.properties {
+            match prop {
+                ObjectPropertyKind::SpreadProperty(sp) => {
+                    let t = self.expr(&sp.argument, None)?;
+                    let items = t
+                        .fields()
+                        .ok_or_else(|| self.error(sp.span, "spread requires a record"))?;
+                    self.budget.charge(&self.file, items.len())?;
+                    fs.extend(items.clone());
+                }
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    if p.method || p.kind != PropertyKind::Init {
+                        return Err(self.bad(p.span, "write a data field"));
+                    }
+                    let k = self.property_key(&p.key)?;
+                    let ty = if let Some(f) = fields.and_then(|fs| fs.get(&k)) {
+                        self.checked(&p.value, &f.ty)?;
+                        f.ty.clone()
+                    } else {
+                        if fields.is_some() && k != "[UI]" {
+                            return Err(self.error(p.span, &format!("unexpected field {k}")));
+                        }
+                        self.expr(&p.value, None)?.wide()
+                    };
+                    fs.insert(k, Field::new(ty));
+                }
+            }
+        }
+        let value = T::Record(fs.into());
+        if let Some(T::Row(k, f)) = want {
+            self.require(&value, &T::Record(f.clone()), o.span)?;
+            return Ok(T::Row(k, f));
+        }
+        Ok(value)
+    }
+    fn array(&mut self, a: &'a ArrayExpression<'a>, want: Option<&Ty>) -> Result<Ty> {
+        let expected = want.map(T::present);
+        let item = expected.as_ref().and_then(T::item);
+        let mut types = vec![];
+        for (i, el) in a.elements.iter().enumerate() {
+            let target = if let Some(T::Tuple(ts)) = &expected {
+                ts.get(i)
+            } else {
+                item.as_ref()
+            };
+            let t = if let ArrayExpressionElement::SpreadElement(sp) = el {
+                self.expr(&sp.argument, None)?
+                    .item()
+                    .ok_or_else(|| self.error(sp.span, "expected iterable"))?
+            } else {
+                let e = el
+                    .as_expression()
+                    .ok_or_else(|| self.bad(el.span(), "array hole"))?;
+                self.expr(e, target)?
+            };
+            if let Some(w) = target {
+                self.require(&t, w, el.span())?
+            }
+            types.push(t.wide());
+        }
+        if let Some(T::Tuple(ts)) = expected {
+            if ts.len() != types.len() {
+                return Err(self.error(a.span, "tuple length mismatch"));
+            }
+            return Ok(T::Tuple(ts));
+        }
+        if let Some(t) = item {
+            return Ok(t.array());
+        }
+        let mut ts = types.into_iter();
+        let mut t = ts
+            .next()
+            .ok_or_else(|| self.bad(a.span, "write an element type for the empty array"))?;
+        for x in ts {
+            t = self.join(t, x, a.span)?
+        }
+        Ok(t.array())
+    }
+    fn binary(&mut self, op: &str, l: Ty, r: Ty, s: Span) -> Result<Ty> {
+        let (a, b) = (l.wide(), r.wide());
+        match op {
+            "===" | "!==" if self.assignable(&l, &r)? || self.assignable(&r, &l)? || a == b => {
+                Ok(T::Bool)
+            }
+            "<" | ">" | "<=" | ">=" if a == b && matches!(a, T::String | T::Number | T::Int) => {
+                Ok(T::Bool)
+            }
+            "+" if a == T::String && b == T::String => Ok(T::String),
+            "+" | "-" | "*" | "/" | "%" | "**" if a == b && matches!(a, T::Int | T::Number) => {
+                Ok(a)
+            }
+            "<<" | ">>" | "&" | "|" | "^" if a == T::Int && b == T::Int => Ok(a),
+            _ => Err(self.error(
+                s,
+                &format!("invalid operands for {op}: {} and {}", a.plan(), b.plan()),
+            )),
+        }
+    }
+    pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
+        self.step(|c| c.expression(e, expected))
+    }
+    fn expression(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
+        use Expression::*;
+        let s = e.span();
+        let c = self;
+        if let Some(k) = c.path(e)
+            && let Some(t) = c.flow.facts.get(&k)
+        {
+            return Ok(t.clone());
+        }
+        let t = match e {
+            BooleanLiteral(x) => T::Boolean(x.value),
+            NumericLiteral(x) => T::Numeric(x.value.to_string()),
+            StringLiteral(x) => T::Literal(literal(x)),
+            BigIntLiteral(_) => T::Int,
+            NullLiteral(_) => T::Null,
+            RegExpLiteral(_) => T::Regex,
+            Identifier(id) => c.identifier(id)?,
+            TemplateLiteral(l) => {
+                for x in &l.expressions {
+                    if !matches!(
+                        c.expr(x, None)?.wide(),
+                        T::Bool | T::Number | T::Int | T::String
+                    ) {
+                        return Err(c.error(x.span(), "expected printable scalar"));
+                    }
+                }
+                T::String
+            }
+            ArrayExpression(a) => c.array(a, expected)?,
+            ObjectExpression(o) => c.object(o, expected)?,
+            ParenthesizedExpression(p) => c.expr(&p.expression, expected)?,
+            StaticMemberExpression(_) | ComputedMemberExpression(_) | PrivateFieldExpression(_) => {
+                c.read(e.to_member_expression(), false)?
+            }
+            ChainExpression(x) => {
+                if let ChainElement::CallExpression(call) = &x.expression {
+                    c.call(call, expected)?
+                } else {
+                    c.read(
+                        x.expression
+                            .as_member_expression()
+                            .ok_or_else(|| c.bad(s, "unsupported optional chain"))?,
+                        false,
+                    )?
+                }
+            }
+            ArrowFunctionExpression(f) => {
+                if let Some(T::Function(ps, r, _)) = expected {
+                    c.arrow(f, ps, Some((**r).clone()))?
+                } else {
+                    c.arrow(f, &[], None)?
+                }
+            }
+            FunctionExpression(f) => c.function(f)?,
+            BinaryExpression(b) => {
+                let a = c.expr(&b.left, None)?;
+                let r = c.expr(&b.right, None)?;
+                c.binary(b.operator.as_str(), a, r, s)?
+            }
+            UnaryExpression(u) => {
+                let t = c.expr(&u.argument, None)?.wide();
+                match u.operator.as_str() {
+                    "!" => T::Bool,
+                    "-" if matches!(t, T::Number | T::Int) => t,
+                    "+" if t == T::Number => t,
+                    "void" => T::Undefined,
+                    _ => return Err(c.error(s, "invalid unary operator")),
+                }
+            }
+            LogicalExpression(l) => {
+                let a = c.expr(&l.left, None)?;
+                let op = l.operator.as_str();
+                let saved = c.flow.facts.clone();
+                if op != "??" {
+                    c.narrow(&l.left, op == "&&")?
+                }
+                let b = c.expr(&l.right, expected)?;
+                c.flow.facts.retain(|k, v| saved.get(k) == Some(v));
+                if op == "??" && matches!(a, T::Undefined | T::Null) {
+                    b
+                } else if op == "&&" && b == T::View {
+                    T::View
+                } else if op == "??" || op == "||" {
+                    c.join(a.present(), b, s)?
+                } else {
+                    c.join(a.wide(), b.wide(), s)?
+                }
+            }
+            ConditionalExpression(x) => {
+                c.expr(&x.test, None)?;
+                let saved = c.flow.facts.clone();
+                c.narrow(&x.test, true)?;
+                let a = c.expr(&x.consequent, expected)?;
+                let yes = std::mem::replace(&mut c.flow.facts, saved);
+                c.narrow(&x.test, false)?;
+                let b = c.expr(&x.alternate, expected)?;
+                c.flow.facts.retain(|k, v| yes.get(k) == Some(v));
+                c.join(a, b, s)?
+            }
+            AssignmentExpression(a) => {
+                let t = c.target(
+                    a.left
+                        .as_simple_assignment_target()
+                        .ok_or_else(|| c.bad(s, "write a single assignment"))?,
+                )?;
+                let v = c.checked(&a.right, &t)?;
+                if !matches!(a.operator.as_str(), "=" | "??=" | "||=" | "&&=") {
+                    c.binary(a.operator.as_str().trim_end_matches('='), t, v.clone(), s)?;
+                }
+                c.write();
+                v
+            }
+            UpdateExpression(u) => {
+                let t = c.target(&u.argument)?;
+                if !matches!(t, T::Number | T::Int) {
+                    return Err(c.error(s, "expected a numeric target"));
+                }
+                c.write();
+                t
+            }
+            CallExpression(call) => c.call(call, expected)?,
+            NewExpression(n) => c.construct(n, expected)?,
+            TSAsExpression(a) if is_const(&a.type_annotation) => {
+                if matches!(a.expression, CallExpression(_)) {
+                    return Err(c.bad(s, "as const requires a literal"));
+                }
+                c.constant(&a.expression)?
+            }
+            TSAsExpression(a) => c.assertion(&a.expression, &a.type_annotation)?,
+            TSTypeAssertion(a) => c.assertion(&a.expression, &a.type_annotation)?,
+            TSSatisfiesExpression(a) => {
+                let t = c.annotation(&a.type_annotation)?;
+                c.checked(&a.expression, &t)?
+            }
+            JSXElement(x) => c.jsx(x)?,
+            JSXFragment(x) => {
+                c.children(&x.children)?;
+                T::View
+            }
+            MetaProperty(_)
+            | Super(_)
+            | AwaitExpression(_)
+            | ClassExpression(_)
+            | ImportExpression(_)
+            | SequenceExpression(_)
+            | TaggedTemplateExpression(_)
+            | ThisExpression(_)
+            | YieldExpression(_)
+            | PrivateInExpression(_)
+            | TSNonNullExpression(_)
+            | TSInstantiationExpression(_)
+            | V8IntrinsicExpression(_) => return Err(c.bad(s, "unsupported expression")),
+        };
+        Ok(t)
+    }
+    fn constant(&mut self, e: &'a Expression<'a>) -> Result<Ty> {
+        self.step(|c| match e {
+            Expression::ArrayExpression(a) => {
+                let mut types = vec![];
+                for el in &a.elements {
+                    types.push(
+                        c.constant(
+                            el.as_expression()
+                                .ok_or_else(|| c.bad(el.span(), "expected a literal"))?,
+                        )?,
+                    );
+                }
+                Ok(T::Tuple(types.into()))
+            }
+            Expression::ObjectExpression(o) => {
+                let mut fs = Fields::new();
+                for prop in &o.properties {
+                    let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                        return Err(c.bad(o.span, "write literal fields"));
+                    };
+                    let mut f = Field::new(c.constant(&p.value)?);
+                    f.readonly = true;
+                    fs.insert(c.property_key(&p.key)?, f);
+                }
+                Ok(T::Record(fs.into()))
+            }
+            Expression::StringLiteral(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::BigIntLiteral(_) => c.expr(e, None),
+            Expression::CallExpression(_) => c.expr(e, None),
+            _ => Err(c.bad(e.span(), "as const requires a literal")),
+        })
+    }
+    fn assertion(&mut self, e: &'a Expression<'a>, a: &'a TSType<'a>) -> Result<Ty> {
+        let t = self.annotation(a)?;
+        let actual = self.expr(e, Some(&t))?;
+        if !self.assignable(&actual, &t)? {
+            return Err(self.bad(e.span(), "assertion requires proof; narrow the value first"));
+        }
+        Ok(t)
+    }
+}
+impl Ty {
+    pub(super) fn owner(&self) -> &str {
+        match self {
+            T::Array(..) => "Array",
+            T::String | T::Literal(_) => "String",
+            T::Number | T::Numeric(_) => "Number",
+            T::Regex => "RegExp",
+            T::Set(_) => "Set",
+            T::Map(..) => "Map",
+            T::Builtin(n) if n == "Array" => "ArrayConstructor",
+            T::Builtin(n) if n == "Number" => "NumberConstructor",
+            T::Builtin(n) => n,
+            _ => "",
+        }
+    }
+}
+
+fn is_const(t: &TSType) -> bool {
+    let TSType::TSTypeReference(r) = t else {
+        return false;
+    };
+    matches!(&r.type_name,TSTypeName::IdentifierReference(i) if i.name=="const")
+}
