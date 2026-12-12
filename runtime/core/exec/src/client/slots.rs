@@ -562,10 +562,16 @@ impl render::Snapshot for Library<'_> {
                 }
                 let row = session_key(plan, field.relation, self.policy.partition);
                 let label = world.field_labels[&(field.relation, field.field)].clone();
-                let current = world.rows.entry(row.clone()).or_insert_with(|| Row {
-                    existence: world.existence[&field.relation].clone(),
-                    fields: Default::default(),
-                });
+                if !world.rows.contains_key(&row) {
+                    world.rows.insert(
+                        row.clone(),
+                        Row {
+                            existence: world.existence[&field.relation].clone(),
+                            fields: Default::default(),
+                        },
+                    );
+                }
+                let current = world.rows.get_mut(&row).ok_or(Refusal::Missing)?;
                 if let Some(c) = column.default {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
                         return Err(Refusal::InvalidInput);
