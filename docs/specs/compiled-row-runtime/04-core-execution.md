@@ -95,7 +95,10 @@ The workspace also holds members that are never part of a shipped build:
 
 An installation trusts the core, the host's authentication of sessions, and
 SQLite. It does not trust the compiler (D16), a plan, a client, or the
-reference interpreter's absence of defects.
+reference interpreter's absence of defects. A server that runs the
+compiler in its own process also relies on the compiler and on the parser
+it uses to leave the process's memory intact and the process running. A
+server that compiles in a child process relies on neither (SERVER-50).
 
 - **CORE-8.** The lattice, the label dictionary, and a principal's clearance
   are state of the core, computed by the kernel from stored policy and
