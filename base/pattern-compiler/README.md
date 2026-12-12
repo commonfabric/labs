@@ -54,3 +54,11 @@ the default. Skip mode drops refused occurrences whose schema permits it. The
 resulting rows retain their input order and object identity.
 
 Run `deno task test` from this package to verify the harness.
+
+## Language checking
+
+Use `checkPattern(program)` to check an authored pattern in a TypeScript program
+with strict null checking. The checker inspects instantiated callable return
+types and individual inferred return branches for invalid stored shapes. It
+resolves chained indexed access with the supplied generic arguments and traces
+writes through stable local aliases of an object.

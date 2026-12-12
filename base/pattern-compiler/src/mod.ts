@@ -14,6 +14,13 @@ export {
 } from "@commonfabric/pattern-language";
 export { utf8Compare as compareCodePoints } from "@commonfabric/text/utf8";
 
+export {
+  type CheckDiagnostic,
+  checkPattern,
+  type CheckPosition,
+  type PatternCheckResult,
+} from "./check/mod.ts";
+
 export { evaluatePlain } from "./plain-eval/evaluate.ts";
 export { evaluatePlainSource } from "./plain-eval/source.ts";
 export {
