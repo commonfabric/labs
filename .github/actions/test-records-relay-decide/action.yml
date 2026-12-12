@@ -3,9 +3,10 @@ description: >-
   The first job of a repository's test-records relay, which holds no store
   credential. It resolves the run whose test-records artifacts the relay
   ships, lists that run's artifacts, and decides from the trusted event
-  payload alone whether the run ships, so that the relay's second job, the
-  only one that asks for the store's credential, runs only for a run that
-  does. Deno must be on the path. `base/ci/README.md` says what it may run from.
+  payload and that listing whether the run ships, so that the relay's second
+  job, the only one that asks for the store's credential, runs only for a run
+  that does. Deno must be on the path. `base/ci/README.md` says what it may run
+  from.
 
 inputs:
   dispatcher:
