@@ -214,7 +214,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let (array, element) = self.array(*array)?;
                 let value = self.typed(*value, element)?;
                 self.result(&TypeDef::Int)?;
-                self.array_write(array, element, value.provenance.origins);
+                self.array_write(array, element, value.provenance.origins)?;
                 0
             }
             Operation::ArraySet { array, value, .. }
@@ -227,7 +227,7 @@ impl InstructionCheck<'_, '_, '_> {
                     _ => {}
                 }
                 self.exact_result(Some(array.ty))?;
-                self.array_write(array, element, value.provenance.origins);
+                self.array_write(array, element, value.provenance.origins)?;
                 self.array_origins(array, element)
             }
             Operation::ArraySlice { array, start, end } => {
@@ -259,7 +259,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.index(*start)?;
                 self.index(*delete)?;
                 self.exact_result(Some(array.ty))?;
-                self.array_write(array, element, self.elements(insert, element)?);
+                self.array_write(array, element, self.elements(insert, element)?)?;
                 self.array_origins(array, element)
             }
             Operation::ArrayShift { array } | Operation::ArrayReverse { array } => {
@@ -442,13 +442,11 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::ArrayNew { .. }
             | Operation::ArraySlice { .. }
             | Operation::ArrayConcat { .. } => {
-                if self
-                    .schema()
-                    .contains_reference(self.result.ok_or(ResultType)?)?
-                {
-                    let mut writes = self.body.array_writes.borrow_mut();
-                    let array = writes.inserted.len();
-                    writes.inserted.push(0);
+                let TypeDef::Array { element } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                if self.schema().contains_reference(*element)? {
+                    let array = self.body.array_writes.borrow_mut().allocate(*element);
                     return Ok(Provenance {
                         array: Some(array),
                         ..origins.into()
@@ -594,35 +592,6 @@ impl InstructionCheck<'_, '_, '_> {
         let (array, element) = self.array(id)?;
         self.exact_result(Some(array.ty))?;
         Ok(self.array_origins(array, element))
-    }
-
-    fn array_origins(&self, value: Value, element: TypeId) -> u128 {
-        let writes = self.body.array_writes.borrow();
-        let (inserted, invalidated) = match value.provenance.array {
-            Some(id) => (
-                writes.inserted[id],
-                writes.unknown_aliases.contains(&element),
-            ),
-            None => (0, writes.changed_elements.contains(&element)),
-        };
-        value.provenance.origins | inserted | if invalidated { UNBOUND } else { 0 }
-    }
-
-    fn array_write(&self, array: Value, element: TypeId, inserted: u128) {
-        if inserted == 0 {
-            return;
-        }
-        let mut writes = self.body.array_writes.borrow_mut();
-        if let Some(id) = array.provenance.array {
-            if inserted & !(array.provenance.origins | writes.inserted[id]) == 0 {
-                return;
-            }
-            writes.inserted[id] |= inserted;
-        } else {
-            // Control-flow joins and aggregate projections can lose the array's identity.
-            writes.unknown_aliases.insert(element);
-        }
-        writes.changed_elements.insert(element);
     }
 
     fn elements(&self, elements: &[ValueId], ty: TypeId) -> Check<u128> {

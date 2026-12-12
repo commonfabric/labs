@@ -2130,6 +2130,7 @@ fn row_removal_rejects_array_origins_after_a_call_can_replace_elements() {
         let array = TypeId(plan.types.len() as u32);
         let record = TypeId(array.0 + 1);
         let signature = TypeId(record.0 + 1);
+        let integers = TypeId(signature.0 + 1);
         let argument = if nested { record } else { array };
         plan.types.extend([
             TypeDef::Array { element: ROW_REF },
@@ -2140,6 +2141,7 @@ fn row_removal_rejects_array_origins_after_a_call_can_replace_elements() {
                 parameters: vec![argument, INT],
                 result: UNIT,
             },
+            TypeDef::Array { element: INT },
         ]);
 
         let helper_id = FunctionId(plan.functions.len() as u32);
@@ -2241,26 +2243,175 @@ fn row_removal_rejects_array_origins_after_a_call_can_replace_elements() {
                 },
             ),
             instruction(
+                Some(array),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(1)],
+                },
+            ),
+            instruction(
                 Some(ROW_REF),
                 Operation::ArrayGet {
-                    array: ValueId(3),
+                    array: ValueId(7),
                     index: ValueId(5),
                     out_of_range: OutOfRange::Fault,
                 },
             ),
-            instruction(None, Operation::RowRemove { row: ValueId(1) }),
+            instruction(None, Operation::RowRemove { row: ValueId(8) }),
         ];
+        verify_plan(&plan).expect("an array allocated after the call keeps its reference origins");
+        let read_original = instruction(
+            Some(ROW_REF),
+            Operation::ArrayGet {
+                array: ValueId(3),
+                index: ValueId(5),
+                out_of_range: OutOfRange::Fault,
+            },
+        );
         mutation(&plan, InvalidReferenceOrigin, |changed| {
-            changed.functions[0].body.instructions[5].operation =
-                Operation::RowRemove { row: ValueId(7) };
+            changed.functions[0].body.instructions[5] = read_original.clone();
         });
-        plan.functions[helper_id.0 as usize]
-            .body
-            .instructions
-            .clear();
-        plan.functions[0].body.instructions[5].operation = Operation::RowRemove { row: ValueId(7) };
-        verify_plan(&plan).expect("read-only call preserves the array's reference origins");
+
+        plan.functions[0].body.instructions[5] = read_original;
+        let mut read_only = vec![];
+        if nested {
+            read_only.push(instruction(
+                Some(array),
+                Operation::RecordGet {
+                    record: ValueId(0),
+                    field: 0,
+                },
+            ));
+        }
+        read_only.push(instruction(
+            Some(ROW_REF),
+            Operation::ArrayGet {
+                array: array_parameter,
+                index: ValueId(1),
+                out_of_range: OutOfRange::Fault,
+            },
+        ));
+        if forwarded {
+            plan.functions[callee.0 as usize].body.instructions = read_only.clone();
+            verify_plan(&plan).expect("an unused call declaration preserves reference origins");
+            plan.functions[callee.0 as usize].body.instructions = vec![instruction(
+                None,
+                Operation::Call {
+                    function: helper_id,
+                    arguments: vec![ValueId(0), ValueId(1)],
+                },
+            )];
+        }
+        let fresh_integers = ValueId(2 + read_only.len() as u32);
+        read_only.extend([
+            instruction(
+                Some(integers),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(1)],
+                },
+            ),
+            instruction(
+                Some(INT),
+                Operation::ArrayPush {
+                    array: fresh_integers,
+                    value: ValueId(1),
+                },
+            ),
+        ]);
+        plan.functions[helper_id.0 as usize].body.instructions = read_only;
+        verify_plan(&plan)
+            .expect("a call that writes a local int array preserves reference origins");
     }
+}
+
+#[test]
+fn forwarded_array_writes_follow_the_mutated_argument_position() {
+    let (mut plan, _) = Observation::Remove.fixture(0);
+    let array = TypeId(plan.types.len() as u32);
+    let signature = TypeId(array.0 + 1);
+    let parameters = vec![array, array, INT];
+    plan.types.extend([
+        TypeDef::Array { element: ROW_REF },
+        TypeDef::Signature {
+            parameters: parameters.clone(),
+            result: UNIT,
+        },
+    ]);
+    let zero = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let writer_id = FunctionId(plan.functions.len() as u32);
+    let forwarder_id = FunctionId(writer_id.0 + 1);
+    let mut writer = function(signature, parameters.clone(), FunctionKind::Handler);
+    writer.effects.context.insert(ContextValue::Owner);
+    writer.body.instructions = vec![
+        instruction(
+            Some(ROW_REF),
+            Operation::Context {
+                value: ContextValue::Owner,
+            },
+        ),
+        instruction(
+            Some(array),
+            Operation::ArraySet {
+                array: ValueId(1),
+                index: ValueId(2),
+                value: ValueId(3),
+            },
+        ),
+    ];
+    let mut forwarder = function(signature, parameters, FunctionKind::Handler);
+    forwarder.calls.insert(writer_id);
+    forwarder.effects = writer.effects.clone();
+    forwarder.body.instructions = vec![instruction(
+        None,
+        Operation::Call {
+            function: writer_id,
+            arguments: vec![ValueId(1), ValueId(0), ValueId(2)],
+        },
+    )];
+    plan.functions.extend([writer, forwarder]);
+
+    let caller = &mut plan.functions[0];
+    caller.calls.insert(forwarder_id);
+    caller.effects.context.insert(ContextValue::Owner);
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
+    let fresh = instruction(
+        Some(array),
+        Operation::ArrayNew {
+            elements: vec![ValueId(1)],
+        },
+    );
+    caller.body.instructions = vec![
+        fresh.clone(),
+        fresh,
+        instruction(Some(INT), Operation::Constant { constant: zero }),
+        instruction(
+            None,
+            Operation::Call {
+                function: forwarder_id,
+                arguments: vec![ValueId(3), ValueId(4), ValueId(5)],
+            },
+        ),
+        instruction(
+            Some(ROW_REF),
+            Operation::ArrayGet {
+                array: ValueId(4),
+                index: ValueId(5),
+                out_of_range: OutOfRange::Fault,
+            },
+        ),
+        instruction(None, Operation::RowRemove { row: ValueId(7) }),
+    ];
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        let Operation::ArrayGet { array, .. } =
+            &mut changed.functions[0].body.instructions[4].operation
+        else {
+            unreachable!()
+        };
+        *array = ValueId(3);
+    });
 }
 
 #[test]

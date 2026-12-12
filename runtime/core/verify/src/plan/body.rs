@@ -1,11 +1,14 @@
 //! Structured SSA, definite assignment, and instruction verification.
 
-use std::{cell::RefCell, collections::BTreeSet};
+use std::cell::RefCell;
 
-use super::{PlanRejection::*, effects::*, schema::visit_types, *};
+use super::{PlanRejection::*, effects::*, *};
 
+mod arrays;
 mod data;
 mod state;
+
+use arrays::{ArrayAnalysis, ArrayIdentity, ArrayMutations, ArrayWrites};
 
 #[derive(Clone, Copy)]
 struct Value {
@@ -36,7 +39,7 @@ impl Value {
 struct Provenance {
     origins: u128,
     record: Option<usize>,
-    array: Option<usize>,
+    array: Option<ArrayIdentity>,
 }
 
 impl From<u128> for Provenance {
@@ -59,61 +62,6 @@ impl Provenance {
 }
 
 type Locals = Vec<Option<Provenance>>;
-
-#[derive(Default)]
-struct ArrayWrites {
-    inserted: Vec<u128>,
-    changed_elements: BTreeSet<TypeId>,
-    unknown_aliases: BTreeSet<TypeId>,
-}
-
-impl ArrayWrites {
-    fn invalidate_reachable(
-        &mut self,
-        schema: &Schema<'_>,
-        ty: TypeId,
-        array: Option<usize>,
-        visited: &mut BTreeSet<TypeId>,
-    ) -> Check {
-        schema.charge(1)?;
-        if !schema.contains_reference(ty)? || (array.is_none() && !visited.insert(ty)) {
-            return Ok(());
-        }
-        let definition = schema.ty(ty)?;
-        if let TypeDef::Array { element } = definition {
-            self.changed_elements.insert(*element);
-            if let Some(id) = array {
-                self.inserted[id] |= UNBOUND;
-            } else {
-                // An array reached through a container can alias any array of this element type.
-                self.unknown_aliases.insert(*element);
-            }
-        }
-        visit_types(definition, |child| {
-            self.invalidate_reachable(schema, child, None, visited)
-        })
-    }
-}
-
-fn writes_array(block: &Block) -> bool {
-    block
-        .instructions
-        .iter()
-        .any(|instruction| match &instruction.operation {
-            Operation::ArraySet { .. }
-            | Operation::ArrayPush { .. }
-            | Operation::ArrayFill { .. }
-            | Operation::ArraySplice { .. } => true,
-            Operation::Block { arm } => writes_array(&arm.body),
-            Operation::If { yes, no, .. } => writes_array(&yes.body) || writes_array(&no.body),
-            Operation::Switch { arms, default, .. } => arms
-                .values()
-                .chain(default.as_deref())
-                .any(|arm| writes_array(&arm.body)),
-            Operation::Loop { body, .. } => writes_array(body),
-            _ => false,
-        })
-}
 
 struct MutationOrigins {
     required: Vec<u128>,
@@ -166,7 +114,7 @@ struct Body<'s, 'p> {
     parameter_origins: u128,
     records: RefCell<Vec<BTreeMap<u32, Provenance>>>,
     array_writes: RefCell<ArrayWrites>,
-    array_mutators: &'s [bool],
+    array_analysis: ArrayAnalysis<'s>,
     mutation_origins: &'s RefCell<MutationOrigins>,
     regexes: &'s CompiledRegexes,
 }
@@ -178,34 +126,24 @@ struct InstructionCheck<'a, 's, 'p> {
 }
 
 impl Schema<'_> {
-    fn array_mutators(&self) -> Vec<bool> {
-        let functions = &self.plan.functions;
-        let mut callers = vec![Vec::new(); functions.len()];
-        let mut mutates = vec![false; functions.len()];
-        let mut pending = Vec::new();
-        for (index, function) in functions.iter().enumerate() {
-            if writes_array(&function.body) {
-                mutates[index] = true;
-                pending.push(index);
-            }
-            for &callee in &function.calls {
-                callers[callee.0 as usize].push(index);
-            }
+    pub fn function_bodies(&self, regexes: &CompiledRegexes) -> Check {
+        let mutations = RefCell::new(ArrayMutations::new(self.plan.functions.len()));
+        let origins = self.check_bodies(regexes, ArrayAnalysis::Collect(&mutations))?;
+        let mutations = mutations.into_inner().resolve(self)?;
+        if mutations.iter().all(|effects| effects.is_empty()) {
+            return origins.verify(self);
         }
-        // Each function enters the worklist at most once, including in recursive call chains.
-        while let Some(callee) = pending.pop() {
-            for &caller in &callers[callee] {
-                if !mutates[caller] {
-                    mutates[caller] = true;
-                    pending.push(caller);
-                }
-            }
-        }
-        mutates
+        // Call effects change reference origins while preserving the collected identities.
+        self.check_bodies(regexes, ArrayAnalysis::Verify(&mutations))?
+            .verify(self)
     }
 
-    pub fn function_bodies(&self, regexes: &CompiledRegexes) -> Check {
-        let array_mutators = self.array_mutators();
+    /// Checks instructions using the same operand and alias tracking in both passes.
+    fn check_bodies(
+        &self,
+        regexes: &CompiledRegexes,
+        array_analysis: ArrayAnalysis<'_>,
+    ) -> Check<MutationOrigins> {
         let mutation_origins = RefCell::new(MutationOrigins {
             required: vec![0; self.plan.functions.len()],
             callers: BTreeMap::new(),
@@ -232,7 +170,11 @@ impl Schema<'_> {
                 } else {
                     0
                 };
-                arguments.push(Value::new(ty, origins));
+                let mut argument = Value::new(ty, origins);
+                if matches!(self.ty(ty)?, TypeDef::Array { .. }) {
+                    argument.provenance.array = Some(ArrayIdentity::Parameter(index));
+                }
+                arguments.push(argument);
                 parameter_origins |= origins;
             }
             let body = Body {
@@ -243,7 +185,7 @@ impl Schema<'_> {
                 parameter_origins,
                 records: RefCell::default(),
                 array_writes: RefCell::default(),
-                array_mutators: &array_mutators,
+                array_analysis,
                 mutation_origins: &mutation_origins,
                 regexes,
             };
@@ -255,7 +197,7 @@ impl Schema<'_> {
                 &mut Vec::new(),
             )?;
         }
-        mutation_origins.into_inner().verify(self)
+        Ok(mutation_origins.into_inner())
     }
 }
 
@@ -700,14 +642,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
                     .push((self.body.id, value.provenance.origins));
             }
         }
-        if self.body.array_mutators[function.0 as usize] {
-            let mut writes = self.body.array_writes.borrow_mut();
-            let mut visited = BTreeSet::new();
-            for value in values {
-                writes.invalidate_reachable(s, value.ty, value.provenance.array, &mut visited)?;
-            }
-        }
-        Ok(())
+        self.array_call(function, values)
     }
 
     fn call(&self, id: FunctionId, arguments: &[ValueId]) -> Check<u128> {
