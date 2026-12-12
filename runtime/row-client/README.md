@@ -80,7 +80,7 @@ owner tabs, the overview child and visitor redaction in Home. Add `--extended`
 to also exercise the private conversation editor or favorite removal. These
 checks fail if the server refuses the corresponding projection or write.
 
-### Reproducing an out-of-window quote
+### Verifying an out-of-window quote
 
 Run the focused Chrome check in either asset mode.
 
@@ -89,12 +89,10 @@ deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify --quote-fir
 deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify --quote-first --cache-assets
 ```
 
-This check clicks **Show quote** before **Show earlier messages** and expects
-the quote to appear while the conversation still has 30 articles. It fails while
-the core delivers only direct application targets. The child needs the row
-referenced by the reply to render the quote. The server commits the toggle, then
-the browser core reports `invalid_label` on the render tick and the tab
-disconnects. The regular check covers expansion after paging.
+This check clicks **Show quote** before **Show earlier messages** and verifies
+that the quote renders and closes cleanly while both viewers still show only 30
+articles, backed by bounded, clearance-checked transitive application support
+projection in `runtime/core/exec/src/client/views.rs`.
 
 ## Mixed List and Mixed Board
 
