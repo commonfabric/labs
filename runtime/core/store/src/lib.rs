@@ -23,6 +23,8 @@ pub mod schema;
 pub mod search;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod sequencer;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod vectors;
 
 /// Identifies one class in the space's durable label dictionary.
 pub type LabelClassId = u32;

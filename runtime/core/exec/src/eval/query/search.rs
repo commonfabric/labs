@@ -258,6 +258,8 @@ impl Read<'_, '_> {
             .collect())
     }
 
+    /// Ranks a materialized scan. Its downstream window can resume even
+    /// when changes ahead of the anchor shift every ordinal (SEARCH-4).
     pub(super) fn nearest(
         &mut self,
         rows: &[OutputRow],
@@ -274,6 +276,9 @@ impl Read<'_, '_> {
             return Err(Refusal::InvalidInput);
         };
         self.value(target)?;
+        if *target.value == Value::Undefined {
+            return Ok(Vec::new());
+        }
         let Value::Vector { origin, components } = &*target.value else {
             return Err(Refusal::InvalidInput);
         };
@@ -281,11 +286,18 @@ impl Read<'_, '_> {
             .iter()
             .map(|c| f64::from(f32::from_bits(c.bits())))
             .collect();
-        let goal = vector::Vector::new("source", &target_values, &mut self.fuel).map_err(fault)?;
+        let source = match origin {
+            VectorOrigin::Numbers => "numbers".to_owned(),
+            VectorOrigin::Model { digest } => digest.iter().map(|b| format!("{b:02x}")).collect(),
+        };
+        let goal = vector::Vector::new(&source, &target_values, &mut self.fuel).map_err(fault)?;
         let metric = match metric {
             Metric::Cosine => vector::Metric::Cosine,
             Metric::Euclidean => vector::Metric::Euclidean,
         };
+        if !goal.searchable(metric) {
+            return Ok(Vec::new());
+        }
         let prepared = vector::Prepared::new(&goal, metric, &mut self.fuel).map_err(fault)?;
         let mut matches = Vec::new();
         for (ordinal, row) in rows.iter().enumerate() {
@@ -303,13 +315,17 @@ impl Read<'_, '_> {
                 && source == origin
                 && let Some(distance) = prepared
                     .distance(
-                        "source",
+                        goal.source(),
                         components.iter().map(|c| f32::from_bits(c.bits())),
                         &mut self.fuel,
                     )
                     .map_err(fault)?
             {
-                matches.push((distance, ordinal, row));
+                let label = self
+                    .labels
+                    .join_ids(&value.label, &target.label)
+                    .map_err(|_| Refusal::Refused)?;
+                matches.push((distance, ordinal, row, label));
             }
         }
         if !matches.is_empty() {
@@ -319,14 +335,318 @@ impl Read<'_, '_> {
                     .saturating_mul(matches.len().ilog2() as usize + 1),
             )?;
         }
-        matches.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        matches.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.id.cmp(&b.2.id))
+        });
         Ok(matches
             .into_iter()
-            .enumerate()
-            .map(|(index, (_, _, row))| OutputRow {
-                order: Rc::new(QueryOrder::Ordinal(index as u64)),
+            .map(|(distance, _, row, label)| OutputRow {
+                order: tuple(
+                    vec![
+                        Rc::new(QueryOrder::Field {
+                            value: Datum::new(Value::Number(Number::new(distance)), label),
+                            direction: Direction::Ascending,
+                        }),
+                        row.order.clone(),
+                        Rc::new(QueryOrder::Identity(row.id)),
+                    ],
+                    Direction::Ascending,
+                ),
                 ..row.clone()
             })
             .collect())
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::{Row, World};
+    use commonfabric_core_ir::identity::SpaceIdentity;
+    use commonfabric_core_kernel::{Clearance, MemoPosition, make_principal};
+    use commonfabric_core_store::vectors as v;
+    use commonfabric_core_verify::verify_plan;
+
+    const REL: RelationId = RelationId(0);
+    const QUERY: QueryId = QueryId(0);
+    const KEY: FieldId = FieldId(0);
+
+    fn nearest_plan() -> ExecutablePlan {
+        let row_type = TypeId(1);
+        let field = FieldType {
+            ty: TypeId(0),
+            optional: false,
+            requires_integrity: None,
+        };
+        let site = SearchIndexId(0);
+        let source = ViewInput::Relation { relation: REL };
+        let edge = |i| QueryEdge {
+            node: NodeId(i),
+            row_type,
+        };
+        let relation = RelationDef {
+            row_type,
+            kind: RowKind::Record,
+            scope: Scope::PerSpace,
+            fields: [(
+                KEY,
+                FieldDef {
+                    ty: field.clone(),
+                    nested_path: None,
+                    storage: StorageClass::Column,
+                    default: None,
+                    floor: None,
+                    write_ceiling: None,
+                },
+            )]
+            .into(),
+            owner_column: None,
+            policies: Default::default(),
+            allow_skip: false,
+            indexes: [(
+                site,
+                IndexDef::Vector {
+                    site: SiteId([42; 32]),
+                    key: KEY,
+                    metric: Metric::Euclidean,
+                    filter: None,
+                },
+            )]
+            .into(),
+            source: RelationSource::Stored,
+        };
+        let query = QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type,
+                    operator: Operator::Scan { relation: REL },
+                },
+                QueryNode {
+                    row_type,
+                    operator: Operator::Nearest {
+                        from: edge(0),
+                        index: site,
+                        target: QueryArgument::Constant { id: ConstantId(0) },
+                    },
+                },
+                QueryNode {
+                    row_type,
+                    operator: Operator::Window {
+                        from: edge(1),
+                        spec: Window {
+                            order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
+                                .into_iter()
+                                .map(|column| OrderKey {
+                                    column,
+                                    direction: Direction::Ascending,
+                                })
+                                .collect(),
+                            anchor: WindowAnchor::Start,
+                            direction: Direction::Ascending,
+                            offset: None,
+                            count: QueryArgument::Constant { id: ConstantId(1) },
+                        },
+                    },
+                },
+            ],
+            output: edge(2),
+            viewer_dependent: false,
+            inputs: [source.clone()].into(),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![],
+        };
+        let view = ViewDef {
+            query: QUERY,
+            row_type,
+            demand: Demand::Maintained,
+            inputs: [source].into(),
+            kept: None,
+            template: None,
+            label: LabelExpr::Dynamic,
+        };
+        ExecutablePlan {
+            header: Header {
+                format_version: 1,
+                language_version: 1,
+                execution_profile: commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE,
+                lineage: LineageId([1; 32]),
+            },
+            types: vec![
+                TypeDef::Vector {
+                    source: VectorSource::Numbers,
+                },
+                TypeDef::Row {
+                    fields: [(KEY, field)].into(),
+                },
+                TypeDef::Int,
+            ],
+            relations: [(REL, relation)].into(),
+            queries: [(QUERY, query)].into(),
+            views: [(ViewId(0), view)].into(),
+            constants: vec![
+                Constant::Value {
+                    ty: TypeId(0),
+                    value: Literal::Vector {
+                        origin: VectorOrigin::Numbers,
+                        components: vec![Component::new(0.).unwrap()],
+                    },
+                },
+                Constant::Value {
+                    ty: TypeId(2),
+                    value: Literal::Int { value: 3 },
+                },
+            ],
+            inputs: BTreeMap::new(),
+            functions: vec![],
+            handlers: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            sub_plans: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            interface: Default::default(),
+        }
+    }
+
+    #[test]
+    fn maintained_hits_match_verified_nearest_view_at_each_position() {
+        let plan = nearest_plan();
+        let verified = verify_plan(&plan).unwrap();
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let mut world = World {
+            existence: [(REL, public.clone())].into(),
+            field_labels: [((REL, KEY), public.clone())].into(),
+            ..Default::default()
+        };
+        let viewer = cfc::Session::authenticated(
+            "viewer".into(),
+            public.clone(),
+            Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default()),
+            vec![],
+            vec![],
+            0,
+        );
+        let index = v::Index {
+            id: 0,
+            metric: vector::Metric::Euclidean,
+        };
+        let numbers =
+            |value| vector::Vector::new("numbers", &[value], &mut Fuel::new(100)).unwrap();
+        let request = v::Query {
+            sources: vec![v::Source {
+                index,
+                equality: vec![],
+            }],
+            target: Some(numbers(0.)),
+            target_label: public.clone(),
+            predicate_label: public.clone(),
+            known_existence: [0].into(),
+            readable: [(0, public.clone())].into(),
+            key_labels: [(0, public.clone())].into(),
+            mode: v::RowMode::Strict,
+            after: None,
+            offset: 0,
+            limit: 3,
+        };
+        let mut image = v::Image::default();
+        let mut rows = BTreeMap::new();
+        image.load(index, rows.values()).unwrap();
+        let mut maintained =
+            v::Maintained::open(request, v::Data::Loaded(&image), &mut labels).unwrap();
+        for event in 0..50u8 {
+            let id = Id::from_bytes([event % 11; 32]);
+            let value = f32::from(event % 7) - 3.;
+            let key = RowKey { relation: REL, id };
+            let position = u64::from(50 - event);
+            let old = rows.remove(&id);
+            if event % 5 == 4 {
+                world.rows.remove(&key);
+                world.row_order.remove(&key);
+            } else {
+                world
+                    .row_order
+                    .insert(key.clone(), (position, public.clone()));
+                let vector = Value::Vector {
+                    origin: VectorOrigin::Numbers,
+                    components: vec![Component::new(value).unwrap()],
+                };
+                world.rows.insert(
+                    key,
+                    Row {
+                        existence: public.clone(),
+                        fields: [(KEY, Datum::new(vector, public.clone()))].into(),
+                    },
+                );
+                rows.insert(
+                    id,
+                    v::Entry {
+                        row: v::RowKey {
+                            relation: REL.0,
+                            id: id.as_bytes().to_vec(),
+                        },
+                        position,
+                        existence: 0,
+                        contribution: 0,
+                        key_label: 0,
+                        equality: vec![],
+                        key: Some(numbers(value.into())),
+                    },
+                );
+            }
+            image.change(index, old.as_ref(), rows.get(&id)).unwrap();
+            maintained
+                .change(
+                    index,
+                    old.as_ref(),
+                    rows.get(&id),
+                    v::Data::Loaded(&image),
+                    &mut labels,
+                )
+                .unwrap();
+            let identity = SpaceIdentity::new(&[8; 32]);
+            let expected = Evaluator::new(
+                &verified,
+                &world,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .query(
+                QUERY,
+                &[],
+                &mut labels,
+                10_000_000,
+                &mut EvalCounters::default(),
+            )
+            .unwrap();
+            let actual = maintained.results();
+            assert_eq!(actual.label, expected.existence);
+            assert_eq!(actual.hits.len(), expected.rows.len());
+            for (hit, row) in actual.hits.iter().zip(expected.rows) {
+                assert_eq!(&hit.cursor.row.id, row.id.as_bytes());
+                let QueryOrder::Tuple { keys, .. } = &*expected.cursors[&row.id].input_order else {
+                    panic!()
+                };
+                let QueryOrder::Field { value, .. } = &*keys[0] else {
+                    panic!()
+                };
+                assert_eq!(value.label, hit.distance_label);
+                assert_eq!(
+                    *value.value,
+                    Value::Number(Number::new(hit.cursor.distance))
+                );
+                assert!(
+                    matches!(&*keys[1],QueryOrder::Scan{occurrence:Some(p),..} if *p==hit.cursor.position)
+                );
+            }
+        }
     }
 }
