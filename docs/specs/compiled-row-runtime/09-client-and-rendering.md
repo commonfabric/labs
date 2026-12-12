@@ -162,8 +162,9 @@ open.
 - **CLIENT-86.** No `first`, `frame`, or `stream` message carries a
   bundle, a module, a source record, or a debug section. The server sends
   them only in a `bundle` message, in response to a `source` request that
-  names a plan by its hash. The bytes of a first screen are the same
-  whether the plans it carries have bundles or not.
+  names a plan by its hash, and only to a session that may receive that
+  plan (LABEL-96). The bytes of a first screen are the same whether the
+  plans it carries have bundles or not.
 - **CLIENT-87.** The browser build holds no compiler (CORE-106). A client
   that edits a pattern sends its bundle in a `save`, and shows the
   diagnostics of the `saved` message at their locations. A `save` can be

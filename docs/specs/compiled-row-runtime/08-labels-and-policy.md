@@ -349,6 +349,15 @@ timing the engine reports, and an audit record.
   Any other caller receives the uniform refusal of LABEL-33, with no site.
   The record holds positions in the plan and label identifiers, and never a
   value of a row.
+- **LABEL-96.** A plan's bundle, its source record, and its debug section
+  are readable by a session that may receive the plan: a session with an
+  open subscription whose `first` or `frame` messages carry the plan, or
+  would carry it to a client that lacked it (CLIENT-57). A `source`
+  request from any other session gets the uniform refusal of LABEL-33,
+  whether or not the space holds the plan. The core decides this, as it
+  decides a read. A bundle has no label of its own. It gives its plan no
+  integrity, and no trust statement names it: trust in a plan is a
+  statement over the plan's hash (PLAN-59).
 - **LABEL-89.** A verdict given at compile time is the kernel's answer over
   declared labels (CORE-99). A site whose decision depends on a row's
   label, a grant, the acting principal, the label of an argument, a time
@@ -710,6 +719,14 @@ requirements are changed to say so when this engine implements D13.
   refusal or the same absence in both, with no site. A viewer who may read
   it receives the site, and the debug section maps it to the lookup and the
   write. The record contains no value of any row.
+- **T-LABEL-31. Reading source.** A session with an open subscription to a
+  view of an instance fetches the bundle, the source record, and the debug
+  section of the instance's plan and of each plan its view applies. A
+  session of a principal who may read no view of any instance of the plan
+  gets the uniform refusal. Its refusal for a plan the space holds and its
+  refusal for a hash the space does not hold are equal in bytes, in
+  counts, and in fuel. After the first session's subscription ends, its
+  next `source` request is refused.
 
 ## Interfaces to other modules
 
@@ -804,6 +821,7 @@ correspondence procedure, which is where its text and its proof belong.
 | `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
 | A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
 | Who may permit `skip` in a row-set read | Only the schema of the relation that owns the rows. A reader can be stricter and never looser (LABEL-40). |
+| Who may read a plan's source | Whoever may receive the plan. Its bundle, its source record, and its debug section have that one rule, and a bundle has no label of its own (LABEL-96). |
 | Who may save a pattern to a space or upgrade a plan it holds | The space's owner. An upgrade is also to be allowed where a successor version is available, by a mechanism that is not yet specified (LIFE-59, LIFE-60). |
 
 ### Parked
@@ -843,6 +861,11 @@ proposed.
 
 ## Open questions
 
+- **The source of a plan with no instance.** LABEL-96 lets a session read
+  a plan's source when it may receive the plan. A plan that was saved and
+  has no instance is sent to no session, so no session can fetch its
+  source, the space's owner included. Whether the owner, or whoever saved
+  the plan, may fetch it is the owner's to decide.
 - **Which kinds of atom are kept as they are.** LABEL-62 names exchange
   units. Whether other kinds belong in the kernel's table, and how often
   two labels of one class then get two identifiers in the pattern corpus,
