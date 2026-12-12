@@ -10,7 +10,10 @@ fn main() {
     println!("cargo:rerun-if-changed={UCD}");
     println!("cargo:rerun-if-changed={TOKENIZER}");
     #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
-    compact::generate();
+    {
+        println!("cargo:rerun-if-changed=build/compact.rs");
+        compact::generate();
+    }
 
     let data: Value = serde_json::from_str(&fs::read_to_string(UCD).unwrap()).unwrap();
     let tokenizer = fs::read_to_string(TOKENIZER).unwrap();

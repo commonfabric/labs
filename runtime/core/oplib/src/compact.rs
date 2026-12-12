@@ -8,36 +8,85 @@ struct Mapping {
 include!(concat!(env!("OUT_DIR"), "/compact.rs"));
 
 impl Mapping {
-    /// Looks up one scalar in its page of at most 32 replacements.
-    fn get(&self, c: char) -> Option<&str> {
+    /// Looks up a scalar or a composition pair. The generated pages restart
+    /// each output column at zero and use zigzag-encoded signed differences.
+    fn get<'a>(
+        &self,
+        c: char,
+        second: Option<char>,
+        buffer: &'a mut [u32; 18],
+    ) -> Option<&'a [u32]> {
         let page = (c as u32 >> 5) as u16;
         let index = self
             .pages
             .binary_search_by_key(&page, |entry| entry.0)
             .ok()?;
-        let mut data = &self.bytes[self.pages[index].1 as usize..self.pages[index + 1].1 as usize];
-        while let [key, len, rest @ ..] = data {
-            let (value, tail) = rest.split_at(*len as usize);
-            if *key == c as u8 & 31 {
-                return Some(std::str::from_utf8(value).unwrap());
+        let mut data =
+            self.bytes[self.pages[index].1 as usize..self.pages[index + 1].1 as usize].iter();
+        buffer.fill(0);
+        let mut key = 0;
+        let target = c as u8 & 31;
+        while let Some(&header) = data.next() {
+            key += header & 31;
+            if key > target {
+                break;
             }
-            data = tail;
+            let len = match header >> 5 {
+                7 => *data.next()?,
+                n => n + 1,
+            };
+            let row = &mut buffer[..len as usize];
+            for scalar in row.iter_mut() {
+                let mut delta = 0u32;
+                let mut shift = 0;
+                loop {
+                    let byte = *data.next()?;
+                    delta |= u32::from(byte & 127) << shift;
+                    if byte < 128 {
+                        break;
+                    }
+                    shift += 7;
+                }
+                *scalar = scalar.wrapping_add((delta >> 1) ^ (delta & 1).wrapping_neg());
+            }
+            if key == target && second.is_none_or(|b| row[0] == b as u32) {
+                return Some(&buffer[..len as usize]);
+            }
         }
         None
     }
 }
 
-/// Reads a property from its run starting at or before the given scalar.
-fn property(runs: &[u32], c: char) -> u8 {
-    let end = runs.partition_point(|entry| entry >> 8 <= c as u32);
-    runs[end - 1] as u8
+fn scalar(point: &u32) -> char {
+    char::from_u32(*point).unwrap()
+}
+
+struct Runs {
+    pages: &'static [(u16, u16)],
+    values: &'static [u16],
+}
+
+/// The first run starts at zero. Before the first transition of a page,
+/// the last value of the preceding populated page still applies.
+fn property(runs: &Runs, c: char) -> u8 {
+    let page = (c as u32 >> 8) as u16;
+    let next = runs.pages.partition_point(|&(key, _)| key <= page);
+    let (key, start) = runs.pages[next - 1];
+    let end = runs.pages[next].1 as usize;
+    let mut index = end;
+    if key == page {
+        let start = start as usize;
+        index =
+            start + runs.values[start..end].partition_point(|&entry| (entry >> 8) as u8 <= c as u8);
+    }
+    runs.values[index - 1] as u8
 }
 
 fn class(c: char) -> u8 {
     if c.is_ascii() {
         0
     } else {
-        property(CLASSES, c)
+        property(&CLASSES, c)
     }
 }
 
@@ -55,9 +104,8 @@ fn compose(a: char, b: char) -> Option<char> {
             char::from_u32(lv + (t - 0x11a7))
         }
         _ => COMPOSITIONS
-            .binary_search_by_key(&((a as u64) << 21 | b as u64), |entry| entry >> 21)
-            .ok()
-            .and_then(|i| char::from_u32(COMPOSITIONS[i] as u32 & 0x1f_ffff)),
+            .get(a, Some(b), &mut [0; 18])
+            .map(|pair| scalar(&pair[1])),
     }
 }
 
@@ -65,17 +113,16 @@ fn compose(a: char, b: char) -> Option<char> {
 /// Each input expands to at most 18 scalars in Unicode 17.
 pub(crate) fn normalize(segment: &str, compatibility: bool, recompose: bool) -> Vec<char> {
     let mut chars = Vec::with_capacity(segment.len());
+    let mut buffer = [0; 18];
     for c in segment.chars() {
         if c.is_ascii() {
             chars.push(c);
         } else if let Some(jamo) = crate::text::hangul(c) {
             chars.extend(jamo);
-        } else if let Some(parts) = compatibility
-            .then(|| COMPATIBILITY.get(c))
-            .flatten()
-            .or_else(|| CANONICAL.get(c))
-        {
-            chars.extend(parts.chars());
+        } else if compatibility && let Some(parts) = COMPATIBILITY.get(c, None, &mut buffer) {
+            chars.extend(parts.iter().map(scalar));
+        } else if let Some(parts) = CANONICAL.get(c, None, &mut buffer) {
+            chars.extend(parts.iter().map(scalar));
         } else {
             chars.push(c);
         }
@@ -113,7 +160,7 @@ pub(crate) fn normalize(segment: &str, compatibility: bool, recompose: bool) -> 
 /// Returns whether the nearest non-ignorable scalar is cased.
 fn cased(mut chars: impl Iterator<Item = char>) -> bool {
     chars
-        .find_map(|c| match property(CONTEXTS, c) {
+        .find_map(|c| match property(&CONTEXTS, c) {
             2 => None,
             context => Some(context == 1),
         })
@@ -122,11 +169,8 @@ fn cased(mut chars: impl Iterator<Item = char>) -> bool {
 
 /// Appends default Unicode casing within one valid UTF-8 segment.
 pub(crate) fn case(segment: &str, upper: bool, bytes: &mut Vec<u8>) {
-    let (table, ranges) = if upper {
-        (&UPPER, UPPER_RANGES)
-    } else {
-        (&LOWER, LOWER_RANGES)
-    };
+    let table = if upper { &UPPER } else { &LOWER };
+    let mut buffer = [0; 18];
     for (offset, c) in segment.char_indices() {
         if c.is_ascii() {
             bytes.push(if upper {
@@ -140,20 +184,12 @@ pub(crate) fn case(segment: &str, upper: bool, bytes: &mut Vec<u8>) {
             && !cased(segment[offset + c.len_utf8()..].chars())
         {
             bytes.extend_from_slice("ς".as_bytes());
-        } else if let Some(replacement) = table.get(c) {
-            bytes.extend_from_slice(replacement.as_bytes());
+        } else if let Some(replacement) = table.get(c, None, &mut buffer) {
+            for part in replacement {
+                bytes.extend_from_slice(scalar(part).encode_utf8(&mut [0; 4]).as_bytes());
+            }
         } else {
-            let point = c as u32;
-            let index = ranges.partition_point(|&(_, end, _, _)| end < point);
-            let mapped = match ranges.get(index) {
-                Some(&(start, _, base, step))
-                    if point >= start && (point - start).is_multiple_of(step) =>
-                {
-                    char::from_u32(base + (point - start)).unwrap()
-                }
-                _ => c,
-            };
-            bytes.extend_from_slice(mapped.encode_utf8(&mut [0; 4]).as_bytes());
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
         }
     }
 }

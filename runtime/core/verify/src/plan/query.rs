@@ -121,6 +121,7 @@ pub(super) struct Correspondence {
 }
 
 impl Schema<'_> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn queries_and_views(&self) -> Check {
         let mut trace = Correspondence::default();
         for (&id, query) in &self.plan.queries {
@@ -298,22 +299,11 @@ impl Schema<'_> {
     }
 
     pub(super) fn equality_key(&self, ty: TypeId) -> Check<bool> {
-        Ok(self.ordered(ty)? || matches!(self.ty(ty)?, TypeDef::Principal))
+        Ok(kind::accepts(self.ty(ty)?, kind::ORDERED | kind::PRINCIPAL))
     }
 
     fn ordered(&self, ty: TypeId) -> Check<bool> {
-        Ok(matches!(
-            self.ty(ty)?,
-            TypeDef::Bool
-                | TypeDef::Number
-                | TypeDef::Int
-                | TypeDef::Decimal { .. }
-                | TypeDef::String
-                | TypeDef::Time
-                | TypeDef::Date
-                | TypeDef::Enum { .. }
-                | TypeDef::Opaque
-        ))
+        Ok(kind::accepts(self.ty(ty)?, kind::ORDERED))
     }
 }
 
@@ -859,9 +849,33 @@ impl QueryCheck<'_, '_> {
                         || matches!(input, ViewInput::Relation { relation } | ViewInput::BindingRelation { relation, .. } if *relation == target)), UndeclaredQueryInput)?;
                 }
             }
-            Operator::Filter { from, predicate } => {
+            Operator::Filter {
+                from,
+                predicate: function,
+            }
+            | Operator::Sort {
+                from,
+                compare: function,
+            }
+            | Operator::Distinct {
+                from,
+                key: function,
+                ..
+            } => {
                 equal(edge(from)?)?;
-                self.predicate(*predicate, out)?;
+                let (arity, mask) = match node.operator {
+                    Operator::Filter { .. } => (1, kind::BOOL),
+                    Operator::Sort { .. } => (2, kind::NUMBER),
+                    _ => (1, kind::ORDERED),
+                };
+                let result = self.function(*function, &[out, out][..arity])?;
+                require(kind::accepts(s.ty(result)?, mask), QueryOperatorType)?;
+                if matches!(node.operator, Operator::Distinct { .. }) {
+                    require(
+                        matches!(s.ty(out)?, TypeDef::Row { .. }) || result == out,
+                        QueryOperatorType,
+                    )?;
+                }
             }
             Operator::Map {
                 from,
@@ -1004,16 +1018,6 @@ impl QueryCheck<'_, '_> {
                     interface: *interface,
                 })?;
             }
-            Operator::Sort { from, compare } => {
-                equal(edge(from)?)?;
-                require(
-                    matches!(
-                        s.ty(self.function(*compare, &[out, out])?)?,
-                        TypeDef::Number
-                    ),
-                    QueryOperatorType,
-                )?;
-            }
             Operator::Project {
                 from,
                 sources,
@@ -1059,14 +1063,6 @@ impl QueryCheck<'_, '_> {
                     QueryOperatorType,
                 )?;
                 self.function_dependencies(*function)?;
-            }
-            Operator::Distinct { from, key, .. } => {
-                equal(edge(from)?)?;
-                let key = self.function(*key, &[out])?;
-                require(
-                    s.ordered(key)? && (matches!(s.ty(out)?, TypeDef::Row { .. }) || key == out),
-                    QueryOperatorType,
-                )?;
             }
             Operator::IndexedSearch {
                 sources,
@@ -1248,24 +1244,9 @@ impl QueryCheck<'_, '_> {
         let TypeDef::Array { element } = s.ty(result)? else {
             return Err(QueryOperatorType);
         };
-        let TypeDef::Record { fields } = s.ty(*element)? else {
-            return Err(QueryOperatorType);
-        };
-        require(
-            fields.len() == 3
-                && (0..3).all(|id| {
-                    fields.get(&id).is_some_and(|field| {
-                        !field.optional
-                            && field.requires_integrity.is_none()
-                            && match id {
-                                0 => matches!(s.ty(field.ty), Ok(TypeDef::Int)),
-                                1 => field.ty == out,
-                                _ => matches!(s.ty(field.ty), Ok(TypeDef::Number)),
-                            }
-                    })
-                }),
-            QueryOperatorType,
-        )
+        use SearchField::*;
+        const HIT: &[SearchField] = &[Scalar(kind::INT), Hit, Scalar(kind::NUMBER)];
+        s.search_record(*element, HIT, Some(out))
     }
 
     fn incremental(
@@ -1372,13 +1353,12 @@ impl QueryCheck<'_, '_> {
             output.len() == left.len() + right.len() + usize::from(matched.is_some()),
             QueryOperatorType,
         )?;
-        for (&id, field) in left {
-            require(output.get(&id) == Some(field), QueryOperatorType)?;
-        }
-        for (&id, field) in right {
-            let mut field = field.clone();
-            field.optional |= matched.is_some();
-            require(output.get(&id) == Some(&field), QueryOperatorType)?;
+        for (fields, optional) in [(left, false), (right, matched.is_some())] {
+            for (&id, field) in fields {
+                let mut field = field.clone();
+                field.optional |= optional;
+                require(output.get(&id) == Some(&field), QueryOperatorType)?;
+            }
         }
         Ok(())
     }
@@ -1396,9 +1376,7 @@ impl QueryCheck<'_, '_> {
             .map(|id| self.function(id, &[row]))
             .transpose()?;
         let valid = match aggregate.kind {
-            AggregateKind::Count => {
-                matches!(s.ty(out.ty)?, TypeDef::Int | TypeDef::Number) && !out.optional
-            }
+            AggregateKind::Count => kind::accepts(s.ty(out.ty)?, kind::INDEX) && !out.optional,
             AggregateKind::Exists => matches!(s.ty(out.ty)?, TypeDef::Bool) && !out.optional,
             AggregateKind::Min | AggregateKind::Max => {
                 value == Some(out.ty) && s.ordered(out.ty)?
@@ -1410,11 +1388,7 @@ impl QueryCheck<'_, '_> {
                     && matches!(s.ty(out.ty)?, TypeDef::Array { element } if *element == row)
             }
             AggregateKind::Sum | AggregateKind::Average => {
-                value == Some(out.ty)
-                    && matches!(
-                        s.ty(out.ty)?,
-                        TypeDef::Int | TypeDef::Number | TypeDef::Decimal { .. }
-                    )
+                value == Some(out.ty) && kind::accepts(s.ty(out.ty)?, kind::NUMERIC)
             }
         };
         require(valid, QueryOperatorType)

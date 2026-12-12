@@ -11,8 +11,17 @@ core=$(cd "$(dirname "$0")/.." && pwd)
 target="$core/target/browser"
 (
   cd "$core"
+  # Keep caller locations relative to their source roots in the browser
+  # data segment. Cargo merges target flags with the workspace configuration.
+  flags=()
+  for mapping in "$core=." "${CARGO_HOME:-$HOME/.cargo}/registry/src=registry"; do
+    # Quote the path as a TOML string, including checkout paths with spaces.
+    mapping=${mapping//\\/\\\\}
+    mapping=${mapping//\"/\\\"}
+    flags+=(--config "target.wasm32-unknown-unknown.rustflags=[\"--remap-path-prefix=$mapping\"]")
+  done
   # Resolve LEB128 relocations at their final widths in the stripped module.
-  cargo rustc --lib --locked --package commonfabric-core-wasm --no-default-features \
+  cargo rustc "${flags[@]}" --lib --locked --package commonfabric-core-wasm --no-default-features \
     --target-dir "$target" --target wasm32-unknown-unknown --profile wasm-release \
     -- -C link-arg=--compress-relocations
 )

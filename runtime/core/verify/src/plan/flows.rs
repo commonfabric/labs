@@ -5,8 +5,7 @@ use commonfabric_core_kernel as kernel;
 use super::{reasons::*, *};
 
 pub(super) struct Flows<'a> {
-    indexes: PlanMap<PolicyId, u32>,
-    labels: &'a [Option<StaticLabel>],
+    labels: &'a [(PolicyId, Option<StaticLabel>)],
     policies: Vec<kernel::DeclaredPolicy<'a>>,
 }
 
@@ -19,15 +18,17 @@ pub(super) struct Join {
 
 impl Schema<'_> {
     pub fn static_flows(&mut self) -> Check<VerifiedLabels> {
-        let mut indexes = PlanMap::new();
-        let mut labels = Vec::new();
-        for (&id, policy) in &self.plan.policies {
-            indexes.insert(id, labels.len() as u32);
-            labels.push(static_label(policy));
-        }
+        // Plan tables iterate in key order. The same position indexes both
+        // the work estimates and the policies passed to the kernel.
+        let labels: Vec<_> = self
+            .plan
+            .policies
+            .iter()
+            .map(|(&id, policy)| (id, static_label(policy)))
+            .collect();
         let policies = labels
             .iter()
-            .map(|label| {
+            .map(|(_, label)| {
                 label
                     .as_ref()
                     .map_or(kernel::DeclaredPolicy::Runtime, |label| {
@@ -36,7 +37,6 @@ impl Schema<'_> {
             })
             .collect();
         let flows = Flows {
-            indexes,
             labels: &labels,
             policies,
         };
@@ -105,15 +105,21 @@ impl Join {
 }
 
 impl Flows<'_> {
+    fn index(&self, id: PolicyId) -> usize {
+        self.labels
+            .binary_search_by_key(&id, |entry| entry.0)
+            .expect("verified policy")
+    }
+
     fn lower(&self, join: &Join) -> (Vec<kernel::LabelExpr<'static>>, usize) {
         let mut terms = Vec::with_capacity(join.policies.len());
         let mut work = 0_usize;
         for policy in &join.policies {
-            let index = self.indexes[policy];
-            if let Some(label) = &self.labels[index as usize] {
+            let index = self.index(*policy);
+            if let Some(label) = &self.labels[index].1 {
                 work = work.saturating_add(label.work);
             }
-            terms.push(kernel::LabelExpr::Declared(index));
+            terms.push(kernel::LabelExpr::Declared(index as u32));
         }
         (terms, work)
     }
@@ -154,7 +160,7 @@ impl Flows<'_> {
         // One runtime contributor makes the full pair NotStatic. Check the
         // fixed contributors independently so a known refusal still rejects.
         source.policies.retain(|id| {
-            let fixed = self.labels[self.indexes[id] as usize].is_some();
+            let fixed = self.labels[self.index(*id)].1.is_some();
             source.runtime |= !fixed;
             fixed
         });

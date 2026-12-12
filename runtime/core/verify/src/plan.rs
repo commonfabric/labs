@@ -397,6 +397,99 @@ fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Artifa
     })
 }
 
+/// Type families for fixed instruction signatures, query keys and template
+/// properties. A zero mask leaves structural types to their own checks.
+mod kind {
+    use super::TypeDef;
+
+    pub const BOOL: u16 = 1;
+    pub const INT: u16 = 1 << 1;
+    pub const NUMBER: u16 = 1 << 2;
+    pub const DECIMAL: u16 = 1 << 3;
+    pub const STRING: u16 = 1 << 4;
+    pub const PRINCIPAL: u16 = 1 << 5;
+    pub const OPAQUE: u16 = 1 << 6;
+    pub const UNIT: u16 = 1 << 7;
+    pub const REASON: u16 = 1 << 8;
+    pub const VECTOR: u16 = 1 << 9;
+    pub const OPTIONAL: u16 = 1 << 10;
+    pub const UNION: u16 = 1 << 11;
+    pub const ARRAY: u16 = 1 << 12;
+    const DATE_TIME_ENUM: u16 = 1 << 13;
+
+    pub const INDEX: u16 = INT | NUMBER;
+    pub const NUMERIC: u16 = INDEX | DECIMAL;
+    pub const ORDERED: u16 = BOOL | NUMERIC | STRING | DATE_TIME_ENUM | OPAQUE;
+    pub const NATIVE: u16 = UNIT | BOOL | INDEX | STRING | PRINCIPAL | DATE_TIME_ENUM | REASON;
+
+    pub fn accepts(ty: &TypeDef, mask: u16) -> bool {
+        let bit = match ty {
+            TypeDef::Bool => BOOL,
+            TypeDef::Int => INT,
+            TypeDef::Number => NUMBER,
+            TypeDef::Decimal { .. } => DECIMAL,
+            TypeDef::String => STRING,
+            TypeDef::Principal => PRINCIPAL,
+            TypeDef::Opaque => OPAQUE,
+            TypeDef::Unit => UNIT,
+            TypeDef::UnavailableReason => REASON,
+            TypeDef::Vector { .. } => VECTOR,
+            TypeDef::Optional { .. } => OPTIONAL,
+            TypeDef::Union { .. } => UNION,
+            TypeDef::Array { .. } => ARRAY,
+            TypeDef::Time | TypeDef::Date | TypeDef::Enum { .. } => DATE_TIME_ENUM,
+            _ => 0,
+        };
+        bit & mask != 0
+    }
+}
+
+/// Fields of the positional records shared by search instructions and queries.
+#[derive(Clone, Copy)]
+enum SearchField {
+    Scalar(u16),
+    Hit,
+    Matches,
+}
+
+impl Schema<'_> {
+    fn search_record(&self, row: TypeId, shape: &[SearchField], hit: Option<TypeId>) -> Check {
+        use SearchField::*;
+        let invalid = if hit.is_some() {
+            reasons::QueryOperatorType
+        } else {
+            reasons::ResultType
+        };
+        let TypeDef::Record { fields } = self.ty(row)? else {
+            return Err(invalid);
+        };
+        require(fields.len() == shape.len(), invalid)?;
+        for (index, rule) in shape.iter().enumerate() {
+            let field = fields.get(&(index as u32)).ok_or(invalid)?;
+            require(
+                !field.optional && field.requires_integrity.is_none(),
+                invalid,
+            )?;
+            match *rule {
+                Scalar(mask) => {
+                    let ty = self
+                        .ty(field.ty)
+                        .map_err(|error| if hit.is_some() { invalid } else { error })?;
+                    require(kind::accepts(ty, mask), invalid)?;
+                }
+                Hit => require(Some(field.ty) == hit, invalid)?,
+                Matches => {
+                    let TypeDef::Array { element } = self.ty(field.ty)? else {
+                        return Err(invalid);
+                    };
+                    self.search_record(*element, &[Scalar(kind::NUMBER); 3], None)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 enum CaseContext {
     Switch,
     Region,

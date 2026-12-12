@@ -1,8 +1,20 @@
 //! Local data and numeric operations.
 
 use super::*;
+use kind::{BOOL, DECIMAL, INT, NUMBER};
 
 impl InstructionCheck<'_, '_, '_> {
+    /// Checks the operands in source order before the result. Fixed signatures
+    /// have homogeneous operands and yield no reference origins.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn fixed(&self, operands: &[ValueId], &[input, output]: &'static [u16; 2]) -> Check<u128> {
+        for &id in operands {
+            require(kind::accepts(self.ty(id)?, input), OperandType)?;
+        }
+        require(kind::accepts(self.outcome()?, output), ResultType)?;
+        Ok(0)
+    }
+
     pub(super) fn data_or_state(&self, operation: &Operation) -> Check<u128> {
         let s = self.schema();
         let origins = match operation {
@@ -21,27 +33,33 @@ impl InstructionCheck<'_, '_, '_> {
                 })?;
                 0
             }
-            Operation::Not { value } => self.unary(*value, &TypeDef::Bool)?,
-            Operation::BoolEq { left, right }
-            | Operation::NumberArithmetic { left, right, .. }
-            | Operation::NumberCompare { left, right, .. }
-            | Operation::IntArithmetic { left, right, .. }
-            | Operation::IntCompare { left, right, .. } => {
-                use TypeDef::{Bool, Int, Number};
-                let (operand, result) = match operation {
-                    Operation::NumberArithmetic { .. } => (&Number, &Number),
-                    Operation::NumberCompare { .. } => (&Number, &Bool),
-                    Operation::IntArithmetic { op, .. } => {
-                        require(!matches!(op, Arithmetic::Power), InvalidNumericOperation)?;
-                        (&Int, &Int)
-                    }
-                    Operation::IntCompare { .. } => (&Int, &Bool),
-                    _ => (&Bool, &Bool),
-                };
-                self.operand(*left, operand)?;
-                self.operand(*right, operand)?;
-                self.result(result)?;
-                0
+            Operation::Not { value } => self.fixed(&[*value], &[BOOL, BOOL])?,
+            Operation::NumberNegate { value } => self.fixed(&[*value], &[NUMBER, NUMBER])?,
+            Operation::IntNegate { value } => self.fixed(&[*value], &[INT, INT])?,
+            Operation::OptionalIsSome { value } => {
+                self.fixed(&[*value], &[kind::OPTIONAL, BOOL])?
+            }
+            Operation::UnionTag { value } => self.fixed(&[*value], &[kind::UNION, INT])?,
+            Operation::ArrayLen { array } => self.fixed(&[*array], &[kind::ARRAY, INT])?,
+            Operation::BoolEq { left, right } => self.fixed(&[*left, *right], &[BOOL, BOOL])?,
+            Operation::NumberArithmetic { left, right, .. } => {
+                self.fixed(&[*left, *right], &[NUMBER, NUMBER])?
+            }
+            Operation::NumberCompare { left, right, .. } => {
+                self.fixed(&[*left, *right], &[NUMBER, BOOL])?
+            }
+            Operation::IntArithmetic { op, left, right } => {
+                require(!matches!(op, Arithmetic::Power), InvalidNumericOperation)?;
+                self.fixed(&[*left, *right], &[INT, INT])?
+            }
+            Operation::IntCompare { left, right, .. } => {
+                self.fixed(&[*left, *right], &[INT, BOOL])?
+            }
+            Operation::DecimalCompare { left, right, .. } => {
+                self.fixed(&[*left, *right], &[DECIMAL, BOOL])?
+            }
+            Operation::Distance { left, right, .. } => {
+                self.fixed(&[*left, *right], &[kind::VECTOR, NUMBER])?
             }
             Operation::DecimalArithmetic {
                 op,
@@ -65,20 +83,12 @@ impl InstructionCheck<'_, '_, '_> {
                 self.result(&TypeDef::Decimal { scale: *scale })?;
                 0
             }
-            Operation::DecimalCompare { left, right, .. } => {
-                self.decimal(*left)?;
-                self.decimal(*right)?;
-                self.result(&TypeDef::Bool)?;
+            Operation::DecimalNegate { value } => {
+                self.result(&TypeDef::Decimal {
+                    scale: self.decimal(*value)?,
+                })?;
                 0
             }
-            Operation::NumberNegate { value } => self.unary(*value, &TypeDef::Number)?,
-            Operation::IntNegate { value } => self.unary(*value, &TypeDef::Int)?,
-            Operation::DecimalNegate { value } => self.unary(
-                *value,
-                &TypeDef::Decimal {
-                    scale: self.decimal(*value)?,
-                },
-            )?,
             Operation::Convert {
                 from,
                 to,
@@ -136,14 +146,6 @@ impl InstructionCheck<'_, '_, '_> {
                 self.optional_result(value.ty)?;
                 value.provenance.origins
             }
-            Operation::OptionalIsSome { value } => {
-                require(
-                    matches!(self.ty(*value)?, TypeDef::Optional { .. }),
-                    OperandType,
-                )?;
-                self.result(&TypeDef::Bool)?;
-                0
-            }
             Operation::OptionalGet { value } => {
                 let TypeDef::Optional { value: ty } = self.ty(*value)? else {
                     return Err(OperandType);
@@ -160,14 +162,6 @@ impl InstructionCheck<'_, '_, '_> {
                 self.typed(*value, *cases.get(tag).ok_or(OperandType)?)?
                     .provenance
                     .origins
-            }
-            Operation::UnionTag { value } => {
-                require(
-                    matches!(self.ty(*value)?, TypeDef::Union { .. }),
-                    OperandType,
-                )?;
-                self.result(&TypeDef::Int)?;
-                0
             }
             Operation::UnionGet { union, tag } => {
                 let TypeDef::Union { cases } = self.ty(*union)? else {
@@ -188,11 +182,6 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::ArrayNew { elements } => {
                 let element = self.array_result()?;
                 self.elements(elements, *element)?
-            }
-            Operation::ArrayLen { array } => {
-                self.array(*array)?;
-                self.result(&TypeDef::Int)?;
-                0
             }
             Operation::ArrayGet {
                 array,
@@ -269,9 +258,9 @@ impl InstructionCheck<'_, '_, '_> {
                 let (params, result) = s.pure(*compare)?;
                 require(params.starts_with(&[element, element]), FunctionSignature)?;
                 let mut values = self.arguments(captures, &params[2..], FunctionSignature)?;
-                let origins = self.array_origins(array, element);
-                let item = Value::new(element, origins);
-                values.splice(..0, [item, item]);
+                let item = Value::new(element, self.array_origins(array, element));
+                values.extend([item, item]);
+                values.rotate_right(2);
                 require(
                     matches!(s.ty(result)?, TypeDef::Number | TypeDef::Int),
                     FunctionSignature,
@@ -405,16 +394,6 @@ impl InstructionCheck<'_, '_, '_> {
                 })?;
                 0
             }
-            Operation::Distance { left, right, .. } => {
-                let left = self.value(*left)?;
-                require(
-                    matches!(s.ty(left.ty)?, TypeDef::Vector { .. })
-                        && matches!(self.ty(*right)?, TypeDef::Vector { .. }),
-                    OperandType,
-                )?;
-                self.result(&TypeDef::Number)?;
-                0
-            }
             Operation::SearchRanks { keys, target, spec } => {
                 let (_, element) = self.array(*keys)?;
                 match spec {
@@ -437,51 +416,21 @@ impl InstructionCheck<'_, '_, '_> {
                         }
                     }
                     SearchSpec::Vector { .. } => {
-                        let vector = |ty| -> Check<TypeId> {
-                            let ty = match s.ty(ty)? {
-                                TypeDef::Optional { value } => *value,
-                                _ => ty,
-                            };
-                            require(matches!(s.ty(ty)?, TypeDef::Vector { .. }), OperandType)?;
-                            Ok(ty)
-                        };
                         require(
-                            vector(element)? == vector(self.value(*target)?.ty)?,
+                            s.search_vector_type(element)?
+                                == s.search_vector_type(self.value(*target)?.ty)?,
                             OperandType,
                         )?;
                     }
                 }
-                let element = self.array_result()?;
-                let TypeDef::Record { fields } = s.ty(*element)? else {
-                    return Err(ResultType);
+                use SearchField::*;
+                const RANK: &[SearchField] = &[Scalar(INT), Scalar(NUMBER), Matches];
+                let fields = if matches!(spec, SearchSpec::Text { .. }) {
+                    RANK
+                } else {
+                    &RANK[..2]
                 };
-                let field = |fields: &PlanTable<u32, FieldType>, id| -> Check<TypeId> {
-                    let ty = fields.get(&id).ok_or(ResultType)?;
-                    require(!ty.optional && ty.requires_integrity.is_none(), ResultType)?;
-                    Ok(ty.ty)
-                };
-                let text = matches!(spec, SearchSpec::Text { .. });
-                require(fields.len() == if text { 3 } else { 2 }, ResultType)?;
-                require(
-                    matches!(s.ty(field(fields, 0)?)?, TypeDef::Int)
-                        && matches!(s.ty(field(fields, 1)?)?, TypeDef::Number),
-                    ResultType,
-                )?;
-                if text {
-                    let TypeDef::Array { element } = s.ty(field(fields, 2)?)? else {
-                        return Err(ResultType);
-                    };
-                    let TypeDef::Record { fields } = s.ty(*element)? else {
-                        return Err(ResultType);
-                    };
-                    require(fields.len() == 3, ResultType)?;
-                    for id in 0..3 {
-                        require(
-                            matches!(s.ty(field(fields, id)?)?, TypeDef::Number),
-                            ResultType,
-                        )?;
-                    }
-                }
+                s.search_record(*self.array_result()?, fields, None)?;
                 0
             }
             Operation::ReasonIs { value, .. } => {
@@ -581,12 +530,6 @@ impl InstructionCheck<'_, '_, '_> {
         })
     }
 
-    fn unary(&self, id: ValueId, ty: &TypeDef) -> Check<u128> {
-        self.operand(id, ty)?;
-        self.result(ty)?;
-        Ok(0)
-    }
-
     fn decimal(&self, id: ValueId) -> Check<u32> {
         let TypeDef::Decimal { scale } = self.ty(id)? else {
             return Err(OperandType);
@@ -647,10 +590,7 @@ impl InstructionCheck<'_, '_, '_> {
     }
 
     fn index(&self, index: ValueId) -> Check {
-        require(
-            matches!(self.ty(index)?, TypeDef::Int | TypeDef::Number),
-            OperandType,
-        )
+        require(kind::accepts(self.ty(index)?, kind::INDEX), OperandType)
     }
 
     fn slice(&self, start: ValueId, end: Option<ValueId>) -> Check {

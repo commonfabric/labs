@@ -2,7 +2,7 @@
 
 use crate::{
     Fuel,
-    collections::{self, Data, Error, ProfileCollection},
+    collections::{self, ArrayOp, Data, Error, ProfileCollection},
     numeric::{self, Approximation, Predicate, Unary},
     text::Text,
     value::ScalarValue,
@@ -13,7 +13,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy)]
 enum Execute {
     Direct(fn(Vec<Data>, &mut Fuel) -> Result<Data>),
-    Collection(ProfileCollection, &'static str),
+    Collection(ProfileCollection),
     #[cfg(feature = "text")]
     RegExp(&'static str),
     Unary(Unary),
@@ -99,7 +99,7 @@ impl Operation {
         }
         match self.execute {
             Execute::Direct(run) => run(args, fuel),
-            Execute::Collection(family, op) => family.run(op, args, fuel),
+            Execute::Collection(family) => family.run(args, fuel),
             #[cfg(feature = "text")]
             Execute::RegExp(op) => {
                 let mut args = args;
@@ -304,48 +304,48 @@ profile! {
         Execute::Direct(|args, fuel| int_shift(&args, true, fuel));
     68 => IntShiftRight [Int, Int] [] None, Int, None,
         Execute::Direct(|args, fuel| int_shift(&args, false, fuel));
-    69 => ArrayFromArray [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "Array.from");
-    70 => ArrayFromString [String] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Array, "Array.from");
-    71 => ArrayLiteral [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "literal");
-    72 => ArrayValues [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "values");
-    73 => ArraySpread [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "spread");
-    74 => ArrayLength [ARRAY] [] None, Number, None, Execute::Collection(ProfileCollection::Array, "length");
-    75 => ArrayKeys [ARRAY] [] None, Array(&Number), None, Execute::Collection(ProfileCollection::Array, "keys");
+    69 => ArrayFromArray [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::FromIterable));
+    70 => ArrayFromString [String] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Array(ArrayOp::FromIterable));
+    71 => ArrayLiteral [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Identity));
+    72 => ArrayValues [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Identity));
+    73 => ArraySpread [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Identity));
+    74 => ArrayLength [ARRAY] [] None, Number, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Length));
+    75 => ArrayKeys [ARRAY] [] None, Array(&Number), None, Execute::Collection(ProfileCollection::Array(ArrayOp::Keys));
     76 => ArrayEntries [ARRAY] [] None, Array(&Record(&[Number, ITEM])), None,
-        Execute::Direct(|args, fuel| entries(ProfileCollection::Array, "entries", args, fuel));
-    77 => ArrayDestructure [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "destructure");
-    78 => ArrayIndex [ARRAY, Number] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Array, "index");
-    79 => ArrayAt [ARRAY, Number] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Array, "at");
-    80 => ArrayIncludes [Array(&SCALAR), SCALAR] [Number] None, Bool, None, Execute::Collection(ProfileCollection::Array, "includes");
-    81 => ArrayIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, Execute::Collection(ProfileCollection::Array, "indexOf");
-    82 => ArrayLastIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, Execute::Collection(ProfileCollection::Array, "lastIndexOf");
-    83 => ArraySortText [STRINGS] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Array, "sortText");
-    84 => ArraySort [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "sort");
-    85 => ArrayToSorted [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "toSorted");
-    86 => ArrayReverse [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "reverse");
-    87 => ArrayToReversed [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "toReversed");
-    88 => ArrayPop [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "pop");
-    89 => ArrayShift [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "shift");
-    90 => ArraySlice [ARRAY] [Number, Number] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "slice");
-    91 => ArraySplice [ARRAY] [Number, Number] Some(ITEM), Record(&[ARRAY, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "splice");
-    92 => ArrayToSpliced [ARRAY] [Number, Number] Some(ITEM), ARRAY, None, Execute::Collection(ProfileCollection::Array, "toSpliced");
-    93 => ArrayWith [ARRAY, Number, ITEM] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "with");
-    94 => ArrayConcat [ARRAY] [] Some(Either(&ARRAY, &NonArrayVariable)), ARRAY, None, Execute::Collection(ProfileCollection::Array, "concat");
-    95 => ArrayPush [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "push");
-    96 => ArrayUnshift [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, Execute::Collection(ProfileCollection::Array, "unshift");
-    97 => ArrayFill [ARRAY, ITEM] [Number, Number] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "fill");
-    98 => ArrayFlat [Array(&ARRAY)] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array, "flat");
-    99 => ArrayJoin [ARRAY] [String] None, String, None, Execute::Collection(ProfileCollection::Array, "join");
-    100 => RecordLiteral [RECORD] [] None, RECORD, None, Execute::Collection(ProfileCollection::Record, "literal");
-    101 => RecordSpread [RECORD] [] None, RECORD, None, Execute::Collection(ProfileCollection::Record, "spread");
-    102 => RecordRead [HOMOGENEOUS_RECORD, String] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Record, "read");
+        Execute::Direct(|args, fuel| entries(ProfileCollection::Array(ArrayOp::Entries), args, fuel));
+    77 => ArrayDestructure [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array(ArrayOp::Destructure));
+    78 => ArrayIndex [ARRAY, Number] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Index));
+    79 => ArrayAt [ARRAY, Number] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Array(ArrayOp::At));
+    80 => ArrayIncludes [Array(&SCALAR), SCALAR] [Number] None, Bool, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Includes));
+    81 => ArrayIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, Execute::Collection(ProfileCollection::Array(ArrayOp::IndexOf));
+    82 => ArrayLastIndexOf [Array(&SCALAR), SCALAR] [Number] None, Number, None, Execute::Collection(ProfileCollection::Array(ArrayOp::LastIndexOf));
+    83 => ArraySortText [STRINGS] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Array(ArrayOp::SortText));
+    84 => ArraySort [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Sort));
+    85 => ArrayToSorted [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Sort));
+    86 => ArrayReverse [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Reverse));
+    87 => ArrayToReversed [ARRAY] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Reverse));
+    88 => ArrayPop [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array(ArrayOp::Pop));
+    89 => ArrayShift [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, Execute::Collection(ProfileCollection::Array(ArrayOp::Shift));
+    90 => ArraySlice [ARRAY] [Number, Number] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Slice));
+    91 => ArraySplice [ARRAY] [Number, Number] Some(ITEM), Record(&[ARRAY, ARRAY]), None, Execute::Collection(ProfileCollection::Array(ArrayOp::Splice));
+    92 => ArrayToSpliced [ARRAY] [Number, Number] Some(ITEM), ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::ToSpliced));
+    93 => ArrayWith [ARRAY, Number, ITEM] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::With));
+    94 => ArrayConcat [ARRAY] [] Some(Either(&ARRAY, &NonArrayVariable)), ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Concat));
+    95 => ArrayPush [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, Execute::Collection(ProfileCollection::Array(ArrayOp::Push));
+    96 => ArrayUnshift [ARRAY] [] Some(ITEM), Record(&[Number, ARRAY]), None, Execute::Collection(ProfileCollection::Array(ArrayOp::Unshift));
+    97 => ArrayFill [ARRAY, ITEM] [Number, Number] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Fill));
+    98 => ArrayFlat [Array(&ARRAY)] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Flat));
+    99 => ArrayJoin [ARRAY] [String] None, String, None, Execute::Collection(ProfileCollection::Array(ArrayOp::Join));
+    100 => RecordLiteral [RECORD] [] None, RECORD, None, Execute::Collection(ProfileCollection::Record("literal"));
+    101 => RecordSpread [RECORD] [] None, RECORD, None, Execute::Collection(ProfileCollection::Record("spread"));
+    102 => RecordRead [HOMOGENEOUS_RECORD, String] [] None, OPTIONAL_ITEM, None, Execute::Collection(ProfileCollection::Record("read"));
     103 => RecordDestructure [HOMOGENEOUS_RECORD, String] [] None,
-        Record(&[OPTIONAL_ITEM, RecordRest]), None, Execute::Collection(ProfileCollection::Record, "destructure");
-    104 => RecordKeys [RECORD] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Record, "Object.keys");
-    105 => RecordValues [HOMOGENEOUS_RECORD] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Record, "Object.values");
+        Record(&[OPTIONAL_ITEM, RecordRest]), None, Execute::Collection(ProfileCollection::Record("destructure"));
+    104 => RecordKeys [RECORD] [] None, STRINGS, None, Execute::Collection(ProfileCollection::Record("Object.keys"));
+    105 => RecordValues [HOMOGENEOUS_RECORD] [] None, ARRAY, None, Execute::Collection(ProfileCollection::Record("Object.values"));
     106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Record(&[String, ITEM])), None,
-        Execute::Direct(|args, fuel| entries(ProfileCollection::Record, "Object.entries", args, fuel));
-    107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, Execute::Collection(ProfileCollection::Record, "Object.assign");
+        Execute::Direct(|args, fuel| entries(ProfileCollection::Record("Object.entries"), args, fuel));
+    107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, Execute::Collection(ProfileCollection::Record("Object.assign"));
 }
 
 /// Looks up an operation by its portable profile ID.
@@ -358,8 +358,8 @@ pub fn operation(id: u32) -> Option<&'static Operation> {
 
 /// Executes an entries operation and encodes each pair as a profile record
 /// whose UTF-16 keys name the IR field IDs `0` (key) and `1` (value).
-fn entries(family: ProfileCollection, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
-    let Data::Array(pairs) = family.run(op, args, fuel)? else {
+fn entries(family: ProfileCollection, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    let Data::Array(pairs) = family.run(args, fuel)? else {
         return Err(Error::InvalidOperands);
     };
     // Each record adds two one-unit field names to the pair's weight.

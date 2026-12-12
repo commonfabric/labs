@@ -7,10 +7,78 @@ use super::{
     boolean, bytes_add, elements, number, record, scalar_equal, text,
 };
 
-pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+/// The execution profile selects the operation directly. Only the named
+/// collection API needs to decode a string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArrayOp {
+    FromIterable,
+    Identity,
+    Length,
+    Keys,
+    Entries,
+    Destructure,
+    Index,
+    At,
+    Includes,
+    IndexOf,
+    LastIndexOf,
+    SortText,
+    Sort,
+    Reverse,
+    Pop,
+    Shift,
+    Slice,
+    Splice,
+    ToSpliced,
+    With,
+    Concat,
+    Push,
+    Unshift,
+    Fill,
+    Flat,
+    Join,
+    Unknown,
+}
+
+impl ArrayOp {
+    pub(super) fn named(name: &str) -> Self {
+        match name {
+            "Array.from" => Self::FromIterable,
+            "literal" | "values" | "spread" => Self::Identity,
+            "length" => Self::Length,
+            "keys" => Self::Keys,
+            "entries" => Self::Entries,
+            "destructure" => Self::Destructure,
+            "index" => Self::Index,
+            "at" => Self::At,
+            "includes" => Self::Includes,
+            "indexOf" => Self::IndexOf,
+            "lastIndexOf" => Self::LastIndexOf,
+            "sortText" => Self::SortText,
+            "sort" | "toSorted" => Self::Sort,
+            "reverse" | "toReversed" => Self::Reverse,
+            "pop" => Self::Pop,
+            "shift" => Self::Shift,
+            "slice" => Self::Slice,
+            "splice" => Self::Splice,
+            "toSpliced" => Self::ToSpliced,
+            "with" => Self::With,
+            "concat" => Self::Concat,
+            "push" => Self::Push,
+            "unshift" => Self::Unshift,
+            "fill" => Self::Fill,
+            "flat" => Self::Flat,
+            "join" => Self::Join,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+pub(super) fn run(op: ArrayOp, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    use ArrayOp::*;
     let mut arguments = arguments.into_iter();
     let source = arguments.next().ok_or(Error::InvalidOperands)?;
-    if op == "Array.from" && arguments.len() == 0 {
+    if op == FromIterable && arguments.len() == 0 {
         return iterable(source, fuel).map(Data::Array);
     }
     let Data::Array(mut values) = source else {
@@ -19,9 +87,9 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
     let rest = arguments.as_slice();
     let length = values.len();
     Ok(match (op, rest) {
-        ("literal" | "values" | "spread", []) => Data::Array(values),
-        ("length", []) => Data::number(length as f64),
-        ("keys", []) => {
+        (Identity, []) => Data::Array(values),
+        (Length, []) => Data::number(length as f64),
+        (Keys, []) => {
             fuel.charge(length as u64 * VALUE_HEADER as u64)?;
             let mut keys = Vec::with_capacity(length);
             for index in 0..length {
@@ -29,10 +97,8 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             }
             Data::Array(keys)
         }
-        ("entries", []) => {
-            let weight = values.iter().try_fold(VALUE_HEADER, |bytes, value| {
-                bytes_add(bytes, value.weight()?)
-            })?;
+        (Entries, []) => {
+            let weight = array_weight(&values, &[])?;
             let expansion = length * 2 * VALUE_HEADER;
             bytes_add(weight, expansion)?;
             fuel.charge(expansion as u64)?;
@@ -42,14 +108,14 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             }
             Data::Array(values)
         }
-        ("destructure", []) => {
+        (Destructure, []) => {
             let mut items = values.into_iter();
             let head = items.next().unwrap_or(UNDEFINED);
             record([("head", head), ("tail", Data::Array(items.collect()))])
         }
-        ("index" | "at", [index]) => {
+        (Index | At, [index]) => {
             let index = number(index)?;
-            if op == "index" && (!index.is_finite() || index.fract() != 0.0 || index < 0.0) {
+            if op == Index && (!index.is_finite() || index.fract() != 0.0 || index < 0.0) {
                 UNDEFINED
             } else {
                 index_in(index, length)
@@ -57,16 +123,14 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
                     .unwrap_or(UNDEFINED)
             }
         }
-        ("includes" | "indexOf" | "lastIndexOf", [needle, position @ ..])
-            if position.len() <= 1 =>
-        {
+        (Includes | IndexOf | LastIndexOf, [needle, position @ ..]) if position.len() <= 1 => {
             if matches!(needle, Data::Array(_) | Data::Record(_)) {
                 return Err(Error::InvalidOperands);
             }
             let mut found = None;
             let needle_bytes = needle.weight()?;
             let position = position.first();
-            let backward = op == "lastIndexOf";
+            let backward = op == LastIndexOf;
             let start = if backward {
                 let index = position
                     .map_or(Ok(length as f64), |value| optional_number(Some(value), 0.0))?;
@@ -90,66 +154,65 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
                 };
                 let value = &values[index];
                 fuel.charge((value.weight()? + needle_bytes) as u64)?;
-                if scalar_equal(value, needle, op == "includes") {
+                if scalar_equal(value, needle, op == Includes) {
                     found = Some(index);
                     break;
                 }
             }
-            if op == "includes" {
+            if op == Includes {
                 boolean(found.is_some())
             } else {
                 Data::number(found.map_or(-1.0, |index| index as f64))
             }
         }
-        ("sortText" | "sort" | "toSorted", []) => {
-            Data::Array(default_sort(values, op == "sortText", fuel)?)
-        }
-        ("reverse" | "toReversed", []) => {
+        (SortText | Sort, []) => Data::Array(default_sort(values, op == SortText, fuel)?),
+        (Reverse, []) => {
             values.reverse();
             Data::Array(values)
         }
-        ("pop" | "shift", []) => {
-            let result = if op == "pop" || values.is_empty() {
+        (Pop | Shift, []) => {
+            let result = if op == Pop || values.is_empty() {
                 values.pop().unwrap_or(UNDEFINED)
             } else {
                 values.remove(0)
             };
             array_with_part(values, result, "array")
         }
-        ("slice", limits) if limits.len() <= 2 => {
-            let start = bound(optional_number(limits.first(), 0.0)?, length);
-            let end = bound(optional_number(limits.get(1), length as f64)?, length).max(start);
+        (Slice, limits) if limits.len() <= 2 => {
+            let (start, end) = bounds(limits, length, true)?;
             Data::Array(values.drain(start..end).collect())
         }
-        ("splice" | "toSpliced", []) => {
-            if op == "splice" {
+        (Splice | ToSpliced, []) => {
+            if op == Splice {
                 array_with_part(values, Data::Array(Vec::new()), "array")
             } else {
                 Data::Array(values)
             }
         }
-        ("splice" | "toSpliced", [start, limits @ ..]) => {
+        (Splice | ToSpliced, [start, limits @ ..]) => {
             let start = bound(optional_number(Some(start), 0.0)?, length);
             let count = match limits.first() {
                 Some(count) => optional_number(Some(count), 0.0)?.trunc().max(0.0) as usize,
                 None => length - start,
             }
             .min(length - start);
-            let inserted = arguments.skip(2);
+            arguments.next();
+            arguments.next();
+            let inserted = arguments;
             elements(length - count + inserted.len())?;
             let removed: Vec<_> = values.splice(start..start + count, inserted).collect();
-            if op == "splice" {
+            if op == Splice {
                 array_with_part(values, Data::Array(removed), "array")
             } else {
                 Data::Array(values)
             }
         }
-        ("with", [index, _]) => {
+        (With, [index, _]) => {
             let idx = index_in(number(index)?, length).ok_or(Fault::Range)?;
             values[idx] = arguments.nth(1).unwrap();
             Data::Array(values)
         }
-        ("concat", _) => {
+        (Concat, _) => {
             for item in arguments {
                 match item {
                     Data::Array(items) => {
@@ -164,41 +227,30 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             }
             Data::Array(values)
         }
-        ("push" | "unshift", _) => {
+        (Push | Unshift, _) => {
             elements(length + arguments.len())?;
-            if op == "push" {
-                values.extend(arguments);
-            } else {
-                values.splice(0..0, arguments);
+            let added = arguments.len();
+            values.extend(arguments);
+            if op == Unshift {
+                values.rotate_right(added);
             }
             let result = Data::number(values.len() as f64);
             array_with_part(values, result, "array")
         }
-        ("fill", [item, limits @ ..]) if limits.len() <= 2 => {
-            let start = limits
-                .first()
-                .map_or(Ok(0), |v| number(v).map(|n| bound(n, length)))?;
-            let end = limits
-                .get(1)
-                .map_or(Ok(length), |v| number(v).map(|n| bound(n, length)))?
-                .max(start);
+        (Fill, [item, limits @ ..]) if limits.len() <= 2 => {
+            let (start, end) = bounds(limits, length, false)?;
             let clones = item
                 .weight()?
                 .checked_mul(end - start)
                 .filter(|bytes| *bytes <= MAX_VALUE_BYTES)
                 .ok_or(Fault::Range)?;
-            let retained = values[..start]
-                .iter()
-                .chain(&values[end..])
-                .try_fold(VALUE_HEADER, |bytes, value| {
-                    bytes_add(bytes, value.weight()?)
-                })?;
+            let retained = array_weight(&values[..start], &values[end..])?;
             bytes_add(retained, clones)?;
             fuel.charge(clones as u64)?;
             values[start..end].fill(item.clone());
             Data::Array(values)
         }
-        ("flat", depth) if depth.len() <= 1 => {
+        (Flat, depth) if depth.len() <= 1 => {
             let depth = optional_number(depth.first(), 1.0)?.trunc().max(0.0) as usize;
             if depth > MAX_DEPTH {
                 return Err(Fault::Range.into());
@@ -207,21 +259,39 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             flatten(values, depth, &mut output)?;
             Data::Array(output)
         }
-        ("join", separator) if separator.len() <= 1 => {
+        (Join, separator) if separator.len() <= 1 => {
             let separator = match separator.first() {
                 None | Some(&UNDEFINED) => &[u16::from(b',')],
                 Some(value) => text(value)?,
             };
             Data::Scalar(ScalarValue::String(join(values, separator, fuel)?))
         }
-        (
-            "literal" | "values" | "spread" | "length" | "keys" | "entries" | "destructure"
-            | "index" | "at" | "includes" | "indexOf" | "lastIndexOf" | "reverse" | "toReversed"
-            | "pop" | "shift" | "slice" | "with" | "fill" | "flat" | "join",
-            _,
-        ) => return Err(Error::InvalidOperands),
-        _ => return Err(Error::UnknownOperation),
+        (Sort | SortText | FromIterable | Unknown, _) => return Err(Error::UnknownOperation),
+        _ => return Err(Error::InvalidOperands),
     })
+}
+
+fn array_weight(prefix: &[Data], suffix: &[Data]) -> Result<usize> {
+    prefix
+        .iter()
+        .chain(suffix)
+        .try_fold(VALUE_HEADER, |bytes, value| {
+            bytes_add(bytes, value.weight()?)
+        })
+}
+
+// Slice accepts an explicit undefined bound. Fill requires numbers for
+// both bounds when supplied.
+fn bounds(limits: &[Data], length: usize, optional: bool) -> Result<(usize, usize)> {
+    let at = |index, default| -> Result<usize> {
+        match limits.get(index) {
+            None => Ok(default),
+            Some(&UNDEFINED) if optional => Ok(default),
+            Some(value) => Ok(bound(number(value)?, length)),
+        }
+    };
+    let start = at(0, 0)?;
+    Ok((start, at(1, length)?.max(start)))
 }
 
 pub(super) fn iterable(source: Data, fuel: &mut Fuel) -> Result<Vec<Data>> {
@@ -290,21 +360,23 @@ fn default_sort(values: Vec<Data>, only_text: bool, fuel: &mut Fuel) -> Result<V
     for item in values {
         let key = match item {
             UNDEFINED if !only_text => None,
-            Data::Scalar(ScalarValue::String(ref units)) => {
-                key_bytes = bytes_add(key_bytes, units.len() * 3)?;
-                fuel.charge((units.len() as u64 * 3).max(1))?;
-                Some(Text::from_utf16(units))
-            }
-            _ if only_text => return Err(Error::InvalidOperands),
             ref item => {
-                let units = if matches!(item, Data::Null) {
-                    "null".encode_utf16().collect()
-                } else {
-                    join(vec![item.clone()], &[u16::from(b',')], fuel)?
+                let rendered;
+                let units = match item {
+                    Data::Scalar(ScalarValue::String(units)) => units,
+                    _ if only_text => return Err(Error::InvalidOperands),
+                    _ => {
+                        rendered = if matches!(item, Data::Null) {
+                            "null".encode_utf16().collect()
+                        } else {
+                            join(vec![item.clone()], &[u16::from(b',')], fuel)?
+                        };
+                        &rendered
+                    }
                 };
                 key_bytes = bytes_add(key_bytes, units.len() * 3)?;
                 fuel.charge((units.len() as u64 * 3).max(1))?;
-                Some(Text::from_utf16(&units))
+                Some(Text::from_utf16(units))
             }
         };
         keyed.push((key, Some(item)));
