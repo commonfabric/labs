@@ -40,9 +40,7 @@ unpaired surrogates distinctly from the replacement character.
 
 `InstalledProgram::install` decodes and verifies the section once and computes
 its SHA-256 digest. The JSON row-plan adapter uses these immutable installed
-modules for its scalar primitives. Canonical relational-plan sections, plan hash
-validation, optional and union guards, locals, staged effects, and policy
-verification for the portable reference remain open.
+modules for its scalar primitives.
 
 Run both builds from `runtime/core`.
 
@@ -50,3 +48,63 @@ Run both builds from `runtime/core`.
 cargo test --locked -p commonfabric-core-verify -p commonfabric-core-reference
 cargo test --locked -p commonfabric-core-verify -p commonfabric-core-reference --target wasm32-unknown-unknown --lib
 ```
+
+## Full plan functions and handlers
+
+`plan_exec::interpret` and `plan_exec::interpret_handler` run the structured
+function bodies of an authenticated `ir::plan::ExecutablePlan`. Arguments follow
+the function's entry-block parameter order. The caller supplies the execution
+profile's library operation table, the event's clearance and identity context,
+and a snapshot of rows, context values, and resolved policy. The bootstrap
+`interpret` entry point above continues to take a verified scalar body.
+
+The reference interpreter uses explicit frames and one branch label for the
+whole run, including calls and loop back edges. Compound values carry separate
+shape and component labels. Locally allocated collections support mutation
+through aliases. Values returned or handed to the store or outbox are snapshots.
+`Undefined` represents a missing stored value. `Null` is a distinct transient
+value, and a stored write containing it faults.
+
+Row operations use a run-local overlay. The batch records row changes,
+creations, removals, collection edits, instance requests, sent events, and
+effect requests. Every staged source and the previous label of each replaced
+field contribute to the label of the atomic admission decision. Replacing a
+field requires admission confidentiality to fit the field's declared label
+joined with the relation's existence label. Under CFC §8.12.4.1, a declared
+write-side floor checks the attempted write's integrity, so sibling certificates
+that satisfy the same floor can replace each other. The stored replacement
+carries the attempted integrity alongside admission confidentiality. For fields
+without a declared floor, the interpreter conservatively preserves the evidence
+readers of the existing field can require (LABEL-92). A fault discards the whole
+batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent event.
+The host owns transaction delivery, including dispatch of staged sent events.
+
+Direct queries recompute from the snapshot and the overlay. The reference
+evaluates scans, reference lookups, point reads, filters, maps, joins, groups,
+windows, unions, and distinct keys. It preserves field labels separately from
+the labels of membership and order. A mixed-label relation supplies a stable
+existence ceiling in the world or its membership policy. `RowExists` uses the
+same confidentiality label for presence and absence and carries no integrity
+witnesses. Query materialization and `RowGet` apply the same field integrity
+requirements. Distinct projects the fields of its key. A window compares the
+explicit keys, the upstream order, and the row identifier in that order. Each
+row returned by a window query exposes that position through
+`Datum::query_cursor()`. A host can save the cursor in `World::cursors` under an
+opaque token labeled with the row's label. Passing that token as the next
+window's anchor seeks after the saved position even if the row was deleted. A
+`SnapshotReader` supplies host-owned reads such as bound queries, indexed
+searches, outputs, and collections. It receives the staged batch and supplies
+the labels of its results and work. Local query graphs that require host
+bindings, indexes, or audited skip reads fail closed.
+
+The fixed reference charge is one unit per instruction, exit, block entry, call,
+loop iteration, library entry, and commit check. Constants, collection walks,
+snapshot materialization, and the operation library charge their work against
+the same budget. The observer projection checks the outcome, change entries, and
+fuel using kernel clearance. Hidden results and faults produce the same refusal,
+and a readable compound shape can expose individual readable leaves.
+
+The paired-worlds suite exercises the IR instruction and exit inventory and
+compares handler traces through the observer projection. A test-only control
+disables branch propagation and verifies that the same comparison detects a
+leak.

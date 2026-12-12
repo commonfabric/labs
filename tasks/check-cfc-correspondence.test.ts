@@ -1018,6 +1018,8 @@ export { le as atomLe };
     const tree: Record<string, string> = {
       [SNAPSHOT_PATH]: JSON.stringify(snapshot),
       [`${KERNEL_DIR}store-labels.ts`]: atomLeSource.text,
+      "runtime/core/reference/src/plan_exec/machine/state.rs":
+        "// SPEC-PENDING\n",
       "runtime/memory/v2/cfc-release-authority.ts": "// §8.12\n",
       "runtime/runner/test/cfc-labels.test.ts": "// SPEC-PENDING\n",
       "runtime/runner/src/scheduler.ts": "export function schedule() {}\n",
@@ -1050,6 +1052,7 @@ export { le as atomLe };
       ]);
       expect(paths(gathered.markerFiles)).toEqual([
         `${KERNEL_DIR}store-labels.ts`,
+        "runtime/core/reference/src/plan_exec/machine/state.rs",
         "runtime/memory/v2/cfc-release-authority.ts",
         "runtime/runner/test/cfc-labels.test.ts",
       ]);

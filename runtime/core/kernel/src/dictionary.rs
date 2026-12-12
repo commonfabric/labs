@@ -268,6 +268,17 @@ impl LabelDictionary {
         )
     }
 
+    /// Checks a write's integrity floor at the current policy and grant position.
+    pub fn satisfies_integrity_id(
+        &self,
+        floor: &Clearance,
+        label: &TimedLabel,
+    ) -> Result<bool, KernelFault> {
+        let label = self.resolve(label)?;
+        self.check_clearance_position(floor)?;
+        Ok(floor.satisfies_integrity(label, None))
+    }
+
     /// Evaluates clearance at the event or delivery time. Sharing entries only
     /// within the same instant also keeps historical times out of the table.
     pub fn can_access_id(
@@ -286,12 +297,7 @@ impl LabelDictionary {
         value_digest: Option<&str>,
     ) -> Result<bool, KernelFault> {
         let class = self.get(label.class_id)?;
-        if clearance.position != self.position {
-            return Err(KernelFault::ClearancePositionMismatch {
-                current: self.position,
-                clearance: clearance.position,
-            });
-        }
+        self.check_clearance_position(clearance)?;
         // The same label ID can describe values with different digests.
         if label.resolved.is_some() || clearance.uses_trust_closure() || value_digest.is_some() {
             return Ok(clearance.allows_with_value_digest(
@@ -310,6 +316,17 @@ impl LabelDictionary {
         let allowed = clearance.allows(self.resolve(label)?);
         self.access.insert(key, allowed);
         Ok(allowed)
+    }
+
+    /// Binds a clearance's requirements to the policy and grant snapshots.
+    fn check_clearance_position(&self, clearance: &Clearance) -> Result<(), KernelFault> {
+        if clearance.position != self.position {
+            return Err(KernelFault::ClearancePositionMismatch {
+                current: self.position,
+                clearance: clearance.position,
+            });
+        }
+        Ok(())
     }
 }
 

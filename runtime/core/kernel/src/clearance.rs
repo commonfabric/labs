@@ -1,4 +1,4 @@
-//! Viewer checks over authenticated facts and a read's integrity floor.
+//! Viewer clearance and integrity floor matching over authenticated evidence.
 
 use std::sync::Arc;
 
@@ -70,15 +70,23 @@ impl Clearance {
     ) -> bool {
         let principal = make_principal(self.now, &self.requirements.facts);
         // RULING-NEEDED: LABEL-92
-        label.allows(&principal)
-            && integrity_satisfies_floor(
-                label.integrity(),
-                &self.requirements.required_integrity,
-                &IntegrityMatchEnv {
-                    derivations: &self.derivations,
-                    value_digest,
-                },
-            )
+        label.allows(&principal) && self.satisfies_integrity(label, value_digest)
+    }
+
+    /// Matches the label's integrity against the floor and its trust closure.
+    pub(crate) fn satisfies_integrity(
+        &self,
+        label: &FactoredLabel,
+        value_digest: Option<&str>,
+    ) -> bool {
+        integrity_satisfies_floor(
+            label.integrity(),
+            &self.requirements.required_integrity,
+            &IntegrityMatchEnv {
+                derivations: &self.derivations,
+                value_digest,
+            },
+        )
     }
 }
 
