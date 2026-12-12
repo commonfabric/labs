@@ -8,6 +8,7 @@ mod probe;
 mod read_gate;
 mod retention;
 mod rows;
+mod source;
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -22,7 +23,7 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, RelationId, encode_executable, executable_hash,
+    ExecutablePlan, LineageId, PlanHash, RelationId, encode_executable, executable_hash,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -47,12 +48,13 @@ pub(crate) use rows::{
     release_blob, retain_blob,
 };
 pub use rows::{ReferenceLabels, Row, RowLabels, Window};
+pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
 const WAL_BATCH_FRAMES: i32 = 512;
-// Change entries own their blob hashes across index definition changes.
-const FORMAT: &[u8] = b"5";
+// Plans can name a source bundle and a debug section.
+const FORMAT: &[u8] = b"6";
 
 /// Maximum WAL pages for request-length readers and batches of up to 512 WAL
 /// frames. The writer applies backpressure before beginning at 512 frames.
@@ -157,7 +159,7 @@ conversions! {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Catalog {
     aggregates: BTreeMap<RelationKey, Vec<aggregate::Definition>>,
     schemas: BTreeMap<RelationKey, Schema>,
@@ -199,6 +201,86 @@ impl Catalog {
             catalog.layouts.insert(id, (relation, layout));
         }
         Ok(catalog)
+    }
+
+    fn install(
+        &mut self,
+        db: &Database,
+        plan: &ExecutablePlan,
+        visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+    ) -> Result<PlanHash> {
+        let schemas = Schema::derive(plan).map_err(Error::Format)?;
+        let executable = encode_executable(plan)?;
+        let hash = executable_hash(plan)?;
+        for (relation, mut schema) in schemas {
+            let key = RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            };
+            let table = table(key);
+            let prior = self.schemas.get(&key);
+            let packed = schema
+                .fields
+                .iter()
+                .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
+                .collect();
+            if let Some(previous) = prior
+                && self.layout(&table, previous.layout)?.fields() == &packed
+            {
+                schema.layout = previous.layout;
+            } else {
+                schema.layout = self
+                    .layouts
+                    .last_key_value()
+                    .map_or(Some(1), |(&id, _)| id.checked_add(1))
+                    .ok_or(Error::Format("Packed layout ID exhausted"))?;
+                let layout = Layout::new(schema.layout, packed);
+                db.execute(
+                    "INSERT INTO layouts VALUES (?, ?, ?)",
+                    params![schema.layout, table, to_bytes(&layout)?],
+                )?;
+                self.layouts.insert(schema.layout, (table.clone(), layout));
+            }
+            let cover_windows = || rows::cover_windows(db, plan, key, &schema);
+            if prior == Some(&schema) {
+                cover_windows()?;
+                continue;
+            }
+            if self.aggregates.contains_key(&key) {
+                return Err(Error::Format("Aggregate source changes require a rebuild"));
+            }
+            match prior {
+                None => {
+                    db.batch(&schema.create_table(&table))?;
+                    for ddl in schema.create_indexes(&table) {
+                        db.batch(&ddl)?;
+                    }
+                }
+                Some(previous) => migrate(db, self, &table, key, previous, &schema, visibility)?,
+            }
+            cover_windows()?;
+            db.execute(
+                "INSERT INTO relation_schema VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET schema = excluded.schema",
+                params![key.lineage.0, key.relation.0, to_bytes(&schema)?],
+            )?;
+            self.schemas.insert(key, schema);
+        }
+        for &id in plan.relations.keys() {
+            if let Some(def) = aggregate::Definition::declared(plan, id)
+                && !self
+                    .aggregates
+                    .get(&def.source)
+                    .is_some_and(|defs| defs.contains(&def))
+            {
+                def.install(db, self)?;
+                self.aggregates.entry(def.source).or_default().push(def);
+            }
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO plans (hash, executable) VALUES (?, ?)",
+            params![hash.0, executable],
+        )?;
+        Ok(hash)
     }
 
     fn schema(&self, key: RelationKey) -> Result<&Schema> {
@@ -399,11 +481,18 @@ impl Store {
             if versions.as_slice() == [b"3"] {
                 migrate_deadline_positions(db)?;
             }
-            if versions.as_slice() == [b"3"] || versions.as_slice() == [b"4"] {
+            if matches!(
+                versions.first().map(Vec::as_slice),
+                Some(b"3" | b"4" | b"5")
+            ) {
+                source::migrate(db)?;
                 db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
             } else if versions.as_slice() != [FORMAT] {
                 return Err(Error::Format("Unsupported store format"));
             }
+            db.batch(
+                "CREATE INDEX IF NOT EXISTS plans_files ON plans(bundle_hash) WHERE has_files = 1",
+            )?;
             db.batch(LABEL_DEADLINES)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v)
@@ -562,11 +651,7 @@ impl Store {
 
     /// Installs a plan. Existing keys retain their visibility classes.
     pub fn install_plan(&mut self, plan: &ExecutablePlan) -> Result<()> {
-        self.install_plan_with_visibility(plan, |_, _, _| {
-            Err(Error::Format(
-                "A new index on existing rows needs visibility classes",
-            ))
-        })
+        self.install_plan_with_source(plan, None)
     }
 
     /// Installs a plan, computing visibility for changed indexes on existing rows.
@@ -574,68 +659,34 @@ impl Store {
     pub fn install_plan_with_visibility(
         &mut self,
         plan: &ExecutablePlan,
+        visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+    ) -> Result<()> {
+        self.install(&[SourcePlan::plain(plan)], None, visibility)
+    }
+
+    fn install(
+        &mut self,
+        plans: &[SourcePlan<'_>],
+        source: Option<(&SourceBundleRecord, Option<&SourceFiles>)>,
         mut visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
     ) -> Result<()> {
-        let schemas = Schema::derive(plan).map_err(Error::Format)?;
-        let executable = encode_executable(plan)?;
-        let hash = executable_hash(plan)?;
+        let source = source
+            .map(|(record, files)| record.validate(plans, files))
+            .transpose()?;
         let catalog = self.transact(|db, old| {
-            let mut catalog = Catalog {
-                schemas: old.schemas.clone(),
-                aggregates: old.aggregates.clone(),
-                layouts: old.layouts.clone(),
-            };
-            for (relation, mut schema) in schemas {
-                let key = RelationKey { lineage: plan.header.lineage, relation };
-                let table = table(key);
-                let prior = old.schemas.get(&key);
-                let packed = schema.fields.iter()
-                    .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
-                    .collect();
-                if let Some(previous) = prior
-                    && old.layout(&table, previous.layout)?.fields() == &packed
-                {
-                    schema.layout = previous.layout;
-                } else {
-                    schema.layout = catalog.layouts.last_key_value().map_or(Some(1), |(&id, _)| id.checked_add(1))
-                        .ok_or(Error::Format("Packed layout ID exhausted"))?;
-                    let layout = Layout::new(schema.layout, packed);
-                    db.execute("INSERT INTO layouts VALUES (?, ?, ?)", params![schema.layout, table, to_bytes(&layout)?])?;
-                    catalog.layouts.insert(schema.layout, (table.clone(), layout));
-                }
-                let cover_windows = || rows::cover_windows(db, plan, key, &schema);
-                if prior == Some(&schema) {
-                    cover_windows()?;
-                    continue;
-                }
-                if old.aggregates.contains_key(&key) {
-                    return Err(Error::Format("Aggregate source changes require a rebuild"));
-                }
-                match prior {
-                    None => {
-                        db.batch(&schema.create_table(&table))?;
-                        for ddl in schema.create_indexes(&table) {
-                            db.batch(&ddl)?;
-                        }
-                    }
-                    Some(previous) => migrate(db, &catalog, &table, key, previous, &schema, &mut visibility)?,
-                }
-                cover_windows()?;
-                db.execute(
-                    "INSERT INTO relation_schema VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET schema = excluded.schema",
-                    params![key.lineage.0, key.relation.0, to_bytes(&schema)?],
-                )?;
-                catalog.schemas.insert(key, schema);
-            }
-            for &id in plan.relations.keys() {
-                if let Some(def) = aggregate::Definition::declared(plan, id)
-                    && !catalog.aggregates.get(&def.source).is_some_and(|defs| defs.contains(&def))
-                {
-                    def.install(db, &catalog)?;
-                    catalog.aggregates.entry(def.source).or_default().push(def);
+            let mut catalog = old.clone();
+            for item in plans {
+                let hash = catalog.install(db, item.plan, &mut visibility)?;
+                if let Some(source) = &source {
+                    source::link(db, hash, item, source)?;
                 }
             }
-            db.execute("INSERT OR IGNORE INTO plans VALUES (?, ?)", params![hash.0, executable])?;
+            // Keep the marker durable across a crash before the next park.
+            // Both kinds of installation leave the same WAL work on wake.
+            db.execute(
+                "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
+                [],
+            )?;
             Ok(catalog)
         })?;
         self.catalog = catalog;
@@ -717,6 +768,24 @@ impl Store {
         #[cfg(all(test, unix))]
         crate::park::fault::crash("before park checkpoint");
         self.checkpointer()?.restart()?;
+        // RESTART leaves every frame for wake to validate until the next
+        // write. Clearing the install marker starts a fresh cycle containing
+        // only metadata, so no source pages remain in the parked WAL.
+        if !self
+            .db
+            .query(
+                "SELECT 1 FROM meta WHERE k='plans_pending_checkpoint'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            transaction(&self.db, self.page_size, |db| {
+                db.execute("DELETE FROM meta WHERE k='plans_pending_checkpoint'", [])?;
+                Ok(())
+            })?;
+            self.checkpointer()?.restart()?;
+        }
         #[cfg(all(test, unix))]
         crate::park::fault::crash("after park checkpoint");
         Ok(())

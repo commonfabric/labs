@@ -144,7 +144,7 @@ pub(super) fn prepare(db: &Database, generation: Option<u64>) -> Result<()> {
             row.get::<_, Vec<u8>>(0)
         })?;
         upgrade = format.as_slice() == [b"3"] || format.as_slice() == [b"4"];
-        if !upgrade && format.as_slice() != [FORMAT] {
+        if !upgrade && format.as_slice() != [b"5"] && format.as_slice() != [FORMAT] {
             return Err(Error::Format("Unsupported store format"));
         }
         if let Some(expected) = generation
