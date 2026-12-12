@@ -12,7 +12,7 @@ import { join } from "@std/path";
 import { ValidationError } from "@cliffy/command";
 import { entityRefToString } from "@commonfabric/data-model/cell-rep";
 import { createSession, Identity } from "@commonfabric/identity";
-import { pieceId } from "@commonfabric/piece";
+import { pieceId, setSlugLink, SlugResolutionError } from "@commonfabric/piece";
 import type { DID } from "@commonfabric/identity/did";
 import { PieceController, PiecesController } from "@commonfabric/piece/ops";
 import {
@@ -1135,6 +1135,101 @@ describe("piece-command-actions", () => {
         expect(update.pieceId).toBe(id);
         expect(recorded).toEqual([id]);
         expect(refreshed).toEqual(["user", "user"]);
+      } finally {
+        await servedRuntime.dispose();
+        await servedStorage.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("sends neither `setsrc` nor `follow` through a slug, or a collection member, that reaches a piece in another space", async () => {
+      // A piece here and a piece in another space at the same id: the slug's
+      // resolution named the id alone, which the command reopened here.
+
+      const pattern = await runtime.patternManager.compilePattern(CARD, {
+        space,
+      });
+      const other = (await Identity.generate()).did();
+      const address = runtime.getCell(space, "an id two spaces hold")
+        .getAsNormalizedFullLink().id;
+      const local = runtime.getCellFromEntityId(space, address);
+      const foreign = runtime.getCellFromEntityId(other, address);
+      await runtime.runSynced(local, pattern, {});
+      await runtime.runSynced(foreign, pattern, {});
+      expect(pieceId(foreign)).toBe(pieceId(local));
+      const board = runtime.getCell(
+        space,
+        "a collection with a foreign member",
+      );
+      const write = await runtime.editWithRetry((tx) =>
+        board.withTx(tx).set({ names: { "1": foreign } })
+      );
+      expect(write.error).toBeUndefined();
+      await setSlugLink(pieces, "far", foreign);
+      await setSlugLink(pieces, "top", board.key("names"));
+      await pieces.synced();
+      const servedStorage = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const sent: string[] = [];
+      const servedRuntime = new Runtime({
+        apiUrl: new URL("http://localhost:9999"),
+        storageManager: Object.assign(servedStorage, {
+          serverFlags: () =>
+            Promise.resolve({
+              patternLifecycleScopes: true,
+              patternLifecycleOrigins: true,
+            }),
+          runPatternLifecycle: (_space: unknown, verb: string) => {
+            sent.push(verb);
+            return Promise.reject(new Error("no verb is sent here"));
+          },
+        }),
+        experimental: { serverExecution: true },
+      });
+      const servedPieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space }),
+        servedRuntime,
+      );
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      const served = {
+        ...deps,
+        loadPieces: () => Promise.resolve(servedPieces),
+        pullServed: () => Promise.resolve(),
+      };
+      try {
+        await servedPieces.synced();
+        const failures: unknown[] = [];
+
+        for (
+          const address of [
+            { piece: "far" },
+            { piece: "top", piecePath: ["1"] },
+          ]
+        ) {
+          const config = {
+            apiUrl: "http://localhost:9999",
+            identity: "/nonexistent/keyfile",
+            space,
+            ...address,
+          };
+          for (
+            const work of [
+              setPiecePattern(config, { mainPath }, {}, served),
+              followPieceSource(config, `cf:of:${pieceId(local)}`, {}, served),
+            ]
+          ) {
+            failures.push(await work.then(() => undefined, (error) => error));
+          }
+        }
+
+        expect(sent).toEqual([]);
+        expect(failures.map((failure) => [
+          failure instanceof SlugResolutionError,
+          (failure as SlugResolutionError).code,
+        ])).toEqual(Array(4).fill([true, "other-space"]));
       } finally {
         await servedRuntime.dispose();
         await servedStorage.close();
