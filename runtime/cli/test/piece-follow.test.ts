@@ -27,6 +27,12 @@ import { argv, cf, stripAnsi } from "./utils.ts";
 /** The id the stand-in's open names the piece by. */
 const PIECE_ID = `fid1:${"P".repeat(43)}`;
 
+/** The space the in-process stand-ins below hold their piece in. */
+const HERE = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+/** A stand-in controller's cell: in `HERE`, as a source verb checks. */
+const hereCell = () => ({ getAsNormalizedFullLink: () => ({ space: HERE }) });
+
 const BASE_OPTIONS = {
   apiUrl: "http://127.0.0.1:8000",
   identity: "/nonexistent-but-unread.key",
@@ -328,9 +334,11 @@ describe("cf piece follow", () => {
         piece: "of:profile",
       };
       const pieces = {
+        getSpace: () => HERE,
         get: (id: string) =>
           Promise.resolve({
             id,
+            getCell: hereCell,
             changeSource: (action: unknown) => {
               actions.push(action);
               return Promise.resolve({ status: "applied" as const });
@@ -357,6 +365,7 @@ describe("cf piece follow", () => {
       const calls: unknown[][] = [];
       const pattern = { identity: "abc", symbol: "default" };
       const controller = {
+        getCell: hereCell,
         changeSource: (...args: unknown[]) => {
           calls.push(args);
           return Promise.resolve(
@@ -381,7 +390,12 @@ describe("cf piece follow", () => {
         {
           // deno-lint-ignore no-explicit-any
           loadPieces: () =>
-            Promise.resolve({ get: () => Promise.resolve(controller) } as any),
+            Promise.resolve(
+              {
+                getSpace: () => HERE,
+                get: () => Promise.resolve(controller),
+              } as any,
+            ),
           resolvePieceAddress: () => Promise.resolve("of:profile"),
         },
       );
@@ -445,6 +459,7 @@ describe("cf piece follow", () => {
             prepared: { review: "changed candidate" },
           };
           const controller = {
+            getCell: hereCell,
             changeSource: (...args: unknown[]) => {
               calls.push(args);
               return Promise.resolve(
@@ -466,7 +481,10 @@ describe("cf piece follow", () => {
               // deno-lint-ignore no-explicit-any
               loadPieces: () =>
                 Promise.resolve(
-                  { get: () => Promise.resolve(controller) } as any,
+                  {
+                    getSpace: () => HERE,
+                    get: () => Promise.resolve(controller),
+                  } as any,
                 ),
               resolvePieceAddress: () => Promise.resolve("of:profile"),
             },

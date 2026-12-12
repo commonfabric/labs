@@ -2464,6 +2464,22 @@ function sourceTarget(
   cell: Cell<unknown>,
   address: string,
 ): { id: string; scope: PieceConfig["pieceScope"] } {
+  const link = assertSourceTargetHere(pieces, cell, address);
+  return { id: pieceId(cell), scope: link.scope ?? "space" };
+}
+
+/**
+ * {@link sourceTarget}'s refusal alone, for a verb that acts on the opened
+ * controller rather than naming the target: `cell`'s link, once it is in
+ * this space.
+ *
+ * @throws Error when `cell` is in another space.
+ */
+function assertSourceTargetHere(
+  pieces: PiecesController,
+  cell: Cell<unknown>,
+  address: string,
+): NormalizedFullLink {
   const link = cell.getAsNormalizedFullLink();
   if (link.space !== pieces.getSpace()) {
     throw new Error(
@@ -2471,7 +2487,7 @@ function sourceTarget(
         `address that piece in its own space.`,
     );
   }
-  return { id: pieceId(cell), scope: link.scope ?? "space" };
+  return link;
 }
 
 /**
@@ -2673,7 +2689,7 @@ export async function followPieceSource(
     undefined,
     resolvedConfig.pieceScope,
   );
-  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
+  assertSourceTargetHere(pieces, piece.getCell(), resolvedConfig.piece);
   const action = { kind: "repoint" as const, url: origin };
   const pins = followPins(options);
   const reviewed = await piece.changeSource(action, pins);
@@ -2840,7 +2856,7 @@ export async function setPiecePattern(
     undefined,
     resolvedConfig.pieceScope,
   );
-  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
+  assertSourceTargetHere(pieces, piece.getCell(), resolvedConfig.piece);
   const receipt = await piece.setPattern(program, {
     repository: entry.repository,
     ...(options.dangerouslyAllowIncompatibleSchema
@@ -2897,7 +2913,7 @@ export async function checkPiecePattern(
     resolvedConfig.pieceScope,
   );
   // The target the update would refuse, this refuses.
-  sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
+  assertSourceTargetHere(pieces, piece.getCell(), resolvedConfig.piece);
   // The pin is compared with the pattern the review reads, so the verdict is
   // about the pattern the caller pinned.
   return await piece.checkPattern(
