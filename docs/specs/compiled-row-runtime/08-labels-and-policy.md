@@ -358,6 +358,22 @@ timing the engine reports, and an audit record.
   decides a read. A bundle has no label of its own. It gives its plan no
   integrity, and no trust statement names it: trust in a plan is a
   statement over the plan's hash (PLAN-59).
+- **LABEL-97.** A _succession statement_ is a statement, signed by a
+  principal, that one plan succeeds another in one lineage, each named by
+  its hash. Wherever a decision asks whether a plan is the plan that a
+  statement names by hash, as an endorsement does (CLIENT-70), as a trust
+  statement does (PLAN-59), and as any requirement that names a plan
+  does, the kernel also accepts a plan that a chain of succession
+  statements links to the named plan. Each statement of the chain is
+  signed by the issuer of the statement that names the plan, or by a
+  principal that statement names as allowed to state successions for it.
+  A chain with a link that is missing, that anyone else signed, or that
+  joins plans of two lineages links nothing. Revoking the statement that
+  names the plan ends it for every successor. Nothing that a server or a
+  compiler records is a succession statement: the succession of LIFE-62
+  says which plan replaced which, and a principal signs a statement from
+  it. This requirement is proposed, and it is a relaxation behind the
+  setting `successor_trust`.
 - **LABEL-89.** A verdict given at compile time is the kernel's answer over
   declared labels (CORE-99). A site whose decision depends on a row's
   label, a grant, the acting principal, the label of an argument, a time
@@ -727,6 +743,17 @@ requirements are changed to say so when this engine implements D13.
   refusal for a hash the space does not hold are equal in bytes, in
   counts, and in fuel. After the first session's subscription ends, its
   next `source` request is refused.
+- **T-LABEL-32. Trust across a succession.** With `successor_trust` off,
+  an action that needs an endorsed plan is refused after a recompilation
+  until a statement names the new plan's hash. With it on, a succession
+  statement signed by the endorsement's issuer, and one signed by a
+  principal the endorsement names for successions, each make the
+  endorsement hold for the new plan, and a chain of two statements makes
+  it hold for the plan after that. A statement signed by any other
+  principal, a chain with a missing link, and a statement that joins
+  plans of two lineages make it hold for nothing. Revoking the
+  endorsement ends it for every successor, and the same decisions are
+  made after the space is closed and reopened.
 
 ## Interfaces to other modules
 
@@ -786,9 +813,11 @@ a setting this table does not list.
 | --- | --- | --- |
 | `release_by_gesture` | LABEL-94 | A pattern reference installed from a labeled place keeps the label of where it was found, whatever gesture installed it (DATA-76). |
 | `skip_for_integrity` | LABEL-92, for a read that asks for `skip` | A value that lacks an integrity its reader requires refuses the read, as it does a strict read. No row is dropped for integrity. |
+| `successor_trust` | LABEL-97 | A statement that names a plan by its hash holds for that plan and for no other. After a recompilation or an upgrade, the new plan is trusted only by a new statement over its hash. |
 
-Neither setting changes a handler that requires an integrity (LABEL-93),
-which is not run in either case, or any rule on confidentiality. A test
+Neither of the first two settings changes a handler that requires an
+integrity (LABEL-93), which is not run in either case, and no setting
+changes a rule on confidentiality. A test
 that depends on a setting runs with it off and with it on, and states
 what holds in each case.
 
@@ -821,6 +850,7 @@ correspondence procedure, which is where its text and its proof belong.
 | `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
 | A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
 | Who may permit `skip` in a row-set read | Only the schema of the relation that owns the rows. A reader can be stricter and never looser (LABEL-40). |
+| Trust in a plan after a recompilation or an upgrade | A plan may be compiled again from its stored source (LIFE-61), and there is to be a way to carry endorsements and authority to successor plans through chains of recompilation and upgrade, so that neither is stranded when a plan's hash changes. Which statements carry them is the open row on LABEL-97. |
 | Who may read a plan's source | Whoever may receive the plan. Its bundle, its source record, and its debug section have that one rule, and a bundle has no label of its own (LABEL-96). |
 | Who may save a pattern to a space or upgrade a plan it holds | The space's owner. An upgrade is also to be allowed where a successor version is available, by a mechanism that is not yet specified (LIFE-59, LIFE-60). |
 
@@ -857,6 +887,7 @@ proposed.
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
 | An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
 | A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
+| Which statements carry trust in a plan to its successor | LABEL-97 lets a statement that names a plan by hash hold for a plan that a chain of signed succession statements links to it, each signed by the statement's issuer or by a principal the statement names for that. The specification has to say who may state a succession, what of a predecessor's trust and integrity carries, and whether two plans compiled from one bundle need any statement beyond the record that they have one bundle (LIFE-62). |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
 
 ## Open questions

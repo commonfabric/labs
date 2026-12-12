@@ -136,6 +136,21 @@ source with the plan.
   offered, so that the rule for successor versions is added there and
   nowhere else, and no other requirement relies on the owner being the
   only principal who upgrades a plan.
+- **LIFE-61.** A plan may be compiled again from the bundle a space holds
+  for it, by a later version of the compiler, or for a later format or
+  execution profile (PLAN-13). The result is installed as a plan upgrade
+  (LIFE-10), by an event that LIFE-59 admits. It is never installed
+  because a space was opened, a server started, or a compiler changed.
+  The upgrade keeps the stored bundle, so the source records of the two
+  plans name one bundle and differ in the compiler's version.
+- **LIFE-62.** A space records, for each plan that an upgrade installed,
+  the plan it replaced and whether the two have one bundle. The
+  _succession_ of a lineage in a space is that chain, from the first plan
+  of the lineage the space ran to the plan it runs. The upgrade's event
+  writes it, the space keeps it as long as it keeps the lineage, and a
+  `bundle` message and the inspector return it with a plan's source
+  record. It is a record of what the space did. It is not a statement of
+  trust, and what carries trust from a plan to its successor is LABEL-97.
 
 ### Plan upgrades
 
@@ -472,6 +487,16 @@ and a case that shows it:
   and the space installs the plan. The check that decides who may upgrade
   is called from one site, and a build that calls it from a second fails
   the test.
+- **T-LIFE-15. Recompilation.** A space holds a plan saved by one version
+  of the compiler. A server whose compiler gives other bytes for the same
+  bundle opens the space: the space runs the plan it held, and no event
+  was admitted. The owner's upgrade then compiles the stored bundle again
+  and installs the result. State follows identifiers (LIFE-11), both
+  source records name one bundle, and the succession reads the first plan,
+  then the second, marked as having one bundle. A second recompilation
+  and an upgrade from changed source extend the chain, the second marked
+  as having two bundles. After a restart, and after a replay of the log,
+  the chain is the same.
 - **T-LIFE-12. One switch.** The transition is run while clients send
   events. Every event admitted before the stop is in the copies, and an
   event sent after the stop is refused with an outcome. When the owner says
@@ -521,8 +546,8 @@ are parked until the milestone on lifecycle.
   today's interfaces is shown to have a faithful counterpart.
 - **Successor versions.** The owner has ruled that an upgrade is also
   allowed where a successor version is available (LIFE-60). How a
-  successor version is published and found, and who may apply it, are not
-  designed.
+  successor version is published and found, who may apply it, and how it
+  relates to a succession statement (LABEL-97) are not designed.
 - **The retention of the batch log** sets how far undo and recovery reach,
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
