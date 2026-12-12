@@ -1,0 +1,85 @@
+# Compiled-row server
+
+`commonfabric-row-server` serves one space. It delivers the configured browser
+assets and verified compiled plans over HTTP and carries CRAB v1 messages over
+an authenticated WebSocket. The [server host specification] describes the
+transport and scheduling contracts.
+
+Run from `runtime/core` with a JSON configuration file.
+
+```sh
+cargo run -p commonfabric-core-server -- path/to/server.json
+```
+
+| Setting      | Value                                                                                                                                                                           |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `listen`     | Socket address. Defaults to `127.0.0.1:8090`. Terminate TLS at the proxy in a remote deployment.                                                                                |
+| `database`   | SQLite path for the space. Put it outside the public asset directory. Keep the adjacent `.ingress` journal with the database.                                                   |
+| `static_dir` | Public directory containing `index.html`, the row-client bundle, and any assets it loads, including WebAssembly. The browser entry point chooses its space, instance, and view. |
+| `space`      | Space identifier in lowercase hex.                                                                                                                                              |
+| `server`     | Canonical Ed25519 `did:key` the client expects to reach. An ephemeral server identity is available when development signing is enabled.                                         |
+| `principals` | Array of authorized Ed25519 `did:key` values. Defaults to an empty array. Supply at least one principal for a remote deployment.                                                |
+| `plans`      | Array of compiled plan paths. Include the named imports of each plan. Defaults to an empty array.                                                                               |
+| `limits`     | Optional overrides for [`Limits`](src/queue.rs).                                                                                                                                |
+
+Paths are relative to the process working directory. `GET /plans/{hash}.plan`
+returns the supplied plan file by executable hash. `GET /health` reports the
+space identifier, availability, and installed plan hashes. Treat the asset
+directory and plan files as public.
+
+## Opening a browser session
+
+Open `/ws` with the `cf-row-v1` subprotocol. The server's first WebSocket
+message is a JSON text frame with `server` and `nonce`. Check `server` against
+the expected Ed25519 DID. Sign the concatenation of the ASCII domain
+`commonfabric-row-session/v1` followed by a NUL byte, the server's 32-byte
+Ed25519 public key, and the 32-byte nonce decoded from hex.
+
+Send the following proof in a text frame on that WebSocket. Use the signer's
+`did:key` suffix beginning with `z` as the key token.
+
+```text
+cf-auth.<nonce hex>.<signer key token>.<signature hex>
+```
+
+Send binary application messages after the proof. The server verifies the proof
+against the challenge it issued on that connection and assigns the verified
+principal to every request. Reconnect with a fresh exchange and the last
+confirmed subscription positions.
+
+For local tabs, pass `--dev-principals COUNT` before the configuration file. The
+server generates that many ephemeral Ed25519 keypairs and requires a loopback
+listen address. After receiving the WebSocket challenge, each tab can send it as
+the JSON body of a same-origin `POST /auth/dev/{index}`, with an index starting
+at zero. Send the returned `proof` over the same WebSocket for signature
+verification.
+
+## Connecting an execution core
+
+The standalone binary runs the asset and session host. Until it links an
+execution core, subscriptions and events receive uniform refusals. Embed the
+server crate with a `SpaceCore` that installs the configured `PlanAssets` when
+the space opens, evaluates decoded requests, and provides per-session
+deliveries.
+
+Admission resolves an authenticated event's retry key and assigns fresh ingress
+IDs before enqueueing. A committed retry receives its durable outcome even while
+the queue is full. An in-flight retry can wait for the original commit within
+the queue's bounds.
+
+The execution adapter supplies the sequencer arguments and fuel budget at
+admission. The worker batches events in admission order, using the sequencer
+input sizes and both configured byte bounds, the event cap, and the aggregate
+fuel cap. A view operation forms a boundary so it observes preceding durable
+turns. After a durable commit the worker combines each viewer's deltas and the
+outcomes for their own session into a sequenced frame. A slow reader reconnects
+and resumes from its confirmed positions.
+
+The default rate is 100 events per principal and instance per second. Requests
+above that rate receive `busy` with a retry interval. A dependent event on the
+same connection receives `busy` until its prerequisite is admitted on retry. On
+shutdown the worker stops admission, drains queued work, and parks the store.
+HTTP connections have up to two seconds to finish their responses after shutdown
+begins.
+
+[server host specification]: ../../../docs/specs/compiled-row-runtime/11-server-host.md

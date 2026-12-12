@@ -176,7 +176,7 @@ impl<'journal> EventAdmission<'journal> {
         mut store: Store,
         config: AdmissionConfig,
         journal_bound: IngressId,
-        journal: impl FnMut(IngressId) -> Result<()> + 'journal,
+        journal: impl FnMut(IngressId) -> Result<()> + Send + 'journal,
     ) -> Result<Self> {
         let ingress = Ingress::load(&mut store, config.block_size, journal_bound, journal)?;
         Ok(Self {
@@ -190,6 +190,33 @@ impl<'journal> EventAdmission<'journal> {
     /// Gives access to the space's readers and binding work counters.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Reserves ingress capacity before the host starts accepting events.
+    pub fn reserve_ingress_block(&mut self) -> Result<()> {
+        self.ingress.reserve_if_empty(&mut self.store)
+    }
+
+    /// Releases the in-flight key after the host either declines the request
+    /// or commits its outcome through a separate sequencer connection.
+    pub fn release(&mut self, event: &AdmittedEvent) {
+        if let Some(key) = &event.retry_key {
+            let scope = RetryScope {
+                principal: event.principal,
+                target: event.target,
+                key: key.clone(),
+            };
+            if matches!(self.retries.get(&scope), Some(RetryState::InFlight(id)) if *id == event.ingress)
+            {
+                self.retries.remove(&scope);
+            }
+        }
+    }
+
+    /// Evicts cached lookups while preserving the identities of queued events.
+    pub fn clear_completed_retries(&mut self) {
+        self.retries
+            .retain(|_, state| matches!(state, RetryState::InFlight(_)));
     }
 
     /// Ends admission and returns the store to the host for parking or setup.

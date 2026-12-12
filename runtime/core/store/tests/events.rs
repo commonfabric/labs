@@ -2,7 +2,7 @@
 
 //! Exercises admission, retries, and recovery against file-backed stores.
 
-use std::{num::NonZeroU64, path::Path};
+use std::{num::NonZeroU64, path::Path, sync::Mutex};
 
 use commonfabric_core_store::{
     binding::{Error, Store, Work},
@@ -423,10 +423,10 @@ fn a_failed_journal_hook_burns_the_block_before_a_later_admission() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
     let store = Store::open(&path).unwrap();
-    let inspect = Connection::open(&path).unwrap();
+    let inspect = Mutex::new(Connection::open(&path).unwrap());
     let mut journaled = Vec::new();
     let mut events = EventAdmission::open(store, config(4), 0, |bound| {
-        assert_eq!(ingress_bound(&inspect), bound);
+        assert_eq!(ingress_bound(&inspect.lock().unwrap()), bound);
         journaled.push(bound);
         if bound == 4 {
             return Err(Error::Format("Injected journal failure"));
@@ -443,7 +443,7 @@ fn a_failed_journal_hook_burns_the_block_before_a_later_admission() {
     ));
     let failed = events.store().take_work();
     assert_eq!((failed.transactions, failed.syncs), (1, 1), "{failed:?}");
-    assert_eq!(ingress_bound(&inspect), 4);
+    assert_eq!(ingress_bound(&inspect.lock().unwrap()), 4);
 
     let event = new_action(submit(&mut events, PRINCIPAL, TARGET, Some(&[1])));
     assert_eq!(event.ingress(), 5);
@@ -463,15 +463,15 @@ fn restoring_an_older_file_resumes_above_the_journal_through_u64_exhaustion() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
     let store = Store::open(&path).unwrap();
-    let inspect = Connection::open(&path).unwrap();
+    let inspect = Mutex::new(Connection::open(&path).unwrap());
     let mut journaled = Vec::new();
     let mut events = EventAdmission::open(store, config(4), u64::MAX - 2, |bound| {
-        assert_eq!(ingress_bound(&inspect), bound);
+        assert_eq!(ingress_bound(&inspect.lock().unwrap()), bound);
         journaled.push(bound);
         Ok(())
     })
     .unwrap();
-    assert_eq!(ingress_bound(&inspect), u64::MAX - 2);
+    assert_eq!(ingress_bound(&inspect.lock().unwrap()), u64::MAX - 2);
 
     let first = new_action(submit(&mut events, PRINCIPAL, TARGET, Some(b"first")));
     let last = new_action(submit(&mut events, PRINCIPAL, TARGET, Some(b"last")));

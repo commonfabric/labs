@@ -270,4 +270,4 @@ fn restore_row(id: [u8; 32], prior: PriorRow, fields: BTreeMap<u32, Value>) -> R
 }
 
 pub(crate) use codec::visibility::encode_index;
-pub(crate) use history::{capture, head_batch, meta, read_batch_from, sql_position};
+pub(crate) use history::{capture, head_batch, meta, read_batch_header, sql_position};

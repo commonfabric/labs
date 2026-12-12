@@ -12,7 +12,7 @@ pub(super) struct Ingress<'a> {
     cursor: IngressId,
     bound: IngressId,
     block_size: NonZeroU64,
-    append_to_journal: Box<dyn FnMut(IngressId) -> Result<()> + 'a>,
+    append_to_journal: Box<dyn FnMut(IngressId) -> Result<()> + Send + 'a>,
     indeterminate: bool,
 }
 
@@ -22,7 +22,7 @@ impl<'a> Ingress<'a> {
         store: &mut Store,
         block_size: NonZeroU64,
         journal_bound: IngressId,
-        mut append_to_journal: impl FnMut(IngressId) -> Result<()> + 'a,
+        mut append_to_journal: impl FnMut(IngressId) -> Result<()> + Send + 'a,
     ) -> Result<Self> {
         let mut bound = 0;
         store
@@ -58,14 +58,20 @@ impl<'a> Ingress<'a> {
 
     /// Advances in memory until the space needs another synced reservation.
     pub(super) fn allocate(&mut self, store: &mut Store) -> Result<IngressId> {
+        self.reserve_if_empty(store)?;
+        self.cursor += 1;
+        Ok(self.cursor)
+    }
+
+    /// Ensures that the next allocation can use an already durable block.
+    pub(super) fn reserve_if_empty(&mut self, store: &mut Store) -> Result<()> {
         if self.indeterminate {
             return Err(Error::CommitOutcomeIndeterminate);
         }
         if self.cursor == self.bound {
             self.reserve(store)?;
         }
-        self.cursor += 1;
-        Ok(self.cursor)
+        Ok(())
     }
 
     /// Reserves a block in the space, then syncs its bound to the journal.
