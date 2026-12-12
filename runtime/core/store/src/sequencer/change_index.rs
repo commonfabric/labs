@@ -42,14 +42,46 @@ pub fn read_changes(
     relation: RelationKey,
     window: ChangeWindow<'_>,
 ) -> Result<Vec<IndexedChange>> {
+    read_range(snapshot, relation, window, false)
+}
+
+/// Seeks a parked window. An empty lower or upper bound denotes the open
+/// end of this lineage's index, including arrivals beyond a short page.
+pub fn read_change_range(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    window: ChangeWindow<'_>,
+) -> Result<Vec<IndexedChange>> {
+    read_range(snapshot, relation, window, true)
+}
+
+fn read_range(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    window: ChangeWindow<'_>,
+    open: bool,
+) -> Result<Vec<IndexedChange>> {
     let db = snapshot.db();
     let schema = load_schema(db, relation)?;
     let access = schema
         .indexes
         .get(&index_name(window.index))
         .ok_or(Error::Format("Unknown change index"))?;
-    let lower = Bound::new(relation, &schema, access, window.lower)?;
-    let upper = Bound::new(relation, &schema, access, window.upper)?;
+    let bound = |values: &[Option<Value>], end: u8| {
+        if open && values.is_empty() {
+            let mut full = relation.lineage.0.to_vec();
+            // A component begins with 0 for present and 1 for absent.
+            full.push(end);
+            Ok(Bound {
+                seek_len: full.len(),
+                full,
+            })
+        } else {
+            Bound::new(relation, &schema, access, values)
+        }
+    };
+    let lower = bound(window.lower, 0)?;
+    let upper = bound(window.upper, 2)?;
     if lower.full > upper.full {
         return Ok(Vec::new());
     }

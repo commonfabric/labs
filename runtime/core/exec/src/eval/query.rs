@@ -77,7 +77,30 @@ pub(super) fn recompute(
     budget: u64,
     counts: &mut EvalCounters,
 ) -> Result<QueryOutput, Refusal> {
+    evaluate(
+        evaluator,
+        (query, arguments),
+        branch,
+        labels,
+        budget,
+        counts,
+        None,
+    )
+}
+
+/// Each selected group carries its first source row for identity and cursor
+/// construction. Its count comes from the same snapshot's durable partials.
+pub(super) fn evaluate(
+    evaluator: &Evaluator<'_>,
+    (query, arguments): (QueryId, &[Datum]),
+    branch: TimedLabel,
+    labels: &mut LabelDictionary,
+    budget: u64,
+    counts: &mut EvalCounters,
+    grouped_counts: Option<BTreeMap<Id, i64>>,
+) -> Result<QueryOutput, Refusal> {
     counts.query_evaluations += 1;
+    counts.unavailable = None;
     let mut read = Read {
         evaluator,
         observation: branch,
@@ -85,11 +108,19 @@ pub(super) fn recompute(
         counts,
         fuel: Fuel::new(budget),
         queries: Vec::new(),
+        grouped_counts,
         row_bytes: 0,
         unavailable: Vec::new(),
     };
     let result = read.query(query, arguments);
     read.counts.fuel_used += budget - read.fuel.remaining();
+    if let Some(outcome) = &mut read.counts.unavailable {
+        read.observation = read
+            .labels
+            .join_ids(&read.observation, &outcome.label)
+            .map_err(|_| Refusal::Refused)?;
+        outcome.label = read.observation.clone();
+    }
     read.counts.query_fault_label = result.is_err().then(|| read.observation.clone());
     let (mut rows, cursors) = result?;
     for row in &mut rows {
@@ -117,6 +148,7 @@ struct Read<'a, 'b> {
     observation: TimedLabel,
     fuel: Fuel,
     queries: Vec<QueryId>,
+    grouped_counts: Option<BTreeMap<Id, i64>>,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
 }
@@ -238,14 +270,19 @@ impl Read<'_, '_> {
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
         }
-        for input in &self.unavailable {
-            if !query
-                .guards
-                .iter()
-                .any(|g| g.parameter == input.parameter && g.path == input.path)
-            {
-                return Err(Refusal::Refused);
-            }
+        let reasons = self
+            .unavailable
+            .iter()
+            .filter(|input| {
+                !query
+                    .guards
+                    .iter()
+                    .any(|g| g.parameter == input.parameter && g.path == input.path)
+            })
+            .filter_map(|input| crate::availability::Unavailable::from_datum(&input.reason));
+        if let Some(reason) = crate::availability::Unavailable::first(reasons) {
+            self.counts.unavailable = Some(reason);
+            return Err(Refusal::Refused);
         }
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
@@ -858,6 +895,20 @@ impl Read<'_, '_> {
                     {
                         self.push_row(&mut output, item)?;
                     }
+                    Err(Refusal::Refused) if self.counts.unavailable.is_some() => {
+                        if self
+                            .counts
+                            .unavailable
+                            .as_ref()
+                            .is_some_and(|r| r.reason == crate::availability::Reason::Refused)
+                        {
+                            self.counts.unavailable = None;
+                            self.observation = before;
+                            self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                        } else {
+                            return Err(Refusal::Refused);
+                        }
+                    }
                     Ok(_) | Err(Refusal::Refused) => {
                         self.observation = before;
                         self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
@@ -922,7 +973,18 @@ impl Read<'_, '_> {
                 row.fields.get(field),
                 self.labels,
             )?;
+            let mut remaining = self.fuel.remaining();
+            let reason = crate::availability::nested(&value, self.labels, &mut remaining, 0)?;
+            self.charge((self.fuel.remaining() - remaining).saturating_sub(1) as usize)?;
+            if let Some(reason) = reason {
+                self.counts.unavailable = crate::availability::Unavailable::first(
+                    self.counts.unavailable.take().into_iter().chain([reason]),
+                );
+            }
             fields.insert(field.0, value);
+        }
+        if self.counts.unavailable.is_some() {
+            return Err(Refusal::Refused);
         }
         if let Some(trace) = &mut self.counts.observations {
             for (field, value) in &fields {
@@ -1120,7 +1182,19 @@ impl Read<'_, '_> {
         ty: TypeId,
         value: &Datum,
     ) -> Result<(), Refusal> {
+        let first = self.unavailable.len();
         match (&self.evaluator.plan().types[ty.0 as usize], &*value.value) {
+            (
+                TypeDef::Optional { value: inner } | TypeDef::Available { value: inner },
+                Value::Some(child),
+            ) => self.availability(parameter, path, *inner, child)?,
+            (TypeDef::Record { fields }, Value::Record(values)) => {
+                for (key, child) in values {
+                    path.push(FieldId(*key));
+                    self.availability(parameter, path, fields[key].ty, child)?;
+                    path.pop();
+                }
+            }
             (TypeDef::Available { .. }, Value::Reason(_)) => {
                 self.unavailable.push(Unavailable {
                     parameter,
@@ -1137,6 +1211,12 @@ impl Read<'_, '_> {
                 }
             }
             _ => {}
+        }
+        for entry in &mut self.unavailable[first..] {
+            entry.reason.label = self
+                .labels
+                .join_ids(&value.label, &entry.reason.label)
+                .map_err(|_| Refusal::Refused)?;
         }
         Ok(())
     }
@@ -1283,24 +1363,16 @@ impl Read<'_, '_> {
                 |this, i| {
                     // A singleton never invokes the authored comparator.
                     if rows.len() == 1 {
-                        return Ok((0.0, i));
+                        return Ok((Some(0.0), i));
                     }
                     let row = &rows[i];
                     this.observe(&row.record.label)?;
-                    let key = row.field(field)?;
-                    this.value(key)?;
-                    let number = crate::runtime::numeric::as_number(&key.value)
-                        .map_err(|_| Refusal::InvalidInput)?;
+                    let number = numeric_key(row, field, |key| this.value(key))?;
                     Ok((number, i))
                 },
                 |this, (a, _), (b, _)| {
                     this.charge(1)?;
-                    let order = a.partial_cmp(b).unwrap_or(Ordering::Equal);
-                    Ok(if direction == Direction::Descending {
-                        order.reverse()
-                    } else {
-                        order
-                    })
+                    Ok(numeric_order(*a, *b, &direction))
                 },
             )?;
             return ranked
@@ -1565,7 +1637,7 @@ fn row_key(datum: &Datum) -> Result<&RowKey, Refusal> {
     }
 }
 
-fn size(value: &Datum) -> Result<usize, Refusal> {
+pub(super) fn size(value: &Datum) -> Result<usize, Refusal> {
     match *value.value {
         Value::Int(value) if value >= 0 => Ok((value as u64).min(u64::from(u32::MAX)) as usize),
         Value::Number(value) => {
@@ -1662,6 +1734,7 @@ impl Evaluator<'_> {
             counts: counters,
             fuel: Fuel::new(fuel),
             queries: Vec::new(),
+            grouped_counts: None,
             row_bytes: 0,
             unavailable: Vec::new(),
         };
@@ -1671,5 +1744,61 @@ impl Evaluator<'_> {
             existence: read.observation,
             cursors: BTreeMap::new(),
         })
+    }
+}
+
+fn numeric_key(
+    row: &OutputRow,
+    field: FieldId,
+    observe: impl FnOnce(&Datum) -> Result<(), Refusal>,
+) -> Result<Option<f64>, Refusal> {
+    if matches!(*row.record.value, Value::Undefined) {
+        return Ok(None);
+    }
+    let value = row.field(field)?;
+    observe(value)?;
+    if matches!(*value.value, Value::Undefined) {
+        return Ok(None);
+    }
+    crate::runtime::numeric::as_number(&value.value)
+        .map(Some)
+        .map_err(|_| Refusal::InvalidInput)
+}
+
+fn numeric_order(a: Option<f64>, b: Option<f64>, direction: &Direction) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let order = a.partial_cmp(&b).unwrap_or(Ordering::Equal);
+            if *direction == Direction::Descending {
+                order.reverse()
+            } else {
+                order
+            }
+        }
+        _ => a.is_none().cmp(&b.is_none()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unmatched_point_reads_sort_last_in_both_directions() {
+        let id = format!("cfrow1:{:064x}", 1).parse().unwrap();
+        let row = OutputRow {
+            id,
+            order: Rc::new(QueryOrder::Identity(id)),
+            record: Datum::new(Value::Undefined, LabelDictionary::new().public()),
+        };
+        let missing = numeric_key(&row, FieldId(1), |_| panic!()).unwrap();
+        for direction in [Direction::Ascending, Direction::Descending] {
+            assert_eq!(
+                numeric_order(missing, Some(1.), &direction),
+                Ordering::Greater
+            );
+            assert_eq!(numeric_order(Some(1.), missing, &direction), Ordering::Less);
+            assert_eq!(numeric_order(missing, missing, &direction), Ordering::Equal);
+        }
     }
 }

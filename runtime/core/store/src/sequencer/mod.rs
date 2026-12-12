@@ -30,7 +30,7 @@ use self::{
     overlay::{BatchRows, next_version},
 };
 
-pub use change_index::{ChangeWindow, IndexedChange, read_changes};
+pub use change_index::{ChangeWindow, IndexedChange, read_change_range, read_changes};
 pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 
 /// The runtime's fixed-width row identifier.

@@ -60,7 +60,16 @@ impl Read<'_, '_> {
                 } else {
                     &members
                 };
-                fields.insert(field.0, self.aggregate(aggregate, *ty, rows)?);
+                let value = if let Some(counts) = &self.grouped_counts {
+                    let [first] = rows else {
+                        return Err(Refusal::InvalidInput);
+                    };
+                    let n = counts.get(&first.id).ok_or(Refusal::Missing)?;
+                    Datum::new(Value::Int(*n), self.observation.clone())
+                } else {
+                    self.aggregate(aggregate, *ty, rows)?
+                };
+                fields.insert(field.0, value);
             }
             let record = Datum::new(Value::Record(fields), self.observation.clone());
             output.push(OutputRow { id, record, order });

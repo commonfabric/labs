@@ -3,8 +3,8 @@
 use std::cmp::Ordering;
 
 /// Keeps the first `limit` items of each merge run. A discarded suffix
-/// cannot contribute to the prefix of any enclosing merge. The split at the
-/// largest smaller power of two matches the VM's bottom-up stable sort,
+/// cannot contribute to the prefix of any enclosing merge. The midpoint split
+/// matches the top-down stable sort in `sort_indices`,
 /// including for a numeric comparator that treats NaN as a tie.
 pub fn sorted_prefix<T, E, C>(
     context: &mut C,
@@ -28,7 +28,7 @@ pub fn sorted_prefix<T, E, C>(
             let value = item(context, start)?;
             return Ok(if limit == 0 { vec![] } else { vec![value] });
         }
-        let split = 1 << (count - 1).ilog2();
+        let split = count / 2;
         let mut left = run(context, start, split, limit, item, compare)?
             .into_iter()
             .peekable();
@@ -56,6 +56,27 @@ pub fn sorted_prefix<T, E, C>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nan_ties_follow_the_same_merge_tree_as_sort() {
+        let keys = [2.0, f64::NAN, 1.0];
+        let mut expected = [0, 1, 2];
+        super::super::callback::sort_indices(&mut expected, &mut [0; 3], &mut |a, b| {
+            Ok(keys[a] > keys[b])
+        })
+        .unwrap();
+        for n in 1..=3 {
+            let prefix = sorted_prefix(
+                &mut (),
+                3,
+                n,
+                |_, i| Ok::<_, ()>(i),
+                |_, &a, &b| Ok(keys[a].partial_cmp(&keys[b]).unwrap_or(Ordering::Equal)),
+            )
+            .unwrap();
+            assert_eq!(prefix, expected[..n]);
+        }
+    }
 
     #[test]
     fn keeps_ties_in_input_order_and_visits_even_the_dropped_suffix() {

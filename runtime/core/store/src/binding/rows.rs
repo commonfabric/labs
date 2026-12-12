@@ -396,6 +396,10 @@ impl Writer<'_> {
         self.row_operation(|| {
             let table = table(relation);
             let schema = self.catalog.schema(relation)?;
+            if self.catalog.aggregates.contains_key(&relation) {
+                let prior = self.get(relation, &row.id)?;
+                self.update_aggregates(relation, prior.as_ref(), Some(row))?;
+            }
             upsert(self.db, self.catalog, &table, &table, schema, row)?;
             clear_row_deadlines(self.db, relation, &row.id)
         })
@@ -409,6 +413,10 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
+            if self.catalog.aggregates.contains_key(&relation) {
+                let before = prior.decode(self.db, self.catalog, &table, schema)?;
+                self.update_aggregates(relation, Some(&before), None)?;
+            }
             self.db
                 .execute(&format!("DELETE FROM {table} WHERE id = ?"), [id])?;
             prior.release_blobs(self.db, self.catalog, &table, schema)?;
@@ -879,6 +887,215 @@ fn integer(value: impl Into<i64>) -> Sql {
 
 fn blob(value: &[u8]) -> Sql {
     Sql::Blob(value.to_vec())
+}
+
+impl Snapshot<'_> {
+    /// Jumps over each complete class using the leading index component.
+    pub fn live_classes(&self, relation: RelationKey, index: Index, now: i64) -> Result<Vec<u32>> {
+        let name = index_name(index);
+        if !self.catalog.schema(relation)?.indexes.contains_key(&name) {
+            return Err(Error::Format("Unknown index"));
+        }
+        let table = table(relation);
+        let physical = physical_index(&table, &name, false);
+        let sql = format!(
+            "SELECT v_{name} FROM {table} INDEXED BY {physical}
+            WHERE v_{name}>? AND (expiry IS NULL OR expiry>?) ORDER BY v_{name} LIMIT 1"
+        );
+        let mut classes = vec![];
+        let mut previous = -1i64;
+        while let Some(class) = self
+            .db
+            .query(&sql, params![previous, now], |r| r.get::<_, u32>(0))?
+            .pop()
+        {
+            classes.push(class);
+            previous = class.into();
+        }
+        Ok(classes)
+    }
+
+    /// Returns the first live deadline through the engine's partial index.
+    pub fn next_expiry(&self, relation: RelationKey, after: i64) -> Result<Option<i64>> {
+        self.catalog.schema(relation)?;
+        let table = table(relation);
+        let sql = format!(
+            "SELECT expiry FROM {table} INDEXED BY {table}_exp
+             WHERE expiry > ? ORDER BY expiry LIMIT 1"
+        );
+        Ok(self.db.query(&sql, [after], |row| row.get(0))?.pop())
+    }
+
+    /// Reads full order keys for merging independent class seeks.
+    pub fn ordered_page(
+        &self,
+        relation: RelationKey,
+        window: Window<'_>,
+        after: Option<&crate::image::Cursor>,
+    ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
+        use crate::image::Cursor;
+        let schema = self.catalog.schema(relation)?;
+        let Some((query, access)) = window_query(relation, schema, &window)? else {
+            return Ok(vec![]);
+        };
+        let encode = |cursor: &Cursor| {
+            cursor
+                .encode(
+                    access
+                        .keys
+                        .iter()
+                        .map(|&(col, desc)| (schema.column(col).2, desc ^ window.reverse)),
+                )
+                .map_err(|_| Error::Format("Invalid index cursor"))
+        };
+        let start = after.map(encode).transpose()?;
+        let mut read = WindowRead {
+            db: self.db,
+            schema,
+            access,
+            reverse: window.reverse,
+            limit: window.limit as usize,
+            columns: schema.value_columns().join(", "),
+            blobs: BlobCache::default(),
+            rows: vec![],
+        };
+        if let Some(cursor) = after {
+            read.resume(relation, &window, cursor)?;
+        } else {
+            read.seek(&query, window.prefix.len())?;
+        }
+        let table = table(relation);
+        let mut result = Vec::new();
+        for raw in read.rows {
+            let row =
+                raw.decode_with_blobs(self.db, self.catalog, &table, schema, &mut read.blobs)?;
+            let values = access
+                .keys
+                .iter()
+                .map(|&(col, _)| match col {
+                    Column::Field(f) => row.fields.get(&f).cloned(),
+                    Column::Id => Some(Value::Ref(row.id)),
+                    Column::Owner => Some(Value::Ref(row.owner)),
+                    Column::Occurrence => row.occurrence.clone().map(Value::Bytes),
+                })
+                .collect();
+            let cursor = Cursor { values, id: row.id };
+            let key = encode(&cursor)?;
+            if start.as_ref().is_none_or(|s| key > *s) {
+                result.push((key, cursor, row));
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl WindowRead<'_> {
+    // Seek successive disjoint suffixes, longest equal prefix first. This keeps
+    // missing values last even for mixed ascending and descending components.
+    fn resume(
+        &mut self,
+        relation: RelationKey,
+        window: &Window<'_>,
+        cursor: &crate::image::Cursor,
+    ) -> Result<()> {
+        for ((&(column, _), value), expected) in self
+            .access
+            .keys
+            .iter()
+            .zip(&cursor.values)
+            .zip(window.prefix)
+        {
+            let kind = self.schema.column(column).2;
+            if key::encode(kind, value.as_ref(), false)?
+                != key::encode(kind, expected.as_ref(), false)?
+            {
+                return Err(Error::Format("Cursor outside index prefix"));
+            }
+        }
+        for pos in (window.prefix.len()..=self.access.keys.len()).rev() {
+            if self.remaining() == 0 {
+                break;
+            }
+            let Some((seek, _)) = window_query(
+                relation,
+                self.schema,
+                &Window {
+                    prefix: &cursor.values[..pos],
+                    ..*window
+                },
+            )?
+            else {
+                continue;
+            };
+            let Some(&(column, desc)) = self.access.keys.get(pos) else {
+                self.seek(
+                    &seek.constrain("id > ?", [Sql::Blob(cursor.id.to_vec())]),
+                    pos,
+                )?;
+                continue;
+            };
+            let Some(value) = &cursor.values[pos] else {
+                continue;
+            };
+            let (name, key, kind) = self.schema.column(column);
+            let stored = kind.store(value)?;
+            let bytes = kind.order_bytes(&stored);
+            let op = if desc ^ self.reverse { "<" } else { ">" };
+            let boundary = if self.external(column) {
+                column_key(bytes, external_hash(bytes))
+            } else {
+                bytes.to_vec()
+            };
+            let nullable = matches!(column, Column::Field(_) | Column::Occurrence);
+            let present = if nullable {
+                seek.clone().constrain(&format!("({name} IS NULL) = 0"), [])
+            } else {
+                seek.clone()
+            };
+            let rest = if self.external(column) && external_prefix(&boundary).is_some() {
+                let low = &boundary[..EXTERNAL_PREFIX_LEN];
+                let mut high = low.to_vec();
+                high[EXTERNAL_PREFIX_LEN - 1] += 1;
+                let run = present.clone().constrain(
+                    &format!("{key} >= ? AND {key} < ?"),
+                    [blob(low), blob(&high)],
+                );
+                let desc = desc ^ self.reverse;
+                let order = format!("{key} {}", if desc { "DESC" } else { "ASC" });
+                if let Some(first) = self.first_key(&run, &key, &order)? {
+                    for physical in self.external_keys(&run, &key, &order, op, first, desc)? {
+                        let full = load_column(self.db, &mut self.blobs, &physical)?;
+                        if (desc && full < bytes) || (!desc && full > bytes) {
+                            self.seek(
+                                &present
+                                    .clone()
+                                    .constrain(&format!("{key} = ?"), [blob(&physical)]),
+                                pos + 1,
+                            )?;
+                            if self.remaining() == 0 {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                if desc {
+                    present.constrain(&format!("{key} < ?"), [blob(low)])
+                } else {
+                    present.constrain(&format!("{key} >= ?"), [blob(&high)])
+                }
+            } else {
+                present.constrain(&format!("{key} {op} ?"), [Sql::Blob(boundary)])
+            };
+            self.seek(&rest, pos)?;
+            if nullable && self.remaining() > 0 {
+                self.seek(
+                    &seek.constrain(&format!("({name} IS NULL) = 1"), []),
+                    pos + 1,
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

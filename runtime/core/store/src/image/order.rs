@@ -155,3 +155,85 @@ fn encode<'a>(
     }
     Ok(bytes)
 }
+
+/// Position in the full order, independent of visibility class.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Cursor {
+    pub values: Vec<Option<Value>>,
+    pub id: RowId,
+}
+
+impl Cursor {
+    pub(crate) fn encode(
+        &self,
+        fields: impl Iterator<Item = (key::Kind, bool)>,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let mut values = self.values.iter();
+        for (kind, descending) in fields {
+            bytes.extend(key::encode(
+                kind,
+                values
+                    .next()
+                    .ok_or(Error::Format("Short index cursor"))?
+                    .as_ref(),
+                descending,
+            )?);
+        }
+        if values.next().is_some() {
+            return Err(Error::Format("Long index cursor"));
+        }
+        bytes.extend(self.id);
+        Ok(bytes)
+    }
+}
+
+impl OrderedIndex {
+    pub(super) fn page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        reverse: bool,
+        limit: u32,
+    ) -> Vec<(Vec<u8>, Slot)> {
+        let start = after.map(|key| [&prefix[..4], key].concat());
+        let low = start.as_deref().map_or(prefix, |s| s.max(prefix));
+        self.directions[usize::from(reverse)]
+            .range_from(low)
+            .take_while(|(key, _)| key.0.starts_with(prefix))
+            .filter(|(key, _)| {
+                start
+                    .as_ref()
+                    .is_none_or(|s| key.0.as_slice() > s.as_slice())
+            })
+            .take(limit as usize)
+            .map(|(key, slot)| (key.0[4..].to_vec(), *slot))
+            .collect()
+    }
+}
+
+impl OrderedIndex {
+    pub(super) fn live_classes(&self, mut live: impl FnMut(Slot) -> bool) -> Vec<u32> {
+        let mut classes = vec![];
+        let mut low = 0u32;
+        loop {
+            let mut entries = self.directions[0].range_from(&low.to_be_bytes()[..]);
+            let Some((key, slot)) = entries.next() else {
+                break;
+            };
+            let class = u32::from_be_bytes(key.0[..4].try_into().expect("index class"));
+            if live(*slot)
+                || entries
+                    .take_while(|(other, _)| other.0[..4] == key.0[..4])
+                    .any(|(_, s)| live(*s))
+            {
+                classes.push(class);
+            }
+            let Some(next) = class.checked_add(1) else {
+                break;
+            };
+            low = next;
+        }
+        classes
+    }
+}

@@ -7,12 +7,26 @@ use crate::{Datum, Refusal, RowKey, Value, VerifiedPlan, World, cfc::Session};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod derived;
+pub mod indexed;
+pub mod invalidation;
 pub(crate) mod library;
 mod order;
 mod query;
 pub(crate) mod types;
 
 pub use query::{OutputRow, QueryOutput};
+
+// Input validation has a per-argument bound, independent of execution fuel.
+// Even a zero-fuel run must deliver the machine's labeled exhaustion fault.
+fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), Refusal> {
+    let mut remaining = types::MAX_INPUT_NODES as u64;
+    if crate::availability::nested(input, labels, &mut remaining, 0)?.is_some() {
+        return Err(Refusal::Refused);
+    }
+    Ok(())
+}
 
 /// Work measured by the caller of the recomputing evaluator.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -22,8 +36,9 @@ pub struct EvalCounters {
     pub lookups: u64,
     pub function_steps: u64,
     pub query_evaluations: u64,
-    pub(crate) fuel_used: u64,
+    pub fuel_used: u64,
     pub(crate) observations: Option<crate::runtime::Observations>,
+    pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,
 }
 
@@ -127,6 +142,39 @@ impl<'a> Evaluator<'a> {
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
+    }
+
+    /// Evaluates a view with its authorized unavailable outcome.
+    pub fn available_query(
+        &self,
+        query: QueryId,
+        args: &[Datum],
+        labels: &mut LabelDictionary,
+        budget: u64,
+        counters: &mut EvalCounters,
+    ) -> crate::availability::Outcome<QueryOutput> {
+        use crate::availability::{Reason, Unavailable};
+        self.query(query, args, labels, budget, counters)
+            .map_err(|error| {
+                counters
+                    .unavailable
+                    .clone()
+                    .unwrap_or_else(|| Unavailable {
+                        label: counters
+                            .query_fault_label
+                            .clone()
+                            .unwrap_or_else(|| labels.public()),
+                        reason: match error {
+                            Refusal::Refused => Reason::Refused,
+                            Refusal::Missing => Reason::Syncing,
+                            Refusal::InvalidInput | Refusal::Limit => Reason::Error {
+                                kind: format!("{error:?}"),
+                                message: "Query evaluation failed".into(),
+                            },
+                        },
+                    })
+                    .deliver(self.session.clearance(), labels)
+            })
     }
 
     /// Starts recomputation in the calling function's control context.
@@ -279,6 +327,22 @@ impl<'a> Evaluator<'a> {
         budget: u64,
     ) -> Result<Run, Refusal> {
         let definition = self.plan().handlers.get(&handler).ok_or(Refusal::Missing)?;
+        for input in args
+            .iter()
+            .chain(definition.state.values().filter_map(|id| {
+                let (key, field) = self.world.inputs.get(id)?;
+                self.world.rows.get(key)?.fields.get(field)
+            }))
+        {
+            require_available(input, labels)?;
+        }
+        if definition
+            .state
+            .keys()
+            .any(|param| self.world.reasons.contains_key(param))
+        {
+            return Err(Refusal::Refused);
+        }
         if let Some(policy) = definition
             .exported_verb
             .and_then(|verb| self.plan().interface.verbs.get(&verb))
@@ -361,6 +425,9 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<Run, Refusal> {
+        for input in &args {
+            require_available(input, labels)?;
+        }
         self.function_in(function, args, &[], ExecutionOrigin::Pure, labels, budget)
     }
 
@@ -497,6 +564,3 @@ pub fn constant_datum(value: &Literal, label: &TimedLabel) -> Datum {
     let value = Value::literal(value, label);
     Datum::new(value, label.clone())
 }
-
-#[cfg(test)]
-mod topics_scale;

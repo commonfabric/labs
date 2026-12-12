@@ -507,7 +507,7 @@ impl Machine<'_, '_, '_> {
         // Covers a B-tree slot at minimum occupancy and variable-length keys.
         self.allocate(192 + key.value.allocation_bytes())?;
         let key = ScalarKey::new(&key.value).ok_or(RunFault::InvalidValue)?;
-        index.positions.insert(key, position);
+        remember_first(index, key, position);
         Ok(())
     }
 
@@ -593,4 +593,23 @@ impl Machine<'_, '_, '_> {
 
 fn array_index(value: f64) -> Option<usize> {
     (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value as usize)
+}
+
+fn remember_first(index: &mut CollectionIndex, key: ScalarKey, position: usize) {
+    index.positions.entry(key).or_insert(position);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indexing_past_duplicate_keys_preserves_the_first_match() {
+        let mut index = CollectionIndex::default();
+        for (position, key) in [1, 2, 1, 3].into_iter().enumerate() {
+            remember_first(&mut index, ScalarKey::Int(key), position);
+        }
+        assert_eq!(index.positions[&ScalarKey::Int(1)], 0);
+        assert_eq!(index.positions[&ScalarKey::Int(3)], 3);
+    }
 }
