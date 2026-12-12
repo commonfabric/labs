@@ -261,7 +261,7 @@ pub fn restore(
             cursors: Default::default(),
         };
         for (i, row) in rows.rows.iter().enumerate() {
-            let mut fields = BTreeMap::new();
+            let mut fields = PlanTable::new();
             for (&key, field) in &row.fields {
                 let ty = types.get(&FieldId(key)).ok_or(Refusal::InvalidInput)?;
                 fields.insert(key, field.restore(plan, ty, labels)?);

@@ -2,6 +2,7 @@
 use super::*;
 use crate::{VerifiedPlan, cfc};
 use commonfabric_core_kernel::Label;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The authenticated session and current verified plan for one delivery.
@@ -504,8 +505,8 @@ impl Release<'_> {
                 request.window.clone()
             },
         };
-        let bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
+        let bindings = PlanTable::new();
+        let authority = PlanTable::new();
         let delivered = views::restore(plan, views, &mut dictionary)?;
         for output in delivered.values() {
             for clearance in [sub.session.clearance(), &sub.display] {

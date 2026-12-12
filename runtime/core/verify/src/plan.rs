@@ -176,7 +176,7 @@ struct CompiledRegex {
     groups: usize,
 }
 
-type CompiledRegexes = BTreeMap<ConstantId, CompiledRegex>;
+type CompiledRegexes = PlanTable<ConstantId, CompiledRegex>;
 
 struct Artifacts {
     regexes: CompiledRegexes,
@@ -350,7 +350,7 @@ fn require(condition: bool, rejection: PlanRejection) -> Check {
     if condition { Ok(()) } else { Err(rejection) }
 }
 
-fn lookup<K: Ord, V>(map: &BTreeMap<K, V>, id: K, rejection: PlanRejection) -> Check<&V> {
+fn lookup<K: Ord, V>(map: &PlanTable<K, V>, id: K, rejection: PlanRejection) -> Check<&V> {
     map.get(&id).ok_or(rejection)
 }
 

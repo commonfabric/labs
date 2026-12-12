@@ -807,7 +807,11 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(output.finish())
 }
 
-fn output_record(write: &mut Writer, fields: &BTreeMap<u32, Datum>, causes: &Causes) -> Result<()> {
+fn output_record(
+    write: &mut Writer,
+    fields: &PlanTable<u32, Datum>,
+    causes: &Causes,
+) -> Result<()> {
     count(write, fields.len())?;
     for (field, value) in fields {
         write.u32(*field)?;
@@ -1077,18 +1081,12 @@ impl Inputs<'_> {
         if depth >= 32 {
             return Err(Error::Limit);
         }
-        let mut fields = BTreeMap::new();
-        for _ in 0..read.count(MAX_ITEMS, 5)? {
+        let fields = table(read, 5, |read| {
             let field = read.u32()?;
             let tag = read.byte()?;
             let value = self.input_value(read, depth, tag, label)?;
-            if fields
-                .insert(field, Datum::new(value, label.clone()))
-                .is_some()
-            {
-                return Err(Error::Encoding);
-            }
-        }
+            Ok((field, Datum::new(value, label.clone())))
+        })?;
         Ok(Value::Record(fields))
     }
 }
@@ -1159,7 +1157,7 @@ mod tests {
     fn event_records_round_trip_nested_arrays_and_reject_trailing_data() {
         let label = commonfabric_core_kernel::LabelDictionary::new().public();
         let datum = |v| Datum::new(v, label.clone());
-        let inner = BTreeMap::from([
+        let inner = PlanTable::from([
             (0, datum(Value::Date(12))),
             (1, datum(Value::Null)),
             (2, datum(Value::Time(1234))),
@@ -1172,7 +1170,7 @@ mod tests {
                 datum(Value::Set(vec![datum(Value::Opaque(Bytes(vec![0, 1])))])),
             ),
         ]);
-        let fields = BTreeMap::from([(1, datum(Value::Array(vec![datum(Value::Record(inner))])))]);
+        let fields = PlanTable::from([(1, datum(Value::Array(vec![datum(Value::Record(inner))])))]);
         let mut write = Writer::payload();
         output_record(&mut write, &fields, &Causes::new()).unwrap();
         let mut data = write.finish();
@@ -1197,7 +1195,7 @@ mod tests {
             session_values: Default::default(),
             created_at: 123.5,
             owning_row: None,
-            arguments: BTreeMap::new(),
+            arguments: PlanTable::new(),
             dependencies: vec![vec![0xdd]],
         })
         .unwrap();

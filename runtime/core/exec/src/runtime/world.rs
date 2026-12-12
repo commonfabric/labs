@@ -12,7 +12,7 @@ use super::{Datum, RowKey, RunFault};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     pub existence: TimedLabel,
-    pub fields: BTreeMap<FieldId, Datum>,
+    pub fields: PlanTable<FieldId, Datum>,
 }
 
 /// Installed repeatable sink and the labels governing each derived request.
@@ -35,37 +35,37 @@ impl EmbeddingBinding {
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
-    pub inputs: BTreeMap<InputId, (RowKey, FieldId)>,
-    pub embeddings: BTreeMap<String, EmbeddingBinding>,
+    pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
     pub partitions: BTreeMap<RowKey, Vec<u8>>,
-    pub policies: BTreeMap<PolicyId, TimedLabel>,
+    pub policies: PlanTable<PolicyId, TimedLabel>,
     pub rows: BTreeMap<RowKey, Row>,
     pub tombstones: BTreeMap<RowKey, TimedLabel>,
     /// Declared existence labels of the relations.
-    pub existence: BTreeMap<RelationId, TimedLabel>,
+    pub existence: PlanTable<RelationId, TimedLabel>,
     /// Authenticated bounds on row and tombstone existence, including rows that
     /// could be present in a different snapshot. A mixed-label relation must
     /// supply a bound here or through its membership write ceiling.
-    pub existence_ceilings: BTreeMap<RelationId, TimedLabel>,
+    pub existence_ceilings: PlanTable<RelationId, TimedLabel>,
     /// Stored occurrence order where it differs from row-identifier order.
     pub row_order: BTreeMap<RowKey, (u64, TimedLabel)>,
     /// Order positions named by authenticated query cursors.
     /// The cursor value's label covers the saved order, including upstream keys.
     pub cursors: BTreeMap<Bytes, QueryCursor>,
     /// Authenticated non-caller parameters for queries in this snapshot.
-    pub query_parameters: BTreeMap<(QueryId, ParameterId), Datum>,
-    pub field_labels: BTreeMap<(RelationId, FieldId), TimedLabel>,
-    pub context: BTreeMap<ContextValue, Datum>,
-    pub reasons: BTreeMap<ParameterId, Datum>,
-    pub destinations: BTreeMap<Destination, WritePolicy>,
-    pub integrity: BTreeMap<PolicyId, Clearance>,
+    pub query_parameters: PlanTable<(QueryId, ParameterId), Datum>,
+    pub field_labels: PlanTable<(RelationId, FieldId), TimedLabel>,
+    pub context: PlanTable<ContextValue, Datum>,
+    pub reasons: PlanTable<ParameterId, Datum>,
+    pub destinations: PlanTable<Destination, WritePolicy>,
+    pub integrity: PlanTable<PolicyId, Clearance>,
 }
 
 /// The explicit fields and complete upstream order saved at a window cursor.
 #[derive(Clone)]
 pub struct QueryCursor {
-    pub fields: BTreeMap<FieldId, Datum>,
+    pub fields: PlanTable<FieldId, Datum>,
     pub input_order: Rc<QueryOrder>,
     pub id: Id,
 }
@@ -266,7 +266,7 @@ pub struct Staged {
 
 impl RowKey {
     /// Lower bound for all keys of a relation in snapshot and overlay maps.
-    pub(super) fn start(relation: RelationId) -> Self {
+    pub(crate) fn start(relation: RelationId) -> Self {
         Self {
             relation,
             id: Id::from_bytes([0; 32]),
@@ -275,6 +275,16 @@ impl RowKey {
 }
 
 impl World {
+    /// Retains row identity order within each occurrence position.
+    pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
+        let position = |key: &RowKey| {
+            self.row_order
+                .get(key)
+                .map_or((true, 0), |(position, _)| (false, *position))
+        };
+        stable_sort_by(keys, |a, b| position(a).cmp(&position(b)));
+    }
+
     /// Resolves occurrence order with row identity as the final tie breaker.
     pub(super) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
         let mut keys: Vec<_> = self
@@ -283,11 +293,7 @@ impl World {
             .take_while(|(key, _)| key.relation == relation)
             .map(|(key, _)| key.clone())
             .collect();
-        keys.sort_by_key(|k| {
-            self.row_order
-                .get(k)
-                .map_or((true, 0), |(position, _)| (false, *position))
-        });
+        self.sort_keys(&mut keys);
         keys
     }
 }

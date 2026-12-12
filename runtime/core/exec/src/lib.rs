@@ -2,21 +2,31 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod across;
 pub mod availability;
 pub mod cfc;
 pub mod client;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod demand;
 pub mod eval;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod instances;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod kept;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod label_test;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod members;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod pattern_refs;
 pub mod render;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod rules;
 pub mod runtime;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod scalar;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod sources;
 pub mod subs;
 

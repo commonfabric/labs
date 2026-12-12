@@ -700,7 +700,7 @@ impl InstructionCheck<'_, '_, '_> {
         }
     }
 
-    fn instance_bindings(&self, bindings: &BTreeMap<InputId, ValueId>, sub: &SubPlanUse) -> Check {
+    fn instance_bindings(&self, bindings: &PlanTable<InputId, ValueId>, sub: &SubPlanUse) -> Check {
         for (&input, &value) in bindings {
             match sub.target {
                 SubPlanTarget::Reference { interface } => {

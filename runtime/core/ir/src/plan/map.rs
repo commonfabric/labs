@@ -21,17 +21,17 @@ trait Entries {
     fn swap(&mut self, a: usize, b: usize);
 }
 
-impl<K: Ord, V> Entries for &mut [(K, V)] {
+impl<T, F: Fn(&T, &T) -> Ordering> Entries for (&mut [T], F) {
     fn compare(&self, a: usize, b: usize) -> Ordering {
-        self[a].0.cmp(&self[b].0)
+        (self.1)(&self.0[a], &self.0[b])
     }
 
     fn swap(&mut self, a: usize, b: usize) {
-        self.as_mut().swap(a, b);
+        self.0.swap(a, b);
     }
 }
 
-/// Orders entries by key, retaining the original order of equal keys.
+/// Applies a stable ordering by sorting indices and permuting the slice.
 #[inline(never)]
 fn order_entries(len: usize, entries: &mut dyn Entries) {
     if (1..len).all(|i| !entries.compare(i - 1, i).is_gt()) {
@@ -54,8 +54,26 @@ fn order_entries(len: usize, entries: &mut dyn Entries) {
 }
 
 /// Sorts wire keys and decoded tables by their respective orderings.
-pub(super) fn sort_entries<K: Ord, V>(mut entries: &mut [(K, V)]) {
-    order_entries(entries.len(), &mut entries);
+pub(super) fn sort_entries<K: Ord, V>(entries: &mut [(K, V)]) {
+    order_entries(
+        entries.len(),
+        &mut (entries, |a: &(K, V), b: &(K, V)| a.0.cmp(&b.0)),
+    );
+}
+
+commonfabric_core_oplib::select_build! {
+    browser {
+        /// Shares one stable sort across plan tables and executor values.
+        pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
+            order_entries(values.len(), &mut (values, compare));
+        }
+    }
+    full {
+        /// Retains the input order of values that compare equal.
+        pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> Ordering) {
+            values.sort_by(compare);
+        }
+    }
 }
 
 /// Finds a matching key or the insertion point in a sorted table.
@@ -430,6 +448,15 @@ impl<K> IntoIterator for PlanSet<K> {
     fn into_iter(self) -> Self::IntoIter {
         self.entries.0.into_iter().map(|(key, ())| key)
     }
+}
+
+#[test]
+fn sorting_keeps_the_input_order_of_tied_scores() {
+    let mut scores: Vec<_> = (0..1024).map(|id| (id * 53 % 29, id)).collect();
+    let mut expected = scores.clone();
+    expected.sort_by_key(|&(score, _)| score);
+    sort_entries(&mut scores);
+    assert_eq!(scores, expected);
 }
 
 #[test]

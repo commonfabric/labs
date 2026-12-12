@@ -697,7 +697,7 @@ impl Schema<'_> {
     }
 
     pub fn policies_and_labels(&self) -> Check {
-        let mut template_sizes = BTreeMap::new();
+        let mut template_sizes = PlanTable::new();
         for (&id, template) in &self.plan.templates {
             template_sizes.insert(id, (template, node_count(&template.root)));
         }

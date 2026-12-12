@@ -12,6 +12,11 @@ tooling = ["dep:serde", "dep:serde_json", "commonfabric-core-exec/server"]
 name = "compiled-row-abi"
 required-features = ["tooling"]
 
+# The host fixture constructs full plans and checks server releases.
+[[example]]
+name = "browser_vectors"
+required-features = ["tooling"]
+
 [dependencies]
 commonfabric-core-exec = { path = "../exec", default-features = false }
 commonfabric-core-store = { path = "../store", default-features = false }

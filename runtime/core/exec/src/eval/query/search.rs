@@ -335,7 +335,7 @@ impl Read<'_, '_> {
                     .saturating_mul(matches.len().ilog2() as usize + 1),
             )?;
         }
-        matches.sort_by(|a, b| {
+        stable_sort_by(&mut matches, |a, b| {
             a.0.total_cmp(&b.0)
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.id.cmp(&b.2.id))

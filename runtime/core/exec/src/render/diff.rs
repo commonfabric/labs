@@ -8,7 +8,7 @@ pub(crate) struct Mounted {
     pub plan: PlanHash,
     pub template: TemplateId,
     pub row: Option<OutputRow>,
-    holes: BTreeMap<HoleId, Datum>,
+    holes: PlanTable<HoleId, Datum>,
     regions: Vec<(Option<u32>, Option<Mounted>)>,
     lists: Vec<Vec<(Id, Mounted)>>,
 }
@@ -275,7 +275,7 @@ impl Mounted {
             plan,
             template,
             row: None,
-            holes: BTreeMap::new(),
+            holes: PlanTable::new(),
             regions: Vec::new(),
             lists: Vec::new(),
         }

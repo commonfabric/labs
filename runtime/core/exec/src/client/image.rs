@@ -391,7 +391,7 @@ pub fn update_rows(
                 .row_order
                 .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
         }
-        let mut fields = BTreeMap::new();
+        let mut fields = Vec::new();
         for (id, value) in row.fields {
             let id = FieldId(id);
             let field = definition.fields.get(&id).ok_or(Refusal::InvalidInput)?;
@@ -401,20 +401,32 @@ pub fn update_rows(
                     .copied()
                     .unwrap_or(row.labels.derived),
             )?;
-            fields.insert(
+            fields.push((
                 id,
                 decode(plan, field.ty.ty, value, &field_label, references, 0)?,
-            );
+            ));
         }
+        // The populated prefix is in field order. Append absent slots and
+        // merge once, even when all of their IDs precede the populated ones.
+        let populated = fields.len();
         for (id, class) in row.field_labels {
             if !definition.fields.contains_key(&FieldId(id)) {
                 return Err(Refusal::InvalidInput);
             }
-            if let std::collections::btree_map::Entry::Vacant(entry) = fields.entry(FieldId(id)) {
-                entry.insert(Datum::new(Value::Undefined, label(class)?));
+            if fields[..populated]
+                .binary_search_by_key(&FieldId(id), |(key, _)| *key)
+                .is_err()
+            {
+                fields.push((FieldId(id), Datum::new(Value::Undefined, label(class)?)));
             }
         }
-        world.rows.insert(key, Row { existence, fields });
+        world.rows.insert(
+            key,
+            Row {
+                existence,
+                fields: fields.into_iter().collect(),
+            },
+        );
     }
     Ok(())
 }
@@ -458,7 +470,7 @@ fn bind_inputs(
         {
             // Session state starts at its declared defaults and never travels in a release.
             let key = session_key(plan, field.relation, policy.partition);
-            let mut fields = BTreeMap::new();
+            let mut fields = PlanTable::new();
             for (&column, def) in &relation.fields {
                 if let Some(c) = def.default {
                     let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
@@ -601,17 +613,19 @@ pub(super) fn decode(
                         child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
                     ))
                 })
-                .collect::<Result<BTreeMap<_, _>, Refusal>>()?;
+                .collect::<Result<Vec<_>, Refusal>>()?;
+            let populated = record.len();
             for (&id, field) in fields {
                 if !field.optional
                     && matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
+                    && record[..populated]
+                        .binary_search_by_key(&id, |(key, _)| *key)
+                        .is_err()
                 {
-                    record
-                        .entry(id)
-                        .or_insert_with(|| Datum::new(Value::Undefined, label.clone()));
+                    record.push((id, Datum::new(Value::Undefined, label.clone())));
                 }
             }
-            Value::Record(record)
+            Value::Record(record.into_iter().collect())
         }
         (TypeDef::Optional { value: inner }, value) => Value::Some(child(*inner, value)?),
         (TypeDef::Union { cases }, S::Union(tag, value)) => {

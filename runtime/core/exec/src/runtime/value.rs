@@ -31,7 +31,7 @@ pub enum Reference {
     Handle(Id),
     Pattern {
         use_id: SubPlanUseId,
-        bindings: BTreeMap<InputId, Datum>,
+        bindings: PlanTable<InputId, Datum>,
     },
 }
 
@@ -316,7 +316,7 @@ pub enum Value {
     Date(i64),
     Opaque(Bytes),
     Enum(u32),
-    Record(BTreeMap<u32, Datum>),
+    Record(PlanTable<u32, Datum>),
     Object(Vec<(Text, Datum)>),
     Union {
         tag: u32,
