@@ -10,9 +10,15 @@ use std::{
     num::NonZeroU64,
 };
 
-use crate::binding::{Result, Store, Writer};
+use rusqlite::types::ValueRef;
 
-use self::ingress::Ingress;
+use crate::{
+    binding::{Reader, Result, Store, Work, Writer},
+    log::LoggedArgument,
+    sequencer::QueuedEvent,
+};
+
+pub use self::ingress::{IngressBlock, IngressReservations};
 pub use self::rows::{complete_internal, enqueue_internal, pending_internal};
 use self::rows::{find_retry, record_committed};
 
@@ -76,6 +82,28 @@ impl AdmittedEvent {
     /// Returns the invocation site to execute.
     pub fn target(&self) -> EventTarget {
         self.target
+    }
+
+    /// Adds the handler inputs to this event's admitted identity.
+    pub fn queue(
+        self,
+        plan_hash: [u8; 32],
+        arguments: Vec<LoggedArgument>,
+        evidence: Option<Vec<u8>>,
+        admitted_at_ms: i64,
+        random_seed: [u8; 32],
+    ) -> QueuedEvent {
+        QueuedEvent {
+            ingress: self.ingress,
+            principal: self.principal.0,
+            target: self.target.encode(),
+            retry_key: self.retry_key,
+            plan_hash,
+            arguments,
+            evidence,
+            admitted_at_ms,
+            random_seed,
+        }
     }
 }
 
@@ -163,9 +191,8 @@ enum RetryState {
 /// writer lock for its lifetime and submits events and outcomes for this space.
 pub struct EventAdmission<'journal> {
     store: Store,
-    ingress: Ingress<'journal>,
-    config: AdmissionConfig,
-    retries: HashMap<RetryScope, RetryState>,
+    ingress: IngressReservations<'journal>,
+    retries: RetryCache,
 }
 
 impl<'journal> EventAdmission<'journal> {
@@ -178,12 +205,12 @@ impl<'journal> EventAdmission<'journal> {
         journal_bound: IngressId,
         journal: impl FnMut(IngressId) -> Result<()> + Send + 'journal,
     ) -> Result<Self> {
-        let ingress = Ingress::load(&mut store, config.block_size, journal_bound, journal)?;
+        let ingress =
+            IngressReservations::open(&mut store, config.block_size, journal_bound, journal)?;
         Ok(Self {
             store,
             ingress,
-            config,
-            retries: HashMap::new(),
+            retries: RetryCache::new(config),
         })
     }
 
@@ -197,26 +224,18 @@ impl<'journal> EventAdmission<'journal> {
         self.ingress.reserve_if_empty(&mut self.store)
     }
 
-    /// Releases the in-flight key after the host either declines the request
-    /// or commits its outcome through a separate sequencer connection.
+    /// Releases the in-flight key after the host declines or commits the event.
     pub fn release(&mut self, event: &AdmittedEvent) {
-        if let Some(key) = &event.retry_key {
-            let scope = RetryScope {
-                principal: event.principal,
-                target: event.target,
-                key: key.clone(),
-            };
-            if matches!(self.retries.get(&scope), Some(RetryState::InFlight(id)) if *id == event.ingress)
-            {
-                self.retries.remove(&scope);
-            }
-        }
+        self.retries.release(event);
     }
 
     /// Evicts cached lookups while preserving the identities of queued events.
     pub fn clear_completed_retries(&mut self) {
-        self.retries
-            .retain(|_, state| matches!(state, RetryState::InFlight(_)));
+        self.retries.clear_completed();
+    }
+
+    pub(crate) fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
     }
 
     /// Ends admission and returns the store to the host for parking or setup.
@@ -234,52 +253,15 @@ impl<'journal> EventAdmission<'journal> {
         client_created_at_ms: i64,
         now_ms: i64,
     ) -> Result<Admission> {
-        let age = i128::from(now_ms) - i128::from(client_created_at_ms);
-        if age > i128::from(self.config.retry_window_ms) {
-            return Ok(Admission::Refused(AdmissionRefusal::OutsideRetryWindow));
-        }
-
-        let ingress = if let Some(key) = &retry_key {
-            let scope = RetryScope {
-                principal,
-                target,
-                key: key.clone(),
-            };
-            let state = match self.retries.entry(scope) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let state = find_retry(&self.store, principal, target, key)?
-                        .map_or(RetryState::Unrecorded, |(ingress, outcome)| {
-                            RetryState::Committed { ingress, outcome }
-                        });
-                    entry.insert(state)
-                }
-            };
-            match state {
-                RetryState::InFlight(ingress) => {
-                    return Ok(Admission::InFlight { ingress: *ingress });
-                }
-                RetryState::Committed { ingress, outcome } => {
-                    return Ok(Admission::Redelivery {
-                        ingress: *ingress,
-                        outcome: outcome.clone(),
-                    });
-                }
-                RetryState::Unrecorded => {
-                    let ingress = self.ingress.allocate(&mut self.store)?;
-                    *state = RetryState::InFlight(ingress);
-                    ingress
-                }
-            }
-        } else {
-            self.ingress.allocate(&mut self.store)?
-        };
-        Ok(Admission::New(AdmittedEvent {
-            ingress,
-            principal,
-            target,
+        let decision = self.retries.admit(
+            (principal, target),
             retry_key,
-        }))
+            i128::from(now_ms) - i128::from(client_created_at_ms),
+            &mut (&mut self.store, &mut self.ingress),
+            |(store, _), scope| find_retry(store.db(), scope.principal, scope.target, &scope.key),
+            |(store, ingress)| ingress.allocate(store).map(Some),
+        )?;
+        Ok(decision.expect("writer allocates ingress on demand"))
     }
 
     /// Assigns an ingress ID before opening the transaction that enqueues it.
@@ -293,6 +275,29 @@ impl<'journal> EventAdmission<'journal> {
             principal,
             target,
         })
+    }
+
+    /// Runs a sequencing turn and evicts its retry scopes once durable.
+    pub(crate) fn commit_queued<T>(
+        &mut self,
+        events: Vec<QueuedEvent>,
+        commit: impl FnOnce(&mut Store, Vec<QueuedEvent>) -> Result<T>,
+    ) -> Result<T> {
+        let mut retries = Vec::new();
+        for event in &events {
+            if let Some(key) = &event.retry_key {
+                retries.push(RetryScope {
+                    principal: PrincipalId(event.principal),
+                    target: EventTarget::decode(ValueRef::Blob(&event.target))?,
+                    key: key.clone(),
+                });
+            }
+        }
+        let result = commit(&mut self.store, events)?;
+        for retry in retries {
+            self.retries.entries.remove(&retry);
+        }
+        Ok(result)
     }
 
     /// Writes the batch and its external outcomes in the same synced
@@ -319,7 +324,7 @@ impl<'journal> EventAdmission<'journal> {
                     target: event.target,
                     key: key.clone(),
                 };
-                self.retries.insert(
+                self.retries.entries.insert(
                     scope,
                     RetryState::Committed {
                         ingress: event.ingress,
@@ -329,5 +334,170 @@ impl<'journal> EventAdmission<'journal> {
             }
         }
         Ok(value)
+    }
+}
+
+/// Admits events from a reserved block while the space's writer sequences turns.
+/// A host uses one admission queue and supplies blocks from its space's writer.
+pub struct ReadAdmission {
+    reader: Reader,
+    ingress: IngressBlock,
+    retries: RetryCache,
+}
+
+impl ReadAdmission {
+    /// Opens a read-only retry lookup against the space that reserved the block.
+    pub fn open(store: &Store, config: AdmissionConfig, ingress: IngressBlock) -> Result<Self> {
+        Ok(Self {
+            reader: store.reader()?,
+            ingress,
+            retries: RetryCache::new(config),
+        })
+    }
+
+    /// Resolves retries before consuming a reserved ID. Returns `None` when
+    /// an unrecorded event needs a new block from the writer.
+    pub fn admit(
+        &mut self,
+        principal: PrincipalId,
+        target: EventTarget,
+        retry_key: Option<Vec<u8>>,
+        client_created_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<Option<Admission>> {
+        self.retries.admit(
+            (principal, target),
+            retry_key,
+            i128::from(now_ms) - i128::from(client_created_at_ms),
+            &mut (&self.reader, &mut self.ingress),
+            |(reader, _), scope| {
+                reader
+                    .query_metadata(|db| find_retry(db, scope.principal, scope.target, &scope.key))
+            },
+            |(_, ingress)| Ok(ingress.allocate()),
+        )
+    }
+
+    /// Reports when fresh events need another durable reservation.
+    pub fn needs_ingress(&self) -> bool {
+        self.ingress.is_empty()
+    }
+
+    /// Installs the next block after the previous one has been exhausted.
+    pub fn supply_ingress(&mut self, ingress: IngressBlock) {
+        assert!(self.needs_ingress());
+        self.ingress = ingress;
+    }
+
+    /// Releases the in-flight key after the host declines or commits the event.
+    pub fn release(&mut self, event: &AdmittedEvent) {
+        self.retries.release(event);
+    }
+
+    /// Evicts cached lookups while preserving the identities of queued events.
+    pub fn clear_completed_retries(&mut self) {
+        self.retries.clear_completed();
+    }
+
+    /// Returns work observed on the retry reader and resets its counters.
+    pub fn take_work(&self) -> Work {
+        self.reader.take_work()
+    }
+}
+
+/// Retry state shared by read-only admission and admission that owns the writer.
+struct RetryCache {
+    retry_window_ms: u64,
+    entries: HashMap<RetryScope, RetryState>,
+}
+
+impl RetryCache {
+    fn new(config: AdmissionConfig) -> Self {
+        Self {
+            retry_window_ms: config.retry_window_ms,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn admit<C>(
+        &mut self,
+        (principal, target): (PrincipalId, EventTarget),
+        retry_key: Option<Vec<u8>>,
+        age_ms: i128,
+        context: &mut C,
+        find: impl FnOnce(&mut C, &RetryScope) -> Result<Option<(IngressId, Vec<u8>)>>,
+        allocate: impl FnOnce(&mut C) -> Result<Option<IngressId>>,
+    ) -> Result<Option<Admission>> {
+        if age_ms > i128::from(self.retry_window_ms) {
+            return Ok(Some(Admission::Refused(
+                AdmissionRefusal::OutsideRetryWindow,
+            )));
+        }
+
+        let ingress = if let Some(key) = &retry_key {
+            let scope = RetryScope {
+                principal,
+                target,
+                key: key.clone(),
+            };
+            let state = match self.entries.entry(scope) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let state = find(context, entry.key())?
+                        .map_or(RetryState::Unrecorded, |(ingress, outcome)| {
+                            RetryState::Committed { ingress, outcome }
+                        });
+                    entry.insert(state)
+                }
+            };
+            match state {
+                RetryState::InFlight(ingress) => {
+                    return Ok(Some(Admission::InFlight { ingress: *ingress }));
+                }
+                RetryState::Committed { ingress, outcome } => {
+                    return Ok(Some(Admission::Redelivery {
+                        ingress: *ingress,
+                        outcome: outcome.clone(),
+                    }));
+                }
+                RetryState::Unrecorded => {
+                    let Some(ingress) = allocate(context)? else {
+                        return Ok(None);
+                    };
+                    *state = RetryState::InFlight(ingress);
+                    ingress
+                }
+            }
+        } else {
+            let Some(ingress) = allocate(context)? else {
+                return Ok(None);
+            };
+            ingress
+        };
+        Ok(Some(Admission::New(AdmittedEvent {
+            ingress,
+            principal,
+            target,
+            retry_key,
+        })))
+    }
+
+    fn release(&mut self, event: &AdmittedEvent) {
+        if let Some(key) = &event.retry_key {
+            let scope = RetryScope {
+                principal: event.principal,
+                target: event.target,
+                key: key.clone(),
+            };
+            if matches!(self.entries.get(&scope), Some(RetryState::InFlight(id)) if *id == event.ingress)
+            {
+                self.entries.remove(&scope);
+            }
+        }
+    }
+
+    fn clear_completed(&mut self) {
+        self.entries
+            .retain(|_, state| matches!(state, RetryState::InFlight(_)));
     }
 }

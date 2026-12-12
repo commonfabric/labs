@@ -8,8 +8,8 @@ use commonfabric_core_store::{
     binding::{Error, Store, Work},
     events::{
         Admission, AdmissionConfig, AdmissionRefusal, AdmittedEvent, BatchId, EventAdmission,
-        EventOutcome, EventTarget, PrincipalId, complete_internal, enqueue_internal,
-        pending_internal,
+        EventOutcome, EventTarget, IngressReservations, PrincipalId, ReadAdmission,
+        complete_internal, enqueue_internal, pending_internal,
     },
 };
 use rusqlite::{Connection, params};
@@ -100,6 +100,55 @@ fn assert_no_writes(work: Work) {
         (0, 0, 0, 0),
         "{work:?}"
     );
+}
+
+#[test]
+fn read_admission_resolves_retries_when_the_ingress_block_is_exhausted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let mut events = open(&path, 1);
+    let first = new_action(submit(&mut events, PRINCIPAL, TARGET, Some(b"first")));
+    commit(
+        &mut events,
+        1,
+        &[EventOutcome {
+            event: &first,
+            outcome: b"committed",
+        }],
+    );
+
+    let mut store = events.into_store();
+    let config = config(1);
+    let mut reservations =
+        IngressReservations::open(&mut store, config.block_size, 1, |_| Ok(())).unwrap();
+    let block = reservations.take_block(&mut store).unwrap();
+    let mut admission = ReadAdmission::open(&store, config, block).unwrap();
+    let admit = |admission: &mut ReadAdmission, key: &[u8]| {
+        admission
+            .admit(PRINCIPAL, TARGET, Some(key.to_vec()), 1000, 1000)
+            .unwrap()
+    };
+
+    let queued = new_action(admit(&mut admission, b"queued").unwrap());
+    assert_eq!(queued.ingress(), first.ingress() + 1);
+    assert!(admission.needs_ingress());
+    expect_redelivery(
+        admit(&mut admission, b"first").unwrap(),
+        first.ingress(),
+        b"committed",
+    );
+    assert!(matches!(
+        admit(&mut admission, b"queued"),
+        Some(Admission::InFlight { ingress }) if ingress == queued.ingress()
+    ));
+    assert!(admit(&mut admission, b"next").is_none());
+    assert_no_writes(admission.take_work());
+
+    admission.supply_ingress(reservations.take_block(&mut store).unwrap());
+    let next = new_action(admit(&mut admission, b"next").unwrap());
+    assert_eq!(next.ingress(), queued.ingress() + 1);
+    drop(admission);
+    store.park().unwrap();
 }
 
 #[test]
@@ -687,7 +736,7 @@ fn rolled_back_outcomes_never_become_retry_cache_hits() {
 fn malformed_bound_and_event_fields_report_the_failed_decode() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
-    let store = Store::open(&path).unwrap();
+    drop(Store::open(&path).unwrap());
     let inspect = Connection::open(&path).unwrap();
 
     for (bound, offset, check) in [
@@ -748,6 +797,7 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
             "A pending internal event must have a NULL retry key",
         ),
     ];
+    let store = Store::open(&path).unwrap();
     let mut reader = store.reader().unwrap();
     for (sql, expected) in cases {
         inspect.execute(sql, []).unwrap();

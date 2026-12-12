@@ -63,9 +63,11 @@ the space opens, evaluates decoded requests, and provides per-session
 deliveries.
 
 Admission resolves an authenticated event's retry key and assigns fresh ingress
-IDs before enqueueing. A committed retry receives its durable outcome even while
-the queue is full. An in-flight retry can wait for the original commit within
-the queue's bounds.
+IDs before enqueueing. The space worker owns the SQLite writer and reserves
+blocks of IDs durably. Admission looks up retries through a read-only connection
+and returns `busy` for fresh events while it waits for a new block. A committed
+retry receives its durable outcome even while the queue is full. An in-flight
+retry can wait for the original commit within the queue's bounds.
 
 The execution adapter supplies the sequencer arguments and fuel budget at
 admission. The worker batches events in admission order, using the sequencer

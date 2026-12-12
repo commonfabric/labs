@@ -27,7 +27,7 @@ use commonfabric_core_server::{
     session::{ActingSession, SessionId},
 };
 use commonfabric_core_store::{
-    binding::{Store, Work},
+    binding::{Error as StoreError, Store, Work},
     events::PrincipalId,
     log::{EventOutcome, LoggedArgument, read_batch},
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent},
@@ -788,6 +788,10 @@ fn assert_one_commit(work: Work, ingress_work: Work) {
 #[tokio::test]
 async fn commits_the_first_hundred_events_after_parking_in_one_transaction_and_sync() {
     let server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 0).await;
+    assert!(matches!(
+        Store::open(server.dir.path().join("space.sqlite")),
+        Err(StoreError::SpaceLocked)
+    ));
     let mut socket = server.connect(0).await;
     send(&mut socket, ClientMessage::Event(event(0))).await;
     assert!(matches!(

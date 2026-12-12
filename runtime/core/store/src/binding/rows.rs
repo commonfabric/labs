@@ -505,7 +505,7 @@ impl RawRow {
         schema: &Schema,
     ) -> Result<()> {
         for hash in self.blob_hashes(catalog, table, schema)? {
-            release(db, &hash)?;
+            release_blob(db, &hash)?;
         }
         Ok(())
     }
@@ -736,7 +736,7 @@ pub(super) fn upsert(
         params_from_iter(values),
     )?;
     for hash in old {
-        release(db, &hash)?;
+        release_blob(db, &hash)?;
     }
     Ok(())
 }
@@ -845,7 +845,8 @@ pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Resul
     Ok(())
 }
 
-fn release(db: &Database, hash: &[u8; 32]) -> Result<()> {
+/// Releases one durable blob reference and removes the blob when it is unheld.
+pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
     if db.execute("DELETE FROM blobs WHERE hash = ? AND refs = 1", [hash])? == 0
         && db.execute("UPDATE blobs SET refs = refs - 1 WHERE hash = ?", [hash])? == 0
     {

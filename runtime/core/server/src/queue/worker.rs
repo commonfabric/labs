@@ -2,7 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{Arc, mpsc::SyncSender},
@@ -10,10 +10,10 @@ use std::{
 
 use commonfabric_core_store::{
     binding::{self, Store, Work},
-    events::{AdmissionConfig, EventAdmission},
+    events::{AdmissionConfig, IngressReservations, ReadAdmission},
     labels::LabelStore,
     log::{self, RefusalReason},
-    sequencer::{BatchLimits, Sequencer},
+    sequencer::{BatchLimits, Sequencer, SequencerState},
 };
 
 use crate::{
@@ -54,7 +54,7 @@ pub enum ViewReply<T> {
 pub struct SpaceResources<'a, 'store> {
     pub sequencer: &'a mut Sequencer<'store>,
     pub labels: &'a mut LabelStore,
-    /// Work on the ingress connection since the preceding batch was taken.
+    /// Work on the read-only retry connection since the preceding batch was taken.
     pub admission_work: Work,
 }
 
@@ -132,16 +132,32 @@ pub(super) fn run<C: SpaceCore>(
     ready: SyncSender<HostResult<PathBuf>>,
 ) -> HostResult<()> {
     let startup = (|| -> HostResult<_> {
-        let disk = Disk::lock(&config.database)?;
-        let mut store = Store::open(&disk.database)?;
+        if let Some(parent) = config
+            .database
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut store = Store::open(&config.database)?;
         core.open(&mut store)?;
         let labels = LabelStore::open(&store)?;
-        let mut admission = disk.open_admission()?;
-        admission.reserve_ingress_block()?;
-        admission.store().take_work();
-        Ok((disk, store, labels, admission))
+        let sequencing = SequencerState::open(
+            &mut store,
+            BatchLimits {
+                max_events: config.limits.max_batch_events,
+                max_bytes: config.limits.batch_bytes(),
+            },
+        )?;
+        let admission_config = AdmissionConfig::default();
+        let mut ingress = open_ingress(&mut store, admission_config)?;
+        let block = ingress.take_block(&mut store)?;
+        let admission = ReadAdmission::open(&store, admission_config, block)?;
+        admission.take_work();
+        store.take_work();
+        Ok((store, labels, sequencing, ingress, admission))
     })();
-    let (disk, mut store, mut labels, admission) = match startup {
+    let (mut store, mut labels, mut sequencing, mut ingress, admission) = match startup {
         Ok(values) => values,
         Err(error) => {
             ready
@@ -150,41 +166,32 @@ pub(super) fn run<C: SpaceCore>(
             return Err("Space startup failed".into());
         }
     };
-    let mut sequencer = match Sequencer::open(
-        &mut store,
-        BatchLimits {
-            max_events: config.limits.max_batch_events,
-            max_bytes: config.limits.batch_bytes(),
-        },
-    ) {
-        Ok(sequencer) => sequencer,
-        Err(error) => {
-            ready
-                .send(Err(error.into()))
-                .map_err(|_| "Startup receiver closed")?;
-            return Err("Sequencer startup failed".into());
-        }
-    };
+    let last_time = Sequencer::resume(&mut store, &mut sequencing).coarse_time_ms();
     queue.state.lock().expect("queue lock").admission = Some(AdmissionState {
         events: admission,
         prepare: core.event_preparer(),
         redeliver: C::redeliver,
-        last_time: sequencer.coarse_time_ms(),
+        last_time,
         lookups: 0,
     });
-    ready
-        .send(Ok(disk.database.clone()))
-        .map_err(|_| "Startup receiver closed")?;
 
-    let mut worker = Worker {
-        core,
-        sequencer: &mut sequencer,
-        labels: &mut labels,
-        subscribed: HashMap::new(),
-    };
-    let result = worker.serve(queue);
-    worker.release_all();
-    drop(worker);
+    let result = ready
+        .send(Ok(store.path().to_owned()))
+        .map_err(|_| "Startup receiver closed".into())
+        .and_then(|()| {
+            serve(
+                queue,
+                &mut core,
+                &mut store,
+                &mut labels,
+                &mut sequencing,
+                &mut ingress,
+            )
+        });
+    queue.stop();
+    drop(core);
+    drop(labels);
+    drop(ingress);
     let admission = queue.state.lock().expect("queue lock").admission.take();
     drop(admission);
     let park = store.park();
@@ -194,29 +201,69 @@ pub(super) fn run<C: SpaceCore>(
     result.and(park.map_err(Into::into))
 }
 
+fn serve<C: SpaceCore>(
+    queue: &Queue,
+    core: &mut C,
+    store: &mut Store,
+    labels: &mut LabelStore,
+    sequencing: &mut SequencerState,
+    ingress: &mut IngressReservations<'_>,
+) -> HostResult<()> {
+    let mut subscribed = HashMap::new();
+    let result = (|| -> HostResult<()> {
+        loop {
+            let (turn, reserve) = queue.next();
+            if reserve {
+                let block = ingress.take_block(store)?;
+                queue
+                    .state
+                    .lock()
+                    .expect("queue lock")
+                    .admission
+                    .as_mut()
+                    .expect("active admission")
+                    .events
+                    .supply_ingress(block);
+            }
+
+            let mut sequencer = Sequencer::resume(store, sequencing);
+            let mut worker = Worker {
+                core,
+                sequencer: &mut sequencer,
+                labels,
+                subscribed: &mut subscribed,
+            };
+            match turn {
+                Turn::Stop => return Ok(()),
+                Turn::ReserveIngress => {}
+                Turn::Closed(closed) => {
+                    for session in closed {
+                        worker.release(session.acting.id);
+                    }
+                }
+                Turn::Events(requests, work) => worker.events(queue, requests, work)?,
+                Turn::View(request) => worker.view(queue, request)?,
+            }
+        }
+    })();
+    Worker {
+        core,
+        sequencer: &mut Sequencer::resume(store, sequencing),
+        labels,
+        subscribed: &mut subscribed,
+    }
+    .release_all();
+    result
+}
+
 struct Worker<'a, 'store, C> {
-    core: C,
+    core: &'a mut C,
     sequencer: &'a mut Sequencer<'store>,
     labels: &'a mut LabelStore,
-    subscribed: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
+    subscribed: &'a mut HashMap<SessionId, (ActingSession, HashSet<u32>)>,
 }
 
 impl<C: SpaceCore> Worker<'_, '_, C> {
-    fn serve(&mut self, queue: &Queue) -> HostResult<()> {
-        loop {
-            match queue.next() {
-                Turn::Stop => return Ok(()),
-                Turn::Closed(closed) => {
-                    for session in closed {
-                        self.release(session.acting.id);
-                    }
-                }
-                Turn::Events(requests, work) => self.events(queue, requests, work)?,
-                Turn::View(request) => self.view(queue, request)?,
-            }
-        }
-    }
-
     fn view(&mut self, queue: &Queue, request: Request<ClientMessage>) -> HostResult<()> {
         let session = request.session;
         if session.closed.is_cancelled() {
@@ -446,62 +493,31 @@ fn refusal(sub_id: u32, request_id: u32, reason: Refusal) -> ServerMessage {
     })
 }
 
-struct Disk {
-    database: PathBuf,
-    journal: PathBuf,
-    _writer: File,
-}
-
-impl Disk {
-    fn lock(path: &Path) -> HostResult<Self> {
-        let database = if path.try_exists()? {
-            path.canonicalize()?
-        } else {
-            let name = path.file_name().ok_or("Missing space database filename")?;
-            let parent = path
-                .parent()
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            fs::create_dir_all(parent)?;
-            parent.canonicalize()?.join(name)
-        };
-        let writer = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(sidecar(&database, ".writer-lock"))?;
-        writer.try_lock()?;
-        Ok(Self {
-            journal: sidecar(&database, ".ingress"),
-            database,
-            _writer: writer,
-        })
-    }
-
-    fn open_admission(&self) -> HostResult<EventAdmission<'static>> {
-        let bound = match fs::read(&self.journal) {
-            Ok(bytes) => {
-                u64::from_le_bytes(bytes.try_into().map_err(|_| "Invalid ingress journal")?)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-        let journal = self.journal.clone();
-        let parent = journal.parent().expect("absolute journal path").to_owned();
-        Ok(EventAdmission::open(
-            Store::open(&self.database)?,
-            AdmissionConfig::default(),
-            bound,
-            move |bound| -> binding::Result<()> {
-                let mut next = tempfile::NamedTempFile::new_in(&parent)?;
-                next.write_all(&bound.to_le_bytes())?;
-                next.as_file().sync_all()?;
-                next.persist(&journal).map_err(|error| error.error)?;
-                File::open(&parent)?.sync_all()?;
-                Ok(())
-            },
-        )?)
-    }
+/// Opens the restore journal while the store holds its space's writer lock.
+fn open_ingress(
+    store: &mut Store,
+    config: AdmissionConfig,
+) -> HostResult<IngressReservations<'static>> {
+    let journal = sidecar(store.path(), ".ingress");
+    let bound = match fs::read(&journal) {
+        Ok(bytes) => u64::from_le_bytes(bytes.try_into().map_err(|_| "Invalid ingress journal")?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    let parent = journal.parent().expect("absolute journal path").to_owned();
+    Ok(IngressReservations::open(
+        store,
+        config.block_size,
+        bound,
+        move |bound| -> binding::Result<()> {
+            let mut next = tempfile::NamedTempFile::new_in(&parent)?;
+            next.write_all(&bound.to_le_bytes())?;
+            next.as_file().sync_all()?;
+            next.persist(&journal).map_err(|error| error.error)?;
+            File::open(&parent)?.sync_all()?;
+            Ok(())
+        },
+    )?)
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {

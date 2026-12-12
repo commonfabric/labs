@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub use codec::CodecError;
-pub use history::{RebuiltState, read_batch, rebuild_at_batch};
+pub use history::{RebuiltState, history_floor, read_batch, rebuild_at_batch, trim_batch_log};
 
 /// The identity and positions assigned to a committed batch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -25,7 +25,7 @@ pub struct Header {
     pub batch: u64,
     pub generation: u64,
     pub space_position: u64,
-    /// Positions reached by the partitions this batch touched, including zero.
+    /// Positions of all partitions, including zero. Older records hold only touched partitions.
     pub partition_positions: BTreeMap<u32, u64>,
     pub coarse_time_ms: i64,
 }

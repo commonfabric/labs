@@ -2,9 +2,22 @@
 
 #![forbid(unsafe_code)]
 
-use std::{cell::Cell, path::Path, time::Duration};
+use std::{
+    cell::Cell,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use rusqlite::{Connection, OpenFlags, Params, Row, StatementStatus, types::ValueRef};
+use rusqlite::{
+    Connection, OpenFlags, Params, Row, Statement, StatementStatus,
+    config::DbConfig,
+    hooks::{AuthAction, AuthContext, Authorization},
+    types::ValueRef,
+};
 
 use super::{Result, probe};
 
@@ -16,8 +29,10 @@ pub struct Work {
     pub rows_read: u64,
     /// SQLite pager cache misses, including reads from the WAL.
     pub pages_read: u64,
-    /// Successful bytes read through the VFS's `xRead`.
+    /// Successful bytes read through the VFS or by WAL validation.
     pub bytes_read: u64,
+    /// The portion of `bytes_read` read by the open-time WAL validator.
+    pub wal_validation_bytes: u64,
     /// Physical table changes reported by SQLite, including rolled back work.
     pub rows_written: u64,
     /// Successful bytes passed through the VFS's `xWrite`.
@@ -39,7 +54,11 @@ pub struct Work {
 pub(crate) struct Database {
     pub(super) db: Connection,
     work: Cell<Work>,
+    authorizing_read: Arc<AtomicBool>,
 }
+
+/// Query access to the store connection, with writes denied by SQLite.
+pub(crate) struct ReadOnlyDb<'a>(&'a Database);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct DatabaseIdentity {
@@ -50,6 +69,7 @@ pub(crate) struct DatabaseIdentity {
 impl Database {
     pub(super) fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
         probe::register()?;
+        let before = probe::io_counts()[0];
         let db = Connection::open_with_flags_and_vfs(path, flags, probe::VFS)?;
         db.busy_timeout(Duration::from_secs(2))?;
         db.pragma_update(None, "synchronous", "FULL")?;
@@ -60,15 +80,65 @@ impl Database {
             db.pragma_update(None, "fullfsync", true)?;
             db.pragma_update(None, "checkpoint_fullfsync", true)?;
         }
-        probe::take_page_reads(&db)?;
+        let pages_read = probe::take_page_reads(&db)?;
+        let bytes_read = probe::io_counts()[0].wrapping_sub(before);
+        let authorizing_read = Arc::new(AtomicBool::new(false));
+        let read_only = authorizing_read.clone();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            if read_only.load(Ordering::Relaxed) {
+                match context.action {
+                    AuthAction::Read { .. } | AuthAction::Select | AuthAction::Recursive => {}
+                    AuthAction::Function { function_name }
+                        if !function_name.eq_ignore_ascii_case("load_extension") => {}
+                    _ => return Authorization::Deny,
+                }
+            }
+            Authorization::Allow
+        }));
         Ok(Self {
             db,
-            work: Cell::default(),
+            work: Cell::new(Work {
+                pages_read,
+                bytes_read,
+                ..Work::default()
+            }),
+            authorizing_read,
         })
+    }
+
+    pub(super) fn keep_wal_on_close(&self) -> Result<()> {
+        self.db
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        Ok(())
     }
 
     pub(super) fn take_work(&self) -> Work {
         self.work.take()
+    }
+
+    pub(super) fn record_wal_validation(&self, bytes: u64) {
+        self.update(|work| {
+            work.bytes_read += bytes;
+            work.wal_validation_bytes += bytes;
+        });
+    }
+
+    pub(super) fn include_checkpoint_work(&self, checkpoint: Work) {
+        self.update(|work| {
+            work.rows_read += checkpoint.rows_read;
+            work.pages_read += checkpoint.pages_read;
+            work.bytes_read += checkpoint.bytes_read;
+            work.rows_written += checkpoint.rows_written;
+            work.bytes_written += checkpoint.bytes_written;
+            work.syncs += checkpoint.syncs;
+            work.full_syncs += checkpoint.full_syncs;
+            work.read_steps += checkpoint.read_steps;
+            work.read_sorts += checkpoint.read_sorts;
+        });
+    }
+
+    pub(crate) fn read_only(&self) -> ReadOnlyDb<'_> {
+        ReadOnlyDb(self)
     }
 
     pub(super) fn record_decode(&self) {
@@ -148,33 +218,134 @@ impl Database {
         &self,
         sql: &str,
         params: impl Params,
-        mut visit: impl FnMut(&Row<'_>) -> Result<bool>,
+        visit: impl FnMut(&Row<'_>) -> Result<bool>,
     ) -> Result<()> {
         self.run(|db| {
             let mut statement = db.prepare_cached(sql)?;
-            statement.reset_status(StatementStatus::VmStep);
-            statement.reset_status(StatementStatus::Sort);
-            let result = (|| {
-                let mut rows = statement.query(params)?;
-                while let Some(row) = rows.next()? {
-                    self.update(|work| work.rows_read += 1);
-                    if !visit(row)? {
-                        break;
-                    }
-                }
-                Ok(())
-            })();
-            self.update(|work| {
-                work.read_steps += statement.get_status(StatementStatus::VmStep) as u32 as u64;
-                work.read_sorts += statement.get_status(StatementStatus::Sort) as u32 as u64;
-            });
-            result
+            self.visit_rows(&mut statement, params, visit)
         })
+    }
+
+    fn visit_rows(
+        &self,
+        statement: &mut Statement<'_>,
+        params: impl Params,
+        mut visit: impl FnMut(&Row<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        statement.reset_status(StatementStatus::VmStep);
+        statement.reset_status(StatementStatus::Sort);
+        let result = (|| {
+            let mut rows = statement.query(params)?;
+            while let Some(row) = rows.next()? {
+                self.update(|work| work.rows_read += 1);
+                if !visit(row)? {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        self.update(|work| {
+            work.read_steps += statement.get_status(StatementStatus::VmStep) as u32 as u64;
+            work.read_sorts += statement.get_status(StatementStatus::Sort) as u32 as u64;
+        });
+        result
     }
 
     fn update(&self, update: impl FnOnce(&mut Work)) {
         let mut work = self.work.get();
         update(&mut work);
         self.work.set(work);
+    }
+}
+
+impl ReadOnlyDb<'_> {
+    pub(crate) fn identity(&self) -> Result<DatabaseIdentity> {
+        self.0.identity()
+    }
+
+    pub(crate) fn query<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        mut read: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let mut values = Vec::new();
+        self.scan(sql, params, |row| {
+            values.push(read(row)?);
+            Ok(true)
+        })?;
+        Ok(values)
+    }
+
+    pub(crate) fn scan(
+        &self,
+        sql: &str,
+        params: impl Params,
+        visit: impl FnMut(&Row<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        struct Restore<'a>(&'a AtomicBool, bool);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, Ordering::Relaxed);
+            }
+        }
+
+        let flag = &self.0.authorizing_read;
+        let _restore = Restore(flag, flag.swap(true, Ordering::Relaxed));
+        self.0.run(|db| {
+            // Prepare under the authorizer even if the writer cached this SQL.
+            let mut statement = db.prepare(sql)?;
+            self.0.visit_rows(&mut statement, params, visit)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::binding::{Error, Store};
+
+    #[test]
+    fn store_queries_cannot_execute_writes_or_change_connection_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path().join("space.sqlite")).unwrap();
+        let insert = "INSERT INTO meta VALUES ('test', x'01') RETURNING k";
+        for sql in [
+            insert,
+            "PRAGMA writable_schema = ON",
+            "BEGIN",
+            "ATTACH ':memory:' AS other",
+        ] {
+            assert!(
+                matches!(
+                    store.db().query(sql, [], |_| Ok(())),
+                Err(Error::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                        if error.code == rusqlite::ErrorCode::AuthorizationForStatementDenied
+                ),
+                "{sql}"
+            );
+        }
+        let select = "SELECT k FROM meta WHERE k = 'test'";
+        assert!(
+            store
+                .db()
+                .query(select, [], |row| row.get::<_, String>(0))
+                .unwrap()
+                .is_empty()
+        );
+        store
+            .write(|writer| {
+                writer.write_op(|db| {
+                    db.query(insert, [], |row| row.get::<_, String>(0))
+                        .map(drop)
+                })
+            })
+            .unwrap();
+        assert_eq!(
+            store
+                .db()
+                .query(select, [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            ["test"]
+        );
     }
 }

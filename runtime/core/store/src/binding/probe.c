@@ -30,6 +30,7 @@ static int (*open_directory)(const char *, int *);
 typedef struct {
     sqlite3_file file;
     const sqlite3_io_methods *methods;
+    int is_wal;
     int wal_frame_size;
     sqlite3_int64 wal_limit_bytes;
     sqlite3_int64 wal_first_frame;
@@ -134,7 +135,19 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
         observed->wal_limit_hit = 1;
         return SQLITE_FULL;
     }
-    int result = observed->methods->xWrite(underlying(file), buffer, size, offset);
+    sqlite3_file *inner = underlying(file);
+    if (observed->is_wal && offset == 0 && size == WAL_HEADER_SIZE) {
+        // A new header starts a cycle after SQLite has checkpointed the old
+        // one. Remove its frames before any offset can be partly overwritten.
+        sqlite3_int64 length = 0;
+        int rc = observed->methods->xFileSize(inner, &length);
+        if (rc != SQLITE_OK) return rc;
+        if (length != 0) {
+            rc = observed->methods->xTruncate(inner, 0);
+            if (rc != SQLITE_OK) return rc;
+        }
+    }
+    int result = observed->methods->xWrite(inner, buffer, size, offset);
     if (result == SQLITE_OK) {
         bytes_written += (uint64_t)size;
 #ifdef __APPLE__
@@ -251,6 +264,7 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
     int result = original_vfs->xOpen(original_vfs, path, inner, flags, actual);
     if (inner->pMethods != NULL) {
         ((ObservedFile *)file)->methods = inner->pMethods;
+        ((ObservedFile *)file)->is_wal = (flags & SQLITE_OPEN_WAL) != 0;
         file->pMethods = inner->pMethods->iVersion >= 2 ? &methods_v2 : &methods_v1;
 #ifdef __APPLE__
         // SQLite keeps a named xOpen filename alive until xClose.

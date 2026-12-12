@@ -82,7 +82,9 @@ impl PreparedBatch {
         plane: PlaneApplication<'_>,
     ) -> Result<BatchReport> {
         let batch = sql_position(self.positions.batch)?;
-        let partition_positions = self.write_partitions(writer)?;
+        self.write_partitions(writer)?;
+        let mut partition_positions = self.positions.partition_positions.clone();
+        partition_positions.insert(0, self.positions.space_position);
         let mut report = BatchReport {
             events_processed: self.events.len(),
             handler_row_writes: self.handler_row_writes,
@@ -121,7 +123,7 @@ impl PreparedBatch {
             }
             events.push(event);
         }
-        write_firings(writer, &self.rule_firings)?;
+        write_firings(writer, batch, &self.rule_firings)?;
         write_outbox(writer, batch, &self.outbox)?;
 
         match plane {
@@ -146,6 +148,7 @@ impl PreparedBatch {
         let bytes = record.encode()?;
         writer.write_op(|db| {
             db.execute("INSERT INTO batch_log VALUES (?, ?)", params![batch, bytes])?;
+            set_meta(db, "complete_log_positions", self.positions.batch)?;
             set_meta(db, "batch", self.positions.batch)?;
             set_meta(db, "generation", self.positions.generation)?;
             set_meta(db, "space_position", self.positions.space_position)?;
@@ -164,12 +167,10 @@ impl PreparedBatch {
         Ok(report)
     }
 
-    fn write_partitions(&self, writer: &Writer<'_>) -> Result<BTreeMap<u32, u64>> {
+    fn write_partitions(&self, writer: &Writer<'_>) -> Result<()> {
         writer.write_op(|db| {
-            let mut touched = BTreeMap::new();
             for (&partition, principal) in &self.rows.touched {
                 if partition == 0 {
-                    touched.insert(0, self.positions.space_position);
                     continue;
                 }
                 let position = self.positions.partition_positions[&partition];
@@ -199,9 +200,8 @@ impl PreparedBatch {
                         "Partition position or principal changed outside the batch",
                     ));
                 }
-                touched.insert(partition, position);
             }
-            Ok(touched)
+            Ok(())
         })
     }
 }
@@ -291,7 +291,7 @@ pub(super) fn load_schema(db: &Database, relation: RelationKey) -> Result<Schema
     rmp_serde::from_slice(&bytes).map_err(|_| Error::Format("Invalid catalog bytes"))
 }
 
-fn read_positions(db: &Database) -> Result<(SpacePositions, i64)> {
+pub(super) fn read_positions(db: &Database) -> Result<(SpacePositions, i64)> {
     let positions = SpacePositions {
         generation: meta(db, "generation")?,
         batch: head_batch(db)?,
@@ -310,21 +310,21 @@ fn read_positions(db: &Database) -> Result<(SpacePositions, i64)> {
         ));
     }
     let coarse_time_ms = if positions.batch > 0 {
-        let header = read_batch_header(db, positions.batch)?
-            .ok_or(Error::Format("Missing head batch record"))?;
+        let mut header = read_batch_header(db, positions.batch)?;
+        let complete_head = meta(db, "complete_log_positions")?;
+        let logged_space = header.partition_positions.remove(&0);
+        let matches = if complete_head == positions.batch {
+            logged_space == Some(positions.space_position)
+                && header.partition_positions == positions.partition_positions
+        } else {
+            logged_space.is_none_or(|position| position == positions.space_position)
+                && complete_head < positions.batch
+                && check_legacy_head(db, &positions, header.partition_positions)?
+        };
         // A restore may raise the generation before it writes another batch.
         if header.generation > positions.generation
             || header.space_position != positions.space_position
-            || header
-                .partition_positions
-                .iter()
-                .any(|(&partition, &position)| {
-                    if partition == 0 {
-                        positions.space_position != position
-                    } else {
-                        positions.partition_positions.get(&partition) != Some(&position)
-                    }
-                })
+            || !matches
         {
             return Err(Error::Format(
                 "Head batch record disagrees with durable positions",
@@ -335,6 +335,64 @@ fn read_positions(db: &Database) -> Result<(SpacePositions, i64)> {
         0
     };
     Ok((positions, coarse_time_ms))
+}
+
+/// Recovers the last logged position of every partition from sparse headers.
+/// Saves the verified result alongside its head batch for subsequent wakes.
+fn check_legacy_head(
+    db: &Database,
+    positions: &SpacePositions,
+    head_partitions: BTreeMap<u32, u64>,
+) -> Result<bool> {
+    type LegacyHead = (u64, BTreeMap<u32, u64>);
+    let mut saved = db.query(
+        "SELECT v FROM meta WHERE k = 'legacy_head_positions'",
+        [],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let saved: Option<LegacyHead> = saved
+        .pop()
+        .map(|bytes| {
+            rmp_serde::from_slice(&bytes)
+                .map_err(|_| Error::Format("Invalid legacy head positions"))
+        })
+        .transpose()?;
+    let (recovered, needs_save) = match saved {
+        Some((batch, recovered)) if batch == positions.batch => (recovered, false),
+        _ => {
+            let mut recovered = head_partitions.clone();
+            for batch in (1..positions.batch).rev() {
+                for (part, position) in read_batch_header(db, batch)?.partition_positions {
+                    if part != 0 {
+                        recovered.entry(part).or_insert(position);
+                    }
+                }
+            }
+            (recovered, true)
+        }
+    };
+    // A partition allocated at zero has no log record until its first write.
+    let advanced = positions
+        .partition_positions
+        .iter()
+        .filter(|(_, position)| **position != 0);
+    if recovered.iter().ne(advanced)
+        || head_partitions
+            .iter()
+            .any(|(part, position)| recovered.get(part) != Some(position))
+    {
+        return Ok(false);
+    }
+    if needs_save {
+        let bytes = rmp_serde::to_vec(&(positions.batch, recovered))
+            .map_err(|_| Error::Format("Cannot encode legacy head positions"))?;
+        db.execute(
+            "INSERT INTO meta VALUES ('legacy_head_positions', ?)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            [bytes],
+        )?;
+    }
+    Ok(true)
 }
 
 fn set_meta(db: &Database, key: &str, value: u64) -> Result<()> {
@@ -383,12 +441,17 @@ fn write_event(
     })
 }
 
-fn write_firings(writer: &Writer<'_>, firings: &[RuleFiring]) -> Result<()> {
+fn write_firings(writer: &Writer<'_>, batch: i64, firings: &[RuleFiring]) -> Result<()> {
     writer.write_op(|db| {
         for firing in firings {
             db.execute(
-                "INSERT INTO events (ingress, principal, target) VALUES (?, ?, ?)",
-                params![sql_ingress(firing.ingress), firing.principal, firing.target],
+                "INSERT INTO events (ingress, principal, target, batch) VALUES (?, ?, ?, ?)",
+                params![
+                    sql_ingress(firing.ingress),
+                    firing.principal,
+                    firing.target,
+                    batch
+                ],
             )?;
         }
         Ok(())

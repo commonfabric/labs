@@ -2,7 +2,7 @@
 
 use rusqlite::{Row, params, types::ValueRef};
 
-use crate::binding::{Error, Result, Snapshot, Store, Writer};
+use crate::binding::{Error, ReadOnlyDb, Result, Snapshot, Writer};
 
 use super::{
     AdmittedEvent, BatchId, EventTarget, IngressId, InternalEvent, PendingInternal, PrincipalId,
@@ -13,13 +13,13 @@ const RETRY_LOOKUP: &str = "SELECT ingress, batch, outcome FROM events INDEXED B
 
 /// Looks up one exact retry scope using the partial unique index.
 pub(super) fn find_retry(
-    store: &Store,
+    db: ReadOnlyDb<'_>,
     principal: PrincipalId,
     target: EventTarget,
     retry_key: &[u8],
 ) -> Result<Option<(IngressId, Vec<u8>)>> {
     let mut recorded = None;
-    store.db().scan(
+    db.scan(
         RETRY_LOOKUP,
         params![principal.0, target.encode(), retry_key],
         |row| {
@@ -162,7 +162,7 @@ impl EventTarget {
     }
 
     /// Recovers an invocation site from either canonical target length.
-    fn decode(value: ValueRef<'_>) -> Result<Self> {
+    pub(super) fn decode(value: ValueRef<'_>) -> Result<Self> {
         let ValueRef::Blob(bytes) = value else {
             return Err(Error::BlobDecode {
                 offset: 0,

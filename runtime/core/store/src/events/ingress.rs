@@ -8,7 +8,8 @@ use crate::binding::{Error, Result, Store};
 
 use super::IngressId;
 
-pub(super) struct Ingress<'a> {
+/// Reserves blocks against a single space's durable database and journal.
+pub struct IngressReservations<'a> {
     cursor: IngressId,
     bound: IngressId,
     block_size: NonZeroU64,
@@ -16,9 +17,29 @@ pub(super) struct Ingress<'a> {
     indeterminate: bool,
 }
 
-impl<'a> Ingress<'a> {
+/// Ingress identifiers reserved durably for one admission queue.
+pub struct IngressBlock {
+    cursor: IngressId,
+    bound: IngressId,
+}
+
+impl IngressBlock {
+    pub(super) fn is_empty(&self) -> bool {
+        self.cursor == self.bound
+    }
+
+    pub(super) fn allocate(&mut self) -> Option<IngressId> {
+        if self.is_empty() {
+            return None;
+        }
+        self.cursor += 1;
+        Some(self.cursor)
+    }
+}
+
+impl<'a> IngressReservations<'a> {
     /// Reconciles the file with the journal before opening admission.
-    pub(super) fn load(
+    pub fn open(
         store: &mut Store,
         block_size: NonZeroU64,
         journal_bound: IngressId,
@@ -42,9 +63,13 @@ impl<'a> Ingress<'a> {
                 Ok(false)
             })?;
         if journal_bound > bound {
+            #[cfg(all(test, unix))]
+            crate::park::fault::wake("restore database reconciliation")?;
             persist_bound(store, journal_bound)?;
             bound = journal_bound;
         } else if bound > journal_bound {
+            #[cfg(all(test, unix))]
+            crate::park::fault::wake("restore journal reconciliation")?;
             append_to_journal(bound)?;
         }
         Ok(Self {
@@ -53,6 +78,17 @@ impl<'a> Ingress<'a> {
             block_size,
             append_to_journal: Box::new(append_to_journal),
             indeterminate: false,
+        })
+    }
+
+    /// Transfers the remaining identifiers after syncing any new bound. The
+    /// same writer must be used for every reservation.
+    pub fn take_block(&mut self, store: &mut Store) -> Result<IngressBlock> {
+        self.reserve_if_empty(store)?;
+        let cursor = std::mem::replace(&mut self.cursor, self.bound);
+        Ok(IngressBlock {
+            cursor,
+            bound: self.bound,
         })
     }
 
@@ -86,10 +122,15 @@ impl<'a> Ingress<'a> {
             return Err(error);
         }
 
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("after reservation sync");
+
         // Burn the block unless the journal confirms its bound is durable.
         self.bound = bound;
         self.cursor = bound;
         (self.append_to_journal)(bound)?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("after journal sync");
         self.cursor = previous;
         Ok(())
     }
@@ -98,6 +139,8 @@ impl<'a> Ingress<'a> {
 /// Writes the reservation with the binding's durable commit protocol.
 fn persist_bound(store: &mut Store, bound: IngressId) -> Result<()> {
     store.write(|writer| {
+        #[cfg(all(test, unix))]
+        crate::park::fault::reservation();
         writer.write_op(|db| {
             db.execute(
                 "INSERT INTO meta (k, v) VALUES ('ingress_bound', ?1)

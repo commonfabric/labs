@@ -224,6 +224,7 @@ enum Turn {
     Events(Vec<(Arc<Session>, AdmittedRequest)>, Work),
     View(Request<ClientMessage>),
     Closed(Vec<Arc<Session>>),
+    ReserveIngress,
     Stop,
 }
 
@@ -351,8 +352,14 @@ impl Queue {
         };
         let admission = state.admission.as_mut().expect("active admission");
         let (decision, admitted_at_ms) = admission.admit(session.acting, &event, target)?;
+        if admission.events.needs_ingress() {
+            self.wake.notify_one();
+        }
         match decision {
-            Admission::Redelivery { outcome, .. } => {
+            None => Ok(Some(Outcome::Busy {
+                retry_after_ms: self.limits.retry_after_ms,
+            })),
+            Some(Admission::Redelivery { outcome, .. }) => {
                 session.clear_busy(&event.client_event_id);
                 Ok(Some((admission.redeliver)(
                     session.acting,
@@ -360,7 +367,7 @@ impl Queue {
                     &outcome,
                 )?))
             }
-            Admission::InFlight { ingress } => {
+            Some(Admission::InFlight { ingress }) => {
                 if self.full(state, wire_size) {
                     return Ok(Some(Outcome::Busy {
                         retry_after_ms: self.limits.retry_after_ms,
@@ -376,8 +383,8 @@ impl Queue {
                 state.queued_bytes += wire_size;
                 Ok(None)
             }
-            Admission::Refused(_) => Ok(Some(refused())),
-            Admission::New(entry) => {
+            Some(Admission::Refused(_)) => Ok(Some(refused())),
+            Some(Admission::New(entry)) => {
                 let Some(input) = (admission.prepare)(session.acting, &event) else {
                     admission.events.release(&entry);
                     return Ok(Some(refused()));
@@ -469,24 +476,34 @@ impl Queue {
         true
     }
 
-    fn next(&self) -> Turn {
+    fn next(&self) -> (Turn, bool) {
         let mut state = self.state.lock().expect("queue lock");
         loop {
-            if !state.closed.is_empty() {
-                return Turn::Closed(std::mem::take(&mut state.closed));
-            }
-            match state.pending.front() {
-                Some(Pending::Event(_)) => return self.next_batch(&mut state),
+            let reserve = !state.stopping
+                && state
+                    .admission
+                    .as_ref()
+                    .expect("active admission")
+                    .events
+                    .needs_ingress();
+            let turn = match state.pending.front() {
+                _ if !state.closed.is_empty() => Turn::Closed(std::mem::take(&mut state.closed)),
+                Some(Pending::Event(_)) => self.next_batch(&mut state),
                 Some(Pending::View(_)) => {
                     let Some(Pending::View(request)) = state.pending.pop_front() else {
                         unreachable!()
                     };
                     state.queued_bytes -= request.size;
-                    return Turn::View(request);
+                    Turn::View(request)
                 }
-                None if state.stopping => return Turn::Stop,
-                None => state = self.wake.wait(state).expect("queue lock"),
-            }
+                None if state.stopping => Turn::Stop,
+                None if reserve => Turn::ReserveIngress,
+                None => {
+                    state = self.wake.wait(state).expect("queue lock");
+                    continue;
+                }
+            };
+            return (turn, reserve);
         }
     }
 
@@ -516,7 +533,6 @@ impl Queue {
             .as_ref()
             .expect("active admission")
             .events
-            .store()
             .take_work();
         Turn::Events(requests, work)
     }

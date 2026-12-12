@@ -6,7 +6,7 @@ use std::{
 };
 
 use commonfabric_core_store::{
-    events::{Admission, AdmittedEvent, EventAdmission, EventTarget, IngressId},
+    events::{Admission, AdmittedEvent, EventTarget, IngressId, ReadAdmission},
     log::LoggedArgument,
     sequencer::QueuedEvent,
 };
@@ -101,7 +101,7 @@ impl AdmittedRequest {
 pub(super) type Redeliver = fn(ActingSession, &EventMessage, &[u8]) -> HostResult<Outcome>;
 
 pub(super) struct AdmissionState {
-    pub events: EventAdmission<'static>,
+    pub events: ReadAdmission,
     pub prepare: EventPreparer,
     pub redeliver: Redeliver,
     pub last_time: i64,
@@ -114,7 +114,7 @@ impl AdmissionState {
         session: ActingSession,
         event: &EventMessage,
         target: EventTarget,
-    ) -> HostResult<(Admission, i64)> {
+    ) -> HostResult<(Option<Admission>, i64)> {
         let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let now = i64::try_from(elapsed.as_secs())?.saturating_mul(1_000);
         let now = now.max(self.last_time);

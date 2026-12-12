@@ -1020,8 +1020,8 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
 
     drop(store);
     let store = Store::open(&path).unwrap();
-    let mut replay = installed(&replay_path);
-    let mut replay = Sequencer::open(&mut replay, BatchLimits::default()).unwrap();
+    let mut replay_store = installed(&replay_path);
+    let mut replay = Sequencer::open(&mut replay_store, BatchLimits::default()).unwrap();
     let replay_plane_calls = Cell::new(0);
     for batch in 1..=2 {
         let logged = record(&store, 0, batch);
@@ -1102,6 +1102,7 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     assert_eq!(replay_plane_calls.get(), 1);
     assert_eq!(rows(&store), rows(replay.store()));
 
+    drop(replay_store);
     let replay_source = Store::open(&replay_path).unwrap();
     let mut chained_store = installed(&dir.path().join("chained replay"));
     let mut chained = Sequencer::open(&mut chained_store, BatchLimits::default()).unwrap();
@@ -1251,7 +1252,7 @@ fn writer_epoch_is_checked_again_inside_the_write_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("epoch");
     let mut first = installed(&path);
-    let mut second = Store::open(&path).unwrap();
+    let second = Connection::open(&path).unwrap();
     let mut stale = Sequencer::open(&mut first, BatchLimits::default()).unwrap();
     stale.store().take_work();
     let ran = Cell::new(false);
@@ -1259,8 +1260,11 @@ fn writer_epoch_is_checked_again_inside_the_write_transaction() {
         vec![event(1)],
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
             ran.set(true);
-            let replacement = Sequencer::open(&mut second, BatchLimits::default())?;
-            assert_eq!(replacement.durable().batch, 0);
+            // Simulate a writer bypassing the advisory lock after preparation.
+            second.execute(
+                "UPDATE meta SET v = ? WHERE k = 'writer_epoch'",
+                [2_u64.to_le_bytes()],
+            )?;
             Ok(put(row(1, 7, 10)))
         },
         BatchOptions::default(),
@@ -1459,7 +1463,7 @@ fn reopening_recovers_generation_and_positions_even_for_partitions_untouched_at_
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     assert_eq!(
         record(sequencer.store(), 11, 2).header.partition_positions,
-        BTreeMap::from([(0, 2), (7, 1)])
+        BTreeMap::from([(0, 2), (7, 1), (9, 1)])
     );
     assert_eq!(sequencer.durable(), &expected);
     assert_eq!(sequencer.sequenced(), &expected);

@@ -17,6 +17,23 @@ The catalog checks definitions, references, and ownership for the compiled row
 specification. The two-column table in the execution plan supplies ownership for
 tests that work packages leave implicit.
 
+## Native store recovery
+
+The native store counts both SQLite I/O and direct WAL validation reads on wake.
+Label classes, policies, and grants load at the first request for label
+metadata. A successful park requires all read connections to be closed.
+
+The WAL writer removes old frames before writing a restarted cycle header.
+Recovery rejects a complete frame whose salts disagree with the header and
+discards an incomplete tail. Opening a sparse legacy log reconstructs the
+complete partition head from its headers once and records the verified positions
+for later wakes.
+
+Offline derived builds use `Backfill::commit_chunk` to persist rows and their
+input cursor together. The caller keeps the derived relation offline until the
+build completes. `trim_batch_log` advances the history floor in steps and
+releases the prior-value blob references owned by each removed batch.
+
 ## Provisional CORE-17 ceiling
 
 The proposed ceiling is 250,000 bytes of deterministic gzip for the startup Wasm

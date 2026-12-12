@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 
 use crate::{
     binding::{
-        BLOB_THRESHOLD, Database, Error, Result, Row, Snapshot, Writer, external_hash, fetch_blob,
-        retain_blob,
+        BLOB_THRESHOLD, Database, Error, Result, Row, Snapshot, Store, Writer, external_hash,
+        fetch_blob, release_blob, retain_blob,
     },
     schema::{RelationKey, Value},
 };
-use rusqlite::params;
+use rusqlite::{DatabaseName, params};
 
 use super::{
     BatchRecord, BlobKind, Header, PriorFieldValue, PriorRow, PriorRowChange, PriorRowState,
@@ -29,6 +29,59 @@ pub fn read_batch(
     read_batch_from(snapshot.db(), batch)
 }
 
+/// Returns the oldest retained history position in this snapshot.
+pub fn history_floor(snapshot: &Snapshot<'_>) -> Result<u64> {
+    meta(snapshot.db(), "history_floor")
+}
+
+/// Advances the history floor toward `keep_from` by dropping at most one
+/// batch and releasing its prior-value blobs in the same transaction.
+/// Returns the new floor for the caller to continue in a later transaction.
+pub fn trim_batch_log(store: &mut Store, keep_from: u64) -> Result<u64> {
+    let floor = store.write(|writer| {
+        writer.write_op(|db| {
+            if keep_from > head_batch(db)? {
+                return Err(Error::Format("History floor cannot pass the head"));
+            }
+            let floor = meta(db, "history_floor")?;
+            if keep_from <= floor {
+                return Ok(floor);
+            }
+            let next = if floor == 0 {
+                1
+            } else {
+                let removed = read_batch_from(db, floor)?
+                    .ok_or(Error::Format("Batch log has a gap in retained history"))?;
+                for change in removed.prior_rows {
+                    if let PriorRowState::Existed(prior) = change.prior {
+                        for field in prior.changed_fields.into_values() {
+                            if let PriorFieldValue::BlobHash { hash, .. } = field {
+                                release_blob(db, &hash)?;
+                            }
+                        }
+                    }
+                }
+                db.execute(
+                    "DELETE FROM batch_log WHERE batch = ?",
+                    [sql_position(floor)?],
+                )?;
+                floor + 1
+            };
+            db.execute(
+                "INSERT INTO meta VALUES ('history_floor', ?)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                [next.to_le_bytes()],
+            )?;
+            #[cfg(all(test, unix))]
+            crate::park::fault::crash("during history trim");
+            Ok(next)
+        })
+    })?;
+    #[cfg(all(test, unix))]
+    crate::park::fault::crash("after history trim sync");
+    Ok(floor)
+}
+
 /// Reads the record at the specified primary key and checks its identity.
 fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchRecord>> {
     let records = db.query(
@@ -43,24 +96,25 @@ fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchRecord>> {
         .transpose()
 }
 
-/// Reads the header in place and checks the batch number against the table key.
-pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Option<Header>> {
-    let mut header = None;
-    db.scan(
-        "SELECT record FROM batch_log WHERE batch = ?",
-        [sql_position(batch)?],
-        |row| {
-            let bytes = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
-            let decoded = BatchRecord::decode_header(bytes)?;
-            if decoded.batch != batch {
-                return Err(Error::Format(
-                    "Batch record number differs from its table key",
-                ));
-            }
-            header = Some(decoded);
-            Ok(false)
-        },
-    )?;
+/// Reads only a batch header, without decoding its changes or inputs.
+pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
+    let header = db.run(|connection| {
+        let mut record = connection.blob_open(
+            DatabaseName::Main,
+            "batch_log",
+            "record",
+            sql_position(batch)?,
+            true,
+        )?;
+        let header = super::codec::decode_header(&mut record)?;
+        record.close()?;
+        Ok(header)
+    })?;
+    if header.batch != batch {
+        return Err(Error::Format(
+            "Batch record number differs from its table key",
+        ));
+    }
     Ok(header)
 }
 

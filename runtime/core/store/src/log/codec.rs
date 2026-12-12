@@ -1,6 +1,10 @@
 //! Encodes the batch log and event outcomes with versioned canonical frames.
 
-use std::{collections::BTreeMap, fmt, io::Cursor};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{Cursor, Read, Seek},
+};
 
 use serde::{
     Deserialize, Serialize,
@@ -35,6 +39,29 @@ impl From<CodecError> for crate::binding::Error {
     }
 }
 
+/// Decodes just the positions at the front of a batch record.
+pub(super) fn decode_header(input: &mut (impl Read + Seek)) -> Result<Header, CodecError> {
+    let mut prefix = [0; BATCH_PREFIX.len()];
+    if input.read_exact(&mut prefix).is_err() || prefix != BATCH_PREFIX {
+        return Err(CodecError {
+            offset: 0,
+            check: "Invalid batch record prefix".into(),
+        });
+    }
+    if rmp::decode::read_array_len(input).ok() != Some(5) {
+        return Err(CodecError {
+            offset: BATCH_PREFIX.len(),
+            check: "Invalid batch record array".into(),
+        });
+    }
+    Header::deserialize(&mut rmp_serde::Deserializer::new(&mut *input)).map_err(|source| {
+        CodecError {
+            offset: input.stream_position().unwrap_or_default() as usize,
+            check: source.to_string(),
+        }
+    })
+}
+
 impl BatchRecord {
     /// Writes a version byte followed by deterministic MessagePack.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
@@ -48,20 +75,6 @@ impl BatchRecord {
         let record: Self = decode(BATCH_PREFIX, bytes)?;
         record.validate(bytes)?;
         Ok(record)
-    }
-
-    /// Reads the leading header without traversing the batch's payloads.
-    pub(super) fn decode_header(bytes: &[u8]) -> Result<Header, CodecError> {
-        let body = record_body(BATCH_PREFIX, bytes)?;
-        let mut cursor = Cursor::new(body);
-        if rmp::decode::read_array_len(&mut cursor).ok() != Some(5) {
-            return Err(invalid(BATCH_PREFIX.len(), "invalid batch record array"));
-        }
-        let offset = BATCH_PREFIX.len() + cursor.position() as usize;
-        let mut reader = rmp_serde::Deserializer::new(cursor);
-        reader.set_max_depth(128);
-        Header::deserialize(&mut reader)
-            .map_err(|error| invalid(offset, format!("batch header decoding failed: {error}")))
     }
 
     fn validate(&self, bytes: &[u8]) -> Result<(), CodecError> {
@@ -184,7 +197,7 @@ fn encode(prefix: &[u8], value: &impl Serialize) -> Result<Vec<u8>, CodecError> 
     Ok(frame)
 }
 
-fn record_body<'a>(prefix: &[u8], bytes: &'a [u8]) -> Result<&'a [u8], CodecError> {
+fn decode<T: DeserializeOwned + Serialize>(prefix: &[u8], bytes: &[u8]) -> Result<T, CodecError> {
     for (offset, expected) in prefix.iter().enumerate() {
         match bytes.get(offset) {
             None => return Err(invalid(offset, "truncated record prefix")),
@@ -195,11 +208,7 @@ fn record_body<'a>(prefix: &[u8], bytes: &'a [u8]) -> Result<&'a [u8], CodecErro
             Some(_) => return Err(invalid(offset, "invalid record magic")),
         }
     }
-    Ok(&bytes[prefix.len()..])
-}
-
-fn decode<T: DeserializeOwned + Serialize>(prefix: &[u8], bytes: &[u8]) -> Result<T, CodecError> {
-    let body = record_body(prefix, bytes)?;
+    let body = &bytes[prefix.len()..];
     let mut reader = rmp_serde::Deserializer::new(Cursor::new(body));
     reader.set_max_depth(128);
     let value = T::deserialize(&mut reader).map_err(|error| {

@@ -1,5 +1,6 @@
 //! Opens a space, applies plan schemas atomically, and reads durable snapshots.
 
+mod backfill;
 mod checkpoint;
 mod connection;
 mod probe;
@@ -13,7 +14,6 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
     fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,6 +24,7 @@ use commonfabric_core_ir::plan::{
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
+use crate::park::{lock, wal};
 use crate::schema::{
     Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout, table,
 };
@@ -33,10 +34,12 @@ use self::{
     read_gate::ReadGate,
 };
 
+pub use backfill::Backfill;
 pub use connection::Work;
-pub(crate) use connection::{Database, DatabaseIdentity};
+pub(crate) use connection::{Database, DatabaseIdentity, ReadOnlyDb};
 pub(crate) use rows::{
-    BLOB_THRESHOLD, BlobCache, column_key, external_hash, fetch_blob, load_column, retain_blob,
+    BLOB_THRESHOLD, BlobCache, column_key, external_hash, fetch_blob, load_column, release_blob,
+    retain_blob,
 };
 pub use rows::{ReferenceLabels, Row, RowLabels, Window};
 
@@ -72,8 +75,17 @@ pub enum Error {
     /// A failed commit may be recovered because WAL cleanup was unconfirmed.
     CommitOutcomeIndeterminate,
 
+    /// Another store holds the space writer lock.
+    SpaceLocked,
+
+    /// A complete WAL header or frame failed validation.
+    WalCorrupt {
+        offset: u64,
+    },
+
     CheckpointBusy,
     CheckpointClosed,
+    ReadersOpen,
 }
 
 impl fmt::Display for Error {
@@ -95,10 +107,13 @@ impl fmt::Display for Error {
             Self::CommitOutcomeIndeterminate => {
                 formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
             }
+            Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
+            Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
             Self::CheckpointBusy => {
                 formatter.write_str("A read snapshot is holding back the WAL checkpoint")
             }
             Self::CheckpointClosed => formatter.write_str("The checkpoint connection has closed"),
+            Self::ReadersOpen => formatter.write_str("Read connections are still open"),
         }
     }
 }
@@ -190,16 +205,34 @@ pub struct Store {
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
+    _lock: lock::SpaceLock,
 }
 
 impl Store {
     /// Opens a file-backed space and initializes the format if it is new.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_owned();
+        let store = Self::open_locked(path.as_ref(), None, false)?;
+        store.take_work();
+        Ok(store)
+    }
+
+    pub(crate) fn open_locked(path: &Path, generation: Option<u64>, managed: bool) -> Result<Self> {
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("lock")?;
+        let (path, lock) = lock::acquire(path)?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("WAL validation")?;
+        let wal_bytes_read = wal::validate(&path)?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("database")?;
         let db = Database::open(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
+        db.record_wal_validation(wal_bytes_read);
+        if managed {
+            db.keep_wal_on_close()?;
+        }
         let mode = db.query("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         })?;
@@ -213,10 +246,20 @@ impl Store {
             return Err(Error::Format("Missing SQLite page size"));
         };
         let page_size = *page_size;
-        db.db.pragma_update(None, "cache_spill", false)?;
-        db.db
-            .pragma_update(None, "journal_size_limit", wal_bound_bytes(page_size))?;
+        db.run(|connection| {
+            connection.pragma_update(None, "cache_spill", false)?;
+            connection.pragma_update(None, "journal_size_limit", wal_bound_bytes(page_size))?;
+            Ok(())
+        })?;
         probe::watch_wal(&db.db);
+        let checkpointer = Checkpointer::start(&path, managed)?;
+        // Startup can write format migrations under the same frame budget as
+        // a batch. Make room before starting the transaction.
+        if wal_bytes_read >= wal_high_water_bytes(page_size) {
+            checkpointer.truncate()?;
+        }
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("format and generation")?;
         transaction(&db, page_size, |db| {
             db.batch(METADATA)?;
             db.execute(
@@ -237,24 +280,27 @@ impl Store {
                 "INSERT OR IGNORE INTO meta (k, v) VALUES ('store_instance_id', randomblob(32))",
                 [],
             )?;
-            db.identity()?;
+            let identity = db.identity()?;
+            if generation.is_some_and(|expected| expected != identity.generation) {
+                return Err(Error::Format(
+                    "Requested generation differs from the store generation",
+                ));
+            }
+            crate::sequencer::check_positions(db)?;
             Ok(())
         })?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("catalog")?;
         let catalog = Catalog::load(&db)?;
-        let checkpointer = Checkpointer::start(&path)?;
-        let store = Self {
+        Ok(Self {
             db,
             checkpointer,
             catalog,
             path,
             page_size,
             readers: Arc::default(),
-        };
-        if store.wal_bytes()? >= wal_bound_bytes(page_size) {
-            store.reset_wal()?;
-        }
-        store.db.take_work();
-        Ok(store)
+            _lock: lock,
+        })
     }
 
     /// Installs a plan. Existing keys retain their visibility classes.
@@ -358,9 +404,7 @@ impl Store {
 
     /// Returns the current allocated WAL file length.
     pub fn wal_bytes(&self) -> Result<u64> {
-        let mut wal = OsString::from(self.path.as_os_str());
-        wal.push("-wal");
-        match std::fs::metadata(wal) {
+        match std::fs::metadata(lock::sidecar(&self.path, "-wal")) {
             Ok(metadata) => Ok(metadata.len()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
             Err(error) => Err(error.into()),
@@ -372,26 +416,57 @@ impl Store {
         wal_bound_bytes(self.page_size)
     }
 
-    /// Parks the space after checkpointing its WAL on the checkpoint connection.
+    /// Parks the space after checkpointing its WAL. All readers must be dropped first.
     pub fn park(self) -> Result<()> {
-        let _pause = self.readers.pause()?;
+        self.require_closed_readers()?;
         self.checkpointer.truncate()?;
-        self.readers.close();
         Ok(())
     }
 
-    pub(crate) fn db(&self) -> &Database {
-        &self.db
+    /// Checkpoints and releases the writer only after the directory is updated.
+    pub(crate) fn checkpoint_for_park(&self) -> Result<()> {
+        self.require_closed_readers()?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("before park checkpoint");
+        self.checkpointer.restart()?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("after park checkpoint");
+        Ok(())
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub(crate) fn restart_wal_for_wake(&self) -> Result<()> {
+        // SQLite can rebuild its shared-memory index after close, losing the
+        // old backfill mark. Establish it before the new writer epoch commits
+        // so background checkpointing cannot restart the first request's WAL.
+        self.checkpointer.restart()
+    }
+
+    pub(crate) fn finish_wake_accounting(&self) -> Result<()> {
+        self.db
+            .include_checkpoint_work(self.checkpointer.take_work()?);
+        Ok(())
+    }
+
+    pub(crate) fn db(&self) -> ReadOnlyDb<'_> {
+        self.db.read_only()
+    }
+
+    /// Returns the canonical path protected by the space's writer lock.
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
+    fn require_closed_readers(&self) -> Result<()> {
+        // Only the store and each live reader own references. A reader drops
+        // its connection before releasing its reference.
+        if Arc::strong_count(&self.readers) != 1 {
+            return Err(Error::ReadersOpen);
+        }
+        Ok(())
+    }
+
     fn wal_at_high_water(&self) -> Result<bool> {
-        let high_water =
-            WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (self.page_size + WAL_FRAME_HEADER);
-        Ok(self.wal_bytes()? >= high_water)
+        Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size))
     }
 
     fn reset_wal(&self) -> Result<()> {
@@ -420,6 +495,10 @@ impl Drop for Store {
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
     WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
+}
+
+fn wal_high_water_bytes(page_size: u64) -> u64 {
+    WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (page_size + WAL_FRAME_HEADER)
 }
 
 fn migrate_deadline_positions(db: &Database) -> Result<()> {
@@ -518,6 +597,15 @@ impl Reader {
         result
     }
 
+    /// Runs a metadata lookup without loading the relation catalog.
+    pub(crate) fn query_metadata<T>(
+        &self,
+        read: impl FnOnce(ReadOnlyDb<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let _request = self.gate.enter()?;
+        read(self.db.read_only())
+    }
+
     /// Returns work observed on this reader connection and resets its counters.
     pub fn take_work(&self) -> Work {
         self.db.take_work()
@@ -558,7 +646,13 @@ fn transaction<T>(
         WAL_BATCH_FRAMES,
     )?;
     let result = match f(db) {
-        Ok(output) => db.run(|_| Ok(tx.commit()?)).map(|()| output),
+        Ok(output) => {
+            #[cfg(all(test, unix))]
+            crate::park::fault::before_commit();
+            #[cfg(all(test, unix))]
+            let _io = crate::crash_tests::io::Trace::writer(&db.db);
+            db.run(|_| Ok(tx.commit()?)).map(|()| output)
+        }
         Err(error) => {
             if !db.db.is_autocommit() {
                 db.run(|_| Ok(tx.rollback()?))?;

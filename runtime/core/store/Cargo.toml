@@ -20,7 +20,7 @@ serde_bytes = "0.11"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libsqlite3-sys = { version = "0.30.1", features = ["bundled"], optional = true }
 rmp = { version = "0.8", optional = true }
-rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+rusqlite = { version = "0.32.1", features = ["blob", "bundled", "hooks"], optional = true }
 serde_path_to_error = { version = "0.1", optional = true }
 sha2 = { version = "0.10", optional = true }
 
@@ -28,5 +28,6 @@ sha2 = { version = "0.10", optional = true }
 cc = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-rusqlite = { version = "0.32.1", features = ["bundled", "hooks"] }
+libc = "0.2"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 tempfile = "3"

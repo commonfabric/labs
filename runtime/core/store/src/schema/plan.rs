@@ -22,6 +22,10 @@ CREATE TABLE IF NOT EXISTS events (ingress INTEGER PRIMARY KEY, principal BLOB N
 CREATE UNIQUE INDEX IF NOT EXISTS events_retry ON events (principal, target, retry_key)
     WHERE retry_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS batch_log (batch INTEGER PRIMARY KEY, record BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS derived_backfill (
+    lineage BLOB NOT NULL, relation INTEGER NOT NULL, plan BLOB NOT NULL,
+    generation INTEGER NOT NULL, cursor BLOB NOT NULL,
+    PRIMARY KEY (lineage, relation, plan, generation)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS change_index (relation INTEGER NOT NULL, idx INTEGER NOT NULL,
     part INTEGER NOT NULL, vis INTEGER NOT NULL, key BLOB NOT NULL, position INTEGER NOT NULL,
     id BLOB NOT NULL, op INTEGER NOT NULL,
