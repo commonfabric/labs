@@ -1,0 +1,153 @@
+//! Reads a window of instance references in one evaluation per distinct plan.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use commonfabric_core_ir::{identity::Id, plan::PlanHash};
+use commonfabric_core_kernel::LabelDictionary;
+
+use crate::{
+    Refusal,
+    availability::{Outcome, Reason, Unavailable},
+    instances::{FieldMap, Shape},
+};
+
+/// A typed reference resolved by the host at the current snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Member {
+    pub instance: Id,
+    pub plan: PlanHash,
+}
+
+struct Export {
+    fields: FieldMap,
+    allow_skip: bool,
+}
+
+/// Occurrences have independent identities, including repeated members.
+pub struct Collection {
+    minimum: Shape,
+    plans: BTreeMap<PlanHash, Export>,
+    occurrences: BTreeMap<Id, Member>,
+    order: Vec<Id>,
+}
+
+impl Collection {
+    /// Starts a collection before any of its providers are known.
+    pub fn new(minimum: Shape) -> Self {
+        Self {
+            minimum,
+            plans: BTreeMap::new(),
+            occurrences: BTreeMap::new(),
+            order: vec![],
+        }
+    }
+
+    /// Checks the plan on first use and records one occurrence.
+    pub fn add(&mut self, occurrence: Id, member: Member, exports: &Shape) -> Result<(), Refusal> {
+        if self.occurrences.contains_key(&occurrence) {
+            return Err(Refusal::InvalidInput);
+        }
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.plans.entry(member.plan) {
+            entry.insert(Export {
+                fields: self.minimum.bind(exports)?,
+                allow_skip: exports.allow_skip,
+            });
+        }
+        self.occurrences.insert(occurrence, member);
+        self.order.push(occurrence);
+        Ok(())
+    }
+
+    /// Inserts another occurrence without rewriting existing references.
+    pub fn insert_before(
+        &mut self,
+        occurrence: Id,
+        member: Member,
+        exports: &Shape,
+        before: Id,
+    ) -> Result<(), Refusal> {
+        if !self.occurrences.contains_key(&before) {
+            return Err(Refusal::Missing);
+        }
+        self.add(occurrence, member, exports)?;
+        self.move_before(occurrence, before)
+    }
+
+    /// Moves an occurrence while keeping its state key.
+    pub fn move_before(&mut self, occurrence: Id, before: Id) -> Result<(), Refusal> {
+        let index = |target| {
+            self.order
+                .iter()
+                .position(|&key| key == target)
+                .ok_or(Refusal::Missing)
+        };
+        let from = index(occurrence)?;
+        let to = index(before)?;
+        self.order.remove(from);
+        self.order.insert(to - usize::from(from < to), occurrence);
+        Ok(())
+    }
+
+    /// Removes one occurrence while preserving other references to the member.
+    pub fn remove(&mut self, occurrence: Id) -> Option<Member> {
+        let member = self.occurrences.remove(&occurrence)?;
+        self.order.retain(|&id| id != occurrence);
+        Some(member)
+    }
+
+    /// The occurrence order determines which owners enter the window.
+    pub fn order(&self) -> &[Id] {
+        &self.order
+    }
+
+    /// Returns the provider's declared row-set permission.
+    pub fn allows_skip(&self, plan: PlanHash) -> bool {
+        self.plans
+            .get(&plan)
+            .is_some_and(|export| export.allow_skip)
+    }
+
+    /// Runs each plan over its distinct instances and restores occurrence order.
+    pub fn read<T: Clone>(
+        &self,
+        labels: &LabelDictionary,
+        query: impl FnMut(PlanHash, &FieldMap, &[Id]) -> Outcome<BTreeMap<Id, Outcome<T>>>,
+    ) -> Vec<Outcome<T>> {
+        self.window(&self.order, labels, query)
+    }
+
+    /// Preserves unavailable entries when a provider or one instance is missing.
+    pub fn window<T: Clone>(
+        &self,
+        window: &[Id],
+        labels: &LabelDictionary,
+        mut query: impl FnMut(PlanHash, &FieldMap, &[Id]) -> Outcome<BTreeMap<Id, Outcome<T>>>,
+    ) -> Vec<Outcome<T>> {
+        let mut groups = BTreeMap::<_, BTreeSet<_>>::new();
+        for occurrence in window {
+            if let Some(member) = self.occurrences.get(occurrence) {
+                groups
+                    .entry(member.plan)
+                    .or_default()
+                    .insert(member.instance);
+            }
+        }
+        let mut results = BTreeMap::new();
+        for (plan, group) in groups {
+            let ids = Vec::from_iter(group);
+            results.insert(plan, query(plan, &self.plans[&plan].fields, &ids));
+        }
+        let missing = || Unavailable {
+            label: labels.public(),
+            reason: Reason::Syncing,
+        };
+        window
+            .iter()
+            .map(|key| {
+                let member = self.occurrences.get(key).ok_or_else(missing)?;
+                let rows = results[&member.plan].as_ref().map_err(Clone::clone)?;
+                rows.get(&member.instance).cloned().ok_or_else(missing)?
+            })
+            .collect()
+    }
+}

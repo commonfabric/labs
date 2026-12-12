@@ -7,10 +7,13 @@ pub mod cfc;
 pub mod client;
 pub mod demand;
 pub mod eval;
+pub mod instances;
 pub mod kept;
+pub mod members;
 pub mod render;
 pub mod runtime;
 pub mod scalar;
+pub mod sources;
 pub mod subs;
 
 pub use crate::runtime::{Datum, Reference, Row, RowKey, Value, World};
