@@ -117,6 +117,10 @@ pub(crate) fn index_id(name: &str) -> Index {
 }
 
 impl Field {
+    pub(crate) fn requires_top_level_value(&self) -> bool {
+        self.path.is_none() && !self.shape.optional
+    }
+
     pub(crate) fn same_type(&self, other: &Self) -> bool {
         self.shape == other.shape
     }
@@ -363,7 +367,7 @@ impl Schema {
             if value.is_some_and(|value| !field.accepts(value)) {
                 return Err("Row value differs from its stored semantic type");
             }
-            if value.is_none() && field.path.is_none() && !field.shape.optional {
+            if value.is_none() && field.requires_top_level_value() {
                 return Err("Row is missing a required top-level field");
             }
         }

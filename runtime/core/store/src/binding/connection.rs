@@ -22,9 +22,9 @@ pub struct Work {
     pub rows_written: u64,
     /// Successful bytes passed through the VFS's `xWrite`.
     pub bytes_written: u64,
-    /// Calls to the platform VFS's `xSync`.
+    /// SQLite file sync requests observed by the binding.
     pub syncs: u64,
-    /// Successful VFS sync calls with SQLite's full synchronization flag.
+    /// Successful full syncs, using `F_FULLFSYNC` on macOS.
     pub full_syncs: u64,
     /// Relation rows entering the decoder.
     pub rows_decoded: u64,

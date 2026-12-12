@@ -358,6 +358,84 @@ fn t_store_24_class_led_indexes_skip_withheld_entries_after_restart() {
 }
 
 #[test]
+fn t_store_9_windows_seek_past_repeated_external_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    relation
+        .fields
+        .insert(FieldId(80), field(3, StorageClass::Column));
+    relation.indexes.insert(
+        SearchIndexId(17),
+        IndexDef::Ordered {
+            keys: vec![OrderKey {
+                column: OrderColumn::Field { field: FieldId(80) },
+                direction: Direction::Ascending,
+            }],
+        },
+    );
+    let high = vec![b'x'; 513];
+    let mut low = high.clone();
+    low[512] = b'A';
+    for distinct in [1, 2] {
+        let path = dir.path().join(distinct.to_string());
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan).unwrap();
+        for start in (0..10_000).step_by(128) {
+            store
+                .write(|write| {
+                    for number in start..(start + 128).min(10_000) {
+                        let mut row = row(number, GRANTED);
+                        let bytes = if distinct == 2 && number >= 9_980 {
+                            &low
+                        } else {
+                            &high
+                        };
+                        row.fields.insert(80, Value::Bytes(bytes.clone()));
+                        write.upsert(RELATION, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        store.park().unwrap();
+        let store = Store::open(&path).unwrap();
+        for reverse in [false, true] {
+            let mut reader = store.reader().unwrap();
+            reader.read(|_| Ok(())).unwrap();
+            reader.take_work();
+            let rows = reader
+                .read(|snapshot| {
+                    snapshot.window(
+                        RELATION,
+                        Window {
+                            reverse,
+                            ..window(ORDERED)
+                        },
+                    )
+                })
+                .unwrap();
+            let work = reader.take_work();
+            let expected = if distinct == 2 && !reverse {
+                (9_980..10_000).chain(0..30).map(id).collect::<Vec<_>>()
+            } else {
+                (0..50).map(id).collect()
+            };
+            assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), expected);
+            assert_eq!(work.rows_decoded, 50, "{work:?}");
+            assert_eq!(
+                work.rows_read,
+                1 + 50 + 2 * distinct,
+                "Schema version, 50 relation rows, one index key and one blob per distinct value: {work:?}"
+            );
+            assert!(work.read_steps < 4_000, "{work:?}");
+            assert!((1..=100).contains(&work.pages_read), "{work:?}");
+            assert_eq!(work.read_sorts, 0, "{work:?}");
+        }
+    }
+}
+
+#[test]
 fn t_store_23_and_24_pack_nested_values_and_compare_absence_after_restart() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space");
@@ -1044,6 +1122,68 @@ fn full_row_upsert_requires_every_nonoptional_top_level_field() {
     ));
     assert_eq!(
         store
+            .reader()
+            .unwrap()
+            .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))
+            .unwrap(),
+        [original]
+    );
+}
+
+#[test]
+fn adding_a_required_field_needs_an_empty_relation() {
+    let dir = tempfile::tempdir().unwrap();
+    let initial = plan();
+    let mut updated = initial.clone();
+    let mut required = field(0, StorageClass::Column);
+    required.ty.optional = false;
+    updated
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .insert(FieldId(80), required);
+
+    let mut empty = Store::open(dir.path().join("empty")).unwrap();
+    empty.install_plan(&initial).unwrap();
+    empty.install_plan(&updated).unwrap();
+    let mut complete = row(1, GRANTED);
+    complete.fields.insert(80, Value::number(7.0));
+    empty.write(|tx| tx.upsert(RELATION, &complete)).unwrap();
+
+    let path = dir.path().join("populated");
+    let mut populated = Store::open(&path).unwrap();
+    populated.install_plan(&initial).unwrap();
+    let original = row(1, GRANTED);
+    populated
+        .write(|tx| tx.upsert(RELATION, &original))
+        .unwrap();
+    assert!(matches!(
+        populated.install_plan(&updated),
+        Err(Error::Format(
+            "Adding a required field to a populated relation requires a lifecycle migration"
+        ))
+    ));
+    populated.park().unwrap();
+    let mut populated = Store::open(&path).unwrap();
+    populated
+        .write(|tx| tx.upsert(RELATION, &original))
+        .unwrap();
+    updated
+        .relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .get_mut(&FieldId(80))
+        .unwrap()
+        .ty
+        .optional = true;
+    populated.install_plan(&updated).unwrap();
+    populated
+        .write(|tx| tx.upsert(RELATION, &original))
+        .unwrap();
+    assert_eq!(
+        populated
             .reader()
             .unwrap()
             .read(|snapshot| snapshot.window(RELATION, window(ORDERED)))

@@ -8,6 +8,23 @@
 #ifdef __APPLE__
 #include <fcntl.h>
 #include <unistd.h>
+
+/* SQLite's file-control interface exposes sqlite3_file, but no Unix fd.
+ * This prefix of the bundled unixFile must match the pinned amalgamation. */
+#if SQLITE_VERSION_NUMBER != 3046000
+#error Recheck the bundled SQLite unixFile layout before upgrading
+#endif
+typedef struct {
+    sqlite3_file file;
+    sqlite3_vfs *vfs;
+    void *inode;
+    int fd;
+    unsigned char lock;
+    unsigned short flags;
+} UnixFilePrefix;
+
+enum { UNIX_DIRSYNC = 0x08 };
+static int (*open_directory)(const char *, int *);
 #endif
 
 typedef struct {
@@ -20,7 +37,7 @@ typedef struct {
     int wal_pad_commit;
     int wal_commit_reserved;
 #ifdef __APPLE__
-    const char *wal_path;
+    const char *path;
 #endif
 } ObservedFile;
 
@@ -31,17 +48,10 @@ static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
 static _Thread_local uint64_t full_syncs;
 #ifdef __APPLE__
-static _Thread_local int verify_fullfsync;
-static _Thread_local uint64_t fullfsync_success;
+static _Thread_local int fail_fullfsync;
 
-void cf_store_begin_fullfsync_verification(void) {
-    fullfsync_success = 0;
-    verify_fullfsync = 1;
-}
-
-uint64_t cf_store_end_fullfsync_verification(void) {
-    verify_fullfsync = 0;
-    return fullfsync_success;
+void cf_store_fail_fullfsync(int fail) {
+    fail_fullfsync = fail;
 }
 #endif
 
@@ -127,22 +137,36 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
 
 static int Sync(sqlite3_file *file, int flags) {
     ObservedFile *observed = (ObservedFile *)file;
+    int full = (flags & 0x0f) == SQLITE_SYNC_FULL;
     syncs++;
-    int result = observed->methods->xSync(underlying(file), flags);
-    if (result == SQLITE_OK && (flags & 0x0f) == SQLITE_SYNC_FULL) {
-        full_syncs++;
 #ifdef __APPLE__
-        // Verify the WAL can complete a full flush even when SQLite's sync
-        // reports success after falling back to fsync. WAL locks live in shm.
-        if (verify_fullfsync && observed->wal_path != NULL) {
-            int fd = open(observed->wal_path, O_RDWR | O_CLOEXEC);
-            if (fd >= 0) {
-                if (fcntl(fd, F_FULLFSYNC, 0) == 0) fullfsync_success++;
-                close(fd);
-            }
+    if (full) {
+        char *inner = (char *)underlying(file);
+        int fd;
+        memcpy(&fd, inner + offsetof(UnixFilePrefix, fd), sizeof(fd));
+        if (fail_fullfsync || fcntl(fd, F_FULLFSYNC, 0) != 0) {
+            return SQLITE_IOERR_FSYNC;
         }
-#endif
+        // A newly opened journal also needs its directory entry flushed.
+        unsigned short control;
+        char *control_bytes = inner + offsetof(UnixFilePrefix, flags);
+        memcpy(&control, control_bytes, sizeof(control));
+        if (control & UNIX_DIRSYNC) {
+            int dirfd = -1;
+            if (open_directory(observed->path, &dirfd) == SQLITE_OK
+                && dirfd >= 0) {
+                fsync(dirfd);
+                close(dirfd);
+            }
+            control &= ~UNIX_DIRSYNC;
+            memcpy(control_bytes, &control, sizeof(control));
+        }
+        full_syncs++;
+        return SQLITE_OK;
     }
+#endif
+    int result = observed->methods->xSync(underlying(file), flags);
+    if (result == SQLITE_OK && full) full_syncs++;
     return result;
 }
 
@@ -173,16 +197,25 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
         ((ObservedFile *)file)->methods = inner->pMethods;
         file->pMethods = inner->pMethods->iVersion >= 2 ? &methods_v2 : &methods_v1;
 #ifdef __APPLE__
-        // SQLite keeps the xOpen filename alive until xClose.
-        if (flags & SQLITE_OPEN_WAL) ((ObservedFile *)file)->wal_path = path;
+        // SQLite keeps a named xOpen filename alive until xClose.
+        ((ObservedFile *)file)->path = path;
 #endif
     }
     return result;
 }
 
 int cf_store_install_probe(void) {
+#ifdef __APPLE__
+    if (sqlite3_libversion_number() != SQLITE_VERSION_NUMBER) return SQLITE_ERROR;
+    original_vfs = sqlite3_vfs_find("unix");
+    if (original_vfs == NULL || original_vfs->iVersion < 3) return SQLITE_ERROR;
+    open_directory = (int (*)(const char *, int *))
+        original_vfs->xGetSystemCall(original_vfs, "openDirectory");
+    if (open_directory == NULL) return SQLITE_ERROR;
+#else
     original_vfs = sqlite3_vfs_find(NULL);
     if (original_vfs == NULL) return SQLITE_ERROR;
+#endif
     vfs = *original_vfs;
     vfs.pNext = NULL;
     vfs.zName = "cf_store_observed";

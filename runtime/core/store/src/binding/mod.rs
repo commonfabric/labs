@@ -515,6 +515,21 @@ fn migrate(
             "Changing an existing field path requires a lifecycle migration",
         ));
     }
+    // Filling defaults for existing rows requires a lifecycle migration.
+    if schema
+        .fields
+        .iter()
+        .any(|(id, field)| field.requires_top_level_value() && !previous.fields.contains_key(id))
+        && db.query(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table})"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )? == [true]
+    {
+        return Err(Error::Format(
+            "Adding a required field to a populated relation requires a lifecycle migration",
+        ));
+    }
     let add_only = previous
         .fields
         .iter()
@@ -644,26 +659,20 @@ mod tests {
             }
             drop(reader);
             drop(checkpoint);
-            let write = || {
-                store.transact(|db, _| {
+            store.take_work();
+            store
+                .transact(|db, _| {
                     db.execute(
                         "INSERT OR REPLACE INTO meta VALUES ('durability', ?)",
                         [[version]],
                     )?;
                     Ok(())
                 })
-            };
+                .unwrap();
+            let work = store.take_work();
+            assert!(work.syncs > 0, "{work:?}");
             #[cfg(target_os = "macos")]
-            {
-                let (result, fullfsync_success) = probe::verify_fullfsync(write);
-                result.unwrap();
-                assert!(fullfsync_success > 0);
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let mut write = write;
-                write().unwrap();
-            }
+            assert_eq!(work.full_syncs, work.syncs, "{work:?}");
             store.reset_wal().unwrap();
             let checkpoint_work = store.take_checkpoint_work().unwrap();
             assert!(checkpoint_work.syncs > 0, "{checkpoint_work:?}");
@@ -671,6 +680,33 @@ mod tests {
             assert!(checkpoint_work.full_syncs > 0, "{checkpoint_work:?}");
             store.park().unwrap();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn t_store_7_commit_fails_if_fullfsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("failed-fullfsync")).unwrap();
+        let write = |store: &mut Store, value: u8| {
+            store.transact(|db, _| {
+                db.execute(
+                    "INSERT OR REPLACE INTO meta VALUES ('durability', ?)",
+                    [[value]],
+                )?;
+                Ok(())
+            })
+        };
+        write(&mut store, 1).unwrap();
+        store.take_work();
+        let error = probe::with_failed_fullfsync(|| write(&mut store, 2)).unwrap_err();
+        assert!(
+            matches!(error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC)
+        );
+        let work = store.take_work();
+        assert_eq!(work.syncs, 1, "{work:?}");
+        assert_eq!(work.full_syncs, 0, "{work:?}");
+        assert_eq!(work.transactions, 0, "{work:?}");
     }
 
     #[test]

@@ -28,18 +28,22 @@ pub(super) fn io_counts() -> [u64; 4] {
     counts
 }
 
-/// Directly verifies the WAL's full flush during a macOS durability test.
 #[cfg(all(test, target_os = "macos"))]
-pub(super) fn verify_fullfsync<T>(write: impl FnOnce() -> T) -> (T, u64) {
+pub(super) fn with_failed_fullfsync<T>(write: impl FnOnce() -> T) -> T {
     unsafe extern "C" {
-        fn cf_store_begin_fullfsync_verification();
-        fn cf_store_end_fullfsync_verification() -> u64;
+        fn cf_store_fail_fullfsync(fail: i32);
     }
-    // Both functions only access counters on the thread performing the write.
-    unsafe { cf_store_begin_fullfsync_verification() };
-    let result = write();
-    let successes = unsafe { cf_store_end_fullfsync_verification() };
-    (result, successes)
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // The C flag belongs to the current thread.
+            unsafe { cf_store_fail_fullfsync(0) };
+        }
+    }
+    let _reset = Reset;
+    // The commit runs on the calling thread.
+    unsafe { cf_store_fail_fullfsync(1) };
+    write()
 }
 
 pub(super) struct WalBudget<'a> {
