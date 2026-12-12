@@ -203,19 +203,25 @@ CREATE TABLE change_index (
 ) WITHOUT ROWID;
 CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
                          bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE label_deadlines (
+  lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
+  class INTEGER NOT NULL, position INTEGER NOT NULL, binding BLOB NOT NULL,
+  PRIMARY KEY (lineage, relation, row_id, class, position)
+) WITHOUT ROWID;
 ```
 
 | Table | Holds | Meaning owned by |
 | --- | --- | --- |
-| `meta` | Format version, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per index and visibility class | This module |
+| `meta` | Format version, database instance identifier, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per index and visibility class | This module |
 | `partitions` | Each user partition and its position | This module |
 | `layouts` | Packed-column layouts | This module |
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `batch_log` | One record per batch | This module |
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
 | `blobs` | Large values, each stored once (STORE-76) | This module |
-| `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
-| `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
+| `label_dict`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
+| `label_deadlines` | Exact deadline bindings for a label class at a specific position in a row | [08](08-labels-and-policy.md) |
+| `policies`, `grants` | Declared policies keyed by lineage and policy ID, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
 | `plans` | Installed plans by hash | [03](03-compiler-and-plan.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
 | `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |
@@ -226,6 +232,13 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 There is no table of superseded rows and no table of view checkpoints.
 Prior values are in the batch log. The only durable state a view has is a
 derived relation.
+
+Each deadline position encodes the slot kind in the high 32 bits and the
+field or index identifier in the low 32 bits. The low bits are zero for
+row-wide labels and owner-index visibility. A row write removes its prior
+bindings in the same transaction and writes the exact bindings supplied for
+the new row. Store format 4 carries forward format 3 class-wide bindings at
+position `-1` until the row is next written.
 
 - **STORE-12.** The label dictionary, the policies, and the grants are
   written in the same transaction as the first row that uses them, and are
@@ -472,9 +485,9 @@ A _position_ is a point in a space's order of commits.
   ([XSPACE-14](12-across-spaces-and-servers.md#two-commits)).
 - **STORE-70.** A space has a _generation_, stored in `meta`. It is raised
   when the space's file is restored from a backup
-  ([Server host](11-server-host.md), SERVER-46). A position means something
-  only within one generation: a session, a mirror, and a remote basis each
-  name the generation with the position, and a position
+  ([Server host](11-server-host.md), SERVER-46). An absent generation is zero.
+  A position means something only within one generation. A session, a mirror,
+  and a remote basis each name the generation with the position, and a position
   of an earlier generation is refused.
 - **STORE-47.** A read that uses both the memory image and SQLite runs at
   one position. It opens a read transaction, reads the positions from

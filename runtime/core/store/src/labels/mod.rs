@@ -1,0 +1,859 @@
+//! Durable label classes and policy inputs for a space's SQLite store.
+
+#![cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#![forbid(unsafe_code)]
+
+mod class;
+mod codec;
+mod plane;
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    path::PathBuf,
+};
+
+use commonfabric_core_ir::plan::{CodecError, LineageId, PolicyDef, PolicyId};
+use commonfabric_core_kernel::{
+    FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
+};
+use rusqlite::{params, types::ValueRef};
+
+use crate::{
+    LabelClassId, LabelClasses,
+    binding::{
+        self, Database, DatabaseIdentity, ReferenceLabels, Row, RowLabels, Snapshot, Store, Writer,
+    },
+    schema::{Index, RelationKey},
+};
+
+use self::{
+    class::Class,
+    codec::{Record, StoredAtom},
+    plane::{GrantDelta, GrantRecord, GrantState},
+};
+
+pub use self::{
+    class::Exchange,
+    plane::{ConsumedClaim, Grant, GrantId},
+};
+
+/// A failed validation check in one durable record.
+#[derive(Debug)]
+pub struct DecodeError {
+    pub table: &'static str,
+    pub id: i64,
+    pub offset: usize,
+    pub check: &'static str,
+    pub field: Option<String>,
+    pub detail: Option<String>,
+    pub plan_check: Option<CodecError>,
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` record {} failed {} at byte {}",
+            self.table, self.id, self.check, self.offset
+        )?;
+        if let Some(check) = self.plan_check {
+            write!(f, " ({check:?})")?;
+        }
+        if let Some(field) = &self.field {
+            write!(f, " in `{field}`")?;
+        }
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+/// A failed load or write of label metadata.
+#[derive(Debug)]
+pub enum Error {
+    Binding(binding::Error),
+    Decode(DecodeError),
+    Kernel(KernelFault),
+    Write(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Binding(error) => error.fmt(f),
+            Self::Decode(error) => error.fmt(f),
+            Self::Kernel(error) => error.fmt(f),
+            Self::Write(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Binding(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            Self::Kernel(error) => Some(error),
+            Self::Write(_) => None,
+        }
+    }
+}
+
+impl From<binding::Error> for Error {
+    fn from(error: binding::Error) -> Self {
+        Self::Binding(error)
+    }
+}
+
+impl From<DecodeError> for Error {
+    fn from(error: DecodeError) -> Self {
+        Self::Decode(error)
+    }
+}
+
+impl From<KernelFault> for Error {
+    fn from(error: KernelFault) -> Self {
+        Self::Kernel(error)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A declaration's permanent ID within its owning plan lineage.
+pub type PolicyKey = (LineageId, PolicyId);
+
+/// The space's current declarations keyed by plan lineage and policy ID.
+pub type PolicySet = BTreeMap<PolicyKey, PolicyDef>;
+
+/// The slot occupied by a label in a stored row.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LabelPosition {
+    RowDeclared,
+    RowDerived,
+    RowIntegrity,
+    RowExistence,
+    RowLink,
+    Field(u32),
+    RefLink(u32),
+    RefSupplier(u32),
+    RefRequirement(u32),
+    Visibility(Index),
+}
+
+impl LabelPosition {
+    fn class(self, row: &Row) -> Option<LabelClassId> {
+        Some(match self {
+            Self::RowDeclared => row.labels.declared,
+            Self::RowDerived => row.labels.derived,
+            Self::RowIntegrity => row.labels.integrity,
+            Self::RowExistence => row.labels.existence,
+            Self::RowLink => row.labels.link,
+            Self::Field(field) => *row.field_labels.get(&field)?,
+            Self::RefLink(field) => row.reference_labels.get(&field)?.link,
+            Self::RefSupplier(field) => row.reference_labels.get(&field)?.supplier,
+            Self::RefRequirement(field) => row.reference_labels.get(&field)?.requirement,
+            Self::Visibility(index) => *row.visibility.get(&index)?,
+        })
+    }
+
+    fn encode(self) -> i64 {
+        let (tag, id) = match self {
+            Self::RowDeclared => (0, 0),
+            Self::RowDerived => (1, 0),
+            Self::RowIntegrity => (2, 0),
+            Self::RowExistence => (3, 0),
+            Self::RowLink => (4, 0),
+            Self::Field(field) => (5, field),
+            Self::RefLink(field) => (6, field),
+            Self::RefSupplier(field) => (7, field),
+            Self::RefRequirement(field) => (8, field),
+            Self::Visibility(Index::Owner) => (9, 0),
+            Self::Visibility(Index::Declared(index)) => (10, index),
+            Self::Visibility(Index::Inverse(field)) => (11, field),
+        };
+        (tag << 32) | i64::from(id)
+    }
+}
+
+/// The committed label dictionary and policy state of one space.
+#[derive(Default)]
+pub struct LabelStore {
+    path: Option<PathBuf>,
+    identity: Option<DatabaseIdentity>,
+    dictionary: LabelDictionary,
+    classes: Vec<ClassEntry>,
+    class_ids: HashMap<LabelId, LabelClassId>,
+    shapes: HashMap<FactoredLabel, LabelClassId>,
+    atoms: BTreeMap<StoredAtom, u32>,
+    policies: PolicySet,
+    grant_state: GrantState,
+    position: MemoPosition,
+}
+
+struct ClassEntry {
+    handle: TimedLabel,
+    class: Class,
+}
+
+impl LabelStore {
+    /// Rebuilds the label state from a stable snapshot of the sequencer's store.
+    pub fn open(store: &Store) -> Result<Self> {
+        let mut reader = store.reader()?;
+        let mut rejected = None;
+        let mut labels = reader
+            .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
+            .map_err(|error| restore_error(error, rejected))?;
+        if labels.identity != Some(store.db().identity()?) {
+            return Err(Error::Write(
+                "label snapshot belongs to a different database",
+            ));
+        }
+        labels.path = Some(store.path().canonicalize().map_err(binding::Error::from)?);
+        Ok(labels)
+    }
+
+    /// Rebuilds a read-only label state from the same snapshot as its rows.
+    pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
+        let db = snapshot.db();
+        let mut labels = Self {
+            identity: Some(db.identity()?),
+            ..Self::default()
+        };
+        let mut atoms = Vec::new();
+        scan(db, "label_atoms", "atom", |record| {
+            let id = check_id(record, atoms.len())?;
+            let atom = codec::decode_atom(record)?;
+            if labels.atoms.insert(atom.clone(), id).is_some() {
+                return Err(record.error(0, "duplicate canonical atom"));
+            }
+            atoms.push(atom);
+            Ok(())
+        })?;
+        scan(db, "label_dict", "class", |record| {
+            let id = check_id(record, labels.classes.len())?;
+            let class = codec::decode_class(record, &atoms, &labels.atoms)?;
+            let handle = labels
+                .dictionary
+                .intern(class.label.clone())
+                .map_err(|_| record.error(1, "kernel class interning failed"))?;
+            if (id == 0) != (handle.class_id() == labels.dictionary.public().class_id()) {
+                return Err(record.error(1, "public class must have ID zero"));
+            }
+            if labels.class_ids.contains_key(&handle.class_id()) {
+                return Err(record.error(1, "duplicate canonical class"));
+            }
+            labels.add_class(id, class, handle);
+            Ok(())
+        })?;
+
+        scan(db, "policies", "policy", |record| {
+            let position = check_position(record, labels.position.policy)?;
+            let (id, policy) = codec::decode_policy(record)?;
+            labels.policies.insert(id, policy);
+            labels.position.policy = position;
+            Ok(())
+        })?;
+
+        let mut grants = GrantDelta::default();
+        scan(db, "grants", "record", |record| {
+            let position = check_position(record, labels.position.grants)?;
+            let grant = codec::decode_grant(record)?;
+            grants
+                .stage(&labels.grant_state, grant, |class| {
+                    labels.class_shape(class)
+                })
+                .map_err(|failure| codec::grant_replay_error(record, failure))?;
+            labels.position.grants = position;
+            Ok(())
+        })?;
+        grants.apply(&mut labels.grant_state);
+        labels.dictionary.advance_positions(labels.position)?;
+        Ok(labels)
+    }
+
+    /// Returns the kernel dictionary that owns the resolved IDs.
+    pub fn dictionary(&self) -> &LabelDictionary {
+        &self.dictionary
+    }
+
+    /// Returns the durable ID of a local, committed kernel class.
+    pub fn class_id(&self, id: LabelId) -> Option<LabelClassId> {
+        self.class_ids.get(&id).copied()
+    }
+
+    /// Returns the class shape with expiry slots, for comparing or transporting
+    /// definitions. Use a bound label for time-dependent decisions.
+    pub fn class_shape(&self, id: LabelClassId) -> Option<&FactoredLabel> {
+        self.classes
+            .get(id as usize)
+            .map(|entry| &entry.class.label)
+    }
+
+    /// Resolves a class with no unbound expiry slots to a kernel handle.
+    pub fn label(&self, id: LabelClassId) -> Option<&TimedLabel> {
+        let entry = self.classes.get(id as usize)?;
+        (!entry.class.needs_expiry_binding).then_some(&entry.handle)
+    }
+
+    /// Binds the expiry stored with a row to its class's expiry slots.
+    pub fn bind_expiry(&mut self, id: LabelClassId, deadline: u64) -> Result<TimedLabel> {
+        let entry = self
+            .classes
+            .get(id as usize)
+            .filter(|entry| entry.class.needs_expiry_binding)
+            .ok_or(Error::Write("class has no expiry slots"))?;
+        self.bind_timed_label(id, entry.class.bind_expiry(deadline)?)
+    }
+
+    /// Attaches a fully resolved expression to a durable class. The kernel
+    /// checks class identity before the expression can enter the live dictionary.
+    pub fn bind_timed_label(
+        &mut self,
+        id: LabelClassId,
+        label: FactoredLabel,
+    ) -> Result<TimedLabel> {
+        let Some(entry) = self.classes.get(id as usize) else {
+            return Err(Error::Write("unknown durable class"));
+        };
+        if entry.class.label != label.class_shape() {
+            return Err(Error::Write("bound label does not match durable class"));
+        }
+        Ok(self.dictionary.intern(label)?)
+    }
+
+    /// Resolves the label at a row position with bindings from its read snapshot.
+    pub fn row_label(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        relation: RelationKey,
+        row: &Row,
+        position: LabelPosition,
+    ) -> Result<TimedLabel> {
+        let db = snapshot.db();
+        if self.identity != Some(db.identity()?) {
+            return Err(Error::Write("row snapshot belongs to a different database"));
+        }
+        let id = position
+            .class(row)
+            .ok_or(Error::Write("row has no label at this position"))?;
+        if let Some(handle) = self.label(id) {
+            return Ok(handle.clone());
+        }
+        let bindings: Vec<Vec<u8>> = db.query(
+            "SELECT binding FROM label_deadlines
+             WHERE lineage = ? AND relation = ? AND row_id = ? AND class = ?
+               AND position IN (?, -1) ORDER BY position DESC LIMIT 1",
+            params![
+                relation.lineage.0,
+                relation.relation.0,
+                row.id,
+                id,
+                position.encode()
+            ],
+            |row| row.get(0),
+        )?;
+        if let [bytes] = bindings.as_slice() {
+            let record = Record {
+                table: "label_deadlines",
+                id: i64::from(id),
+                bytes,
+            };
+            let label = codec::decode_deadlines(record)?;
+            if self.class_shape(id) != Some(&label.class_shape()) {
+                return Err(record.error(2, "deadline binding does not match durable class"));
+            }
+            return self.bind_timed_label(id, label);
+        }
+        let deadline = row
+            .expiry
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(Error::Write("row is missing its label deadline"))?;
+        self.bind_expiry(id, deadline)
+    }
+
+    /// Joins two handles owned by the store's kernel dictionary.
+    pub fn join(&mut self, left: &TimedLabel, right: &TimedLabel) -> Result<TimedLabel> {
+        Ok(self.dictionary.join_ids(left, right)?)
+    }
+
+    /// Checks writer-fit with the store's kernel dictionary and memo position.
+    pub fn can_write(&mut self, source: &TimedLabel, destination: &TimedLabel) -> Result<bool> {
+        Ok(self.dictionary.can_write_ids(source, destination)?)
+    }
+
+    /// Returns the currently declared policies.
+    pub fn policies(&self) -> &PolicySet {
+        &self.policies
+    }
+
+    /// Returns an unrevoked grant by ID for evaluation against the current event.
+    pub fn grant(&self, id: &GrantId) -> Option<&Grant> {
+        self.grant_state.active.get(id)
+    }
+
+    /// Returns whether a claim has been consumed at its confidentiality class.
+    pub fn is_consumed(&self, claim: &ConsumedClaim) -> bool {
+        self.class_shape(claim.class)
+            .is_some_and(|class| self.grant_state.is_consumed(claim, class))
+    }
+
+    /// Returns the policy and grant log positions used by kernel memoization.
+    pub fn position(&self) -> MemoPosition {
+        self.position
+    }
+
+    /// Stages label metadata and rows through one writer and publishes the
+    /// metadata in memory only after SQLite confirms the commit.
+    pub fn write<T>(
+        &mut self,
+        store: &mut Store,
+        write: impl FnOnce(&mut LabelWriteTx<'_, '_>) -> Result<T>,
+    ) -> Result<T> {
+        let path = store.path().canonicalize().map_err(binding::Error::from)?;
+        if self.path.as_ref() != Some(&path) {
+            return Err(Error::Write(
+                "label state belongs to a different store or read snapshot",
+            ));
+        }
+        let mut rejected = None;
+        let result = store.write(|writer| {
+            let result = (|| {
+                self.check_head(writer.db())?;
+                let mut tx = LabelWriteTx {
+                    writer,
+                    base: self,
+                    delta: PendingLabelDelta {
+                        position: self.position,
+                        ..Default::default()
+                    },
+                };
+                if self.classes.is_empty() {
+                    tx.intern_class(Label::default())?;
+                }
+                let value = write(&mut tx)?;
+                Ok((value, tx.delta))
+            })();
+            binding_result(result, &mut rejected)
+        });
+        let (value, delta) = result.map_err(|error| restore_error(error, rejected))?;
+        self.apply(delta);
+        Ok(value)
+    }
+
+    fn check_head(&self, db: &Database) -> Result<()> {
+        let identity = db.identity()?;
+        if self
+            .identity
+            .is_none_or(|stored| stored.instance_id != identity.instance_id)
+        {
+            return Err(Error::Write("label state belongs to a different database"));
+        }
+        let heads: Vec<[Option<i64>; 4]> = db.query(
+            "SELECT (SELECT max(id) FROM label_atoms), (SELECT max(id) FROM label_dict),
+                    (SELECT max(id) FROM policies), (SELECT max(id) FROM grants)",
+            [],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        )?;
+        let expected = [
+            self.atoms.len().checked_sub(1).map(|id| id as i64),
+            self.classes.len().checked_sub(1).map(|id| id as i64),
+            Some(self.position.policy as i64).filter(|&id| id > 0),
+            Some(self.position.grants as i64).filter(|&id| id > 0),
+        ];
+        if self.identity != Some(identity) || heads.as_slice() != [expected] {
+            return Err(Error::Write(
+                "label state is stale; reopen it before writing",
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_class(&mut self, id: LabelClassId, class: Class, handle: TimedLabel) {
+        self.class_ids.insert(handle.class_id(), id);
+        self.shapes.insert(class.label.clone(), id);
+        self.classes.push(ClassEntry { handle, class });
+    }
+
+    fn apply(&mut self, delta: PendingLabelDelta) {
+        for class in delta.classes {
+            let id = self.classes.len() as LabelClassId;
+            let handle = self
+                .dictionary
+                .intern(class.label.clone())
+                .expect("validated class and ID");
+            self.add_class(id, class, handle);
+        }
+        self.atoms.extend(delta.atoms);
+        self.policies.extend(delta.policies);
+        delta.grants.apply(&mut self.grant_state);
+        self.position = delta.position;
+        self.dictionary
+            .advance_positions(self.position)
+            .expect("monotone log positions");
+    }
+}
+
+impl LabelClasses for LabelStore {
+    fn resolve(&self, id: LabelClassId) -> Option<LabelId> {
+        self.classes
+            .get(id as usize)
+            .map(|entry| entry.handle.class_id())
+    }
+}
+
+#[derive(Default)]
+struct PendingLabelDelta {
+    classes: Vec<Class>,
+    class_ids: HashMap<FactoredLabel, LabelClassId>,
+    atoms: BTreeMap<StoredAtom, u32>,
+    policies: PolicySet,
+    grants: GrantDelta,
+    position: MemoPosition,
+}
+
+/// The writer and its unpublished label metadata for one SQLite transaction.
+pub struct LabelWriteTx<'batch, 'connection> {
+    writer: &'batch Writer<'connection>,
+    base: &'batch LabelStore,
+    delta: PendingLabelDelta,
+}
+
+impl LabelWriteTx<'_, '_> {
+    /// Inserts a row whose timed labels all use the row's scalar expiry.
+    /// A row with existing exact bindings requires an explicit replacement.
+    pub fn upsert_row(&mut self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.upsert_with_bindings(relation, row, None)
+    }
+
+    /// Inserts a row and replaces its exact bindings with the bindings supplied.
+    /// Timed labels at positions without a binding use the row's scalar expiry.
+    pub fn upsert_row_with_deadlines(
+        &mut self,
+        relation: RelationKey,
+        row: &Row,
+        bindings: &[(LabelPosition, FactoredLabel)],
+    ) -> Result<()> {
+        self.upsert_with_bindings(relation, row, Some(bindings))
+    }
+
+    fn upsert_with_bindings(
+        &mut self,
+        relation: RelationKey,
+        row: &Row,
+        bindings: Option<&[(LabelPosition, FactoredLabel)]>,
+    ) -> Result<()> {
+        let writer = self.writer;
+        self.mutate(|base, delta, db| {
+            let mut by_position = BTreeMap::new();
+            for (position, label) in bindings.unwrap_or_default() {
+                if by_position.insert(*position, label).is_some() {
+                    return Err(Error::Write("duplicate deadline binding for row label position"));
+                }
+            }
+            let mut exact = Vec::new();
+            for (position, id) in row_label_positions(row) {
+                let class = delta.class(base, id)?;
+                if let Some(label) = by_position.remove(&position) {
+                    if !class.needs_expiry_binding || class.label != label.class_shape() {
+                        return Err(Error::Write("deadline binding does not match a timed row label"));
+                    }
+                    exact.push((position.encode(), id, codec::encode_deadlines(label)?));
+                } else if class.needs_expiry_binding && row.expiry.is_none_or(|expiry| expiry < 0) {
+                    return Err(Error::Write("row is missing its label deadline"));
+                }
+            }
+            if !by_position.is_empty() {
+                return Err(Error::Write("row has no label at a deadline binding position"));
+            }
+            if bindings.is_none() && !db.query(
+                "SELECT 1 FROM label_deadlines WHERE lineage = ? AND relation = ? AND row_id = ? LIMIT 1",
+                params![relation.lineage.0, relation.relation.0, row.id],
+                |_| Ok(()),
+            )?.is_empty() {
+                return Err(Error::Write(
+                    "replacement requires explicit deadline bindings",
+                ));
+            }
+            writer.upsert(relation, row)?;
+            for (position, id, bytes) in exact {
+                db.execute(
+                    "INSERT INTO label_deadlines (lineage, relation, row_id, class, position, binding)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    params![relation.lineage.0, relation.relation.0, row.id, id, position, bytes],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Deletes a row and its exact deadline bindings in the same batch.
+    pub fn delete_row(&mut self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
+        let writer = self.writer;
+        self.mutate(|base, delta, _| {
+            if let Some(row) = writer.get(relation, id)? {
+                for (_, class) in row_label_positions(&row) {
+                    delta.class(base, class)?;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(writer.delete(relation, id)?)
+    }
+
+    /// Interns a plain label and returns its durable ID for use in this batch.
+    pub fn intern_class(&mut self, label: Label) -> Result<LabelClassId> {
+        self.intern_factored_class(label, Vec::new())
+    }
+
+    /// Interns the class of a label whose expiry slots share one deadline.
+    pub fn intern_factored_class(
+        &mut self,
+        label: Label,
+        exchanges: Vec<Exchange>,
+    ) -> Result<LabelClassId> {
+        let label = self.mutate(|_, _, _| {
+            let label = class::factored(label, exchanges)?;
+            let independent = {
+                let mut deadlines = class::deadlines(&label);
+                deadlines
+                    .next()
+                    .is_some_and(|first| deadlines.any(|deadline| deadline != first))
+            };
+            if independent {
+                return Err(Error::Write(
+                    "independent deadlines require exact row bindings",
+                ));
+            }
+            Ok(label)
+        })?;
+        self.intern_class_shape(&label)
+    }
+
+    /// Interns a resolved kernel label's shape. The row supplies its deadline bindings.
+    pub fn intern_class_shape(&mut self, label: &FactoredLabel) -> Result<LabelClassId> {
+        self.mutate(|base, delta, db| {
+            let class = Class::from_label(label);
+            if let Some(id) = delta.class_ids.get(&class.label) {
+                return Ok(*id);
+            }
+            if let Some(id) = base.shapes.get(&class.label) {
+                return Ok(*id);
+            }
+            let id = next_class_id(base.classes.len(), delta.classes.len())?;
+            let bytes = codec::encode_class(&class, |atom| {
+                if let Some(&id) = delta.atoms.get(&atom).or_else(|| base.atoms.get(&atom)) {
+                    return Ok(id);
+                }
+                let id = next_class_id(base.atoms.len(), delta.atoms.len())?;
+                db.execute(
+                    "INSERT INTO label_atoms VALUES (?, ?)",
+                    params![id, codec::encode_atom(&atom)?],
+                )?;
+                delta.atoms.insert(atom, id);
+                Ok(id)
+            })?;
+            db.execute("INSERT INTO label_dict VALUES (?, ?)", params![id, bytes])?;
+            delta.class_ids.insert(class.label.clone(), id);
+            delta.classes.push(class);
+            Ok(id)
+        })
+    }
+
+    /// Appends the declaration admitted by the policy writer and advances its position.
+    pub fn record_policy(&mut self, key: PolicyKey, policy: PolicyDef) -> Result<()> {
+        self.mutate(|_, delta, db| {
+            let position = next_position(delta.position.policy)?;
+            let bytes = codec::encode_policy(key, &policy)?;
+            db.execute(
+                "INSERT INTO policies VALUES (?, ?)",
+                params![position, bytes],
+            )?;
+            delta.policies.insert(key, policy);
+            delta.position.policy = position as u64;
+            Ok(())
+        })
+    }
+
+    /// Appends a grant supplied by the trusted policy writer.
+    pub fn record_grant(&mut self, grant: Grant) -> Result<()> {
+        self.record_grant_entry(GrantRecord::Grant(grant))
+    }
+
+    /// Appends a revocation for a currently active grant.
+    pub fn record_revocation(&mut self, id: GrantId) -> Result<()> {
+        self.record_grant_entry(GrantRecord::Revocation(id))
+    }
+
+    /// Claims one use of evidence in its confidentiality class. A duplicate
+    /// poisons the transaction even if the caller handles the error.
+    pub fn record_consumed_claim(&mut self, claim: ConsumedClaim) -> Result<()> {
+        self.record_grant_entry(GrantRecord::ConsumedClaim(claim))
+    }
+
+    fn record_grant_entry(&mut self, record: GrantRecord) -> Result<()> {
+        self.mutate(|base, delta, db| {
+            let position = next_position(delta.position.grants)?;
+            let bytes = codec::encode_grant(&record)?;
+            let classes = &delta.classes;
+            delta
+                .grants
+                .stage(&base.grant_state, record, |id| {
+                    class_entry(base, classes, id).map(|class| &class.label)
+                })
+                .map_err(|error| Error::Write(error.check()))?;
+            db.execute("INSERT INTO grants VALUES (?, ?)", params![position, bytes])?;
+            delta.position.grants = position as u64;
+            Ok(())
+        })
+    }
+
+    /// Routes validation and SQL failures through the same poison mechanism as rows.
+    fn mutate<T>(
+        &mut self,
+        f: impl FnOnce(&LabelStore, &mut PendingLabelDelta, &Database) -> Result<T>,
+    ) -> Result<T> {
+        let mut rejected = None;
+        self.writer
+            .write_op(|db| binding_result(f(self.base, &mut self.delta, db), &mut rejected))
+            .map_err(|error| restore_error(error, rejected))
+    }
+}
+
+impl PendingLabelDelta {
+    fn class<'a>(&'a self, base: &'a LabelStore, id: LabelClassId) -> Result<&'a Class> {
+        class_entry(base, &self.classes, id).ok_or(Error::Write("unknown durable row label class"))
+    }
+}
+
+fn class_entry<'a>(
+    base: &'a LabelStore,
+    staged: &'a [Class],
+    id: LabelClassId,
+) -> Option<&'a Class> {
+    let index = id as usize;
+    if let Some(entry) = base.classes.get(index) {
+        Some(&entry.class)
+    } else {
+        staged.get(index - base.classes.len())
+    }
+}
+
+fn row_label_positions(row: &Row) -> impl Iterator<Item = (LabelPosition, LabelClassId)> + '_ {
+    use LabelPosition::*;
+    let RowLabels {
+        declared,
+        derived,
+        integrity,
+        existence,
+        link,
+    } = row.labels;
+    [
+        (RowDeclared, declared),
+        (RowDerived, derived),
+        (RowIntegrity, integrity),
+        (RowExistence, existence),
+        (RowLink, link),
+    ]
+    .into_iter()
+    .chain(
+        row.field_labels
+            .iter()
+            .map(|(&field, &class)| (Field(field), class)),
+    )
+    .chain(row.reference_labels.iter().flat_map(
+        |(
+            &field,
+            &ReferenceLabels {
+                link,
+                supplier,
+                requirement,
+            },
+        )| {
+            [
+                (RefLink(field), link),
+                (RefSupplier(field), supplier),
+                (RefRequirement(field), requirement),
+            ]
+        },
+    ))
+    .chain(
+        row.visibility
+            .iter()
+            .map(|(&index, &class)| (Visibility(index), class)),
+    )
+}
+
+fn next_class_id(committed: usize, staged: usize) -> Result<u32> {
+    u32::try_from(committed + staged).map_err(|_| Error::Write("label IDs exhausted"))
+}
+
+fn next_position(current: u64) -> Result<i64> {
+    i64::try_from(current + 1).map_err(|_| Error::Write("label log positions exhausted"))
+}
+
+fn check_id(record: Record<'_>, expected: usize) -> Result<u32> {
+    let id =
+        u32::try_from(record.id).map_err(|_| record.error(0, "class or atom ID out of range"))?;
+    if id as usize != expected {
+        return Err(record.error(0, "noncontiguous class or atom IDs"));
+    }
+    Ok(id)
+}
+
+fn check_position(record: Record<'_>, previous: u64) -> Result<u64> {
+    if u64::try_from(record.id) != Ok(previous + 1) {
+        return Err(record.error(0, "noncontiguous log position"));
+    }
+    Ok(previous + 1)
+}
+
+/// Decodes directly from the row buffer under the caller's stable snapshot.
+fn scan(
+    db: &Database,
+    table: &'static str,
+    column: &'static str,
+    mut visit: impl FnMut(Record<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut rejected = None;
+    db.scan(
+        &format!("SELECT id, {column} FROM {table} ORDER BY id"),
+        [],
+        |row| {
+            let id = row.get(0)?;
+            let result = match row.get_ref(1)? {
+                ValueRef::Blob(bytes) => visit(Record { table, id, bytes }),
+                _ => Err(Record {
+                    table,
+                    id,
+                    bytes: &[],
+                }
+                .error(0, "expected a SQLite BLOB")),
+            };
+            binding_result(result.map(|()| true), &mut rejected)
+        },
+    )
+    .map_err(|error| restore_error(error, rejected))
+}
+
+/// Preserves a label error while signaling failure through the binding's
+/// transaction and snapshot boundaries.
+fn binding_result<T>(result: Result<T>, rejected: &mut Option<Error>) -> binding::Result<T> {
+    result.map_err(|error| match error {
+        Error::Binding(error) => error,
+        error => {
+            *rejected = Some(error);
+            binding::Error::Format("Label operation rejected")
+        }
+    })
+}
+
+fn restore_error(error: binding::Error, rejected: Option<Error>) -> Error {
+    match error {
+        binding::Error::Format("Label operation rejected") => rejected.unwrap_or(error.into()),
+        error => error.into(),
+    }
+}

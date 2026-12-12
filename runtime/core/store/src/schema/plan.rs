@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS relation_schema (
     PRIMARY KEY (lineage, relation)) WITHOUT ROWID;
 ";
 
+pub(crate) const LABEL_DEADLINES: &str = r"
+CREATE TABLE IF NOT EXISTS label_deadlines (
+    lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
+    class INTEGER NOT NULL, position INTEGER NOT NULL, binding BLOB NOT NULL,
+    PRIMARY KEY (lineage, relation, row_id, class, position)) WITHOUT ROWID;
+";
+
 pub(crate) const HEADER: [&str; 13] = [
     "id",
     "part",

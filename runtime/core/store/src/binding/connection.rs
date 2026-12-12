@@ -4,7 +4,7 @@
 
 use std::{cell::Cell, path::Path, time::Duration};
 
-use rusqlite::{Connection, OpenFlags, Params, Row, StatementStatus};
+use rusqlite::{Connection, OpenFlags, Params, Row, StatementStatus, types::ValueRef};
 
 use super::{Result, probe};
 
@@ -39,6 +39,12 @@ pub struct Work {
 pub(crate) struct Database {
     pub(super) db: Connection,
     work: Cell<Work>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct DatabaseIdentity {
+    pub(crate) instance_id: [u8; 32],
+    pub(crate) generation: u64,
 }
 
 impl Database {
@@ -100,6 +106,27 @@ impl Database {
 
     pub(crate) fn batch(&self, sql: &str) -> Result<()> {
         self.run(|db| Ok(db.execute_batch(sql)?))
+    }
+
+    /// Returns the persisted database identity and its current restore generation.
+    pub(crate) fn identity(&self) -> Result<DatabaseIdentity> {
+        self.run(|db| {
+            Ok(db.query_row(
+                "SELECT v, COALESCE((SELECT v FROM meta WHERE k = 'generation'), 0)
+                 FROM meta WHERE k = 'store_instance_id'",
+                [],
+                |row| {
+                    let generation = match row.get_ref(1)? {
+                        ValueRef::Blob(_) => u64::from_le_bytes(row.get(1)?),
+                        _ => row.get(1)?,
+                    };
+                    Ok(DatabaseIdentity {
+                        instance_id: row.get(0)?,
+                        generation,
+                    })
+                },
+            )?)
+        })
     }
 
     pub(crate) fn query<T>(
