@@ -43,6 +43,7 @@ describe("check-key-creation", () => {
         `import { ed25519 } from "@noble/curves/abstract/edwards.js";`,
         `import * as wc from "@noble/curves/webcrypto.js";`,
         `import { weierstrass } from "@noble/curves/abstract/weierstrass.js";`,
+        `import nacl from "npm:tweetnacl@1.0.3";`,
       ].join("\n");
       expect(keyCreations(source, "x.ts").map((found) => found.line)).toEqual([
         1,
@@ -51,6 +52,7 @@ describe("check-key-creation", () => {
         4,
         5,
         6,
+        7,
       ]);
     });
 

@@ -154,7 +154,7 @@ Each of these gates fails CI on its own, and none of them run as part of
   `importKey()`, through Node's `generateKeyPair()`, `generateKeyPairSync()` or
   `createPrivateKey()`, or by importing `@noble/ed25519` or the Ed25519,
   NIST-curve, generic Edwards-curve, generic Weierstrass-curve or WebCrypto
-  modules of `@noble/curves`. Every principal's keys come from `base/identity`,
+  modules of `@noble/curves`, or `tweetnacl`. Every principal's keys come from `base/identity`,
   which signs with ML-DSA-65 keys and keeps Ed25519 only for identities made
   before them (`docs/specs/hybrid-identity.md`); a key made elsewhere would
   sign with a forgeable algorithm alone. Tests are exempt, by name or by the

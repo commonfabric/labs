@@ -37,7 +37,7 @@ authority to its ML-DSA-65 key, and the test vectors in
 
 Similarly, a `SpaceKey` is a generated (non-derived) keypair representing an
 identity of a "space". When `SpaceKey` is generated, it immediately delegates
-access to a `PersonaKey` before burning its private key.
+access to the identity that created it before burning its private key.
 
 ## Key Derivation
 
