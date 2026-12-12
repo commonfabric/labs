@@ -54,6 +54,10 @@ impl<'a> Checker<'a, '_> {
                     let T::Literal(n) = c.annotation(&i.index_type)? else {
                         return Err(c.bad(s, "write a constant field name"));
                     };
+                    if let Some(field) = obj.fields().and_then(|fields| fields.get(&n)) {
+                        c.budget.charge(&c.file, field.attributes.len())?;
+                        c.attributes.extend_from_slice(&field.attributes);
+                    }
                     c.member(obj, &n, s)?
                 }
                 TSTypeQuery(q) => {
@@ -135,7 +139,9 @@ impl<'a> Checker<'a, '_> {
                 .type_annotation
                 .as_ref()
                 .ok_or_else(|| self.bad(p.span, "write the field type"))?;
+            let outer = std::mem::take(&mut self.attributes);
             let mut ty = self.annotation(&a.type_annotation)?;
+            let attributes = std::mem::replace(&mut self.attributes, outer);
             let default = matches!(ty, T::Default(_));
             if let T::Default(x) = ty {
                 ty = (*x).clone();
@@ -150,6 +156,7 @@ impl<'a> Checker<'a, '_> {
                 name,
                 Field {
                     ty,
+                    attributes,
                     readonly: p.readonly,
                     default,
                 },
@@ -303,8 +310,12 @@ impl<'a> Checker<'a, '_> {
                     | "MaxConfidentiality" | "WriteAuthorizedBy" | "Cfc" | "Reclassified"
                     | "ExactCopy",
                     [t, _],
-                ) => t.clone(),
+                ) => {
+                    self.attributes.push((n.clone(), args.get(1).cloned()));
+                    t.clone()
+                }
                 ("Default", [t, d]) => {
+                    self.attributes.push((n.clone(), Some(d.clone())));
                     if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
                         self.require(d, t, s)?
                     }
@@ -531,8 +542,13 @@ impl<'a> Checker<'a, '_> {
         if args.is_empty()
             && let Some(t) = self.params.get(&k).or_else(|| self.aliases.get(&k))
         {
+            if let Some(attrs) = self.alias_attributes.get(&k) {
+                self.budget.charge(&self.file, attrs.len())?;
+                self.attributes.extend_from_slice(attrs);
+            }
             return Ok(t.clone());
         }
+        let start = self.attributes.len();
         let d = self
             .source()
             .decls
@@ -588,6 +604,8 @@ impl<'a> Checker<'a, '_> {
             self.charge_type(&t)?;
             return Ok(t);
         }
+        self.alias_attributes
+            .insert(k.clone(), self.attributes[start..].to_vec());
         self.aliases.insert(k, t.clone());
         self.save(
             match d {

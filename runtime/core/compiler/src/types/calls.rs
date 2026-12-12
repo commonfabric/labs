@@ -71,7 +71,9 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments)?;
+        let outer = std::mem::take(&mut self.attributes);
         let ts = self.arguments(call.type_arguments.as_deref())?;
+        let attributes = std::mem::replace(&mut self.attributes, outer);
         if let Some(a) = &call.type_arguments {
             for (node, ty) in a.params.iter().zip(&ts) {
                 self.save(node.span(), ty)?;
@@ -88,6 +90,16 @@ impl<'a> Checker<'a, '_> {
         } else if !ts.is_empty() && !matches!(callee, T::Author(_)) {
             return Err(self.error(s, "unexpected type arguments"));
         }
+        if !attributes.is_empty() && matches!(&callee, T::Author(n) if n=="pattern" || n=="handler")
+        {
+            self.facts
+                .decorated_records
+                .insert((self.file.clone(), s.start));
+        }
+        self.facts.calls.insert(
+            (self.file.clone(), s.start, s.end),
+            (call, callee.clone(), ts.clone()),
+        );
         let args = args.as_slice();
         match (callee, args) {
             (T::Author(n), _) => self.author(&n, &ts, args, s),
@@ -316,6 +328,9 @@ impl<'a> Checker<'a, '_> {
             _ => obj.owner(),
         };
         let writes = self.table.writes(owner, n);
+        if writes {
+            self.facts.writes.insert((self.file.clone(), s.start));
+        }
         let result = match (obj, n, args) {
             (T::Writable(t), "get", []) => (**t).clone(),
             (T::Writable(t), "set", [x]) => {

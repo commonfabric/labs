@@ -242,6 +242,16 @@ fn parse<'a>(
     }
     for node in nodes.iter() {
         match node.kind() {
+            #[cfg(not(feature = "oxc-0-158"))]
+            AstKind::StringLiteral(l) if l.lone_surrogates => {
+                return Err(Diagnostic::at(
+                    file,
+                    text,
+                    l.span.start as usize,
+                    "PLAN-55",
+                    "use a well-formed Unicode string",
+                ));
+            }
             AstKind::VariableDeclarator(var) => {
                 if let Some(binding) = var.id.get_binding_identifier()
                     && let Some(Expression::CallExpression(call)) =
@@ -568,8 +578,8 @@ impl Linker<'_> {
 pub(crate) fn analyze(
     request: &CompileRequest,
     budget: &mut Budget,
-    check: bool,
-) -> Result<Analysis, Vec<Diagnostic>> {
+    stage: crate::Stage,
+) -> Result<crate::Output, Vec<Diagnostic>> {
     let arena = Allocator::default();
     let mut sources = BTreeMap::new();
     let mut modules = BTreeMap::new();
@@ -630,8 +640,22 @@ pub(crate) fn analyze(
             }
         }
     }
-    if check {
-        crate::types::check(&sources, &linked, &mut analysis, budget)?;
+    let mut executable = None;
+    if stage != crate::Stage::Bind {
+        let facts = crate::types::check(&sources, &linked, &mut analysis, budget)?;
+        if stage == crate::Stage::Emit {
+            let graph = crate::resolve::Graph {
+                request,
+                sources: &sources,
+                facts,
+                analysis: &analysis,
+                budget,
+            };
+            executable = crate::lower::compile(graph)?.map(Box::new);
+        }
     }
-    Ok(analysis)
+    Ok(crate::Output {
+        analysis,
+        executable,
+    })
 }

@@ -24,12 +24,13 @@ mod calls;
 mod expressions;
 mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
-type Key = (String, SymbolId);
-type Fields = Map<String, Field>;
+pub(crate) type Key = (String, SymbolId);
+pub(crate) type Fields = Map<String, Field>;
 type Path = (Key, Vec<String>);
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Field {
-    ty: Ty,
+pub(crate) struct Field {
+    pub ty: Ty,
+    pub attributes: Vec<(String, Option<Ty>)>,
     readonly: bool,
     default: bool,
 }
@@ -37,19 +38,20 @@ impl Field {
     fn new(ty: Ty) -> Self {
         Self {
             ty,
+            attributes: vec![],
             readonly: false,
             default: false,
         }
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
+pub(crate) enum Mode {
     Mutable,
     Readonly,
     Collection,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Ty {
+pub(crate) enum Ty {
     Bool,
     Number,
     Int,
@@ -125,7 +127,7 @@ impl Ty {
                 .collect(),
         ))
     }
-    fn fields(&self) -> Option<&Fields> {
+    pub(crate) fn fields(&self) -> Option<&Fields> {
         match self {
             Self::Record(f) | Self::Row(_, f) => Some(f),
             Self::Instance(t) => t.fields(),
@@ -231,12 +233,12 @@ impl Ty {
     }
 }
 pub(crate) struct Source<'a> {
-    program: &'a Program<'a>,
-    refs: Map<u32, SymbolId>,
-    decls: Map<SymbolId, AstKind<'a>>,
+    pub program: &'a Program<'a>,
+    pub refs: Map<u32, SymbolId>,
+    pub decls: Map<SymbolId, AstKind<'a>>,
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
-    constant: Set<SymbolId>,
+    pub constant: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
 }
@@ -313,7 +315,19 @@ struct Flow {
     facts: Map<Path, Ty>,
     writes: bool,
 }
+type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
+
+#[derive(Default)]
+pub(crate) struct Facts<'a> {
+    pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    pub decorated_records: Set<(String, u32)>,
+    pub writes: Set<(String, u32)>,
+}
+
 struct Checker<'a, 'b> {
+    facts: Facts<'a>,
+    attributes: Vec<(String, Option<Ty>)>,
+    alias_attributes: Map<Key, Vec<(String, Option<Ty>)>>,
     file: String,
     sources: &'b Map<&'a str, Source<'a>>,
     exports: &'b Map<String, Exports>,
@@ -335,8 +349,11 @@ pub(crate) fn check<'a>(
     exports: &Map<String, Exports>,
     analysis: &mut Analysis,
     budget: &mut Budget,
-) -> std::result::Result<(), Vec<Diagnostic>> {
+) -> std::result::Result<Facts<'a>, Vec<Diagnostic>> {
     let mut c = Checker {
+        facts: Facts::default(),
+        attributes: vec![],
+        alias_attributes: Map::new(),
         file: String::new(),
         sources,
         exports,
@@ -396,7 +413,7 @@ pub(crate) fn check<'a>(
             c.statement(st, None, &mut vec![])?;
         }
     }
-    Ok(())
+    Ok(c.facts)
 }
 impl<'a> Checker<'a, '_> {
     fn source(&self) -> &Source<'a> {

@@ -74,11 +74,32 @@ impl SubprocessCompiler {
         timeout: Duration,
         memory_limit: usize,
     ) -> Result<CompileResponse, Failure> {
+        self.run(request, timeout, memory_limit, false)
+    }
+
+    /// Checks the same language fixtures under the worker's resource limits.
+    pub fn check_types(
+        &self,
+        request: &CompileRequest,
+        timeout: Duration,
+        memory_limit: usize,
+    ) -> Result<CompileResponse, Failure> {
+        self.run(request, timeout, memory_limit, true)
+    }
+
+    fn run(
+        &self,
+        request: &CompileRequest,
+        timeout: Duration,
+        memory_limit: usize,
+        types_only: bool,
+    ) -> Result<CompileResponse, Failure> {
         let start = Instant::now();
         let input = request.encode()?;
         let mut child = Command::new(&self.executable)
             .env_clear()
             .arg(memory_limit.to_string())
+            .args(types_only.then_some("--check-types"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

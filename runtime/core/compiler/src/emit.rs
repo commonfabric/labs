@@ -1,7 +1,8 @@
 //! Builds the executable sections and gates their canonical bytes on PLAN-7.
 
 use commonfabric_core_ir::plan::{
-    CodecError, ExecutablePlan, Header, LineageId, PlanHash, encode_executable,
+    CodecError, DebugInfo, ExecutablePlan, Header, LineageId, Plan, PlanHash,
+    decode_hashed_executable, encode_executable, encode_plan,
 };
 use commonfabric_core_verify::{BOOTSTRAP_EXECUTION_PROFILE, PlanRejection, verify_plan};
 
@@ -46,9 +47,30 @@ pub fn new_plan(lineage: LineageId) -> ExecutablePlan {
 
 /// Publishes bytes only after the verifier accepts the complete executable.
 pub fn emit(plan: &ExecutablePlan) -> Result<Artifact, EmitError> {
-    let verified = verify_plan(plan).map_err(EmitError::Invalid)?;
-    Ok(Artifact {
-        bytes: encode_executable(plan).map_err(EmitError::Encoding)?,
-        hash: verified.hash(),
+    let bytes = encode_executable(plan).map_err(|e| EmitError::Invalid(e.into()))?;
+    let (decoded, hash) =
+        decode_hashed_executable(&bytes).map_err(|e| EmitError::Invalid(e.rule.into()))?;
+    let verified = verify_plan(&decoded).map_err(EmitError::Invalid)?;
+    if verified.hash() != hash {
+        return Err(EmitError::Invalid(PlanRejection::HashMismatch));
+    }
+    Ok(Artifact { bytes, hash })
+}
+
+/// The client loads only the executable prefix. Keep the codec's authenticated
+/// debug frame separate so it can be appended without changing plan identity.
+pub(crate) fn with_debug(
+    executable: ExecutablePlan,
+    debug: DebugInfo,
+) -> Result<(Artifact, Vec<u8>), EmitError> {
+    let artifact = emit(&executable)?;
+    let bytes = encode_plan(&Plan {
+        executable,
+        debug: Some(debug),
     })
+    .map_err(EmitError::Encoding)?;
+    let frame = bytes
+        .strip_prefix(artifact.bytes.as_slice())
+        .ok_or(EmitError::Encoding(CodecError::InvalidDebugHash))?;
+    Ok((artifact, frame.to_vec()))
 }

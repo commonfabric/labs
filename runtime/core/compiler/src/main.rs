@@ -24,7 +24,11 @@ fn main() -> Result<(), commonfabric_core_compiler::isolated::Failure> {
     let input = read_frame(std::io::stdin().lock())?;
     let request = CompileRequest::decode(&input)?;
     drop(input);
-    let response = compile_in_process(&request);
+    let response = if std::env::args().nth(2).as_deref() == Some("--check-types") {
+        commonfabric_core_compiler::check_types(&request)
+    } else {
+        compile_in_process(&request)
+    };
     write_frame(std::io::stdout().lock(), &response.encode()?)
 }
 

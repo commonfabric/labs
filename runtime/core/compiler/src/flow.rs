@@ -1,0 +1,402 @@
+//! Propagates source influences independently of the verifier. Static
+//! confidentiality decisions belong to the kernel, including public joins.
+
+use crate::{Diagnostic as Error, Severity};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel as kernel;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Decision {
+    Allowed,
+    Refused,
+    DecidedAtRunTime,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct Influence {
+    pub file: String,
+    pub start: u32,
+    pub length: u32,
+    pub function: u32,
+    pub read: String,
+    pub location: String,
+    pub calls: Vec<String>,
+    pub policy: Option<u32>,
+    pub dynamic: bool,
+}
+
+pub(crate) type Trace = BTreeSet<Influence>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub function: u32,
+    pub block_path: Vec<u32>,
+    pub instruction: u32,
+    pub sink: String,
+    pub location: String,
+    pub value: Vec<Influence>,
+    pub destination: Vec<Influence>,
+    pub branch: Vec<Influence>,
+    pub decision: Decision,
+}
+
+pub(crate) fn location(d: &Error) -> String {
+    format!("{}:{}:{}", d.file, d.line, d.column)
+}
+
+pub(crate) struct Sink {
+    pub site: InstructionSite,
+    pub name: String,
+    pub at: Error,
+    pub value: Trace,
+    pub branch: Trace,
+    pub ceiling: Vec<PolicyId>,
+    pub dynamic: bool,
+}
+
+fn label(policy: &PolicyDef) -> Option<kernel::Label> {
+    if policy.integrity != IntegrityExpr::None
+        || policy.authorized_writers.is_some()
+        || policy.authorship.is_some()
+        || policy.represented_principal.is_some()
+    {
+        return None;
+    }
+    let mut confidentiality = vec![];
+    for clause in &policy.confidentiality.clauses {
+        let mut alternatives = vec![];
+        for atom in &clause.alternatives {
+            let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
+                return None;
+            };
+            let name = std::str::from_utf8(value.index_key()).ok()?.to_owned();
+            alternatives.push(match atom.kind {
+                atom_kind::USER => kernel::Atom::User(name),
+                atom_kind::SERVICE => kernel::Atom::Service(name),
+                atom_kind::DISPLAYABLE_TO_USER => kernel::Atom::DisplayableToUser(name),
+                _ => return None,
+            });
+        }
+        confidentiality.push(alternatives);
+    }
+    Some(kernel::Label {
+        confidentiality,
+        integrity: vec![],
+    })
+}
+
+fn readers<'a>(labels: impl Iterator<Item = &'a kernel::Label>) -> String {
+    let clauses = labels
+        .flat_map(|l| &l.confidentiality)
+        .map(|clause| {
+            clause
+                .iter()
+                .map(|atom| format!("{atom:?}"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        })
+        .collect::<BTreeSet<_>>();
+    if clauses.is_empty() {
+        "public".into()
+    } else {
+        clauses.into_iter().collect::<Vec<_>>().join(" and ")
+    }
+}
+
+pub(crate) fn check(
+    plan: &ExecutablePlan,
+    sinks: Vec<Sink>,
+    budget: &mut crate::limits::Budget,
+) -> Result<Vec<Verdict>, Error> {
+    let mut out = vec![];
+    for sink in sinks {
+        let mut at = sink.at;
+        let inputs = sink.value.iter().chain(&sink.branch);
+        let mut work = 0usize;
+        for read in inputs.clone() {
+            work = work.saturating_add(
+                128 + read.file.len()
+                    + read.read.len()
+                    + read.calls.iter().map(String::len).sum::<usize>(),
+            );
+        }
+        budget.charge(&at.file, work)?;
+        let dynamic = sink.dynamic || inputs.clone().any(|i| i.dynamic);
+        let labels = inputs
+            .clone()
+            .filter_map(|i| i.policy.map(PolicyId))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .chain(sink.ceiling.iter().copied())
+            .map(|id| label(&plan.policies[&id]))
+            .collect::<Vec<_>>();
+        let policies = labels
+            .iter()
+            .map(|l| {
+                l.as_ref().map_or(
+                    kernel::DeclaredPolicy::Runtime,
+                    kernel::DeclaredPolicy::ConfidentialityOnly,
+                )
+            })
+            .collect::<Vec<_>>();
+        let terms = (0..labels.len())
+            .map(|i| kernel::LabelExpr::Declared(i as u32))
+            .collect::<Vec<_>>();
+        let (src, dst) = terms.split_at(terms.len() - sink.ceiling.len());
+        let source = if dynamic {
+            kernel::LabelExpr::Dynamic
+        } else {
+            kernel::LabelExpr::Join(src)
+        };
+        let answer = kernel::check_flows(&policies, &[(&source, &kernel::LabelExpr::Join(dst))])
+            .map_err(|_| at.clone())?;
+        let decision = match answer[0] {
+            kernel::FlowVerdict::Allowed => Decision::Allowed,
+            kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
+            kernel::FlowVerdict::Refused => Decision::Refused,
+        };
+        if decision == Decision::Refused {
+            let mut message = format!(
+                "{} at {} refused by the kernel (destination readers {})",
+                sink.name,
+                location(&at),
+                readers(labels[src.len()..].iter().flatten())
+            );
+            for (kind, trace) in [("value", &sink.value), ("branch", &sink.branch)] {
+                for i in trace {
+                    message.push_str(&format!(
+                        ". {kind} reads {} at {}{} (readers {})",
+                        i.read,
+                        i.location,
+                        if i.calls.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" via {}", i.calls.join(" → "))
+                        },
+                        readers(
+                            i.policy
+                                .and_then(|p| label(&plan.policies[&PolicyId(p)]))
+                                .iter()
+                        )
+                    ));
+                }
+            }
+            at.message =
+                format!("{message}. Write to a destination with the same readers as the source.");
+            at.severity = Severity::Error;
+            return Err(at);
+        }
+        out.push(Verdict {
+            function: sink.site.function.0,
+            block_path: sink.site.block_path,
+            instruction: sink.site.instruction,
+            location: location(&at),
+            sink: sink.name,
+            value: sink.value.into_iter().collect(),
+            destination: vec![],
+            branch: sink.branch.into_iter().collect(),
+            decision,
+        });
+    }
+    Ok(out)
+}
+
+/// Computes the transitive contract in callee-first order. An arm forwards
+/// its parent's slots and a call remaps each reference to the caller's slot.
+pub(crate) fn derive(
+    plan: &ExecutablePlan,
+    block: &Block,
+) -> Result<(EffectSummary, PlanKeys<FunctionId>), Error> {
+    let mut effects = EffectSummary::default();
+    let mut calls = PlanKeys::new();
+    let mut blocks = vec![block];
+    while let Some(b) = blocks.pop() {
+        for ins in &b.instructions {
+            match &ins.operation {
+                Operation::FieldGet { reference } | Operation::FieldSet { reference, .. } => {
+                    let ty = b.parameters[reference.0 as usize];
+                    let TypeDef::Reference {
+                        kind: RefKind::Writable { field, .. },
+                    } = plan.types[ty.0 as usize]
+                    else {
+                        return Err(Error::error("", "PLAN-45", "unresolved writable parameter"));
+                    };
+                    let through = if matches!(ins.operation, Operation::FieldGet { .. }) {
+                        &mut effects.reads.through_parameters
+                    } else {
+                        &mut effects.writes_through_parameters
+                    };
+                    through
+                        .entry(ParameterId(reference.0))
+                        .or_default()
+                        .insert(field);
+                }
+                Operation::RowGet { row, field } => {
+                    for (&relation, def) in &plan.relations {
+                        if def.row_type == b.parameters[row.0 as usize] {
+                            effects.reads.fields.insert(FieldUse {
+                                relation,
+                                field: *field,
+                            });
+                            effects.reads.relations.insert(relation);
+                        }
+                    }
+                }
+                Operation::RowCreate { relation, .. } => {
+                    effects.creates.insert(*relation);
+                }
+                Operation::RowScan { relation } => {
+                    effects.reads.relations.insert(*relation);
+                }
+                Operation::If { yes, no, .. } => {
+                    blocks.extend([&yes.body, &no.body]);
+                }
+                Operation::Call {
+                    function,
+                    arguments,
+                } => {
+                    calls.insert(*function);
+                    let e = &plan.functions[function.0 as usize].effects;
+                    effects.creates.extend(&e.creates);
+                    effects.reads.relations.extend(&e.reads.relations);
+                    effects.reads.fields.extend(e.reads.fields.iter().cloned());
+                    for (from, to) in [
+                        (
+                            &e.reads.through_parameters,
+                            &mut effects.reads.through_parameters,
+                        ),
+                        (
+                            &e.writes_through_parameters,
+                            &mut effects.writes_through_parameters,
+                        ),
+                    ] {
+                        for (p, fields) in from {
+                            to.entry(ParameterId(arguments[p.0 as usize].0))
+                                .or_default()
+                                .extend(fields);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((effects, calls))
+}
+
+/// A scalar function depends on its parameters. Stored-row access, mutation
+/// and context can also introduce labels at run time.
+pub(crate) fn result(body: &Block, effects: &EffectSummary) -> LabelExpr {
+    if effects != &EffectSummary::default() {
+        return LabelExpr::Dynamic;
+    }
+    LabelExpr::Join {
+        terms: (0..body.parameters.len() as u32)
+            .map(|p| LabelExpr::Param {
+                parameter: ParameterId(p),
+            })
+            .collect(),
+    }
+}
+
+/// Helpers are specialized at each call. A shared projection can have
+/// multiple callers after column pruning, so resolve the outermost call
+/// against the function of the particular output.
+pub(crate) fn debug(plan: &ExecutablePlan, flows: &[Verdict], notices: &[Error]) -> DebugInfo {
+    let mut callers = BTreeMap::<FunctionId, Vec<InstructionSite>>::new();
+    for (index, f) in plan.functions.iter().enumerate() {
+        let mut todo = vec![(vec![], &f.body)];
+        while let Some((path, block)) = todo.pop() {
+            for (i, ins) in block.instructions.iter().enumerate() {
+                match &ins.operation {
+                    Operation::Call { function, .. } => {
+                        callers.entry(*function).or_default().push(InstructionSite {
+                            function: FunctionId(index as u32),
+                            block_path: path.clone(),
+                            instruction: i as u32,
+                        })
+                    }
+                    Operation::If { yes, no, .. } => {
+                        for (arm, body) in [&yes.body, &no.body].into_iter().enumerate() {
+                            let mut nested = path.clone();
+                            nested.extend([i as u32, arm as u32]);
+                            todo.push((nested, body));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let mut spans = Vec::new();
+    let mut influences = PlanMap::new();
+    for v in flows {
+        let mut reads = vec![];
+        for (kind, trace) in [
+            (InfluenceKind::Value, &v.value),
+            (InfluenceKind::Branch, &v.branch),
+            (InfluenceKind::Destination, &v.destination),
+        ] {
+            for read in trace {
+                let file = files
+                    .iter()
+                    .position(|f| f == &read.file)
+                    .unwrap_or_else(|| {
+                        files.push(read.file.clone());
+                        files.len() - 1
+                    });
+                let mut function = FunctionId(read.function);
+                let mut call_chain = vec![];
+                for _ in &read.calls {
+                    let Some(sites) = callers.get(&function) else {
+                        break;
+                    };
+                    let site = sites
+                        .iter()
+                        .find(|site| site.function.0 == v.function)
+                        .unwrap_or(&sites[0]);
+                    call_chain.push(site.clone());
+                    function = site.function;
+                }
+                call_chain.reverse();
+                reads.push(commonfabric_core_ir::plan::Influence {
+                    span: spans.len() as u32,
+                    kind: kind.clone(),
+                    call_chain,
+                });
+                spans.push(SourceSpan {
+                    file: file as u32,
+                    start: read.start,
+                    length: read.length,
+                });
+            }
+        }
+        influences.insert(
+            InstructionSite {
+                function: FunctionId(v.function),
+                block_path: v.block_path.clone(),
+                instruction: v.instruction,
+            },
+            reads,
+        );
+    }
+    DebugInfo {
+        compiler_version: env!("CARGO_PKG_VERSION").into(),
+        files,
+        spans,
+        influences,
+        diagnostics: notices
+            .iter()
+            .map(|n| Diagnostic {
+                severity: DiagnosticSeverity::Notice,
+                message: format!("{} {} {}", location(n), n.rule, n.message),
+                span: None,
+                related: vec![],
+            })
+            .collect(),
+        author_names: PlanMap::new(),
+    }
+}

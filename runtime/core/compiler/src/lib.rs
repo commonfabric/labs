@@ -10,7 +10,14 @@ use serde::{Deserialize, Serialize};
 
 mod bundle;
 pub mod emit;
+pub mod flow;
 mod frontend;
+mod lower;
+mod resolve;
+#[cfg(not(feature = "oxc-0-158"))]
+use {compat_oxc_ast as ast_lib, compat_oxc_span as spans};
+#[cfg(feature = "oxc-0-158")]
+use {oxc_ast as ast_lib, oxc_span as spans};
 pub mod isolated;
 mod limits;
 pub mod lock;
@@ -39,6 +46,7 @@ pub struct CompileRequest {
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Severity {
     Error,
+    Notice,
 }
 
 /// Lines and UTF-16 columns are one-based.
@@ -83,26 +91,73 @@ impl Diagnostic {
     }
 }
 
-/// A checked source bundle or diagnostics. Analysis carries no executable.
+/// Canonical executable bytes and the accompanying, unhashed compiler report.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CompiledPlan {
+    pub plan_bytes: Vec<u8>,
+    pub plan_hash: [u8; 32],
+    pub debug_frame: Vec<u8>,
+    pub updated_lock: PlanLock,
+    pub diagnostics: Vec<Diagnostic>,
+    pub flows: Vec<flow::Verdict>,
+}
+
+impl CompiledPlan {
+    /// Includes the optional source-level debug section for tooling.
+    pub fn with_debug(&self) -> Vec<u8> {
+        [self.plan_bytes.as_slice(), self.debug_frame.as_slice()].concat()
+    }
+}
+
+/// A source-only module or a type-only check has no executable.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CompileResponse {
     Analyzed {
         lineage: String,
         bundle_hash: [u8; 32],
         analysis: Analysis,
+        executable: Option<Box<CompiledPlan>>,
     },
     Rejected(Vec<Diagnostic>),
 }
 
 /// Validates the entire bundle before parsing any module.
 pub fn compile_in_process(request: &CompileRequest) -> CompileResponse {
-    match analyze(request, true) {
-        Ok((bundle_hash, analysis)) => CompileResponse::Analyzed {
+    compile(request, Stage::Emit)
+}
+
+/// Runs the language checker independently of executable support.
+pub fn check_types(request: &CompileRequest) -> CompileResponse {
+    compile(request, Stage::Types)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Bind,
+    Types,
+    Emit,
+}
+
+struct Output {
+    analysis: Analysis,
+    executable: Option<Box<CompiledPlan>>,
+}
+
+fn compile(request: &CompileRequest, stage: Stage) -> CompileResponse {
+    match analyze(request, stage) {
+        Ok((
+            bundle_hash,
+            Output {
+                analysis,
+                executable,
+            },
+        )) => CompileResponse::Analyzed {
             lineage: request
                 .lock
                 .as_ref()
                 .map(|lock| lock.lineage.clone())
                 .unwrap_or_else(|| lock::default_lineage(&analysis, &request.entry)),
+            executable,
             bundle_hash,
             analysis,
         },
@@ -112,14 +167,14 @@ pub fn compile_in_process(request: &CompileRequest) -> CompileResponse {
 
 /// Runs only parsing and binding resolution for the source census.
 pub fn resolve_bindings(request: &CompileRequest) -> Result<Analysis, Vec<Diagnostic>> {
-    analyze(request, false).map(|(_, a)| a)
+    analyze(request, Stage::Bind).map(|(_, a)| a.analysis)
 }
 impl From<Diagnostic> for Vec<Diagnostic> {
     fn from(d: Diagnostic) -> Self {
         vec![d]
     }
 }
-fn analyze(request: &CompileRequest, check: bool) -> Result<([u8; 32], Analysis), Vec<Diagnostic>> {
+fn analyze(request: &CompileRequest, stage: Stage) -> Result<([u8; 32], Output), Vec<Diagnostic>> {
     let mut budget = limits::validate(request)?;
     request
         .lock_mode
@@ -134,7 +189,7 @@ fn analyze(request: &CompileRequest, check: bool) -> Result<([u8; 32], Analysis)
     let analysis = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(limits::STACK_BYTES)
-            .spawn_scoped(scope, || frontend::analyze(request, &mut budget, check))
+            .spawn_scoped(scope, || frontend::analyze(request, &mut budget, stage))
             .map_err(|_| fault())?
             .join()
             .map_err(|_| fault())?
