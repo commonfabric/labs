@@ -20,7 +20,7 @@ mod native {
     use serde::Deserialize;
     use tokio::{net::TcpListener, signal};
 
-    const USAGE: &str = "Usage: commonfabric-row-server [--dev-principals COUNT] CONFIG.json";
+    const USAGE: &str = "Usage: commonfabric-row-server [--dev-principals COUNT] [--dev-origin ORIGIN]... CONFIG.json";
 
     #[derive(Deserialize)]
     struct Config {
@@ -30,6 +30,8 @@ mod native {
         server: Option<String>,
         #[serde(default)]
         principals: Vec<String>,
+        #[serde(default)]
+        dev_origins: Vec<String>,
         #[serde(flatten)]
         mode: Mode,
     }
@@ -64,6 +66,7 @@ mod native {
         let mut args = env::args_os().skip(1);
         let mut config = None;
         let mut dev = None;
+        let mut dev_origins = Vec::new();
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => {
@@ -79,12 +82,21 @@ mod native {
                         .ok_or("--dev-principals requires a count from 1 to 64")?;
                     dev = Some(count);
                 }
+                Some("--dev-origin") => {
+                    let origin = args
+                        .next()
+                        .and_then(|arg| arg.into_string().ok())
+                        .filter(|arg| !arg.starts_with('-'))
+                        .ok_or("--dev-origin requires an HTTP or HTTPS origin")?;
+                    dev_origins.push(origin);
+                }
                 Some(flag) if flag.starts_with('-') => return Err(USAGE.into()),
                 _ if config.is_none() => config = Some(PathBuf::from(arg)),
                 _ => return Err(USAGE.into()),
             }
         }
-        let config: Config = serde_json::from_slice(&fs::read(config.ok_or(USAGE)?)?)?;
+        let mut config: Config = serde_json::from_slice(&fs::read(config.ok_or(USAGE)?)?)?;
+        config.dev_origins.extend(dev_origins);
         let dev = dev.unwrap_or_default();
         if dev > 0 && !config.listen.ip().is_loopback() {
             return Err("Development principals require a loopback listener".into());
@@ -103,7 +115,8 @@ mod native {
             return Err("Configure at least one authorized principal".into());
         }
         let auth = Auth::new(server, principals, dev, Duration::from_secs(30), 1_024)
-            .map_err(std::io::Error::other)?;
+            .map_err(std::io::Error::other)?
+            .with_dev_origins(config.dev_origins)?;
         let static_dir = config.static_dir.canonicalize()?;
         let listener = TcpListener::bind(config.listen).await?;
         let config = match config.mode {

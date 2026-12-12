@@ -1,10 +1,12 @@
 //! One-use WebSocket challenges signed by an authorized Ed25519 identity.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
+    net::{Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
 
+use axum::http::uri::Authority;
 use commonfabric_core_store::events::PrincipalId;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,7 @@ pub struct Auth {
     server: String,
     allowed: HashSet<PrincipalId>,
     dev: Vec<SigningKey>,
+    pub(crate) dev_origins: BTreeMap<String, Authority>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -75,9 +78,26 @@ impl Auth {
             server: did(&server),
             allowed,
             dev,
+            dev_origins: BTreeMap::new(),
             pending: Semaphore::new(max_challenges),
             lifetime,
         })
+    }
+
+    /// Adds exact browser origins for loopback-proxied development sessions.
+    pub fn with_dev_origins(mut self, origins: Vec<String>) -> crate::HostResult<Self> {
+        for (index, origin) in origins.into_iter().enumerate() {
+            let authority = dev_authority(&origin).ok_or_else(|| {
+                format!(
+                    "Invalid development origin #{} in dev_origins or --dev-origin. \
+                     Expected http://host or https://host with an optional port and \
+                     no wildcard, credentials, path, query or fragment",
+                    index + 1
+                )
+            })?;
+            self.dev_origins.insert(origin, authority);
+        }
+        Ok(self)
     }
 
     /// Returns the identities provisioned for this space.
@@ -138,6 +158,46 @@ impl Auth {
         key.verify_strict(&payload, &signature).ok()?;
         (Instant::now() < challenge.expires).then_some(identity)
     }
+}
+
+/// Parses the authority alone so a trailing slash cannot become an implicit path.
+fn dev_authority(origin: &str) -> Option<Authority> {
+    let raw = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    if raw.contains(['@', '*']) {
+        return None;
+    }
+    let authority = raw.parse::<Authority>().ok()?;
+    let host = authority.host();
+    let suffix = raw.strip_prefix(host)?;
+    if !suffix.is_empty() {
+        let port = suffix.strip_prefix(':')?;
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
+    }
+    if let Some(ip) = host.strip_prefix('[') {
+        ip.strip_suffix(']')?.parse::<Ipv6Addr>().ok()?;
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        if name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            name.parse::<Ipv4Addr>().ok()?;
+        } else if name.len() > 253
+            || !name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+    }
+    Some(authority)
 }
 
 /// One pending authentication attempt and its bounded handshake slot.
