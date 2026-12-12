@@ -10,6 +10,8 @@ pub mod decisions;
 pub mod dictionary;
 mod factored;
 pub mod flows;
+#[cfg(any(target_arch = "wasm32", test))]
+pub mod index;
 mod integrity;
 #[cfg(any(target_arch = "wasm32", test))]
 mod order;

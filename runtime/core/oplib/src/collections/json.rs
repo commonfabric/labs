@@ -1,12 +1,10 @@
 //! JSON syntax and typed boundary validation for inert local data.
 
-use std::collections::BTreeMap;
-
 use crate::{Fault, Fuel, numeric, text::Text, value::ScalarValue};
 
 use super::{
-    Data, Error, MAX_DEPTH, MAX_VALUE_BYTES, Result, UNDEFINED, VALUE_HEADER, boolean, bytes_add,
-    elements, record, text,
+    Data, Error, MAX_DEPTH, MAX_VALUE_BYTES, Positions, Result, UNDEFINED, VALUE_HEADER, boolean,
+    bytes_add, elements, record, text,
 };
 
 pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
@@ -214,7 +212,7 @@ impl Parser<'_> {
     fn object(&mut self, depth: usize) -> Result<Data> {
         self.take()?;
         let mut fields: Vec<(Vec<u16>, Data)> = Vec::new();
-        let mut positions = BTreeMap::new();
+        let mut positions = Positions::new();
         if !self.eat(b'}') {
             loop {
                 let key = self.string()?;

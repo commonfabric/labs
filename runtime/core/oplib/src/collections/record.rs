@@ -1,10 +1,8 @@
 //! Ordered own-property access and enumeration without prototype behavior.
 
-use std::collections::BTreeMap;
-
 use crate::{Fuel, value::ScalarValue};
 
-use super::{Data, Error, Result, UNDEFINED, VALUE_HEADER, bytes_add, elements, text};
+use super::{Data, Error, Positions, Result, UNDEFINED, VALUE_HEADER, bytes_add, elements, text};
 
 pub(super) type Fields = Vec<(Vec<u16>, Data)>;
 
@@ -83,7 +81,7 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
             )
         }
         ("Object.assign", _) => {
-            let mut index = BTreeMap::new();
+            let mut index = Positions::new();
             for (at, (key, _)) in fields.iter().enumerate() {
                 fuel.charge(((key.len() * 2 + VALUE_HEADER) * 64) as u64)?;
                 index.insert(key.clone(), at);

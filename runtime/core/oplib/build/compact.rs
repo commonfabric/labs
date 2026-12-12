@@ -18,22 +18,24 @@ struct Mapping {
 
 impl Mapping {
     fn add(&mut self, c: char, replacement: impl Iterator<Item = char> + Clone) {
-        let page = (c as u32 >> 5) as u16;
+        let page = (c as u32 >> 8) as u16;
         if self.pages.last().is_none_or(|entry| entry.0 != page) {
             self.pages
                 .push((page, self.bytes.len().try_into().unwrap()));
             self.previous.fill(0);
             self.key = 0;
         }
-        let key = c as u8 & 31;
-        // Five bits for the key gap and three for the length, with
-        // an extra byte for the few long compatibility expansions.
+        let key = c as u8;
+        let gap = key - self.key;
+        // Short rows fit in one byte. A second byte extends both the
+        // length and the key gap for sparse pages and long expansions.
         let len = replacement.clone().count();
         assert!((1..=self.previous.len()).contains(&len));
-        self.bytes
-            .push((key - self.key) | (((len - 1).min(7) as u8) << 5));
-        if len >= 8 {
-            self.bytes.push(len as u8);
+        if gap < 32 && len <= 7 {
+            self.bytes.push(gap | ((len as u8 - 1) << 5));
+        } else {
+            self.bytes.push(0xe0 | (gap & 31));
+            self.bytes.push((gap & 0xe0) | len as u8);
         }
         self.key = key;
         for (i, scalar) in replacement.enumerate() {

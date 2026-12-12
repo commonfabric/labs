@@ -46,18 +46,23 @@ select_smaller() {
 }
 
 if command -v wasm-opt >/dev/null 2>&1; then
-  # Nearby specializations already share gzip history. Merging them into
-  # parameterized functions saves raw bytes but costs wire bytes there.
-  dedup=(--duplicate-function-elimination)
-  if ! command -v python3 >/dev/null; then
-    dedup+=(--merge-similar-functions --duplicate-function-elimination)
-  fi
-  # Folding common branch tails exposes redundant local stores and branches.
-  wasm-opt --all-features --shrink-level=2 "${dedup[@]}" \
-    --precompute-propagate --vacuum \
+  # Keep merged functions on the browser's existing instruction set.
+  # With all features enabled Binaryen can introduce typed call_ref.
+  # Inline only tiny wrappers before merging common bodies, then remove
+  # the unused arguments exposed by the merge.
+  wasm-opt --mvp-features --enable-bulk-memory --enable-sign-ext \
+    --enable-nontrapping-float-to-int --enable-reference-types \
+    --enable-multivalue --enable-mutable-globals --shrink-level=2 \
+    --duplicate-function-elimination --precompute-propagate --vacuum \
     --remove-unused-brs --optimize-instructions --vacuum --dce \
     --code-folding --rse --vacuum --merge-blocks --precompute-propagate \
     --remove-unused-brs --optimize-instructions --vacuum --dce \
+    --dae-optimizing --remove-unused-module-elements --duplicate-function-elimination \
+    --inlining --always-inline-max-function-size=3 \
+    --flexible-inline-max-function-size=0 --one-caller-inline-max-function-size=0 \
+    --vacuum --remove-unused-module-elements --duplicate-function-elimination \
+    --merge-similar-functions --duplicate-function-elimination \
+    --dae-optimizing --remove-unused-module-elements \
     "$input" -o "$scratch/dedup.wasm"
   select_smaller "$scratch/dedup.wasm" "wasm-opt dedup"
 fi

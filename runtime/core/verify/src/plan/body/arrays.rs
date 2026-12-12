@@ -73,7 +73,7 @@ impl ArrayMutations {
         let mut summaries = ArraySummaries {
             effects: vec![PlanSet::new(); self.callers.len()],
             pending: Vec::new(),
-            reachable: BTreeMap::new(),
+            reachable: TypePairs::new(),
         };
         for (function, identity, element) in self.direct {
             summaries.record(schema, function, identity, element)?;
@@ -97,7 +97,7 @@ struct ArraySummaries {
     pending: Vec<(FunctionId, usize, TypeId)>,
     // Recursive walks discover pairs in arbitrary order. Inserting into
     // a flat table here would allow quadratic work under a linear charge.
-    reachable: BTreeMap<(TypeId, TypeId), bool>,
+    reachable: TypePairs,
 }
 
 impl ArraySummaries {
@@ -138,7 +138,7 @@ fn reaches_array(
     schema: &Schema<'_>,
     ty: TypeId,
     element: TypeId,
-    reachable: &mut BTreeMap<(TypeId, TypeId), bool>,
+    reachable: &mut TypePairs,
 ) -> Check<bool> {
     schema.charge(1)?;
     if !schema.contains_reference(ty)? {

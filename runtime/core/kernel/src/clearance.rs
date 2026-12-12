@@ -17,6 +17,10 @@ pub struct Clearance {
 }
 
 #[derive(Debug, Eq, Hash, PartialEq)]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(feature = "serde")),
+    derive(Ord, PartialOrd)
+)]
 pub(crate) struct AccessRequirements {
     facts: Vec<Atom>,
     required_integrity: Vec<IntegrityPattern>,

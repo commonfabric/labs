@@ -24,6 +24,15 @@ mod truth;
 #[cfg(all(feature = "browser", not(feature = "server")))]
 pub use order::{sort_unique_by, stable_sort_by};
 
+crate::select_build! {
+    browser {
+        use order::Positions;
+    }
+    full {
+        type Positions<K> = std::collections::BTreeMap<K, usize>;
+    }
+}
+
 /// Sorts a table and returns whether its keys are distinct.
 #[cfg(any(not(feature = "browser"), feature = "server"))]
 pub fn sort_unique_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) -> bool {

@@ -153,7 +153,7 @@ def rewrite(data, references, indices):
     return result
 
 
-def permute(module, choose_order):
+def unpack(module):
     reader = Reader(module)
     if reader.take(8) != HEADER:
         raise ValueError("Invalid Wasm header")
@@ -171,13 +171,13 @@ def permute(module, choose_order):
     bodies = [code.frame() for _ in range(code.integer())]
     code.finish()
     refs = [list(Reader(body).calls()) for body in bodies]
-    order = choose_order(refs, bodies)
-    if len(types) != len(bodies) or sorted(order) != list(range(len(types))):
-        raise ValueError("Invalid browser function permutation")
-    inverse = [0] * len(order)
-    for new, old in enumerate(order):
-        inverse[old] = new
+    if len(types) != len(bodies):
+        raise ValueError("Invalid browser function count")
+    return sections, types, bodies, refs
 
+
+def assemble(sections, types, bodies, refs, order, inverse):
+    """Copies selected functions, redirecting references to their new indices."""
     count = leb(len(order))
     sections[3] = count + b"".join(leb(types[i]) for i in order)
     sections[10] = count + b"".join(
@@ -187,7 +187,71 @@ def permute(module, choose_order):
         if section in sections:
             data = sections[section]
             sections[section] = rewrite(data, Reader(data).references(section), inverse)
-    return HEADER + b"".join(bytes([k]) + frame(v) for k, v in sections.items()), inverse
+    return HEADER + b"".join(bytes([k]) + frame(v) for k, v in sections.items())
+
+
+def deduplicate(module):
+    """Shares identical private functions and then their identical callers."""
+    sections, types, bodies, refs = unpack(module)
+    # Keep every externally visible identity, including references obtained
+    # through a table or ref.func. Only direct calls can change targets.
+    visible = {
+        i
+        for section in (7, 9)
+        if section in sections
+        for _, _, i in Reader(sections[section]).references(section)
+    }
+    for body, calls in zip(bodies, refs):
+        visible.update(i for start, _, i in calls if body[start - 1] == 0xD2)
+
+    # Split each body into immutable instruction bytes and direct references.
+    # Only replace targets proved equivalent in an earlier round.
+    order = list(range(len(types)))
+    identity = order.copy()
+    zeros = [0] * len(types)
+    keys = [
+        (ty, bytes(rewrite(body, calls, zeros)))
+        for ty, body, calls in zip(types, bodies, refs)
+    ]
+    # Bound build time even for deep chains of forwarding functions.
+    for _ in range(8):
+        seen = {}
+        unique = []
+        for i in order:
+            key = keys[i], tuple(identity[j] for _, _, j in refs[i])
+            if i not in visible and key in seen:
+                identity[i] = seen[key]
+            else:
+                unique.append(i)
+                seen[key] = i
+        if len(unique) == len(order):
+            break
+        order = unique
+        identity = [identity[i] for i in identity]
+
+    if len(order) == len(types):
+        return module
+    positions = {i: n for n, i in enumerate(order)}
+    inverse = [positions[i] for i in identity]
+    for i, target in enumerate(identity):
+        if i != target and (
+            types[i] != types[target]
+            or rewrite(bodies[i], refs[i], inverse)
+            != rewrite(bodies[target], refs[target], inverse)
+        ):
+            raise ValueError("Browser function bodies differ after redirection")
+    return assemble(sections, types, bodies, refs, order, inverse)
+
+
+def permute(module, choose_order):
+    sections, types, bodies, refs = unpack(module)
+    order = choose_order(refs, bodies)
+    if sorted(order) != list(range(len(types))):
+        raise ValueError("Invalid browser function permutation")
+    inverse = [0] * len(order)
+    for new, old in enumerate(order):
+        inverse[old] = new
+    return assemble(sections, types, bodies, refs, order, inverse), inverse
 
 
 def reorder(module, choose_order):
@@ -255,4 +319,5 @@ def layout(refs, bodies):
 
 
 if __name__ == "__main__":
-    Path(sys.argv[2]).write_bytes(reorder(Path(sys.argv[1]).read_bytes(), layout))
+    source = Path(sys.argv[1]).read_bytes()
+    Path(sys.argv[2]).write_bytes(reorder(deduplicate(source), layout))

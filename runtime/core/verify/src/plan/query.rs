@@ -767,6 +767,19 @@ impl QueryCheck<'_, '_> {
         require(normalized == source.identity, QueryIdentity)
     }
 
+    /// Resolves the index of a scan after checking the source edge.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn scan_index(&self, from: &QueryEdge, index: SearchIndexId) -> Check<&IndexDef> {
+        let Operator::Scan { relation } = self.query.nodes[from.node.0 as usize].operator else {
+            return Err(QueryOperatorType);
+        };
+        self.schema
+            .relation(relation)?
+            .indexes
+            .get(&index)
+            .ok_or(UnknownIndex(index))
+    }
+
     pub(super) fn operator(
         &self,
         index: usize,
@@ -1080,16 +1093,7 @@ impl QueryCheck<'_, '_> {
                 };
                 for source in sources {
                     let row = edge(&source.from)?;
-                    let Operator::Scan { relation } =
-                        self.query.nodes[source.from.node.0 as usize].operator
-                    else {
-                        return Err(QueryOperatorType);
-                    };
-                    let index = s
-                        .relation(relation)?
-                        .indexes
-                        .get(&source.index)
-                        .ok_or(UnknownIndex(source.index))?;
+                    let index = self.scan_index(&source.from, source.index)?;
                     let IndexDef::Search {
                         key,
                         filter,
@@ -1169,15 +1173,7 @@ impl QueryCheck<'_, '_> {
                 target: text,
             } => {
                 equal(edge(from)?)?;
-                let source = &self.query.nodes[from.node.0 as usize].operator;
-                let Operator::Scan { relation } = *source else {
-                    return Err(QueryOperatorType);
-                };
-                let def = s
-                    .relation(relation)?
-                    .indexes
-                    .get(index)
-                    .ok_or(UnknownIndex(*index))?;
+                let def = self.scan_index(from, *index)?;
                 let arg = s.ty(self.argument(text, None)?)?;
                 let filter = match (&node.operator, def, arg) {
                     (
@@ -1473,7 +1469,7 @@ impl VerifiedPlan<'_> {
         id: ViewId,
         expiring: &std::collections::BTreeSet<RelationId>,
         mirrors: &std::collections::BTreeSet<InputId>,
-        bindings: &BTreeMap<InputId, RelationId>,
+        bindings: &std::collections::BTreeMap<InputId, RelationId>,
     ) -> Result<(), PlanRejection> {
         let view = self.plan.views.get(&id).ok_or(UnknownView(id))?;
         let check = |input| require(view.inputs.contains(&input), UndeclaredQueryInput);

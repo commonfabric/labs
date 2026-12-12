@@ -1,13 +1,17 @@
 //! Canonical dictionary representation of confidentiality and integrity.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::{
     Atom, Clause, Confidentiality, IntegrityAtom, KernelFault, Label, Principal, can_access,
     can_write, is_more_restrictive_cnf, join_labels,
 };
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "serde"))))]
+pub(crate) type ExchangeUnits = std::collections::HashSet<ExchangeUnit>;
+#[cfg(all(target_arch = "wasm32", not(feature = "serde")))]
+pub(crate) type ExchangeUnits = crate::index::Index<ExchangeUnit, ()>;
 
 /// LABEL-62's atomic factor: default ceiling OR (lower ceiling AND release
 /// condition). Each component is a resolved confidentiality expression.
@@ -112,6 +116,10 @@ impl ExchangeUnit {
 
 /// An immutable canonical label with exchange units conjoined as atomic factors.
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+#[cfg_attr(
+    all(target_arch = "wasm32", not(feature = "serde")),
+    derive(Ord, PartialOrd)
+)]
 pub struct FactoredLabel {
     plain: Label,
     exchange_units: Vec<ExchangeUnit>,
@@ -169,8 +177,11 @@ impl FactoredLabel {
     }
 
     /// Shares each whole unit across the labels installed in one dictionary.
-    pub(crate) fn intern_exchange_units(&mut self, units: &mut HashSet<ExchangeUnit>) {
+    pub(crate) fn intern_exchange_units(&mut self, units: &mut ExchangeUnits) {
         for unit in &mut self.exchange_units {
+            #[cfg(all(target_arch = "wasm32", not(feature = "serde")))]
+            units.intern(unit);
+            #[cfg(not(all(target_arch = "wasm32", not(feature = "serde"))))]
             if let Some(stored) = units.get(unit) {
                 *unit = stored.clone();
             } else {
