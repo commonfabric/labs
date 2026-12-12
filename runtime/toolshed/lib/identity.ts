@@ -4,8 +4,9 @@ import env from "@/env.ts";
 const ROOT = "implicit trust";
 
 /**
- * The identity a toolshed signs as, chosen by `environment`: the PKCS#8 key
- * at `IDENTITY`, read through `readFile`; otherwise one derived from
+ * The identity a toolshed signs as, chosen by `environment`: the key file at
+ * `IDENTITY` (an Ed25519 PKCS#8 key, an ML-DSA-65 seed, or both), read through
+ * `readFile`; otherwise one derived from
  * `IDENTITY_PASSPHRASE`; otherwise, in development only, one derived from a
  * fixed passphrase.
  *
@@ -20,8 +21,8 @@ export async function loadIdentity(
   if (identityPath) {
     console.log(`Using identity at ${identityPath}`);
     try {
-      const pkcs8Key = await readFile(identityPath);
-      return await Identity.fromKeyFile(pkcs8Key);
+      const keyFile = await readFile(identityPath);
+      return await Identity.fromKeyFile(keyFile);
     } catch (_) {
       throw new Error(`Could not read key at ${identityPath}.`);
     }
