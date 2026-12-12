@@ -5,6 +5,7 @@
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod binding;
+pub mod labels;
 pub mod schema;
 
 /// Identifies one class in the space's durable label dictionary.

@@ -1,0 +1,320 @@
+//! Canonical encodings for the four label metadata tables.
+
+use std::{collections::BTreeMap, io::Cursor};
+
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, Header, LineageId, PolicyDef, PolicyId, ProfileHash, decode_executable_located,
+    encode_executable,
+};
+use commonfabric_core_kernel::{Atom, Clause, Confidentiality, IntegrityAtom, Label};
+use serde::{Deserialize, Serialize};
+
+use super::{DecodeError, Error, Result, class::Class, class::Exchange, plane::GrantRecord};
+
+const VERSION: u8 = 1;
+
+/// The two atom families share one durable ID namespace.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum StoredAtom {
+    Confidentiality(Atom),
+    Integrity(IntegrityAtom),
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Record<'a> {
+    pub table: &'static str,
+    pub id: i64,
+    pub bytes: &'a [u8],
+}
+
+impl Record<'_> {
+    pub fn error(self, offset: usize, check: &'static str) -> Error {
+        DecodeError {
+            table: self.table,
+            id: self.id,
+            offset,
+            check,
+            plan_check: None,
+        }
+        .into()
+    }
+
+    /// A decoded value must encode to the same bytes, including field order.
+    fn check_canonical(self, encoded: &[u8], check: &'static str) -> Result<()> {
+        if self.bytes == encoded {
+            return Ok(());
+        }
+        let offset = self
+            .bytes
+            .iter()
+            .zip(encoded)
+            .position(|(stored, canonical)| stored != canonical)
+            .unwrap_or(self.bytes.len().min(encoded.len()));
+        Err(self.error(offset, check))
+    }
+}
+
+pub(super) fn encode_atom(atom: &StoredAtom) -> Result<Vec<u8>> {
+    match atom {
+        StoredAtom::Confidentiality(atom) => encode_tagged(0, atom),
+        StoredAtom::Integrity(atom) => encode_tagged(1, atom),
+    }
+}
+
+pub(super) fn decode_atom(record: Record<'_>) -> Result<StoredAtom> {
+    let mut reader = Reader::new(record)?;
+    let atom = match reader.byte()? {
+        0 => StoredAtom::Confidentiality(reader.payload()?),
+        1 => StoredAtom::Integrity(reader.payload()?),
+        _ => return Err(record.error(1, "unknown atom tag")),
+    };
+    if matches!(atom, StoredAtom::Confidentiality(Atom::Expires(time)) if time != 0) {
+        return Err(record.error(2, "absolute deadline in a class atom"));
+    }
+    record.check_canonical(&encode_atom(&atom)?, "noncanonical atom encoding")?;
+    Ok(atom)
+}
+
+pub(super) fn encode_class(
+    class: &Class,
+    mut atom_id: impl FnMut(StoredAtom) -> Result<u32>,
+) -> Result<Vec<u8>> {
+    let mut bytes = vec![VERSION];
+    write_clauses(&mut bytes, class.label.confidentiality(), &mut atom_id)?;
+    write_count(&mut bytes, class.label.integrity().len())?;
+    for atom in class.label.integrity() {
+        bytes.extend(atom_id(StoredAtom::Integrity(atom.clone()))?.to_le_bytes());
+    }
+    write_count(&mut bytes, class.exchanges.len())?;
+    for exchange in &class.exchanges {
+        for clauses in exchange.components() {
+            write_clauses(&mut bytes, clauses, &mut atom_id)?;
+        }
+    }
+    Ok(bytes)
+}
+
+pub(super) fn decode_class(
+    record: Record<'_>,
+    atoms: &[StoredAtom],
+    atom_ids: &BTreeMap<StoredAtom, u32>,
+) -> Result<Class> {
+    let mut reader = Reader::new(record)?;
+    let confidentiality = reader.clauses(atoms)?;
+    let integrity = reader.sequence(4, |reader| {
+        let start = reader.offset;
+        match reader.atom(atoms)? {
+            StoredAtom::Integrity(atom) => Ok(atom.clone()),
+            _ => Err(record.error(start, "expected integrity atom")),
+        }
+    })?;
+    let exchanges = reader.sequence(12, |reader| {
+        Ok(Exchange {
+            default_ceiling: reader.clauses(atoms)?,
+            lower_ceiling: reader.clauses(atoms)?,
+            release_condition: reader.clauses(atoms)?,
+        })
+    })?;
+    let class = Class::new(
+        Label {
+            confidentiality,
+            integrity,
+        },
+        exchanges,
+    )
+    .map_err(|_| record.error(1, "invalid kernel class structure"))?;
+    let encoded = encode_class(&class, |atom| {
+        atom_ids
+            .get(&atom)
+            .copied()
+            .ok_or_else(|| record.error(1, "canonical class atom missing"))
+    })?;
+    record.check_canonical(&encoded, "noncanonical class encoding")?;
+    Ok(class)
+}
+
+/// Uses a policy-only executable frame to preserve the IR's typed policy
+/// representation and its located decoder errors.
+pub(super) fn encode_policy(id: PolicyId, policy: &PolicyDef) -> Result<Vec<u8>> {
+    Ok(encode_executable(&ExecutablePlan {
+        header: Header {
+            format_version: 1,
+            language_version: 1,
+            execution_profile: ProfileHash([0; 32]),
+            lineage: LineageId([0; 32]),
+        },
+        types: Vec::new(),
+        relations: BTreeMap::new(),
+        inputs: BTreeMap::new(),
+        queries: BTreeMap::new(),
+        views: BTreeMap::new(),
+        constants: Vec::new(),
+        functions: Vec::new(),
+        handlers: BTreeMap::new(),
+        rules: BTreeMap::new(),
+        effects: BTreeMap::new(),
+        templates: BTreeMap::new(),
+        sub_plans: BTreeMap::new(),
+        policies: BTreeMap::from([(id, policy.clone())]),
+        labels: BTreeMap::new(),
+        interface: Default::default(),
+    })
+    .map_err(crate::binding::Error::from)?)
+}
+
+pub(super) fn decode_policy(record: Record<'_>) -> Result<(PolicyId, PolicyDef)> {
+    let mut policies = decode_executable_located(record.bytes)
+        .map_err(|failure| DecodeError {
+            table: record.table,
+            id: record.id,
+            offset: failure.offset,
+            check: "policy frame",
+            plan_check: Some(failure.rule),
+        })?
+        .policies;
+    if policies.len() != 1 {
+        return Err(record.error(0, "expected one policy declaration"));
+    }
+    let (id, policy) = policies.pop_first().expect("one policy");
+    record.check_canonical(&encode_policy(id, &policy)?, "noncanonical policy frame")?;
+    Ok((id, policy))
+}
+
+pub(super) fn encode_grant(record: &GrantRecord) -> Result<Vec<u8>> {
+    match record {
+        GrantRecord::Grant(grant) => encode_tagged(0, grant),
+        GrantRecord::Revocation(id) => encode_tagged(1, id),
+        GrantRecord::ConsumedClaim(claim) => encode_tagged(2, claim),
+    }
+}
+
+pub(super) fn decode_grant(record: Record<'_>) -> Result<GrantRecord> {
+    let mut reader = Reader::new(record)?;
+    let value = match reader.byte()? {
+        0 => GrantRecord::Grant(reader.payload()?),
+        1 => GrantRecord::Revocation(reader.payload()?),
+        2 => GrantRecord::ConsumedClaim(reader.payload()?),
+        _ => return Err(record.error(1, "unknown grant record tag")),
+    };
+    record.check_canonical(&encode_grant(&value)?, "noncanonical grant encoding")?;
+    Ok(value)
+}
+
+/// Encodes kernel atom payloads and host records with their named fields.
+fn encode_tagged(tag: u8, value: &impl Serialize) -> Result<Vec<u8>> {
+    let mut bytes = vec![VERSION, tag];
+    value
+        .serialize(&mut rmp_serde::Serializer::new(&mut bytes).with_struct_map())
+        .map_err(|_| Error::Write("label record encoding failed"))?;
+    Ok(bytes)
+}
+
+fn write_count(bytes: &mut Vec<u8>, size: usize) -> Result<()> {
+    let size = u32::try_from(size).map_err(|_| Error::Write("label count exceeds u32"))?;
+    bytes.extend(size.to_le_bytes());
+    Ok(())
+}
+
+fn write_clauses(
+    bytes: &mut Vec<u8>,
+    clauses: &[Clause],
+    atom_id: &mut impl FnMut(StoredAtom) -> Result<u32>,
+) -> Result<()> {
+    write_count(bytes, clauses.len())?;
+    for clause in clauses {
+        write_count(bytes, clause.len())?;
+        for atom in clause {
+            bytes.extend(atom_id(StoredAtom::Confidentiality(atom.clone()))?.to_le_bytes());
+        }
+    }
+    Ok(())
+}
+
+struct Reader<'a> {
+    record: Record<'a>,
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(record: Record<'a>) -> Result<Self> {
+        let mut reader = Self { record, offset: 0 };
+        if reader.byte()? != VERSION {
+            return Err(record.error(0, "unknown record version"));
+        }
+        Ok(reader)
+    }
+
+    fn bytes<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let remaining = &self.record.bytes[self.offset..];
+        let Some((bytes, _)) = remaining.split_first_chunk::<N>() else {
+            return Err(self
+                .record
+                .error(self.record.bytes.len(), "truncated record"));
+        };
+        self.offset += N;
+        Ok(*bytes)
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let [byte] = self.bytes()?;
+        Ok(byte)
+    }
+
+    fn number(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.bytes()?))
+    }
+
+    fn sequence<T>(
+        &mut self,
+        minimum_size: usize,
+        mut read: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        let count_offset = self.offset;
+        let count = self.number()? as usize;
+        if count > (self.record.bytes.len() - self.offset) / minimum_size {
+            return Err(self
+                .record
+                .error(count_offset, "sequence count exceeds record"));
+        }
+        (0..count).map(|_| read(self)).collect()
+    }
+
+    fn atom<'b>(&mut self, atoms: &'b [StoredAtom]) -> Result<&'b StoredAtom> {
+        let offset = self.offset;
+        atoms
+            .get(self.number()? as usize)
+            .ok_or_else(|| self.record.error(offset, "dangling atom ID"))
+    }
+
+    fn clauses(&mut self, atoms: &[StoredAtom]) -> Result<Confidentiality> {
+        self.sequence(4, |reader| {
+            reader.sequence(4, |reader| {
+                let offset = reader.offset;
+                match reader.atom(atoms)? {
+                    StoredAtom::Confidentiality(atom) => Ok(atom.clone()),
+                    _ => Err(reader.record.error(offset, "expected confidentiality atom")),
+                }
+            })
+        })
+    }
+
+    fn payload<T: for<'de> Deserialize<'de>>(&mut self) -> Result<T> {
+        let cursor = Cursor::new(&self.record.bytes[self.offset..]);
+        let mut decoder = rmp_serde::Deserializer::new(cursor);
+        let value = T::deserialize(&mut decoder).map_err(|error| {
+            use rmp_serde::decode::Error::{InvalidDataRead, InvalidMarkerRead, Utf8Error};
+            let check = match error {
+                InvalidDataRead(_) | InvalidMarkerRead(_) => "truncated payload",
+                Utf8Error(_) => "invalid payload UTF-8",
+                _ => "invalid payload structure",
+            };
+            self.record
+                .error(self.offset + decoder.position() as usize, check)
+        })?;
+        self.offset += decoder.position() as usize;
+        if self.offset != self.record.bytes.len() {
+            return Err(self.record.error(self.offset, "trailing bytes"));
+        }
+        Ok(value)
+    }
+}
