@@ -1,16 +1,19 @@
 /** Drives the Rust verifier and reference interpreter with canonical plan bytes. */
 
 /** Runs one request against the native compiler fixture bridge. */
-export async function runNativePlan<T>(request: object): Promise<T> {
+export async function runNativePlan<T>(
+  request: object,
+  engine: "reference" | "exec" = "reference",
+): Promise<T> {
   const process = new Deno.Command("cargo", {
     args: [
       "run",
       "--quiet",
       "--locked",
       "-p",
-      "commonfabric-core-reference",
+      "commonfabric-core-" + engine,
       "--example",
-      "compiler-query-fixture",
+      engine === "reference" ? "compiler-query-fixture" : "exec-query-fixture",
     ],
     cwd: new URL("../../../../runtime/core/", import.meta.url),
     stdin: "piped",

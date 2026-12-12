@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
+serde = {version="1",features=["derive"]}
 commonfabric-core-abi = { path = "../abi" }
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-kernel = { path = "../kernel" }
@@ -18,3 +19,9 @@ commonfabric-core-store = { path = "../store" }
 commonfabric-core-verify = { path = "../verify" }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 tempfile = "3"
+commonfabric-core-exec = { path = "../exec" }
+commonfabric-core-server = { path = "../server" }
+ed25519-dalek = "2.2"
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread","net","sync","time"] }
+tokio-tungstenite = "0.29"

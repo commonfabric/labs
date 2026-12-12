@@ -10,6 +10,7 @@ pub const OPTIONS: RelationId = RelationId(2);
 pub const VOTES: RelationId = RelationId(3);
 pub const CONTROL: RelationId = RelationId(4);
 
+pub const ISSUER: FieldId = FieldId(16);
 pub const VOTER: FieldId = FieldId(1);
 pub const OPTION: FieldId = FieldId(2);
 pub const COLOR: FieldId = FieldId(3);
@@ -164,6 +165,7 @@ struct Types {
     counts: TypeId,
     contribution: TypeId,
     actor: TypeId,
+    principal: TypeId,
     vote_ref: TypeId,
     profile_ref: TypeId,
 }
@@ -296,7 +298,7 @@ impl FixturePlan {
                 kind,
                 scope: Scope::PerSpace,
                 fields,
-                owner_column: None,
+                owner_column: (relation == VOTES).then_some(ISSUER),
                 policies: Default::default(),
                 allow_skip: false,
                 indexes: BTreeMap::new(),
@@ -543,10 +545,20 @@ impl FixturePlan {
         let mut new = Body::new(&[cast]);
         self.assert_flag(&mut new, JOINED, self.constants.join);
         self.assert_flag(&mut new, AVAILABLE, self.constants.unavailable);
-        let fields = [VOTER, OPTION, COLOR, AT, DAY].map(|field| {
+        let fields = [VOTER, OPTION, COLOR, AT, DAY, ISSUER].map(|field| {
             (
                 field,
-                new.read(if field == VOTER { actor } else { int }, 0, field),
+                new.read(
+                    if field == VOTER {
+                        actor
+                    } else if field == ISSUER {
+                        self.types.principal
+                    } else {
+                        int
+                    },
+                    0,
+                    field,
+                ),
             )
         });
         let record = new.value(
@@ -710,6 +722,7 @@ impl FixturePlan {
                     (JOINED, boolean),
                     (AVAILABLE, boolean),
                     (NAMED_PRINCIPAL, int),
+                    (ISSUER, self.types.principal),
                 ] {
                     fields.push((field, continuation.read(ty, 0, field)));
                 }
@@ -787,7 +800,9 @@ pub fn executable(tally_window: u32) -> ExecutablePlan {
         (GRANT_VERSION, int),
     ]));
     let actor = builder.ty(reference(profile));
+    let principal = builder.ty(TypeDef::Principal);
     let vote_fields = [
+        (ISSUER, principal),
         (VOTER, actor),
         (OPTION, int),
         (COLOR, int),
@@ -796,6 +811,7 @@ pub fn executable(tally_window: u32) -> ExecutablePlan {
     ];
     let vote = builder.ty(row(vote_fields));
     let types = Types {
+        principal,
         int,
         boolean,
         text,

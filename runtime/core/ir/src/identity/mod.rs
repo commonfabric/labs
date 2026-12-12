@@ -13,6 +13,11 @@ const TEXT_TAG: &str = "cfrow1:";
 pub struct Id([u8; 32]);
 
 impl Id {
+    /// Decodes a version 1 digest from a binary row identity field.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// Returns the stored digest bytes without their text version prefix.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0

@@ -12,15 +12,10 @@ mod native {
     use commonfabric_core_server::{
         HostResult,
         auth::{Auth, parse_did, random_key},
+        exec_core::{Bootstrap, ExecSpaceCore},
         http::{HttpConfig, PlanAssets, serve},
-        protocol::{FirstMessage, Refusal, SubscribeMessage, WindowMessage},
-        queue::{
-            AdmittedRequest, BatchDelivery, CoreRead, EventPreparer, FrameDelivery, Limits, Space,
-            SpaceConfig, SpaceCore, SpaceResources, ViewReply,
-        },
-        session::ActingSession,
+        queue::{Limits, Space, SpaceConfig},
     };
-    use commonfabric_core_store::binding::Store;
     use serde::Deserialize;
     use tokio::{net::TcpListener, signal};
 
@@ -41,52 +36,12 @@ mod native {
         plans: Vec<PathBuf>,
         #[serde(default)]
         limits: Limits,
+        #[serde(default)]
+        bootstrap: Bootstrap,
     }
 
     fn local_address() -> SocketAddr {
         ([127, 0, 0, 1], 8090).into()
-    }
-
-    // The standalone asset host refuses actions until an execution adapter is
-    // linked. Embedded hosts supply the same worker with their SpaceCore.
-    struct AssetCore(Arc<PlanAssets>);
-
-    impl SpaceCore for AssetCore {
-        fn open(&mut self, store: &mut Store) -> HostResult<()> {
-            self.0.install(store)
-        }
-
-        fn event_preparer(&self) -> EventPreparer {
-            Box::new(|_, _| None)
-        }
-
-        fn subscribe(
-            &mut self,
-            _: CoreRead<'_, '_>,
-            _: ActingSession,
-            _: SubscribeMessage,
-        ) -> HostResult<ViewReply<FirstMessage>> {
-            Ok(ViewReply::Refusal(Refusal::Refused))
-        }
-
-        fn window(
-            &mut self,
-            _: CoreRead<'_, '_>,
-            _: ActingSession,
-            _: WindowMessage,
-        ) -> HostResult<ViewReply<FrameDelivery>> {
-            Ok(ViewReply::Refusal(Refusal::Refused))
-        }
-
-        fn unsubscribe(&mut self, _: CoreRead<'_, '_>, _: ActingSession, _: u32) {}
-
-        fn batch(
-            &mut self,
-            _: SpaceResources<'_, '_>,
-            _: &[AdmittedRequest],
-        ) -> HostResult<BatchDelivery> {
-            Err("The execution adapter is unavailable".into())
-        }
     }
 
     pub async fn run() -> HostResult<()> {
@@ -157,10 +112,10 @@ mod native {
                 database: config.database,
                 limits: config.limits,
             },
-            AssetCore(plans.clone()),
+            ExecSpaceCore::new(plans.clone(), auth.principals(), config.bootstrap),
         )?;
         eprintln!(
-            "Compiled-row asset host listening on {}",
+            "Compiled-row server listening on {}",
             listener.local_addr()?
         );
         if dev > 0 {

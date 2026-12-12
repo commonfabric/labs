@@ -337,7 +337,7 @@ fn sequence() -> Vec<Step> {
             22,
             AddOption {
                 id: RICE,
-                title: "Rice",
+                title: "Rice".into(),
                 restricted: false,
             },
         )),
@@ -1021,7 +1021,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
     )?;
     let add = Action::AddOption {
         id: NOODLES,
-        title: "Noodles",
+        title: "Noodles".into(),
         restricted: false,
     };
     for action in [add.clone(), Action::RemoveOption(SOUP), Action::Reset] {

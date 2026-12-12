@@ -22,6 +22,18 @@ cargo run -p commonfabric-core-server -- path/to/server.json
 | `plans`      | Array of compiled plan paths. Include the named imports of each plan. Defaults to an empty array.                                                                               |
 | `limits`     | Optional overrides for [`Limits`](src/queue.rs).                                                                                                                                |
 
+The optional `bootstrap` object maps permanent plan input IDs to state columns.
+Each entry in `inputs` is an array of input, relation and field IDs. Each entry
+in `identities` binds a per-user `selection` pair of relation and field IDs to a
+profile `relation`, its `principal` field and an optional `display` field.
+`names` maps authenticated DIDs to display strings. The writer seeds missing
+rows on open. Existing rows survive reopening.
+
+`GET /api/bootstrap` returns `spaceId`, installed `instances` with `instanceId`,
+`planHash` and `rootViewId`, and the development signer list `viewers`. The
+[row client](../../row-client/README.md) includes a standalone build and a
+two-session Chrome test.
+
 Paths are relative to the process working directory. `GET /plans/{hash}.plan`
 returns the supplied plan file by executable hash. `GET /health` reports the
 space identifier, availability, and installed plan hashes. Treat the asset
@@ -56,11 +68,12 @@ verification.
 
 ## Connecting an execution core
 
-The standalone binary runs the asset and session host. Until it links an
-execution core, subscriptions and events receive uniform refusals. Embed the
-server crate with a `SpaceCore` that installs the configured `PlanAssets` when
-the space opens, evaluates decoded requests, and provides per-session
-deliveries.
+The binary runs `ExecSpaceCore` with browser bindings. It installs `PlanAssets`
+under the single writer, resolves handler state from the current overlay, and
+checks each recipient's image or delta before delivery. The browser binding uses
+one instance per executable hash and one executable per lineage. A server
+embedding the crate can provide other `Bindings` for a verified plan with a
+different argument or projection format.
 
 Admission resolves an authenticated event's retry key and assigns fresh ingress
 IDs before enqueueing. The space worker owns the SQLite writer and reserves

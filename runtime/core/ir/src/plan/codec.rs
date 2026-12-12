@@ -145,6 +145,14 @@ pub fn decode_executable_located(bytes: &[u8]) -> std::result::Result<Executable
     })
 }
 
+/// Hashes the original bytes only after decoding the full canonical payload.
+pub fn decode_hashed_executable(
+    bytes: &[u8],
+) -> std::result::Result<(ExecutablePlan, PlanHash), DecodeError> {
+    let plan = decode_executable_located(bytes)?;
+    Ok((plan, digest(bytes)))
+}
+
 /// Reads a complete plan and checks canonical syntax, stored types, and the debug hash.
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
     let mut reader = executable_reader(bytes).map_err(|error| error.rule)?;

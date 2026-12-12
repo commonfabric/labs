@@ -106,12 +106,12 @@ const MEMORY_CFC_SOURCE: readonly RegExp[] = [
 
 /**
  * Sources governed by the correspondence procedure, including the Rust
- * kernel and its store and reference interpreter callers. The TypeScript
+ * kernel and its store, executor, ABI and reference interpreter callers. The TypeScript
  * paths follow the CFC rule in `.claude/rules/cfc.md`.
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
   /^runtime\/core\/(?:kernel\/src|store\/src\/labels)\/.*\.rs$/,
-  /^runtime\/core\/reference\/.*\.rs$/,
+  /^runtime\/core\/(?:reference|exec|abi)\/.*\.rs$/,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
   /^runtime\/runner\/src\/cfc\.ts$/,
   /^runtime\/runner\/test\/cfc[^/]*\.test\.tsx?$/,

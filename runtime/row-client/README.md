@@ -1,27 +1,54 @@
 # Row client
 
+## Standalone development build
+
+Run from the repository root with the Rust WebAssembly target and Chrome
+installed. The build compiles the source module, builds the native server and
+release WebAssembly core, bundles the browser entry, and prints the command that
+serves the output. Keep the database, descriptor and lock outside the public
+subdirectory.
+
+```sh
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)"
+deno run -A runtime/row-client/scripts/two-browser.ts
+```
+
+The development page selects a signer with `?viewer=0` or `?viewer=1`. It
+verifies the first image against the selected DID and fetched plan. Development
+identities last for one server process. Use provisioned keys for stable
+identities across restarts. The browser test creates its own temporary space on
+a dynamically assigned loopback port.
+
+The compiler test compares the current executable's handler and query traces
+with the reference. To replay the 97,704-byte compiler fixture under its
+matching verifier, run `bash runtime/core/tests/compiler/historical.sh` in a
+checkout containing compiler revision `1d950d26e3`. The replay builds in a
+temporary directory. Production admission always uses the workspace verifier.
+
 ## Browser host and wire contract
 
 `RowClientHost` connects an authenticated row transport, a browser core, and the
 renderer. The TypeScript CRAB v1 envelope in
 [`src/protocol/codec.ts`](src/protocol/codec.ts) defines the browser-host wire
-contract. M3.5 and M3.7 will wire it to the matching Rust `abi` encoding and
-`wasm` browser exports (`deliver`, `submit`, `tick`, and `unsubscribe`) and
-verify cross-language parity with golden vectors.
+contract. The [browser adapter](../core/abi/browser-codec.ts) translates between
+the host and the four Wasm exports. The host integration test builds release
+Wasm and replays messages from the Rust server encoder.
 
 After a sequence gap, the host delivers a space's frame deltas and outcomes
 together once all its recovering subscriptions install replacement baselines.
 Each baseline covers earlier deltas for its view. Frames for spaces with
 installed baselines continue to reach the core during recovery. The host checks
 transport sequence numbers before splitting frames, and deferred fragments
-retain their original frame numbers. Paint and event replay resume after all
-recovering subscriptions are resolved and deferred frames are drained. If the
-connection drops during the drain, replacement baselines and replay supersede
-the remaining deltas and committed outcomes together. A plan reload pauses event
-sends and retries for the affected space until its replacement baselines arrive.
-Unmounting a subscription cancels its sends and retries. Disconnecting expires
-unanswered sends. Replies retained during recovery can settle after recovery,
-and a `plan-changed` outcome can still reload mounted views in the same space.
+retain their original frame numbers in the queue. The host numbers each delivery
+to the core separately and checks the applied number in its reply. Paint and
+event replay resume after all recovering subscriptions are resolved and deferred
+frames are drained. If the connection drops during the drain, replacement
+baselines and replay supersede the remaining deltas and committed outcomes
+together. A plan reload pauses event sends and retries for the affected space
+until its replacement baselines arrive. Unmounting a subscription cancels its
+sends and retries. Disconnecting expires unanswered sends. Replies retained
+during recovery can settle after recovery, and a `plan-changed` outcome can
+still reload mounted views in the same space.
 
 Queued deliveries and deferred frames share a limit of 256 messages and a
 default byte budget of two maximum-size CRAB frames. Set

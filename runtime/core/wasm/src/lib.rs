@@ -94,6 +94,34 @@ mod browser {
         })
     }
 
+    /// Stages an authoritative browser delivery.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn deliver(address: u32, len: u32) -> u64 {
+        exchange(address, len, Core::deliver)
+    }
+
+    /// Submits a gesture with the host's current time.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn submit(address: u32, len: u32) -> u64 {
+        exchange(address, len, Core::submit)
+    }
+
+    /// Releases staged changes for one animation frame.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn tick(address: u32, len: u32) -> u64 {
+        exchange(address, len, Core::tick)
+    }
+
+    /// Releases a browser subscription or session.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn unsubscribe(address: u32, len: u32) -> u64 {
+        exchange(address, len, Core::unsubscribe)
+    }
+
     /// Consumes a matching input and publishes one owned reply.
     fn exchange(address: u32, len: u32, run: impl FnOnce(&mut Core, &[u8]) -> Vec<u8>) -> u64 {
         INSTANCE.with_borrow_mut(|instance| {

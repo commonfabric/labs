@@ -80,6 +80,19 @@ impl Auth {
         })
     }
 
+    /// Returns the identities provisioned for this space.
+    pub fn principals(&self) -> Vec<PrincipalId> {
+        self.allowed.iter().copied().collect()
+    }
+
+    /// Returns the development signers in selector order.
+    pub fn viewers(&self) -> Vec<String> {
+        self.dev
+            .iter()
+            .map(|key| did(&key.verifying_key()))
+            .collect()
+    }
+
     /// Reports whether local development signing is enabled.
     pub fn development_enabled(&self) -> bool {
         !self.dev.is_empty()

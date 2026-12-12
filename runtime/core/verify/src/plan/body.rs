@@ -121,7 +121,7 @@ struct Body<'s, 'p> {
 
 struct InstructionCheck<'a, 's, 'p> {
     body: &'a Body<'s, 'p>,
-    slots: &'a [Option<Value>],
+    slots: &'a [Value],
     result: Option<TypeId>,
 }
 
@@ -246,7 +246,7 @@ impl<'p> Body<'_, 'p> {
             exit_locals: None,
             exit_provenance: None,
         });
-        let mut slots: Vec<_> = arguments.iter().copied().map(Some).collect();
+        let mut slots = arguments.to_vec();
         for instruction in &block.instructions {
             if let Some(ty) = instruction.result {
                 self.schema.ty(ty)?;
@@ -258,32 +258,32 @@ impl<'p> Body<'_, 'p> {
             };
             let mut provenance =
                 self.instruction(&check, &instruction.operation, &mut locals, frames)?;
-            if let Some(ty) = instruction.result
-                && self.schema.contains_reference(ty)?
-            {
+            // Only value-producing instructions extend the block's value slots.
+            let Some(ty) = instruction.result else {
+                continue;
+            };
+            if self.schema.contains_reference(ty)? {
                 if provenance.origins == 0 {
                     provenance.origins = UNBOUND;
                 }
             } else {
                 provenance = Provenance::default();
             }
-            slots.push(instruction.result.map(|ty| {
-                let tag = match instruction.operation {
-                    Operation::OptionalSome { .. } => Tag::Case(1),
-                    Operation::OptionalNone => Tag::Case(0),
-                    Operation::UnionNew { tag, .. } => Tag::Case(tag),
-                    Operation::OptionalIsSome { value } => Tag::IsSome(value),
-                    Operation::Copy { value } => {
-                        check.value(value).map_or(Tag::Unknown, |value| value.tag)
-                    }
-                    _ => Tag::Unknown,
-                };
-                Value {
-                    ty,
-                    provenance,
-                    tag,
+            let tag = match instruction.operation {
+                Operation::OptionalSome { .. } => Tag::Case(1),
+                Operation::OptionalNone => Tag::Case(0),
+                Operation::UnionNew { tag, .. } => Tag::Case(tag),
+                Operation::OptionalIsSome { value } => Tag::IsSome(value),
+                Operation::Copy { value } => {
+                    check.value(value).map_or(Tag::Unknown, |value| value.tag)
                 }
-            }));
+                _ => Tag::Unknown,
+            };
+            slots.push(Value {
+                ty,
+                provenance,
+                tag,
+            });
         }
         let check = InstructionCheck {
             body: self,
@@ -518,7 +518,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
     fn value(&self, id: ValueId) -> Check<Value> {
         self.slots
             .get(id.0 as usize)
-            .and_then(|slot| *slot)
+            .copied()
             .ok_or(UndefinedValue(id))
     }
 

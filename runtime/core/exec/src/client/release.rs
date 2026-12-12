@@ -1,0 +1,447 @@
+//! Admission of immutable delivery batches at the server release boundary.
+use super::*;
+use crate::{VerifiedPlan, cfc};
+use commonfabric_core_kernel::Label;
+
+/// The authenticated session and current verified plan for one delivery.
+pub struct Release<'a> {
+    pub plan: &'a VerifiedPlan<'a>,
+    pub session: &'a BrowserSession,
+    pub policy: &'a BrowserPolicy,
+}
+
+/// A baseline and its support rows checked together before serialization.
+pub struct CheckedFirst<'a> {
+    message: &'a First,
+    support: &'a [ConfirmedRow],
+    labels: &'a [(u32, Label)],
+    changes: Option<RenderBatch>,
+}
+
+type FirstParts<'a> = (
+    &'a First,
+    &'a [ConfirmedRow],
+    &'a [(u32, Label)],
+    Option<&'a RenderBatch>,
+);
+
+impl CheckedFirst<'_> {
+    pub fn parts(&self) -> FirstParts<'_> {
+        (
+            self.message,
+            self.support,
+            self.labels,
+            self.changes.as_ref(),
+        )
+    }
+}
+
+/// Delivery history for one authenticated recipient. Only checked deliveries
+/// advance the history. The sender retains the successor after successful send.
+#[derive(Clone)]
+pub struct Recipient {
+    session: BrowserSession,
+    subscriptions: BTreeMap<u32, Admitted>,
+    labels: BTreeMap<u32, Label>,
+    events: BTreeMap<Vec<u8>, u32>,
+}
+
+#[derive(Clone)]
+struct Admitted {
+    request: BrowserSubscription,
+    policy: BrowserPolicy,
+    rows: BTreeMap<[u8; 32], ConfirmedRow>,
+    support: BTreeSet<[u8; 32]>,
+}
+
+impl Recipient {
+    pub fn new(session: BrowserSession) -> Self {
+        Self {
+            session,
+            subscriptions: Default::default(),
+            labels: Default::default(),
+            events: Default::default(),
+        }
+    }
+
+    fn extend_labels(&mut self, labels: &[(u32, Label)]) -> Result<(), Refusal> {
+        let mut seen = BTreeSet::new();
+        for (id, label) in labels {
+            if *id == 0 || !seen.insert(*id) || self.labels.get(id).is_some_and(|old| old != label)
+            {
+                return Err(Refusal::Refused);
+            }
+            self.labels.insert(*id, label.clone());
+        }
+        Ok(())
+    }
+
+    /// Records the exact visible and support images sent to this session.
+    pub fn admit(&mut self, first: &CheckedFirst) -> Result<(), Refusal> {
+        let (message, support, labels, _) = first.parts();
+        if message.session != self.session {
+            return Err(Refusal::Refused);
+        }
+        let mut next = self.clone();
+        next.extend_labels(labels)?;
+        next.subscriptions.insert(
+            message.subscription.id,
+            Admitted {
+                request: message.subscription.clone(),
+                policy: message.policy.clone(),
+                rows: message
+                    .rows
+                    .iter()
+                    .chain(support)
+                    .map(|r| (r.row.id, r.clone()))
+                    .collect(),
+                support: support.iter().map(|r| r.row.id).collect(),
+            },
+        );
+        *self = next;
+        Ok(())
+    }
+
+    /// Binds an authenticated incoming event to its originating subscription.
+    pub fn pending(&mut self, subscription: u32, id: Vec<u8>) -> Result<(), Refusal> {
+        if !self.subscriptions.contains_key(&subscription)
+            || self.events.get(&id).is_some_and(|old| *old != subscription)
+        {
+            return Err(Refusal::Refused);
+        }
+        self.events.insert(id, subscription);
+        Ok(())
+    }
+
+    pub fn unsubscribe(&mut self, id: u32) {
+        self.subscriptions.remove(&id);
+        self.events.retain(|_, sub| *sub != id);
+    }
+}
+
+/// An atomic release and the recipient image it establishes.
+pub struct CheckedFrame<'a> {
+    message: &'a Frame,
+    labels: &'a [(u32, Label)],
+    next: Recipient,
+}
+
+impl<'a> CheckedFrame<'a> {
+    pub fn parts(&self) -> (&Frame, &[(u32, Label)]) {
+        (self.message, self.labels)
+    }
+
+    pub fn into_recipient(self) -> Recipient {
+        self.next
+    }
+
+    pub fn check(
+        message: &'a Frame,
+        labels: &'a [(u32, Label)],
+        recipient: &Recipient,
+        releases: &BTreeMap<u32, Release<'_>>,
+    ) -> Result<Self, Refusal> {
+        let mut next = recipient.clone();
+        next.extend_labels(labels)?;
+        let mut touched = BTreeSet::new();
+        for delta in &message.deltas {
+            let sub = delta.subscription;
+            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
+            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
+            if !touched.insert(sub) || delta.policy.as_ref() != Some(release.policy) {
+                return Err(Refusal::Refused);
+            }
+            if let Some(window) = &delta.window {
+                if delta.request_id.is_none() {
+                    return Err(Refusal::Refused);
+                }
+                state.request.window = window.clone();
+            }
+            let mut edited = BTreeSet::new();
+            for edit in &delta.edits {
+                let id = match edit {
+                    RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+                        let id = row.row.id;
+                        if state
+                            .rows
+                            .get(&id)
+                            .is_some_and(|old| old.relation != row.relation)
+                        {
+                            return Err(Refusal::Refused);
+                        }
+                        if matches!(edit, RowEdit::PutSupport(_)) {
+                            state.support.insert(id);
+                        }
+                        state.rows.insert(id, *row.clone());
+                        id
+                    }
+                    RowEdit::Remove { relation, id } => {
+                        if state
+                            .rows
+                            .remove(id)
+                            .is_none_or(|old| old.relation != *relation)
+                        {
+                            return Err(Refusal::Refused);
+                        }
+                        state.support.remove(id);
+                        *id
+                    }
+                };
+                if !edited.insert(id) {
+                    return Err(Refusal::Refused);
+                }
+            }
+        }
+        let mut settled = BTreeSet::new();
+        for settlement in &message.settlements {
+            let sub = *next.events.get(&settlement.id).ok_or(Refusal::Refused)?;
+            if !settled.insert(&settlement.id) {
+                return Err(Refusal::Refused);
+            }
+            if settlement.outcome != Outcome::Busy {
+                next.events.remove(&settlement.id);
+            }
+            let mut ids = BTreeSet::new();
+            let mut sites = BTreeSet::new();
+            for allocation in &settlement.allocations {
+                if settlement.outcome != Outcome::Committed
+                    || !ids.insert(allocation.confirmed)
+                    || !sites.insert((allocation.site, allocation.ordinal))
+                    || !next.subscriptions[&sub]
+                        .rows
+                        .contains_key(&allocation.confirmed)
+                {
+                    return Err(Refusal::Refused);
+                }
+                touched.insert(sub);
+            }
+        }
+        let mut used = BTreeSet::new();
+        let table = next
+            .labels
+            .iter()
+            .map(|(id, l)| (*id, l.clone()))
+            .collect::<Vec<_>>();
+        for sub in touched {
+            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
+            let release = releases.get(&sub).ok_or(Refusal::Refused)?;
+            if release.session != &next.session
+                || state.request.plan != release.plan.hash()
+                || !release.policy.succeeds(&state.policy)
+            {
+                return Err(Refusal::Refused);
+            }
+            release.rows(
+                &state.request,
+                state.rows.values(),
+                &state.support,
+                &table,
+                &mut used,
+            )?;
+            state.policy = release.policy.clone();
+        }
+        check_table(labels, &used)?;
+        Ok(Self {
+            message,
+            labels,
+            next,
+        })
+    }
+}
+
+fn check_table(labels: &[(u32, Label)], used: &BTreeSet<u32>) -> Result<(), Refusal> {
+    if labels.iter().any(|(id, _)| !used.contains(id)) {
+        return Err(Refusal::Refused);
+    }
+    Ok(())
+}
+
+impl Release<'_> {
+    pub fn first<'a>(
+        &self,
+        message: &'a First,
+        support: &'a [ConfirmedRow],
+        labels: &'a [(u32, Label)],
+        include_changes: bool,
+    ) -> Result<CheckedFirst<'a>, Refusal> {
+        if message.subscription.plan != self.plan.hash()
+            || &message.policy != self.policy
+            || &message.session != self.session
+        {
+            return Err(Refusal::Refused);
+        }
+        let mut used = BTreeSet::new();
+        let ids = support.iter().map(|r| r.row.id).collect();
+        self.rows(
+            &message.subscription,
+            message.rows.iter().chain(support),
+            &ids,
+            labels,
+            &mut used,
+        )?;
+        check_table(labels, &used)?;
+        let changes = if include_changes {
+            Some(message.initial_render_with_support(labels, support)?)
+        } else {
+            None
+        };
+        Ok(CheckedFirst {
+            message,
+            support,
+            labels,
+            changes,
+        })
+    }
+
+    fn rows<'b>(
+        &self,
+        request: &BrowserSubscription,
+        rows: impl Iterator<Item = &'b ConfirmedRow>,
+        support: &BTreeSet<[u8; 32]>,
+        labels: &[(u32, Label)],
+        used: &mut BTreeSet<u32>,
+    ) -> Result<(), Refusal> {
+        let policy = self.policy;
+        let mut dictionary = LabelDictionary::new();
+        dictionary
+            .advance_positions(policy.position)
+            .map_err(|_| Refusal::Refused)?;
+        let (viewer, display) = policy.session(self.session, 0, &dictionary)?;
+        let mut classes = BTreeMap::new();
+        for (id, label) in labels {
+            let resolved = dictionary
+                .intern(label.clone())
+                .map_err(|_| Refusal::Refused)?;
+            if *id == 0 || classes.insert(*id, resolved).is_some() {
+                return Err(Refusal::Refused);
+            }
+        }
+        let plan = self.plan.executable();
+        let rows = rows.collect::<Vec<_>>();
+        used.extend(policy.bindings.values());
+        for entry in &rows {
+            let row = &entry.row;
+            let relation = plan
+                .relations
+                .get(&entry.relation)
+                .ok_or(Refusal::Refused)?;
+            let partition = match relation.scope {
+                Scope::PerSpace => 0,
+                Scope::PerUser => policy.partition,
+                Scope::PerSession => return Err(Refusal::Refused),
+            };
+            if row.partition != partition
+                || row
+                    .expiry
+                    .is_some_and(|end| end <= 0 || (end as u64) <= policy.time)
+            {
+                return Err(Refusal::Refused);
+            }
+            used.insert(row.labels.existence);
+            for id in row.fields.keys().chain(row.field_labels.keys()) {
+                used.insert(*row.field_labels.get(id).unwrap_or(&row.labels.derived));
+            }
+            // Header evidence without a portable representation cannot be discarded.
+            if row.labels.declared != 0
+                || row.labels.integrity != 0
+                || row.labels.link != 0
+                || !row.reference_labels.is_empty()
+            {
+                return Err(Refusal::Refused);
+            }
+        }
+        let mut world = materialize(
+            policy,
+            plan,
+            rows.into_iter().cloned(),
+            &mut dictionary,
+            &classes,
+        )?;
+        for (key, row) in &world.rows {
+            let def = &plan.relations[&key.relation];
+            let base = cfc::membership(&world, key.relation, &mut dictionary)?;
+            let existence = dictionary
+                .join_ids(&base, &row.existence)
+                .map_err(|_| Refusal::Refused)?;
+            for clearance in [viewer.clearance(), &display] {
+                if !dictionary
+                    .can_access_id(clearance, &existence)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    return Err(Refusal::Refused);
+                }
+            }
+            for (field, value) in &row.fields {
+                let value = cfc::project_field(
+                    &world,
+                    (key.relation, *field),
+                    &def.fields[field].ty,
+                    Some(value),
+                    &mut dictionary,
+                )?;
+                for clearance in [viewer.clearance(), &display] {
+                    if !cfc::readable(&value, clearance, &mut dictionary)
+                        .map_err(|_| Refusal::Refused)?
+                    {
+                        return Err(Refusal::Refused);
+                    }
+                }
+            }
+        }
+        let identity = prediction_identity(self.session);
+        let sub = Subscription {
+            space: request.space.clone(),
+            instance: request.instance.clone(),
+            plan: request.plan,
+            view: request.view,
+            session: viewer,
+            display,
+            parameters: request
+                .params
+                .iter()
+                .map(|p| crate::eval::constant_datum(p, &dictionary.public()))
+                .collect(),
+            window: request.window.clone(),
+        };
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let mut check = |world: &World| {
+            let evaluator = Evaluator::new(
+                self.plan,
+                world,
+                &sub.session,
+                &identity,
+                &bindings,
+                &authority,
+            );
+            crate::subs::check_projection(&evaluator, &sub, &mut dictionary, BUDGET)
+        };
+        check(&world)?;
+        if !support.is_empty() {
+            world
+                .rows
+                .retain(|key, _| !support.contains(key.id.as_bytes()));
+            check(&world)?;
+        }
+        Ok(())
+    }
+}
+
+impl First {
+    /// Computes the portable first paint in a fresh mount namespace.
+    pub fn initial_render(&self, labels: &[(u32, Label)]) -> Result<RenderBatch, Refusal> {
+        self.initial_render_with_support(labels, &[])
+    }
+
+    pub fn initial_render_with_support(
+        &self,
+        labels: &[(u32, Label)],
+        support: &[ConfirmedRow],
+    ) -> Result<RenderBatch, Refusal> {
+        let mut baseline = self.clone();
+        baseline.sequence = 1;
+        let mut core = BrowserCore::default();
+        core.first_with_support(baseline, support.to_vec(), labels.to_vec())?;
+        core.tick(self.policy.time as f64 * 1000.)
+    }
+}

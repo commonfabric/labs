@@ -1,0 +1,495 @@
+//! Authenticated execution context and caller-visible delivery gates.
+
+use commonfabric_core_ir::plan::{self as ir, AtomParameter, atom_kind};
+use commonfabric_core_kernel::{Atom, IntegrityPattern, MemoPosition, make_principal};
+use std::rc::Rc;
+
+/// Evidence resolved for one viewer at the release position.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Access {
+    pub facts: Vec<Atom>,
+    pub display: Vec<Atom>,
+    pub required: Vec<IntegrityPattern>,
+}
+
+impl Access {
+    pub fn clearances(&self, time: u64, position: MemoPosition) -> (Clearance, Clearance) {
+        let resolve =
+            |facts: &[Atom]| Clearance::new(&make_principal(time, facts), &self.required, position);
+        (resolve(&self.facts), resolve(&self.display))
+    }
+}
+
+use crate::runtime::{Run, RunFault};
+use commonfabric_core_ir::plan::{ContextValue, ParameterSource, Text};
+use commonfabric_core_kernel::{Clearance, KernelFault, LabelDictionary, TimedLabel};
+
+use crate::{Datum, Refusal, Value, World};
+
+/// Facts supplied by the authenticated host for one execution or delivery.
+#[derive(Clone)]
+pub struct Session {
+    principal: Datum,
+    clearance: Clearance,
+    partition: Vec<u8>,
+    trust_context: Vec<u8>,
+    time: i64,
+}
+
+impl Session {
+    /// Captures the session principal, partition, and trust context from the host.
+    pub fn authenticated(
+        principal: Text,
+        principal_label: TimedLabel,
+        clearance: Clearance,
+        partition: Vec<u8>,
+        trust_context: Vec<u8>,
+        time: i64,
+    ) -> Self {
+        Self {
+            principal: Datum::new(Value::Principal(principal), principal_label),
+            clearance,
+            partition,
+            trust_context,
+            time,
+        }
+    }
+
+    /// The clearance already resolved by the host at the current policy position.
+    pub fn clearance(&self) -> &Clearance {
+        &self.clearance
+    }
+
+    /// Supplies ambient values independently of request parameters.
+    pub(crate) fn context(&self, world: &mut World, labels: &LabelDictionary) {
+        world
+            .context
+            .insert(ContextValue::Principal, self.principal.clone());
+        world.context.insert(
+            ContextValue::Time,
+            Datum::new(Value::Time(self.time), labels.public()),
+        );
+    }
+
+    pub(crate) fn parameter(
+        &self,
+        source: &ParameterSource,
+        labels: &LabelDictionary,
+    ) -> Option<Datum> {
+        match source {
+            ParameterSource::CurrentDate => Some(Datum::new(
+                Value::Date(self.time.div_euclid(86400)),
+                labels.public(),
+            )),
+            ParameterSource::Viewer => Some(self.principal.clone()),
+            ParameterSource::TimeBucket { seconds } => {
+                let seconds = i64::try_from(*seconds).ok()?;
+                let time = self
+                    .time
+                    .checked_div_euclid(seconds)?
+                    .checked_mul(seconds)?;
+                Some(Datum::new(Value::Time(time), labels.public()))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn principal_label(&self) -> TimedLabel {
+        self.principal.label.clone()
+    }
+
+    /// Derives both decisions from the same authenticated grant snapshot.
+    pub(crate) fn release(
+        &self,
+        access: &Access,
+        time: u64,
+        position: MemoPosition,
+    ) -> Result<(Self, Clearance), Refusal> {
+        let (clearance, display) = access.clearances(time, position);
+        Ok((
+            Self {
+                time: time.try_into().map_err(|_| Refusal::InvalidInput)?,
+                clearance,
+                ..self.clone()
+            },
+            display,
+        ))
+    }
+
+    pub(crate) fn event_time(&self) -> i64 {
+        self.time
+    }
+
+    pub(crate) fn at_event_time(&self, time: i64) -> Self {
+        Self {
+            time,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn partition(&self) -> &[u8] {
+        &self.partition
+    }
+
+    pub(crate) fn sharing_scope(&self) -> (&[u8], &[u8]) {
+        (&self.partition, &self.trust_context)
+    }
+}
+
+/// Checks a compound value's shape and each of its contents through the kernel.
+pub fn readable(
+    datum: &Datum,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<bool, KernelFault> {
+    if !labels.can_access_id(clearance, &datum.label)? {
+        return Ok(false);
+    }
+    for value in datum.children() {
+        if !readable(value, clearance, labels)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Checks the event outcome and work label together before exposing any verdict.
+pub(crate) fn event_admitted(
+    run: &Run,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
+    if !labels
+        .can_access_id(clearance, &run.fuel_label)
+        .map_err(|_| Refusal::Refused)?
+        || !readable(result, clearance, labels).map_err(|_| Refusal::Refused)?
+    {
+        return Err(Refusal::Refused);
+    }
+    Ok(())
+}
+
+/// A fault crosses the delivery boundary only if both its label and the work label fit.
+pub(crate) fn query_fault(fault: RunFault) -> Refusal {
+    match fault {
+        RunFault::FuelExhausted | RunFault::ResourceLimit | RunFault::CallDepth => Refusal::Limit,
+        _ => Refusal::Refused,
+    }
+}
+
+/// Reads of present and absent rows use the same authenticated bound.
+pub(crate) fn membership(
+    world: &World,
+    relation: ir::RelationId,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
+    let declared = world.existence.get(&relation).ok_or(Refusal::Refused)?;
+    // RULING-NEEDED: LABEL-80
+    let bound = world.existence_ceilings.get(&relation).or_else(|| {
+        world
+            .destinations
+            .get(&crate::runtime::Destination::Membership(relation))
+            .map(|policy| &policy.ceiling)
+    });
+    match bound {
+        Some(bound) => labels
+            .join_ids(declared, bound)
+            .map_err(|_| Refusal::Refused),
+        None => Ok(declared.clone()),
+    }
+}
+
+/// Applies the stored field's integrity requirement before joining read labels.
+pub(crate) fn project_field(
+    world: &World,
+    field: (ir::RelationId, ir::FieldId),
+    ty: &ir::FieldType,
+    stored: Option<&Datum>,
+    labels: &mut LabelDictionary,
+) -> Result<Datum, Refusal> {
+    let declared = world.field_labels.get(&field).ok_or(Refusal::Refused)?;
+    let mut value = stored
+        .cloned()
+        .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+    if let Some(floor) = ty.requires_integrity
+        && !labels
+            .satisfies_integrity_id(
+                world.integrity.get(&floor).ok_or(Refusal::Refused)?,
+                &value.label,
+            )
+            .map_err(|_| Refusal::Refused)?
+    {
+        return Err(Refusal::Refused);
+    }
+    value.label = labels
+        .join_ids(declared, &value.label)
+        .map_err(|_| Refusal::Refused)?;
+    Ok(value)
+}
+
+/// Compares trusted worlds for a conservative viewer class at the current position.
+pub(crate) fn same_visibility(
+    world: &World,
+    arguments: &[Datum],
+    a: &Session,
+    b: &Session,
+    labels: &mut LabelDictionary,
+) -> bool {
+    if a.time != b.time || a.sharing_scope() != b.sharing_scope() {
+        return false;
+    }
+    let mut compare = |label: &TimedLabel| {
+        matches!(
+            (labels.can_access_id(a.clearance(), label), labels.can_access_id(b.clearance(), label)),
+            (Ok(left), Ok(right)) if left == right
+        )
+    };
+    let mut seen = std::collections::HashSet::new();
+    fn walk(
+        datum: &Datum,
+        seen: &mut std::collections::HashSet<*const Value>,
+        compare: &mut impl FnMut(&TimedLabel) -> bool,
+    ) -> bool {
+        if !compare(&datum.label) {
+            return false;
+        }
+        if !seen.insert(Rc::as_ptr(&datum.value)) {
+            return true;
+        }
+        datum.children().all(|child| walk(child, seen, compare))
+    }
+    fn order(
+        key: &crate::runtime::QueryOrder,
+        seen: &mut std::collections::HashSet<*const Value>,
+        compare: &mut impl FnMut(&TimedLabel) -> bool,
+    ) -> bool {
+        use crate::runtime::QueryOrder::*;
+        match key {
+            Field { value, .. } => walk(value, seen, compare),
+            Tuple { keys, .. } => keys.iter().all(|key| order(key, seen, compare)),
+            _ => true,
+        }
+    }
+    arguments
+        .iter()
+        .all(|arg| walk(arg, &mut seen, &mut compare))
+        && world.cursors.values().all(|cursor| {
+            cursor
+                .fields
+                .values()
+                .all(|v| walk(v, &mut seen, &mut compare))
+                && order(&cursor.input_order, &mut seen, &mut compare)
+        })
+        && world
+            .destinations
+            .values()
+            .all(|policy| compare(&policy.ceiling))
+        && world
+            .reasons
+            .values()
+            .all(|v| walk(v, &mut seen, &mut compare))
+        && world
+            .existence
+            .values()
+            .chain(world.existence_ceilings.values())
+            .chain(world.field_labels.values())
+            .chain(world.tombstones.values())
+            .chain(world.row_order.values().map(|(_, label)| label))
+            .all(&mut compare)
+        && world.rows.values().all(|row| {
+            compare(&row.existence)
+                && row
+                    .fields
+                    .values()
+                    .all(|v| walk(v, &mut seen, &mut compare))
+        })
+        && world
+            .query_parameters
+            .values()
+            .all(|v| walk(v, &mut seen, &mut compare))
+        && world
+            .context
+            .values()
+            .all(|v| walk(v, &mut seen, &mut compare))
+}
+
+/// Resolves portable static atoms for flow checking and execution.
+pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
+    if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+        return Ok(None);
+    }
+    let atom = match (atom.kind, atom.parameters.as_slice()) {
+        (
+            kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
+            [AtomParameter::Principal { value }],
+        ) => {
+            let name = std::str::from_utf8(value.index_key()).map_err(|_| Refusal::Refused)?;
+            match kind {
+                atom_kind::USER => Atom::User(name.into()),
+                atom_kind::SERVICE => Atom::Service(name.into()),
+                _ => Atom::DisplayableToUser(name.into()),
+            }
+        }
+        (atom_kind::EXPIRES, [AtomParameter::Time { ticks }]) => {
+            Atom::Expires((*ticks).try_into().map_err(|_| Refusal::Refused)?)
+        }
+        (atom_kind::TTL, [AtomParameter::Int { value }]) => {
+            Atom::Ttl((*value).try_into().map_err(|_| Refusal::Refused)?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(atom))
+}
+
+/// Checks each declared role against its own policy and authenticated evidence.
+pub(crate) fn check_roles(
+    plan: &ir::ExecutablePlan,
+    relation: ir::RelationId,
+    resolved: Option<&std::collections::BTreeMap<ir::PolicyId, TimedLabel>>,
+    authority: Option<&TimedLabel>,
+    clearance: &Clearance,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let policies = &plan.relations[&relation].policies;
+    let mut require = |label: &TimedLabel| {
+        if labels
+            .can_access_id(clearance, label)
+            .map_err(|_| Refusal::Refused)?
+        {
+            Ok(())
+        } else {
+            Err(Refusal::Refused)
+        }
+    };
+    if let Some(label) = authority {
+        require(label)?;
+    }
+    for id in [
+        policies.authorship,
+        policies.represented_principal,
+        policies.authorized_writers,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        require(
+            resolved
+                .and_then(|map| map.get(&id))
+                .ok_or(Refusal::Refused)?,
+        )?;
+    }
+    Ok(())
+}
+
+/// Resolves static declarations locally and dynamic declarations from the
+/// authenticated bindings at this position. Missing evidence fails closed.
+pub(crate) fn resolve(
+    plan: &ir::ExecutablePlan,
+    policy: &crate::client::BrowserPolicy,
+    classes: &std::collections::BTreeMap<u32, TimedLabel>,
+    labels: &mut LabelDictionary,
+    world: &mut World,
+) -> Result<(), Refusal> {
+    use crate::runtime::{Destination, WritePolicy};
+    for (&id, def) in &plan.policies {
+        let static_clauses = def
+            .confidentiality
+            .clauses
+            .iter()
+            .map(|clause| {
+                clause
+                    .alternatives
+                    .iter()
+                    .cloned()
+                    .map(lower_atom)
+                    .collect::<Result<Option<Vec<_>>, Refusal>>()
+            })
+            .collect::<Result<Option<Vec<_>>, Refusal>>()?;
+        let mut label = if let Some(clauses) = static_clauses {
+            labels
+                .intern(commonfabric_core_kernel::Label {
+                    confidentiality: clauses,
+                    integrity: vec![],
+                })
+                .map_err(|_| Refusal::Refused)?
+        } else if policy.bindings.contains_key(&id) {
+            labels.public()
+        } else {
+            return Err(Refusal::Refused);
+        };
+        if let Some(class) = policy.bindings.get(&id) {
+            if *class != 0 {
+                label = labels
+                    .join_ids(&label, classes.get(class).ok_or(Refusal::Refused)?)
+                    .map_err(|_| Refusal::Refused)?;
+            }
+        } else if def.authorship.is_some()
+            || def.represented_principal.is_some()
+            || def.authorized_writers.is_some()
+        {
+            return Err(Refusal::Refused);
+        }
+        if let Some(floor) = policy.floors.get(&id).filter(|v| !v.is_empty()) {
+            world.integrity.insert(
+                id,
+                Clearance::new(
+                    &make_principal(policy.time, &policy.access.facts),
+                    floor,
+                    policy.position,
+                ),
+            );
+        } else if def.integrity != ir::IntegrityExpr::None {
+            return Err(Refusal::Refused);
+        }
+        world.policies.insert(id, label);
+    }
+    let public = labels.public();
+    let get = |id: Option<ir::PolicyId>| match id {
+        None => Ok(public.clone()),
+        Some(id) => world.policies.get(&id).cloned().ok_or(Refusal::Refused),
+    };
+    let write = |id: Option<ir::PolicyId>| -> Result<_, Refusal> {
+        Ok(WritePolicy {
+            ceiling: get(id)?,
+            integrity: id.and_then(|id| world.integrity.get(&id).cloned()),
+        })
+    };
+    for (&relation, def) in &plan.relations {
+        let p = &def.policies;
+        let floor = get(p.declared_floor)?;
+        let existence = get(p.existence)?;
+        world.existence.insert(relation, existence);
+        world
+            .destinations
+            .insert(Destination::Membership(relation), write(p.write_ceiling)?);
+        for (&field, definition) in &def.fields {
+            let declared = labels
+                .join_ids(&floor, &get(definition.floor)?)
+                .map_err(|_| Refusal::Refused)?;
+            world.field_labels.insert((relation, field), declared);
+            let mut destination = write(
+                definition
+                    .write_ceiling
+                    .or(p.write_ceiling)
+                    .or(definition.floor),
+            )?;
+            if let Some(requirement) = definition.ty.requires_integrity {
+                destination.integrity = Some(
+                    world
+                        .integrity
+                        .get(&requirement)
+                        .ok_or(Refusal::Refused)?
+                        .clone(),
+                );
+            }
+            world
+                .destinations
+                .insert(Destination::Field(relation, field), destination);
+        }
+    }
+    Ok(())
+}
+
+mod sinks;
+pub use sinks::sink_allowed;

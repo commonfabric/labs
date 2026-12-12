@@ -240,6 +240,7 @@ impl SpaceCore for StoreBackedTestCore {
             ingress_work,
         })?;
         Ok(BatchDelivery {
+            disconnect: vec![],
             outcomes,
             frames,
             streams: vec![],

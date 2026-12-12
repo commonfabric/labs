@@ -1,4 +1,4 @@
-//! File-backed adapter for the M1 reference interpreter.
+// File-backed fixture shared by native engine runs.
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
@@ -10,14 +10,13 @@ use std::{
 
 use commonfabric_core_ir::{
     identity::{Cause, Id, SpaceIdentity, mint},
-    plan::{FieldId, HandlerId, RelationId, SiteId, Text, encode_executable, executable_hash},
+    plan::{
+        ContextValue, FieldId, HandlerId, RelationId, SiteId, Text, encode_executable,
+        executable_hash,
+    },
 };
 use commonfabric_core_kernel::{
     Atom, Clearance, FactoredLabel, Label, LabelDictionary, TimedLabel, join_labels, make_principal,
-};
-use commonfabric_core_reference::plan_exec::{
-    Change, Datum, Destination, Environment, Reference, Row as ReferenceRow, RowKey, Run, RunFault,
-    Value, Visible, VisibleRun, World, WritePolicy, interpret_handler,
 };
 use commonfabric_core_store::{
     LabelClassId,
@@ -30,6 +29,10 @@ use commonfabric_core_store::{
 };
 use commonfabric_core_verify::InstalledPlan;
 use commonfabric_core_workloads::lunch_poll::*;
+use engine::{
+    Change, Datum, Destination, Reference, Row as ReferenceRow, RowKey, Run, RunFault, Value,
+    Visible, VisibleRun, World, WritePolicy,
+};
 use rusqlite::{Connection, OpenFlags};
 
 use super::plan::*;
@@ -72,7 +75,11 @@ fn id_from_bytes(bytes: &[u8; 32]) -> Id {
 }
 
 fn profile_id(viewer: Viewer) -> Id {
-    fixture_id(PROFILES, viewer.0.into())
+    Id::from_bytes(signing_key(viewer).verifying_key().to_bytes())
+}
+
+fn signing_key(viewer: Viewer) -> ed25519_dalek::SigningKey {
+    ed25519_dalek::SigningKey::from_bytes(&[viewer.0; 32])
 }
 
 fn option_id(option: OptionId) -> Id {
@@ -264,18 +271,7 @@ impl ReferenceSubject {
     }
 
     fn snapshot(&self) -> Result<Snapshot, SubjectError> {
-        let mut reader = self.store().reader().map_err(backend)?;
-        reader
-            .read(|snap| {
-                let mut rows = BTreeMap::new();
-                for relation in RELATIONS {
-                    for row in snap.scan_relation(self.key(relation))? {
-                        rows.insert((relation, row.id), row);
-                    }
-                }
-                Ok(Snapshot { rows })
-            })
-            .map_err(backend)
+        snapshot(self.store(), self.key(PROFILES).lineage)
     }
 
     fn grant(
@@ -466,75 +462,7 @@ impl ReferenceSubject {
             let batch = sequencer
                 .submit(queued, &mut run, BatchOptions::default())
                 .map_err(backend)?;
-            let work = sequencer.store().take_work();
-            let durable = sequencer.durable();
-            let (log, index_entries) = sequencer
-                .store()
-                .reader()
-                .map_err(backend)?
-                .read(|snapshot| {
-                    let log = read_batch(snapshot, durable.generation, durable.batch)?;
-                    let mut index_entries = 0;
-                    if let Some(record) = &log {
-                        for change in &record.prior_rows {
-                            if let Some(row) = snapshot.get(change.relation, &change.id)? {
-                                for (&index, &class) in &row.visibility {
-                                    let key = match index {
-                                        Index::Owner => Stored::Ref(row.owner),
-                                        Index::Inverse(field) => row.fields[&field].clone(),
-                                        Index::Declared(_) => {
-                                            return Err(StoreError::Format(
-                                                "Unexpected fixture index",
-                                            ));
-                                        }
-                                    };
-                                    let indexed = snapshot.window(
-                                        change.relation,
-                                        IndexWindow {
-                                            index,
-                                            class,
-                                            prefix: &[Some(key)],
-                                            reverse: false,
-                                            limit: u32::MAX,
-                                        },
-                                    )?;
-                                    index_entries +=
-                                        usize::from(indexed.iter().any(|entry| entry.id == row.id));
-                                }
-                            }
-                        }
-                    }
-                    Ok((log, index_entries))
-                })
-                .map_err(backend)?;
-            result.transactions = work.transactions;
-            result.syncs = work.syncs;
-            result.rows_written = work.rows_written;
-            result.handler_row_writes = batch.handler_row_writes;
-            result.physical_relation_writes = batch.physical_row_writes;
-            result.index_entries_written = index_entries;
-            result.change_index_entries_written = batch.change_index_writes;
-            result.batch_records = usize::from(log.is_some());
-            if let Some(record) = log {
-                result.logged_events = record.events.len();
-                result.audit = record
-                    .events
-                    .iter()
-                    .map(|event| snapshot.admission(&event.principal, &event.arguments))
-                    .collect::<Result<_, _>>()?;
-            }
-            let database = Connection::open_with_flags(
-                self.dir.path().join("lunch.sqlite"),
-                OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
-            .map_err(backend)?;
-            result.recorded_events = database
-                .query_row(
-                    "SELECT count(*) FROM events WHERE batch = ? AND outcome IS NOT NULL",
-                    [durable.batch],
-                    |row| row.get(0),
-                )
-                .map_err(backend)?;
+            measure(&sequencer, &batch, &snapshot, &mut result)?;
             recorded.extend(batch.outcomes);
         } else {
             let work = store.take_work();
@@ -559,49 +487,14 @@ impl ReferenceSubject {
         }
         let snapshot = self.snapshot()?;
         let labels = LabelStore::open(self.store()).map_err(backend)?;
-        let restricted = labels
-            .class_shape(self.restricted_class)
-            .ok_or_else(|| backend("restricted class missing"))?;
-        let plan = self
-            .plan
-            .as_ref()
-            .expect("seeded plan")
-            .verified()
-            .executable();
-        let day = int(snapshot.control(), DAY);
-        let mut tallies = BTreeMap::new();
-        for (&viewer, subscriber) in &mut self.subscribers {
-            let clearance = snapshot.clearance(&labels, viewer, day * 86_400);
-            // The fixture has one partition and trust context, with public and
-            // restricted input classes.
-            let mut next = if subscriber.tally {
-                let class = clearance.allows(restricted);
-                let tally = match tallies.entry(class) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let tally =
-                            evaluate_tally(plan, &snapshot, &labels, clearance.clone(), day)?;
-                        self.tally_evals += 1;
-                        entry.insert(tally)
-                    }
-                };
-                tally.clone()
-            } else {
-                View::default()
-            };
-            next.voting_enabled = snapshot
-                .profile(viewer)
-                .is_some_and(|row| boolean(row, JOINED));
-            next.host_controls = snapshot.host() == viewer;
-            if subscriber.marks {
-                evaluate_own_marks(plan, &snapshot, &labels, clearance, day, viewer, &mut next)?;
-            }
-            if next != subscriber.view {
-                subscriber.deliveries.push(next.clone());
-                subscriber.view = next;
-            }
-        }
-        Ok(())
+        project(
+            self.plan.as_ref().unwrap().verified().executable(),
+            &labels,
+            &snapshot,
+            self.restricted_class,
+            &mut self.subscribers,
+            &mut self.tally_evals,
+        )
     }
 }
 
@@ -726,51 +619,8 @@ impl LunchPollSubject for ReferenceSubject {
     fn durable_votes(&mut self) -> Result<Vec<StoredVote>, SubjectError> {
         let snapshot = self.snapshot()?;
         let labels = LabelStore::open(self.store()).map_err(backend)?;
-        snapshot
-            .relation(VOTES)
-            .map(|row| {
-                let Stored::Ref(voter) = row.fields[&VOTER.0] else {
-                    unreachable!()
-                };
-                let field_labels = [
-                    (VoteField::Voter, VOTER),
-                    (VoteField::Option, OPTION),
-                    (VoteField::Color, COLOR),
-                    (VoteField::Time, AT),
-                    (VoteField::Day, DAY),
-                ]
-                .into_iter()
-                .map(|(name, field)| {
-                    let class = row
-                        .field_labels
-                        .get(&field.0)
-                        .copied()
-                        .ok_or_else(|| backend(("vote field label missing", field)))?;
-                    Ok((name, resolve_class(&labels, class)?))
-                })
-                .collect::<Result<BTreeMap<_, _>, SubjectError>>()?;
-                Ok(StoredVote {
-                    id: row.id,
-                    owner: snapshot.viewer(&row.owner)?,
-                    voter: snapshot.viewer(&voter)?,
-                    mark: Labeled {
-                        value: (
-                            OptionId(int(row, OPTION) as u8),
-                            Mark {
-                                color: color(int(row, COLOR)),
-                                at: int(row, AT),
-                                day: int(row, DAY),
-                            },
-                        ),
-                        label: field_labels[&VoteField::Color].clone(),
-                    },
-                    existence_label: resolve_class(&labels, row.labels.existence)?,
-                    field_labels,
-                })
-            })
-            .collect()
+        durable(&snapshot, &labels)
     }
-
     fn durable_label_classes(&mut self) -> Result<Vec<FactoredLabel>, SubjectError> {
         let labels = LabelStore::open(self.store()).map_err(backend)?;
         Ok((0..)
@@ -907,6 +757,7 @@ impl<'a> Interpreter<'a> {
             .iter()
             .map(|(&field, value)| {
                 let value = match value {
+                    Stored::Opaque(key) => Value::Principal(Text::from_index_key(key).unwrap()),
                     Stored::Int(value) => Value::Int(*value),
                     Stored::Bool(value) => Value::Bool(*value),
                     Stored::Text(value) => Value::Text(Text::from_index_key(value).unwrap()),
@@ -944,7 +795,7 @@ impl<'a> Interpreter<'a> {
         self.world
             .destinations
             .insert(Destination::Membership(VOTES), policy.clone());
-        for field in [VOTER, OPTION, COLOR, AT, DAY] {
+        for field in [VOTER, OPTION, COLOR, AT, DAY, ISSUER] {
             self.world
                 .destinations
                 .insert(Destination::Field(VOTES, field), policy.clone());
@@ -957,23 +808,13 @@ impl<'a> Interpreter<'a> {
         arguments: Vec<Datum>,
         ingress: u64,
     ) -> Result<Run, SubjectError> {
-        let environment = Environment {
-            world: &self.world,
-            clearance: &self.clearance,
-            reader: None,
-            library: &BTreeMap::new(),
-            identity: &identity(),
-            ingress,
-        };
-        interpret_handler(
-            self.plan,
-            handler,
-            arguments,
-            &environment,
-            &mut self.labels,
-            BUDGET,
-        )
-        .map_err(backend)
+        self.world
+            .context
+            .entry(ContextValue::Principal)
+            .or_insert_with(|| {
+                Datum::new(Value::Principal(Text::from("reader")), self.labels.public())
+            });
+        run(self, handler, arguments, ingress)
     }
 
     fn visible(&mut self, run: &Run) -> Result<Receipt, SubjectError> {
@@ -1073,7 +914,7 @@ fn execute(
         }
         AddOption {
             id,
-            title,
+            ref title,
             restricted: locked,
         } => {
             let title = title.trim();
@@ -1115,6 +956,10 @@ fn execute(
                 if !machine.can_read(prior.labels.existence) {
                     return refusal(Refusal::Withheld);
                 }
+                machine.world.context.insert(
+                    ContextValue::Principal,
+                    machine.datum(Value::Principal(string(&profile_id(actor).to_string()))),
+                );
                 machine.insert(VOTES, prior);
                 machine.allow_vote_writes(prior.labels.existence);
                 let link = machine.link(VOTES, id_from_bytes(&prior.id));
@@ -1182,6 +1027,12 @@ fn run_cast(
     .into_iter()
     .map(|(field, value)| (field.0, Datum::new(value, source.clone())))
     .collect();
+    let issuer = machine.datum(Value::Principal(string(&profile_id(viewer).to_string())));
+    machine
+        .world
+        .context
+        .insert(ContextValue::Principal, issuer.clone());
+    fields.insert(ISSUER.0, issuer);
     fields.insert(VOTER.0, machine.link(PROFILES, profile_id(viewer)));
     fields.insert(JOINED.0, machine.datum(Value::Bool(joined)));
     fields.insert(AVAILABLE.0, machine.datum(Value::Bool(available)));
@@ -1244,6 +1095,7 @@ fn vote_edits(
                     .collect::<Result<Vec<_>, SubjectError>>()?;
                 let class = durable_class(machine, &created.existence)?;
                 let mut row = row(key.id, viewer, class, fields);
+                row.issuer = Some(row.owner);
                 for (field, datum) in created.fields {
                     row.field_labels
                         .insert(field.0, durable_class(machine, &datum.label)?);
@@ -1270,6 +1122,7 @@ fn vote_edits(
 
 fn encode_value(datum: &Datum) -> Result<Stored, SubjectError> {
     match &*datum.value {
+        Value::Principal(value) => Ok(Stored::Opaque(value.index_key().to_vec())),
         Value::Int(value) => Ok(Stored::Int(*value)),
         Value::Reference(Reference::Row(row)) => Ok(Stored::Ref(*row.id.as_bytes())),
         other => Err(backend(other)),
@@ -1493,4 +1346,188 @@ fn decode_receipt(stored: &EventOutcome) -> Receipt {
         }
         other => receipt(Outcome::Refused(Refusal::Fault(format!("{other:?}"))), None),
     }
+}
+
+fn snapshot(
+    store: &Store,
+    lineage: commonfabric_core_ir::plan::LineageId,
+) -> Result<Snapshot, SubjectError> {
+    let mut reader = store.reader().map_err(backend)?;
+    reader
+        .read(|snap| {
+            let mut rows = BTreeMap::new();
+            for relation in RELATIONS {
+                for row in snap.scan_relation(RelationKey { lineage, relation })? {
+                    rows.insert((relation, row.id), row);
+                }
+            }
+            Ok(Snapshot { rows })
+        })
+        .map_err(backend)
+}
+
+fn measure(
+    sequencer: &Sequencer,
+    batch: &commonfabric_core_store::sequencer::BatchReport,
+    snapshot: &Snapshot,
+    result: &mut Commit,
+) -> Result<(), SubjectError> {
+    let work = sequencer.store().take_work();
+    let durable = sequencer.durable();
+    let (log, index_entries) = sequencer
+        .store()
+        .reader()
+        .map_err(backend)?
+        .read(|snapshot| {
+            let log = read_batch(snapshot, durable.generation, durable.batch)?;
+            let mut index_entries = 0;
+            if let Some(record) = &log {
+                for change in &record.prior_rows {
+                    if let Some(row) = snapshot.get(change.relation, &change.id)? {
+                        for (&index, &class) in &row.visibility {
+                            let key = match index {
+                                Index::Owner => Stored::Ref(row.owner),
+                                Index::Inverse(field) => row.fields[&field].clone(),
+                                Index::Declared(_) => {
+                                    return Err(StoreError::Format("Unexpected fixture index"));
+                                }
+                            };
+                            let indexed = snapshot.window(
+                                change.relation,
+                                IndexWindow {
+                                    index,
+                                    class,
+                                    prefix: &[Some(key)],
+                                    reverse: false,
+                                    limit: u32::MAX,
+                                },
+                            )?;
+                            index_entries +=
+                                usize::from(indexed.iter().any(|entry| entry.id == row.id));
+                        }
+                    }
+                }
+            }
+            Ok((log, index_entries))
+        })
+        .map_err(backend)?;
+    result.transactions = work.transactions;
+    result.syncs = work.syncs;
+    result.rows_written = work.rows_written;
+    result.handler_row_writes = batch.handler_row_writes;
+    result.physical_relation_writes = batch.physical_row_writes;
+    result.index_entries_written = index_entries;
+    result.change_index_entries_written = batch.change_index_writes;
+    result.batch_records = usize::from(log.is_some());
+    if let Some(record) = log {
+        result.logged_events = record.events.len();
+        result.audit = record
+            .events
+            .iter()
+            .map(|event| snapshot.admission(&event.principal, &event.arguments))
+            .collect::<Result<_, _>>()?;
+    }
+    let database =
+        Connection::open_with_flags(sequencer.store().path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(backend)?;
+    result.recorded_events = database
+        .query_row(
+            "SELECT count(*) FROM events WHERE batch = ? AND outcome IS NOT NULL",
+            [durable.batch],
+            |row| row.get(0),
+        )
+        .map_err(backend)?;
+    Ok(())
+}
+
+fn project(
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    labels: &LabelStore,
+    snapshot: &Snapshot,
+    restricted_class: LabelClassId,
+    subscribers: &mut BTreeMap<Viewer, Subscriber>,
+    evals: &mut u64,
+) -> Result<(), SubjectError> {
+    let restricted = labels
+        .class_shape(restricted_class)
+        .ok_or_else(|| backend("restricted class missing"))?;
+    let day = int(snapshot.control(), DAY);
+    let mut tallies = BTreeMap::new();
+    for (&viewer, subscriber) in subscribers {
+        let clearance = snapshot.clearance(labels, viewer, day * 86_400);
+        // The fixture has one partition and trust context, with public and
+        // restricted input classes.
+        let mut next = if subscriber.tally {
+            let class = clearance.allows(restricted);
+            let tally = match tallies.entry(class) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let tally = evaluate_tally(plan, snapshot, labels, clearance.clone(), day)?;
+                    *evals += 1;
+                    entry.insert(tally)
+                }
+            };
+            tally.clone()
+        } else {
+            View::default()
+        };
+        next.voting_enabled = snapshot
+            .profile(viewer)
+            .is_some_and(|row| boolean(row, JOINED));
+        next.host_controls = snapshot.host() == viewer;
+        if subscriber.marks {
+            evaluate_own_marks(plan, snapshot, labels, clearance, day, viewer, &mut next)?;
+        }
+        if next != subscriber.view {
+            subscriber.deliveries.push(next.clone());
+            subscriber.view = next;
+        }
+    }
+    Ok(())
+}
+
+fn durable(snapshot: &Snapshot, labels: &LabelStore) -> Result<Vec<StoredVote>, SubjectError> {
+    snapshot
+        .relation(VOTES)
+        .map(|row| {
+            let Stored::Ref(voter) = row.fields[&VOTER.0] else {
+                unreachable!()
+            };
+            let field_labels = [
+                (VoteField::Voter, VOTER),
+                (VoteField::Option, OPTION),
+                (VoteField::Color, COLOR),
+                (VoteField::Time, AT),
+                (VoteField::Day, DAY),
+            ]
+            .into_iter()
+            .map(|(name, field)| {
+                let class = row
+                    .field_labels
+                    .get(&field.0)
+                    .copied()
+                    .ok_or_else(|| backend(("vote field label missing", field)))?;
+                Ok((name, resolve_class(labels, class)?))
+            })
+            .collect::<Result<BTreeMap<_, _>, SubjectError>>()?;
+            Ok(StoredVote {
+                id: row.id,
+                owner: snapshot.viewer(&row.owner)?,
+                voter: snapshot.viewer(&voter)?,
+                mark: Labeled {
+                    value: (
+                        OptionId(int(row, OPTION) as u8),
+                        Mark {
+                            color: color(int(row, COLOR)),
+                            at: int(row, AT),
+                            day: int(row, DAY),
+                        },
+                    ),
+                    label: field_labels[&VoteField::Color].clone(),
+                },
+                existence_label: resolve_class(labels, row.labels.existence)?,
+                field_labels,
+            })
+        })
+        .collect()
 }

@@ -2338,12 +2338,12 @@ fn row_removal_rejects_array_origins_after_a_call_can_replace_elements() {
             instruction(
                 Some(ROW_REF),
                 Operation::ArrayGet {
-                    array: ValueId(7),
+                    array: ValueId(6),
                     index: ValueId(5),
                     out_of_range: OutOfRange::Fault,
                 },
             ),
-            instruction(None, Operation::RowRemove { row: ValueId(8) }),
+            instruction(None, Operation::RowRemove { row: ValueId(7) }),
         ];
         verify_plan(&plan).expect("an array allocated after the call keeps its reference origins");
         let read_original = instruction(
@@ -2489,7 +2489,7 @@ fn forwarded_array_writes_follow_the_mutated_argument_position() {
                 out_of_range: OutOfRange::Fault,
             },
         ),
-        instruction(None, Operation::RowRemove { row: ValueId(7) }),
+        instruction(None, Operation::RowRemove { row: ValueId(6) }),
     ];
     mutation(&plan, InvalidReferenceOrigin, |changed| {
         let Operation::ArrayGet { array, .. } =
@@ -3982,4 +3982,176 @@ fn embedding_uses_the_repeatable_sink_declared_by_its_response() {
     mutation(&plan, InvalidBinding, |changed| {
         changed.effects.get_mut(&EFFECT).unwrap().sink = Text::from("embedder");
     });
+}
+
+#[test]
+fn sinks_match_every_template_use_site() {
+    let mut plan = query_fixture();
+    let id = HoleId(0);
+    for (name, sink, component, valid) in [
+        ("title", SinkClass::Attribute, false, true),
+        ("href", SinkClass::Url, false, true),
+        ("HREF", SinkClass::Text, false, false),
+        ("src", SinkClass::Text, false, false),
+        ("style", SinkClass::Text, false, false),
+        ("innerHTML", SinkClass::Text, false, false),
+        ("aria-label", SinkClass::Attribute, true, true),
+        ("style", SinkClass::Style, true, true),
+        ("href", SinkClass::Attribute, true, false),
+        (
+            "readonly",
+            SinkClass::ComponentProperty {
+                property: "readOnly".into(),
+            },
+            false,
+            true,
+        ),
+        (
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            false,
+            true,
+        ),
+        (
+            "value",
+            SinkClass::ComponentProperty {
+                property: "disabled".into(),
+            },
+            false,
+            false,
+        ),
+        (
+            "title",
+            SinkClass::ComponentProperty {
+                property: "title".into(),
+            },
+            false,
+            false,
+        ),
+        (
+            "innerHTML",
+            SinkClass::ComponentProperty {
+                property: "innerHTML".into(),
+            },
+            true,
+            false,
+        ),
+        (
+            "value",
+            SinkClass::ComponentProperty {
+                property: "other".into(),
+            },
+            true,
+            false,
+        ),
+        (
+            "value",
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            true,
+            true,
+        ),
+    ] {
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        template.holes.insert(
+            id,
+            Hole {
+                field: FIELD,
+                ty: INT,
+                sink,
+            },
+        );
+        let attributes = [(Text::from(name), Attribute::Hole { hole: id })].into();
+        template.root = if component {
+            TemplateNode::Component {
+                component: "cf-input".into(),
+                properties: attributes,
+                children: vec![],
+                events: BTreeMap::new(),
+            }
+        } else {
+            TemplateNode::Element {
+                tag: "input".into(),
+                attributes,
+                children: vec![],
+                events: BTreeMap::new(),
+            }
+        };
+        assert_eq!(verify_plan(&plan).is_ok(), valid, "{name}");
+    }
+    plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: id };
+    assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
+}
+
+#[test]
+fn native_property_holes_require_browser_scalar_types() {
+    let property_field = FieldId(1);
+    let hole_id = HoleId(0);
+    let mut base = query_fixture();
+    let array = TypeId(base.types.len() as u32);
+    base.types.push(TypeDef::Array { element: INT });
+    for (property, ty, valid) in [
+        ("value", TypeDef::String, true),
+        ("checked", TypeDef::Bool, true),
+        ("disabled", TypeDef::Optional { value: BOOL }, true),
+        ("value", TypeDef::Array { element: INT }, false),
+        ("value", TypeDef::Optional { value: array }, false),
+        (
+            "value",
+            TypeDef::Record {
+                fields: [(0, field(INT))].into(),
+            },
+            false,
+        ),
+        ("value", TypeDef::Decimal { scale: 2 }, false),
+    ] {
+        let mut plan = base.clone();
+        let property_ty = TypeId(plan.types.len() as u32);
+        plan.types.push(ty);
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(property_field, field(property_ty));
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut definition = relation.fields[&FIELD].clone();
+        definition.ty = field(property_ty);
+        definition.default = None;
+        relation.fields.insert(property_field, definition);
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        template.holes.insert(
+            hole_id,
+            Hole {
+                ty: property_ty,
+                field: property_field,
+                sink: SinkClass::ComponentProperty {
+                    property: property.into(),
+                },
+            },
+        );
+        template.root = TemplateNode::Element {
+            tag: "input".into(),
+            attributes: [(property.into(), Attribute::Hole { hole: hole_id })].into(),
+            children: vec![],
+            events: BTreeMap::new(),
+        };
+        if valid {
+            verify_plan(&plan).unwrap();
+        } else {
+            assert!(
+                matches!(verify_plan(&plan), Err(InvalidTemplate)),
+                "{property}: {:?}",
+                plan.types[property_ty.0 as usize]
+            );
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: "cf-input".into(),
+            properties: [(property.into(), Attribute::Hole { hole: hole_id })].into(),
+            children: vec![],
+            events: BTreeMap::new(),
+        };
+        verify_plan(&plan).unwrap();
+    }
 }

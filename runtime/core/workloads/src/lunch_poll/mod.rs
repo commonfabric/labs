@@ -7,15 +7,19 @@ use std::collections::BTreeMap;
 use commonfabric_core_kernel::FactoredLabel;
 
 /// An authenticated session's viewer within the poll fixture.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,
+)]
 pub struct Viewer(pub u8);
 
 /// A fixture handle for an option, assigned in insertion order.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd,
+)]
 pub struct OptionId(pub u8);
 
 /// The three marks in the authored ballot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Color {
     Green,
     Yellow,
@@ -23,7 +27,7 @@ pub enum Color {
 }
 
 /// The materialized value of a mark, including the admitted time and UTC day.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Mark {
     pub color: Color,
     pub at: i64,
@@ -31,7 +35,7 @@ pub struct Mark {
 }
 
 /// The four hidden-field branches from T-LABEL-1.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Probe {
     EarlyReturn,
     OneArmAssignment,
@@ -40,14 +44,14 @@ pub enum Probe {
 }
 
 /// The fixture's authored handlers and roster/policy lifecycle operations.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub enum Action {
     Join,
     Leave,
     ClaimHost,
     AddOption {
         id: OptionId,
-        title: &'static str,
+        title: String,
         restricted: bool,
     },
     RemoveOption(OptionId),
@@ -62,7 +66,7 @@ pub enum Action {
 }
 
 /// An authenticated invocation. Body identity remains untrusted event data.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct Request {
     pub session: Viewer,
     pub named_principal: Option<Viewer>,
@@ -126,7 +130,7 @@ pub struct Labeled<T> {
 }
 
 /// An option and its three color counts in the ranked tally.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct TallyRow {
     pub option: OptionId,
     pub title: String,

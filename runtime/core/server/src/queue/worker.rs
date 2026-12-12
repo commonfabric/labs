@@ -68,6 +68,8 @@ pub struct FrameDelivery {
 /// Durable outcomes in input order, with already filtered session deliveries.
 #[derive(Default)]
 pub struct BatchDelivery {
+    /// Recipients whose next image could not be released safely.
+    pub disconnect: Vec<SessionId>,
     pub outcomes: Vec<Outcome>,
     pub frames: BTreeMap<SessionId, FrameDelivery>,
     pub streams: Vec<(SessionId, StreamMessage)>,
@@ -412,6 +414,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
         events: &[AdmittedRequest],
     ) -> HostResult<()> {
         let BatchDelivery {
+            disconnect,
             outcomes,
             frames,
             streams,
@@ -461,6 +464,11 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
             }
         }
         let active = queue.state.lock().expect("queue lock").sessions.clone();
+        for id in disconnect {
+            if let Some(session) = active.get(&id) {
+                session.closed.cancel();
+            }
+        }
         for (id, frame) in frames {
             if let Some(session) = active.get(&id) {
                 session.send(ServerMessage::Frame(frame));

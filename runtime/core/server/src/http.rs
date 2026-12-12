@@ -51,13 +51,13 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Verified plan files supplied by the operator for HTTP delivery.
 #[derive(Default)]
 pub struct PlanAssets {
-    entries: BTreeMap<PlanHash, PlanAsset>,
+    pub(crate) entries: BTreeMap<PlanHash, PlanAsset>,
     order: Vec<PlanHash>,
 }
 
-struct PlanAsset {
+pub(crate) struct PlanAsset {
     bytes: Bytes,
-    installed: InstalledPlan,
+    pub(crate) installed: InstalledPlan,
 }
 
 impl PlanAssets {
@@ -184,6 +184,7 @@ pub async fn serve(
         stopping: stopping.clone(),
     });
     let router = Router::new()
+        .route("/api/bootstrap", get(bootstrap))
         .route("/health", get(health))
         .route("/auth/dev/{principal}", post(development))
         .route("/ws", get(websocket))
@@ -239,6 +240,33 @@ async fn serve_connection(stream: TcpStream, router: Router, stopping: Cancellat
             let _ = connection.await;
         }
     }
+}
+
+async fn bootstrap(State(state): State<Arc<HttpState>>) -> Response {
+    let instances = state
+        .plans
+        .entries
+        .iter()
+        .filter_map(|(hash, asset)| {
+            let verified = asset.installed.verified();
+            let (&view, _) = verified
+                .executable()
+                .views
+                .iter()
+                .find(|(_, view)| view.template.is_some())?;
+            Some(serde_json::json!({
+                "instanceId": hex(&hash.0),
+                "planHash": hex(&hash.0),
+                "rootViewId": view.0
+            }))
+        })
+        .collect::<Vec<_>>();
+    let body = Json(serde_json::json!({
+        "spaceId": hex(&state.queue.id),
+        "instances": instances,
+        "viewers": state.auth.viewers()
+    }));
+    ([(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
 #[derive(Serialize)]

@@ -745,9 +745,14 @@ export class Renderer {
       const property = detail !== null && typeof detail === "object"
         ? Object.getOwnPropertyDescriptor(detail, name)
         : undefined;
-      const value = property
-        ? scalarEventValue(property.value)
-        : handleValue(element, event, name);
+      const value =
+        name === "detail" && detail !== null && typeof detail === "object"
+          ? scalarEventValue(
+            Object.getOwnPropertyDescriptor(detail, "value")?.value,
+          )
+          : property
+          ? scalarEventValue(property.value)
+          : handleValue(element, event, name);
       return value === undefined ? [] : [[name, value] as const];
     }));
     this.#options.onEvent?.({
@@ -887,6 +892,7 @@ function handleValue(element: DomElement, event: Event, name: string) {
 
 /** Copies only scalar data into an event argument. */
 function scalarEventValue(value: unknown) {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
   switch (typeof value) {
     case "string":
     case "boolean":

@@ -331,13 +331,26 @@ impl Schema<'_> {
                 events,
                 ..
             } => {
-                for attribute in attributes.values() {
+                let tag = match node {
+                    TemplateNode::Element { tag, .. } => tag,
+                    TemplateNode::Component { component, .. } => component,
+                    _ => unreachable!(),
+                };
+                let native = node.uses_native_properties();
+                for (name, attribute) in attributes {
                     match attribute {
                         Attribute::Constant { value } => {
                             self.value_constant(*value)?;
                         }
                         Attribute::Hole { hole } => {
-                            lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                            let hole = lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                            require(
+                                attribute_sink(tag, name, &hole.sink, native),
+                                InvalidTemplate,
+                            )?;
+                            if native && matches!(hole.sink, SinkClass::ComponentProperty { .. }) {
+                                require(self.native_property_type(hole.ty)?, InvalidTemplate)?;
+                            }
                         }
                     }
                 }
@@ -355,7 +368,11 @@ impl Schema<'_> {
             }
             TemplateNode::Text { .. } => {}
             TemplateNode::Hole { hole } => {
-                lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                let hole = lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                require(
+                    matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
+                    InvalidTemplate,
+                )?;
             }
             TemplateNode::Region {
                 selector,
@@ -424,6 +441,30 @@ impl Schema<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Checks whether every value of the hole type decodes to a browser scalar.
+    fn native_property_type(&self, mut id: TypeId) -> Check<bool> {
+        loop {
+            match self.ty(id)? {
+                TypeDef::Optional { value } | TypeDef::Available { value } => id = *value,
+                ty => {
+                    return Ok(matches!(
+                        ty,
+                        TypeDef::Unit
+                            | TypeDef::Bool
+                            | TypeDef::Int
+                            | TypeDef::Number
+                            | TypeDef::String
+                            | TypeDef::Principal
+                            | TypeDef::Time
+                            | TypeDef::Date
+                            | TypeDef::Enum { .. }
+                            | TypeDef::UnavailableReason
+                    ));
+                }
+            }
+        }
     }
 
     fn event_binding(&self, template: &TemplateDef, event: &EventBinding, row: TypeId) -> Check {
@@ -612,12 +653,10 @@ impl Schema<'_> {
     }
 
     pub fn policies_and_labels(&self) -> Check {
-        let template_sizes: BTreeMap<_, _> = self
-            .plan
-            .templates
-            .iter()
-            .map(|(&id, template)| (id, (template, node_count(&template.root))))
-            .collect();
+        let mut template_sizes = BTreeMap::new();
+        for (&id, template) in &self.plan.templates {
+            template_sizes.insert(id, (template, node_count(&template.root)));
+        }
         for policy in self.plan.policies.values() {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
@@ -887,4 +926,73 @@ pub(super) fn instruction_site<'a>(
         .get(site.instruction as usize)
         .ok_or(InvalidLabelTarget)?
         .operation)
+}
+
+/// Matches the browser renderer's restrictions on named component properties.
+pub fn safe_property(name: &Text) -> bool {
+    matches!(destination(name), Some(SinkClass::Attribute))
+}
+
+fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bool {
+    let Some(expected) = destination(name) else {
+        return false;
+    };
+    if (tag.index_key().eq_ignore_ascii_case(b"form")
+        && name.index_key().eq_ignore_ascii_case(b"action"))
+        || ([b"input".as_slice(), b"button"]
+            .iter()
+            .any(|t| tag.index_key().eq_ignore_ascii_case(t))
+            && name.index_key().eq_ignore_ascii_case(b"formaction"))
+    {
+        return false;
+    }
+    if let SinkClass::ComponentProperty { property } = sink {
+        if !safe_property(property) {
+            return false;
+        }
+        if native {
+            // These are the native control properties admitted by the row renderer.
+            return matches!(
+                property.index_key(),
+                b"checked"
+                    | b"defaultChecked"
+                    | b"defaultValue"
+                    | b"disabled"
+                    | b"indeterminate"
+                    | b"multiple"
+                    | b"readOnly"
+                    | b"required"
+                    | b"selected"
+                    | b"value"
+            ) && name.index_key().eq_ignore_ascii_case(property.index_key());
+        }
+        return property == name;
+    }
+    *sink == expected
+        || (expected == SinkClass::Attribute && matches!(sink, SinkClass::Trusted { .. }))
+}
+
+fn destination(name: &Text) -> Option<SinkClass> {
+    let name = std::str::from_utf8(name.index_key())
+        .ok()?
+        .to_ascii_lowercase();
+    if name.starts_with("on")
+        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+    {
+        return None;
+    }
+    match name.as_str() {
+        "__proto__" | "archive" | "attributionsrc" | "codebase" | "constructor" | "http-equiv"
+        | "imagesrcset" | "innerhtml" | "innertext" | "is" | "outerhtml" | "outertext" | "ping"
+        | "prototype" | "srcdoc" | "srcset" | "textcontent" | "form" => None,
+        "action" | "background" | "cite" | "data" | "formaction" | "href" | "longdesc"
+        | "manifest" | "poster" | "profile" | "src" | "usemap" | "xlink:href" => {
+            Some(SinkClass::Url)
+        }
+        "style" => Some(SinkClass::Style),
+        _ => Some(SinkClass::Attribute),
+    }
 }

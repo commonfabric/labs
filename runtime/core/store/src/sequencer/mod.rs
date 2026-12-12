@@ -377,6 +377,15 @@ impl<'a> Sequencer<'a> {
         self.store
     }
 
+    /// Commits a separate authority turn through the active single writer.
+    pub fn write_labels<T>(
+        &mut self,
+        labels: &mut crate::labels::LabelStore,
+        write: impl FnOnce(&mut crate::labels::LabelWriteTx<'_, '_>) -> crate::labels::Result<T>,
+    ) -> crate::labels::Result<T> {
+        labels.write(self.store, write)
+    }
+
     /// Returns the last position visible to readers and acknowledgments.
     pub fn durable(&self) -> &SpacePositions {
         &self.state.durable

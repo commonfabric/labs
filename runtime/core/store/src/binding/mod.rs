@@ -209,6 +209,13 @@ pub struct Store {
 }
 
 impl Store {
+    /// Derives a stable mint from this database's private random instance key.
+    pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {
+        Ok(commonfabric_core_ir::identity::SpaceIdentity::new(
+            &self.db.identity()?.instance_id,
+        ))
+    }
+
     /// Opens a file-backed space and initializes the format if it is new.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let store = Self::open_locked(path.as_ref(), None, false)?;
@@ -301,6 +308,17 @@ impl Store {
             readers: Arc::default(),
             _lock: lock,
         })
+    }
+
+    /// Returns the physical indexes whose visibility a writer must supply.
+    pub fn indexes(&self, key: crate::schema::RelationKey) -> Result<Vec<crate::schema::Index>> {
+        Ok(self
+            .catalog
+            .schema(key)?
+            .indexes
+            .keys()
+            .map(|s| crate::schema::index_id(s))
+            .collect())
     }
 
     /// Installs a plan. Existing keys retain their visibility classes.

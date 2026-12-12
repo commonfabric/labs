@@ -126,6 +126,7 @@ export class RowClientHost {
   readonly #shutdownTimeoutMs: number;
   #removeTransportListener = () => {};
   #queue: Job[] = [];
+  #applied = 0n;
   #queuedDeliveryBytes = 0;
   #deferredDeliveryBytes = 0;
   #deliveringOutcomes: readonly EventOutcome[] = [];
@@ -143,6 +144,7 @@ export class RowClientHost {
   #dirty = false;
   #cancelFrame: (() => void) | undefined;
   #tickQueued = false;
+  #cancelDeadline: (() => void) | undefined;
   #cancelEventRetry: (() => void) | undefined;
 
   /** Constructs an instance and attaches the session's transport and renderer. */
@@ -224,7 +226,16 @@ export class RowClientHost {
     if (this.#closing) return;
     this.#enqueue(() => {
       const { core, codec } = this.#options;
-      const bytes = codec.encodeGesture(event);
+      let bytes: Bytes;
+      try {
+        bytes = codec.encodeGesture(event);
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        this.#apply({
+          changes: [{ kind: "Refused", event: undefined, reason: "refused" }],
+        });
+        return;
+      }
       const now = this.#clock.now();
       return this.#enter("submit", () => core.submit(bytes, now), (payload) => {
         const result = codec.decodeSubmit(payload);
@@ -257,6 +268,7 @@ export class RowClientHost {
         () => core.unsubscribe({ kind: "subscription", subId }),
         (payload) => {
           this.#apply(codec.decodeChanges(payload));
+          this.#dirty = true;
           return this.#resumeAfterBaseline(this.#recoveryEpoch);
         },
       );
@@ -278,6 +290,7 @@ export class RowClientHost {
     try {
       this.#removeTransportListener();
       this.#cancelFrame?.();
+      this.#cancelDeadline?.();
       this.#cancelEventRetry?.();
       for (const sub of this.#subscriptions.values()) this.#cancelRequest(sub);
       this.#subscriptions.clear();
@@ -408,6 +421,14 @@ export class RowClientHost {
       return;
     }
     if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
+    if (message.kind === "frame") {
+      for (const delta of message.deltas) {
+        if (this.#catchUp(delta) && this.#recoveringSubs.has(delta.subId)) {
+          this.#recoveryReplies.add(delta.subId);
+          this.#awaitingRecoveryAnchor = false;
+        }
+      }
+    }
     if (message.kind === "frame" && this.#awaitingRecoveryAnchor) {
       this.#deferFrame({ ...message, deltas: [] }, deliveryBytes);
       return;
@@ -422,13 +443,17 @@ export class RowClientHost {
           return;
         }
         let delivery = message;
-        if (message.kind === "frame" && this.#recoveringSubs.size) {
+        if (message.kind === "frame") {
           const { ready, deferred } = this.#partitionFrame(message);
           delivery = ready;
           if (deferred) this.#deferFrame(deferred, deliveryBytes);
         }
         return this.#deliver(delivery, epoch, () => {
-          if (response) return this.#resumeAfterBaseline(epoch);
+          if (
+            response ||
+            delivery.kind === "frame" &&
+              delivery.deltas.some((delta) => delta.requestId !== undefined)
+          ) return this.#resumeAfterBaseline(epoch);
           this.#flushEvents();
           this.#requestPaint();
         }, delivery === message ? bytes : undefined);
@@ -448,6 +473,13 @@ export class RowClientHost {
       (reply.kind !== "first" || request.kind === "subscribe");
   }
 
+  /** Matches a subscribe reply that continues a held image (SERVER-18). */
+  #catchUp(delta: SubscriptionDelta): boolean {
+    const request = this.#subscriptions.get(delta.subId)?.request;
+    return request?.kind === "subscribe" && request.positions !== undefined &&
+      request.requestId === delta.requestId;
+  }
+
   /** Partitions a frame by space so a write and its outcome stay together. */
   #partitionFrame(
     message: FrameMessage,
@@ -462,7 +494,17 @@ export class RowClientHost {
     for (const delta of message.deltas) {
       const sub = this.#subscriptions.get(delta.subId);
       // A replacement baseline covers deltas for its view up to that point.
-      if (!sub || this.#recoveringSubs.has(delta.subId)) continue;
+      if (!sub) continue;
+      if (this.#catchUp(delta)) {
+        deltas.push(delta);
+        continue;
+      }
+      if (this.#recoveringSubs.has(delta.subId)) continue;
+      if (
+        delta.requestId !== undefined &&
+        (sub.request?.kind !== "window" ||
+          delta.requestId !== sub.request.requestId)
+      ) continue;
       const target = recoveringSpaces.has(sub.view.space)
         ? deferredDeltas
         : deltas;
@@ -512,11 +554,30 @@ export class RowClientHost {
     epoch: number,
     done?: () => void | Promise<void>,
     input = encodeMessage(delivery),
+    replay = false,
   ): void | Promise<void> {
     const { core, codec } = this.#options;
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
-    return this.#enter("deliver", () => core.deliver(input), (payload) => {
-      this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
+    const ordinal = this.#applied + 1n;
+    const mode = replay ? "replay" : delivery.kind === "refusal" &&
+        this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
+      ? "windowRefusal"
+      : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
+      ? "replacement"
+      : "live";
+    const fragment = codec.encodeDelivery(input, ordinal, mode);
+    if (ordinal === 1n && delivery.kind === "first" && delivery.changes) {
+      this.#apply(codec.decodeChanges(delivery.changes));
+    }
+    return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
+      this.#heldPlanHashes = [
+        ...codec.decodeDelivery(
+          payload,
+          ordinal,
+          (id) => this.#pending.cancel(id),
+        ),
+      ];
+      this.#applied = ordinal;
       this.#applyDelivery(delivery, epoch);
       this.#dirty = true;
       return done?.();
@@ -535,7 +596,7 @@ export class RowClientHost {
       else this.#removeDeferredFrame(frame);
       if (!ready.deltas.length && !ready.outcomes.length) continue;
       this.#drainingDeferredFrame = true;
-      const delivery = this.#deliver(ready, epoch);
+      const delivery = this.#deliver(ready, epoch, undefined, undefined, true);
       if (delivery instanceof Promise) {
         return delivery.then(() => {
           this.#drainingDeferredFrame = false;
@@ -652,10 +713,13 @@ export class RowClientHost {
           sub.positions = delta.positions;
           if (
             delta.requestId !== undefined &&
-            sub.request?.kind === "window" &&
+            epoch === this.#recoveryEpoch &&
+            (sub.request?.kind === "window" || this.#catchUp(delta)) &&
             delta.requestId === sub.request?.requestId
           ) {
+            const baseline = sub.request.kind === "subscribe";
             this.#completeRequest(sub);
+            if (baseline) this.#finishBaseline(sub);
           }
         }
         this.#deliveringOutcomes = [];
@@ -755,6 +819,9 @@ export class RowClientHost {
       }
       this.#setLoading(sub, false);
       this.#options.onSubscriptionRefused?.(message.subId);
+      if (request.kind === "window" && request.window !== sub.window) {
+        this.#syncWindow(sub);
+      }
       return;
     }
     const retryAt = this.#clock.now() + message.retryAfterMs;
@@ -797,11 +864,11 @@ export class RowClientHost {
 
   /** Helper for completing requests, which sends a deferred window change. */
   #syncWindow(sub: Subscription): void {
-    if (sub.request?.kind === "subscribe" || !sub.confirmedWindow) return;
+    if (sub.request || !sub.confirmedWindow) return;
     if (sub.confirmedWindow === sub.window && !sub.request) {
       this.#setLoading(sub, false);
     } else if (
-      !this.#recoveringSubs.size && sub.request?.window !== sub.window
+      !this.#recoveringSubs.size
     ) {
       this.#request(sub, "window");
     }
@@ -859,7 +926,17 @@ export class RowClientHost {
         const { core, codec } = this.#options;
         const now = this.#clock.now();
         return this.#enter("tick", () => core.tick(now), (payload) => {
-          this.#apply(codec.decodeChanges(payload));
+          const batch = codec.decodeChanges(payload);
+          this.#cancelDeadline?.();
+          this.#cancelDeadline = undefined;
+          if (batch.deadlineMs !== undefined) {
+            this.#cancelDeadline = this.#scheduler.delay(() => {
+              this.#cancelDeadline = undefined;
+              this.#dirty = true;
+              this.#requestPaint();
+            }, Math.max(0, batch.deadlineMs - this.#clock.now()));
+          }
+          this.#apply(batch);
         });
       });
     });
@@ -872,6 +949,11 @@ export class RowClientHost {
         template.definition,
         template.constants,
       );
+    }
+    for (const change of batch.changes) {
+      if (change.kind === "Refused" && typeof change.event === "string") {
+        this.#pending.cancel(change.event);
+      }
     }
     const issues = this.#renderer.apply(batch.changes);
     if (issues.length) this.#options.onRenderIssues?.(issues);

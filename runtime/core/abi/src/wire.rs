@@ -37,6 +37,10 @@ impl<'a> Reader<'a> {
         Ok(Self(bytes.strip_prefix(HEADER).ok_or(Error::Version)?))
     }
 
+    pub fn payload(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
     pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
         let (bytes, rest) = self.0.split_at_checked(len).ok_or(Error::Encoding)?;
         self.0 = rest;
@@ -82,7 +86,7 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
-    fn text_bytes(&mut self) -> Result<&'a [u8]> {
+    pub fn text_bytes(&mut self) -> Result<&'a [u8]> {
         let count = self.count(MAX_TEXT_UNITS, 2)?;
         self.take(count * 2)
     }
@@ -165,7 +169,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn text(bytes: &[u8]) -> Vec<u16> {
+pub(super) fn text(bytes: &[u8]) -> Vec<u16> {
     bytes
         .chunks_exact(2)
         .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
@@ -175,6 +179,14 @@ fn text(bytes: &[u8]) -> Vec<u16> {
 pub(super) struct Writer(Vec<u8>);
 
 impl Writer {
+    pub fn payload() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn frame() -> Self {
+        Self(HEADER.to_vec())
+    }
+
     pub fn success() -> Self {
         let mut bytes = HEADER.to_vec();
         bytes.push(0);

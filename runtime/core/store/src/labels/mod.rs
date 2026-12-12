@@ -294,6 +294,11 @@ impl LabelStore {
         self.class_ids.get(&id).copied()
     }
 
+    /// Looks up a previously interned shape from an independent execution dictionary.
+    pub fn find_class(&self, label: &FactoredLabel) -> Option<LabelClassId> {
+        self.shapes.get(label).copied()
+    }
+
     /// Returns the class shape with expiry slots, for comparing or transporting
     /// definitions. Use a bound label for time-dependent decisions.
     pub fn class_shape(&self, id: LabelClassId) -> Option<&FactoredLabel> {
