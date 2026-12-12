@@ -281,6 +281,7 @@ class Builder implements BodyScope {
   readonly #kind: FunctionKind;
   readonly #returnType: TypeId;
   readonly #node: ts.Node;
+  #origin?: ts.Node;
   #inlineReturn?: Frame;
 
   /** Constructs an instance for one authored or operator-generated function. */
@@ -413,6 +414,7 @@ class Builder implements BodyScope {
   emit(operation: Operation, type: TypeId): Value {
     const frame = this.#frame;
     const id = frame.parameters.length + frame.instructions.length;
+    this.#context.origins?.set(operation, this.#origin ?? this.#node);
     frame.instructions.push({ operation, result: type });
     return { frame, id, type };
   }
@@ -439,7 +441,6 @@ class Builder implements BodyScope {
     }
     if (base.variant === "Union") {
       const result = this.#authored(node);
-      const layout = this.#def(result);
       return this.#switch(
         value,
         result,
@@ -453,25 +454,6 @@ class Builder implements BodyScope {
             tag,
           }, payload);
           const field = this.member(item, name, node);
-          if (
-            layout.variant === "Enum" &&
-            this.#def(field.type).variant === "String"
-          ) {
-            const cases = [...layout.cases.values()];
-            const select = (index: number): Value | void => {
-              if (index === cases.length) {
-                return this.#fault("Unknown discriminant.");
-              }
-              const key = cases[index];
-              return this.#if(
-                this.compare(field, this.#string(key), "Equal", node),
-                result,
-                () => this.#string(key, result),
-                () => select(index + 1),
-              );
-            };
-            return select(0);
-          }
           return this.#coerce(node, field, result);
         }])),
       )!;
@@ -647,28 +629,41 @@ class Builder implements BodyScope {
 
   /** Lowers an expression with an optional plan type supplied by its consumer. */
   expression(original: ts.Expression, expected?: TypeId): Value {
-    const node = ts.isNonNullExpression(original) ? original : unwrap(original);
-    const key = ts.isIdentifier(node)
-      ? symbolAt(this.#context.checker, node) ?? node
-      : node;
-    const known = this.#bindings.get(node) ?? this.#bindings.get(key);
-    let value: Value;
-    if (known) {
-      value = this.#load(known);
-      const natural = this.#def(value.type);
-      const narrowed = this.#context.checker.getTypeAtLocation(node);
-      if (
-        natural.variant === "Optional" && expected !== value.type &&
-        (expected === natural.value ||
-          (!narrowed.isUnion() && !(narrowed.flags & ts.TypeFlags.Undefined)))
-      ) {
-        value = this.#requirePresent(value, natural.value);
+    const prior = this.#origin;
+    this.#origin = original;
+    try {
+      const node = ts.isNonNullExpression(original)
+        ? original
+        : unwrap(original);
+      const key = ts.isIdentifier(node)
+        ? symbolAt(this.#context.checker, node) ?? node
+        : node;
+      const known = this.#bindings.get(node) ?? this.#bindings.get(key);
+      let value: Value;
+      if (known) {
+        value = this.#load(known);
+        const natural = this.#def(value.type);
+        const narrowed = this.#context.checker.getTypeAtLocation(node);
+        if (
+          natural.variant === "Optional" && expected !== value.type &&
+          (expected === natural.value ||
+            !this.#context.checker.isTypeAssignableTo(
+              this.#context.checker.getUndefinedType(),
+              narrowed,
+            ))
+        ) {
+          value = this.#requirePresent(value, natural.value);
+        }
+      } else {
+        value = this.#computations.get(node)?.() ??
+          this.#expression(node, expected);
       }
-    } else {
-      value = this.#computations.get(node)?.() ??
-        this.#expression(node, expected);
+      return expected === undefined
+        ? value
+        : this.#coerce(node, value, expected);
+    } finally {
+      this.#origin = prior;
     }
-    return expected === undefined ? value : this.#coerce(node, value, expected);
   }
 
   /** Evaluates an authored expression with JavaScript truthiness. */
@@ -786,9 +781,11 @@ class Builder implements BodyScope {
     if (source.variant !== "Array") {
       refuse(callback, "Array callback requires an array receiver.", name);
     }
-    const mode = name === "some" || name === "every" ||
+    const mode = name === "findIndex" || name === "some" || name === "every" ||
       (name === "find" || name === "findLast");
-    const defaultValue = (name === "find" || name === "findLast")
+    const defaultValue = name === "findIndex"
+      ? this.literal({ variant: "Number", value: -1 })
+      : (name === "find" || name === "findLast")
       ? this.#none(result)
       : mode
       ? this.literal({ variant: "Bool", value: name === "every" })
@@ -825,6 +822,8 @@ class Builder implements BodyScope {
                 local,
                 (name === "find" || name === "findLast")
                   ? this.#coerce(callback, item, result)
+                  : name === "findIndex"
+                  ? this.#numberFromInt(index)
                   : this.literal({ variant: "Bool", value: name === "some" }),
               );
               this.#leave(control, "Leave");
@@ -1162,6 +1161,47 @@ class Builder implements BodyScope {
   #coerce(node: ts.Node, value: Value, expected: TypeId): Value {
     if (value.type === expected) return value;
     const type = this.#def(expected);
+    const source = this.#def(value.type);
+    if (source.variant === "String" && type.variant === "Enum") {
+      const keys = [...type.cases.values()];
+      const select = (i: number): Value | void =>
+        i === keys.length ? this.#fault("Unknown discriminant.") : this.#if(
+          this.compare(value, this.#string(keys[i]), "Equal", node),
+          expected,
+          () => this.#string(keys[i], expected),
+          () => select(i + 1),
+        );
+      return select(0)!;
+    }
+    if (
+      source.variant === "Enum" &&
+      (type.variant === "Enum" || type.variant === "String")
+    ) {
+      const entries = [...source.cases];
+      return this.#switch(
+        value,
+        expected,
+        new Map(
+          entries.map(([id, key]) => [id, () => this.#string(key, expected)]),
+        ),
+      )!;
+    }
+    if (source.variant === "Optional" && source.value === expected) {
+      return this.#requirePresent(value, expected);
+    }
+    if (
+      source.variant === "Reference" && source.kind.variant === "Collection" &&
+      type.variant === "Array"
+    ) {
+      const row = source.kind.rowType;
+      for (const rel of this.#context.relationsForType?.(row) ?? []) {
+        this.#relations.add(rel.relation);
+      }
+      return this.emit({
+        variant: "CollectionRead",
+        collection: this.slot(value),
+      }, expected);
+    }
     if (type.variant === "Optional") {
       if (this.#def(value.type).variant === "Unit") return this.#none(expected);
       return this.emit({
@@ -1483,7 +1523,12 @@ class Builder implements BodyScope {
     if (ts.isOptionalChain(node)) {
       return this.#chain(node, expected ?? this.#authored(node));
     }
-    const value = this.#readMember(node, this.expression(node.expression));
+    let receiver = this.expression(node.expression);
+    const base = this.#def(receiver.type);
+    if (base.variant === "Optional") {
+      receiver = this.#requirePresent(receiver, base.value);
+    }
+    const value = this.#readMember(node, receiver);
     const type = this.#def(value.type);
     if (
       type.variant === "Optional" && expected !== value.type &&
@@ -2033,7 +2078,8 @@ class Builder implements BodyScope {
     bind: boolean,
     expected?: TypeId,
   ): Value {
-    const plan = this.#context.resolvePattern?.(bind ? callee : node);
+    const ref = this.expression(callee);
+    const plan = this.#context.resolvePattern?.(bind ? callee : node, ref.type);
     if (!plan) {
       refuse(
         node,
@@ -2041,7 +2087,6 @@ class Builder implements BodyScope {
         bind ? "bind" : "instance.create_ref",
       );
     }
-    const ref = this.expression(callee);
     const [argument] = node.arguments;
     if (
       node.arguments.length !== 1 || !ts.isObjectLiteralExpression(argument)
@@ -2053,7 +2098,10 @@ class Builder implements BodyScope {
     }
     const bindings = new Map<number, number>();
     for (const property of argument.properties) {
-      if (!ts.isPropertyAssignment(property)) {
+      if (
+        !ts.isPropertyAssignment(property) &&
+        !ts.isShorthandPropertyAssignment(property)
+      ) {
         refuse(property, "Expected a named pattern input.");
       }
       const name = nameOf(property.name);
@@ -2064,7 +2112,14 @@ class Builder implements BodyScope {
       const type = field.optional ? this.#optional(field.typeId) : field.typeId;
       bindings.set(
         field.fieldId,
-        this.slot(this.expression(property.initializer, type)),
+        this.slot(
+          this.expression(
+            ts.isPropertyAssignment(property)
+              ? property.initializer
+              : property.name,
+            type,
+          ),
+        ),
       );
     }
     if (bind) {
@@ -2362,6 +2417,18 @@ class Builder implements BodyScope {
           this.#optional(element),
         );
       }
+      if (name === "toReversed" && !args.length) {
+        const copy = this.emit({
+          variant: "ArraySlice",
+          array: this.slot(array),
+          start: this.slot(this.literal({ variant: "Number", value: 0 })),
+          end: undefined,
+        }, array.type);
+        return this.emit(
+          { variant: "ArrayReverse", array: this.slot(copy) },
+          array.type,
+        );
+      }
       if (name === "slice" && args.length <= 2) {
         return this.emit({
           variant: "ArraySlice",
@@ -2453,7 +2520,16 @@ class Builder implements BodyScope {
       }
       if (
         name &&
-        ["map", "flatMap", "filter", "some", "every", "find", "findLast"]
+        [
+          "map",
+          "flatMap",
+          "filter",
+          "some",
+          "every",
+          "find",
+          "findLast",
+          "findIndex",
+        ]
           .includes(name)
       ) {
         const callback = args.length === 1 &&
@@ -2999,9 +3075,11 @@ class Builder implements BodyScope {
     const type = this.#unit();
     const { arm } = this.#arm(type, () => {
       const unit = this.literal({ variant: "Unit" });
+      const op = operation();
+      this.#context.origins?.set(op, this.#origin ?? this.#node);
       this.#frame.instructions.push({
         result: undefined,
-        operation: operation(),
+        operation: op,
       });
       return unit;
     });

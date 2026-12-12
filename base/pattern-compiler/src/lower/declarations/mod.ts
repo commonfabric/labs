@@ -9,6 +9,7 @@ import {
   diagnostic,
   type Report,
 } from "../../check/diagnostic.ts";
+import { contracts } from "../composition/contracts.ts";
 import { SchemaChecks } from "../../check/schema.ts";
 import {
   bodyOf,
@@ -111,6 +112,7 @@ export interface LowerDeclarationsOptions {
   readonly sites?: ReadonlyMap<string, ts.Node>;
   /** Reserves the input IDs that bind handlers to owned singleton fields. */
   readonly handlerState?: boolean;
+  readonly linkReferences?: boolean;
 }
 
 /** The declared bindings used to build executable label derivations. */
@@ -200,6 +202,9 @@ export interface DeclarationSymbols {
   readonly siteByPath: ReadonlyMap<string, SiteId>;
   readonly rowTypes: ReadonlyMap<RelationId, TypeId>;
   readonly rowFieldNames: ReadonlyMap<RelationId, ReadonlyMap<string, number>>;
+  readonly contracts: ReturnType<typeof contracts>;
+  readonly guards: ReadonlyMap<ts.CallExpression, number>;
+  readonly selected?: ReadonlyMap<number, ReadonlyMap<string, string>>;
   readonly handlerCalls: ReadonlyMap<number, ts.CallExpression>;
   readonly keptByPath: ReadonlyMap<string, KeptDeclaration>;
 }
@@ -219,7 +224,7 @@ export interface LoweredDeclarations {
   readonly symbols: DeclarationSymbols;
   readonly diagnostics: readonly LowerDiagnostic[];
   /** Interns a stored type; reports and throws on an unsupported type. */
-  internType(type: ts.Type, location?: ts.Node): TypeId;
+  internType(type: ts.Type, location?: ts.Node, scope?: string): TypeId;
   /** Interns an already typed plan constant. */
   internConstant(value: Constant): ConstantId;
   /** Interns an executable type constructed by a later lowering pass. */
@@ -387,6 +392,12 @@ export function lowerDeclarations(
       };
     },
   });
+  const interfaces = contracts(
+    authoring,
+    (type, node) => lowerType({ type, node }, "<interface>"),
+  );
+  const guards = new Map<ts.CallExpression, number>();
+  const guardTypes = new Map<ts.CallExpression, string>();
   const sortedRows = () =>
     [...rows.values()].sort((a, b) => utf8Compare(a.path, b.path));
 
@@ -468,6 +479,8 @@ export function lowerDeclarations(
     diagnostics,
     symbols: {
       authoring,
+      contracts: interfaces,
+      guards,
       patternCall: primary?.call,
       stateType: primary?.state.type,
       patterns,
@@ -512,12 +525,13 @@ export function lowerDeclarations(
       type,
       location = type.aliasSymbol?.declarations?.[0] ??
         type.getSymbol()?.declarations?.[0] ?? primary?.call ?? primaryFile,
+      scope = "<type>",
     ) {
       if (diagnostics.length) {
         throw new Error("Declaration lowering has errors.");
       }
       try {
-        return lowerType({ type, node: location }, "<type>");
+        return lowerType({ type, node: location }, scope);
       } catch (error) {
         fail(location, error);
         throw error;
@@ -538,6 +552,14 @@ export function lowerDeclarations(
       walk(file, (node) => {
         if (!ts.isCallExpression(node)) return;
         const kind = authoring.callName(node);
+        if (kind === "hasIntegrity" && node.typeArguments?.length) {
+          const type = node.typeArguments[0];
+          guardTypes.set(
+            node,
+            modulePath(file) + "/integrity:" +
+              checker.typeToString(checker.getTypeFromTypeNode(type)),
+          );
+        }
         if (kind !== "pattern" && kind !== "handler") return;
         checkerSchema.boundary(node, kind);
         if (kind === "pattern") {
@@ -1538,9 +1560,14 @@ export function lowerDeclarations(
           (!options.handlerState || !path.startsWith("state:"))
         ),
       ],
-      policies: [...policySites].flatMap(([path, sources]) =>
-        [...policyBindings(sources).keys()].map((role) => `${path}:${role}`)
-      ),
+      policies: [
+        ...new Set([
+          ...guardTypes.values(),
+          ...[...policySites].flatMap(([path, sources]) =>
+            [...policyBindings(sources).keys()].map((role) => `${path}:${role}`)
+          ),
+        ]),
+      ],
       views: Object.keys(initial.views.active),
       templates: Object.keys(initial.templates.active),
       derivedSites: [
@@ -1642,13 +1669,21 @@ export function lowerDeclarations(
     const members = membersType(source);
     const variant = members ? "Members" : compositionKind(type);
     if (variant) {
-      const contract = options.interfaceByType?.get(type) ??
-        (members && options.interfaceByType?.get(members));
+      const contract: { id: number; owner?: number } | undefined =
+        options.interfaceByType?.get(type) ??
+          (members && options.interfaceByType?.get(members)) ??
+          (options.linkReferences
+            ? interfaces.resolve(members ?? type, source.node)
+            : undefined);
       if (!contract) {
         throw new Error(
           `Unresolved minimum interface for \`${checker.typeToString(type)}\`.`,
         );
       }
+      if (
+        variant === "PerRowRef" && options.linkReferences &&
+        !options.interfaceByType?.has(type)
+      ) return { variant: "PatternRef", interface: contract.id };
       if (variant === "PerRowRef") {
         if (contract.owner === undefined) {
           throw new Error("PerRowRef requires a resolved owner row reference.");
@@ -1688,7 +1723,10 @@ export function lowerDeclarations(
       );
     }
     if (arrayElement(type, checker)) {
-      if (rowCollections.has(path)) {
+      if (
+        rowCollections.has(path) &&
+        !(patterns.size > 1 && !stateFields.has(path))
+      ) {
         return { variant: "Collection", rowType: rowTypes.get(path)! };
       }
     }
@@ -1742,6 +1780,25 @@ export function lowerDeclarations(
         handlerIds.get(resolveValue(checker, factory));
     };
     const policyEntries: [PolicyId, PolicyDef][] = [];
+    for (const [call, path] of guardTypes) {
+      const id = lock.policies.active[path];
+      const node = call.typeArguments![0];
+      const type = checker.getTypeFromTypeNode(node);
+      guards.set(call, id);
+      at(
+        node,
+        () =>
+          policies.set(
+            id,
+            lowerPolicy(
+              { role: "requirement", values: [type] },
+              { type, node },
+              authoring,
+              resolveHandler,
+            ),
+          ),
+      );
+    }
     for (
       const [path, sources] of [...policySites].sort(([a], [b]) =>
         utf8Compare(a, b)
@@ -2033,11 +2090,17 @@ export function lowerDeclarations(
         if (base.variant === "Optional") ty = base.value;
         kind = { variant: "Reference", reads: new Set(), writes: new Set() };
       } else if (type.variant === "Signature") {
+        const result = tables.types[type.result];
+        const signatureType = result.variant === "Array"
+          ? tables.addType({ ...type, result: result.element })
+          : base.variant === "Optional"
+          ? base.value
+          : ty;
         ty = tables.addType({
           variant: "Reference",
           kind: {
             variant: "Query",
-            signature: base.variant === "Optional" ? base.value : ty,
+            signature: signatureType,
           },
         });
         const signature =

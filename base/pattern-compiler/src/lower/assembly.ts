@@ -2,15 +2,18 @@
 
 import ts from "typescript";
 
-import { type Body, symbolAt } from "../check/symbols.ts";
+import { type Body, resolveValue, symbolAt } from "../check/symbols.ts";
 import type {
   Block,
   CollectionRead,
   ExecutablePlan,
   FieldType,
+  MinimumInterface,
+  Operation,
   QueryDef,
   RelationId,
   SiteId,
+  SubPlanUse,
   TypeId,
   WorkCounts,
 } from "../plan/schema.ts";
@@ -34,6 +37,8 @@ export function assembly(
   pattern: string,
   body: Body,
   sites: CompileSites,
+  installed: ReadonlyMap<ts.Expression, { hash: Uint8Array; id: number }> =
+    new Map(),
 ) {
   const functions: ExecutablePlan["functions"][number][] = [];
   const queries = new Map<number, QueryDef>();
@@ -126,7 +131,9 @@ export function assembly(
       }
     }
   }
+  const origins = new Map<Operation, ts.Node>();
   const context: ExpressionLowerContext = {
+    origins,
     folds,
     program,
     checker,
@@ -142,6 +149,14 @@ export function assembly(
         ? undefined
         : relationByPath.get(path);
       if (relation !== undefined) {
+        const input = path && inputByPath.get(path);
+        if (typeof input === "number") {
+          const supplied = declarations.inputs.get(input);
+          if (
+            supplied && supplied.default === undefined &&
+            types[supplied.ty].variant === "Array"
+          ) return;
+        }
         const binding = relations.get(relation);
         if (binding) {
           return {
@@ -156,6 +171,15 @@ export function assembly(
     },
     relationsForType: (type) =>
       [...relations.values()].filter((rel) => rel.rowType === type),
+    copyLayout(source, target, names) {
+      fields.set(
+        target,
+        new Map(names.flatMap((name) => {
+          const id = declarations.recordField(source, name);
+          return id === undefined ? [] : [[name, id]];
+        })),
+      );
+    },
     resolveField(type, name) {
       const def = types[type];
       if (def.variant === "Reference" && def.kind.variant === "RowRef") {
@@ -172,6 +196,46 @@ export function assembly(
       if (shape) return fieldShape(slot, shape);
     },
     resolveInput(node) {
+      if (
+        ts.isBinaryExpression(node) && ts.isIdentifier(node.right) &&
+        node.right.text === "undefined" &&
+        (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+          node.operatorToken.kind ===
+            ts.SyntaxKind.ExclamationEqualsEqualsToken)
+      ) {
+        const path = statePath(node.left);
+        const input = path && declarations.symbols.handlerStateByPath.get(path);
+        if (typeof input === "number") {
+          const def = declarations.inputs.get(input);
+          if (def?.kind.variant === "Value") {
+            return {
+              input,
+              element: def.ty,
+              singleton: true,
+              negated: node.operatorToken.kind ===
+                ts.SyntaxKind.EqualsEqualsEqualsToken,
+            };
+          }
+        }
+      }
+      if (ts.isCallExpression(node)) {
+        const path = statePath(node.expression);
+        const input = path === undefined ? undefined : inputByPath.get(path);
+        if (input === undefined) return;
+        const def = declarations.inputs.get(input)!;
+        if (def.kind.variant !== "Query") return;
+        const ref = types[def.ty];
+        if (ref.variant === "Reference" && ref.kind.variant === "Query") {
+          const sig = types[ref.kind.signature];
+          if (sig.variant === "Signature") {
+            return {
+              input,
+              element: sig.result,
+              parameters: def.kind.parameters,
+            };
+          }
+        }
+      }
       const path = statePath(node);
       const input = path === undefined ? undefined : inputByPath.get(path);
       if (input === undefined) return;
@@ -181,17 +245,81 @@ export function assembly(
       if (type.variant === "Reference" && type.kind.variant === "Collection") {
         return { input, element: type.kind.rowType };
       }
-      if (binding.kind.variant === "Query") {
-        refuse(
-          node,
-          "This query-valued input requires M7.6 composition binding.",
-        );
+      if (type.variant === "Reference" && type.kind.variant === "Members") {
+        return {
+          input,
+          element: context.internTypeDef({
+            variant: "Reference",
+            kind: { variant: "Instance", interface: type.kind.interface },
+          }),
+        };
       }
+      if (binding.kind.variant === "Query") return;
       return {
         input,
         element: binding.ty,
         singleton: true,
         requiresIntegrity: binding.requiresIntegrity,
+      };
+    },
+    resolveIntegrity: (node) => declarations.symbols.guards.get(node),
+    resolvePattern(node, reference) {
+      if (reference === undefined) {
+        const child = installed.get(resolveValue(checker, node));
+        if (!child) return;
+        const subPlan = subPlans.size;
+        subPlans.set(subPlan, {
+          mode: { variant: "Once" },
+          site: sites.resolve(node, "pattern-ref"),
+          target: { variant: "Plan", hash: child.hash },
+          bindings: new Map(),
+        });
+        requires.set(
+          child.id,
+          declarations.symbols.contracts.table.get(child.id)!,
+        );
+        return {
+          subPlan,
+          inputs: new Map(),
+          type: context.internTypeDef({
+            variant: "Reference",
+            kind: { variant: "PatternRef", interface: child.id },
+          }),
+        };
+      }
+
+      const ref = types[reference];
+      if (
+        ref.variant !== "Reference" || ref.kind.variant !== "PatternRef"
+      ) return;
+      const id = ref.kind.interface;
+      const contract = declarations.symbols.contracts.table.get(id)!;
+      requires.set(id, contract);
+      const inputs = new Map(
+        [...contract.inputs].map((
+          [fieldId, field],
+        ) => [field.name.current, {
+          fieldId,
+          typeId: field.ty.ty,
+          optional: field.ty.optional,
+        }]),
+      );
+      const subPlan = subPlans.size;
+      if (ts.isCallExpression(node)) {
+        subPlans.set(subPlan, {
+          site: sites.resolve(node, "instance"),
+          target: { variant: "Reference", interface: id },
+          mode: { variant: "Once" },
+          bindings: new Map(),
+        });
+      }
+      return {
+        inputs,
+        subPlan,
+        type: context.internTypeDef({
+          variant: "Reference",
+          kind: { variant: "PatternRef", interface: id },
+        }),
       };
     },
     resolveContext(node) {
@@ -222,6 +350,13 @@ export function assembly(
       work.set(site.toHex(), { site, work: count });
     },
   };
+  const subPlans = new Map<number, SubPlanUse>();
+  const requires = new Map<number, MinimumInterface>(
+    [...declarations.symbols.contracts.table].filter(([id]) =>
+      ![...installed.values()].some((child) => child.id === id)
+    ),
+  );
+  const links = new Map<number, string>();
   const plan: ExecutablePlan = {
     header: {
       formatVersion: 1,
@@ -241,27 +376,56 @@ export function assembly(
     effects: new Map(),
     templates: new Map(),
     views: new Map(),
-    subPlans: new Map(),
+    subPlans,
     labels: new Map(),
     interface: {
       outputs: new Map(),
       queries: new Map(),
       verbs: new Map(),
       provides: new Map(),
-      requires: new Map(),
+      requires,
       relationWork: new Map(),
       collectionReads: new Map(),
     },
   };
-  return { plan, context, queries, reserveQuery, reads, work };
+  return {
+    plan,
+    context,
+    queries,
+    reserveQuery,
+    reads,
+    work,
+    subPlans,
+    requires,
+    links,
+    origins,
+    installed,
+  };
 }
 
 /** Accumulates the static work exposed by a query graph. */
-export function queryWork(definition: QueryDef): WorkCounts {
+export function queryWork(
+  definition: QueryDef,
+  plan: ExecutablePlan,
+): WorkCounts {
   const relationsScanned = new Set<RelationId>();
   let referenceHops = 0;
   for (const { operator } of definition.nodes) {
     if (operator.variant === "Scan") relationsScanned.add(operator.relation);
+    const fn = "function" in operator
+      ? operator.function
+      : operator.variant === "Filter"
+      ? operator.predicate
+      : operator.variant === "Sort"
+      ? operator.compare
+      : undefined;
+    if (fn !== undefined) {
+      const count = verbWork(plan, fn);
+      referenceHops += count.referenceHops;
+      for (const relation of count.relationsScanned) {
+        relationsScanned.add(relation);
+      }
+    }
     if (operator.variant === "Lookup" || operator.variant === "PointRead") {
       referenceHops++;
     }
@@ -330,7 +494,7 @@ export function verbWork(plan: ExecutablePlan, entry: number): WorkCounts {
   const fn = plan.functions[entry];
   visit(fn.body);
   for (const id of fn.effects.reads.queries) {
-    const work = queryWork(plan.queries.get(id)!);
+    const work = queryWork(plan.queries.get(id)!, plan);
     for (const relation of work.relationsScanned) {
       relationsScanned.add(relation);
     }

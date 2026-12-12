@@ -1857,3 +1857,9 @@ export const executablePlan = record({
 
 /** All sections that determine plan identity, in wire order. */
 export type ExecutablePlan = Value<typeof executablePlan>;
+
+/** Portable request payload shared with the kernel's static flow entry point. */
+export const flowCheck = record({
+  policies: map(u32, policyDef),
+  pairs: list(record({ source: labelExpr, destination: labelExpr })),
+});

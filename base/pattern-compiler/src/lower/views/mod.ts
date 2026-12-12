@@ -67,9 +67,10 @@ export function lowerView(
   expression: ts.Expression,
   view: ViewId,
   context: ViewLowerContext,
+  gate?: { condition: ts.Expression; fallback: ts.Expression },
 ): LowerViewResult {
   try {
-    return new ViewLowerer(context).lower(expression, view);
+    return new ViewLowerer(context).lower(expression, view, gate);
   } catch (error) {
     if (!(error instanceof LowerFailure)) throw error;
     return { diagnostics: [error.diagnostic] };
@@ -112,11 +113,24 @@ class ViewLowerer {
   }
 
   /** Describes each projected view after lowering has bound its columns. */
-  lower(expression: ts.Expression, view: ViewId): LowerViewResult {
+  lower(
+    expression: ts.Expression,
+    view: ViewId,
+    gate?: { condition: ts.Expression; fallback: ts.Expression },
+  ): LowerViewResult {
     const scope: ViewScope = { view, guards: [] };
     const template = this.#template(
       scope,
-      (holes) => this.#expression(expression, scope, holes),
+      (holes) =>
+        gate
+          ? this.#region(
+            gate.condition,
+            scope,
+            holes,
+            (when, arm, holes) =>
+              this.#expression(when ? expression : gate.fallback, arm, holes),
+          )
+          : this.#expression(expression, scope, holes),
     );
     this.#finishView(view, template);
     return { template, views: this.#views, diagnostics: [] };

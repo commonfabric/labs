@@ -193,7 +193,11 @@ export function typeTables(context: TypeContext) {
     if (present.length !== parts.length) {
       const value = present.length === 1
         ? lower({ ...source, type: present[0] }, path, false)
-        : lowerPresent(source, present, path);
+        : lowerPresent(
+          { ...source, type: symbols.checker.getNonNullableType(type) },
+          present,
+          path,
+        );
       return includeOptional ? addType({ variant: "Optional", value }) : value;
     }
     return lowerPresent(source, present, path);
