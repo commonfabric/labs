@@ -293,21 +293,30 @@ impl Offer {
         emitter: &dyn PlanEmitter,
         previous: Option<(PlanHash, [u8; 32])>,
     ) -> Result<Self, SaveError> {
-        let (lineage, bundle_hash, analysis) = match response {
+        let (lineage, bundle_hash, analysis, executable) = match response {
             CompileResponse::Rejected(errors) => return Err(SaveError::Diagnostics(errors)),
             CompileResponse::Analyzed {
                 lineage,
                 bundle_hash,
                 analysis,
-                executable: _,
-            } => (lineage, bundle_hash, analysis),
+                executable,
+            } => (lineage, bundle_hash, analysis, executable),
         };
         if request.bundle_hash().ok() != Some(bundle_hash) {
             return Err(SaveError::InvalidOutput);
         }
-        let (artifact, lock) = emitter
-            .emit(&request, &lineage, &analysis)
-            .map_err(SaveError::Diagnostics)?;
+        let (artifact, lock) = match (executable, emitter.version()) {
+            (Some(compiled), "pattern-compiler") => (
+                Artifact {
+                    bytes: compiled.plan_bytes,
+                    hash: PlanHash(compiled.plan_hash),
+                },
+                compiled.updated_lock,
+            ),
+            _ => emitter
+                .emit(&request, &lineage, &analysis)
+                .map_err(SaveError::Diagnostics)?,
+        };
         let plan = decode_executable(&artifact.bytes).map_err(|_| SaveError::InvalidOutput)?;
         let verified = verify_plan(&plan).map_err(|_| SaveError::InvalidOutput)?;
         // A bundle has one lock lineage. Lowering derives a distinct
