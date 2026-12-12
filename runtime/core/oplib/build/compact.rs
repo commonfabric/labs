@@ -3,7 +3,7 @@
 use std::{env, fmt::Write, fs, path::PathBuf};
 
 use unicode_normalization::char::{
-    canonical_combining_class, decompose_canonical, decompose_compatible,
+    canonical_combining_class, compose, decompose_canonical, decompose_compatible,
 };
 
 /// Each occupied page indexes up to 32 length-prefixed UTF-8 replacements.
@@ -42,6 +42,7 @@ impl Mapping {
 /// Hangul syllables use the arithmetic decomposition in the runtime.
 pub(super) fn generate() {
     assert_eq!(unicode_normalization::UNICODE_VERSION, (17, 0, 0));
+    let mut compositions = Vec::new();
     let mut classes = Vec::new();
     let mut canonical = Mapping::default();
     let mut compatibility = Mapping::default();
@@ -60,12 +61,27 @@ pub(super) fn generate() {
         let original: &str = c.encode_utf8(&mut buffer);
         if nfd != original {
             canonical.add(c, &nfd);
+            // Only reversible canonical decompositions form NFC pairs.
+            // A multi-step composition uses the composed prefix as its starter.
+            let mut parts = nfd.chars();
+            let last = parts.next_back().unwrap();
+            if let Some(starter) = parts
+                .next()
+                .and_then(|first| parts.try_fold(first, compose))
+                && compose(starter, last) == Some(c)
+            {
+                assert!(!last.is_ascii());
+                // Each Unicode scalar fits in 21 bits.
+                compositions.push((starter as u64) << 42 | (last as u64) << 21 | c as u64);
+            }
         }
         if nfkd != nfd {
             compatibility.add(c, &nfkd);
         }
     }
     let mut output = String::new();
+    compositions.sort_unstable();
+    writeln!(output, "const COMPOSITIONS: &[u64] = &{compositions:?};").unwrap();
     canonical.write(&mut output, "CANONICAL");
     compatibility.write(&mut output, "COMPATIBILITY");
     writeln!(output, "const CLASSES: &[u32] = &{classes:?};").unwrap();

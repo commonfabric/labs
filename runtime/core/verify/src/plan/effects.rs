@@ -1,6 +1,6 @@
 //! Effect contracts and compositional checks at calls and handler entries.
 
-use super::{PlanRejection::*, *};
+use super::{reasons::*, *};
 
 impl Schema<'_> {
     pub fn declarations(&self) -> Check {

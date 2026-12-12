@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[cfg(any(feature = "serde", test))]
 use serde::{Deserialize, Serialize};
 
 use crate::{Label, can_write, join_labels};
@@ -19,16 +20,16 @@ pub type Values = BTreeMap<String, String>;
 pub type Positions = BTreeMap<String, u64>;
 
 /// The only client-controlled data the decoder accepts.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(any(feature = "serde", test), derive(Deserialize))]
+#[cfg_attr(any(feature = "serde", test), serde(deny_unknown_fields))]
 pub struct SignedGesture {
     pub payload: String,
     pub signature: Vec<u8>,
 }
 
 /// Decoded only from the signed UTF-8 payload.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(any(feature = "serde", test), derive(Deserialize))]
+#[cfg_attr(any(feature = "serde", test), serde(deny_unknown_fields))]
 pub struct Evidence {
     pub plan_hash: String,
     pub template_hash: String,
@@ -43,8 +44,9 @@ pub struct Evidence {
 }
 
 /// Server-owned snapshot, scoped to the session that requested the review.
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
+#[cfg_attr(any(feature = "serde", test), derive(Deserialize, Serialize))]
+#[cfg_attr(any(feature = "serde", test), serde(deny_unknown_fields))]
 pub struct NonceRecord {
     pub session: String,
     pub principal_key: [u8; 32],
@@ -83,7 +85,7 @@ pub enum Binding {
 }
 
 /// The boundary validates this exact intent, entity, content and write.
-#[derive(Serialize)]
+#[cfg_attr(any(feature = "serde", test), derive(Serialize))]
 pub struct Action<'a> {
     pub purpose: &'a str,
     pub intent_id: &'a str,
@@ -94,7 +96,8 @@ pub struct Action<'a> {
     pub arguments: Values,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(any(feature = "serde", test), derive(Serialize))]
 pub enum Refusal {
     Missing,
     Signature,

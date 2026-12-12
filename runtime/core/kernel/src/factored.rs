@@ -126,10 +126,8 @@ impl FactoredLabel {
 
     fn canonicalize(mut plain: Label, mut exchange_units: Vec<ExchangeUnit>) -> Self {
         plain.confidentiality = normalize_confidentiality(plain.confidentiality);
-        plain.integrity.sort_unstable();
-        plain.integrity.dedup();
-        exchange_units.sort_unstable();
-        exchange_units.dedup();
+        crate::sort_unique(&mut plain.integrity);
+        crate::sort_unique(&mut exchange_units);
         Self {
             plain,
             exchange_units,
@@ -289,11 +287,9 @@ fn clause_entails(stronger: &Clause, weaker: &Clause) -> bool {
 /// resolved clauses. Ordered alternatives keep their original atom identities.
 fn normalize_confidentiality(mut clauses: Confidentiality) -> Confidentiality {
     for clause in &mut clauses {
-        clause.sort_unstable();
-        clause.dedup();
+        crate::sort_unique(clause);
     }
-    clauses.sort_unstable();
-    clauses.dedup();
+    crate::sort_unique(&mut clauses);
     let mut index = 0;
     while index < clauses.len() {
         let current = &clauses[index];

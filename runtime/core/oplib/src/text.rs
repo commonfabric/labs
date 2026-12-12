@@ -9,7 +9,7 @@ const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 /// Returns the two or three conjoining jamo of a modern Hangul syllable.
 #[cfg(any(
     all(feature = "search", any(not(feature = "browser"), feature = "server")),
-    all(feature = "browser", feature = "text", not(feature = "server"))
+    all(feature = "text", not(feature = "unicode-normalization"))
 ))]
 pub(crate) fn hangul(c: char) -> Option<impl Iterator<Item = char>> {
     let syllable = (c as u32).checked_sub(0xac00).filter(|&s| s < 11_172)?;
@@ -854,9 +854,9 @@ impl Text {
                     )
                 }
             };
-            #[cfg(all(feature = "browser", feature = "text", not(feature = "server")))]
+            #[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
             crate::compact::case(prefix, upper, &mut bytes);
-            #[cfg(any(not(feature = "browser"), not(feature = "text"), feature = "server"))]
+            #[cfg(any(not(feature = "text"), feature = "unicode-normalization"))]
             {
                 let converted = if upper {
                     prefix.to_uppercase()

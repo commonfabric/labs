@@ -18,7 +18,7 @@ macro_rules! select_build {
 }
 
 pub mod collections;
-#[cfg(all(feature = "browser", feature = "text", not(feature = "server")))]
+#[cfg(all(feature = "text", not(feature = "unicode-normalization")))]
 mod compact;
 pub mod numeric;
 pub mod profile;

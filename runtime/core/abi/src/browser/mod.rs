@@ -474,30 +474,50 @@ fn id_from_bytes(bytes: &[u8; 32]) -> commonfabric_core_ir::identity::Id {
 
 fn list<T>(
     read: &mut Reader<'_>,
-    mut f: impl FnMut(&mut Reader<'_>) -> Result<T>,
+    entry: impl FnMut(&mut Reader<'_>) -> Result<T>,
 ) -> Result<Vec<T>> {
-    let count = read.count(MAX_ITEMS, 1)?;
-    (0..count).map(|_| f(read)).collect()
+    entries(read, 1, entry)
 }
 
-/// Checks for repeated keys after sorting once. Wire order can differ
-/// from key order, so inserting each decoded entry can shift a full frame.
-fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
-    let count = pairs.len();
-    let table: PlanTable<_, _> = pairs.into_iter().collect();
-    if table.len() != count {
-        return Err(Error::Encoding);
+/// Grows with successfully decoded entries, keeping the input bounds check
+/// ahead of allocation even when the count covers variable-length values.
+fn entries<T>(
+    read: &mut Reader<'_>,
+    min_bytes: usize,
+    mut entry: impl FnMut(&mut Reader<'_>) -> Result<T>,
+) -> Result<Vec<T>> {
+    let count = read.count(MAX_ITEMS, min_bytes)?;
+    let mut values = Vec::new();
+    for _ in 0..count {
+        values.push(entry(read)?);
     }
-    Ok(table)
+    Ok(values)
+}
+
+commonfabric_core_oplib::select_build! {
+    browser {
+        fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
+            PlanMap::from_unique(pairs).ok_or(Error::Encoding)
+        }
+    }
+    full {
+        fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
+            let count = pairs.len();
+            let table: PlanTable<_, _> = pairs.into_iter().collect();
+            if table.len() != count {
+                return Err(Error::Encoding);
+            }
+            Ok(table)
+        }
+    }
 }
 
 fn table<K: Ord, V>(
     read: &mut Reader<'_>,
     min_bytes: usize,
-    mut entry: impl FnMut(&mut Reader<'_>) -> Result<(K, V)>,
+    entry: impl FnMut(&mut Reader<'_>) -> Result<(K, V)>,
 ) -> Result<PlanTable<K, V>> {
-    let count = read.count(MAX_ITEMS, min_bytes)?;
-    unique((0..count).map(|_| entry(read)).collect::<Result<_>>()?)
+    unique(entries(read, min_bytes, entry)?)
 }
 
 fn blob<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
@@ -1189,6 +1209,16 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_tables_reject_separated_duplicate_keys_and_keep_key_order() {
+        assert!(matches!(
+            unique(vec![(3, 1), (1, 2), (3, 4)]),
+            Err(Error::Encoding)
+        ));
+        let table = unique(vec![(3, 1), (1, 2)]).unwrap();
+        assert!(table.into_iter().eq([(1, 2), (3, 1)]));
+    }
 
     #[test]
     fn event_records_round_trip_nested_arrays_and_reject_trailing_data() {

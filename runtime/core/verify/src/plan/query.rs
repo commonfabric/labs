@@ -1,6 +1,6 @@
 //! Query edge types, operator signatures, and invalidation dependencies.
 
-use super::{PlanRejection::*, *};
+use super::{reasons::*, *};
 use schema::Fields;
 
 fn operator_work(operator: &Operator) -> usize {

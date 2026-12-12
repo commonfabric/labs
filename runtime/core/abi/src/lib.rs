@@ -274,6 +274,9 @@ mod tests {
         let mut bad_digest = frame.clone();
         bad_digest[5] ^= 1;
         assert_eq!(core.install(&bad_digest), Error::Digest.reply());
+        let mut oversized = frame.clone();
+        oversized.resize(MAX_FRAME_BYTES, 0);
+        assert_eq!(core.install(&oversized), Error::Limit.reply());
         let invalid = install_frame(1, ProfileHash([0; 32]));
         assert_eq!(core.install(&invalid), Error::Plan.reply());
         let wrong_language = install_frame(2, BOOTSTRAP_EXECUTION_PROFILE);

@@ -23,7 +23,7 @@ pub fn verify_ref_writes(
     verified: &VerifiedPlan<'_>,
     targets: &BTreeMap<InputId, Target>,
 ) -> Result<(), PlanRejection> {
-    use PlanRejection::*;
+    use crate::plan::reasons::*;
 
     let plan = verified.executable();
     let artifact = verified.hash().0;
@@ -123,7 +123,7 @@ mod tests {
             requires_integrity: None,
         };
         let effects = EffectSummary {
-            writes_through_parameters: BTreeMap::from([(PARAM, [FIELD].into())]),
+            writes_through_parameters: PlanTable::from([(PARAM, [FIELD].into())]),
             ..Default::default()
         };
         let parameters = vec![row, reference];
@@ -309,7 +309,8 @@ mod tests {
             .authorized_writers
             .as_mut()
             .unwrap();
-        let mut clause = writers.clauses.pop_first().unwrap();
+        let mut clause = writers.clauses.first().unwrap().clone();
+        writers.clauses.remove(&clause);
         let mut atom = clause.alternatives.first().unwrap().clone();
         atom.parameters = vec![AtomParameter::Int { value: 4 }];
         clause.alternatives.insert(atom);

@@ -4,7 +4,16 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["search"]
+search = ["commonfabric-core-oplib/search", "commonfabric-core-ir/search"]
+
 [dependencies]
-commonfabric-core-ir = { path = "../ir" }
-commonfabric-core-oplib = { path = "../oplib" }
-commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-ir = { path = "../ir", default-features = false }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text"] }
+commonfabric-core-kernel = { path = "../kernel", default-features = false }
+
+# The reference interpreter in this oracle executes local search operations.
+[[test]]
+name = "static_derivations"
+required-features = ["search"]

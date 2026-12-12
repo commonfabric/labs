@@ -4,8 +4,12 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["search"]
+search = ["commonfabric-core-oplib/search"]
+
 [dependencies]
-commonfabric-core-oplib = { path = "../oplib" }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text"] }
 hmac = "0.12"
 sha2 = "0.10"
 

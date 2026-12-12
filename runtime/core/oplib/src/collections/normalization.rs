@@ -1,6 +1,6 @@
 //! Normalization of UTF-16 text using the pinned unicode-normalization crate's Unicode 17 tables.
 
-#[cfg(any(not(feature = "browser"), feature = "server"))]
+#[cfg(feature = "unicode-normalization")]
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{Fault, Fuel, value::ScalarValue};
@@ -28,7 +28,7 @@ impl Form {
         })
     }
 
-    #[cfg(all(feature = "browser", not(feature = "server")))]
+    #[cfg(not(feature = "unicode-normalization"))]
     fn write(&self, segment: &str, output: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
         let compatibility = matches!(self, Self::Nfkc | Self::Nfkd);
         let compose = matches!(self, Self::Nfc | Self::Nfkc);
@@ -38,7 +38,7 @@ impl Form {
         Ok(())
     }
 
-    #[cfg(any(not(feature = "browser"), feature = "server"))]
+    #[cfg(feature = "unicode-normalization")]
     fn write(&self, segment: &str, output: &mut Vec<u16>, fuel: &mut Fuel) -> Result<()> {
         fn emit(
             chars: impl Iterator<Item = char>,

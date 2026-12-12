@@ -2,7 +2,7 @@
 
 use commonfabric_core_kernel as kernel;
 
-use super::{PlanRejection::*, *};
+use super::{reasons::*, *};
 
 pub(super) struct Flows<'a> {
     indexes: PlanMap<PolicyId, u32>,

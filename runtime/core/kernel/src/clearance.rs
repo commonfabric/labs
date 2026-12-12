@@ -31,11 +31,9 @@ impl Clearance {
         position: MemoPosition,
     ) -> Self {
         let mut facts = principal.facts.to_vec();
-        facts.sort_unstable();
-        facts.dedup();
+        crate::sort_unique(&mut facts);
         let mut required_integrity = required_integrity.to_vec();
-        required_integrity.sort_unstable();
-        required_integrity.dedup();
+        crate::sort_unique(&mut required_integrity);
         Self {
             now: principal.now,
             derivations: Arc::default(),

@@ -20,8 +20,8 @@ server = [
 
 [dependencies]
 arc-swap = { version = "1.9", optional = true }
-commonfabric-core-ir = { path = "../ir" }
-commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-ir = { path = "../ir", default-features = false }
+commonfabric-core-kernel = { path = "../kernel", default-features = false }
 commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text"] }
 rmp = "0.8"
 serde = { version = "1", features = ["derive"], optional = true }

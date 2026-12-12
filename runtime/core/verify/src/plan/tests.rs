@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::BTreeSet};
 
-use super::{PlanRejection::*, *};
+use super::{reasons::*, *};
 
 const UNIT: TypeId = TypeId(0);
 const BOOL: TypeId = TypeId(1);
@@ -264,7 +264,7 @@ fn query_fixture() -> ExecutablePlan {
         node: NodeId(index),
         row_type: ROW,
     };
-    let inputs = BTreeSet::from([ViewInput::Relation { relation: RELATION }]);
+    let inputs = PlanKeys::from([ViewInput::Relation { relation: RELATION }]);
     plan.queries.insert(
         QUERY,
         QueryDef {
@@ -1802,7 +1802,7 @@ fn verifies_event_lookups_session_reads_and_prediction() {
         .insert(ContextValue::Time);
     mutation(&plan, EventPrediction, |plan| {
         event_mut(plan).prediction = Prediction::Predict {
-            holes: BTreeSet::new(),
+            holes: PlanKeys::new(),
         }
     });
 }
@@ -3308,7 +3308,7 @@ fn query_helper_requires_proof_of_its_declared_input_binding() {
                 node: NodeId(1),
                 row_type: collection,
             },
-            inputs: BTreeSet::from([
+            inputs: PlanKeys::from([
                 ViewInput::Binding { input: declared },
                 ViewInput::Binding { input: supplied },
                 ViewInput::Relation { relation: RELATION },
@@ -3567,7 +3567,7 @@ fn per_row_identity_belongs_to_the_consumed_edge() {
         required_mutation("PLAN-26 unrelated per-row identity", || {
             let producer = plan.queries.get_mut(&QUERY).unwrap();
             producer.nodes[0] = scan(other_relation);
-            producer.inputs = BTreeSet::from([ViewInput::Relation {
+            producer.inputs = PlanKeys::from([ViewInput::Relation {
                 relation: other_relation,
             }]);
             assert_rejection(install(&plan, &[&remote]).unwrap_err(), QueryIdentity);
@@ -3818,7 +3818,7 @@ fn scalar_distinct_requires_a_key_of_its_output_type() {
             ],
             output: edge(2, INT),
             viewer_dependent: false,
-            inputs: BTreeSet::from([ViewInput::Relation { relation: RELATION }]),
+            inputs: PlanKeys::from([ViewInput::Relation { relation: RELATION }]),
             identity: ElementIdentity::Distinct {
                 key: key_id,
                 site: SITE,

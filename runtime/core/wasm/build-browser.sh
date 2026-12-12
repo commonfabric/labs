@@ -11,8 +11,10 @@ core=$(cd "$(dirname "$0")/.." && pwd)
 target="$core/target/browser"
 (
   cd "$core"
-  cargo build --locked --package commonfabric-core-wasm --no-default-features \
-    --target-dir "$target" --target wasm32-unknown-unknown --profile wasm-release
+  # Resolve LEB128 relocations at their final widths in the stripped module.
+  cargo rustc --lib --locked --package commonfabric-core-wasm --no-default-features \
+    --target-dir "$target" --target wasm32-unknown-unknown --profile wasm-release \
+    -- -C link-arg=--compress-relocations
 )
 
 input="$target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"

@@ -5,13 +5,12 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["text", "search"]
-# IR and verification also enable the defaults. A full workspace build
-# needs the complete operation surface even when it includes the client.
+default = ["text", "search", "unicode-normalization"]
+# Shared tooling builds select the full operation surface through server.
 browser = []
-server = ["search", "dep:serde_json"]
+server = ["search", "dep:serde_json", "unicode-normalization"]
 search = []
-text = ["dep:unicode-normalization"]
+text = []
 
 [dependencies]
 zmij = "=1.0.23"
@@ -26,7 +25,8 @@ serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 serde_json = "1"
+unicode-normalization = { version = "=0.1.25", default-features = false }
 
 [build-dependencies]
 serde_json = "1"
-unicode-normalization = { version = "=0.1.25", default-features = false, optional = true }
+unicode-normalization = { version = "=0.1.25", default-features = false }
