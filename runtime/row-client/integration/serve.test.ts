@@ -10,6 +10,7 @@ import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isol
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { developmentOrigins } from "../demo/origins.ts";
+import { httpResources, transfers } from "../scripts/browser-transfers.ts";
 import { chrome, root, unitOnly } from "./browser.ts";
 
 /** Runs a shell on a fresh loopback port until the visit finishes. */
@@ -45,37 +46,6 @@ async function withShell(
     if (log.includes("Row shell listening on")) child.kill("SIGTERM");
     await Promise.all([child.status, drain]);
   }
-}
-
-/** Runs in both Chrome performance timelines. The worker fetches the core. */
-function httpResources() {
-  return (performance.getEntriesByType(
-    "resource",
-  ) as PerformanceResourceTiming[])
-    .filter((entry) => /^https?:/.test(entry.name))
-    .map(({ name, transferSize }) => ({ name, transferSize }));
-}
-
-/** Counts every HTTP resource through takeover, including cache hits. */
-async function transfers(page: Page) {
-  const workers = page.workers();
-  expect(workers).toHaveLength(1);
-  const resources = [
-    ...await page.evaluate(httpResources),
-    ...await workers[0].evaluate(httpResources),
-  ];
-  const navigation = await page.evaluate(() =>
-    (performance.getEntriesByType(
-      "navigation",
-    )[0] as PerformanceNavigationTiming)
-      .transferSize
-  );
-  expect(navigation).toBeGreaterThan(0);
-  const total = resources.reduce(
-    (sum, entry) => sum + entry.transferSize,
-    navigation,
-  );
-  return { resources, total };
 }
 
 /** Opens the earlier message and toggles its quote in just one session. */

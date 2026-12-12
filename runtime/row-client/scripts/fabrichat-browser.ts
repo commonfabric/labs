@@ -16,6 +16,7 @@ import {
   decodeClientMessage,
   decodeServerMessage,
 } from "../src/protocol/mod.ts";
+import { transfers } from "./browser-transfers.ts";
 import { build } from "./build-browser.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
@@ -139,6 +140,9 @@ export interface Sessions {
 
   /** Live connections for correlating gestures with receipts. */
   connections: WebSocket[];
+
+  /** Reloads both viewers with fresh sessions and checks HTTP asset reuse. */
+  reload(): Promise<void>;
 }
 
 /** Checks a private string against the DOM, form values and binary deliveries. */
@@ -178,6 +182,7 @@ export async function absent(
 /** Requires a first delivery to each tab and propagates browser faults immediately. */
 async function verify(
   origin: string,
+  cacheAssets: boolean,
   exercise: (sessions: Sessions) => Promise<void>,
 ) {
   const browser = await chromium.launch({
@@ -191,6 +196,15 @@ async function verify(
   try {
     const pages = await Promise.all([browser.newPage(), browser.newPage()]);
     const failed = Promise.withResolvers<never>();
+    const retiring = new Set<WebSocket>();
+    const ready = async (page: Page, i: number, offset: number) => {
+      await page.locator('body[data-ready="true"]').waitFor();
+      const first = await page.locator("#first").textContent();
+      const bytes = Uint8Array.fromBase64(JSON.parse(first!).state.first);
+      expect(decodeServerMessage(bytes).kind).toBe("first");
+      frames[i].splice(offset, 0, bytes);
+      return page.getByLabel("Development identity").inputValue();
+    };
     const open = pages.map(async (page, i) => {
       page.setDefaultTimeout(12000);
       page.on("pageerror", failed.reject);
@@ -201,10 +215,11 @@ async function verify(
         sockets[i]++;
         connections[i] = socket;
         socket.on("socketerror", (e) => failed.reject(new Error(String(e))));
-        socket.on(
-          "close",
-          () => failed.reject(new Error("Disconnected viewer " + i)),
-        );
+        socket.on("close", () => {
+          if (!retiring.delete(socket)) {
+            failed.reject(new Error("Disconnected viewer " + i));
+          }
+        });
         socket.on("framereceived", ({ payload }) => {
           if (typeof payload !== "string") {
             const msg = decodeServerMessage(new Uint8Array(payload));
@@ -224,20 +239,32 @@ async function verify(
         });
       });
       await page.goto(origin + "/?viewer=" + i);
-      await page.locator('body[data-ready="true"]').waitFor();
-      const first = await page.locator("#first").textContent();
-      frames[i].unshift(Uint8Array.fromBase64(JSON.parse(first!).state.first));
-      return page.locator("select").inputValue();
+      return ready(page, i, 0);
     });
     const viewers = await Promise.race([Promise.all(open), failed.promise]);
     console.log({ viewers });
     expect(new Set(viewers).size).toBe(2);
     expect(sockets).toEqual([1, 1]);
-    for (const received of frames) {
-      expect(received.some((bytes) => bytes[5] === 4)).toBe(true);
-    }
+    const reload = async () => {
+      await Promise.all(pages.map(async (page, i) => {
+        const offset = frames[i].length;
+        const count = sockets[i];
+        retiring.add(connections[i]);
+        await page.reload();
+        expect(await ready(page, i, offset)).toBe(viewers[i]);
+        expect(sockets[i]).toBe(count + 1);
+        const { resources, total } = await transfers(page);
+        const assets = resources.map(({ transferSize }) => transferSize);
+        if (cacheAssets) {
+          expect(resources.map(({ name }) => name.split(".").pop()).sort())
+            .toEqual(["js", "js", "wasm"]);
+          expect(assets).toEqual([0, 0, 0]);
+        } else expect(assets).toEqual([]);
+        console.log({ viewer: i, reloadBytes: total, assetBytes: assets });
+      }));
+    };
     await Promise.race([
-      exercise({ pages, frames, connections }),
+      exercise({ pages, frames, connections, reload }),
       failed.promise,
     ]);
     console.log("Chrome verification passed.");
@@ -256,6 +283,7 @@ export async function launch(
   defaultPort: number,
   rows: SeedRow[],
   exercise: (sessions: Sessions) => Promise<void>,
+  pattern?: string,
 ) {
   const args = parseArgs(Deno.args, {
     boolean: ["serve", "verify", "extended", "cache-assets"],
@@ -283,6 +311,7 @@ export async function launch(
       "127.0.0.1:" + Number(port),
       (compiled) => bootstrap(compiled, rows),
       args["cache-assets"],
+      pattern,
     );
     const child = new Deno.Command(server, {
       args: [
@@ -339,7 +368,7 @@ export async function launch(
         ) {
           throw new Error("Row server exited.");
         }
-      } else await verify(origin, exercise);
+      } else await verify(origin, args["cache-assets"], exercise);
     } finally {
       Deno.removeSignalListener("SIGINT", stop);
       Deno.removeSignalListener("SIGTERM", stop);
@@ -396,8 +425,11 @@ function room(): SeedRow[] {
   ];
 }
 
-/** Waits for the receipt of the event sent by one editor gesture. */
-async function commitDraft(socket: WebSocket, fill: () => Promise<void>) {
+/** Waits for the receipt of the event sent by one gesture. */
+export async function commitGesture(
+  socket: WebSocket,
+  act: () => Promise<void>,
+) {
   let id: string | undefined;
   const sent = socket.waitForEvent("framesent", ({ payload }) => {
     if (typeof payload === "string") return false;
@@ -414,7 +446,7 @@ async function commitDraft(socket: WebSocket, fill: () => Promise<void>) {
         outcome.clientEventId === id && outcome.kind === "committed"
       );
   });
-  await Promise.all([sent, committed, fill()]);
+  await Promise.all([sent, committed, act()]);
 }
 
 /** Checks the conversation window, expansion and independent draft state. */
@@ -471,7 +503,7 @@ async function exercise(sessions: Sessions) {
     page.locator('cf-textarea[aria-label="Conversation draft"] textarea');
   for (const page of sessions.pages) await button(page, "Show draft").click();
   const secret = "Draft " + crypto.randomUUID();
-  await commitDraft(sessions.connections[0], () => draft(alice).fill(secret));
+  await commitGesture(sessions.connections[0], () => draft(alice).fill(secret));
   await button(alice, "Hide draft").click();
   await draft(alice).waitFor({ state: "detached" });
   await button(alice, "Show draft").click();
@@ -486,7 +518,7 @@ async function exercise(sessions: Sessions) {
   const privateReply = "Reply " + crypto.randomUUID();
   await button(alice, "Open thread").last().click();
   await threadDraft.waitFor();
-  await commitDraft(
+  await commitGesture(
     sessions.connections[0],
     () => threadDraft.fill(privateReply),
   );
