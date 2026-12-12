@@ -1,75 +1,86 @@
-/** Browser entry for a shell with an authenticated first frame. */
+/** Adopts a filled session before starting its live socket. */
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { registerRowComponents } from "../../../ui/src/v2/row-components.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
-import { readCoreReply } from "../protocol/binary.ts";
-import { bindWasmCore } from "../worker/mod.ts";
+import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
+import { selectViewer } from "./viewer.ts";
 
 const root = document.querySelector("main")!;
 const config = JSON.parse(document.querySelector("#boot")!.textContent!);
-const started = performance.now();
-const module = WebAssembly.instantiateStreaming(
-  config.wasm
-    ? new Response(Uint8Array.fromBase64(config.wasm), {
-      headers: { "content-type": "application/wasm" },
-    })
-    : fetch(config.url),
-  {},
-);
 const first = await adoptFirst(root, config);
 root.replaceChildren();
 registerRowComponents();
-const bridge = module.then(({ instance }) => bindWasmCore(instance.exports));
+selectViewer(root, config.viewers, config.viewer);
+
+const started = performance.now();
+const workerUrl = URL.createObjectURL(
+  new Blob([Uint8Array.fromBase64(config.worker)], {
+    type: "text/javascript",
+  }),
+);
+const worker = openWorkerCore(
+  Uint8Array.fromBase64(config.wasm),
+  new URL(workerUrl),
+  () => {
+    performance.measure("row-worker", { start: started });
+  },
+);
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
 const queue: Uint8Array<ArrayBuffer>[] = [];
+const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
+const mounted = new MutationObserver(() => {
+  if (!root.isConnected) closeSession();
+});
+const closeSession = () => host.close();
 const host = new RowClientHost({
   root,
   document: first.document,
   sessionId: config.session,
   codec: browserCoreCodec,
   renderer: { components: first.components },
-  entryCounter: { count() {} },
-  core: {
-    async deliver(bytes) {
-      const core = await bridge;
-      const reply = await core.deliver(bytes);
-      performance.mark("row-deliver");
-      return reply;
+  entryCounter: {
+    count(entry) {
+      counts[entry]++;
+      performance.clearMarks("row-" + entry);
+      performance.mark("row-" + entry, { detail: counts[entry] });
     },
-    async tick(now) {
-      const reply = await (await bridge).tick(now);
-      if (!document.body.dataset.ready) {
-        const batch = browserCoreCodec.decodeChanges(readCoreReply(reply));
-        performance.mark("row-first-tick", { detail: batch.changes.length });
-        performance.measure("row-start", {
-          start: started,
-          end: "row-deliver",
-        });
-        document.body.dataset.ready = "true";
-        if (config.live) {
-          const live = socket = new WebSocket(
-            new URL(config.live, location.href),
-          );
-          live.binaryType = "arraybuffer";
-          live.onopen = () => {
-            for (const bytes of queue.splice(0)) live.send(bytes);
-          };
-          live.onmessage = (event) =>
-            listener.receive(new Uint8Array(event.data));
-          live.onclose = () => listener.connected(false);
-        }
+  },
+  core: {
+    ...worker.core,
+    async deliver(bytes) {
+      const reply = await worker.core.deliver(bytes);
+      if (counts.deliver === 1) {
+        const [navigation] = performance.getEntriesByType(
+          "navigation",
+        ) as PerformanceNavigationTiming[];
+        performance.measure("row-start", { start: navigation.responseStart });
       }
       return reply;
     },
-    async submit(bytes, now) {
-      return (await bridge).submit(bytes, now);
-    },
-    async unsubscribe(target) {
-      return (await bridge).unsubscribe(target);
-    },
+  },
+  onTick(changes) {
+    if (counts.tick !== 1) return;
+    performance.mark("row-first-tick", { detail: changes });
+    performance.mark("row-interactive", { detail: worker.transferred });
+    document.body.dataset.ready = "true";
+    const live = socket = new WebSocket(
+      new URL(config.live, location.href),
+    );
+    live.binaryType = "arraybuffer";
+    live.onopen = () => {
+      for (const bytes of queue.splice(0)) live.send(bytes);
+    };
+    live.onmessage = (event) => listener.receive(new Uint8Array(event.data));
+    live.onclose = () => listener.connected(false);
+  },
+  releaseCore() {
+    mounted.disconnect();
+    removeEventListener("pagehide", closeSession);
+    worker.close();
+    URL.revokeObjectURL(workerUrl);
   },
   transport: firstTransport(first.request, first.first, {
     listen(target) {
@@ -78,7 +89,7 @@ const host = new RowClientHost({
     },
     send(bytes) {
       if (socket?.readyState === WebSocket.OPEN) socket.send(bytes);
-      else if (queue.length < 256 && config.live) queue.push(bytes);
+      else if (queue.length < 256) queue.push(bytes);
       else return false;
       return true;
     },
@@ -93,5 +104,7 @@ const host = new RowClientHost({
     throw new Error("First-screen render failed");
   },
 });
+mounted.observe(root.parentNode!, { childList: true });
+addEventListener("pagehide", closeSession, { once: true });
 host.subscribe(first.sub);
 document.dispatchEvent(new Event("row-mounted"));

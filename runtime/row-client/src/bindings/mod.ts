@@ -111,6 +111,10 @@ export function bindTextField(
       deferred = value;
       return;
     }
+    // Invalidate buffered edits synchronously, before a blur can flush one.
+    if (element instanceof EventTarget) {
+      element.dispatchEvent(new Event("row-value-reset"));
+    }
     Reflect.set(element, "value", value);
     const inner = editor(element);
     if (inner && inner.value !== value) inner.value = value;

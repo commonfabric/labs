@@ -42,16 +42,28 @@ export function rowField<T>(
 ): Field<T> {
   const timing = new InputTimingController(host, options.timing);
   let current: T;
+  let generation = 0;
+  const invalidate = () => {
+    generation++;
+    timing.cancel();
+  };
+  // Lit skips the property update when only the inner editor has changed.
+  if (host instanceof EventTarget) {
+    host.addEventListener("row-value-reset", invalidate);
+  }
   return {
     bind(value) {
-      if (current !== value) timing.cancel();
+      if (current !== value) invalidate();
       current = value as T;
     },
     getValue: () => current,
     getCell: () => null,
     setValue(value) {
       const old = current;
-      timing.schedule(() => options.onChange?.(value, old));
+      const edit = generation;
+      timing.schedule(() => {
+        if (edit === generation) options.onChange?.(value, old);
+      });
     },
     flush: () => timing.flush(),
     onBlur: () => timing.onBlur(),

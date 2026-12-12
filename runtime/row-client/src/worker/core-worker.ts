@@ -19,7 +19,7 @@ scope.onmessage = ({ data }) => {
       return;
     }
     loading = load(data.source);
-    loading.catch(fail);
+    loading.then(() => scope.postMessage({ ready: true })).catch(fail);
     return;
   }
   if (!loading) {
@@ -30,7 +30,13 @@ scope.onmessage = ({ data }) => {
   loading.then((core) => run(core, data)).catch(fail);
 };
 
-async function load(source: string | WebAssembly.Module): Promise<CoreBridge> {
+async function load(
+  source: string | WebAssembly.Module | Uint8Array<ArrayBuffer>,
+): Promise<CoreBridge> {
+  if (source instanceof Uint8Array) {
+    const { instance } = await WebAssembly.instantiate(source);
+    return bindWasmCore(instance.exports);
+  }
   if (typeof source !== "string") {
     return bindWasmCore((await WebAssembly.instantiate(source)).exports);
   }

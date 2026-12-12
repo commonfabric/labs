@@ -307,7 +307,7 @@ function stop(server: Deno.ChildProcess) {
 async function run(entry: string, test: typeof exercise, bootstrap?: string) {
   const dir = await Deno.makeTempDir();
   try {
-    const [cmd, ...args] = await build(
+    const [, ...args] = await build(
       entry,
       dir,
       "127.0.0.1:0",
@@ -324,6 +324,11 @@ async function run(entry: string, test: typeof exercise, bootstrap?: string) {
       ],
     }).spawn().status;
     if (!bundle.success) throw new Error("Browser bundle failed");
+    // This probe holds raw socket events and checks synchronous predictions.
+    const cmd = new URL(
+      "../../core/target/debug/commonfabric-row-server",
+      import.meta.url,
+    );
     const server = new Deno.Command(cmd, { args, stderr: "piped" }).spawn();
     const ready = Promise.withResolvers<string>();
     let log = "";

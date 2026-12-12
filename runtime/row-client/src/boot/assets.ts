@@ -1,6 +1,4 @@
-/** Packages the browser shell for inline cold delivery or cacheable asset URLs. */
-
-import { sha256 } from "@commonfabric/content-hash";
+/** Packages the registered shell, dedicated worker and core in one response. */
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { readCoreReply } from "../protocol/binary.ts";
@@ -11,14 +9,8 @@ import {
   encodeMessage,
 } from "../protocol/mod.ts";
 
-/** Script and core used by both loading modes. */
-export interface Assets {
-  readonly js: Bytes;
-  readonly wasm: Bytes;
-}
-
-/** Produces the deployable entry with its registered UI components. */
-export async function buildShell(wasm: Bytes): Promise<Assets> {
+/** Bundles a browser entry and checks its transitive runtime dependencies. */
+async function bundle(entry: string): Promise<Bytes> {
   const result = await new Deno.Command(Deno.execPath(), {
     cwd: new URL("../../../../", import.meta.url),
     args: [
@@ -27,7 +19,7 @@ export async function buildShell(wasm: Bytes): Promise<Assets> {
       "--sourcemap=inline",
       "--platform",
       "browser",
-      "runtime/row-client/src/boot/browser.ts",
+      "runtime/row-client/" + entry,
     ],
   }).output();
   if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
@@ -43,71 +35,60 @@ export async function buildShell(wasm: Bytes): Promise<Assets> {
       throw new Error("Replaced package in browser bundle: " + path);
     }
   }
-  return { js: new TextEncoder().encode(source.slice(0, offset)), wasm };
+  return new TextEncoder().encode(source.slice(0, offset));
 }
 
-/** Serves a private first screen and immutable, content-addressed assets. */
-export function shellResponses(
+/** Builds the page and worker as independent module graphs. */
+export async function buildShell() {
+  const [js, worker] = await Promise.all([
+    bundle("demo/main.ts"),
+    bundle("src/worker/core-worker.ts"),
+  ]);
+  return { js, worker };
+}
+
+/** Compresses the entire navigation, including the inline base64 overhead. */
+export function shellResponse(
   screen: { html: string; session: string; digest: string },
-  generation: string,
-  assets: Assets,
-  inline: boolean,
-  authorized: (request: Request, session: string) => boolean,
-  live?: string,
+  config: {
+    generation: string;
+    live: string;
+    viewer: number;
+    viewers: string[];
+    wasm: string;
+    worker: string;
+  },
+  js: string,
 ) {
-  const js = "/" + sha256(assets.js).toHex() + ".js";
-  const url = "/" + sha256(assets.wasm).toHex() + ".wasm";
-  const config = JSON.stringify({
+  const data = JSON.stringify({
     session: screen.session,
     digest: screen.digest,
-    generation,
-    live,
-    url,
-    wasm: inline ? assets.wasm.toBase64() : undefined,
+    ...config,
   }).replaceAll("<", "\\u003c");
-  const script = inline
-    ? '<script type="module">' +
-      new TextDecoder().decode(assets.js).replace(/<\/script/gi, "<\\/script") +
-      "</script>"
-    : '<script type="module" src="' + js + '"></script>';
   const html = screen.html + '<script id="boot" type="application/json">' +
-    config + "</script>" + script;
-  return (request: Request) => {
-    const path = new URL(request.url).pathname;
-    if (path === "/") {
-      if (!authorized(request, screen.session)) {
-        return new Response(null, { status: 403 });
-      }
-      return new Response(html, {
-        headers: {
-          "content-type": "text/html;charset=utf-8",
-          "cache-control": "private, no-store",
-        },
-      });
-    }
-    if (path !== js && path !== url) return new Response(null, { status: 404 });
-    const bytes = path === js ? assets.js : assets.wasm;
-    return new Response(
-      new Response(bytes).body!.pipeThrough(new CompressionStream("gzip")),
-      {
-        headers: {
-          "content-type": path === js ? "text/javascript" : "application/wasm",
-          "content-encoding": "gzip",
-          "cache-control": "public, max-age=31536000, immutable",
-        },
+    data + '</script><script id="client" type="module">' +
+    js.replace(/<\/script/gi, "<\\/script") + "</script>";
+  return new Response(
+    new Response(html).body!.pipeThrough(new CompressionStream("gzip")),
+    {
+      headers: {
+        "content-type": "text/html;charset=utf-8",
+        "content-encoding": "gzip",
+        "cache-control": "private, no-store",
+        "referrer-policy": "no-referrer",
       },
-    );
-  };
+    },
+  );
 }
 
 /** Resolves an admitted rows-only server image with the same core the browser runs. */
-export async function resolveFirst(bytes: Bytes, wasm: Bytes) {
+export async function resolveFirst(bytes: Bytes, wasm: WebAssembly.Module) {
   const message = decodeServerMessage(bytes);
   if (message.kind !== "first" || message.seq !== 1n || message.changes) {
     throw new Error("Expected cold rows");
   }
   const core = bindWasmCore(
-    (await WebAssembly.instantiate(wasm, {})).instance.exports,
+    (await WebAssembly.instantiate(wasm, {})).exports,
   );
   browserCoreCodec.decodeDelivery(readCoreReply(await core.deliver(bytes)), 1n);
   const changes = readCoreReply(await core.tick(Date.now()));

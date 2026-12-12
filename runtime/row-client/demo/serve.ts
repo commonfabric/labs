@@ -1,0 +1,202 @@
+#!/usr/bin/env -S deno run -A
+/** Serves a private, prefilled navigation for each loopback development viewer. */
+
+import { dirname, join } from "@std/path";
+
+import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
+import { resolveFirst, shellResponse } from "../src/boot/assets.ts";
+import { firstScreen } from "../src/boot/mod.ts";
+import { encodeMessage } from "../src/protocol/mod.ts";
+import { openSession } from "./session.ts";
+
+// Deno supplies origin headers through its extended socket constructor.
+const LocalSocket = WebSocket as typeof WebSocket & {
+  new (
+    url: URL,
+    options: { headers: HeadersInit; protocols: string[] },
+  ): WebSocket;
+};
+
+/** Keeps each upstream in sequence until its one-use browser socket opens. */
+function relay(upstream: WebSocket, remove: () => void) {
+  const queued: ArrayBuffer[] = [];
+  const cookie = "row=" + crypto.randomUUID();
+  const expire = setTimeout(() => upstream.close(), 30000);
+  let peer: WebSocket | undefined;
+  upstream.onmessage = (event) => {
+    if (peer?.readyState === WebSocket.OPEN) peer.send(event.data);
+    else if (queued.length < 256) queued.push(event.data);
+    else upstream.close();
+  };
+  upstream.onclose = () => {
+    clearTimeout(expire);
+    remove();
+    peer?.close();
+  };
+  return {
+    cookie,
+    connect(request: Request) {
+      if (
+        peer || !request.headers.get("cookie")?.split("; ").includes(cookie) ||
+        request.headers.get("origin") !== new URL(request.url).origin ||
+        request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+      ) return new Response(null, { status: 403 });
+      const { socket, response } = Deno.upgradeWebSocket(request);
+      peer = socket;
+      socket.binaryType = "arraybuffer";
+      socket.onopen = () => {
+        clearTimeout(expire);
+        for (const bytes of queued.splice(0)) socket.send(bytes);
+      };
+      socket.onmessage = (event) => upstream.send(event.data);
+      socket.onclose = () => upstream.close();
+      return response;
+    },
+  };
+}
+
+/** A development navigation selects a signer. Only its cookie can resume it. */
+async function handler(native: string, dir: string) {
+  const { root, plans } = JSON.parse(
+    await Deno.readTextFile(join(dir, "manifest.json")),
+  );
+  const assets = join(dir, "public");
+  const bytes = await Deno.readFile(
+    join(assets, "commonfabric_core_wasm.wasm"),
+  );
+  const wasm = bytes.toBase64();
+  const module = await WebAssembly.compile(bytes);
+  const worker = (await Deno.readFile(join(assets, "worker.js"))).toBase64();
+  const js = await Deno.readTextFile(join(assets, "main.js"));
+  const sessions = new Map<string, ReturnType<typeof relay>>();
+  return async (request: Request) => {
+    const url = new URL(request.url);
+    if (url.hostname !== "127.0.0.1" || request.method !== "GET") {
+      return new Response(null, { status: 403 });
+    }
+    if (url.pathname !== "/") {
+      return sessions.get(url.pathname)?.connect(request) ??
+        new Response(null, { status: 404 });
+    }
+    if (
+      request.headers.get("sec-fetch-mode") !== "navigate" ||
+      request.headers.get("sec-fetch-dest") !== "document" ||
+      !["none", "same-origin"].includes(
+        request.headers.get("sec-fetch-site") ?? "",
+      )
+    ) {
+      return new Response(null, { status: 403 });
+    }
+    const viewer = Number(url.searchParams.get("viewer"));
+    const hash = url.searchParams.has("instance")
+      ? plans[Number(url.searchParams.get("instance"))]?.hash
+      : root;
+    const headers = { Origin: native };
+    const { frame, sub, socket, viewers } = await openSession(
+      native,
+      viewer,
+      { hash },
+      (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
+      headers,
+    );
+    const generation = crypto.randomUUID();
+    const live = "/live/" + generation;
+    const session = relay(socket, () => sessions.delete(live));
+    sessions.set(live, session);
+    const window = prerenderWindow();
+    try {
+      const screen = await firstScreen(
+        window.document as unknown as Document,
+        generation,
+        encodeMessage({ ...sub, includeChanges: true }),
+        await resolveFirst(frame, module),
+      );
+      const response = shellResponse(screen, {
+        generation,
+        live,
+        viewer,
+        viewers,
+        wasm,
+        worker,
+      }, js);
+      response.headers.set(
+        "set-cookie",
+        session.cookie + "; HttpOnly; SameSite=Strict; Max-Age=30; Path=" +
+          live,
+      );
+      return response;
+    } catch (error) {
+      socket.close();
+      throw error;
+    } finally {
+      await window.happyDOM.close();
+    }
+  };
+}
+
+/** Reserves the configured port for the shell and keeps the native port private. */
+async function serve() {
+  const path = Deno.args.at(-1)!;
+  const config = JSON.parse(await Deno.readTextFile(path));
+  const match = /^127\.0\.0\.1:(\d+)$/.exec(config.listen);
+  if (!match) throw new Error("Expected a loopback listener");
+  const local = await Deno.makeTempFile();
+  await Deno.writeTextFile(
+    local,
+    JSON.stringify({ ...config, listen: "127.0.0.1:0" }),
+  );
+  const child = new Deno.Command(
+    new URL("../../core/target/debug/commonfabric-row-server", import.meta.url),
+    {
+      args: [...Deno.args.slice(0, -1), local],
+      stderr: "piped",
+    },
+  ).spawn();
+  let running = true;
+  child.status.then(() => {
+    running = false;
+  });
+  const stop = () => {
+    if (running) child.kill("SIGTERM");
+  };
+  Deno.addSignalListener("SIGTERM", stop);
+  Deno.addSignalListener("SIGINT", stop);
+  const ready = Promise.withResolvers<string>();
+  let listening = false;
+  let log = "";
+  const drain = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
+    new WritableStream({
+      write(chunk) {
+        if (listening) {
+          console.error(chunk.trimEnd());
+          return;
+        }
+        log += chunk;
+        const address = log.match(/listening on (127\.0\.0\.1:\d+)\n/);
+        if (address) {
+          listening = true;
+          ready.resolve("http://" + address[1]);
+        }
+      },
+      close() {
+        ready.reject(new Error(log));
+      },
+    }),
+  );
+  try {
+    const handle = await handler(await ready.promise, dirname(path));
+    const server = Deno.serve({
+      hostname: "127.0.0.1",
+      port: Number(match[1]),
+      onListen: ({ port }) =>
+        console.error("Row shell listening on 127.0.0.1:" + port),
+    }, handle);
+    await child.status;
+    await server.shutdown();
+  } finally {
+    stop();
+    await Promise.all([child.status, drain, Deno.remove(local)]);
+  }
+}
+
+await serve();

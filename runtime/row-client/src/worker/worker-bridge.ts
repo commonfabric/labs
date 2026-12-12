@@ -14,14 +14,18 @@ export interface WorkerCore {
   /** The four browser core entry points. */
   readonly core: CoreBridge;
 
+  /** Total bytes in transferred buffers in both directions. */
+  readonly transferred: number;
+
   /** Terminates the worker and rejects its outstanding calls. */
   close(): void;
 }
 
-/** Starts a dedicated worker and transfers one buffer for each byte request. */
+/** Starts a dedicated worker and transfers ownership of the supplied WASM bytes. */
 export function openWorkerCore(
-  source: URL | WebAssembly.Module,
+  source: URL | WebAssembly.Module | Bytes,
   workerUrl?: URL,
+  onReady?: () => void,
 ): WorkerCore {
   const worker = workerUrl
     ? new Worker(workerUrl, { type: "module" })
@@ -30,6 +34,7 @@ export function openWorkerCore(
     });
   const calls = new Map<number, PendingCall>();
   let nextId = 0;
+  let transferred = 0;
   let failure: Error | undefined;
 
   function stop(error: Error): void {
@@ -48,6 +53,11 @@ export function openWorkerCore(
       stop(new Error("Browser core worker failed"));
       return;
     }
+    if ("ready" in data) {
+      onReady?.();
+      return;
+    }
+    transferred += data.bytes.byteLength;
     const call = calls.get(data.id);
     if (!call) {
       stop(new Error("Unexpected browser core reply"));
@@ -62,12 +72,16 @@ export function openWorkerCore(
     stop(new Error("Browser core worker failed"));
   };
 
-  function send(request: WorkerRequest, transfer: Transferable[] = []): void {
+  function send(request: WorkerRequest, transfer: ArrayBuffer[] = []): void {
+    for (const buffer of transfer) transferred += buffer.byteLength;
     worker.postMessage(request, transfer);
   }
 
   try {
-    send({ source: source instanceof URL ? source.href : source });
+    send(
+      { source: source instanceof URL ? source.href : source },
+      source instanceof Uint8Array ? [source.buffer] : [],
+    );
   } catch (error) {
     const failure = new Error("Browser core worker initialization failed", {
       cause: error,
@@ -92,6 +106,9 @@ export function openWorkerCore(
   }
 
   return {
+    get transferred() {
+      return transferred;
+    },
     core: {
       deliver: (bytes) =>
         call({ id: ++nextId, entry: "deliver", bytes: bytes.slice() }),
