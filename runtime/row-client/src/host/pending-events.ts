@@ -18,6 +18,9 @@ interface Pending {
   /** Earlier events this event depends on. */
   readonly dependencies: readonly string[];
 
+  /** Number of sends still awaiting a reply, including after retirement. */
+  outstandingSends: number;
+
   /** Retry state for a mounted view. */
   transmission?: Transmission;
 }
@@ -29,9 +32,6 @@ interface Transmission {
 
   /** Whether the current send pass has transmitted the event. */
   sent: boolean;
-
-  /** Whether the server still owes an outcome for a send. */
-  awaitingReply: boolean;
 
   /** Earliest time the server permits another attempt. */
   retryAt?: number;
@@ -57,10 +57,10 @@ export class PendingEvents {
       subId,
       space: event.space,
       dependencies: [...event.dependencies],
+      outstandingSends: 0,
       transmission: {
         bytes: encodeMessage(event),
         sent: false,
-        awaitingReply: false,
       },
     });
   }
@@ -78,15 +78,15 @@ export class PendingEvents {
     for (const outcome of outcomes) {
       const pending = this.#events.get(outcome.clientEventId);
       if (!pending) continue;
+      pending.outstandingSends = Math.max(0, pending.outstandingSends - 1);
       if (outcome.kind === "busy") {
         const { transmission } = pending;
         if (transmission) {
-          transmission.awaitingReply = false;
           transmission.retryAt = Math.max(
             transmission.retryAt ?? 0,
             now + outcome.retryAfterMs,
           );
-        } else {
+        } else if (pending.outstandingSends === 0) {
           removed.add(outcome.clientEventId);
         }
       } else {
@@ -132,7 +132,7 @@ export class PendingEvents {
     for (const [id, pending] of this.#events) {
       const { transmission } = pending;
       if (pending.subId !== subId || !transmission) continue;
-      if (transmission.awaitingReply) pending.transmission = undefined;
+      if (pending.outstandingSends > 0) pending.transmission = undefined;
       else this.#events.delete(id);
     }
   }
@@ -145,7 +145,8 @@ export class PendingEvents {
   ): number | undefined {
     const waiting = new Set<string>();
     let nextRetry: number | undefined;
-    for (const { space, transmission } of this.#events.values()) {
+    for (const pending of this.#events.values()) {
+      const { space, transmission } = pending;
       if (!transmission || transmission.sent || waiting.has(space)) continue;
       if (pausedSpaces.has(space)) {
         if (this.#replaying) return nextRetry;
@@ -159,7 +160,7 @@ export class PendingEvents {
       }
       if (!send(transmission.bytes)) return nextRetry;
       transmission.sent = true;
-      transmission.awaitingReply = true;
+      pending.outstandingSends++;
       transmission.retryAt = undefined;
     }
     this.#replaying = false;

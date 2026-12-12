@@ -5,10 +5,13 @@ import {
   type ClientMessage,
   decodeServerMessage,
   encodeMessage,
+  type EventOutcome,
+  type FrameMessage,
   type Positions,
   type RefusalMessage,
   type ServerMessage,
   type SubscribeMessage,
+  type SubscriptionDelta,
   type ViewWindow,
   type WindowMessage,
 } from "../protocol/mod.ts";
@@ -86,6 +89,14 @@ interface Job {
   readonly run: () => void | Promise<void>;
   readonly connectionScoped: boolean;
   readonly deliveryBytes: number;
+  readonly recoveryFrame?: FrameMessage;
+}
+
+/** The part of a server frame still waiting for replacement baselines. */
+interface DeferredFrame {
+  message: FrameMessage;
+  readonly deliveryBytes: number;
+  readonly outcomeSpaces: ReadonlyMap<string, string>;
 }
 
 const maxQueuedDeliveries = 256;
@@ -107,14 +118,16 @@ export class RowClientHost {
   readonly #pending = new PendingEvents();
   readonly #subscriptions = new Map<number, Subscription>();
   readonly #usedSubIds = new Set<number>();
-  readonly #recoveringSubs = new Set<number>();
+  readonly #recoveringSubs = new Map<number, string>();
   readonly #recoveryReplies = new Set<number>();
+  readonly #deferredFrames = new Set<DeferredFrame>();
   readonly #reloadingSpaces = new Map<string, Set<number>>();
   readonly #maxQueuedDeliveryBytes: number;
   readonly #shutdownTimeoutMs: number;
   #removeTransportListener = () => {};
   #queue: Job[] = [];
   #queuedDeliveryBytes = 0;
+  #deferredDeliveryBytes = 0;
   #running = false;
   #inFlight: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
@@ -179,7 +192,9 @@ export class RowClientHost {
     };
     this.#subscriptions.set(view.subId, sub);
     this.#reloadingSpaces.get(view.space)?.add(view.subId);
-    if (this.#recoveringSubs.size) this.#recoveringSubs.add(view.subId);
+    if (this.#recoveringSubs.size) {
+      this.#recoveringSubs.set(view.subId, view.space);
+    }
     this.#enqueue(() => {
       if (!this.#restoringConnection && !sub.request) {
         this.#request(sub, "subscribe");
@@ -235,12 +250,13 @@ export class RowClientHost {
       const { core, codec } = this.#options;
       this.#send({ kind: "unsubscribe", subId });
       this.#finishBaseline(sub);
-      this.#flushEvents();
-      this.#requestPaint();
       return this.#enter(
         "unsubscribe",
         () => core.unsubscribe({ kind: "subscription", subId }),
-        (payload) => this.#apply(codec.decodeChanges(payload)),
+        (payload) => {
+          this.#apply(codec.decodeChanges(payload));
+          return this.#resumeAfterBaseline(this.#recoveryEpoch);
+        },
       );
     });
   }
@@ -268,6 +284,8 @@ export class RowClientHost {
       this.#heldPlanHashes = [];
       this.#recoveringSubs.clear();
       this.#recoveryReplies.clear();
+      this.#deferredFrames.clear();
+      this.#deferredDeliveryBytes = 0;
       this.#reloadingSpaces.clear();
       this.#options.transport.close();
       this.#renderer.dispose();
@@ -321,7 +339,9 @@ export class RowClientHost {
     this.#recoveryReplies.clear();
     this.#discardQueuedDeliveries();
     for (const sub of this.#subscriptions.values()) {
-      if (recovering) this.#recoveringSubs.add(sub.view.subId);
+      if (recovering) {
+        this.#recoveringSubs.set(sub.view.subId, sub.view.space);
+      }
       this.#cancelRequest(sub, true);
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
@@ -332,8 +352,7 @@ export class RowClientHost {
       }
       this.#pending.resend();
       this.#restoringConnection = false;
-      this.#flushEvents();
-      this.#requestPaint();
+      return this.#resumeAfterBaseline(this.#recoveryEpoch);
     }, true);
   }
 
@@ -347,10 +366,11 @@ export class RowClientHost {
       return;
     }
     if (message.seq <= this.#lastSeq) return;
+    const deliveryBytes = bytes.buffer.byteLength;
     if (
       !this.#awaitingRecoveryAnchor && message.seq !== this.#lastSeq + 1n
     ) {
-      this.#recover(message.seq);
+      this.#recover(message, deliveryBytes);
       return;
     }
     this.#lastSeq = message.seq;
@@ -367,40 +387,47 @@ export class RowClientHost {
         (response.kind === "first" || response.reason === "refused")
       ) {
         this.#recoveryReplies.add(response.subId);
-        // Once a baseline is queued, every later frame may carry its deltas.
+        // Later frames may carry deltas for a view whose baseline is queued.
         if (
           response.kind === "first" ||
           this.#recoveringSubs.size === this.#recoveryReplies.size
         ) this.#awaitingRecoveryAnchor = false;
       }
-    } else if (this.#awaitingRecoveryAnchor) {
+    }
+    if (!response && this.#awaitingRecoveryAnchor && message.kind !== "frame") {
       return;
     }
-    const deliveryBytes = bytes.buffer.byteLength;
-    if (
-      this.#queue.length >= maxQueuedDeliveries ||
-      this.#queuedDeliveryBytes + deliveryBytes > this.#maxQueuedDeliveryBytes
-    ) {
-      this.#fail(new Error("Row client delivery backlog exceeded"));
+    if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
+    if (message.kind === "frame" && this.#awaitingRecoveryAnchor) {
+      this.#deferFrame({ ...message, deltas: [] }, deliveryBytes);
       return;
     }
     const epoch = this.#recoveryEpoch;
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
-        const delivery = this.#filterRecoveryDelivery(message);
-        if (!delivery) return;
-        const input = delivery === message ? bytes : encodeMessage(delivery);
-        const { core, codec } = this.#options;
-        return this.#enter("deliver", () => core.deliver(input), (payload) => {
-          this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
-          this.#applyDelivery(delivery, epoch);
-          this.#dirty = true;
+        if (
+          message.kind === "stream" && this.#recoveringSubs.has(message.subId)
+        ) {
+          return;
+        }
+        let delivery = message;
+        if (message.kind === "frame" && this.#recoveringSubs.size) {
+          const { ready, deferred } = this.#partitionFrame(message);
+          delivery = ready;
+          if (deferred) this.#deferFrame(deferred, deliveryBytes);
+        }
+        return this.#deliver(delivery, epoch, () => {
+          if (response) return this.#resumeAfterBaseline(epoch);
+          this.#flushEvents();
           this.#requestPaint();
-        });
+        }, delivery === message ? bytes : undefined);
       },
       true,
       deliveryBytes,
+      message.kind === "frame" && this.#recoveringSubs.size
+        ? message
+        : undefined,
     );
   }
 
@@ -411,35 +438,119 @@ export class RowClientHost {
       (reply.kind !== "first" || request.kind === "subscribe");
   }
 
-  /** Filters view updates and commits against the installed baselines. */
-  #filterRecoveryDelivery(message: ServerMessage): ServerMessage | undefined {
-    if (!this.#recoveringSubs.size) return message;
-    if (message.kind === "stream" && this.#recoveringSubs.has(message.subId)) {
-      return undefined;
+  /** Partitions a frame by space so a write and its outcome stay together. */
+  #partitionFrame(
+    message: FrameMessage,
+    outcomeSpaces?: ReadonlyMap<string, string>,
+  ): {
+    ready: FrameMessage;
+    deferred?: FrameMessage;
+  } {
+    const recoveringSpaces = new Set(this.#recoveringSubs.values());
+    const deltas: SubscriptionDelta[] = [];
+    const deferredDeltas: SubscriptionDelta[] = [];
+    for (const delta of message.deltas) {
+      const sub = this.#subscriptions.get(delta.subId);
+      // A replacement baseline covers deltas for its view up to that point.
+      if (!sub || this.#recoveringSubs.has(delta.subId)) continue;
+      const target = recoveringSpaces.has(sub.view.space)
+        ? deferredDeltas
+        : deltas;
+      target.push(delta);
     }
-    if (message.kind !== "frame") return message;
-    const deltas = message.deltas.filter(({ subId }) =>
-      !this.#recoveringSubs.has(subId)
-    );
-    const recoveringSpaces = new Set<string>();
-    for (const subId of this.#recoveringSubs) {
-      const sub = this.#subscriptions.get(subId);
-      if (sub) recoveringSpaces.add(sub.view.space);
+    const outcomes: EventOutcome[] = [];
+    const deferredOutcomes: EventOutcome[] = [];
+    for (const outcome of message.outcomes) {
+      const space = outcomeSpaces?.get(outcome.clientEventId) ??
+        this.#pending.spaceFor(outcome.clientEventId);
+      const target = space !== undefined && recoveringSpaces.has(space)
+        ? deferredOutcomes
+        : outcomes;
+      target.push(outcome);
     }
-    // CLIENT-16 keeps outcomes with their writes. CLIENT-17 replay recovers
-    // these suppressed commits once the baselines have caught up.
-    const outcomes = message.outcomes.filter((outcome) => {
-      if (outcome.kind !== "committed") return true;
-      const space = this.#pending.spaceFor(outcome.clientEventId);
-      return space === undefined || !recoveringSpaces.has(space);
-    });
-    return deltas.length === message.deltas.length &&
+    const ready = deltas.length === message.deltas.length &&
         outcomes.length === message.outcomes.length
       ? message
       : { ...message, deltas, outcomes };
+    const deferred = deferredDeltas.length || deferredOutcomes.length
+      ? { ...message, deltas: deferredDeltas, outcomes: deferredOutcomes }
+      : undefined;
+    return { ready, deferred };
   }
 
-  #recover(gapSeq: bigint): void {
+  /** Retains a frame fragment and the space of each known reply. */
+  #deferFrame(message: FrameMessage, deliveryBytes: number): void {
+    const outcomeSpaces = new Map<string, string>();
+    const outcomes = message.outcomes.filter(({ clientEventId }) => {
+      const space = this.#pending.spaceFor(clientEventId);
+      if (space === undefined) return false;
+      outcomeSpaces.set(clientEventId, space);
+      return true;
+    });
+    if (!message.deltas.length && !outcomes.length) return;
+    this.#deferredFrames.add({
+      message: { ...message, outcomes },
+      deliveryBytes,
+      outcomeSpaces,
+    });
+    this.#deferredDeliveryBytes += deliveryBytes;
+  }
+
+  /** Delivers a frame or baseline and applies its host state on success. */
+  #deliver(
+    delivery: ServerMessage,
+    epoch: number,
+    done?: () => void | Promise<void>,
+    input = encodeMessage(delivery),
+  ): void | Promise<void> {
+    const { core, codec } = this.#options;
+    return this.#enter("deliver", () => core.deliver(input), (payload) => {
+      this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
+      this.#applyDelivery(delivery, epoch);
+      this.#dirty = true;
+      return done?.();
+    });
+  }
+
+  /** Releases a space's deferred frames before scheduling paint or replay. */
+  #resumeAfterBaseline(epoch: number): void | Promise<void> {
+    if (this.#closing || epoch !== this.#recoveryEpoch) return;
+    for (const frame of this.#deferredFrames) {
+      const { ready, deferred } = this.#partitionFrame(
+        frame.message,
+        frame.outcomeSpaces,
+      );
+      if (deferred) frame.message = deferred;
+      else this.#removeDeferredFrame(frame);
+      if (!ready.deltas.length && !ready.outcomes.length) continue;
+      const delivery = this.#deliver(ready, epoch);
+      if (delivery instanceof Promise) {
+        return delivery.then(() => this.#resumeAfterBaseline(epoch));
+      }
+      if (this.#closing || epoch !== this.#recoveryEpoch) return;
+    }
+    this.#flushEvents();
+    this.#requestPaint();
+  }
+
+  /** Releases the backlog budget for a deferred frame. */
+  #removeDeferredFrame(frame: DeferredFrame): void {
+    this.#deferredFrames.delete(frame);
+    this.#deferredDeliveryBytes -= frame.deliveryBytes;
+  }
+
+  /** Closes the session if queued and deferred frames exceed the backlog limit. */
+  #checkDeliveryCapacity(deliveryBytes: number): boolean {
+    if (
+      this.#queue.length + this.#deferredFrames.size < maxQueuedDeliveries &&
+      this.#queuedDeliveryBytes + this.#deferredDeliveryBytes + deliveryBytes <=
+        this.#maxQueuedDeliveryBytes
+    ) return true;
+    this.#fail(new Error("Row client delivery backlog exceeded"));
+    return false;
+  }
+
+  #recover(gap: ServerMessage, deliveryBytes: number): void {
     if (this.#subscriptions.size === 0) {
       this.#fail(
         new Error("Cannot recover row sequence without a subscription"),
@@ -447,14 +558,18 @@ export class RowClientHost {
       return;
     }
     this.#recoveryEpoch++;
-    this.#lastSeq = gapSeq;
+    this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
     this.#restoringConnection = true;
     this.#recoveringSubs.clear();
     this.#recoveryReplies.clear();
     this.#discardQueuedDeliveries();
+    if (gap.kind === "frame" && gap.outcomes.length) {
+      if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
+      this.#deferFrame({ ...gap, deltas: [] }, deliveryBytes);
+    }
     for (const sub of this.#subscriptions.values()) {
-      this.#recoveringSubs.add(sub.view.subId);
+      this.#recoveringSubs.set(sub.view.subId, sub.view.space);
       this.#cancelRequest(sub, true);
     }
     this.#enqueue(() => {
@@ -468,7 +583,24 @@ export class RowClientHost {
   }
 
   #discardQueuedDeliveries(): void {
-    this.#queue = this.#queue.filter((job) => !job.connectionScoped);
+    // Fresh baselines replace held deltas. Keep replies for retired events,
+    // whose sends cannot be replayed, as well as replies for mounted views.
+    for (const frame of this.#deferredFrames) {
+      if (frame.message.outcomes.length) {
+        frame.message = { ...frame.message, deltas: [] };
+      } else {
+        this.#removeDeferredFrame(frame);
+      }
+    }
+    this.#queue = this.#queue.filter((job) => {
+      if (job.recoveryFrame) {
+        this.#deferFrame(
+          { ...job.recoveryFrame, deltas: [] },
+          job.deliveryBytes,
+        );
+      }
+      return !job.connectionScoped;
+    });
     this.#queuedDeliveryBytes = 0;
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
@@ -517,7 +649,6 @@ export class RowClientHost {
       case "stream":
         break;
     }
-    this.#flushEvents();
   }
 
   /** Helper for applying deliveries, which fences events while plans reload. */
@@ -726,25 +857,26 @@ export class RowClientHost {
   #enter(
     entry: CoreEntry,
     call: () => CoreReply,
-    accept: (payload: Bytes) => void,
+    accept: (payload: Bytes) => void | Promise<void>,
   ): void | Promise<void> {
     this.#options.entryCounter.count(entry);
     const result = call();
     const receive = (bytes: Bytes) => {
-      if (!this.#closing) accept(readCoreReply(bytes));
+      if (!this.#closing) return accept(readCoreReply(bytes));
     };
     if (result instanceof Promise) return result.then(receive);
-    receive(result);
+    return receive(result);
   }
 
   #enqueue(
     run: Job["run"],
     connectionScoped = false,
     deliveryBytes = 0,
+    recoveryFrame?: FrameMessage,
   ): void {
     if (this.#closing) return;
     this.#queuedDeliveryBytes += deliveryBytes;
-    this.#queue.push({ run, connectionScoped, deliveryBytes });
+    this.#queue.push({ run, connectionScoped, deliveryBytes, recoveryFrame });
     if (!this.#running) this.#drain();
   }
 

@@ -572,7 +572,7 @@ describe("host", () => {
         reason: "busy",
         retryAfterMs: 10,
       });
-      const stale = frame(5n, [committed("pending")], [{
+      const stale = frame(5n, [], [{
         subId: 1,
         positions: { space: 99n },
         delta: empty,
@@ -624,6 +624,7 @@ describe("host", () => {
       ]));
       f.scheduler.paint();
       expect(f.text()).toBe("confirmed");
+      expect(f.deliveries.at(-1)).toEqual(frame(6n));
       expect(f.transport.events()).toEqual([pending]);
 
       f.transport.receive({
@@ -639,8 +640,9 @@ describe("host", () => {
 
       expect(f.deliveries.slice(2)).toEqual([
         { ...first(recoverA!, 5n), positions: { space: 12n } },
-        frame(6n, [], [freshA]),
+        frame(6n),
         { ...first(recoverB!, 7n), positions: { space: 22n } },
+        frame(6n, [], [freshA]),
         next,
       ]);
       expect(f.text()).toBe("updated during recovery");
@@ -713,44 +715,99 @@ describe("host", () => {
     it("withholds committed outcomes for a recovering space while delivering fresh updates elsewhere", () => {
       const f = fixture();
       f.show();
-      f.open(2, "other space");
+      f.open(2);
       f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
-      const eventA = event("event A");
-      const eventB = event("event B", [], "other space");
-      f.submit({ event: eventA, changes: [] });
-      f.submit({ event: eventB, changes: [] }, 2);
-      f.transport.receive(frame(4n));
-      const [, , recoverA, recoverB] = f.transport.subscriptions();
-      f.transport.receive(first(recoverA!, 5n));
+      f.open(3, "other space");
+      f.transport.receive(first(f.transport.subscriptions()[2]!, 3n));
+      const shared = event("shared space event");
+      const other = event("other space event", [], "other space");
+      f.submit({ event: shared, changes: [] });
+      f.submit({ event: other, changes: [] }, 3);
+      f.transport.receive(frame(5n));
+      const [, , , recoverFirst, recoverSibling, recoverOther] = f.transport
+        .subscriptions();
+      f.transport.receive(first(recoverFirst!, 6n));
+      f.transport.receive(first(recoverOther!, 7n));
 
-      const freshA = {
+      const sharedWrites = {
         subId: 1,
         positions: { space: 11n },
         delta: Uint8Array.of(1),
       };
-      const writesB = {
-        subId: 2,
+      const otherWrites = {
+        subId: 3,
         positions: { space: 12n },
         delta: Uint8Array.of(2),
       };
-      const outcomeA = committed("event A");
-      const outcomeB = committed("event B");
-      f.transport.receive(frame(6n, [outcomeA, outcomeB], [freshA, writesB]));
-      expect(f.deliveries.at(-1)).toEqual(frame(6n, [outcomeA], [freshA]));
-      expect(f.transport.events()).toEqual([eventA, eventB]);
+      const sharedOutcome = committed("shared space event");
+      const otherOutcome = committed("other space event");
+      f.transport.receive(frame(8n, [sharedOutcome, otherOutcome], [
+        sharedWrites,
+        otherWrites,
+      ]));
+      expect(f.deliveries.at(-1)).toEqual(
+        frame(8n, [otherOutcome], [otherWrites]),
+      );
+      expect(f.transport.events()).toEqual([shared, other]);
 
-      f.transport.receive({
-        ...first(recoverB!, 7n),
-        positions: writesB.positions,
-        rows: writesB.delta,
-      });
-      expect(f.transport.events()).toEqual([eventA, eventB, eventB]);
-      const recordedOutcome = frame(8n, [outcomeB]);
-      f.transport.receive(recordedOutcome);
-      expect(f.deliveries.at(-1)).toEqual(recordedOutcome);
+      const siblingBaseline = first(recoverSibling!, 9n);
+      f.transport.receive(siblingBaseline);
+      expect(f.deliveries.slice(-2)).toEqual([
+        siblingBaseline,
+        frame(8n, [sharedOutcome], [sharedWrites]),
+      ]);
       f.transport.setConnected(false);
       f.transport.setConnected(true);
-      expect(f.transport.events()).toEqual([eventA, eventB, eventB]);
+      expect(f.transport.events()).toEqual([shared, other]);
+    });
+
+    it("settles an unmounted view's received outcome after its space recovers", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      f.open(3);
+      f.transport.receive(first(f.transport.subscriptions()[2]!, 3n));
+      const retired = event("retired");
+      f.submit({ event: retired, changes: [] }, 3);
+      f.host.unmount(3);
+      f.transport.receive(frame(5n));
+      const [, , , recoverFirst, recoverSibling] = f.transport.subscriptions();
+      f.transport.receive(first(recoverFirst!, 6n));
+
+      const reply = frame(7n, [committed("retired")]);
+      f.transport.receive(reply);
+      expect(f.deliveries.at(-1)).toEqual(frame(7n));
+      const { pendingEventSpace } = f.host.accessForTestingOnly;
+      expect(pendingEventSpace(retired.clientEventId)).toBe(retired.space);
+
+      f.transport.receive(first(recoverSibling!, 8n));
+      expect(f.deliveries.at(-1)).toEqual(reply);
+      expect(pendingEventSpace(retired.clientEventId)).toBeUndefined();
+      expect(f.transport.events()).toEqual([retired]);
+    });
+
+    it("preserves a retired view's reply received before the first recovery baseline", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const retired = event("retired");
+      f.submit({ event: retired, changes: [] }, 2);
+      f.host.unmount(2);
+      f.transport.receive(frame(4n));
+      const replacement = f.transport.subscriptions().at(-1)!;
+      const reply = frame(5n, [committed("retired")]);
+      f.transport.receive(reply);
+      expect(f.deliveries.map(({ seq }) => seq)).toEqual([1n, 2n]);
+
+      f.transport.receive(first(replacement, 6n));
+      expect(f.deliveries.at(-1)).toEqual(reply);
+      expect(
+        f.host.accessForTestingOnly.pendingEventSpace(retired.clientEventId),
+      )
+        .toBeUndefined();
+      expect(f.transport.events()).toEqual([retired]);
     });
 
     it("starts a new recovery when another gap overtakes queued baselines", async () => {
@@ -759,7 +816,9 @@ describe("host", () => {
       f.open(2);
       f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
       const pending = event("pending");
+      const pendingAtGap = event("pending at gap");
       f.submit({ event: pending, changes: [] });
+      f.submit({ event: pendingAtGap, changes: [] });
       f.transport.receive(frame(4n));
       const [, , recoverA, recoverB] = f.transport.subscriptions();
       const inFlight = Promise.withResolvers<Bytes>();
@@ -775,7 +834,7 @@ describe("host", () => {
         positions: { space: 22n },
       });
       f.transport.receive(frame(7n, [committed("pending")]));
-      f.transport.receive(frame(9n));
+      f.transport.receive(frame(9n, [committed("pending at gap")]));
 
       const resubscribed = Promise.withResolvers<void>();
       const send = f.transport.send.bind(f.transport);
@@ -792,9 +851,13 @@ describe("host", () => {
       expect(f.deliveries.map((message) => message.seq)).toEqual([1n, 2n, 5n]);
 
       f.transport.receive(first(retryB!, 10n));
-      expect(f.transport.events()).toEqual([pending]);
+      expect(f.transport.events()).toEqual([pending, pendingAtGap]);
       f.transport.receive(first(retryA!, 11n));
-      expect(f.transport.events()).toEqual([pending, pending]);
+      expect(f.transport.events()).toEqual([pending, pendingAtGap]);
+      expect(f.deliveries.slice(-2)).toEqual([
+        frame(7n, [committed("pending")]),
+        frame(9n, [committed("pending at gap")]),
+      ]);
       await f.host.close();
     });
 
@@ -1158,6 +1221,61 @@ describe("host", () => {
   });
 
   describe("cleanup", () => {
+    it("keeps an unmounted view's event until outstanding attempts are answered", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const earlier = event("earlier");
+      const overlapping = event("overlapping");
+      f.submit({ event: earlier, changes: [] });
+      f.submit({ event: overlapping, changes: [] }, 2);
+      for (const seq of [3n, 4n]) {
+        f.transport.receive(frame(seq, [
+          {
+            kind: "busy",
+            clientEventId: earlier.clientEventId,
+            retryAfterMs: 5,
+          },
+        ]));
+        f.scheduler.advance(5);
+      }
+      expect(f.transport.events()).toEqual([
+        earlier,
+        overlapping,
+        earlier,
+        overlapping,
+        earlier,
+        overlapping,
+      ]);
+
+      const busy = {
+        kind: "busy",
+        clientEventId: overlapping.clientEventId,
+        retryAfterMs: 10,
+      } as const;
+      f.transport.receive(frame(5n, [busy]));
+      f.host.unmount(2);
+      const { pendingEventSpace } = f.host.accessForTestingOnly;
+      expect(pendingEventSpace(overlapping.clientEventId)).toBe(
+        overlapping.space,
+      );
+
+      f.transport.receive(frame(6n, [busy]));
+      expect(pendingEventSpace(overlapping.clientEventId)).toBe(
+        overlapping.space,
+      );
+      f.transport.receive(frame(7n, [
+        { kind: "plan-changed", clientEventId: overlapping.clientEventId },
+      ]));
+      expect(pendingEventSpace(overlapping.clientEventId)).toBeUndefined();
+      expect(f.transport.subscriptions().map(({ subId }) => subId)).toEqual([
+        1,
+        2,
+        1,
+      ]);
+    });
+
     it("cancels an unmounted view's busy retry and keeps the other view's deadline", () => {
       const f = fixture();
       f.show();
