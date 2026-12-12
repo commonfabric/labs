@@ -46,6 +46,7 @@ use tower_http::services::ServeFile;
 use crate::{
     HostResult,
     auth::{Auth, Challenge, PROTOCOL, hex},
+    compile::{CompileConfig, CompileError, CompilePool},
     config::MultiConfig,
     directory::SpaceId,
     protocol::{ClientMessage, MAX_FRAME_BYTES},
@@ -305,6 +306,9 @@ enum Routes {
 struct HttpState {
     // Bound the number of transport lookups queued on the reader pool.
     lookups: Arc<Semaphore>,
+    compiler: Arc<CompilePool>,
+    compile_slots: Arc<Semaphore>,
+    compile_frame: usize,
     routes: Routes,
     address: SocketAddr,
     static_dir: PathBuf,
@@ -319,6 +323,17 @@ pub async fn serve(
     listener: TcpListener,
     config: HttpConfig,
     space: Space,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    serve_with_compiler(listener, config, space, CompileConfig::default(), shutdown).await
+}
+
+/// Serves sessions with one compilation budget across all connections.
+pub async fn serve_with_compiler(
+    listener: TcpListener,
+    config: HttpConfig,
+    space: Space,
+    compile: CompileConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> HostResult<()> {
     let address = listener.local_addr()?;
@@ -351,6 +366,7 @@ pub async fn serve(
         config.auth,
         routes,
         Some(space),
+        compile,
         shutdown,
     )
     .await
@@ -362,6 +378,26 @@ pub async fn serve_multi(
     static_dir: PathBuf,
     auth: Auth,
     config: MultiConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    serve_multi_with_compiler(
+        listener,
+        static_dir,
+        auth,
+        config,
+        CompileConfig::default(),
+        shutdown,
+    )
+    .await
+}
+
+/// Serves sessions with one compilation budget across all connections.
+pub async fn serve_multi_with_compiler(
+    listener: TcpListener,
+    static_dir: PathBuf,
+    auth: Auth,
+    config: MultiConfig,
+    compile: CompileConfig,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> HostResult<()> {
     if auth.development_enabled() && !listener.local_addr()?.ip().is_loopback() {
@@ -376,7 +412,7 @@ pub async fn serve_multi(
         pool: Arc::new(pool),
         plans,
     };
-    listen(listener, static_dir, auth, routes, None, shutdown).await
+    listen(listener, static_dir, auth, routes, None, compile, shutdown).await
 }
 
 async fn listen(
@@ -385,8 +421,23 @@ async fn listen(
     auth: Auth,
     routes: Routes,
     space: Option<Space>,
+    compile: CompileConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> HostResult<()> {
+    let compile_frame = compile.max_frame_bytes;
+    let slots = compile
+        .workers
+        .saturating_add(compile.queue_capacity)
+        .min(Semaphore::MAX_PERMITS);
+    let compiler = match CompilePool::new(compile, auth.principals()) {
+        Ok(pool) => Arc::new(pool),
+        Err(error) => {
+            if let Some(space) = space {
+                space.shutdown().await?;
+            }
+            return Err(error);
+        }
+    };
     let connections = TaskTracker::new();
     let stopping = CancellationToken::new();
     let scoped = Router::new()
@@ -398,6 +449,9 @@ async fn listen(
         Routes::Multi { .. } => Router::new().nest("/spaces/{space}", scoped),
     };
     let state = Arc::new(HttpState {
+        compiler,
+        compile_frame,
+        compile_slots: Arc::new(Semaphore::new(slots)),
         lookups: Arc::new(Semaphore::new(8)),
         routes,
         address: listener.local_addr()?,
@@ -407,6 +461,7 @@ async fn listen(
         stopping: stopping.clone(),
     });
     let router = router
+        .route("/api/compile", get(compile_socket))
         .route("/auth/dev/{principal}", post(development))
         .route(
             "/dev/sign",
@@ -659,20 +714,17 @@ fn local_origin(state: &HttpState, peer: SocketAddr, headers: &HeaderMap) -> boo
         || configured.is_some_and(|authority| local || host == authority.as_str())
 }
 
-async fn websocket(
-    State(state): State<Arc<HttpState>>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    headers: HeaderMap,
-    path: Route,
-    upgrade: WebSocketUpgrade,
-) -> Response {
-    if state.auth.development_enabled() && !local_origin(&state, peer, &headers) {
-        return if state.auth.dev_origins.is_empty() {
+fn check_socket(
+    state: &HttpState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    if state.auth.development_enabled() && !local_origin(state, peer, headers) {
+        return Err(if state.auth.dev_origins.is_empty() {
             StatusCode::UNAUTHORIZED
         } else {
             StatusCode::FORBIDDEN
-        }
-        .into_response();
+        });
     }
     let has_protocol = headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)
@@ -681,7 +733,83 @@ async fn websocket(
         .flat_map(|header| header.split(','))
         .any(|protocol| protocol.trim() == PROTOCOL);
     if !has_protocol {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+/// One signed challenge and one binary compiler request per socket. This
+/// route has no space lookup, so even a parked space stays parked.
+async fn compile_socket(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if let Err(status) = check_socket(&state, peer, &headers) {
+        return status.into_response();
+    }
+    let Ok(slot) = state.compile_slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+        )
+            .into_response();
+    };
+    let tracked = state.connections.token();
+    let limit = state.compile_frame.max(1024);
+    upgrade
+        .protocols([PROTOCOL])
+        .max_message_size(limit)
+        .max_frame_size(limit)
+        .on_upgrade(move |socket| async move {
+            let _tracked = tracked;
+            tokio::select! {
+                _ = state.stopping.cancelled() => {},
+                _ = compile_once(&state, socket, slot) => {},
+            }
+        })
+}
+
+async fn compile_once(
+    state: &HttpState,
+    mut socket: WebSocket,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) {
+    let Some(principal) = authenticate(&state.auth, &mut socket).await else {
+        return;
+    };
+    let Ok(Some(Ok(Message::Binary(frame)))) = timeout(WRITE_DEADLINE, socket.recv()).await else {
+        return;
+    };
+    // Keep the permit through decode even if the transport shuts down.
+    let compiler = state.compiler.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        let reply = compiler.submit(principal, &frame);
+        (slot, reply)
+    })
+    .await;
+    let Ok((_slot, reply)) = pending else { return };
+    let result = match reply {
+        Ok(rx) => rx.await.unwrap_or(Err(CompileError::CompilerFailed)),
+        Err(error) => Err(error),
+    };
+    let message = match result {
+        Ok(bytes) => Message::Binary(bytes.into()),
+        Err(error) => Message::Text(serde_json::to_string(&error).expect("compile error").into()),
+    };
+    let _ = timeout(WRITE_DEADLINE, socket.send(message)).await;
+}
+
+async fn websocket(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    path: Route,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if let Err(status) = check_socket(&state, peer, &headers) {
+        return status.into_response();
     }
     let target = match state.target(&path) {
         Ok(id) => id,

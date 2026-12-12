@@ -4,6 +4,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[path = "support/compiler.rs"]
+mod compiler;
+
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     num::NonZeroU64,
@@ -25,6 +28,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_server::{
     HostResult,
+    compile::{CompileConfig, CompileError, CompilePool},
     directory::{SpaceDirectory, SpaceId},
     queue::{EventInput, Limits},
     runtime::{Core, Event, Receipt, Reply, SpaceRuntime},
@@ -745,14 +749,23 @@ fn bounded_workers_and_faults_leave_all_neighbors_serving() {
 /// Rotates submission order so each space sees all positions in the burst.
 /// Completion is timestamped at durable submission, before replies are collected.
 fn rounds(runtime: &SpaceRuntime<Fixture>, samples: &mut [Vec<Duration>], count: usize) {
+    measure(runtime, samples, count, 1);
+}
+
+fn measure(
+    runtime: &SpaceRuntime<Fixture>,
+    samples: &mut [Vec<Duration>],
+    count: usize,
+    first: usize,
+) {
     for _ in 0..count {
         let offset = samples[0].len();
-        let requests: Vec<_> = (0..92)
+        let requests: Vec<_> = (0..samples.len())
             .map(|i| {
-                let n = (i + offset) % 92;
+                let n = (i + offset) % samples.len();
                 let input = event(NORMAL, 1);
                 let start = Instant::now();
-                (n, start, runtime.submit(id(n + 1), input).unwrap())
+                (n, start, runtime.submit(id(n + first), input).unwrap())
             })
             .collect();
         for (n, start, reply) in requests {
@@ -1019,4 +1032,96 @@ fn failed_directory_writes_cannot_publish_a_wake_or_lose_the_open_mark() {
     let runtime = start(directory(dir.path(), 1), Fixture::default(), 1);
     assert_eq!(read()["open_mark"], false);
     assert_eq!(batch(&runtime, 0), 0);
+}
+
+/// Replenishes the queue after every completion. Each source fills the
+/// configured module and bundle ceilings and exercises the real child.
+fn compile_load(input: &[u8], measure: impl FnOnce()) {
+    let principal = PrincipalId(id(1));
+    let config = CompileConfig {
+        executable: Some(compiler::binary()),
+        per_minute: 100_000,
+        queue_capacity: 4,
+        queued_per_principal: 4,
+        ..Default::default()
+    };
+    let pool = CompilePool::new(config, [principal]).unwrap();
+    let (ready, started) = mpsc::channel();
+    let (running, stop) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        let producer = scope.spawn(move || {
+            let mut pending = VecDeque::new();
+            let mut completed = 0;
+            while matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                match pool.submit(principal, input) {
+                    Ok(rx) => pending.push_back(rx),
+                    Err(CompileError::Busy { .. }) => {
+                        if completed == 1 {
+                            ready.send(()).unwrap();
+                        }
+                        let output = pending
+                            .pop_front()
+                            .unwrap()
+                            .blocking_recv()
+                            .unwrap()
+                            .unwrap();
+                        assert!(matches!(
+                            commonfabric_core_compiler::CompileResponse::decode(&output).unwrap(),
+                            commonfabric_core_compiler::CompileResponse::Analyzed { .. }
+                        ));
+                        completed += 1;
+                    }
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+            completed
+        });
+        started.recv_timeout(Duration::from_secs(30)).unwrap();
+        measure();
+        drop(running);
+        assert!(producer.join().unwrap() >= 2);
+    });
+}
+
+#[test]
+fn t_server_16_full_compile_queue_keeps_93_spaces_readable_and_committing() {
+    let dir = TempDir::new().unwrap();
+    let runtime = start(directory(dir.path(), 93), Fixture::default(), WORKERS);
+    let mut request = compiler::request(&" ".repeat(64 << 10));
+    for n in 1..16 {
+        request
+            .modules
+            .insert(format!("m{n}.ts"), " ".repeat(64 << 10));
+    }
+    let input = request.encode().unwrap();
+    let mut idle = vec![vec![]; 93];
+    let mut loaded = idle.clone();
+    let (blocks, size) = if cfg!(debug_assertions) {
+        (2, 10)
+    } else {
+        (10, 30)
+    };
+    measure(&runtime, &mut idle, 1, 0);
+    idle.iter_mut().for_each(Vec::clear);
+    for block in 0..blocks {
+        measure(&runtime, &mut idle, size, 0);
+        compile_load(&input, || {
+            measure(&runtime, &mut loaded, size, 0);
+            for n in 0..93 {
+                assert_eq!(batch(&runtime, n), (1 + (block + 1) * size * 2) as u64);
+            }
+        });
+    }
+    let worst = idle
+        .iter()
+        .zip(&loaded)
+        .map(|(before, after)| ms(percentile(after, 95)) / ms(percentile(before, 95)))
+        .fold(0.0, f64::max);
+    println!(
+        "T-SERVER-16 worst per-space p95 ratio {worst:.3}x over {} events per arm per space",
+        blocks * size
+    );
+    if !cfg!(debug_assertions) {
+        assert!(worst <= 2.0, "per-space p95 ratio {worst}");
+    }
 }

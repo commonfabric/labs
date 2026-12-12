@@ -11,6 +11,7 @@ mod seed;
 mod tests;
 use demand::Demand;
 mod install;
+pub use install::{PatternSpace, UpgradeAuthority, authorize_pattern_upgrade};
 mod projection;
 mod provider;
 mod text;

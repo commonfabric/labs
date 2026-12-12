@@ -12,6 +12,7 @@ path = "src/main.rs"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "ws"] }
 commonfabric-core-exec = { path = "../exec" }
 commonfabric-core-abi = { path = "../abi" }
+commonfabric-core-compiler = { path = "../compiler" }
 commonfabric-core-kernel = { path = "../kernel" }
 bs58 = "0.5"
 commonfabric-core-ir = { path = "../ir" }
