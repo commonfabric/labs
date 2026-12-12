@@ -384,6 +384,14 @@ fn visible(plan: &ExecutablePlan, r: RelationId, row: &image::Row, p: PrincipalI
     }
 }
 
+/// Builds a portable row for the browser's unindexed image.
+fn confirmed_row(relation: RelationId, mut row: image::Row) -> ConfirmedRow {
+    // CRAB omits the server's per-index classes. The first paint must use
+    // the same row layout the browser reconstructs from the wire.
+    row.visibility.clear();
+    ConfirmedRow { relation, row }
+}
+
 fn table(
     labels: &LabelStore,
     policy: &BrowserPolicy,
@@ -1020,13 +1028,11 @@ impl BrowserBindings {
                     let current = source
                         .slot(&id)
                         .and_then(|slot| source.row(slot))
-                        .filter(|row| visible(plan, k.relation, row, peer.actor.principal));
+                        .filter(|row| visible(plan, k.relation, row, peer.actor.principal))
+                        .map(|row| confirmed_row(k.relation, row));
                     match (current, peer.recipient.confirmed(sub, &id)) {
-                        (Some(row), prior) if prior.is_none_or(|old| old.row != row) => {
-                            edits.push(client::RowEdit::Put(Box::new(ConfirmedRow {
-                                relation: k.relation,
-                                row,
-                            })));
+                        (Some(row), prior) if prior.is_none_or(|old| old.row != row.row) => {
+                            edits.push(client::RowEdit::Put(Box::new(row)));
                         }
                         (None, Some(_)) => edits.push(client::RowEdit::Remove {
                             relation: k.relation,

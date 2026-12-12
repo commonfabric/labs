@@ -217,6 +217,36 @@ mod native {
     async fn shutdown() {
         let _ = signal::ctrl_c().await;
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Mode;
+
+        #[test]
+        fn single_mode_decodes_numeric_bootstrap_member_and_field_keys() {
+            let config = serde_json::json!({
+                "database": "space.sqlite",
+                "space": "01".repeat(32),
+                "bootstrap": {
+                    "members": {"4294967295": {"collection": vec![7; 32], "order": 3}},
+                    "rows": [{"relation": 5, "fields": {"17": "title", "2147483648": 42}}]
+                }
+            });
+            let Mode::Single(single) = serde_json::from_str::<Mode>(&config.to_string()).unwrap()
+            else {
+                panic!("expected single-space configuration");
+            };
+            let bootstrap = single.bootstrap;
+            assert_eq!(
+                bootstrap.members.into_keys().collect::<Vec<_>>(),
+                [u32::MAX]
+            );
+            assert_eq!(
+                bootstrap.rows[0].fields.keys().copied().collect::<Vec<_>>(),
+                [17u32, 2_147_483_648]
+            );
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

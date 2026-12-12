@@ -13,11 +13,11 @@ mod fixture;
 #[path = "support/socket.rs"]
 mod socket;
 
-use std::{fs, path::Path, sync::Arc};
+use std::{fs, path::Path, sync::Arc, time::UNIX_EPOCH};
 
 use commonfabric_core_abi::source::{self as crab, SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_compiler::{
-    Analysis, CompileRequest, Diagnostic, LockMode, PlanLock, SourceBundle,
+    Analysis, CompileRequest, CompiledPlan, Diagnostic, LockMode, PlanLock, SourceBundle,
     emit::{Artifact, emit},
 };
 use commonfabric_core_ir::plan::*;
@@ -28,7 +28,7 @@ use commonfabric_core_server::{
     http::{PlanAssets, serve_multi},
     protocol::*,
     queue::{Space, SpaceConfig, SpaceCore},
-    source::{PatternService, PlanEmitter, SaveError},
+    source::{NativeEmitter, PatternService, PlanEmitter, SaveError},
 };
 use commonfabric_core_store::{
     binding::{SourceBundleRecord, Store},
@@ -285,15 +285,18 @@ fn principal(n: u8) -> PrincipalId {
 }
 
 fn start(root: &Path) -> Space {
-    let assets = Arc::new(PlanAssets::default());
+    start_with_assets(root, 7, PlanAssets::default())
+}
+
+fn start_with_assets(root: &Path, space: u8, assets: PlanAssets) -> Space {
     Space::start(
         SpaceConfig {
-            id: vec![7; 32],
+            id: vec![space; 32],
             database: root.join("space.sqlite"),
             limits: Default::default(),
         },
         ExecSpaceCore::new(
-            assets,
+            Arc::new(assets),
             vec![principal(1), principal(2)],
             Bootstrap::default(),
         ),
@@ -312,8 +315,7 @@ fn request() -> CompileRequest {
     }
 }
 
-// The Rust compiler produces analysis. Supply the browser fixture as the
-// lowering stage and use the compiler crate's real emission and verifier.
+// Supply a versioned fixture for source-only modules to exercise succession.
 struct FixtureEmitter(u8);
 
 impl PlanEmitter for FixtureEmitter {
@@ -330,6 +332,7 @@ impl PlanEmitter for FixtureEmitter {
         request: &CompileRequest,
         lineage: &str,
         analysis: &Analysis,
+        _: Option<Box<CompiledPlan>>,
     ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>> {
         assert_eq!(std::thread::current().name(), Some("row-compile"));
         assert!(analysis.contains_key(&request.entry));
@@ -460,6 +463,13 @@ async fn no_source_diagnostics_and_invalid_executable_leave_the_store_unchanged(
     assert!(matches!(
         service.recompile_plan(principal(1), hash).await,
         Err(SaveError::NoSource)
+    ));
+    let native = PatternService::new(&space, principal(1), &pool, Arc::new(NativeEmitter)).unwrap();
+    let module = compiler::request("export const x = 1;").encode().unwrap();
+    assert!(matches!(
+        native.save(principal(1), &module).await,
+        Err(SaveError::Diagnostics(errors)) if errors.len() == 1
+            && errors[0].file == "main.ts" && errors[0].rule == "PLAN-19"
     ));
     let bad = compiler::request("const =").encode().unwrap();
     assert!(
@@ -622,10 +632,11 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
             request: &CompileRequest,
             lineage: &str,
             analysis: &Analysis,
+            executable: Option<Box<CompiledPlan>>,
         ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>> {
             self.ready.lock().unwrap().take().unwrap().send(()).unwrap();
             self.resume.lock().unwrap().recv().unwrap();
-            FixtureEmitter(2).emit(request, lineage, analysis)
+            FixtureEmitter(2).emit(request, lineage, analysis, executable)
         }
     }
 
@@ -675,56 +686,13 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
     assert_eq!(stored.bundle_hash, update.bundle_hash().unwrap());
 }
 
-/// Exercises the native Rust lowerer on a closed, single-module fixture. No
-/// executable is supplied by the caller of the save service.
-struct ReferenceCompiler;
-
-impl PlanEmitter for ReferenceCompiler {
-    fn version(&self) -> &str {
-        "commonfabric-core-compiler"
-    }
-
-    fn emit(
-        &self,
-        request: &CompileRequest,
-        lineage: &str,
-        _: &Analysis,
-    ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>> {
-        assert_eq!(std::thread::current().name(), Some("row-compile"));
-        match commonfabric_core_compiler::compile_in_process(request) {
-            commonfabric_core_compiler::CompileResponse::Rejected(errors) => Err(errors),
-            commonfabric_core_compiler::CompileResponse::Analyzed {
-                lineage: compiled_lineage,
-                executable: Some(compiled),
-                ..
-            } => {
-                assert_eq!(compiled_lineage, lineage);
-                let hash =
-                    executable_hash(&decode_executable(&compiled.plan_bytes).unwrap()).unwrap();
-                assert_eq!(hash.0, compiled.plan_hash);
-                assert_eq!(compiled.updated_lock.lineage, lineage);
-                Ok((
-                    Artifact {
-                        bytes: compiled.plan_bytes,
-                        hash,
-                    },
-                    compiled.updated_lock,
-                ))
-            }
-            commonfabric_core_compiler::CompileResponse::Analyzed {
-                executable: None, ..
-            } => panic!("expected native Rust compiler to emit executable"),
-        }
-    }
-}
-
 #[tokio::test]
 async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool(CompileMode::Isolated);
     let space = start(dir.path());
     let owner = principal(1);
-    let service = PatternService::new(&space, owner, &pool, Arc::new(ReferenceCompiler)).unwrap();
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
     let text = r#"import {pattern, UI} from "@commonfabric/pattern-language";
 export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}));"#;
     let request = CompileRequest {
@@ -765,6 +733,20 @@ async fn exchange(socket: &mut Socket, request: SourceMessage) -> SourceMessage 
         panic!("Expected a CRAB source reply");
     };
     SourceMessage::decode(&bytes).unwrap()
+}
+
+// The policy clock can advance between the two subscriptions or window replies.
+// Only normalize the one timestamp observed during this exchange.
+fn normalize_policy_time(ids: &mut [u8], start: u64) {
+    let end = UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let mut times = ids.windows(8).enumerate().filter_map(|(i, bytes)| {
+        (start..=end)
+            .contains(&u64::from_le_bytes(bytes.try_into().unwrap()))
+            .then_some(i)
+    });
+    let offset = times.next().unwrap();
+    assert_eq!(times.next(), None);
+    ids[offset..offset + 8].fill(0);
 }
 
 #[tokio::test]
@@ -832,24 +814,32 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
             plan_hash: hash.0,
             result,
         };
+        let start = UNIX_EPOCH.elapsed().unwrap().as_secs();
         let (mut viewer, first) = connect(addr, 1, hash, 1, true).await;
         let (mut plain, baseline) = connect(addr, 2, hash, 1, true).await;
         assert_eq!(first.seq, 1);
-        // The first dictionary begins with the fresh session ID. Each
-        // subscription also names its own space. Compare every other byte.
+        // Compare every byte except the session ID, space ID and policy time.
         let normalize = |mut first: FirstMessage, space: u8| {
             let ids = &mut first.dictionaries.identifiers;
             assert_eq!(ids[..4], 32u32.to_le_bytes());
             ids[4..36].fill(0);
             let offset = ids.windows(32).position(|w| w == [space; 32]).unwrap();
             ids[offset..offset + 32].fill(0);
+            normalize_policy_time(ids, start);
             ServerMessage::First(first).encode().unwrap()
         };
         let first = normalize(first, 1);
         let baseline = normalize(baseline, 2);
         assert_eq!(first, baseline);
-        let frame = window(&mut viewer).await.encode().unwrap();
-        assert_eq!(frame, window(&mut plain).await.encode().unwrap());
+        let normalize_frame = |mut message: ServerMessage| {
+            let ServerMessage::Frame(frame) = &mut message else {
+                panic!("expected window frame");
+            };
+            normalize_policy_time(&mut frame.dictionaries.identifiers, start);
+            message.encode().unwrap()
+        };
+        let frame = normalize_frame(window(&mut viewer).await);
+        assert_eq!(frame, normalize_frame(window(&mut plain).await));
         for bytes in [&first, &frame] {
             assert!(
                 !bytes
@@ -957,6 +947,7 @@ async fn websocket_save(executable: Option<std::path::PathBuf>) {
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();
     let compile = CompileConfig {
+        mode: CompileMode::Isolated,
         executable,
         per_minute: 4,
         ..Default::default()
@@ -1006,14 +997,17 @@ export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}))
     let SourceMessage::SavePatternResult {
         seq: 3,
         request_id: 23,
-        result: SaveResult::Mismatch {
-            plan_hash: declined,
-            ..
-        },
+        result:
+            SaveResult::Mismatch {
+                plan_hash: declined,
+                compiler_version,
+                ..
+            },
     } = mismatch
     else {
         panic!("{mismatch:?}")
     };
+    assert_eq!(compiler_version, "commonfabric-core-compiler");
     let request = save(24, text, None);
     owner
         .send(Message::Binary(request.encode().unwrap().into()))
@@ -1052,12 +1046,138 @@ export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}))
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
-    let store = Store::open(path).unwrap();
+    let store = Store::open(&path).unwrap();
     assert!(store.source_bundle(PlanHash(declined)).unwrap().is_none());
     let saved = store.source_bundle(PlanHash(plan_hash)).unwrap().unwrap();
     let decoded = SourceBundle::decode(&saved.bytes, saved.bundle_hash).unwrap();
     assert_eq!(decoded.modules["main.tsx"], text);
-    assert_eq!(decoded.lock.unwrap().to_json().unwrap().as_bytes(), lock);
+    let saved_lock = decoded.lock.unwrap();
+    assert_eq!(saved_lock.to_json().unwrap().as_bytes(), lock);
+    assert_eq!(saved.compiler_version, "commonfabric-core-compiler");
+    let plan = store
+        .retained_plans()
+        .unwrap()
+        .into_iter()
+        .find(|p| executable_hash(p).unwrap().0 == plan_hash)
+        .unwrap();
+    store.park().unwrap();
+
+    let assets = PlanAssets::load(&[root.join(format!("{}.plan", hex(&hash.0)))]).unwrap();
+    let worker = start_with_assets(&root, 1, assets);
+    let pool = pool(CompileMode::Isolated);
+    let service =
+        PatternService::new(&worker, principal(1), &pool, Arc::new(NativeEmitter)).unwrap();
+    let again = service
+        .recompile_plan(principal(1), PlanHash(plan_hash))
+        .await
+        .unwrap();
+    assert_eq!(again.recompiled_from, Some(PlanHash(plan_hash)));
+    assert_eq!(again.source.plan_hash.0, plan_hash);
+    assert_eq!(again.source.bundle_hash, saved.bundle_hash);
+    assert_eq!(again.lock, saved_lock);
+    worker.shutdown().await.unwrap();
+
+    let expected = SourceResult::Found {
+        bundle_hash: saved.bundle_hash,
+        bundle: crab::SourceBundle {
+            entry: decoded.entry,
+            modules: decoded.modules,
+            lock: Some(lock),
+        },
+        compiler_version: saved.compiler_version,
+        declaration: Some(crab::Declaration {
+            module: saved.entry,
+            export: saved.export,
+        }),
+        debug: None,
+    };
+    fetch_reopened(&root, hash, &plan, expected).await;
+}
+
+async fn fetch_reopened(
+    root: &Path,
+    original: PlanHash,
+    plan: &ExecutablePlan,
+    expected: SourceResult,
+) {
+    // LABEL-96 requires a live subscription. Register the saved plan as
+    // the root on reopen and keep the original instance as a library.
+    let plan_hash = executable_hash(plan).unwrap().0;
+    fs::write(
+        root.join(format!("{}.plan", hex(&plan_hash))),
+        encode_executable(plan).unwrap(),
+    )
+    .unwrap();
+    let (&relation, row) = plan.relations.first_key_value().unwrap();
+    let (&field, _) = row.fields.first_key_value().unwrap();
+    let (&input, _) = plan
+        .inputs
+        .iter()
+        .find(|(_, def)| matches!(def.kind, InputKind::Value))
+        .unwrap();
+    let space = |id, database: &str| {
+        json!({
+            "space_id": hex(&[id; 32]),
+            "sqlite_path": root.join(database),
+            "plan_hash": hex(&plan_hash),
+            "libraries": [hex(&original.0)]
+        })
+    };
+    let config = serde_json::from_value(json!({
+        "spaces": [space(1, "space.sqlite"), space(2, "plain.sqlite")],
+        "plans_dir": root, "workers": 1, "readers": 1, "idle_ms": 0,
+        "bootstrap": {
+            "inputs": [[input.0, relation.0, field.0]],
+            "rows": [{"relation": relation.0, "fields": {(field.0.to_string()): "Title"}}]
+        }
+    }))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel();
+    let task = tokio::spawn(serve_multi(
+        listener,
+        root.join("public"),
+        auth(),
+        config,
+        async {
+            let _ = done.await;
+        },
+    ));
+    let (&view, _) = plan.views.first_key_value().unwrap();
+    let subscribe = |space| connect_view(addr, space, PlanHash(plan_hash), 1, true, view.0);
+    let (mut viewer, first) = subscribe(1).await;
+    let (mut plain, baseline) = subscribe(2).await;
+    let size = |first| ServerMessage::First(first).encode().unwrap().len();
+    assert_eq!(first.dictionaries.plans, baseline.dictionaries.plans);
+    let sizes = [size(first), size(baseline)];
+    assert_eq!(sizes[0], sizes[1]);
+    println!(
+        "Native plan first delivery with/without source: {}/{} bytes",
+        sizes[0], sizes[1]
+    );
+
+    for (space, socket, result) in [
+        (1, &mut viewer, expected),
+        (2, &mut plain, SourceResult::NoSource),
+    ] {
+        let fetch = SourceMessage::FetchSource {
+            request_id: 27,
+            space: vec![space; 32],
+            plan_hash,
+        };
+        assert_eq!(
+            exchange(socket, fetch).await,
+            SourceMessage::SourceReply {
+                seq: 2,
+                request_id: 27,
+                plan_hash,
+                result,
+            }
+        );
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

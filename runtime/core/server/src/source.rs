@@ -5,12 +5,12 @@ mod lower;
 pub mod succession;
 pub(crate) mod wire;
 
-pub(crate) use lower::Lowerer;
+pub use lower::NativeEmitter;
 use std::sync::Arc;
 
 use commonfabric_core_compiler::{
-    Analysis, CompileRequest, CompileResponse, Diagnostic, LockMode, PlanLock, SourceBundle,
-    emit::Artifact, lock::Namespace,
+    Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
+    SourceBundle, emit::Artifact, lock::Namespace,
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable, executable_hash};
 use commonfabric_core_store::{
@@ -27,15 +27,15 @@ use crate::{
     session::Session,
 };
 
-/// The trusted lowering stage of the server compiler. The compiler crate's
-/// analysis response has no executable. Only the host supplies this adapter.
+/// Selects the executable and lock to verify from a compile worker's result.
 pub trait PlanEmitter: Send + Sync + 'static {
-    /// Emits the analyzed entry and its complete output lock on a compile worker.
+    /// Receives no executable for a source-only module.
     fn emit(
         &self,
         request: &CompileRequest,
         lineage: &str,
         analysis: &Analysis,
+        executable: Option<Box<CompiledPlan>>,
     ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>>;
 
     /// Identifies the compiler build recorded alongside its output.
@@ -305,18 +305,9 @@ impl Offer {
         if request.bundle_hash().ok() != Some(bundle_hash) {
             return Err(SaveError::InvalidOutput);
         }
-        let (artifact, lock) = match (executable, emitter.version()) {
-            (Some(compiled), "pattern-compiler") => (
-                Artifact {
-                    bytes: compiled.plan_bytes,
-                    hash: PlanHash(compiled.plan_hash),
-                },
-                compiled.updated_lock,
-            ),
-            _ => emitter
-                .emit(&request, &lineage, &analysis)
-                .map_err(SaveError::Diagnostics)?,
-        };
+        let (artifact, lock) = emitter
+            .emit(&request, &lineage, &analysis, executable)
+            .map_err(SaveError::Diagnostics)?;
         let plan = decode_executable(&artifact.bytes).map_err(|_| SaveError::InvalidOutput)?;
         let verified = verify_plan(&plan).map_err(|_| SaveError::InvalidOutput)?;
         // A bundle has one lock lineage. Lowering derives a distinct
