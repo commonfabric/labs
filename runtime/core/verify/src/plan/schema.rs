@@ -6,8 +6,26 @@ use super::{reasons::*, *};
 
 pub(super) type Fields = PlanTable<FieldId, FieldType>;
 
+/// Retains the ABI limit signal even if schema construction fails.
+#[derive(Default)]
+pub(super) struct Budget {
+    exceeded: Cell<bool>,
+    used: Cell<usize>,
+}
+
+impl Budget {
+    /// Preserves a limit refusal when the section checks omit rule details.
+    pub fn rejection(&self, failure: impl Into<PlanRejection>) -> PlanRejection {
+        if self.exceeded.get() {
+            PlanRejection::SizeLimit
+        } else {
+            failure.into()
+        }
+    }
+}
+
 pub(super) struct Schema<'a> {
-    work_left: Cell<usize>,
+    budget: &'a Budget,
     pub callers: Vec<Vec<FunctionId>>,
     pub runtime_reads: Vec<Cell<bool>>,
     pub parameter_reads: Vec<Cell<u64>>,
@@ -23,7 +41,11 @@ pub(super) struct Schema<'a> {
 }
 
 impl<'a> Schema<'a> {
-    pub fn new(plan: &'a ExecutablePlan, imports: &[&'a InstalledPlan]) -> Check<Self> {
+    pub fn new(
+        plan: &'a ExecutablePlan,
+        imports: &[&'a InstalledPlan],
+        budget: &'a Budget,
+    ) -> Check<Self> {
         // Relation order says nothing about row type order. Build the index
         // in bulk, then check every declaration against its selected type.
         let nested_fields = plan.relations.values().flat_map(|relation| {
@@ -34,7 +56,7 @@ impl<'a> Schema<'a> {
             })
         });
         let mut schema = Self {
-            work_left: Cell::new(1_048_576),
+            budget,
             callers: vec![Vec::new(); plan.functions.len()],
             runtime_reads: vec![Cell::new(false); plan.functions.len()],
             parameter_reads: vec![Cell::new(0); plan.functions.len()],
@@ -194,8 +216,18 @@ impl<'a> Schema<'a> {
     /// Charges dereferenced entries before following a shared declaration.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn charge(&self, entries: usize) -> Check {
-        let remaining = self.work_left.get().checked_sub(entries).ok_or(SizeLimit)?;
-        self.work_left.set(remaining);
+        let used = self.budget.used.get();
+        self.limit(entries <= 1_048_576 - used)?;
+        self.budget.used.set(used + entries);
+        Ok(())
+    }
+
+    /// Records a resource refusal at the check that exhausted the budget.
+    pub fn limit(&self, within: bool) -> Check {
+        if !within {
+            self.budget.exceeded.set(true);
+            return Err(SizeLimit);
+        }
         Ok(())
     }
 
@@ -459,7 +491,7 @@ impl<'a> Schema<'a> {
                 NonCanonicalFloat,
             ),
             (TypeDef::String, Literal::String { value }) => {
-                require(value.to_utf16().len() <= crate::MAX_STRING_UNITS, SizeLimit)
+                self.limit(value.to_utf16().len() <= crate::MAX_STRING_UNITS)
             }
             (TypeDef::Bytes, Literal::Bytes { .. }) | (TypeDef::Opaque, Literal::Opaque { .. }) => {
                 Ok(())

@@ -8,6 +8,20 @@ impl<'a> Schema<'a> {
     }
 
     pub fn import_type(&self, local: TypeId, imported: &ExecutablePlan, remote: TypeId) -> Check {
+        require(
+            self.matches_import(local, imported, remote)?,
+            InvalidBinding,
+        )
+    }
+
+    /// Returns false for incompatible shapes so the caller can try the
+    /// next candidate. Invalid IDs and exhausted budgets stop the search.
+    pub fn matches_import(
+        &self,
+        local: TypeId,
+        imported: &ExecutablePlan,
+        remote: TypeId,
+    ) -> Check<bool> {
         let mut pairs = vec![(local, remote)];
         // Share the ordered type-pair cache representation with array reachability.
         let mut seen = TypePairs::new();
@@ -21,9 +35,11 @@ impl<'a> Schema<'a> {
                 .types
                 .get(remote.0 as usize)
                 .ok_or(UnknownType(remote))?;
-            require(shape(local, remote, &mut pairs), InvalidBinding)?;
+            if !shape(local, remote, &mut pairs) {
+                return Ok(false);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     pub fn instance_interface(&self, target: &SubPlanTarget, id: InterfaceId) -> Check {

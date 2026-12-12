@@ -35,7 +35,14 @@ pub fn to_decimal(value: f64, fuel: &mut Fuel) -> Result<Text, Fault> {
         coefficient /= 10;
         power += 1;
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let digits = coefficient.to_string();
+    #[cfg(target_arch = "wasm32")]
+    let digits = {
+        let mut digits = String::with_capacity(20);
+        append_digits(&mut digits, coefficient, 1);
+        digits
+    };
     let point = i32::try_from(digits.len()).expect("short decimal") + power;
     let mut result = String::new();
     if value.is_sign_negative() {
@@ -65,7 +72,7 @@ pub fn to_decimal(value: f64, fuel: &mut Fuel) -> Result<Text, Fault> {
         if point > 0 {
             result.push('+');
         }
-        result.push_str(&(point - 1).to_string());
+        result.push_str(&integer(i64::from(point - 1)));
     }
     Ok(Text::from(result.as_str()))
 }
@@ -318,6 +325,19 @@ impl Decimal {
         self.0.push(1);
     }
 
+    #[cfg(target_arch = "wasm32")]
+    fn format(&self) -> String {
+        let Some((&last, rest)) = self.0.split_last() else {
+            return String::from("0");
+        };
+        let mut result = integer(i64::from(last));
+        for &word in rest.iter().rev() {
+            append_digits(&mut result, u64::from(word), 9);
+        }
+        result
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn format(&self) -> String {
         use std::fmt::Write;
         let Some((last, rest)) = self.0.split_last() else {
@@ -329,4 +349,32 @@ impl Decimal {
         }
         result
     }
+}
+
+/// Formats decimal coefficients, exponents and signed integers.
+pub(super) fn integer(value: i64) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    return value.to_string();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut text = String::with_capacity(20);
+        if value < 0 {
+            text.push('-');
+        }
+        append_digits(&mut text, value.unsigned_abs(), 1);
+        text
+    }
+}
+
+/// Appends a decimal magnitude, padding interior base-billion words with zeros.
+#[cfg(target_arch = "wasm32")]
+fn append_digits(text: &mut String, mut value: u64, width: usize) {
+    let mut digits = [b'0'; 20];
+    let mut start = digits.len();
+    while value != 0 {
+        start -= 1;
+        digits[start] += (value % 10) as u8;
+        value /= 10;
+    }
+    text.push_str(std::str::from_utf8(&digits[start.min(20 - width)..]).expect("decimal digits"));
 }

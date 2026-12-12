@@ -114,7 +114,7 @@ fn read_flow_check(bytes: &[u8], limits: Option<FlowCheckLimits>) -> Result<Flow
         flow_limits: limits,
         ..Reader::new(bytes)
     };
-    let check = FlowCheck::read(&mut reader)?;
+    let check = reader.decode::<FlowCheck>()?;
     reader.finish()?;
     Ok(check)
 }
@@ -147,7 +147,7 @@ pub fn decode_executable(bytes: &[u8]) -> Result<ExecutablePlan> {
 pub fn decode_executable_located(bytes: &[u8]) -> std::result::Result<ExecutablePlan, DecodeError> {
     let mut reader = executable_reader(bytes)?;
     let mut decode = || {
-        let executable = ExecutablePlan::read(&mut reader)?;
+        let executable = reader.decode::<ExecutablePlan>()?;
         reader.finish()?;
         check_stored_types(&executable)?;
         Ok(executable)
@@ -169,15 +169,15 @@ pub fn decode_hashed_executable(
 /// Reads a complete plan and checks canonical syntax, stored types, and the debug hash.
 pub fn decode_plan(bytes: &[u8]) -> Result<Plan> {
     let mut reader = executable_reader(bytes).map_err(|error| error.rule)?;
-    let executable = ExecutablePlan::read(&mut reader)?;
+    let executable = reader.decode::<ExecutablePlan>()?;
     let executable_end = reader.position();
-    let debug = match reader.tag()? {
+    let debug = match reader.byte()? {
         0 => None,
         1 => {
             let start = reader.position();
-            let debug = DebugInfo::read(&mut reader)?;
+            let debug = reader.decode::<DebugInfo>()?;
             let end = reader.position();
-            let declared_hash = PlanHash::read(&mut reader)?;
+            let declared_hash = reader.decode::<PlanHash>()?;
             let expected_hash = debug_digest(digest(&bytes[..executable_end]), &bytes[start..end]);
             if declared_hash != expected_hash {
                 return Err(CodecError::InvalidDebugHash);
@@ -428,7 +428,8 @@ fn executable_reader(bytes: &[u8]) -> std::result::Result<Reader<'_>, DecodeErro
         offset: MAGIC.len(),
         ..Reader::new(bytes)
     };
-    u32::read(&mut reader)
+    reader
+        .decode::<u32>()
         .and_then(check_format)
         .map_err(|rule| DecodeError {
             rule,
@@ -554,9 +555,37 @@ pub(super) struct Reader<'a> {
     budget: Budget,
     flow_limits: Option<FlowCheckLimits>,
     expression: Option<ExpressionBudget>,
+    #[cfg(target_arch = "wasm32")]
+    error: Option<CodecError>,
 }
 
+// Keep the precise rule on the Wasm reader so each nested result only
+// needs to signal failure. Only `decode` consumes it, at the same cursor.
+#[cfg(target_arch = "wasm32")]
+pub(super) struct Failure(());
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type Failure = CodecError;
+pub(super) type Read<T> = std::result::Result<T, Failure>;
+
 impl<'a> Reader<'a> {
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn fail(&mut self, error: CodecError) -> Failure {
+        self.error = Some(error);
+        Failure(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn fail(&mut self, error: CodecError) -> Failure {
+        error
+    }
+
+    fn decode<T: Wire>(&mut self) -> Result<T> {
+        #[cfg(target_arch = "wasm32")]
+        return T::read(self).map_err(|Failure(())| self.error.take().expect("wire error"));
+        #[cfg(not(target_arch = "wasm32"))]
+        T::read(self)
+    }
+
     fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
@@ -564,12 +593,16 @@ impl<'a> Reader<'a> {
             budget: Budget::default(),
             flow_limits: None,
             expression: None,
+            #[cfg(target_arch = "wasm32")]
+            error: None,
         }
     }
 
-    fn bytes(&mut self, count: usize) -> Result<&'a [u8]> {
+    fn bytes(&mut self, count: usize) -> Read<&'a [u8]> {
         let tail = &self.bytes[self.offset..];
-        let bytes = tail.get(..count).ok_or(CodecError::UnexpectedEnd)?;
+        let bytes = tail
+            .get(..count)
+            .ok_or_else(|| self.fail(CodecError::UnexpectedEnd))?;
         self.offset += count;
         Ok(bytes)
     }
@@ -579,8 +612,16 @@ impl<'a> Reader<'a> {
         self.bytes.get(self.offset).copied()
     }
 
-    pub(super) fn tag(&mut self) -> Result<u8> {
-        Ok(self.bytes(1)?[0])
+    pub(super) fn tag(&mut self) -> Read<u8> {
+        self.byte().map_err(|e| self.fail(e))
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let Some(tag) = self.peek_tag() else {
+            return Err(CodecError::UnexpectedEnd);
+        };
+        self.offset += 1;
+        Ok(tag)
     }
 
     /// Reads only the prefix selected by the tag. Each nested operand
@@ -590,41 +631,56 @@ impl<'a> Reader<'a> {
         &mut self,
         mut values: [T; N],
         n: usize,
-    ) -> Result<[T; N]> {
+    ) -> Read<[T; N]> {
         for value in &mut values[..n] {
             *value = T::read(self)?;
         }
         Ok(values)
     }
 
-    fn unsigned(&mut self) -> Result<u64> {
-        integer::read_unsigned(|| self.tag(), CodecError::InvalidInteger)
+    fn unsigned(&mut self) -> Read<u64> {
+        integer::read_unsigned(|| self.byte(), CodecError::InvalidInteger).map_err(|e| self.fail(e))
     }
 
-    fn size(&mut self, max: usize) -> Result<usize> {
+    /// Returns a single Wasm register. The out-of-range sentinel leaves
+    /// all 32 bits available to IDs and preserves the original decode rule.
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn word(&mut self) -> u64 {
+        match self.unsigned() {
+            Ok(n) if n <= u64::from(u32::MAX) => n,
+            Ok(_) => {
+                self.fail(CodecError::InvalidInteger);
+                u64::MAX
+            }
+            Err(Failure(())) => u64::MAX,
+        }
+    }
+
+    fn size(&mut self, max: usize) -> Read<usize> {
         let value = self.unsigned()?;
         if value > max as u64 {
-            return Err(CodecError::LimitExceeded);
+            return Err(self.fail(CodecError::LimitExceeded));
         }
         Ok(value as usize)
     }
 
-    fn blob(&mut self) -> Result<&'a [u8]> {
+    fn blob(&mut self) -> Read<&'a [u8]> {
         let size = self.size(MAX_BYTES)?;
         self.bytes(size)
     }
 
-    fn count(&mut self) -> Result<usize> {
+    fn count(&mut self) -> Read<usize> {
         self.count_at_most(MAX_COUNT)
     }
 
-    fn count_at_most(&mut self, max: usize) -> Result<usize> {
+    fn count_at_most(&mut self, max: usize) -> Read<usize> {
         let count = self.size(max.min(MAX_COUNT))?;
-        self.budget.count(count)?;
+        self.budget.count(count).map_err(|e| self.fail(e))?;
         Ok(count)
     }
 
-    fn vec_entries<T: Wire>(&mut self, count: usize) -> Result<Vec<T>> {
+    fn vec_entries<T: Wire>(&mut self, count: usize) -> Read<Vec<T>> {
         let mut entries = Vec::new();
         for _ in 0..count {
             entries.push(T::read(self)?);
@@ -632,37 +688,37 @@ impl<'a> Reader<'a> {
         Ok(entries)
     }
 
-    fn map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Result<PlanMap<K, V>> {
+    fn map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Read<PlanMap<K, V>> {
         let count = self.count_at_most(max)?;
         let mut previous = None;
         let mut entries = Vec::new();
         for _ in 0..count {
             entries.push((self.key(&mut previous)?, V::read(self)?));
         }
-        PlanMap::from_unique(entries).ok_or(CodecError::UnorderedKey)
+        PlanMap::from_unique(entries).ok_or_else(|| self.fail(CodecError::UnorderedKey))
     }
 
-    fn tree_map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Result<BTreeMap<K, V>> {
+    fn tree_map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Read<BTreeMap<K, V>> {
         let count = self.count_at_most(max)?;
         let mut previous = None;
         let mut map = BTreeMap::new();
         for _ in 0..count {
             let key = self.key(&mut previous)?;
             if map.insert(key, V::read(self)?).is_some() {
-                return Err(CodecError::UnorderedKey);
+                return Err(self.fail(CodecError::UnorderedKey));
             }
         }
         Ok(map)
     }
 
-    pub(super) fn flow_policies(&mut self) -> Result<BTreeMap<PolicyId, PolicyDef>> {
+    pub(super) fn flow_policies(&mut self) -> Read<BTreeMap<PolicyId, PolicyDef>> {
         self.tree_map_at_most(
             self.flow_limits
                 .map_or(MAX_COUNT, |limits| limits.max_policies),
         )
     }
 
-    pub(super) fn flow_pairs(&mut self) -> Result<Vec<FlowPair>> {
+    pub(super) fn flow_pairs(&mut self) -> Read<Vec<FlowPair>> {
         let max = self
             .flow_limits
             .map_or(MAX_COUNT, |limits| limits.max_pairs);
@@ -671,12 +727,12 @@ impl<'a> Reader<'a> {
     }
 
     /// Starts a separate budget for each side of a flow pair.
-    pub(super) fn flow_expression(&mut self) -> Result<LabelExpr> {
+    pub(super) fn flow_expression(&mut self) -> Read<LabelExpr> {
         if let Some(limits) = self.flow_limits {
             let remaining = limits
                 .max_expression_terms
                 .checked_sub(1)
-                .ok_or(CodecError::LimitExceeded)?;
+                .ok_or_else(|| self.fail(CodecError::LimitExceeded))?;
             self.expression = Some(ExpressionBudget {
                 remaining,
                 depth_left: limits.max_expression_depth,
@@ -688,7 +744,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Reserves a join's immediate children before decoding any of them.
-    pub(super) fn label_terms(&mut self) -> Result<Vec<LabelExpr>> {
+    pub(super) fn label_terms(&mut self) -> Read<Vec<LabelExpr>> {
         let Some(budget) = self.expression else {
             return Vec::read(self);
         };
@@ -713,14 +769,14 @@ impl<'a> Reader<'a> {
         terms
     }
 
-    pub(super) fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        self.budget.enter()?;
+    pub(super) fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Read<T>) -> Read<T> {
+        self.budget.enter().map_err(|e| self.fail(e))?;
         let result = read(self);
         self.budget.depth -= 1;
         result
     }
 
-    fn key<K: Wire>(&mut self, previous: &mut Option<&'a [u8]>) -> Result<K> {
+    fn key<K: Wire>(&mut self, previous: &mut Option<&'a [u8]>) -> Read<K> {
         let start = self.position();
         let key = K::read(self)?;
         self.check_key(previous, start)?;
@@ -729,10 +785,10 @@ impl<'a> Reader<'a> {
 
     /// Compares the original byte ranges in one place for every key type.
     #[inline(never)]
-    fn check_key(&self, previous: &mut Option<&'a [u8]>, start: usize) -> Result<()> {
+    fn check_key(&mut self, previous: &mut Option<&'a [u8]>, start: usize) -> Read<()> {
         let key = &self.bytes[start..self.position()];
         if previous.replace(key).is_some_and(|prior| prior >= key) {
-            return Err(CodecError::UnorderedKey);
+            return Err(self.fail(CodecError::UnorderedKey));
         }
         Ok(())
     }
@@ -752,7 +808,7 @@ impl<'a> Reader<'a> {
 
 pub(super) trait Wire: Sized {
     fn write(&self, writer: &mut Writer) -> Result<()>;
-    fn read(reader: &mut Reader<'_>) -> Result<Self>;
+    fn read(reader: &mut Reader<'_>) -> Read<Self>;
 }
 
 impl Wire for u64 {
@@ -760,7 +816,7 @@ impl Wire for u64 {
         writer.unsigned(*self)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         reader.unsigned()
     }
 }
@@ -770,8 +826,12 @@ impl Wire for u32 {
         u64::from(*self).write(writer)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        Self::try_from(u64::read(reader)?).map_err(|_| CodecError::InvalidInteger)
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
+        #[cfg(target_arch = "wasm32")]
+        return Self::try_from(reader.word()).map_err(|_| Failure(()));
+        #[cfg(not(target_arch = "wasm32"))]
+        Self::try_from(u64::read(reader)?).map_err(|_| reader.fail(CodecError::InvalidInteger))
     }
 }
 
@@ -780,7 +840,7 @@ impl Wire for i64 {
         integer::zigzag_encode(*self).write(writer)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         Ok(integer::zigzag_decode(u64::read(reader)?))
     }
 }
@@ -790,11 +850,11 @@ impl Wire for bool {
         writer.tag(u8::from(*self))
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         match reader.tag()? {
             0 => Ok(false),
             1 => Ok(true),
-            tag => Err(CodecError::UnknownTag(detail(tag))),
+            tag => Err(reader.fail(CodecError::UnknownTag(detail(tag)))),
         }
     }
 }
@@ -804,7 +864,7 @@ impl<const N: usize> Wire for [u8; N] {
         writer.bytes(self)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         Ok(reader.bytes(N)?.try_into().expect("read the array width"))
     }
 }
@@ -814,8 +874,8 @@ impl Wire for Text {
         writer.blob(self.index_key())
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        Self::from_index_key(reader.blob()?).map_err(|_| CodecError::InvalidText)
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
+        Self::from_index_key(reader.blob()?).map_err(|_| reader.fail(CodecError::InvalidText))
     }
 }
 
@@ -824,8 +884,9 @@ impl Wire for String {
         writer.blob(self.as_bytes())
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        let text = std::str::from_utf8(reader.blob()?).map_err(|_| CodecError::InvalidText)?;
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
+        let text = std::str::from_utf8(reader.blob()?)
+            .map_err(|_| reader.fail(CodecError::InvalidText))?;
         Ok(text.to_owned())
     }
 }
@@ -839,11 +900,11 @@ impl<T: Wire> Wire for Option<T> {
         Ok(())
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         match reader.tag()? {
             0 => Ok(None),
             1 => Ok(Some(T::read(reader)?)),
-            tag => Err(CodecError::UnknownTag(detail(tag))),
+            tag => Err(reader.fail(CodecError::UnknownTag(detail(tag)))),
         }
     }
 }
@@ -853,7 +914,7 @@ impl<T: Wire> Wire for Box<T> {
         (**self).write(writer)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         Ok(Box::new(T::read(reader)?))
     }
 }
@@ -867,7 +928,7 @@ impl<T: Wire> Wire for Vec<T> {
         Ok(())
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         let count = reader.count()?;
         reader.vec_entries(count)
     }
@@ -878,12 +939,12 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
         writer.ordered(self.len(), self.iter().map(|key| (key, ())), |_, ()| Ok(()))
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         let mut previous = None;
         let mut set = Self::new();
         for _ in 0..reader.count()? {
             if !set.insert(reader.key(&mut previous)?) {
-                return Err(CodecError::UnorderedKey);
+                return Err(reader.fail(CodecError::UnorderedKey));
             }
         }
         Ok(set)
@@ -895,14 +956,14 @@ impl<K: Wire + Ord> Wire for PlanSet<K> {
         writer.ordered(self.len(), self.iter().map(|key| (key, ())), |_, ()| Ok(()))
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         let count = reader.count()?;
         let mut previous = None;
         let mut entries = Vec::new();
         for _ in 0..count {
             entries.push((reader.key(&mut previous)?, ()));
         }
-        PlanSet::from_unique(entries).ok_or(CodecError::UnorderedKey)
+        PlanSet::from_unique(entries).ok_or_else(|| reader.fail(CodecError::UnorderedKey))
     }
 }
 
@@ -911,7 +972,7 @@ impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
         writer.ordered(self.len(), self.iter(), |writer, value| value.write(writer))
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         reader.tree_map_at_most(MAX_COUNT)
     }
 }
@@ -921,7 +982,7 @@ impl<K: Wire + Ord, V: Wire> Wire for PlanMap<K, V> {
         writer.ordered(self.len(), self.iter(), |writer, value| value.write(writer))
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         reader.map_at_most(MAX_COUNT)
     }
 }
@@ -934,7 +995,7 @@ impl Wire for Bytes {
         writer.blob(&self.0)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         Ok(Self(reader.blob()?.to_vec()))
     }
 }
@@ -959,11 +1020,11 @@ impl Wire for Number {
         self.0.to_be_bytes().write(writer)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
         let bits = u64::from_be_bytes(Wire::read(reader)?);
         let number = Self::new(f64::from_bits(bits));
         if number.bits() != bits {
-            return Err(CodecError::InvalidFloat);
+            return Err(reader.fail(CodecError::InvalidFloat));
         }
         Ok(number)
     }
@@ -992,8 +1053,8 @@ impl Wire for Component {
         self.0.to_be_bytes().write(writer)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self> {
-        Self::new(f32::from_be_bytes(Wire::read(reader)?))
+    fn read(reader: &mut Reader<'_>) -> Read<Self> {
+        Self::new(f32::from_be_bytes(Wire::read(reader)?)).map_err(|e| reader.fail(e))
     }
 }
 
@@ -1037,7 +1098,7 @@ impl super::SuccessionStatement {
             .strip_prefix(SUCCESSION_DOMAIN)
             .ok_or(CodecError::InvalidMagic)?;
         let mut reader = Reader::new(body);
-        let statement = Self::read(&mut reader)?;
+        let statement = reader.decode::<Self>()?;
         reader.finish()?;
         Ok(statement)
     }
@@ -1064,17 +1125,17 @@ fn compact_tables_keep_wire_order_when_varint_order_differs_from_id_order() {
     let set_bytes = encode(&set);
     assert_eq!(map_bytes, encode(&BTreeMap::from(pairs)));
     assert_eq!(set_bytes, encode(&BTreeSet::from(keys)));
-    assert_eq!(PlanMap::read(&mut Reader::new(&map_bytes)), Ok(map));
-    assert_eq!(PlanSet::read(&mut Reader::new(&set_bytes)), Ok(set));
+    assert_eq!(Reader::new(&map_bytes).decode::<PlanMap<_, _>>(), Ok(map));
+    assert_eq!(Reader::new(&set_bytes).decode::<PlanSet<_>>(), Ok(set));
     for bytes in [[2, 1, 1], [2, 2, 1]] {
         assert_eq!(
-            PlanSet::<FieldId>::read(&mut Reader::new(&bytes)),
+            Reader::new(&bytes).decode::<PlanSet<FieldId>>(),
             Err(CodecError::UnorderedKey)
         );
     }
     for bytes in [[2, 1, 0, 1, 1], [2, 2, 0, 1, 1]] {
         assert_eq!(
-            PlanMap::<FieldId, u32>::read(&mut Reader::new(&bytes)),
+            Reader::new(&bytes).decode::<PlanMap<FieldId, u32>>(),
             Err(CodecError::UnorderedKey)
         );
     }
@@ -1099,17 +1160,17 @@ fn grouped_operands_stop_at_the_variant_boundary() {
     op.write(&mut writer).unwrap();
     assert_eq!(writer.bytes, bytes);
     let mut reader = Reader::new(&bytes);
-    assert_eq!(Operation::read(&mut reader), Ok(op));
+    assert_eq!(reader.decode::<Operation>(), Ok(op));
     assert_eq!(reader.finish(), Ok(()));
     for end in 0..bytes.len() {
         let mut reader = Reader::new(&bytes[..end]);
-        assert_eq!(Operation::read(&mut reader), Err(CodecError::UnexpectedEnd));
+        assert_eq!(reader.decode::<Operation>(), Err(CodecError::UnexpectedEnd));
         assert_eq!(reader.position(), end);
         assert_eq!(reader.budget.depth, 0);
     }
     let mut reader = Reader::new(&[2, 1, 128, 0, 3]);
     assert_eq!(
-        Operation::read(&mut reader),
+        reader.decode::<Operation>(),
         Err(CodecError::InvalidInteger)
     );
     assert_eq!(reader.position(), 4);
@@ -1118,7 +1179,7 @@ fn grouped_operands_stop_at_the_variant_boundary() {
     bytes.extend([8; 32]);
     let mut reader = Reader::new(&bytes);
     assert_eq!(
-        Operator::read(&mut reader),
+        reader.decode::<Operator>(),
         Ok(Operator::Join {
             left: QueryEdge {
                 node: NodeId(1),
@@ -1136,7 +1197,7 @@ fn grouped_operands_stop_at_the_variant_boundary() {
     reader.finish().unwrap();
     reader = Reader::new(&bytes);
     reader.budget.depth = MAX_DEPTH - 1;
-    assert_eq!(Operator::read(&mut reader), Err(CodecError::LimitExceeded));
+    assert_eq!(reader.decode::<Operator>(), Err(CodecError::LimitExceeded));
     assert_eq!(reader.position(), 1);
     assert_eq!(reader.budget.depth, MAX_DEPTH - 1);
 }

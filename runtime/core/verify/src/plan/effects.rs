@@ -112,7 +112,7 @@ impl Schema<'_> {
     }
 
     pub fn effect_summary(&self, effects: &EffectSummary, params: &[TypeId], pure: bool) -> Check {
-        require(params.len() <= 64, SizeLimit)?;
+        self.limit(params.len() <= 64)?;
         if pure {
             require(
                 effects.writes.is_empty()
@@ -333,7 +333,7 @@ pub(super) fn covers_parameter(
     fields: &PlanTable<ParameterId, PlanKeys<FieldId>>,
     parameter: ParameterId,
     field: FieldId,
-    rejection: PlanRejection,
+    rejection: Failure,
 ) -> Check {
     require(
         fields
@@ -379,21 +379,21 @@ pub(super) fn cover(
         UndeclaredRead,
     )?;
     require(callee.writes.is_subset(&caller.writes), UndeclaredWrite)?;
-    for (declared, actual, rejection) in [
+    for (declared, actual, reading) in [
         (
             &caller.reads.through_parameters,
             &callee.reads.through_parameters,
-            UndeclaredRead,
+            true,
         ),
         (
             &caller.writes_through_parameters,
             &callee.writes_through_parameters,
-            UndeclaredReferenceWrite,
+            false,
         ),
     ] {
         for (&param, fields) in actual {
             if fields.is_empty()
-                || (rejection == UndeclaredRead
+                || (reading
                     && binding_reference(schema.reference(parameter_type(parameters, param)?)?))
             {
                 continue;
@@ -408,7 +408,11 @@ pub(super) fn cover(
                     declared
                         .get(&source)
                         .is_some_and(|allowed| fields.is_subset(allowed)),
-                    rejection,
+                    if reading {
+                        UndeclaredRead
+                    } else {
+                        UndeclaredReferenceWrite
+                    },
                 )?;
             }
             if sources & LOCAL != 0 {
@@ -425,7 +429,7 @@ pub(super) fn cover(
                 for &relation in relations {
                     for &field in fields {
                         let target = FieldUse { relation, field };
-                        if rejection == UndeclaredRead {
+                        if reading {
                             require(
                                 caller.reads.relations.contains(&relation)
                                     && caller.reads.fields.contains(&target),

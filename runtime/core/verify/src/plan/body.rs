@@ -229,9 +229,8 @@ impl<'p> Body<'_, 'p> {
         frames: &mut Vec<Frame<'p>>,
     ) -> Check<(Option<Locals>, Provenance)> {
         require(frames.len() <= 12, BlockDepth)?;
-        require(
+        self.schema.limit(
             block.parameters.len() + block.instructions.len() <= 4096 && locals.len() <= 256,
-            SizeLimit,
         )?;
         require(
             arguments
@@ -593,7 +592,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         &self,
         id: Option<ValueId>,
         expected: Option<TypeId>,
-        rejection: PlanRejection,
+        rejection: Failure,
     ) -> Check<Provenance> {
         let value = id.map(|id| self.value(id)).transpose()?;
         require(value.map(|value| value.ty) == expected, rejection)?;
@@ -604,7 +603,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         &self,
         ids: &[ValueId],
         types: &[TypeId],
-        rejection: PlanRejection,
+        rejection: Failure,
     ) -> Check<Vec<Value>> {
         require(ids.len() == types.len(), rejection)?;
         ids.iter()

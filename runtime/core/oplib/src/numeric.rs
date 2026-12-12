@@ -377,7 +377,7 @@ pub fn integer_shift(value: i64, count: i64, left: bool, fuel: &mut Fuel) -> Res
 
 /// Formats a bigint in decimal and charges its operand and output bytes.
 pub fn format_integer(n: i64, fuel: &mut Fuel) -> Result<String, Fault> {
-    let text = n.to_string();
+    let text = format::integer(n);
     fuel.charge(8 + text.len() as u64)?;
     Ok(text)
 }

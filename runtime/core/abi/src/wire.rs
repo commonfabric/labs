@@ -71,13 +71,41 @@ impl<'a> Reader<'a> {
         self.take(N)?.try_into().map_err(|_| Error::Encoding)
     }
 
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    // A widened sentinel keeps the value and the short-read signal
+    // in one Wasm register. Conversion at the caller rejects only EOF.
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn next_byte(&mut self) -> u32 {
+        let Some((&byte, tail)) = self.0.split_first() else {
+            return u32::MAX;
+        };
+        self.0 = tail;
+        u32::from(byte)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     pub fn byte(&mut self) -> Result<u8> {
+        #[cfg(target_arch = "wasm32")]
+        return self.next_byte().try_into().map_err(|_| Error::Encoding);
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(self.fixed::<1>()?[0])
     }
 
-    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn word(&mut self) -> u64 {
+        let Some((word, tail)) = self.0.split_first_chunk() else {
+            return u64::MAX;
+        };
+        self.0 = tail;
+        u64::from(u32::from_le_bytes(*word))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     pub fn u32(&mut self) -> Result<u32> {
+        #[cfg(target_arch = "wasm32")]
+        return self.word().try_into().map_err(|_| Error::Encoding);
+        #[cfg(not(target_arch = "wasm32"))]
         Ok(u32::from_le_bytes(self.fixed()?))
     }
 
@@ -324,5 +352,22 @@ impl Writer {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maximum_values_are_distinct_from_short_reads() {
+        let mut input = Reader::payload(&[255; 5]);
+        assert_eq!(input.byte().unwrap(), u8::MAX);
+        assert_eq!(input.u32().unwrap(), u32::MAX);
+        assert!(matches!(input.byte(), Err(Error::Encoding)));
+
+        let mut short = Reader::payload(&[1, 2, 3]);
+        assert!(matches!(short.u32(), Err(Error::Encoding)));
+        assert_eq!(short.rest(), &[1, 2, 3]);
     }
 }

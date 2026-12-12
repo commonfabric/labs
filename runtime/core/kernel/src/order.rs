@@ -7,7 +7,7 @@ trait Entries {
 
 impl<T: Ord> Entries for &mut [T] {
     fn less(&self, i: usize, j: usize) -> bool {
-        self[i] < self[j]
+        self[i].cmp(&self[j]).is_lt()
     }
 
     fn swap(&mut self, i: usize, j: usize) {

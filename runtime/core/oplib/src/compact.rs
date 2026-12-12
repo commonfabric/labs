@@ -26,6 +26,7 @@ impl Mapping {
         buffer.fill(0);
         let mut key = 0;
         let target = c as u8;
+        let mut previous = (0, 0u32);
         while let Some(&header) = data.next() {
             let (gap, len) = match header >> 5 {
                 7 => {
@@ -34,6 +35,23 @@ impl Mapping {
                 }
                 n => (header & 31, n + 1),
             };
+            // Repeated one-scalar rows have the same key stride and
+            // output delta. Skip the run in one step for distant keys.
+            if len == 0 {
+                let (step, delta) = previous;
+                let distance = target - key;
+                if distance <= step * gap {
+                    if !distance.is_multiple_of(step) {
+                        break;
+                    }
+                    buffer[0] =
+                        buffer[0].wrapping_add(delta.wrapping_mul(u32::from(distance / step)));
+                    return Some(&buffer[..1]);
+                }
+                key += step * gap;
+                buffer[0] = buffer[0].wrapping_add(delta.wrapping_mul(u32::from(gap)));
+                continue;
+            }
             key += gap;
             if key > target {
                 break;
@@ -50,7 +68,9 @@ impl Mapping {
                     }
                     shift += 7;
                 }
-                *scalar = scalar.wrapping_add((delta >> 1) ^ (delta & 1).wrapping_neg());
+                let delta = (delta >> 1) ^ (delta & 1).wrapping_neg();
+                previous = (gap, delta);
+                *scalar = scalar.wrapping_add(delta);
             }
             if key == target && second.is_none_or(|b| row[0] == b as u32) {
                 return Some(&buffer[..len as usize]);
