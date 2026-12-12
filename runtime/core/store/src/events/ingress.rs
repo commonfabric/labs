@@ -1,0 +1,108 @@
+//! Reserves ingress identifiers before the sequencer can hand them out.
+
+use std::num::NonZeroU64;
+
+use rusqlite::types::ValueRef;
+
+use crate::binding::{Error, Result, Store};
+
+use super::IngressId;
+
+pub(super) struct RestoreJournal<'a> {
+    pub(super) bound: IngressId,
+    pub(super) append: Box<dyn FnMut(IngressId) -> Result<()> + 'a>,
+}
+
+pub(super) struct Ingress<'a> {
+    cursor: IngressId,
+    bound: IngressId,
+    block_size: NonZeroU64,
+    journal: Option<RestoreJournal<'a>>,
+    indeterminate: bool,
+}
+
+impl<'a> Ingress<'a> {
+    /// Reconciles the file with the journal before opening admission.
+    pub(super) fn load(
+        store: &mut Store,
+        block_size: NonZeroU64,
+        mut journal: Option<RestoreJournal<'a>>,
+    ) -> Result<Self> {
+        let mut bound = 0;
+        store
+            .db()
+            .scan("SELECT v FROM meta WHERE k = 'ingress_bound'", [], |row| {
+                let ValueRef::Blob(bytes) = row.get_ref(0)? else {
+                    return Err(Error::Format("The ingress bound must be a BLOB"));
+                };
+                let bytes = bytes
+                    .try_into()
+                    .map_err(|_| Error::Format("The ingress bound must contain eight bytes"))?;
+                bound = u64::from_le_bytes(bytes);
+                Ok(false)
+            })?;
+        if let Some(journal) = &mut journal {
+            if journal.bound > bound {
+                persist_bound(store, journal.bound)?;
+                bound = journal.bound;
+            } else if bound > journal.bound {
+                (journal.append)(bound)?;
+            }
+        }
+        Ok(Self {
+            cursor: bound,
+            bound,
+            block_size,
+            journal,
+            indeterminate: false,
+        })
+    }
+
+    /// Advances in memory until the space needs another synced reservation.
+    pub(super) fn allocate(&mut self, store: &mut Store) -> Result<IngressId> {
+        if self.indeterminate {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        if self.cursor == self.bound {
+            self.reserve(store)?;
+        }
+        self.cursor += 1;
+        Ok(self.cursor)
+    }
+
+    /// Reserves a block in the space, then syncs its bound to the journal.
+    fn reserve(&mut self, store: &mut Store) -> Result<()> {
+        let previous = self.bound;
+        if previous == IngressId::MAX {
+            return Err(Error::Format("Ingress identifiers are exhausted"));
+        }
+        let bound = previous.saturating_add(self.block_size.get());
+        if let Err(error) = persist_bound(store, bound) {
+            self.indeterminate = matches!(error, Error::CommitOutcomeIndeterminate);
+            return Err(error);
+        }
+
+        // Burn the block unless the journal confirms its bound is durable.
+        self.bound = bound;
+        self.cursor = bound;
+        if let Some(journal) = &mut self.journal {
+            (journal.append)(bound)?;
+        }
+        self.cursor = previous;
+        Ok(())
+    }
+}
+
+/// Writes the reservation with the binding's durable commit protocol.
+fn persist_bound(store: &mut Store, bound: IngressId) -> Result<()> {
+    store.write(|writer| {
+        writer.write_op(|db| {
+            db.execute(
+                "INSERT INTO meta (k, v) VALUES ('ingress_bound', ?1)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                [bound.to_le_bytes()],
+            )?;
+            Ok(())
+        })
+    })
+}

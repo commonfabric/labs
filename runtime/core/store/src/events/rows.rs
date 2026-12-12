@@ -1,0 +1,250 @@
+//! Encodes event rows and reads the durable retry index and internal queue.
+
+use rusqlite::{Row, params, types::ValueRef};
+
+use crate::binding::{Error, Result, Snapshot, Store, Writer};
+
+use super::{
+    AdmittedEvent, BatchId, EventTarget, IngressId, InternalEvent, PendingInternal, PrincipalId,
+};
+
+const RETRY_LOOKUP: &str = "SELECT ingress, batch, outcome FROM events INDEXED BY events_retry
+     WHERE principal = ?1 AND target = ?2 AND retry_key = ?3";
+
+/// Looks up one exact retry scope using the partial unique index.
+pub(super) fn find_retry(
+    store: &Store,
+    principal: PrincipalId,
+    target: EventTarget,
+    retry_key: &[u8],
+) -> Result<Option<(IngressId, Vec<u8>)>> {
+    let mut recorded = None;
+    store.db().scan(
+        RETRY_LOOKUP,
+        params![principal.0, target.encode(), retry_key],
+        |row| {
+            let ingress = decode_ingress(row)?;
+            if decode_batch(row, 1)?.is_none() {
+                return Err(Error::Format("A committed retry must have a batch"));
+            }
+            let outcome = match row.get_ref(2)? {
+                ValueRef::Blob(bytes) => bytes.to_vec(),
+                ValueRef::Null => {
+                    return Err(Error::Format("A committed retry must have an outcome"));
+                }
+                _ => return Err(Error::Format("The event outcome must be a BLOB")),
+            };
+            recorded = Some((ingress, outcome));
+            Ok(false)
+        },
+    )?;
+    Ok(recorded)
+}
+
+/// Records an external event's outcome in the transaction of the batch that
+/// executed it. Use EventAdmission::write_batch to publish outcomes afterward.
+pub fn record_committed(
+    writer: &Writer<'_>,
+    event: &AdmittedEvent,
+    batch: BatchId,
+    outcome: &[u8],
+) -> Result<()> {
+    writer.write_op(|db| {
+        db.execute(
+            "INSERT INTO events (ingress, principal, target, retry_key, batch, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                sql_integer(event.ingress),
+                event.principal.0,
+                event.target.encode(),
+                event.retry_key.as_deref(),
+                sql_integer(batch),
+                outcome,
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// Enqueues an internal event within its causing transaction.
+pub fn enqueue_internal(
+    writer: &Writer<'_>,
+    event: &InternalEvent,
+    causing_batch: Option<BatchId>,
+) -> Result<()> {
+    writer.write_op(|db| {
+        db.execute(
+            "INSERT INTO events (ingress, principal, target, retry_key, batch, outcome)
+             VALUES (?1, ?2, ?3, NULL, ?4, NULL)",
+            params![
+                sql_integer(event.ingress),
+                event.principal.0,
+                event.target.encode(),
+                causing_batch.map(sql_integer),
+            ],
+        )?;
+        Ok(())
+    })
+}
+
+/// Recovers unexecuted internal events in ingress order from a durable snapshot.
+pub fn pending_internal(snapshot: &Snapshot<'_>) -> Result<Vec<PendingInternal>> {
+    let mut pending = Vec::new();
+    snapshot.db().scan(
+        "SELECT ingress, principal, target, batch, retry_key FROM events
+         WHERE outcome IS NULL",
+        [],
+        |row| {
+            if row.get_ref(4)? != ValueRef::Null {
+                return Err(Error::Format(
+                    "A pending internal event must have a NULL retry key",
+                ));
+            }
+            let event = InternalEvent {
+                ingress: decode_ingress(row)?,
+                principal: decode_principal(row)?,
+                target: EventTarget::decode(row.get_ref(2)?)?,
+            };
+            pending.push(PendingInternal {
+                event,
+                causing_batch: decode_batch(row, 3)?,
+            });
+            Ok(true)
+        },
+    )?;
+    pending.sort_unstable_by_key(|pending| pending.event.ingress);
+    Ok(pending)
+}
+
+/// Records the outcome of a queued internal event in its execution batch.
+pub fn complete_internal(
+    writer: &Writer<'_>,
+    ingress: IngressId,
+    batch: BatchId,
+    outcome: &[u8],
+) -> Result<()> {
+    writer.write_op(|db| {
+        let updated = db.execute(
+            "UPDATE events SET batch = ?2, outcome = ?3
+             WHERE ingress = ?1 AND outcome IS NULL AND retry_key IS NULL",
+            params![sql_integer(ingress), sql_integer(batch), outcome],
+        )?;
+        if updated != 1 {
+            return Err(Error::Format(
+                "No pending internal event has this ingress identifier",
+            ));
+        }
+        Ok(())
+    })
+}
+
+impl EventTarget {
+    /// Encodes the instance, little-endian verb, and optional owning row.
+    /// The length distinguishes the two canonical forms.
+    fn encode(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(if self.owning_row.is_some() { 68 } else { 36 });
+        bytes.extend_from_slice(&self.instance);
+        bytes.extend_from_slice(&self.verb.to_le_bytes());
+        if let Some(owner) = self.owning_row {
+            bytes.extend_from_slice(&owner);
+        }
+        bytes
+    }
+
+    /// Recovers an invocation site from either canonical target length.
+    fn decode(value: ValueRef<'_>) -> Result<Self> {
+        let ValueRef::Blob(bytes) = value else {
+            return Err(Error::Format("The event target must be a BLOB"));
+        };
+        let Some((instance, rest)) = bytes.split_first_chunk::<32>() else {
+            return Err(Error::Format(
+                "The event target must contain 36 or 68 bytes",
+            ));
+        };
+        let Some((verb, rest)) = rest.split_first_chunk::<4>() else {
+            return Err(Error::Format(
+                "The event target must contain 36 or 68 bytes",
+            ));
+        };
+        let owning_row = match rest {
+            [] => None,
+            owner => Some(
+                owner
+                    .try_into()
+                    .map_err(|_| Error::Format("The event target must contain 36 or 68 bytes"))?,
+            ),
+        };
+        Ok(Self {
+            instance: *instance,
+            verb: u32::from_le_bytes(*verb),
+            owning_row,
+        })
+    }
+}
+
+/// Reinterprets the identifier's bits for SQLite's signed INTEGER columns.
+fn sql_integer(id: u64) -> i64 {
+    i64::from_ne_bytes(id.to_ne_bytes())
+}
+
+/// Reads all 64 bits of an ingress identifier and rejects the reserved zero.
+fn decode_ingress(row: &Row<'_>) -> Result<IngressId> {
+    match row.get_ref(0)? {
+        ValueRef::Integer(0) => Err(Error::Format(
+            "The event ingress identifier must be nonzero",
+        )),
+        ValueRef::Integer(ingress) => Ok(u64::from_ne_bytes(ingress.to_ne_bytes())),
+        _ => Err(Error::Format(
+            "The event ingress identifier must be an INTEGER",
+        )),
+    }
+}
+
+/// Recovers a batch identifier, with NULL reserved for pending internal events.
+fn decode_batch(row: &Row<'_>, index: usize) -> Result<Option<BatchId>> {
+    match row.get_ref(index)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Integer(batch) => Ok(Some(u64::from_ne_bytes(batch.to_ne_bytes()))),
+        _ => Err(Error::Format("The event batch must be an INTEGER or NULL")),
+    }
+}
+
+/// Recovers the principal from its opaque 32-byte identifier.
+fn decode_principal(row: &Row<'_>) -> Result<PrincipalId> {
+    let ValueRef::Blob(bytes) = row.get_ref(1)? else {
+        return Err(Error::Format("The event principal must be a BLOB"));
+    };
+    let bytes = bytes
+        .try_into()
+        .map_err(|_| Error::Format("The event principal must contain 32 bytes"))?;
+    Ok(PrincipalId(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::{Connection, params};
+
+    use super::RETRY_LOOKUP;
+    use crate::schema::METADATA;
+
+    #[test]
+    fn retry_lookup_seeks_all_three_columns_of_the_partial_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let connection = Connection::open(dir.path().join("space.sqlite")).unwrap();
+        connection.execute_batch(METADATA).unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {RETRY_LOOKUP}");
+        let mut statement = connection.prepare(&sql).unwrap();
+        let plan: Vec<String> = statement
+            .query_map(params![&[0u8; 32], &[0u8; 36], &[0u8; 1]], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(
+            plan[0].contains(
+                "SEARCH events USING INDEX events_retry (principal=? AND target=? AND retry_key=?)"
+            ),
+            "{plan:?}"
+        );
+    }
+}
