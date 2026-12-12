@@ -19,6 +19,8 @@ pub(crate) mod library;
 mod order;
 mod query;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use query::LookupCache;
+#[cfg(not(target_arch = "wasm32"))]
 pub use query::postings;
 pub(crate) mod types;
 
@@ -38,6 +40,9 @@ fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EvalCounters {
     pub rows_scanned: u64,
+    /// Rows examined to build or refresh secondary indexes.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub index_rows: u64,
     pub rows_returned: u64,
     pub lookups: u64,
     pub function_steps: u64,

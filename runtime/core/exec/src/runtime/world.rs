@@ -8,6 +8,128 @@ use commonfabric_core_oplib::Fuel;
 
 use super::{Datum, RowKey, RowTable, RunFault};
 
+#[cfg(target_arch = "wasm32")]
+type SnapshotTable<V> = RowTable<V>;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use tracked::SnapshotTable;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod tracked {
+    use super::*;
+    use crate::eval::LookupCache;
+    use std::{
+        cell::RefCell,
+        collections::btree_map,
+        ops::{Deref, DerefMut},
+    };
+
+    /// Keeps derived indexes local to the exact table they describe. A new
+    /// snapshot starts cold. Untracked bulk edits discard all derived state.
+    pub struct SnapshotTable<V> {
+        data: RowTable<V>,
+        pub(crate) cache: RefCell<LookupCache>,
+        orders: RefCell<PlanTable<RelationId, Rc<()>>>,
+    }
+
+    impl<V> From<RowTable<V>> for SnapshotTable<V> {
+        fn from(data: RowTable<V>) -> Self {
+            Self {
+                data,
+                cache: Default::default(),
+                orders: Default::default(),
+            }
+        }
+    }
+
+    impl<V> Default for SnapshotTable<V> {
+        fn default() -> Self {
+            RowTable::default().into()
+        }
+    }
+
+    impl<V: Clone> Clone for SnapshotTable<V> {
+        fn clone(&self) -> Self {
+            self.data.clone().into()
+        }
+    }
+
+    impl<V, const N: usize> From<[(RowKey, V); N]> for SnapshotTable<V> {
+        fn from(rows: [(RowKey, V); N]) -> Self {
+            RowTable::from(rows).into()
+        }
+    }
+
+    impl<V> FromIterator<(RowKey, V)> for SnapshotTable<V> {
+        fn from_iter<I: IntoIterator<Item = (RowKey, V)>>(rows: I) -> Self {
+            RowTable::from_iter(rows).into()
+        }
+    }
+
+    impl<V> Deref for SnapshotTable<V> {
+        type Target = RowTable<V>;
+        fn deref(&self) -> &Self::Target {
+            &self.data
+        }
+    }
+
+    impl<V> DerefMut for SnapshotTable<V> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.cache.take();
+            self.orders.take();
+            &mut self.data
+        }
+    }
+
+    impl<'a, V> IntoIterator for &'a SnapshotTable<V> {
+        type Item = (&'a RowKey, &'a V);
+        type IntoIter = btree_map::Iter<'a, RowKey, V>;
+        fn into_iter(self) -> Self::IntoIter {
+            self.data.iter()
+        }
+    }
+
+    impl<V> Extend<(RowKey, V)> for SnapshotTable<V> {
+        fn extend<I: IntoIterator<Item = (RowKey, V)>>(&mut self, rows: I) {
+            for (key, value) in rows {
+                self.insert(key, value);
+            }
+        }
+    }
+
+    impl<V> SnapshotTable<V> {
+        /// Identifies the ordering for a relation even across table replacement.
+        pub(crate) fn order_version(&self, relation: RelationId) -> Rc<()> {
+            self.orders
+                .borrow_mut()
+                .entry(relation)
+                .or_default()
+                .clone()
+        }
+
+        fn changed(&mut self, key: &RowKey) {
+            self.orders.get_mut().remove(&key.relation);
+            self.cache.get_mut().changed(key);
+        }
+
+        pub fn insert(&mut self, key: RowKey, value: V) -> Option<V> {
+            self.changed(&key);
+            self.data.insert(key, value)
+        }
+
+        pub fn remove(&mut self, key: &RowKey) -> Option<V> {
+            let old = self.data.remove(key)?;
+            self.changed(key);
+            Some(old)
+        }
+
+        pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V> {
+            self.changed(key);
+            self.data.get_mut(key)
+        }
+    }
+}
+
 /// A materialized row with a separate existence label and labeled absent slots.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
@@ -40,7 +162,7 @@ pub struct World {
     /// Only the authenticated session for this partition can see non-space rows.
     pub partitions: RowTable<Vec<u8>>,
     pub policies: PlanTable<PolicyId, TimedLabel>,
-    pub rows: RowTable<Row>,
+    pub rows: SnapshotTable<Row>,
     pub tombstones: RowTable<TimedLabel>,
     /// Declared existence labels of the relations.
     pub existence: PlanTable<RelationId, TimedLabel>,
@@ -49,7 +171,7 @@ pub struct World {
     /// supply a bound here or through its membership write ceiling.
     pub existence_ceilings: PlanTable<RelationId, TimedLabel>,
     /// Stored occurrence order where it differs from row-identifier order.
-    pub row_order: RowTable<(u64, TimedLabel)>,
+    pub row_order: SnapshotTable<(u64, TimedLabel)>,
     /// Order positions named by authenticated query cursors.
     /// The cursor value's label covers the saved order, including upstream keys.
     pub cursors: PlanTable<Bytes, QueryCursor>,
