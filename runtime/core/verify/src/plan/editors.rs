@@ -71,27 +71,42 @@ impl Schema<'_> {
             }
         });
         let (&slot, name) = payloads.next()?;
-        if payloads.next().is_some()
-            || name.index_key() != b"value"
-            || self
-                .ty(self.row_field(event.argument_row_type, slot).ok()?.ty)
-                .ok()?
-                != &TypeDef::String
-        {
+        if payloads.next().is_some() {
             return None;
+        }
+        // The browser exposes the scalar directly or wraps it in the
+        // single-field record declared for a component's detail argument.
+        let payload = self.row_field(event.argument_row_type, slot).ok()?;
+        match (name.index_key(), self.ty(payload.ty).ok()?) {
+            (b"value", TypeDef::String) => {}
+            (b"detail", TypeDef::Record { fields }) if fields.len() == 1 => {
+                let value = fields.values().next()?;
+                if value.optional || self.ty(value.ty).ok()? != &TypeDef::String {
+                    return None;
+                }
+            }
+            _ => return None,
         }
         let (input, handler, written) = match event.target {
             EventBindingTarget::FieldRef {
                 reference: Binding::Input { input },
             } => (input, None, None),
-            EventBindingTarget::Handler { handler }
-                if event.prediction == Prediction::SessionLocal =>
-            {
+            EventBindingTarget::Handler { handler } => {
                 let definition = self.handler(handler).ok()?;
                 let effects = &self.function(definition.function).ok()?.effects;
                 let writes = &effects.writes_through_parameters;
                 let (parameter, fields) = writes.iter().next()?;
-                if writes.len() != 1 || fields.len() != 1 {
+                // A private editor may send its payload only to its bound field.
+                if writes.len() != 1
+                    || fields.len() != 1
+                    || definition.effects.writes_through_parameters != *writes
+                    || !definition.effects.writes.is_empty()
+                    || !definition.effects.creates.is_empty()
+                    || !definition.effects.removes.is_empty()
+                    || !definition.effects.creates_instances.is_empty()
+                    || !definition.effects.sends.is_empty()
+                    || !definition.effects.effects.is_empty()
+                {
                     return None;
                 }
                 (

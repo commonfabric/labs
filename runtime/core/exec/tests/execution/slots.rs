@@ -639,3 +639,72 @@ fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
         .collect::<BTreeMap<_, _>>();
     assert_eq!(mounted, expected);
 }
+
+#[test]
+fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscription() {
+    let mut child = fixture();
+    child.header.lineage = LineageId([7; 32]);
+    let TemplateNode::Element { events, .. } =
+        &mut child.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    events.values_mut().next().unwrap().prediction = Prediction::ConfirmedOnly;
+    let hash = executable_hash(&child).unwrap();
+    let mut parent = fixture();
+    let sub_plan = SubPlanUseId(0);
+    parent.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            site: SiteId([3; 32]),
+            mode: SubPlanMode::Once,
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    let root = parent.templates.get_mut(&TemplateId(0)).unwrap();
+    root.holes.clear();
+    root.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    let mut first = baseline(&parent);
+    first.plans.push(PlanBytes {
+        hash,
+        bytes: encode_executable(&child).unwrap(),
+    });
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let batch = core.tick_composed(0.).unwrap();
+    let instance = batch
+        .children
+        .iter()
+        .find_map(|command| match command {
+            Command::MountSlot { instance, plan, .. } if *plan == hash => Some(*instance),
+            _ => None,
+        })
+        .unwrap();
+    let submission = core.submit(click(instance), 1.).unwrap();
+    assert!(submission.children.is_empty());
+    let event = submission.event.unwrap();
+    assert_eq!(event.subscription, 1);
+    assert_eq!(event.space, vec![1]);
+    assert_eq!(event.instance, hash.0);
+    assert_eq!(event.verb, VerbId(0));
+    assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
+    assert!(event.target.is_none());
+    core.frame(settled(2, event.id.clone(), Outcome::Busy))
+        .unwrap();
+    core.frame(settled(3, event.id.clone(), Outcome::Committed))
+        .unwrap();
+    assert!(core.tick_composed(2.).unwrap().children.is_empty());
+    let second = core.submit(click(instance), 3.).unwrap().event.unwrap();
+    assert_ne!(event.id, second.id);
+    let mut frame = settled(4, second.id.clone(), Outcome::Refused);
+    // A repeated outcome for a settled event cannot cancel a later gesture.
+    frame
+        .settlements
+        .extend(settled(4, event.id, Outcome::Refused).settlements);
+    core.frame(frame).unwrap();
+    assert_eq!(core.cancellations().collect::<Vec<_>>(), [second.id]);
+}

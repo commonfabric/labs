@@ -4180,11 +4180,10 @@ fn native_property_holes_require_browser_scalar_types() {
     }
 }
 
-#[test]
-fn installation_intersects_text_editor_slots_by_hole_identity() {
+fn text_editor_plan(scope: Scope) -> ExecutablePlan {
     let mut plan = query_fixture();
     let relation = plan.relations.get_mut(&RELATION).unwrap();
-    relation.scope = Scope::PerSession;
+    relation.scope = scope;
     let column = relation.fields.get_mut(&FIELD).unwrap();
     column.ty = field(STRING);
     column.default = None;
@@ -4203,6 +4202,12 @@ fn installation_intersects_text_editor_slots_by_hole_identity() {
         .writes_through_parameters
         .insert(FIELD_PARAM, [FIELD].into());
     plan.handlers.get_mut(&HANDLE).unwrap().effects = writer.effects.clone();
+    plan
+}
+
+#[test]
+fn installation_intersects_text_editor_slots_by_hole_identity() {
+    let mut plan = text_editor_plan(Scope::PerSession);
     let input = InputId(1);
     let event = EventBinding {
         target: EventBindingTarget::FieldRef {
@@ -4287,4 +4292,90 @@ fn installation_intersects_text_editor_slots_by_hole_identity() {
             None
         );
     }
+}
+
+#[test]
+fn private_detail_editor_requires_a_single_verified_write_destination() {
+    let mut plan = text_editor_plan(Scope::PerUser);
+    let detail = TypeId(plan.types.len() as u32);
+    let argument = TypeId(detail.0 + 1);
+    plan.types.extend([
+        TypeDef::Record {
+            fields: [(0, field(STRING))].into(),
+        },
+        TypeDef::Row {
+            fields: [(FIELD, field(detail))].into(),
+        },
+    ]);
+    plan.types[HANDLER_SIG.0 as usize] = TypeDef::Signature {
+        parameters: vec![argument, ROW_REF, WRITABLE],
+        result: UNIT,
+    };
+    plan.functions[0].body.parameters[0] = argument;
+    plan.handlers.get_mut(&HANDLE).unwrap().argument_row_type = argument;
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    let hole = HoleId(0);
+    template.holes.insert(
+        hole,
+        Hole {
+            field: FIELD,
+            ty: STRING,
+            sink: SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+        },
+    );
+    template.root = TemplateNode::Component {
+        component: "cf-textarea".into(),
+        properties: [("value".into(), Attribute::Hole { hole })].into(),
+        children: vec![],
+        events: [(
+            "cf-input".into(),
+            EventBinding {
+                target: EventBindingTarget::Handler { handler: HANDLE },
+                argument_row_type: argument,
+                arguments: [(
+                    FIELD,
+                    EventArgument::Payload {
+                        name: "detail".into(),
+                    },
+                )]
+                .into(),
+                lookups: vec![],
+                session_reads: Default::default(),
+                prediction: Prediction::Predict {
+                    holes: [hole].into(),
+                },
+            },
+        )]
+        .into(),
+    };
+    let editor = |plan: &ExecutablePlan| {
+        let checked = verify_plan(plan).unwrap();
+        checked.text_editor(&checked.templates[&TEMPLATE].holes[&hole])
+    };
+    assert_eq!(editor(&plan).unwrap().input, InputId(1));
+    let mut wrong = plan.clone();
+    wrong.types[detail.0 as usize] = TypeDef::Record {
+        fields: [(0, field(INT))].into(),
+    };
+    assert_eq!(editor(&wrong), None);
+    let TemplateNode::Component { events, .. } =
+        &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+    else {
+        unreachable!()
+    };
+    events.values_mut().next().unwrap().prediction = Prediction::ConfirmedOnly;
+    assert!(editor(&plan).is_some());
+    mutation(&plan, UndeclaredReferenceWrite, |p| {
+        let InputKind::Reference { writes, .. } = &mut p.inputs.get_mut(&InputId(1)).unwrap().kind
+        else {
+            unreachable!()
+        };
+        writes.clear();
+    });
+    let effects = &mut plan.functions[0].effects;
+    effects.effects.insert(EFFECT);
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = effects.clone();
+    assert_eq!(editor(&plan), None);
 }

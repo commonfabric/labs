@@ -461,7 +461,7 @@ impl<'a> Frame<'a> {
                         {
                             let target = targets.get(hole_id).copied().unwrap_or_default();
                             allowed &= cfc::sink_allowed(
-                                target.sink(hole, value, evaluator.plan(), evaluator.world),
+                                target.sink(hole, value, evaluator, self.labels),
                                 target.native,
                                 value,
                                 evaluator.world,
@@ -608,13 +608,14 @@ fn evaluate(
             )
         },
         &mut |hole, native, datum| {
+            let mut frame = frame.borrow_mut();
             if cfc::sink_allowed(
-                native.sink(hole, datum, evaluator.plan(), evaluator.world),
+                native.sink(hole, datum, evaluator, frame.labels),
                 native.native,
                 datum,
                 evaluator.world,
                 &request.display,
-                frame.borrow_mut().labels,
+                frame.labels,
             )? {
                 if let SinkClass::Trusted { policy } = hole.sink
                     && let Value::Text(text) = &*datum.value
@@ -625,7 +626,7 @@ fn evaluate(
                     )));
                 }
                 Ok(Some(datum.clone()))
-            } else if frame.borrow().releasing {
+            } else if frame.releasing {
                 Err(Refusal::Refused)
             } else {
                 Ok(None)
