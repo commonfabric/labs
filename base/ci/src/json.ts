@@ -1,3 +1,5 @@
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+
 /** A value JSON can carry. */
 export type Json =
   | null
@@ -11,9 +13,7 @@ export type Json =
 export function objectOf(
   value: Json | undefined,
 ): { [key: string]: Json } | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? value
-    : undefined;
+  return isObjectNotArray(value) ? value : undefined;
 }
 
 /** `value`'s own property `key`, where `value` is an object that has one. */
