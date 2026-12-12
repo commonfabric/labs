@@ -91,6 +91,8 @@ tagged! {
                                    function: FunctionId, site: SiteId },
         19 => IndexedSearch { sources: Vec<IndexedSearchSource>, target: QueryArgument,
                              rows: TypeId, function: FunctionId, site: SiteId },
+        20 => RecomputedSearch { from: QueryEdge, target: QueryArgument,
+                                 function: FunctionId, direction: Direction },
     }
 }
 
@@ -128,6 +130,7 @@ tagged! {
         2 => Column { field: FieldId },
         3 => Compute { function: FunctionId },
         4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
+        5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
     }
 }
 
@@ -162,6 +165,7 @@ tagged! {
         3 => Max,
         4 => Exists,
         5 => Average,
+        6 => Collect,
     }
 }
 
@@ -180,6 +184,8 @@ tagged! {
         0 => Start,
         1 => End,
         2 => Cursor { value: QueryArgument },
+        // Offset and count carry the authored start and end bounds.
+        3 => Slice,
     }
 }
 

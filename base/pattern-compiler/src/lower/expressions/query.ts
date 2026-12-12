@@ -35,7 +35,6 @@ import type {
 } from "../../plan/schema.ts";
 import { type BodyScope, buildExpression, buildFunction } from "./body.ts";
 
-type BodyValue = ReturnType<BodyScope["expression"]>;
 import {
   type ExpressionInput,
   type ExpressionLowerContext,
@@ -57,6 +56,8 @@ import {
   parameterField,
   singleResult,
 } from "./syntax.ts";
+
+type BodyValue = ReturnType<BodyScope["expression"]>;
 
 /** A query and, for `Kept<T>`, the relation that materializes its output. */
 export interface LoweredQuery {
@@ -499,6 +500,10 @@ class QueryBuilder {
     const callback = node.arguments.length === 1 &&
       bodyOf(this.#context.checker, node.arguments[0]);
     if (!callback || callback.parameters.length !== 1) return;
+    if (name === "Array.map") {
+      const grouped = this.#groupedMap(node, receiver, callback);
+      if (grouped) return grouped;
+    }
     if (name === "Array.flatMap") {
       const join = this.#join(node, receiver, callback);
       if (join) return join;
@@ -650,6 +655,191 @@ class QueryBuilder {
       (scope, [item]) =>
         singleton ? scope.literal({ variant: "Int", value: 0n }) : item,
     ));
+  }
+
+  /** Groups a correlated filter once and supplies its matches to each outer row. */
+  #groupedMap(
+    call: ts.CallExpression,
+    receiver: ts.Expression,
+    outer: Body,
+  ): Collection | undefined {
+    if (!ts.isBlock(outer.body) || outer.body.statements.length !== 2) return;
+    const [binding, returned] = outer.body.statements;
+    if (
+      !ts.isVariableStatement(binding) ||
+      !(binding.declarationList.flags & ts.NodeFlags.Const) ||
+      binding.declarationList.declarations.length !== 1 ||
+      !ts.isReturnStatement(returned) || !returned.expression ||
+      !this.#rowOnly(outer, returned.expression)
+    ) return;
+    const { name, initializer: filter } =
+      binding.declarationList.declarations[0];
+    const option = outer.parameters[0].name;
+    if (
+      !ts.isIdentifier(name) || !ts.isIdentifier(option) ||
+      !filter || !ts.isCallExpression(filter) || !isMember(filter.expression) ||
+      method(this.#context, filter.expression) !== "Array.filter" ||
+      filter.arguments.length !== 1
+    ) return;
+    const source = unwrap(filter.expression.expression);
+    if (!ts.isIdentifier(source) || this.#rowLocal(source, outer)) return;
+    const inner = bodyOf(this.#context.checker, filter.arguments[0]);
+    const predicate = inner && singleResult(inner.body);
+    if (
+      !inner || inner.parameters.length !== 1 ||
+      !predicate || !ts.isBinaryExpression(predicate) ||
+      predicate.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+    ) return;
+    const keyField = (outerKey: ts.Expression, innerKey: ts.Expression) =>
+      ts.isIdentifier(unwrap(outerKey)) &&
+        symbolAt(this.#context.checker, unwrap(outerKey)) ===
+          symbolAt(this.#context.checker, option)
+        ? parameterField(this.#context, innerKey, inner.parameters[0].name)
+        : undefined;
+    const key = keyField(predicate.left, predicate.right) ??
+      keyField(predicate.right, predicate.left);
+    const leftType = this.#collectionType(receiver);
+    const rightType = this.#collectionType(source);
+    const resultType = this.#collectionType(call);
+    if (
+      key === undefined || leftType === undefined || rightType === undefined ||
+      resultType === undefined
+    ) return;
+    const field = fieldAt(this.#context, rightType, key);
+    const keyType = this.#context.typeDef(leftType);
+    // Row references and these scalar keys have identical strict and group equality.
+    if (
+      !field || field.optional || field.typeId !== leftType ||
+      !["Bool", "Int", "String", "Enum", "Date", "Time"].includes(
+          keyType.variant,
+        ) &&
+        !(keyType.variant === "Reference" && keyType.kind.variant === "RowRef")
+    ) return;
+    const left = this.#lower(receiver);
+    const right = this.#lower(source);
+    const marks = this.#array(rightType);
+    const column = (ty: TypeId, optional = false) => ({
+      ty,
+      optional,
+      requiresIntegrity: undefined,
+    });
+    const leftFields = new Map([[0, column(leftType)]]);
+    const rightFields = new Map([[1, column(leftType)], [2, column(marks)]]);
+    const leftRow = this.#context.internTypeDef({
+      variant: "Row",
+      fields: leftFields,
+    });
+    const groupRow = this.#context.internTypeDef({
+      variant: "Row",
+      fields: rightFields,
+    });
+    const joinedRow = this.#context.internTypeDef({
+      variant: "Row",
+      fields: new Map([...leftFields, [1, column(leftType, true)], [
+        2,
+        column(marks, true),
+      ], [3, column(this.#bool())]]),
+    });
+    const leftFn = this.#dependency(buildExpression(
+      this.#context,
+      call,
+      [leftType],
+      leftRow,
+      (scope, [value]) =>
+        scope.emit({
+          variant: "RecordNew",
+          fields: [{ field: 0, value: scope.slot(value) }],
+        }, leftRow),
+    ));
+    const projected = this.#add(leftRow, {
+      variant: "Map",
+      from: left.edge,
+      function: leftFn,
+      subKey: undefined,
+    }, left);
+    const groupKey = this.#dependency(buildExpression(
+      this.#context,
+      filter,
+      [rightType],
+      leftType,
+      (scope, [row]) => scope.member(row, key, filter),
+    ));
+    const grouped = this.#add(groupRow, {
+      variant: "Group",
+      from: right.edge,
+      key: groupKey,
+      site: this.#site(filter, "group"),
+      aggregates: new Map([[2, {
+        kind: { variant: "Collect" },
+        value: undefined,
+        predicate: undefined,
+        empty: undefined,
+      }]]),
+    });
+    const site = this.#site(call, "join");
+    const joined = this.#add(joinedRow, {
+      variant: "Join",
+      left: projected.edge,
+      right: grouped.edge,
+      on: [{ left: 0, right: 1 }],
+      kind: { variant: "Left", matched: 3 },
+      site,
+    }, {
+      identity: left.identity.variant === "Untraced" ||
+          right.identity.variant === "Untraced"
+        ? { variant: "Untraced" }
+        : {
+          variant: "Join",
+          left: projected.edge.node,
+          right: grouped.edge.node,
+          site,
+        },
+    });
+    const optionalMarks = this.#context.internTypeDef({
+      variant: "Optional",
+      value: marks,
+    });
+    const result = returned.expression;
+    const project = this.#dependency(buildExpression(
+      this.#context,
+      result,
+      [joinedRow],
+      resultType,
+      (scope, [row]) => {
+        const read = (field: number, type: TypeId) =>
+          scope.emit({ variant: "RowGet", row: scope.slot(row), field }, type);
+        scope.bindParameter(option, read(0, leftType));
+        const present = read(2, optionalMarks);
+        const matches = scope.when(
+          scope.emit(
+            { variant: "OptionalIsSome", value: scope.slot(present) },
+            this.#bool(),
+          ),
+          marks,
+          () =>
+            scope.emit(
+              { variant: "OptionalGet", value: scope.slot(present) },
+              marks,
+            ),
+          () => scope.emit({ variant: "ArrayNew", elements: [] }, marks),
+        );
+        scope.bind(name, matches);
+        return scope.expression(result, resultType);
+      },
+    ));
+    this.#record(
+      call,
+      "join",
+      "Set",
+      true,
+      this.#receiverRelations(joined.edge).scans,
+    );
+    return this.#add(resultType, {
+      variant: "Map",
+      from: joined.edge,
+      function: project,
+      subKey: undefined,
+    }, joined);
   }
 
   #join(
@@ -999,7 +1189,7 @@ class QueryBuilder {
     const name = memberKey(node, this.#context.checker);
     const field = root && name !== undefined &&
       fieldAt(this.#context, root.type, name);
-    if (root && field && !field.optional) {
+    if (root && field) {
       return {
         ...root,
         path: [...root.path, field.fieldId],
@@ -1013,23 +1203,51 @@ class QueryBuilder {
     receiver: ts.Expression,
   ): Collection | undefined {
     const [start, end] = call.arguments;
+    if (call.arguments.length > 2) return;
     const offset = start ? this.#nonnegative(start) : 0;
-    if (offset === undefined || !end || call.arguments.length !== 2) return;
-    const endIndex = this.#nonnegative(end);
-    if (endIndex === undefined) return;
-    const count = Math.max(0, endIndex - offset);
+    const endIndex = end && this.#nonnegative(end);
     const sorted = this.#sortable(receiver);
     if (sorted === null) return;
     const from = this.#lower(sorted?.source ?? receiver);
     const order = sorted && this.#sortKeys(sorted.compare, from.edge.rowType);
     if (sorted && !order) return;
-    return this.#addWindow(
-      from,
-      order || from.order,
-      this.#constant(count),
-      offset,
-      count,
-    );
+    if (offset !== undefined && endIndex !== undefined) {
+      const count = Math.max(0, endIndex - offset);
+      return this.#addWindow(
+        from,
+        order || from.order,
+        this.#constant(count),
+        offset,
+        count,
+      );
+    }
+    const bound = (node: ts.Expression | undefined): QueryArgument => {
+      if (!node) {
+        return {
+          variant: "Constant",
+          id: this.#context.internConstant({
+            variant: "Value",
+            ty: this.#context.internTypeDef({ variant: "Unit" }),
+            value: { variant: "Unit" },
+          }),
+        };
+      }
+      const index = this.#nonnegative(node);
+      return index === undefined
+        ? this.#argument(node, this.#type(node))
+        : this.#constant(index);
+    };
+    return this.#add(from.edge.rowType, {
+      variant: "Window",
+      from: from.edge,
+      spec: {
+        order: order || from.order,
+        anchor: { variant: "Slice" },
+        direction: ascending,
+        offset: start && bound(start),
+        count: bound(end),
+      },
+    }, { identity: from.identity, bound: from.bound });
   }
 
   #sortable(
@@ -1245,44 +1463,7 @@ class QueryBuilder {
         value,
       );
     }
-    if (methodName !== "Array.reduce" || node.arguments.length !== 2) return;
-    const [callback, initial] = node.arguments;
-    const zero = unwrap(initial);
-    const body = bodyOf(this.#context.checker, callback);
-    const result = body && singleResult(body.body);
-    if (
-      !body || body.parameters.length !== 2 || !result ||
-      !ts.isBinaryExpression(result) ||
-      result.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
-      !ts.isBigIntLiteral(zero) ||
-      BigInt(zero.text.slice(0, -1)) !== 0n
-    ) return;
-    const [sum, row] = body.parameters;
-    if (
-      !ts.isIdentifier(result.left) || !ts.isIdentifier(sum.name) ||
-      symbolAt(this.#context.checker, result.left) !==
-        symbolAt(this.#context.checker, sum.name) ||
-      !parameterField(this.#context, result.right, row.name) ||
-      this.#type(result.right) !== this.#int()
-    ) return;
-    const receiver = node.expression.expression;
-    if (this.#collectionType(receiver) === undefined) return;
-    const from = this.#lower(receiver);
-    const type = this.#int();
-    const value = this.#dependency(buildExpression(
-      this.#context,
-      node,
-      [from.edge.rowType],
-      type,
-      (scope, [input]) => {
-        scope.bindParameter(row.name, input);
-        return scope.expression(result.right, type);
-      },
-    ));
-    return this.#aggregate(node, from, type, "Sum", {
-      variant: "Int",
-      value: 0n,
-    }, value);
+    // Checked integer addition can fault before an exact aggregate sum would.
   }
 
   #aggregate(
@@ -1442,6 +1623,18 @@ class QueryBuilder {
             });
             return;
           }
+          if (
+            isMember(raw.expression) &&
+            method(this.#context, raw.expression) === "Array.slice" &&
+            this.#isSearch(raw.expression.expression) &&
+            !this.#rowLocal(raw, node, raw)
+          ) {
+            const source = this.#window(raw, raw.expression.expression);
+            if (source) {
+              dependencies.set(key, { node: raw, source });
+              return;
+            }
+          }
         }
         const scalar = this.#scalarBinding(raw);
         if (scalar) {
@@ -1597,6 +1790,52 @@ class QueryBuilder {
     return found;
   }
 
+  /** Recognizes a direct search or a constant alias of its results. */
+  #isSearch(node: ts.Expression, seen = new Set<ts.Expression>()): boolean {
+    node = unwrap(node);
+    if (seen.has(node)) return false;
+    seen.add(node);
+    if (ts.isCallExpression(node)) {
+      const name = this.#context.symbols.callName(node);
+      return name === "searchText" || name === "nearest";
+    }
+    const alias = initializer(this.#context, node);
+    return alias !== undefined && this.#isSearch(alias, seen);
+  }
+
+  /** Finds the full scans and indexed reads supplying an operator's input. */
+  #receiverRelations(edge: QueryEdge): {
+    relations: ReadonlySet<RelationId>;
+    scans: ReadonlySet<RelationId>;
+  } {
+    const relations = new Set<RelationId>();
+    const scans = new Set<RelationId>();
+    const pending = [edge];
+    const seen = new Set<number>();
+    for (let i = 0; i < pending.length; i++) {
+      const { node } = pending[i];
+      if (seen.has(node)) continue;
+      seen.add(node);
+      const operator = this.#nodes[node].operator;
+      if (operator.variant === "Scan") {
+        relations.add(operator.relation);
+        scans.add(operator.relation);
+      } else if (operator.variant === "Join") {
+        pending.push(operator.left, operator.right);
+      } else if (operator.variant === "IndexedSearch") {
+        for (const { from } of operator.sources) {
+          const scan = this.#nodes[from.node].operator;
+          if (scan.variant === "Scan") relations.add(scan.relation);
+        }
+      } else if ("from" in operator) {
+        pending.push(operator.from);
+      } else if ("sources" in operator) {
+        for (const source of operator.sources) pending.push(source);
+      }
+    }
+    return { relations, scans };
+  }
+
   #search(call: ts.CallExpression, name: "searchText" | "nearest"): Collection {
     const [receiver, second, third, fourth] = call.arguments;
     if (
@@ -1619,9 +1858,7 @@ class QueryBuilder {
       refuse(call, "The search key needs a row-only callable.", name);
     }
     const target = text ? second : third;
-    const targetType = this.#type(target);
     const spec = this.#searchSpec(call, options, text);
-    const argument = this.#argument(target, targetType);
     const resultType = this.#collectionType(call);
     if (resultType === undefined) {
       refuse(call, "Search hits need an authored result layout.", name);
@@ -1631,6 +1868,12 @@ class QueryBuilder {
     const keyType = spec.variant === "Text"
       ? this.#array(this.#context.internTypeDef({ variant: "String" }))
       : this.#returnType(callback);
+    const { argument, type: targetType } = text
+      ? {
+        argument: this.#argument(target, this.#type(target)),
+        type: this.#type(target),
+      }
+      : this.#vectorTarget(target, keyType);
     let sources: IndexedSearchSource[] | undefined;
     let fallback: Collection | undefined;
     let rows = this.#collectionType(receiver);
@@ -1682,9 +1925,12 @@ class QueryBuilder {
       resultType,
       sources !== undefined,
     );
-    const relations = sources && branches
-      ? new Set(branches.map(({ relation }) => relation.relation))
-      : new Set(this.#relations);
+    const { relations, scans } = sources && branches
+      ? {
+        relations: new Set(branches.map(({ relation }) => relation.relation)),
+        scans: new Set<RelationId>(),
+      }
+      : this.#receiverRelations(fallback!.edge);
     this.#record(
       call,
       name,
@@ -1694,7 +1940,7 @@ class QueryBuilder {
         indexed: sources !== undefined,
       },
       true,
-      sources ? new Set() : relations,
+      scans,
     );
     return this.#add(
       resultType,
@@ -1708,18 +1954,102 @@ class QueryBuilder {
           site,
         }
         : {
-          variant: "ApplyWithArguments",
-          sources: [fallback!.edge],
-          arguments: [argument],
+          variant: "RecomputedSearch",
+          from: fallback!.edge,
+          target: argument,
           function: functionId,
-          site,
+          direction: { variant: text ? "Descending" : "Ascending" },
         },
       sources?.length === 1
-        ? {
-          identity: { variant: "Input", from: sources[0].from.node },
-        }
-        : undefined,
+        ? { identity: { variant: "Input", from: sources[0].from.node } }
+        : { identity: fallback?.identity ?? { variant: "Untraced" } },
     );
+  }
+
+  /** Adapts absent targets and numeric embeddings to the key's vector type. */
+  #vectorTarget(node: ts.Expression, key: TypeId): {
+    argument: QueryArgument;
+    type: TypeId;
+  } {
+    const authored = this.#type(node);
+    const definition = this.#context.typeDef(authored);
+    const keyDef = this.#context.typeDef(key);
+    const vector = keyDef.variant === "Optional" ? keyDef.value : key;
+    const payload = definition.variant === "Optional"
+      ? definition.value
+      : authored;
+    const target = this.#context.typeDef(payload);
+    if (target.variant === "Vector") {
+      return { argument: this.#argument(node, authored), type: authored };
+    }
+    const vectorDef = this.#context.typeDef(vector);
+    const empty = target.variant === "Unit";
+    if (
+      vectorDef.variant !== "Vector" ||
+      (!empty && (vectorDef.source.variant !== "Numbers" ||
+        target.variant !== "Array" ||
+        this.#context.typeDef(target.element).variant !== "Number"))
+    ) refuse(node, "Nearest needs a vector target of the key's source.");
+    const type = this.#context.internTypeDef({
+      variant: "Optional",
+      value: vector,
+    });
+    const none = (scope: BodyScope) =>
+      scope.emit({ variant: "OptionalNone" }, type);
+    if (
+      empty && ts.isIdentifier(unwrap(node)) &&
+      unwrap(node).getText() === "undefined" &&
+      !symbolAt(this.#context.checker, unwrap(node))?.valueDeclaration
+    ) {
+      const fn = this.#dependency(
+        buildExpression(this.#context, node, [], type, none),
+      );
+      return { argument: { variant: "Compute", function: fn }, type };
+    }
+    const argument = this.#argument(node, authored);
+    if (argument.variant !== "Parameter") {
+      throw new TypeError("Expected target parameter");
+    }
+    const fn = this.#dependency(buildExpression(
+      this.#context,
+      node,
+      [authored],
+      type,
+      (scope, [value]) => {
+        if (empty) return none(scope);
+        const convert = (numbers: BodyValue) =>
+          scope.emit({
+            variant: "OptionalSome",
+            value: scope.slot(scope.emit({
+              variant: "ToVector",
+              numbers: scope.slot(numbers),
+            }, vector)),
+          }, type);
+        return definition.variant === "Optional"
+          ? scope.when(
+            scope.emit(
+              { variant: "OptionalIsSome", value: scope.slot(value) },
+              this.#bool(),
+            ),
+            type,
+            () =>
+              convert(scope.emit({
+                variant: "OptionalGet",
+                value: scope.slot(value),
+              }, payload)),
+            () => none(scope),
+          )
+          : convert(value);
+      },
+    ));
+    return {
+      argument: {
+        variant: "ComputeWithParameter",
+        id: argument.id,
+        function: fn,
+      },
+      type,
+    };
   }
 
   #searchFallbackReason(raw: ts.Expression): string {
@@ -1966,12 +2296,13 @@ class QueryBuilder {
         ...(text ? [[2, field(spanArray)] as const] : []),
       ]),
     });
-    const entryType = indexed
-      ? this.#context.internTypeDef({
-        variant: "Record",
-        fields: new Map([[0, field(this.#int())], [1, field(hit)]]),
-      })
-      : hit;
+    const entryType = this.#context.internTypeDef({
+      variant: "Record",
+      fields: new Map([[0, field(this.#int())], [1, field(hit)], [
+        2,
+        field(number),
+      ]]),
+    });
     const result = this.#array(entryType);
     const keys = this.#array(keyType);
     const parameters = indexed
@@ -2003,6 +2334,7 @@ class QueryBuilder {
           }, this.#array(rank));
           return scope.mapValues(ranks, result, (entry) => {
             const position = read(entry, 0, this.#int());
+            const rank = read(entry, 1, number);
             const record = [
               {
                 field: item.fieldId,
@@ -2012,7 +2344,7 @@ class QueryBuilder {
               },
               {
                 field: measure.fieldId,
-                value: scope.slot(read(entry, 1, number)),
+                value: scope.slot(rank),
               },
             ];
             if (spans) {
@@ -2046,15 +2378,14 @@ class QueryBuilder {
               { variant: "RecordNew", fields: record },
               hit,
             );
-            return indexed
-              ? scope.emit({
-                variant: "RecordNew",
-                fields: [{ field: 0, value: scope.slot(position) }, {
-                  field: 1,
-                  value: scope.slot(value),
-                }],
-              }, entryType)
-              : value;
+            return scope.emit({
+              variant: "RecordNew",
+              fields: [
+                { field: 0, value: scope.slot(position) },
+                { field: 1, value: scope.slot(value) },
+                { field: 2, value: scope.slot(rank) },
+              ],
+            }, entryType);
           });
         },
       ),

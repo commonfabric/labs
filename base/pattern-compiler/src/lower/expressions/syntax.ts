@@ -117,4 +117,5 @@ export const availabilityGuards = new Map<
   ["hasError", ["Error"]],
   ["isObsolete", ["Obsolete"]],
   ["isUnavailable", ["Pending", "Syncing", "Refused", "Error", "Obsolete"]],
+  ["isReady", ["Pending", "Syncing", "Refused", "Error", "Obsolete"]],
 ]);

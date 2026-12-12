@@ -80,15 +80,17 @@ batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent event.
 The host owns transaction delivery, including dispatch of staged sent events.
 
 Direct queries recompute from the snapshot and the overlay. The reference
-evaluates scans, reference lookups, point reads, filters, maps, joins, groups,
-windows, unions, and distinct keys. It preserves field labels separately from
-the labels of membership and order. A mixed-label relation supplies a stable
-existence ceiling in the world or its membership policy. `RowExists` uses the
-same confidentiality label for presence and absence and carries no integrity
-witnesses. Query materialization and `RowGet` apply the same field integrity
-requirements. Distinct projects the fields of its key. A window compares the
-explicit keys, the upstream order, and the row identifier in that order. Each
-row returned by a window query exposes that position through
+evaluates scans, array bindings, reference lookups, point reads, filters, maps,
+joins, groups, windows, unions, and distinct keys. It also evaluates indexed and
+recomputed search over authorized rows. Its search windows retain the hit's
+measure, input order, and identity in the cursor. It preserves field labels
+separately from the labels of membership and order. A mixed-label relation
+supplies a stable existence ceiling in the world or its membership policy.
+`RowExists` uses the same confidentiality label for presence and absence and
+carries no integrity witnesses. Query materialization and `RowGet` apply the
+same field integrity requirements. Distinct projects the fields of its key. A
+window compares the explicit keys, the upstream order, and the row identifier in
+that order. Each row returned by a window query exposes that position through
 `Datum::query_cursor()`. A host can save the cursor in `World::cursors` under an
 opaque token labeled with the row's label. Passing that token as the next
 window's anchor seeks after the saved position even if the row was deleted. A

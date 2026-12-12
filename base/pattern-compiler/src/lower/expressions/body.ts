@@ -1538,21 +1538,22 @@ class Builder implements BodyScope {
         refuse(node, "Expected one guarded input.", name);
       }
       const value = this.expression(node.arguments[0]);
-      if (
-        value.frame !== this.#root ||
-        value.id >= this.#root.parameters.length ||
-        this.#def(value.type).variant !== "Available"
-      ) {
-        refuse(
-          node,
-          "The guard needs an availability-aware entry parameter.",
-          name,
-        );
+      const type = this.#def(value.type);
+      const payload = type.variant === "Optional"
+        ? this.#def(type.value)
+        : type;
+      if (payload.variant !== "Available") {
+        // A row field carrying an ordinary value has no availability reason.
+        return this.literal({ variant: "Bool", value: name === "isReady" });
       }
-      const reason = this.emit(
-        { variant: "ReasonOf", input: value.id },
-        this.#type({ variant: "UnavailableReason" }),
-      );
+      const reason =
+        type.variant === "Available" && value.frame === this.#root &&
+          value.id < this.#root.parameters.length
+          ? this.emit(
+            { variant: "ReasonOf", input: value.id },
+            this.#type({ variant: "UnavailableReason" }),
+          )
+          : value;
       const matches = (index: number): Value => {
         const matched = this.emit({
           variant: "ReasonIs",
@@ -1566,7 +1567,8 @@ class Builder implements BodyScope {
           () => matches(index + 1),
         );
       };
-      return matches(0);
+      const unavailable = matches(0);
+      return name === "isReady" ? this.#not(unavailable) : unavailable;
     }
     if (name === "toVector" && node.arguments.length === 1) {
       const numbers = this.expression(

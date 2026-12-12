@@ -243,7 +243,8 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                 | Operator::Members { from, .. }
                 | Operator::Distinct { from, .. }
                 | Operator::TextSearch { from, .. }
-                | Operator::Nearest { from, .. } => pending.push(from.row_type),
+                | Operator::Nearest { from, .. }
+                | Operator::RecomputedSearch { from, .. } => pending.push(from.row_type),
                 Operator::Join { left, right, .. } => {
                     pending.extend([left.row_type, right.row_type]);
                 }

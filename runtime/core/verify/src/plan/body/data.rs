@@ -494,7 +494,18 @@ impl InstructionCheck<'_, '_, '_> {
                 0
             }
             Operation::ReasonIs { value, .. } => {
-                self.operand(*value, &TypeDef::UnavailableReason)?;
+                let ty = self.value(*value)?.ty;
+                let ty = match s.ty(ty)? {
+                    TypeDef::Optional { value } => *value,
+                    _ => ty,
+                };
+                require(
+                    matches!(
+                        s.ty(ty)?,
+                        TypeDef::UnavailableReason | TypeDef::Available { .. }
+                    ),
+                    OperandType,
+                )?;
                 self.result(&TypeDef::Bool)?;
                 0
             }

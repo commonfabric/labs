@@ -642,6 +642,7 @@ const queryArgument = tagged({
   Column: [2, { field: u32 }],
   Compute: [3, { function: u32 }],
   GuardedParameter: [4, { id: u32, path: list(u32), available: bool }],
+  ComputeWithParameter: [5, { id: u32, function: u32 }],
 });
 
 /** Query argument. */
@@ -670,6 +671,7 @@ const aggregateKind = tagged({
   Max: [3],
   Exists: [4],
   Average: [5],
+  Collect: [6],
 });
 
 /** Aggregate kind. */
@@ -679,6 +681,7 @@ const windowAnchor = tagged({
   Start: [0],
   End: [1],
   Cursor: [2, { value: queryArgument }],
+  Slice: [3],
 });
 
 /** Window anchor. */
@@ -1696,6 +1699,12 @@ const operator = tagged({
     rows: u32,
     function: u32,
     site: digest,
+  }],
+  RecomputedSearch: [20, {
+    from: queryEdge,
+    target: queryArgument,
+    function: u32,
+    direction,
   }],
 });
 

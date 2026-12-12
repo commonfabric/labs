@@ -10,6 +10,8 @@ use commonfabric_core_ir::{
     plan::*,
 };
 
+use commonfabric_core_oplib::text::relative_index;
+
 use super::{Datum, MAX_ELEMENTS, Machine, RunFault, Slot, Step, Value};
 use crate::plan_exec::{
     QueryCursor, QueryOrder, Row, RowKey, numeric, value::btree_allocation_bytes,
@@ -190,6 +192,26 @@ impl<'p> Machine<'p, '_, '_> {
         };
         match &node.operator {
             Operator::Scan { relation } => self.scan(*relation),
+            Operator::Input { input, arguments } if arguments.is_empty() => {
+                let binding = self.plan.inputs.get(input).ok_or(RunFault::InvalidPlan)?;
+                if !matches!(
+                    self.plan.types.get(binding.ty.0 as usize),
+                    Some(TypeDef::Array { .. })
+                ) {
+                    return Err(RunFault::PolicyUnavailable.into());
+                }
+                let value = self
+                    .environment
+                    .world
+                    .inputs
+                    .get(input)
+                    .ok_or(RunFault::PolicyUnavailable)?;
+                self.use_read_label(&value.label)?;
+                self.check_integrity(binding.requires_integrity, &value.label)?;
+                let mut site = [0; 32];
+                site[..4].copy_from_slice(&input.0.to_le_bytes());
+                self.array_query_rows(value, SiteId(site))
+            }
             Operator::PointRead {
                 relation,
                 reference,
@@ -305,10 +327,16 @@ impl<'p> Machine<'p, '_, '_> {
                 function,
                 ..
             } => {
+                let target = self.query_argument(target, parameters, calls)?;
+                self.use_read_label(&target.label)?;
+                if *target.value == Value::Undefined {
+                    return Ok(Vec::new());
+                }
                 let mut selected = Vec::new();
-                let mut identities = Vec::new();
+                let mut origins = Vec::new();
                 let mut keys = Vec::new();
-                for source in sources {
+                let mut direction = Direction::Ascending;
+                for (branch, source) in sources.iter().enumerate() {
                     let Operator::Scan { relation } = definitions
                         .get(source.from.node.0 as usize)
                         .ok_or(RunFault::InvalidPlan)?
@@ -323,11 +351,19 @@ impl<'p> Machine<'p, '_, '_> {
                         .and_then(|rel| rel.indexes.get(&source.index))
                         .ok_or(RunFault::InvalidPlan)?;
                     let IndexDef::Search {
-                        key, filter, parts, ..
+                        key,
+                        filter,
+                        parts,
+                        spec,
+                        ..
                     } = def
                     else {
                         return Err(RunFault::InvalidPlan.into());
                     };
+                    if matches!(spec, SearchSpec::Text { .. }) {
+                        direction = Direction::Descending;
+                    }
+                    let branch_order = self.query_order(QueryOrder::Ordinal(branch as u64))?;
                     self.reserve_query_values(source.parts.len(), 64)?;
                     let parts = parts
                         .iter()
@@ -357,7 +393,11 @@ impl<'p> Machine<'p, '_, '_> {
                         }
                         if matches {
                             self.reserve_query_values(3, 64)?;
-                            identities.push(row.id);
+                            let order = self.order_tuple(vec![
+                                Rc::clone(&branch_order),
+                                Rc::clone(&row.order),
+                            ])?;
+                            origins.push((row.id, order));
                             keys.push(self.query_function(
                                 *key,
                                 vec![row.record.clone()],
@@ -373,7 +413,6 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                 }
                 let label = self.operation_label()?;
-                let target = self.query_argument(target, parameters, calls)?;
                 let result = self.query_function(
                     *function,
                     vec![
@@ -383,33 +422,29 @@ impl<'p> Machine<'p, '_, '_> {
                     ],
                     calls,
                 )?;
-                self.use_read_label(&result.label)?;
-                let Value::Array(hits) = &*result.value else {
-                    return Err(RunFault::InvalidPlan.into());
-                };
-                let mut output = Vec::new();
-                let mut seen = std::collections::BTreeSet::new();
-                for (rank, hit) in hits.iter().enumerate() {
-                    let Value::Record(fields) = &*hit.value else {
-                        return Err(RunFault::InvalidPlan.into());
-                    };
-                    self.use_read_label(&hit.label)?;
-                    let position = fields.get(&0).ok_or(RunFault::InvalidPlan)?;
-                    self.use_read_label(&position.label)?;
-                    let Value::Int(position) = *position.value else {
-                        return Err(RunFault::InvalidPlan.into());
-                    };
-                    let position = usize::try_from(position).map_err(|_| RunFault::InvalidPlan)?;
-                    let id = *identities.get(position).ok_or(RunFault::InvalidPlan)?;
-                    self.reserve_query_values(1, 32)?;
-                    if !seen.insert(position) {
-                        return Err(RunFault::InvalidPlan.into());
-                    }
-                    let record = fields.get(&1).ok_or(RunFault::InvalidPlan)?.clone();
-                    let order = self.query_order(QueryOrder::Ordinal(rank as u64))?;
-                    self.push_query_row(&mut output, QueryRow { id, record, order })?;
+                self.ranked_search_rows(&result, &origins, &direction)
+            }
+            Operator::RecomputedSearch {
+                from,
+                target,
+                function,
+                direction,
+            } => {
+                let target = self.query_argument(target, parameters, calls)?;
+                self.use_read_label(&target.label)?;
+                if *target.value == Value::Undefined {
+                    return Ok(Vec::new());
                 }
-                Ok(output)
+                let input = rows(from)?;
+                self.reserve_query_values(input.len(), 64)?;
+                let origins = input
+                    .iter()
+                    .map(|row| (row.id, Rc::clone(&row.order)))
+                    .collect::<Vec<_>>();
+                let mut args = self.query_arrays(std::slice::from_ref(from), nodes)?;
+                args.push(target);
+                let result = self.query_function(*function, args, calls)?;
+                self.ranked_search_rows(&result, &origins, direction)
             }
             Operator::ApplyWithArguments {
                 sources,
@@ -435,6 +470,56 @@ impl<'p> Machine<'p, '_, '_> {
             | Operator::Nearest { .. }
             | Operator::CollectionPointRead { .. } => Err(RunFault::PolicyUnavailable.into()),
         }
+    }
+
+    /// Attaches each hit to its source row and its reusable search cursor keys.
+    fn ranked_search_rows(
+        &mut self,
+        result: &Datum,
+        origins: &[(Id, Rc<QueryOrder>)],
+        direction: &Direction,
+    ) -> Step<Vec<QueryRow>> {
+        self.use_read_label(&result.label)?;
+        let Value::Array(hits) = &*result.value else {
+            return Err(RunFault::InvalidPlan.into());
+        };
+        let mut output = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for hit in hits {
+            let Value::Record(fields) = &*hit.value else {
+                return Err(RunFault::InvalidPlan.into());
+            };
+            self.use_read_label(&hit.label)?;
+            let position = fields.get(&0).ok_or(RunFault::InvalidPlan)?;
+            self.use_read_label(&position.label)?;
+            let Value::Int(position) = *position.value else {
+                return Err(RunFault::InvalidPlan.into());
+            };
+            let position = usize::try_from(position).map_err(|_| RunFault::InvalidPlan)?;
+            let (id, input_order) = origins.get(position).ok_or(RunFault::InvalidPlan)?;
+            self.reserve_query_values(1, 32)?;
+            if !seen.insert(position) {
+                return Err(RunFault::InvalidPlan.into());
+            }
+            let record = fields.get(&1).ok_or(RunFault::InvalidPlan)?.clone();
+            let score = fields.get(&2).ok_or(RunFault::InvalidPlan)?.clone();
+            self.query_key(&score)?;
+            let score = self.query_order(QueryOrder::Field {
+                value: score,
+                direction: direction.clone(),
+            })?;
+            let identity = self.query_order(QueryOrder::Identity(*id))?;
+            let order = self.order_tuple(vec![score, Rc::clone(input_order), identity])?;
+            self.push_query_row(
+                &mut output,
+                QueryRow {
+                    id: *id,
+                    record,
+                    order,
+                },
+            )?;
+        }
+        Ok(output)
     }
 
     fn query_arrays(&mut self, sources: &[QueryEdge], nodes: &[Vec<QueryRow>]) -> Step<Vec<Datum>> {
@@ -463,6 +548,10 @@ impl<'p> Machine<'p, '_, '_> {
         calls: usize,
     ) -> Step<Vec<QueryRow>> {
         let result = self.query_function(function, args, calls)?;
+        self.array_query_rows(&result, site)
+    }
+
+    fn array_query_rows(&mut self, result: &Datum, site: SiteId) -> Step<Vec<QueryRow>> {
         self.use_read_label(&result.label)?;
         let Value::Array(values) = &*result.value else {
             return Err(RunFault::InvalidPlan.into());
@@ -527,7 +616,11 @@ impl<'p> Machine<'p, '_, '_> {
                 for field in path {
                     self.charge(1)?;
                     self.use_read_label(&value.label)?;
-                    if matches!(*value.value, Value::Reason(_)) {
+                    if let Value::Some(child) = &*value.value {
+                        value = child.clone();
+                        self.use_read_label(&value.label)?;
+                    }
+                    if matches!(*value.value, Value::Reason(_) | Value::Undefined) {
                         return self.with_branch(value);
                     }
                     let Value::Record(fields) = &*value.value else {
@@ -540,10 +633,15 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                     .ok_or(RunFault::InvalidPlan)?;
                     ty = declared.ty;
-                    value = fields
-                        .get(&field.0)
-                        .cloned()
-                        .ok_or(RunFault::InvalidValue)?;
+                    value = match fields.get(&field.0) {
+                        Some(value) => value.clone(),
+                        None if declared.optional => Datum::new(Value::Undefined, value.label),
+                        None => return Err(RunFault::InvalidValue.into()),
+                    };
+                    if let Value::Some(child) = &*value.value {
+                        self.use_read_label(&value.label)?;
+                        value = child.clone();
+                    }
                     value = self.guarded_integrity(declared.requires_integrity, value)?;
                 }
                 self.with_branch(value)
@@ -551,6 +649,11 @@ impl<'p> Machine<'p, '_, '_> {
             QueryArgument::Constant { id } => self.constant(*id),
             QueryArgument::Compute { function } => {
                 self.query_function(*function, Vec::new(), calls)
+            }
+            QueryArgument::ComputeWithParameter { id, function } => {
+                let value =
+                    self.query_argument(&QueryArgument::Parameter { id: *id }, parameters, calls)?;
+                self.query_function(*function, vec![value], calls)
             }
             QueryArgument::Column { .. } => Err(RunFault::InvalidPlan.into()),
         }
@@ -861,10 +964,20 @@ impl<'p> Machine<'p, '_, '_> {
         parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
     ) -> Step<Vec<QueryRow>> {
-        let count = self.window_bound(&spec.count, parameters, calls)?;
-        let offset = match &spec.offset {
-            Some(offset) => self.window_bound(offset, parameters, calls)?,
-            None => 0,
+        let (offset, count) = if spec.anchor == WindowAnchor::Slice {
+            let length = rows.len();
+            let offset = match &spec.offset {
+                Some(offset) => self.slice_bound(offset, parameters, calls, length, 0)?,
+                None => 0,
+            };
+            let end = self.slice_bound(&spec.count, parameters, calls, length, length)?;
+            (offset, end.saturating_sub(offset))
+        } else {
+            let offset = match &spec.offset {
+                Some(offset) => self.window_bound(offset, parameters, calls)?,
+                None => 0,
+            };
+            (offset, self.window_bound(&spec.count, parameters, calls)?)
         };
         let world = self.environment.world;
         let cursor = match &spec.anchor {
@@ -954,6 +1067,28 @@ impl<'p> Machine<'p, '_, '_> {
             return Err(RunFault::Range.into());
         }
         Ok(n as usize)
+    }
+
+    /// Applies the source language's slice bounds to the current input length.
+    fn slice_bound(
+        &mut self,
+        argument: &QueryArgument,
+        parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
+        calls: usize,
+        length: usize,
+        missing: usize,
+    ) -> Step<usize> {
+        let value = self.query_argument(argument, parameters, calls)?;
+        self.use_read_label(&value.label)?;
+        let value = match &*value.value {
+            Value::Undefined => return Ok(missing),
+            Value::Some(child) => {
+                self.use_read_label(&child.label)?;
+                &child.value
+            }
+            _ => &value.value,
+        };
+        Ok(relative_index(numeric::index(value)?, length))
     }
 
     /// Saves the window's total sort key for any downstream operator.
@@ -1136,7 +1271,8 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
         | Operator::Map { from, .. }
         | Operator::Group { from, .. }
         | Operator::Window { from, .. }
-        | Operator::Distinct { from, .. } => vec![from],
+        | Operator::Distinct { from, .. }
+        | Operator::RecomputedSearch { from, .. } => vec![from],
         Operator::Join { left, right, .. } => vec![left, right],
         Operator::IndexedSearch { sources, .. } => {
             sources.iter().map(|source| &source.from).collect()

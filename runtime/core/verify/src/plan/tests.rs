@@ -3648,3 +3648,92 @@ fn named_imports_resolve_against_verified_hashes_and_compare_type_shapes() {
         InvalidBinding,
     );
 }
+
+#[test]
+fn scalar_distinct_requires_a_key_of_its_output_type() {
+    let mut plan = query_fixture();
+    let add_signature = |plan: &mut ExecutablePlan, parameters, result| {
+        let id = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Signature { parameters, result });
+        id
+    };
+    let signature = add_signature(&mut plan, vec![ROW], INT);
+    let mut project = function(signature, vec![ROW], FunctionKind::Pure);
+    project.body.instructions = vec![instruction(
+        Some(INT),
+        Operation::Constant {
+            constant: ConstantId(0),
+        },
+    )];
+    project.body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    let project_id = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(project);
+    let signature = add_signature(&mut plan, vec![INT], INT);
+    let mut key = function(signature, vec![INT], FunctionKind::Pure);
+    key.body.exit = Exit::Return {
+        value: Some(ValueId(0)),
+    };
+    let key_id = FunctionId(plan.functions.len() as u32);
+    plan.functions.push(key);
+    let edge = |node, row_type| QueryEdge {
+        node: NodeId(node),
+        row_type,
+    };
+    let query = QueryId(1);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                plan.queries[&QUERY].nodes[0].clone(),
+                QueryNode {
+                    row_type: INT,
+                    operator: Operator::Map {
+                        from: edge(0, ROW),
+                        function: project_id,
+                        sub_key: None,
+                    },
+                },
+                QueryNode {
+                    row_type: INT,
+                    operator: Operator::Distinct {
+                        from: edge(1, INT),
+                        key: key_id,
+                        site: SITE,
+                    },
+                },
+            ],
+            output: edge(2, INT),
+            viewer_dependent: false,
+            inputs: BTreeSet::from([ViewInput::Relation { relation: RELATION }]),
+            identity: ElementIdentity::Distinct {
+                key: key_id,
+                site: SITE,
+            },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![],
+        },
+    );
+    assert!(verify_plan(&plan).is_ok());
+    mutation(&plan, QueryOperatorType, |plan| {
+        let signature = add_signature(plan, vec![INT], STRING);
+        let constant = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: STRING,
+            value: Literal::String {
+                value: "key".into(),
+            },
+        });
+        let key = &mut plan.functions[key_id.0 as usize];
+        key.signature = signature;
+        key.body
+            .instructions
+            .push(instruction(Some(STRING), Operation::Constant { constant }));
+        key.body.exit = Exit::Return {
+            value: Some(ValueId(1)),
+        };
+    });
+}

@@ -39,7 +39,8 @@ fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
         | Operator::Members { from, .. }
         | Operator::Distinct { from, .. }
         | Operator::TextSearch { from, .. }
-        | Operator::Nearest { from, .. } => vec![from],
+        | Operator::Nearest { from, .. }
+        | Operator::RecomputedSearch { from, .. } => vec![from],
         Operator::Scan { .. }
         | Operator::Input { .. }
         | Operator::PointRead { .. }
@@ -369,6 +370,9 @@ impl QueryCheck<'_, '_> {
                 Ok(ty.ty)
             }
             QueryArgument::Compute { function } => self.function(*function, row.as_slice()),
+            QueryArgument::ComputeWithParameter { id, function } => {
+                self.function(*function, &[self.parameter_path(*id, &[])?])
+            }
         }
     }
 
@@ -388,7 +392,6 @@ impl QueryCheck<'_, '_> {
                 _ => return Err(QueryOperatorType),
             }
             .ok_or(UnknownField(field))?;
-            require(!field.optional, QueryOperatorType)?;
             ty = field.ty;
         }
         Ok(ty)
@@ -413,14 +416,19 @@ impl QueryCheck<'_, '_> {
 
     pub fn window(&self, row: TypeId, spec: &Window) -> Check {
         self.schema.order(row, &spec.order)?;
+        let slice = spec.anchor == WindowAnchor::Slice;
+        require(!slice || spec.direction == Direction::Ascending, QueryOrder)?;
         for arg in spec.offset.iter().chain([&spec.count]) {
-            require(
-                matches!(
-                    self.schema.ty(self.argument(arg, None)?)?,
-                    TypeDef::Int | TypeDef::Number
-                ),
-                QueryOperatorType,
-            )?;
+            let ty = self.schema.ty(self.argument(arg, None)?)?;
+            let valid = match ty {
+                TypeDef::Int | TypeDef::Number => true,
+                TypeDef::Unit => slice,
+                TypeDef::Optional { value } if slice => {
+                    matches!(self.schema.ty(*value)?, TypeDef::Int | TypeDef::Number)
+                }
+                _ => false,
+            };
+            require(valid, QueryOperatorType)?;
         }
         if let WindowAnchor::Cursor { value } = &spec.anchor {
             require(
@@ -495,7 +503,8 @@ impl QueryCheck<'_, '_> {
                 ..
             }
             | Operator::TextSearch { from, .. }
-            | Operator::Nearest { from, .. } => trace(from),
+            | Operator::Nearest { from, .. }
+            | Operator::RecomputedSearch { from, .. } => trace(from),
             Operator::Map {
                 from,
                 sub_key: Some(sub),
@@ -739,7 +748,14 @@ impl QueryCheck<'_, '_> {
                 let row = edge(from)?;
                 let key = self.function(*key, &[row])?;
                 require(
-                    s.ordered(key)? || matches!(s.ty(key)?, TypeDef::Record { .. }),
+                    s.ordered(key)?
+                        || matches!(
+                            s.ty(key)?,
+                            TypeDef::Record { .. }
+                                | TypeDef::Reference {
+                                    kind: RefKind::RowRef { .. }
+                                }
+                        ),
                     QueryOperatorType,
                 )?;
                 let columns = s.row(out)?;
@@ -872,7 +888,11 @@ impl QueryCheck<'_, '_> {
             }
             Operator::Distinct { from, key, .. } => {
                 equal(edge(from)?)?;
-                require(s.ordered(self.function(*key, &[out])?)?, QueryOperatorType)?;
+                let key = self.function(*key, &[out])?;
+                require(
+                    s.ordered(key)? && (matches!(s.ty(out)?, TypeDef::Row { .. }) || key == out),
+                    QueryOperatorType,
+                )?;
             }
             Operator::IndexedSearch {
                 sources,
@@ -944,24 +964,30 @@ impl QueryCheck<'_, '_> {
                     matches!(s.ty(params[0])?, TypeDef::Array { element } if element == rows),
                     QueryOperatorType,
                 )?;
-                let TypeDef::Array { element } = s.ty(result)? else {
-                    return Err(QueryOperatorType);
-                };
-                let TypeDef::Record { fields } = s.ty(*element)? else {
-                    return Err(QueryOperatorType);
-                };
+                self.search_hits(result, out)?;
+                self.function_dependencies(*function)?;
+            }
+            Operator::RecomputedSearch {
+                from,
+                target,
+                function,
+                ..
+            } => {
+                let row = edge(from)?;
+                let target = self.argument(target, None)?;
+                let (params, result) = s.pure(*function)?;
                 require(
-                    fields.len() == 2
-                        && fields.get(&0).is_some_and(|field| {
-                            !field.optional
-                                && field.requires_integrity.is_none()
-                                && matches!(s.ty(field.ty), Ok(TypeDef::Int))
-                        })
-                        && fields.get(&1).is_some_and(|field| {
-                            !field.optional && field.requires_integrity.is_none() && field.ty == out
-                        }),
+                    params.len() == 2
+                        && params[1] == target
+                        && matches!(s.ty(params[0])?, TypeDef::Array { element } if *element == row),
+                    FunctionSignature,
+                )?;
+                require(
+                    matches!(s.ty(target)?, TypeDef::String)
+                        || s.search_vector_type(target).is_ok(),
                     QueryOperatorType,
                 )?;
+                self.search_hits(result, out)?;
                 self.function_dependencies(*function)?;
             }
             Operator::TextSearch {
@@ -1038,6 +1064,32 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
+    /// Checks the executor's (source position, authored hit, score or distance) tuple.
+    fn search_hits(&self, result: TypeId, out: TypeId) -> Check {
+        let s = self.schema;
+        let TypeDef::Array { element } = s.ty(result)? else {
+            return Err(QueryOperatorType);
+        };
+        let TypeDef::Record { fields } = s.ty(*element)? else {
+            return Err(QueryOperatorType);
+        };
+        require(
+            fields.len() == 3
+                && (0..3).all(|id| {
+                    fields.get(&id).is_some_and(|field| {
+                        !field.optional
+                            && field.requires_integrity.is_none()
+                            && match id {
+                                0 => matches!(s.ty(field.ty), Ok(TypeDef::Int)),
+                                1 => field.ty == out,
+                                _ => matches!(s.ty(field.ty), Ok(TypeDef::Number)),
+                            }
+                    })
+                }),
+            QueryOperatorType,
+        )
+    }
+
     fn incremental(
         &self,
         query: QueryId,
@@ -1049,7 +1101,8 @@ impl QueryCheck<'_, '_> {
         match operator {
             Operator::Apply { .. }
             | Operator::ApplyWithArguments { .. }
-            | Operator::IndexedSearch { .. } => Err(QueryIncremental),
+            | Operator::IndexedSearch { .. }
+            | Operator::RecomputedSearch { .. } => Err(QueryIncremental),
             Operator::Lookup { from, field } => {
                 let source = s.relation(source(from)?)?;
                 require(source.indexes.values().any(|index| matches!(index, IndexDef::Inverse { reference } if reference == field)), QueryIncremental)
@@ -1169,6 +1222,12 @@ impl QueryCheck<'_, '_> {
             AggregateKind::Exists => matches!(s.ty(out.ty)?, TypeDef::Bool) && !out.optional,
             AggregateKind::Min | AggregateKind::Max => {
                 value == Some(out.ty) && s.ordered(out.ty)?
+            }
+            AggregateKind::Collect => {
+                value.is_none()
+                    && aggregate.empty.is_none()
+                    && !out.optional
+                    && matches!(s.ty(out.ty)?, TypeDef::Array { element } if *element == row)
             }
             AggregateKind::Sum | AggregateKind::Average => {
                 value == Some(out.ty)

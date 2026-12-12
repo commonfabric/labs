@@ -939,3 +939,99 @@ fn stored_occurrence_order_contributes_to_scan_order() {
     }
     assert_eq!(views[0], views[1]);
 }
+
+#[test]
+fn scalar_distinct_projects_the_canonical_key_after_witnesses_reorder() {
+    let mut fixture = Fixture::new();
+    let (mut plan, _) = query_fixture(&mut fixture);
+    let project = field_reader(&mut plan, ROW, Some(RELATION), FIELD);
+    let mut key = Body::new(&[INT]);
+    let value = key.add(constant(0), Some(INT));
+    let key = typed_function(
+        &mut plan,
+        key.finish(ret(value.0)),
+        INT,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
+    let query = QueryId(plan.queries.len() as u32);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: RELATION },
+                },
+                QueryNode {
+                    row_type: INT,
+                    operator: Operator::Map {
+                        from: edge(0, ROW),
+                        function: project,
+                        sub_key: None,
+                    },
+                },
+                QueryNode {
+                    row_type: INT,
+                    operator: Operator::Distinct {
+                        from: edge(1, INT),
+                        key,
+                        site: SiteId([7; 32]),
+                    },
+                },
+            ],
+            output: edge(2, INT),
+            viewer_dependent: false,
+            inputs: BTreeSet::from([ViewInput::Relation { relation: RELATION }]),
+            identity: ElementIdentity::Distinct {
+                key,
+                site: SiteId([7; 32]),
+            },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![],
+        },
+    );
+    let result = add_type(&mut plan, TypeDef::Array { element: INT });
+    let mut body = Body::new(&[ROW]);
+    let rows = body.add(
+        Operation::Query {
+            query,
+            arguments: vec![],
+            cardinality: Cardinality::Many,
+        },
+        Some(result),
+    );
+    let func = typed_function(
+        &mut plan,
+        body.finish(ret(rows.0)),
+        result,
+        &[],
+        FunctionKind::Handler,
+        EffectSummary {
+            reads: ReadSummary {
+                queries: BTreeSet::from([query]),
+                ..ReadSummary::default()
+            },
+            ..EffectSummary::default()
+        },
+        BTreeSet::new(),
+    );
+    let handle = typed_handler(&mut plan, func, result);
+
+    let initial = read(&mut fixture, &plan, handle);
+    for (row, (order, _)) in &mut fixture.world.row_order {
+        if row.relation == RELATION {
+            *order = 3 - *order;
+        }
+    }
+    let reordered = read(&mut fixture, &plan, handle);
+    assert_eq!(initial.result, reordered.result);
+    assert_eq!(
+        *initial.result.unwrap().value,
+        Value::Array(vec![fixture.public(Value::Int(17))])
+    );
+}

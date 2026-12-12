@@ -531,7 +531,13 @@ impl Machine<'_, '_, '_> {
             }
             ReasonIs { value, reason } => {
                 let value = self.arg(frame, *value)?;
-                Value::Bool(*value.value == Value::Reason(*reason))
+                let value = if let Value::Some(child) = &*value.value {
+                    self.operand(&child.label)?;
+                    &child.value
+                } else {
+                    &value.value
+                };
+                Value::Bool(**value == Value::Reason(*reason))
             }
             Send { handler, event } => {
                 let event = self.frozen_arg(frame, *event)?;

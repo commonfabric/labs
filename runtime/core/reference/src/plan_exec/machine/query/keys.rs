@@ -3,6 +3,7 @@
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, btree_map::Entry},
+    rc::Rc,
 };
 
 use commonfabric_core_ir::{
@@ -65,22 +66,19 @@ impl Machine<'_, '_, '_> {
             Some(commonfabric_core_ir::plan::TypeDef::Row { .. })
         ) {
             let mut seen = std::collections::BTreeSet::new();
-            let mut output = Vec::new();
+            let mut keys = Vec::new();
             for row in rows {
                 let key = self.query_function(function, vec![row.record.clone()], calls)?;
                 let id = self.query_key_id(site, &key, DeriveKey::Distinct)?;
                 if seen.insert(id) {
-                    self.reserve_query_values(1, 64)?;
-                    let record = self.canonical_distinct_key(row.record.clone())?;
-                    self.push_query_row(
-                        &mut output,
-                        QueryRow {
-                            id,
-                            record,
-                            order: row.order.clone(),
-                        },
-                    )?;
+                    self.reserve_query_values(1, 128)?;
+                    keys.push((id, key, Rc::clone(&row.order)));
                 }
+            }
+            let mut output = Vec::new();
+            for (id, key, order) in keys {
+                let record = self.canonical_distinct_key(key)?;
+                self.push_query_row(&mut output, QueryRow { id, record, order })?;
             }
             return Ok(output);
         }

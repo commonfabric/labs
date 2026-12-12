@@ -18,6 +18,7 @@ import {
   decodeExecutablePlan,
   encodeExecutablePlan,
 } from "../src/plan/codec.ts";
+import { evaluatePlainSource } from "../src/plain-eval/source.ts";
 import type {
   Block,
   CollectionRead,
@@ -34,11 +35,13 @@ import type {
   TypeDef,
   WorkCounts,
 } from "../src/plan/schema.ts";
-import lunchPoll from "../../pattern-language/survey/lunch-poll/main.tsx" with {
-  type: "text",
-};
-// @ts-types="./fixtures/source-text.d.ts"
-import es from "../../static/assets/types/es2023.d.ts" with { type: "text" };
+
+const lunchPoll = Deno.readTextFileSync(
+  new URL("../../pattern-language/survey/lunch-poll/main.tsx", import.meta.url),
+);
+const es = Deno.readTextFileSync(
+  new URL("../../static/assets/types/es2023.d.ts", import.meta.url),
+);
 
 const api = `
   export type Kept<T> = T;
@@ -68,11 +71,13 @@ const api = `
   export function isObsolete<T>(input: Available<T>): boolean;
   export function hasError<T>(input: Available<T>): boolean;
   export function isUnavailable<T>(input: Available<T>): boolean;
+  export function isReady<T>(input: Available<T>): boolean;
   export function hasIntegrity<T>(input: T): boolean;
   export function searchText<T>(rows: readonly T[], query: string, options: {
     fields: (row: T) => string[]; weights?: number[]; match?: "all" | "any"; prefix?: boolean;
   }): { item: T; score: number; spans: { field: number; start: number; end: number }[] }[];
-  export function nearest<T>(rows: readonly T[], key: (row: T) => Vector | undefined, target: Vector,
+  export function toVector(numbers: number[]): Vector;
+  export function nearest<T>(rows: readonly T[], key: (row: T) => Vector | undefined, target: Vector | number[] | undefined,
     options?: {metric?: "cosine" | "euclidean"}): { item: T; distance: number }[];
   export const UI: unique symbol;
 `;
@@ -83,6 +88,57 @@ const searchImports =
   interface Item { title: string; live: boolean; vector: Vector }
   declare const items: Item[], other: Item[], target: Vector, selected: boolean;
 `;
+
+interface NativeRun {
+  readonly query: number;
+  readonly arguments?: readonly unknown[];
+  readonly bound?: Readonly<Record<number, unknown>>;
+  readonly inputs?: Readonly<Record<number, unknown>>;
+  readonly rows?: readonly {
+    readonly relation: number;
+    readonly id: number;
+    readonly order?: number;
+    readonly fields: Readonly<Record<number, unknown>>;
+  }[];
+  readonly saveCursor?: boolean;
+}
+
+/** Runs the same canonical plan bytes through Rust verification and execution. */
+async function runNative(
+  plan: ExecutablePlan,
+  runs: readonly (NativeRun & { entry: number })[],
+): Promise<readonly { value?: unknown; fault?: string }[]> {
+  const process = new Deno.Command("cargo", {
+    args: [
+      "run",
+      "--quiet",
+      "--locked",
+      "-p",
+      "commonfabric-core-reference",
+      "--example",
+      "compiler-query-fixture",
+    ],
+    cwd: new URL("../../../runtime/core/", import.meta.url),
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const write = async () => {
+    const input = process.stdin.getWriter();
+    try {
+      await input.write(new TextEncoder().encode(JSON.stringify({
+        plan: encodeExecutablePlan(plan).bytes.toHex(),
+        runs,
+      })));
+    } finally {
+      await input.close();
+    }
+  };
+  const [result] = await Promise.all([process.output(), write()]);
+  const decoder = new TextDecoder();
+  if (!result.success) throw new Error(decoder.decode(result.stderr));
+  return JSON.parse(decoder.decode(result.stdout));
+}
 
 /** A stand-alone declaration adapter with real TypeScript symbols and plan tables. */
 function fixture(source: string) {
@@ -168,11 +224,15 @@ function fixture(source: string) {
         const fieldId = fieldIds.get(name) ?? fieldIds.size + 10;
         fieldIds.set(name, fieldId);
         const optional = Boolean(symbol.flags & ts.SymbolFlags.Optional);
+        const declaration = symbol.valueDeclaration;
+        const optionalPayload =
+          declaration && ts.isPropertySignature(declaration) &&
+            declaration.type
+            ? checker.getTypeFromTypeNode(declaration.type)
+            : checker.getNonNullableType(field);
         return [name, {
           fieldId,
-          typeId: internType(
-            optional ? checker.getNonNullableType(field) : field,
-          ),
+          typeId: internType(optional ? optionalPayload : field),
           optional,
           finite: name === "rank",
         }];
@@ -196,7 +256,7 @@ function fixture(source: string) {
     }
     if (symbols.isNamed(type.aliasSymbol, "Principal")) {
       def = { variant: "Principal" };
-    } else if (symbols.isType(type, "Vector")) {
+    } else if (!type.isUnion() && symbols.isType(type, "Vector")) {
       def = { variant: "Vector", source: { variant: "Numbers" } };
     } else if (symbols.isNamed(type.aliasSymbol, "Available")) {
       def = {
@@ -498,6 +558,127 @@ function fixture(source: string) {
       }
       return lowerQuery(context, entry);
     },
+    /** Maps authored names to the field identifiers in this test plan. */
+    record(value: Readonly<Record<string, unknown>>) {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, item]) => {
+          const id = fieldIds.get(key);
+          if (id === undefined) {
+            throw new TypeError(`Unknown fixture field ${key}`);
+          }
+          return [id, item];
+        }),
+      );
+    },
+    /** Registers an explicit native query entry and verifies the complete executable. */
+    execute(runs: readonly NativeRun[]) {
+      const entries = new Map<number, number>();
+      const requests = runs.map((run) => {
+        let entry = entries.get(run.query);
+        if (entry === undefined) {
+          const query = queries.get(run.query)!;
+          const parameters = query.parameters.filter(({ source }) =>
+            source.variant === "Caller"
+          ).map(({ ty }) => ty);
+          const result = internTypeDef({
+            variant: "Array",
+            element: query.output.rowType,
+          });
+          const signature = internTypeDef({
+            variant: "Signature",
+            parameters,
+            result,
+          });
+          entry = functions.push({
+            kind: { variant: "Pure" },
+            signature,
+            locals: [],
+            body: {
+              parameters,
+              result: undefined,
+              instructions: [{
+                result,
+                operation: {
+                  variant: "Query",
+                  query: run.query,
+                  arguments: parameters.map((_, slot) => slot),
+                  cardinality: { variant: "Many" },
+                },
+              }],
+              exit: { variant: "Return", value: parameters.length },
+            },
+            effects: {
+              reads: {
+                queries: new Set([run.query]),
+                relations: new Set(),
+                fields: new Set(),
+                throughParameters: new Map(),
+                inputs: new Set(),
+              },
+              writes: new Set(),
+              writesThroughParameters: new Map(),
+              creates: new Set(),
+              createsInstances: new Set(),
+              removes: new Set(),
+              sends: new Set(),
+              effects: new Set(),
+              context: new Set(),
+            },
+            calls: new Set(),
+            resultLabel: { variant: "Dynamic" },
+          }) - 1;
+          entries.set(run.query, entry);
+        }
+        return { ...run, entry };
+      });
+      return runNative(this.roundTrip(), requests);
+    },
+    /** Adds a cursor read with the total order emitted for the original slice. */
+    nextPage(query: number) {
+      const original = queries.get(query)!;
+      const { output } = original;
+      const node = original.nodes[output.node];
+      if (node.operator.variant !== "Window") {
+        throw new TypeError("Expected a window");
+      }
+      const id = original.parameters.length;
+      const count = node.operator.spec.anchor.variant === "Slice" &&
+          node.operator.spec.count.variant === "Constant"
+        ? {
+          variant: "Constant" as const,
+          id: constants.push({
+            variant: "Value",
+            ty: internTypeDef({ variant: "Int" }),
+            value: { variant: "Int", value: 10n },
+          }) - 1,
+        }
+        : node.operator.spec.count;
+      const next = queries.size;
+      queries.set(next, {
+        ...original,
+        parameters: [...original.parameters, {
+          id,
+          ty: internTypeDef({ variant: "Opaque" }),
+          source: { variant: "Caller" },
+        }],
+        nodes: [...original.nodes.slice(0, output.node), {
+          ...node,
+          operator: {
+            ...node.operator,
+            spec: {
+              ...node.operator.spec,
+              anchor: {
+                variant: "Cursor",
+                value: { variant: "Parameter", id },
+              },
+              count,
+              offset: undefined,
+            },
+          },
+        }],
+      });
+      return next;
+    },
     /** Encodes and decodes the complete plan assembled by the test. */
     roundTrip(): ExecutablePlan {
       const plan: ExecutablePlan = {
@@ -744,7 +925,7 @@ describe("compiled-row expression lowering", () => {
       const result = test.query(name);
       const { definition } = success(result);
       expect(definition.nodes[definition.output.node].operator.variant).toBe(
-        "ApplyWithArguments",
+        "RecomputedSearch",
       );
       const notices = result.diagnostics.filter(({ rule }) =>
         rule === "SEARCH-40"
@@ -771,6 +952,215 @@ describe("compiled-row expression lowering", () => {
     });
     test.roundTrip();
   });
+
+  it("attributes fallback work to the receiver and reports indexed access separately", async () => {
+    const test = fixture(
+      searchImports + `
+      const combined = other.length + items.length +
+        searchText(items.slice(0, 10), "breakfast", {fields: row => [row.title]}).length;
+      const indexed = searchText(items, "breakfast", {fields: row => [row.title]});
+      declare const shown: number;
+      const nested = { matches: indexed.slice(0, shown) };
+    `,
+    );
+    test.relation("items");
+    test.relation("other");
+    const fallback = success(test.query("combined"));
+    const indexed = success(test.query("indexed"));
+    const nested = success(test.query("nested"));
+    expect(nested.definition.nodes.map(({ operator }) => operator.variant))
+      .toEqual(["Scan", "IndexedSearch", "Window", "Apply"]);
+    for (const [site, read] of test.interface.collectionReads) {
+      if (read.variant !== "TextSearch") continue;
+      expect(read.relations).toEqual(new Set([0]));
+      expect(test.interface.relationWork.get(site)?.relationsScanned)
+        .toEqual(read.indexed ? new Set() : new Set([0]));
+    }
+    const operator =
+      indexed.definition.nodes[indexed.definition.output.node].operator;
+    if (operator.variant !== "IndexedSearch") {
+      throw new TypeError("Expected indexed search");
+    }
+    expect(operator.sources).toHaveLength(1);
+    const [{ from, index, parts }] = operator.sources;
+    expect(indexed.definition.nodes[from.node].operator)
+      .toEqual({ variant: "Scan", relation: 0 });
+    expect(parts).toEqual([]);
+    expect(test.relations.get(0)?.indexes.get(index)).toMatchObject({
+      variant: "Search",
+      site: operator.site,
+      spec: { variant: "Text" },
+    });
+    expect(test.relations.get(1)?.indexes.size).toBe(0);
+    const rows = [
+      {
+        relation: 0,
+        id: 1,
+        fields: test.record({ title: "breakfast", live: true, vector: [1] }),
+      },
+      {
+        relation: 1,
+        id: 2,
+        fields: test.record({ title: "other", live: true, vector: [1] }),
+      },
+      {
+        relation: 0,
+        id: 3,
+        fields: test.record({
+          title: "breakfast breakfast",
+          live: true,
+          vector: [1],
+        }),
+      },
+    ];
+    const [combined, hits, nestedResult] = await test.execute([
+      { query: fallback.query, rows },
+      { query: indexed.query, rows },
+      { query: nested.query, rows, arguments: [1] },
+    ]);
+    expect(combined).toEqual({ value: [5] });
+    const ranked = hits.value as readonly Readonly<Record<number, unknown>>[];
+    expect(ranked).toHaveLength(2);
+    expect(ranked[0]).toMatchObject(test.record({ item: rows[2].fields }));
+    expect(nestedResult).toEqual({
+      value: [test.record({ matches: ranked.slice(0, 1) })],
+    });
+  });
+
+  it("verifies absent vector targets and returns an empty hit list", async () => {
+    const test = fixture(
+      searchImports + `
+      import { toVector } from "${packageName}";
+      declare const absent: undefined;
+      declare const maybeVector: Vector | undefined;
+      declare const maybeNumbers: number[] | undefined;
+      const literal = nearest(items, r => r.vector, undefined, {metric: "euclidean"});
+      const expression = nearest(items, r => r.vector, absent, {metric: "euclidean"});
+      const typed = nearest(items, r => r.vector, maybeVector, {metric: "euclidean"});
+      const skippedKey = nearest(items, r => toVector([1 / 0]), undefined);
+      const skippedFallbackKey = nearest(items.slice(0, 10), r => toVector([1 / 0]), maybeVector);
+      const numbers = nearest(items.slice(0, 10), r => r.vector, maybeNumbers, {metric: "euclidean"});
+    `,
+    );
+    test.relation("items");
+    const [
+      literal,
+      expression,
+      typed,
+      skippedKey,
+      skippedFallbackKey,
+      numbers,
+    ] = [
+      "literal",
+      "expression",
+      "typed",
+      "skippedKey",
+      "skippedFallbackKey",
+      "numbers",
+    ].map((name) => success(test.query(name)));
+    const rows = [{
+      relation: 0,
+      id: 1,
+      fields: test.record({ title: "a", live: true, vector: [1] }),
+    }];
+    const results = await test.execute([
+      { query: literal.query, rows },
+      { query: expression.query, rows, arguments: [null] },
+      { query: typed.query, rows, arguments: [null] },
+      { query: skippedKey.query, rows },
+      { query: skippedFallbackKey.query, rows, arguments: [null] },
+      { query: numbers.query, rows, arguments: [null] },
+      { query: numbers.query, rows, arguments: [[0]] },
+    ]);
+    expect(results.slice(0, 6)).toEqual(
+      Array.from({ length: 6 }, () => ({ value: [] })),
+    );
+    expect(results[6]).toEqual({
+      value: [test.record({
+        item: rows[0].fields,
+        distance: 1,
+      })],
+    });
+  });
+
+  for (const fallback of [false, true]) {
+    it(`pages ${fallback ? "recomputed" : "indexed"} search windows across a change in hit ranks`, async () => {
+      const receiver = fallback ? "items.flatMap(row => [row])" : "items";
+      const test = fixture(
+        searchImports + `
+        declare const shown: number;
+        const hits = nearest(${receiver}, r => r.vector, target, {metric: "euclidean"});
+        const skipped = hits.slice(1);
+        const limited = hits.slice(0, shown);
+      `,
+      );
+      test.relation("items");
+      const skipped = success(test.query("skipped"));
+      const limited = success(test.query("limited"));
+      for (const { definition } of [skipped, limited]) {
+        expect(definition.nodes[definition.output.node].operator.variant).toBe(
+          "Window",
+        );
+        expect(
+          definition.nodes.some(({ operator }) =>
+            operator.variant === "Apply" ||
+            operator.variant === "ApplyWithArguments"
+          ),
+        ).toBe(false);
+      }
+      const row = (
+        id: number,
+        order: number,
+        distance: number,
+        title: string,
+      ) => ({
+        relation: 0,
+        id,
+        order,
+        fields: test.record({ title, live: true, vector: [distance] }),
+      });
+      const a = row(1, 10, 1, "A");
+      const b = row(4, 20, 2, "B");
+      const c = row(2, 30, 2, "C");
+      const d = row(3, 5, 0, "D");
+      const initial = [a, b];
+      const changed = [d, a, b, c];
+      const results = await test.execute([
+        {
+          query: skipped.query,
+          arguments: [[0]],
+          rows: initial,
+          saveCursor: true,
+        },
+        {
+          query: test.nextPage(skipped.query),
+          arguments: [[0], "page"],
+          rows: changed,
+        },
+        {
+          query: limited.query,
+          arguments: [[0], 2],
+          rows: initial,
+          saveCursor: true,
+        },
+        {
+          query: test.nextPage(limited.query),
+          arguments: [[0], 2, "page"],
+          rows: changed,
+        },
+        { query: limited.query, arguments: [[0], -1.2], rows: changed },
+      ]);
+      const hit = (row: typeof a, distance: number) =>
+        test.record({ item: row.fields, distance });
+      expect(results).toEqual([
+        { value: [hit(b, 2)] },
+        { value: [hit(c, 2)] },
+        { value: [hit(a, 1), hit(b, 2)] },
+        { value: [hit(c, 2)] },
+        { value: [hit(d, 0), hit(a, 1), hit(b, 2)] },
+      ]);
+    });
+  }
 
   it("uses the upstream sequence for a window whose projection discarded the sort column", () => {
     const test = fixture(`
@@ -876,9 +1266,10 @@ describe("compiled-row expression lowering", () => {
     );
     const { definition: floating } = success(test.query("float"));
     expect(floating.nodes[floating.output.node].operator.variant).toBe("Apply");
+    const { definition: checked } = success(test.query("sum"));
+    expect(checked.nodes[checked.output.node].operator.variant).toBe("Apply");
     for (
       const [name, kind] of [
-        ["sum", "Sum"],
         ["size", "Count"],
         ["min", "Min"],
         ["max", "Max"],
@@ -1072,6 +1463,197 @@ describe("compiled-row expression lowering", () => {
       success(test.query(name));
     }
     test.roundTrip();
+  });
+
+  it("groups the Lunch Poll survey's tallies and left joins options in input order", async () => {
+    const test = fixture(lunchPoll);
+    test.reference("Profile");
+    test.reference("Option");
+    test.relation("votes");
+    test.input("options", false);
+    test.input("utcDay", true, { variant: "CurrentDate" });
+    const { query, definition } = success(test.query("tallies"));
+    const group = definition.nodes.find(({ operator }) =>
+      operator.variant === "Group"
+    )?.operator;
+    const join = definition.nodes.find(({ operator }) =>
+      operator.variant === "Join"
+    )?.operator;
+    if (group?.variant !== "Group" || join?.variant !== "Join") {
+      throw new TypeError("Expected a group and join");
+    }
+    expect(join.kind.variant).toBe("Left");
+    expect(definition.nodes[join.right.node].operator).toBe(group);
+    const apply = definition.nodes.filter(({ operator }) =>
+      operator.variant === "Apply" || operator.variant === "ApplyWithArguments"
+    );
+    expect(apply).toEqual([definition.nodes[group.from.node]]);
+    const today = apply[0].operator;
+    expect(today).toMatchObject({
+      variant: "ApplyWithArguments",
+      sources: [{
+        node: definition.nodes.findIndex(({ operator }) =>
+          operator.variant === "Scan" && operator.relation === 2
+        ),
+      }],
+    });
+    const options = [{ relation: 1, id: 1 }, { relation: 1, id: 2 }, {
+      relation: 1,
+      id: 3,
+    }];
+    const voter = { relation: 0, id: 1 };
+    const votes = [
+      { option: options[1], voter, mark: { color: "red", day: 10, at: 5 } },
+      { option: options[0], voter, mark: { color: "green", day: 9, at: 6 } },
+      { option: options[1], voter, mark: { color: "yellow", day: 10, at: 7 } },
+      { option: options[0], voter, mark: { color: "green", day: 10, at: 8 } },
+      { option: options[1], voter, mark: { color: "green", day: 10, at: 9 } },
+    ];
+    const declaration = (name: string) => {
+      const node = test.names.get(name);
+      if (!node || !ts.isVariableDeclaration(node)) throw new TypeError(name);
+      return node.getText();
+    };
+    const plain = evaluatePlainSource(
+      [options, votes, 10],
+      `
+      (options, votes, utcDay) => {
+        const ${declaration("today")};
+        const ${declaration("tallies")};
+        return tallies;
+      }
+    `,
+    ) as {
+      option: typeof options[number];
+      marks: typeof votes;
+      red: number;
+      yellow: number;
+      green: number;
+    }[];
+    const color = test.types.find((type) =>
+      type.variant === "Enum" &&
+      [...type.cases.values()].includes("yellow")
+    );
+    if (color?.variant !== "Enum") throw new TypeError("Expected color enum");
+    const encodeVote = ({ mark, ...fields }: typeof votes[number]) =>
+      test.record({
+        ...fields,
+        mark: test.record({
+          ...mark,
+          color: [...color.cases].find(([, value]) => value === mark.color)![0],
+        }),
+      });
+    const rows = votes.map((vote, i) => ({
+      relation: 2,
+      id: votes.length - i,
+      order: i,
+      fields: encodeVote(vote),
+    }));
+    const [actual] = await test.execute([{
+      query,
+      rows,
+      inputs: { 0: options },
+      bound: { 0: 10 },
+    }]);
+    expect(plain.map(({ red, yellow, green }) => [red, yellow, green])).toEqual(
+      [
+        [0, 0, 1],
+        [1, 1, 1],
+        [0, 0, 0],
+      ],
+    );
+    expect(actual).toEqual({
+      value: plain.map(({ marks, ...fields }) =>
+        test.record({ ...fields, marks: marks.map(encodeVote) })
+      ),
+    });
+  });
+
+  it("verifies optional input paths and availability checks inside row callbacks", async () => {
+    const test = fixture(`
+      import {isPending, isUnavailable, isReady, type Available} from "${packageName}";
+      declare const input: { detail?: Available<string> };
+      declare const rows: { detail: Available<string> }[];
+      const pending = isPending(input.detail);
+      const states = rows.map(row => ({
+        pending: isPending(row.detail),
+        unavailable: isUnavailable(row.detail),
+        ready: isReady(row.detail),
+      }));
+    `);
+    test.input("input");
+    test.input("rows", false);
+    const pending = success(test.query("pending"));
+    const states = success(test.query("states"));
+    expect(pending.definition.guards[0].path).toEqual(
+      Object.keys(test.record({ detail: 0 })).map(Number),
+    );
+    expect(states.definition.nodes.map(({ operator }) => operator.variant))
+      .toEqual(["Input", "Map"]);
+    const [absent, present, withheld, records] = await test.execute([
+      { query: pending.query, bound: { 0: {} } },
+      { query: pending.query, bound: { 0: test.record({ detail: "ready" }) } },
+      {
+        query: pending.query,
+        bound: { 0: test.record({ detail: { reason: "pending" } }) },
+      },
+      {
+        query: states.query,
+        inputs: {
+          1: [
+            test.record({ detail: { reason: "pending" } }),
+            test.record({ detail: { reason: "refused" } }),
+            test.record({ detail: "ready" }),
+          ],
+        },
+      },
+    ]);
+    expect(absent).toEqual({ value: [false] });
+    expect(present).toEqual({ value: [false] });
+    expect(withheld).toEqual({ value: [true] });
+    expect(records).toEqual({
+      value: [
+        test.record({ pending: true, unavailable: true, ready: false }),
+        test.record({ pending: false, unavailable: true, ready: false }),
+        test.record({ pending: false, unavailable: false, ready: true }),
+      ],
+    });
+  });
+
+  it("preserves a checked bigint reduce fault even when the final sum fits", async () => {
+    const test = fixture(`
+      declare const rows: { amount: bigint }[];
+      const sum = rows.reduce((sum, row) => sum + row.amount, 0n);
+    `);
+    test.relation("rows");
+    const { query, definition } = success(test.query("sum"));
+    expect(definition.nodes.map(({ operator }) => operator.variant)).toEqual([
+      "Scan",
+      "Apply",
+    ]);
+    const values = [9223372036854775807n, 1n, -1n];
+    const rows = (values: bigint[]) =>
+      values.map((amount, i) => ({
+        relation: 0,
+        id: i + 1,
+        fields: test.record({ amount: amount.toString() }),
+      }));
+    const plain = (values: bigint[]) =>
+      evaluatePlainSource(
+        [values.map((amount) => ({ amount }))],
+        "(rows) => rows.reduce((sum, row) => sum + row.amount, 0n)",
+      );
+    const fitting = [values[0], values[2], values[1]];
+    expect(() => plain(values)).toThrow(new RangeError("IntegerOverflow"));
+    expect(
+      await test.execute([{ query, rows: rows(values) }, {
+        query,
+        rows: rows(fitting),
+      }]),
+    )
+      .toEqual([{ fault: "IntegerOverflow" }, {
+        value: [String(plain(fitting))],
+      }]);
   });
 
   it("keeps pattern binding separate from a reference-target creation site", () => {

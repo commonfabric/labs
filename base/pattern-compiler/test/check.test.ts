@@ -7,53 +7,64 @@ import {
 } from "@commonfabric/pattern-compiler";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import authoring from "../../pattern-language/src/authoring.ts" with {
-  type: "text",
-};
-import jsxRuntime from "../../pattern-language/src/jsx-runtime.ts" with {
-  type: "text",
-};
-import entry from "../../pattern-language/src/mod.ts" with { type: "text" };
-import plainEval from "../../pattern-language/src/plain-eval.ts" with {
-  type: "text",
-};
-import searchLog from "../../pattern-language/src/search-log.ts" with {
-  type: "text",
-};
-import search from "../../pattern-language/src/search.ts" with { type: "text" };
-import tokenizer from "../../pattern-language/src/tokenizer.ts" with {
-  type: "text",
-};
 import unicode from "../../pattern-language/src/unicode-data.json" with {
   type: "json",
 };
-import fabrichat from "../../pattern-language/survey/fabrichat/main.tsx" with {
-  type: "text",
-};
-import home from "../../pattern-language/survey/home/main.tsx" with {
-  type: "text",
-};
-import lunchPoll from "../../pattern-language/survey/lunch-poll/main.tsx" with {
-  type: "text",
-};
-import mixedBoard from "../../pattern-language/survey/mixed-board/main.tsx" with {
-  type: "text",
-};
-import mixedList from "../../pattern-language/survey/mixed-list/main.tsx" with {
-  type: "text",
-};
-import topics from "../../pattern-language/survey/topics/main.ts" with {
-  type: "text",
-};
-import cfc from "../../static/assets/types/cfc.ts" with { type: "text" };
-// @ts-types="./fixtures/source-text.d.ts"
-import api from "../../static/assets/types/commonfabric.d.ts" with {
-  type: "text",
-};
-// @ts-types="./fixtures/source-text.d.ts"
-import dom from "../../static/assets/types/dom.d.ts" with { type: "text" };
-// @ts-types="./fixtures/source-text.d.ts"
-import es from "../../static/assets/types/es2023.d.ts" with { type: "text" };
+
+const authoring = Deno.readTextFileSync(
+  new URL("../../pattern-language/src/authoring.ts", import.meta.url),
+);
+const jsxRuntime = Deno.readTextFileSync(
+  new URL("../../pattern-language/src/jsx-runtime.ts", import.meta.url),
+);
+const entry = Deno.readTextFileSync(
+  new URL("../../pattern-language/src/mod.ts", import.meta.url),
+);
+const plainEval = Deno.readTextFileSync(
+  new URL("../../pattern-language/src/plain-eval.ts", import.meta.url),
+);
+const searchLog = Deno.readTextFileSync(
+  new URL("../../pattern-language/src/search-log.ts", import.meta.url),
+);
+const search = Deno.readTextFileSync(
+  new URL("../../pattern-language/src/search.ts", import.meta.url),
+);
+const tokenizer = Deno.readTextFileSync(
+  new URL("../../pattern-language/src/tokenizer.ts", import.meta.url),
+);
+const fabrichat = Deno.readTextFileSync(
+  new URL("../../pattern-language/survey/fabrichat/main.tsx", import.meta.url),
+);
+const home = Deno.readTextFileSync(
+  new URL("../../pattern-language/survey/home/main.tsx", import.meta.url),
+);
+const lunchPoll = Deno.readTextFileSync(
+  new URL("../../pattern-language/survey/lunch-poll/main.tsx", import.meta.url),
+);
+const mixedBoard = Deno.readTextFileSync(
+  new URL(
+    "../../pattern-language/survey/mixed-board/main.tsx",
+    import.meta.url,
+  ),
+);
+const mixedList = Deno.readTextFileSync(
+  new URL("../../pattern-language/survey/mixed-list/main.tsx", import.meta.url),
+);
+const topics = Deno.readTextFileSync(
+  new URL("../../pattern-language/survey/topics/main.ts", import.meta.url),
+);
+const cfc = Deno.readTextFileSync(
+  new URL("../../static/assets/types/cfc.ts", import.meta.url),
+);
+const api = Deno.readTextFileSync(
+  new URL("../../static/assets/types/commonfabric.d.ts", import.meta.url),
+);
+const dom = Deno.readTextFileSync(
+  new URL("../../static/assets/types/dom.d.ts", import.meta.url),
+);
+const es = Deno.readTextFileSync(
+  new URL("../../static/assets/types/es2023.d.ts", import.meta.url),
+);
 
 const jsx = `
   declare namespace JSX {
