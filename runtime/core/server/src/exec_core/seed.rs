@@ -10,18 +10,17 @@ impl BrowserBindings {
     pub(super) fn seed_rows(
         &self,
         plan: &ExecutablePlan,
+        state: &install::State,
         labels: &LabelStore,
-        owner: [u8; 32],
         state_id: impl Fn(RelationId, Option<PrincipalId>) -> [u8; 32],
     ) -> HostResult<Seeds> {
         let mut rows = Seeds::new();
         let mut specs = BTreeMap::new();
-        for &[input, relation, _] in &self.seed.inputs {
-            if plan.inputs.contains_key(&InputId(input)) {
-                specs.entry(RelationId(relation)).or_insert(None);
-            }
+        for field in state.inputs.values() {
+            specs.entry(field.relation).or_insert(None);
         }
-        for spec in &self.seed.rows {
+        let rows_to_seed = &state.rows;
+        for spec in rows_to_seed {
             let relation = RelationId(spec.relation);
             if plan.relations.contains_key(&relation)
                 && specs.insert(relation, Some(spec)).flatten().is_some()
@@ -63,7 +62,7 @@ impl BrowserBindings {
                 let k = key(plan, relation);
                 let mut row = empty(
                     id,
-                    actor.filter(|_| each).map_or(owner, |p| p.0),
+                    actor.filter(|_| each).map_or(state.owner, |p| p.0),
                     actor.filter(|_| per_user).map_or(0, partition),
                     &self.indexes[&k],
                 );
@@ -87,9 +86,7 @@ impl BrowserBindings {
                             .relations
                             .get(&r)
                             .is_some_and(|d| d.scope == Scope::PerUser)
-                            || self
-                                .seed
-                                .rows
+                            || rows_to_seed
                                 .iter()
                                 .any(|s| s.relation == r.0 && s.each_principal);
                         let target = state_id(r, actor.filter(|_| each));
@@ -150,7 +147,7 @@ impl BrowserBindings {
     }
 }
 
-fn required(plan: &ExecutablePlan, field: &FieldType) -> bool {
+pub(super) fn required(plan: &ExecutablePlan, field: &FieldType) -> bool {
     !field.optional && !matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
 }
 

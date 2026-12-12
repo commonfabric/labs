@@ -66,6 +66,7 @@ pub struct PlanAssets {
     pub(crate) entries: BTreeMap<PlanHash, PlanAsset>,
     order: Vec<PlanHash>,
     libraries: BTreeSet<PlanHash>,
+    registered: BTreeSet<PlanHash>,
 }
 
 pub(crate) struct PlanAsset {
@@ -79,7 +80,7 @@ impl PlanAssets {
         Self::with_libraries(paths, &[])
     }
 
-    /// Registers additional providers without assigning them durable root state.
+    /// Registers library instances without advertising them as browser roots.
     pub fn with_libraries(paths: &[PathBuf], libraries: &[PathBuf]) -> HostResult<Self> {
         Self::bundle(
             paths
@@ -106,6 +107,7 @@ impl PlanAssets {
         assets
             .libraries
             .extend(assets.entries.keys().filter(|&&h| h != root));
+        assets.registered.extend(libraries);
         if assets.libraries.contains(&root) {
             return Err("Root is an imported library".into());
         }
@@ -130,6 +132,7 @@ impl PlanAssets {
             };
             let hash = executable_hash(&executable)?;
             if libraries.contains(&path) {
+                assets.registered.insert(hash);
                 assets.libraries.insert(hash);
             }
             if expected.is_some_and(|id| id != hash) {
@@ -229,6 +232,20 @@ impl PlanAssets {
             .filter(|_| !self.libraries.contains(&id))
     }
 
+    /// An import supplies code. Only an explicit registration also grants the
+    /// plan its own durable state and exported event targets.
+    pub(crate) fn instance(&self, hash: PlanHash) -> Option<&PlanAsset> {
+        self.entries
+            .get(&hash)
+            .filter(|_| !self.libraries.contains(&hash) || self.registered.contains(&hash))
+    }
+
+    pub(crate) fn instances(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+        self.order
+            .iter()
+            .filter_map(|hash| self.instance(*hash).map(|asset| (hash, asset)))
+    }
+
     pub(crate) fn delivery(
         &self,
         roots: impl IntoIterator<Item = PlanHash>,
@@ -263,8 +280,8 @@ impl PlanAssets {
 
     /// Installs the verified executables when the worker opens its store.
     pub fn install(&self, store: &mut Store) -> HostResult<()> {
-        for hash in self.order.iter().filter(|h| !self.libraries.contains(h)) {
-            store.install_plan(self.entries[hash].installed.verified().executable())?;
+        for (_, asset) in self.instances() {
+            store.install_plan(asset.installed.verified().executable())?;
         }
         Ok(())
     }
