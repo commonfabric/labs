@@ -13,7 +13,7 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
+    Atom, Clearance, IntegrityPattern, Label, LabelDictionary, MemoPosition, make_principal,
 };
 use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
 
@@ -336,16 +336,39 @@ impl Survey {
                     &private
                 };
                 world.policies.insert(id, label.clone());
-                if policy.integrity != IntegrityExpr::None {
+                if let IntegrityExpr::All { terms } = &policy.integrity {
+                    let required = terms
+                        .iter()
+                        .map(|term| {
+                            let IntegrityExpr::Atom { atom } = term else {
+                                panic!()
+                            };
+                            match (atom.kind, atom.parameters.as_slice()) {
+                                (
+                                    commonfabric_core_compiler::POLICY_CERTIFIED,
+                                    [AtomParameter::Text { value }],
+                                ) => IntegrityPattern::PolicyCertified {
+                                    policy_id: Some(String::from_utf16(&value.to_utf16()).unwrap()),
+                                    enforcer: None,
+                                },
+                                (atom_kind::REPRESENTS_PRINCIPAL, _) => {
+                                    IntegrityPattern::RepresentsPrincipal {
+                                        subject: "alice".into(),
+                                    }
+                                }
+                                (atom_kind::AUTHORED_BY, _) => IntegrityPattern::AuthoredBy {
+                                    sender: Some("alice".into()),
+                                    message_id: None,
+                                },
+                                _ => panic!("unknown integrity requirement {atom:?}"),
+                            }
+                        })
+                        .collect::<Vec<_>>();
                     world.integrity.insert(
                         id,
                         Clearance::new(
                             &make_principal(0, &[Atom::User("alice".into())]),
-                            &[
-                                commonfabric_core_kernel::IntegrityPattern::RepresentsPrincipal {
-                                    subject: "alice".into(),
-                                },
-                            ],
+                            &required,
                             MemoPosition::default(),
                         ),
                     );
@@ -569,6 +592,12 @@ impl Survey {
     }
 
     fn output(&mut self, name: &str) -> Value {
+        let mut rows = self.outputs(name);
+        assert_eq!(rows.len(), 1);
+        rows.pop().unwrap()
+    }
+
+    fn outputs(&mut self, name: &str) -> Vec<Value> {
         let (id, out) = self
             .plan
             .interface
@@ -578,10 +607,14 @@ impl Survey {
             .unwrap();
         let field = out.fields.values().next().unwrap().field.0;
         let rows = self.query(self.plan.views[id].query);
-        let Value::Record(record) = &*rows[0].value else {
-            panic!()
-        };
-        (*record[&field].value).clone()
+        rows.iter()
+            .map(|row| {
+                let Value::Record(record) = &*row.value else {
+                    panic!()
+                };
+                (*record[&field].value).clone()
+            })
+            .collect()
     }
 
     fn projected_text(&mut self) -> Vec<Text> {
@@ -924,6 +957,13 @@ impl render::Snapshot for Snapshot<'_> {
 
 impl Survey {
     fn paint(&mut self, tree: &mut render::Composition) -> Vec<render::Command> {
+        self.try_paint(tree).unwrap()
+    }
+
+    fn try_paint(
+        &mut self,
+        tree: &mut render::Composition,
+    ) -> Result<Vec<render::Command>, Refusal> {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let plan = verify_plan_with_imports(&self.plan, &imports).unwrap();
         let session = self.session();
@@ -960,8 +1000,7 @@ impl Survey {
             &mut EvalCounters::default(),
             1_000_000,
         )
-        .unwrap()
-        .commands
+        .map(|batch| batch.commands)
     }
 }
 
@@ -1098,4 +1137,200 @@ fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
         text("room draft")
     );
     assert_eq!(app.output("replyCount"), number(1.));
+}
+
+impl Survey {
+    /// Supplies a provider's existing data under its locked relation and field IDs.
+    fn supply(&mut self, collection: &str, id: u8, fields: &[(&str, Datum)]) -> RowKey {
+        let relation = self.relation(collection);
+        let key = RowKey {
+            relation,
+            id: Id::from_bytes([id; 32]),
+        };
+        let row = Row {
+            existence: self.labels.public(),
+            fields: fields
+                .iter()
+                .map(|(name, value)| (self.field(relation, name), value.clone()))
+                .collect(),
+        };
+        self.world.partitions.insert(key.clone(), vec![1]);
+        assert!(self.world.rows.insert(key.clone(), row).is_none());
+        key
+    }
+}
+
+fn reference(key: &RowKey) -> Value {
+    Value::Reference(Reference::Row(key.clone()))
+}
+
+fn owners(commands: &[render::Command]) -> Vec<Id> {
+    commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            render::Command::MountSlot {
+                key:
+                    render::ChildKey::Application {
+                        owner: Some(id), ..
+                    },
+                ..
+            } => Some(*id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn mixed_list_requires_certified_titles_and_filters_edited_rows_in_order() {
+    let mut app = Survey::compile(composites::mixed_list());
+    let proof = app
+        .labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "title-review".into(),
+                enforcer: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    let note = app.supply(
+        "items",
+        2,
+        &[
+            ("title", app.value(text("Memo"))),
+            (
+                "body",
+                app.value(Value::Union {
+                    tag: 0,
+                    payload: app.value(app.record(vec![text("note"), text("Hello")])),
+                }),
+            ),
+            ("order", app.value(number(20.))),
+            ("seen", app.value(Value::Bool(false))),
+        ],
+    );
+    let task = app.supply(
+        "items",
+        3,
+        &[
+            ("title", Datum::new(text("Review"), proof.clone())),
+            (
+                "body",
+                app.value(Value::Union {
+                    tag: 1,
+                    payload: app.value(app.record(vec![text("task"), number(7.)])),
+                }),
+            ),
+            ("order", app.value(number(10.))),
+            ("seen", app.value(Value::Bool(false))),
+        ],
+    );
+    assert!(matches!(
+        app.try_paint(&mut Default::default()),
+        Err(Refusal::Refused)
+    ));
+    let title = app.field(note.relation, "title");
+    let unrelated = app
+        .labels
+        .intern(Label {
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "other-review".into(),
+                enforcer: None,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    app.world
+        .rows
+        .get_mut(&note)
+        .unwrap()
+        .fields
+        .insert(title, Datum::new(text("Memo"), unrelated));
+    assert!(matches!(
+        app.try_paint(&mut Default::default()),
+        Err(Refusal::Refused)
+    ));
+    app.world
+        .rows
+        .get_mut(&note)
+        .unwrap()
+        .fields
+        .insert(title, Datum::new(text("Memo"), proof));
+    let mut tree = render::Composition::default();
+    let first = app.paint(&mut tree);
+    assert_eq!(app.outputs("unread"), [text("Review"), text("Memo")]);
+    assert_eq!(owners(&first), [task.id, note.id]);
+    rendered(&first, text("Hello"));
+    rendered(&first, number(7.));
+    app.send("mark", vec![reference(&task), Value::Bool(true)]);
+    assert_eq!(app.outputs("unread"), [text("Memo")]);
+    let removed = app.paint(&mut tree);
+    assert!(removed.iter().any(
+        |c| matches!(c,render::Command::Render(render::Change::ListRemove{key,..}) if *key==task.id)
+    ));
+    app.send("mark", vec![reference(&task), Value::Bool(false)]);
+    assert_eq!(owners(&app.paint(&mut tree)), [task.id]);
+    assert_eq!(app.outputs("unread"), [text("Review"), text("Memo")]);
+}
+
+#[test]
+fn mixed_board_creates_orders_and_moves_cards_through_shared_status_fields() {
+    let mut app = Survey::compile(composites::mixed_board());
+    let mut tree = render::Composition::default();
+    let counts =
+        |app: &mut Survey| ["openCount", "doingCount", "doneCount"].map(|name| app.output(name));
+    assert_eq!(counts(&mut app), [number(0.), number(0.), number(0.)]);
+    let open = Value::Enum(2);
+    let doing = Value::Enum(0);
+    let done = Value::Enum(1);
+    let a = app.supply("providers", 2, &[("status", app.value(open.clone()))]);
+    let b = app.supply("providers", 3, &[("status", app.value(open.clone()))]);
+    app.send("create", vec![number(20.), reference(&a), text("Ship")]);
+    let ship = app.only_row("cards");
+    app.send("create", vec![number(10.), reference(&b), text("Test")]);
+    let test = app
+        .world
+        .rows
+        .keys()
+        .find(|k| k.relation == ship.relation && **k != ship)
+        .unwrap()
+        .clone();
+    assert_eq!(counts(&mut app), [number(2.), number(0.), number(0.)]);
+    let first = app.paint(&mut tree);
+    assert_eq!(owners(&first), [test.id, ship.id]);
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let event = app.record(vec![reference(&ship), number(5.), done.clone()]);
+    assert!(matches!(
+        app.invoke("move", event, private),
+        Err(RunFault::WriteRefused(_))
+    ));
+    assert_eq!(counts(&mut app), [number(2.), number(0.), number(0.)]);
+    assert!(app.paint(&mut tree).is_empty());
+    rendered(&first, text("Ship"));
+    rendered(&first, text("Test"));
+    for (status, expected, badge) in [
+        (doing, [1., 1., 0.], "Active"),
+        (done, [1., 0., 1.], "Completed"),
+        (open, [2., 0., 0.], "Active"),
+    ] {
+        app.send("move", vec![reference(&ship), number(5.), status.clone()]);
+        assert_eq!(counts(&mut app), expected.map(number));
+        assert_eq!(
+            *app.world.rows[&a].fields[&app.field(a.relation, "status")].value,
+            status
+        );
+        let moved = app.paint(&mut tree);
+        assert_eq!(owners(&moved), [ship.id]);
+        rendered(&moved, text(badge));
+    }
+    assert_eq!(
+        owners(&app.paint(&mut Default::default())),
+        [ship.id, test.id]
+    );
 }

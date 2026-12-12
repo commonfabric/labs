@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::{CompileRequest, Diagnostic};
 
 pub(crate) const STACK_BYTES: usize = 64 * 1024 * 1024;
-const MAX_MODULE_BYTES: usize = 64 * 1024;
+
+/// Maximum UTF-8 length of one source module.
+pub const MAX_MODULE_BYTES: usize = 64 * 1024;
+
 const MAX_DEPTH: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +35,7 @@ impl Default for Limits {
     }
 }
 
-pub(crate) struct Budget(usize);
+pub(crate) struct Budget(pub(crate) usize);
 impl Budget {
     pub(crate) fn charge(&mut self, file: &str, amount: usize) -> Result<(), Diagnostic> {
         self.0 = self
@@ -63,29 +66,40 @@ pub(crate) fn validate(request: &CompileRequest) -> Result<Budget, Diagnostic> {
     let mut remaining = limits.max_total_bytes.min(4 * 1024 * 1024);
     let mut budget = Budget(limits.work_budget.min(8 * 1024 * 1024));
     for (file, text) in &request.modules {
-        if !valid_path(file) {
-            return Err(Diagnostic::error(file, "PLAN-3", "invalid module path"));
-        }
-        if text.len() > remaining || text.len() > MAX_MODULE_BYTES {
-            return Err(Diagnostic::error(file, "D16", "source byte limit exceeded"));
-        }
-        remaining -= text.len();
+        validate_module(file, text, limits, &mut remaining)?;
         budget.charge(file, text.len())?;
-        if let Some(offset) = too_deep(
-            text.as_bytes(),
-            limits.max_nesting_depth.min(MAX_DEPTH),
-            file.ends_with(".tsx"),
-        ) {
-            return Err(Diagnostic::at(
-                file,
-                text,
-                offset,
-                "D16",
-                "nesting limit exceeded",
-            ));
-        }
     }
     Ok(budget)
+}
+
+/// Charges one source before parsing it, including during import discovery.
+pub(crate) fn validate_module(
+    file: &str,
+    text: &str,
+    limits: Limits,
+    remaining: &mut usize,
+) -> Result<(), Diagnostic> {
+    if !valid_path(file) {
+        return Err(Diagnostic::error(file, "PLAN-3", "invalid module path"));
+    }
+    if text.len() > *remaining || text.len() > MAX_MODULE_BYTES {
+        return Err(Diagnostic::error(file, "D16", "source byte limit exceeded"));
+    }
+    *remaining -= text.len();
+    if let Some(offset) = too_deep(
+        text.as_bytes(),
+        limits.max_nesting_depth.min(MAX_DEPTH),
+        file.ends_with(".tsx"),
+    ) {
+        return Err(Diagnostic::at(
+            file,
+            text,
+            offset,
+            "D16",
+            "nesting limit exceeded",
+        ));
+    }
+    Ok(())
 }
 
 /// Tracks delimiters and template substitutions iteratively. A separate

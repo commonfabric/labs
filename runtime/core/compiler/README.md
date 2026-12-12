@@ -6,6 +6,33 @@ source files, and optional canonical lock. A hash of the transport frame is a
 different value. The compiler subprocess uses separate request and response
 frames.
 
+## Compiling local files
+
+From `runtime/core`, run the compiler on a trusted local entry.
+
+```sh
+cargo run --offline -p commonfabric-core-compiler --bin commonfabric-compiler -- \
+  --compile ../../base/pattern-language/survey/lunch-poll/main.tsx \
+  --out-dir /tmp/lunch-poll
+```
+
+The entry's directory is the source root. The compiler follows static relative
+imports and re-exports within that directory, including extensionless paths and
+directory indexes. It writes `root.plan`, `root.debug`, `root.lock` and a plan
+and debug frame for each link. `manifest.json` lists the files, plan hashes,
+flow counts and links in installation order. Append a plan's debug frame to its
+executable to decode it with `decode_plan`.
+
+By default each run initializes a fresh lock. Choose one flag for a durable
+lock, which may be the output directory's `root.lock`.
+
+- `--init-lock FILE` creates a lock and refuses to overwrite one.
+- `--lock FILE` reconciles an existing lock and saves changes.
+- `--check-lock FILE` rejects declaration changes and leaves the lock untouched.
+
+With no arguments the binary runs one isolated request using framed standard
+input and output. The filesystem mode calls `compile_in_process` directly.
+
 ## Linked patterns
 
 Select an entry with a default export or a single top-level pattern in the entry
@@ -59,7 +86,7 @@ inputs in separate handlers.
 
 ## Composite fixtures
 
-The two source bundles in `tests/fixtures/composites.rs` exercise composition
+The four source bundles in `tests/fixtures/composites.rs` exercise composition
 independently of the survey files. The lowering tests compare both compiler
 hosts and replay the lock. The native tests render through
 `commonfabric_core_exec::render::Composition`. Home adds, removes and re-adds a
@@ -67,7 +94,19 @@ favorite, with a summary over the collection and an item view per row. FabriChat
 links replies to messages, routes a thread editor event and checks the room and
 thread drafts against two principals.
 
-## Entries blocked during type checking
+Mixed List reads note and task variants, verifies title certification, and sorts
+unread items. Updating a shared `Writable<boolean>` removes or restores the
+owning row and its renderer. Mixed Board creates cards for existing providers
+and projects three ordered columns with counts. A move changes the provider's
+`Writable<Status>` and the card's order together.
+
+A `RequiresIntegrity` term with the `PolicyCertified` atom URI and a literal
+`policy` uses the compiler extension `POLICY_CERTIFIED`. Its single text
+parameter is the policy ID. The native test supplies the corresponding kernel
+integrity floor through `World.integrity`. Other hosts must supply that binding
+to read the field. The portable IR atom registry has no entry for it.
+
+## Unmodified survey entries blocked during type checking
 
 Both compiler hosts return the same diagnostic for each entry. Rejections
 produce no executable, plan hash, updated lock, or flow report.

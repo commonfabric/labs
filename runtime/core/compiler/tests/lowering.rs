@@ -1070,3 +1070,65 @@ export const App=pattern((s:PatternState<{a:string;b:string}>)=>{
     let (_, changed) = linked(&req);
     assert_eq!(plan.sub_plans, changed.sub_plans);
 }
+
+#[test]
+fn mixed_list_links_both_renderers_and_checks_item_edits() {
+    let mut req = composites::mixed_list();
+    let (a, plan) = linked(&req);
+    assert_eq!(a.links.len(), 2);
+    assert_eq!(plan.sub_plans.len(), 2);
+    assert!(plan.sub_plans.values().all(|slot| matches!(
+        slot.mode,
+        commonfabric_core_ir::plan::SubPlanMode::PerRow { .. }
+    )));
+    let edit = a.flows.iter().find(|v| v.sink == "write to seen").unwrap();
+    assert_eq!(edit.decision, flow::Decision::DecidedAtRunTime);
+    assert!(edit.value.iter().any(|i| i.read == "seen"));
+    assert!(!edit.destination.is_empty());
+    req.lock = Some(a.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    assert_eq!(linked(&req).0, a);
+}
+
+#[test]
+fn mixed_board_shares_the_card_renderer_across_ordered_columns() {
+    let mut req = composites::mixed_board();
+    let (a, plan) = linked(&req);
+    assert_eq!(a.links.len(), 1);
+    assert_eq!(plan.sub_plans.len(), 3);
+    assert!(plan.sub_plans.values().all(|slot| matches!(
+        slot.mode,
+        commonfabric_core_ir::plan::SubPlanMode::PerRow { .. }
+    )));
+    let edit = a
+        .flows
+        .iter()
+        .find(|v| v.sink == "write to status")
+        .unwrap();
+    assert_eq!(edit.decision, flow::Decision::DecidedAtRunTime);
+    assert!(edit.value.iter().any(|i| i.read == "status"));
+    assert!(!edit.destination.is_empty());
+    req.lock = Some(a.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    assert_eq!(linked(&req).0, a);
+}
+
+#[test]
+fn certification_requires_an_exact_policy_and_preserves_its_identity() {
+    let mut req = composites::mixed_list();
+    let (a, _) = linked(&req);
+    let source = req.modules["library.tsx"].clone();
+    let change = |id: &str| source.replace("title-review", id);
+    req.modules
+        .insert("library.tsx".into(), change("different-review"));
+    let (b, _) = linked(&req);
+    assert_ne!(a.plan_hash, b.plan_hash);
+    for malformed in [
+        change(""),
+        source.replace("policy:\"title-review\"", "policy:string"),
+        source.replace("policy:", "extra:true;policy:"),
+    ] {
+        req.modules.insert("library.tsx".into(), malformed);
+        refused(&req, "PLAN-50");
+    }
+}

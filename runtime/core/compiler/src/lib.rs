@@ -25,10 +25,14 @@ pub mod table;
 mod types;
 
 pub use bundle::{SourceBundle, WireError};
-pub use frontend::{Analysis, AuthoringReference, ModuleAnalysis};
+pub use frontend::{Analysis, AuthoringReference, ModuleAnalysis, collect_modules};
 pub use isolated::{SubprocessCompiler, compile_isolated};
-pub use limits::Limits;
+pub use limits::{Limits, MAX_MODULE_BYTES};
 pub use lock::{LockMode, PlanLock};
+
+/// Compiler extension for a host-resolved integrity requirement. The text
+/// parameter names the policy whose certification the reader requires.
+pub const POLICY_CERTIFIED: u32 = 0x8000_0000;
 
 pub const AUTHORING_MODULE: &str = "@commonfabric/pattern-language";
 
@@ -201,16 +205,21 @@ fn analyze(request: &CompileRequest, stage: Stage) -> Result<([u8; 32], Output),
     let hash = request
         .bundle_hash()
         .map_err(|_| Diagnostic::error(&request.entry, "D16", "bundle encoding failed"))?;
-    // The server's caller may run on a small executor stack. Keep the parser
-    // stack independent of that caller, even for flat, left-associative syntax.
-    let fault = || Diagnostic::error(&request.entry, "SERVER-36", "analysis failed");
-    let analysis = std::thread::scope(|scope| {
+    let analysis = parser_stack(&request.entry, || {
+        frontend::analyze(request, &mut budget, stage)
+    })??;
+    Ok((hash, analysis))
+}
+
+/// Keeps recursive syntax on a bounded parser stack independent of the caller.
+fn parser_stack<T: Send>(entry: &str, work: impl FnOnce() -> T + Send) -> Result<T, Diagnostic> {
+    let fault = || Diagnostic::error(entry, "SERVER-36", "analysis failed");
+    std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(limits::STACK_BYTES)
-            .spawn_scoped(scope, || frontend::analyze(request, &mut budget, stage))
+            .spawn_scoped(scope, work)
             .map_err(|_| fault())?
             .join()
-            .map_err(|_| fault())?
-    })?;
-    Ok((hash, analysis))
+            .map_err(|_| fault())
+    })
 }
