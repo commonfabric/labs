@@ -21,6 +21,8 @@ export {
   type PatternCheckResult,
 } from "./check/mod.ts";
 
+export * from "./plan/mod.ts";
+
 export { evaluatePlain } from "./plain-eval/evaluate.ts";
 export { evaluatePlainSource } from "./plain-eval/source.ts";
 export {
