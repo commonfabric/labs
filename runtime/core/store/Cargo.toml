@@ -25,4 +25,5 @@ sha2 = { version = "0.10", optional = true }
 cc = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rusqlite = { version = "0.32.1", features = ["bundled", "hooks"] }
 tempfile = "3"

@@ -6,10 +6,13 @@ mod probe;
 mod read_gate;
 mod rows;
 
+#[cfg(test)]
+mod event_crash_tests;
+
 use std::{
     borrow::Cow,
-    cell::Cell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fmt, io,
     path::{Path, PathBuf},
@@ -51,6 +54,13 @@ pub enum Error {
     Packed(crate::schema::packed::InvalidPacked),
     Key(crate::schema::key::InvalidKey),
     Format(&'static str),
+
+    /// A failed check and zero-based byte offset for a stored BLOB field.
+    BlobDecode {
+        offset: usize,
+        check: &'static str,
+    },
+
     WritePoisoned,
     WalBudgetExceeded,
 
@@ -70,6 +80,7 @@ impl fmt::Display for Error {
             Self::Packed(error) => error.fmt(formatter),
             Self::Key(error) => error.fmt(formatter),
             Self::Format(message) => formatter.write_str(message),
+            Self::BlobDecode { offset, check } => write!(formatter, "{check} at byte {offset}"),
             Self::WritePoisoned => {
                 formatter.write_str("A failed row operation aborted the write batch")
             }
@@ -306,6 +317,7 @@ impl Store {
                 db,
                 catalog,
                 failed: Cell::new(false),
+                enqueued_internal: RefCell::new(BTreeSet::new()),
             };
             let value = write(&writer)?;
             if writer.failed.get() {
@@ -403,6 +415,9 @@ pub struct Writer<'a> {
     db: &'a Database,
     catalog: &'a Catalog,
     failed: Cell<bool>,
+
+    /// Internal events inserted by this transaction and eligible in a later batch.
+    pub(crate) enqueued_internal: RefCell<BTreeSet<u64>>,
 }
 
 impl Writer<'_> {
