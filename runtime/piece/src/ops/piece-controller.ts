@@ -38,6 +38,8 @@ import {
   isCell,
   isCellResultForDereferencing,
   isLink,
+  isPieceReleaseOvertaken,
+  isPieceSourceMoved,
   isStoredArgumentOwnData,
   isStream,
   type JSONSchema,
@@ -58,8 +60,6 @@ import {
   PATTERN_KEY_MOVE_COUNT,
   type PatternSetupCommitReceipt,
   PatternSetupPostCommitError,
-  PIECE_RELEASE_OVERTAKEN,
-  PIECE_SOURCE_MOVED,
   type PieceReconciliation,
   type PieceSourceRevision,
   type PieceSourceSnapshot,
@@ -455,10 +455,10 @@ export class PieceSourceChangedError extends Error {
  * A pinned change is guarded twice: once against the snapshot this call
  * reads, and again inside the transaction that commits it. Only the first
  * throws {@link PieceSourceChangedError} on its own; the second is the
- * runtime's generic error, which a caller would otherwise read as an
- * operational failure of unknown state rather than as a row to refuse. The
- * message is matched against the runner's own exported constant, so the two
- * cannot drift into disagreeing about what this is.
+ * runtime's {@link PieceSourceMovedError}, which a caller would otherwise
+ * read as an operational failure of unknown state rather than as a row to
+ * refuse. It is told by what threw it (`isPieceSourceMoved`), never by its
+ * text, which a compiler diagnostic over the candidate could quote.
  *
  * @internal Exported for a focused contract test; not part of the Piece API.
  */
@@ -467,8 +467,7 @@ export function pinnedSourceMoved(
   pinned: { identity: string; symbol: string } | undefined,
 ): unknown {
   if (pinned === undefined) return error;
-  const message = describeFailure(error);
-  if (!message.includes(PIECE_SOURCE_MOVED)) return error;
+  if (!isPieceSourceMoved(error)) return error;
   // The transaction compares the whole source state it read, so the piece
   // may still be on the pinned pattern: say what is known, which is that
   // another write landed.
@@ -4589,7 +4588,7 @@ export class PieceController<T = unknown> {
           ) as Cell<T>;
         } catch (error) {
           if (error instanceof Error) {
-            if (error.message.includes(PIECE_SOURCE_MOVED)) continue;
+            if (isPieceSourceMoved(error)) continue;
             // Link-schema checking happens before the runner transaction so it
             // can inspect the caller's exact envelopes. If that check raced a
             // source update, retry against the durable winner instead of
@@ -5517,7 +5516,7 @@ export class PieceController<T = unknown> {
       const waivedSchema = reviewed?.waivedSchema;
       if (
         reviewed !== undefined && waivedSchema !== undefined &&
-        describeFailure(error).includes(PIECE_RELEASE_OVERTAKEN)
+        isPieceReleaseOvertaken(error)
       ) {
         // The candidate stopped being the later release while it was set
         // up, so the comparison its review left out applies after all.

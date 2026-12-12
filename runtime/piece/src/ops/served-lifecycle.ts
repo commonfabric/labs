@@ -32,10 +32,10 @@ import {
   getPatternIdentityRef,
   getPieceSourceRevisions,
   getPieceSourceSnapshot,
+  isPieceSourceMoved,
   type MemorySpace,
   type NormalizedFullLink,
   type Pattern,
-  PIECE_SOURCE_MOVED,
   type PieceSourceRevision,
   resolveSpaceRootPattern,
   type Runtime,
@@ -1074,7 +1074,7 @@ function setSourceRefusal(error: unknown): ServedLifecycleRefusal {
   const message = describeFailure(error);
   if (
     error instanceof PieceSourceChangedError ||
-    message.includes(PIECE_SOURCE_MOVED)
+    isPieceSourceMoved(error)
   ) {
     return new ServedLifecycleRefusal("source-moved", message, {
       cause: error,
@@ -1265,7 +1265,7 @@ function prepareFollowRefusal(error: unknown): unknown {
   }
   if (
     error instanceof PieceSourceChangedError ||
-    message.includes(PIECE_SOURCE_MOVED)
+    isPieceSourceMoved(error)
   ) {
     return new ServedLifecycleRefusal("source-moved", message, {
       cause: error,

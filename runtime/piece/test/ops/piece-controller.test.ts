@@ -12,6 +12,7 @@ import {
   parseLinkOrThrow,
   type Pattern,
   PIECE_SOURCE_MOVED,
+  PieceSourceMovedError,
   Runtime,
   type RuntimeProgram,
   setPatternSource,
@@ -422,10 +423,7 @@ describe("piece-controller", () => {
       // that commits, and throws the runtime's generic error. A pinned
       // caller has to read it as a row to refuse, not as an operational
       // failure of unknown state.
-      const translated = pinnedSourceMoved(
-        new Error(PIECE_SOURCE_MOVED),
-        pinned,
-      );
+      const translated = pinnedSourceMoved(new PieceSourceMovedError(), pinned);
       expect(translated).toBeInstanceOf(PieceSourceChangedError);
       expect((translated as Error).message).toContain(
         "after this change read it on idA#Member",
@@ -435,8 +433,15 @@ describe("piece-controller", () => {
     it("leaves the same failure alone when the caller pinned nothing", () => {
       // Without a pin there is no proved reference to name, and the caller
       // asked for no such guarantee.
-      const error = new Error(PIECE_SOURCE_MOVED);
+      const error = new PieceSourceMovedError();
       expect(pinnedSourceMoved(error, undefined)).toBe(error);
+    });
+
+    it("passes through a failure that only quotes the stale-source text", () => {
+      // A compiler diagnostic over a candidate can quote the text; what
+      // decides is what threw.
+      const error = new Error(`Type error: '${PIECE_SOURCE_MOVED}'`);
+      expect(pinnedSourceMoved(error, pinned)).toBe(error);
     });
 
     it("passes every other failure through untouched", () => {
