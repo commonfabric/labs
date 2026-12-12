@@ -116,12 +116,13 @@ export class RowClientHost {
   #queue: Job[] = [];
   #queuedDeliveryBytes = 0;
   #running = false;
+  #inFlight: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
   #connected = false;
   #restoringConnection = false;
   #lastSeq = 0n;
   #recoveryEpoch = 0;
-  #discardedRecoverySeq = 0n;
+  #awaitingRecoveryAnchor = false;
   #nextRequest = 0;
   #heldPlanHashes: readonly string[] = [];
   #dirty = false;
@@ -226,7 +227,7 @@ export class RowClientHost {
     this.#enqueue(() => {
       const { core, codec } = this.#options;
       this.#send({ kind: "unsubscribe", subId });
-      this.#finishBaseline(sub, true);
+      this.#finishBaseline(sub);
       this.#flushEvents();
       this.#requestPaint();
       return this.#enter(
@@ -248,7 +249,7 @@ export class RowClientHost {
   }
 
   async #releaseSession(): Promise<void> {
-    const { core, sessionId, releaseCore, entryCounter } = this.#options;
+    const { releaseCore, onError } = this.#options;
     try {
       this.#removeTransportListener();
       this.#cancelFrame?.();
@@ -264,26 +265,41 @@ export class RowClientHost {
       this.#options.transport.close();
       this.#renderer.dispose();
 
-      // An outstanding entry can prevent the worker from reading another one.
-      if (this.#running) return;
-      entryCounter.count("unsubscribe");
-      const reply = core.unsubscribe({ kind: "session", sessionId });
-      if (!(reply instanceof Promise)) {
-        readCoreReply(reply);
+      if (this.#inFlight) {
+        // An owned worker can terminate now. A caller-owned core needs its
+        // current entry to settle before it can release the session.
+        if (!releaseCore) {
+          const unsubscribe = () => this.#unsubscribeSession();
+          this.#inFlight.then(unsubscribe, unsubscribe).catch((error) => {
+            onError?.(error);
+          });
+        }
         return;
       }
-      const timeout = Promise.withResolvers<void>();
-      const cancel = this.#scheduler.delay(
-        () => timeout.resolve(),
-        this.#shutdownTimeoutMs,
-      );
-      try {
-        await Promise.race([reply.then(readCoreReply), timeout.promise]);
-      } finally {
-        cancel();
-      }
+      await this.#unsubscribeSession();
     } finally {
       releaseCore?.();
+    }
+  }
+
+  /** Helper for session cleanup, which bounds the wait for an async reply. */
+  async #unsubscribeSession(): Promise<void> {
+    const { core, sessionId, entryCounter } = this.#options;
+    entryCounter.count("unsubscribe");
+    const reply = core.unsubscribe({ kind: "session", sessionId });
+    if (!(reply instanceof Promise)) {
+      readCoreReply(reply);
+      return;
+    }
+    const timeout = Promise.withResolvers<void>();
+    const cancel = this.#scheduler.delay(
+      () => timeout.resolve(),
+      this.#shutdownTimeoutMs,
+    );
+    try {
+      await Promise.race([reply.then(readCoreReply), timeout.promise]);
+    } finally {
+      cancel();
     }
   }
 
@@ -293,8 +309,8 @@ export class RowClientHost {
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
     this.#recoveryEpoch++;
-    this.#discardedRecoverySeq = 0n;
     const recovering = this.#recoveringSubs.size > 0;
+    this.#awaitingRecoveryAnchor = recovering;
     this.#recoveringSubs.clear();
     this.#recoveryReplies.clear();
     this.#discardQueuedDeliveries();
@@ -324,36 +340,35 @@ export class RowClientHost {
       return;
     }
     if (message.seq <= this.#lastSeq) return;
-    const response = message.kind === "first" || message.kind === "refusal"
-      ? message
-      : undefined;
-    const waitingForBaseline =
-      this.#recoveringSubs.size > this.#recoveryReplies.size;
-    if (waitingForBaseline) {
-      if (
-        !response || !this.#matchesRequest(response) ||
-        !this.#recoveringSubs.has(response.subId) ||
-        this.#recoveryReplies.has(response.subId)
-      ) {
-        if (message.seq > this.#discardedRecoverySeq) {
-          this.#discardedRecoverySeq = message.seq;
-        }
-        return;
-      }
-      if (response.kind === "first" || response.reason === "refused") {
-        // Subsequent frames can queue behind the last baseline at the core.
-        this.#recoveryReplies.add(response.subId);
-      }
-    } else if (message.seq !== this.#lastSeq + 1n) {
+    if (
+      !this.#awaitingRecoveryAnchor && message.seq !== this.#lastSeq + 1n
+    ) {
       this.#recover(message.seq);
       return;
     }
     this.#lastSeq = message.seq;
-    if (
-      response && !waitingForBaseline &&
-      (!this.#matchesRequest(response) ||
-        this.#recoveryReplies.has(response.subId))
-    ) return;
+    const response = message.kind === "first" || message.kind === "refusal"
+      ? message
+      : undefined;
+    if (response) {
+      if (
+        !this.#matchesRequest(response) ||
+        this.#recoveryReplies.has(response.subId)
+      ) return;
+      if (
+        this.#recoveringSubs.has(response.subId) &&
+        (response.kind === "first" || response.reason === "refused")
+      ) {
+        this.#recoveryReplies.add(response.subId);
+        // Once a baseline is queued, every later frame may carry its deltas.
+        if (
+          response.kind === "first" ||
+          this.#recoveringSubs.size === this.#recoveryReplies.size
+        ) this.#awaitingRecoveryAnchor = false;
+      }
+    } else if (this.#awaitingRecoveryAnchor) {
+      return;
+    }
     const deliveryBytes = bytes.buffer.byteLength;
     if (
       this.#queue.length >= maxQueuedDeliveries ||
@@ -366,10 +381,13 @@ export class RowClientHost {
     this.#enqueue(
       () => {
         if (response && !this.#matchesRequest(response)) return;
+        const delivery = this.#filterRecoveryDelivery(message);
+        if (!delivery) return;
+        const input = delivery === message ? bytes : encodeMessage(delivery);
         const { core, codec } = this.#options;
-        return this.#enter("deliver", () => core.deliver(bytes), (payload) => {
+        return this.#enter("deliver", () => core.deliver(input), (payload) => {
           this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
-          this.#applyDelivery(message, epoch);
+          this.#applyDelivery(delivery, epoch);
           this.#dirty = true;
           this.#requestPaint();
         });
@@ -386,6 +404,21 @@ export class RowClientHost {
       (reply.kind !== "first" || request.kind === "subscribe");
   }
 
+  /** Filters view updates against the baselines installed by earlier jobs. */
+  #filterRecoveryDelivery(message: ServerMessage): ServerMessage | undefined {
+    if (!this.#recoveringSubs.size) return message;
+    if (message.kind === "stream" && this.#recoveringSubs.has(message.subId)) {
+      return undefined;
+    }
+    if (message.kind !== "frame") return message;
+    const deltas = message.deltas.filter(({ subId }) =>
+      !this.#recoveringSubs.has(subId)
+    );
+    return deltas.length === message.deltas.length
+      ? message
+      : { ...message, deltas };
+  }
+
   #recover(gapSeq: bigint): void {
     if (this.#subscriptions.size === 0) {
       this.#fail(
@@ -394,7 +427,8 @@ export class RowClientHost {
       return;
     }
     this.#recoveryEpoch++;
-    this.#discardedRecoverySeq = gapSeq;
+    this.#lastSeq = gapSeq;
+    this.#awaitingRecoveryAnchor = true;
     this.#restoringConnection = true;
     this.#recoveringSubs.clear();
     this.#recoveryReplies.clear();
@@ -471,9 +505,9 @@ export class RowClientHost {
     const affected = new Set<Subscription>();
     for (const [space, owners] of reloads) {
       let waiting = this.#reloadingSpaces.get(space);
-      if (!waiting) this.#reloadingSpaces.set(space, waiting = new Set());
       for (const [subId, sub] of this.#subscriptions) {
         if (sub.view.space !== space && !owners.has(subId)) continue;
+        if (!waiting) this.#reloadingSpaces.set(space, waiting = new Set());
         waiting.add(subId);
         affected.add(sub);
       }
@@ -483,19 +517,15 @@ export class RowClientHost {
   }
 
   /** Helper for completing recovery, which releases a view from the fences. */
-  #finishBaseline(sub: Subscription, unmounted = false): void {
+  #finishBaseline(sub: Subscription): void {
     const subId = sub.view.subId;
     for (const [space, waiting] of this.#reloadingSpaces) {
       if (waiting.delete(subId) && waiting.size === 0) {
         this.#reloadingSpaces.delete(space);
       }
     }
-    this.#recoveryReplies.delete(subId);
     if (this.#recoveringSubs.delete(subId) && !this.#recoveringSubs.size) {
-      // An unmount has no reply to anchor the sequence after skipped frames.
-      if (unmounted && this.#discardedRecoverySeq > this.#lastSeq) {
-        this.#lastSeq = this.#discardedRecoverySeq;
-      }
+      this.#awaitingRecoveryAnchor = false;
       for (const active of this.#subscriptions.values()) {
         this.#syncWindow(active);
       }
@@ -604,6 +634,7 @@ export class RowClientHost {
   }
 
   #cancelRequest(sub: Subscription, preserveRetry = false): void {
+    this.#recoveryReplies.delete(sub.view.subId);
     sub.cancelRetry?.();
     sub.cancelRetry = undefined;
     sub.request = undefined;
@@ -705,7 +736,11 @@ export class RowClientHost {
       try {
         const result = job.run();
         if (result instanceof Promise) {
-          result.catch((error) => this.#fail(error)).then(() => this.#drain());
+          this.#inFlight = result;
+          result.catch((error) => this.#fail(error)).then(() => {
+            this.#inFlight = undefined;
+            this.#drain();
+          });
           return;
         }
       } catch (error) {

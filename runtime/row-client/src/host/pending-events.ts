@@ -7,12 +7,33 @@ import {
   type EventOutcome,
 } from "../protocol/mod.ts";
 
+/** Event identity and dependencies retained until settlement. */
 interface Pending {
+  /** Subscription that produced the event. */
   readonly subId: number;
+
+  /** Space where the server evaluates the event. */
   readonly space: string;
+
+  /** Earlier events this event depends on. */
   readonly dependencies: readonly string[];
+
+  /** Retry state for a mounted view. */
+  transmission?: Transmission;
+}
+
+/** Encoded event and retry state. */
+interface Transmission {
+  /** Canonical event bytes reused across sends. */
   readonly bytes: Bytes;
+
+  /** Whether the current send pass has transmitted the event. */
   sent: boolean;
+
+  /** Whether the server may still return an outcome for the event. */
+  transmitted: boolean;
+
+  /** Earliest time the server permits another attempt. */
   retryAt?: number;
 }
 
@@ -31,8 +52,11 @@ export class PendingEvents {
       subId,
       space: event.space,
       dependencies: [...event.dependencies],
-      bytes: encodeMessage(event),
-      sent: false,
+      transmission: {
+        bytes: encodeMessage(event),
+        sent: false,
+        transmitted: false,
+      },
     });
   }
 
@@ -50,10 +74,13 @@ export class PendingEvents {
       const pending = this.#events.get(outcome.clientEventId);
       if (!pending) continue;
       if (outcome.kind === "busy") {
-        pending.retryAt = Math.max(
-          pending.retryAt ?? 0,
-          now + outcome.retryAfterMs,
-        );
+        const { transmission } = pending;
+        if (transmission) {
+          transmission.retryAt = Math.max(
+            transmission.retryAt ?? 0,
+            now + outcome.retryAfterMs,
+          );
+        }
       } else {
         removed.add(outcome.clientEventId);
         if (outcome.kind !== "committed") failed.add(outcome.clientEventId);
@@ -72,12 +99,14 @@ export class PendingEvents {
       ) {
         failed.add(id);
       }
-      if (removed.has(id) || failed.has(id)) {
+      const { transmission } = pending;
+      if (removed.has(id) || (transmission && failed.has(id))) {
         this.#events.delete(id);
         continue;
       }
-      if (pending.retryAt !== undefined) retrying.add(pending.space);
-      if (retrying.has(pending.space)) pending.sent = false;
+      if (!transmission) continue;
+      if (transmission.retryAt !== undefined) retrying.add(pending.space);
+      if (retrying.has(pending.space)) transmission.sent = false;
     }
     return reload;
   }
@@ -85,13 +114,18 @@ export class PendingEvents {
   /** Marks all outstanding events for retransmission. */
   resend(): void {
     this.#replaying = true;
-    for (const pending of this.#events.values()) pending.sent = false;
+    for (const { transmission } of this.#events.values()) {
+      if (transmission) transmission.sent = false;
+    }
   }
 
-  /** Drops the events and retry deadlines owned by a retired view. */
+  /** Cancels retries for a retired view and retains sent IDs for settlement. */
   retire(subId: number): void {
     for (const [id, pending] of this.#events) {
-      if (pending.subId === subId) this.#events.delete(id);
+      const { transmission } = pending;
+      if (pending.subId !== subId || !transmission) continue;
+      if (transmission.transmitted) pending.transmission = undefined;
+      else this.#events.delete(id);
     }
   }
 
@@ -103,22 +137,22 @@ export class PendingEvents {
   ): number | undefined {
     const waiting = new Set<string>();
     let nextRetry: number | undefined;
-    for (const pending of this.#events.values()) {
-      const space = pending.space;
-      if (pending.sent || waiting.has(space)) continue;
+    for (const { space, transmission } of this.#events.values()) {
+      if (!transmission || transmission.sent || waiting.has(space)) continue;
       if (pausedSpaces.has(space)) {
         if (this.#replaying) return nextRetry;
         continue;
       }
-      if (pending.retryAt !== undefined && pending.retryAt > now) {
-        if (this.#replaying) return pending.retryAt;
+      if (transmission.retryAt !== undefined && transmission.retryAt > now) {
+        if (this.#replaying) return transmission.retryAt;
         waiting.add(space);
-        nextRetry = Math.min(nextRetry ?? Infinity, pending.retryAt);
+        nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
         continue;
       }
-      if (!send(pending.bytes)) return nextRetry;
-      pending.sent = true;
-      pending.retryAt = undefined;
+      if (!send(transmission.bytes)) return nextRetry;
+      transmission.sent = true;
+      transmission.transmitted = true;
+      transmission.retryAt = undefined;
     }
     this.#replaying = false;
     return nextRetry;

@@ -222,11 +222,14 @@ function success(id = 0): Bytes {
 
 function fixture(
   onNotice?: () => void,
-  options?: Pick<
-    RowClientHostOptions,
-    "maxQueuedDeliveryBytes" | "shutdownTimeoutMs" | "releaseCore"
-  >,
+  options?:
+    & Pick<
+      RowClientHostOptions,
+      "maxQueuedDeliveryBytes" | "shutdownTimeoutMs" | "releaseCore"
+    >
+    & { callerOwnedCore?: boolean },
 ) {
+  const { callerOwnedCore, releaseCore, ...limits } = options ?? {};
   const { document, root } = testDom();
   const transport = new MemoryTransport();
   const scheduler = new TestScheduler();
@@ -326,10 +329,10 @@ function fixture(
       for (const issue of batch) issues.push(issue);
     },
     onError: (error) => errors.push(error),
-    ...options,
-    releaseCore: () => {
+    ...limits,
+    releaseCore: callerOwnedCore ? undefined : () => {
       releases++;
-      options?.releaseCore?.();
+      releaseCore?.();
     },
   });
 
@@ -580,7 +583,7 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([pending, pending]);
     });
 
-    it("fences all frame deltas until both recovering subscriptions have a baseline", () => {
+    it("keeps fresh deltas for a recovered view while its sibling awaits a baseline", () => {
       const f = fixture();
       f.show();
       f.open(2);
@@ -589,29 +592,52 @@ describe("host", () => {
       f.submit({ event: pending, changes: [] });
       f.transport.receive(frame(4n));
       const [, , recoverA, recoverB] = f.transport.subscriptions();
+      const freshA = {
+        subId: 1,
+        positions: { space: 13n },
+        delta: Uint8Array.of(1),
+      };
+      f.onDeliver((message) => {
+        if (
+          message.kind === "frame" && message.seq === 6n &&
+          message.deltas.some((delta) => delta.subId === 1)
+        ) {
+          f.stage([setHole(1, 0, "updated during recovery")]);
+        }
+        return success();
+      });
 
       f.transport.receive({
         ...first(recoverA!, 5n),
         positions: { space: 12n },
       });
-      f.transport.receive(frame(6n, [committed("pending")], [
-        { subId: 1, positions: { space: 99n }, delta: empty },
+      f.transport.receive(frame(6n, [], [
+        freshA,
         { subId: 2, positions: { space: 99n }, delta: empty },
       ]));
-      expect(f.deliveries.map((value) => value.seq)).toEqual([1n, 2n, 5n]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
       expect(f.transport.events()).toEqual([pending]);
 
       f.transport.receive({
         ...first(recoverB!, 7n),
         positions: { space: 22n },
       });
+      const next = frame(8n, [], [
+        { subId: 1, positions: { space: 14n }, delta: empty },
+        { subId: 2, positions: { space: 23n }, delta: empty },
+      ]);
+      f.transport.receive(next);
+      f.scheduler.paint();
+
+      expect(f.deliveries.slice(2)).toEqual([
+        { ...first(recoverA!, 5n), positions: { space: 12n } },
+        frame(6n, [], [freshA]),
+        { ...first(recoverB!, 7n), positions: { space: 22n } },
+        next,
+      ]);
+      expect(f.text()).toBe("updated during recovery");
       expect(f.transport.events()).toEqual([pending, pending]);
-      f.transport.receive(frame(9n));
-      expect(
-        f.transport.subscriptions().slice(-2).map((request) =>
-          request.positions
-        ),
-      ).toEqual([{ space: 12n }, { space: 22n }]);
     });
 
     it("replays events when the final recovering subscription is unmounted", () => {
@@ -623,7 +649,9 @@ describe("host", () => {
       f.submit({ event: pending, changes: [] });
       f.transport.receive(frame(4n));
       f.transport.receive(first(f.transport.subscriptions()[2]!, 5n));
-      f.transport.receive(frame(6n));
+      f.transport.receive(frame(6n, [], [
+        { subId: 2, positions: { space: 99n }, delta: empty },
+      ]));
       expect(f.transport.events()).toEqual([pending]);
       f.host.unmount(2);
       expect(f.transport.sent.slice(-2)).toEqual([
@@ -631,11 +659,9 @@ describe("host", () => {
         pending,
       ]);
       f.transport.receive(frame(7n, [committed("pending")]));
-      expect(f.deliveries.map((message) => message.seq)).toEqual([
-        1n,
-        2n,
-        5n,
-        7n,
+      expect(f.deliveries.slice(-2)).toEqual([
+        frame(6n),
+        frame(7n, [committed("pending")]),
       ]);
       expect(f.transport.subscriptions()).toHaveLength(4);
     });
@@ -923,6 +949,31 @@ describe("host", () => {
       ]);
     });
 
+    it("reloads a sibling view when an unmounted view's event returns plan-changed", () => {
+      const f = fixture();
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const rejected = event("old plan");
+      const queued = event("sibling event");
+      f.submit({ event: rejected, changes: [] }, 2);
+      expect(f.transport.events()).toEqual([rejected]);
+
+      f.host.unmount(2);
+      f.transport.receive(frame(3n, [
+        { kind: "plan-changed", clientEventId: rejected.clientEventId },
+      ]));
+      const requests = f.transport.subscriptions();
+      expect(requests.map((request) => request.subId)).toEqual([1, 2, 1]);
+      const replacement = requests[2]!;
+      expect(replacement.requestId).not.toBe(requests[0]!.requestId);
+      f.submit({ event: queued, changes: [] });
+      expect(f.transport.events()).toEqual([rejected]);
+
+      f.transport.receive(first(replacement, 4n));
+      expect(f.transport.events()).toEqual([rejected, queued]);
+    });
+
     it("marks a busy subscribe or window loading and retries exactly at the deadline", () => {
       const f = fixture();
       f.open();
@@ -1081,6 +1132,32 @@ describe("host", () => {
       } finally {
         worker.close();
       }
+    });
+
+    it("unsubscribes a caller-owned core after its in-flight delivery settles", async () => {
+      const f = fixture(undefined, { callerOwnedCore: true });
+      f.show();
+      const delivery = Promise.withResolvers<Bytes>();
+      const unsubscribed = Promise.withResolvers<void>();
+      f.onDeliver(() => delivery.promise);
+      f.onSessionUnsubscribe(() => {
+        unsubscribed.resolve();
+        return success();
+      });
+      f.transport.receive(frame(2n));
+      expect(f.deliveries.map((message) => message.seq)).toEqual([1n, 2n]);
+
+      await f.host.close();
+      expect(f.transport.closed).toBe(true);
+      expect(f.targets).toEqual([]);
+      delivery.resolve(success());
+      await unsubscribed.promise;
+
+      expect(f.targets).toEqual([{
+        kind: "session",
+        sessionId: id("session"),
+      }]);
+      expect(f.errors).toEqual([]);
     });
 
     it("releases an idle core after the session unsubscribe deadline", async () => {
