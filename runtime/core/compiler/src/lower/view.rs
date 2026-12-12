@@ -1,9 +1,11 @@
 //! A query returns one projected row for a scalar output or a JSX frame.
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
+mod application;
 mod list;
 
 struct Projection {
+    item: bool,
     view: ViewId,
     values: Vec<(FieldId, Value)>,
     holes: Map<HoleId, Hole>,
@@ -14,6 +16,7 @@ impl Projection {
     fn new(view: ViewId) -> Self {
         Self {
             view,
+            item: false,
             values: vec![],
             holes: Map::new(),
             nodes: 0,
@@ -190,6 +193,13 @@ impl<'a> Lower<'a, '_> {
         e: Option<&'a Expression<'a>>,
     ) -> Result<TemplateNode> {
         match e.map(Expression::get_inner_expression) {
+            Some(e) if self.regions.contains_key(&(f.file.clone(), e.span().start)) => {
+                let ids = self.regions[&(f.file.clone(), e.span().start)]
+                    .each_ref()
+                    .map(|path| TemplateId(self.lock.templates.active[path]));
+                self.region(f, p, e, ids)
+            }
+            Some(Expression::ComputedMemberExpression(m)) => self.child_call(f, p, m),
             Some(Expression::JSXElement(x)) => self.element(f, p, x),
             Some(Expression::JSXFragment(x)) => {
                 p.nodes += 1;
@@ -243,9 +253,11 @@ impl<'a> Lower<'a, '_> {
         let selector = p.hole(condition.clone(), SinkClass::Text);
         for (index, (id, branch)) in ids.into_iter().zip(branches).enumerate() {
             let mut arm = Projection::new(p.view);
+            arm.item = p.item;
             let start = p.values.len();
             arm.values = std::mem::take(&mut p.values);
             let mut inner = self.branch_frame(f, (1 - index) as u32)?;
+            inner.branch.extend(condition.trace.iter().cloned());
             let root = self.template_root(&mut inner, &mut arm, branch)?;
             self.install_template(id, root, &mut arm);
             p.values = arm.values;
@@ -345,18 +357,12 @@ impl<'a> Lower<'a, '_> {
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
                         let inner = e.get_inner_expression();
-                        if let Some(paths) = self.regions.get(&(f.file.clone(), inner.span().start))
+                        if matches!(self.graph.checked(&f.file, inner.span())?, Ty::View)
+                            || self
+                                .lists
+                                .contains_key(&(f.file.clone(), inner.span().start))
                         {
-                            let ids = paths
-                                .each_ref()
-                                .map(|path| TemplateId(self.lock.templates.active[path]));
-                            nodes.push(self.region(f, p, inner, ids)?);
-                            continue;
-                        }
-                        if let Expression::CallExpression(c) = inner
-                            && self.lists.contains_key(&(f.file.clone(), c.span.start))
-                        {
-                            nodes.push(self.list(f, p, c)?);
+                            nodes.push(self.template_root(f, p, Some(inner))?);
                             continue;
                         }
                         let v = self.expr(f, e)?;
@@ -380,7 +386,7 @@ impl<'a> Lower<'a, '_> {
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
         let JSXElementName::Identifier(id) = &open.name else {
-            return Err(f.fail("use a registered element"));
+            return self.child_element(f, p, x);
         };
         let tag = id.name.as_str();
         let component = tag.starts_with("cf-");

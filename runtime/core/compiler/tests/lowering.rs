@@ -826,3 +826,247 @@ fn private_map_aggregation_only_affects_its_consumers() {
         "D18",
     );
 }
+
+#[path = "fixtures/composites.rs"]
+mod composites;
+
+fn linked(req: &CompileRequest) -> (Box<CompiledPlan>, ExecutablePlan) {
+    use commonfabric_core_ir::plan::*;
+    use commonfabric_core_verify::{InstalledPlan, verify_plan_with_imports};
+    let response = parity(req);
+    let CompileResponse::Analyzed {
+        executable: Some(a),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let mut library = vec![];
+    for link in &a.links {
+        let plan = decode_plan(&[link.plan_bytes.as_slice(), &link.debug_frame].concat()).unwrap();
+        assert_eq!(plan.debug.unwrap().influences.len(), link.flows.len());
+        assert!(!link.flows.is_empty());
+        let imports = library.iter().collect::<Vec<_>>();
+        let hash = PlanHash(link.plan_hash);
+        assert_eq!(
+            verify_plan_with_imports(&plan.executable, &imports)
+                .unwrap()
+                .hash(),
+            hash
+        );
+        library
+            .push(InstalledPlan::install_with_imports(&link.plan_bytes, hash, &imports).unwrap());
+    }
+    let plan = decode_plan(&a.with_debug()).unwrap();
+    assert_eq!(plan.debug.unwrap().influences.len(), a.flows.len());
+    let imports = library.iter().collect::<Vec<_>>();
+    let verified = verify_plan_with_imports(&plan.executable, &imports).unwrap();
+    assert_eq!(verified.hash().0, a.plan_hash);
+    (a, plan.executable)
+}
+
+#[test]
+fn home_links_calls_and_imported_row_slots_under_one_lock() {
+    use commonfabric_core_ir::plan::*;
+    let mut req = composites::home();
+    let (a, plan) = linked(&req);
+    assert_eq!(a.links.len(), 2);
+    assert_eq!(plan.sub_plans.len(), 2);
+    assert!(plan.sub_plans.values().any(|s| s.mode == SubPlanMode::Once));
+    assert!(
+        plan.sub_plans
+            .values()
+            .any(|s| matches!(s.mode, SubPlanMode::PerRow { .. }) && s.bindings.len() == 1)
+    );
+    req.lock = Some(a.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    assert_eq!(linked(&req).0, a);
+}
+
+#[test]
+fn fabrichat_links_the_thread_editor_separately_from_the_room() {
+    let mut req = composites::fabrichat();
+    let (a, plan) = linked(&req);
+    assert_eq!(a.links.len(), 2);
+    assert_eq!(plan.handlers.len(), 3);
+    assert_eq!(plan.sub_plans.len(), 2);
+    let editor = a
+        .links
+        .iter()
+        .find(|l| l.root == "library.tsx#Thread")
+        .unwrap();
+    let (editor, _) = decode_hashed_executable(&editor.plan_bytes).unwrap();
+    assert_eq!(editor.handlers.len(), 1);
+    for p in [&plan, &editor] {
+        assert!(
+            p.relations
+                .values()
+                .any(|r| r.scope == Scope::PerUser && r.fields.values().all(|f| f.floor.is_some()))
+        );
+    }
+    req.lock = Some(a.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    assert_eq!(linked(&req).0, a);
+}
+
+#[test]
+fn value_library_carries_caller_influences_into_outputs() {
+    let mut req = request(
+        r#"
+import {pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+import {Twice} from './math';
+type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+export const Total=pattern((s:PatternState<{n:number}>)=>{
+    const value=Twice({n:s.n});
+    return {total:value.result};
+});
+"#,
+    );
+    req.modules.insert(
+        "math.ts".into(),
+        r#"
+import {pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Twice=pattern((s:PatternState<{n:number}>)=>({result:s.n*2}));
+"#
+        .into(),
+    );
+    let (app, plan) = linked(&req);
+    assert_eq!(app.links.len(), 1);
+    assert_eq!(plan.sub_plans.len(), 1);
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("{n:number}", "{n:Confidential<number,Team>}");
+    assert!(refused(&req, "D18").message.contains("alice"));
+}
+
+#[test]
+fn nested_slots_reconcile_library_changes_atomically() {
+    let mut req = request(
+        r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+import * as Library from './library';
+export const App=pattern((s:PatternState<{visible:boolean;title:string}>)=>({
+  [UI]:s.visible ? <Library.Panel title={s.title}/> : <p>Hidden</p>
+}));
+"#,
+    );
+    req.modules.insert("library.tsx".into(),r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Heading=pattern((s:PatternState<{title:string}>)=>({[UI]:<h2>{s.title}</h2>}));
+export const Panel=pattern((s:PatternState<{title:string}>)=>({[UI]:<div><Heading title={s.title}/></div>}));
+"#.into());
+    let (before, plan) = linked(&req);
+    assert_eq!(before.links.len(), 2);
+    assert_eq!(before.links[0].root, "library.tsx#Heading");
+    assert!(verify_plan(&plan).is_err());
+    req.lock = Some(before.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    let source = req.modules.get_mut("library.tsx").unwrap();
+    *source = source.replace("[UI]:<h2>", "title:s.title,[UI]:<h2>");
+    refused(&req, "PLAN-11");
+    req.lock_mode = LockMode::Update;
+    let (after, changed) = linked(&req);
+    assert_ne!(after.plan_hash, before.plan_hash);
+    for (id, app) in plan.sub_plans {
+        assert_eq!(changed.sub_plans[&id].site, app.site);
+    }
+    req.lock = Some(after.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    assert_eq!(linked(&req).0, after);
+}
+
+#[test]
+fn nested_child_cannot_publish_a_confidential_argument() {
+    let req = request(
+        r#"
+import {UI,pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+export const Leaf=pattern((s:PatternState<{value:string}>)=>({copy:s.value,[UI]:<span>{s.value}</span>}));
+export const Panel=pattern((s:PatternState<{title:string}>)=>({[UI]:<Leaf value={s.title}/>}));
+export const App=pattern((s:PatternState<{secret:Confidential<string,Team>}>)=>({
+    [UI]:<Panel title={s.secret}/>
+}));
+"#,
+    );
+    let error = refused(&req, "D18");
+    assert!(
+        error.message.contains("alice") && error.message.contains("secret"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn duplicate_unnamed_child_sites_need_distinct_declarations() {
+    let req = request(
+        r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{value:string}>)=>({[UI]:<span>{s.value}</span>}));
+export const App=pattern((s:PatternState<{title:string}>)=>({
+    [UI]:<div><Leaf value={s.title}/><Leaf value="other"/></div>
+}));
+"#,
+    );
+    refused(&req, "PLAN-12");
+}
+
+#[test]
+fn child_handler_binds_the_parents_writable_field() {
+    use commonfabric_core_ir::plan::*;
+    let req = request(
+        r#"
+import {UI,pattern,handler,type PatternState} from '@commonfabric/pattern-language';
+interface Counter {count:number}
+const increment=handler<void,Counter>((_,s)=>{s.count=s.count+1;});
+export const Button=pattern((s:PatternState<Counter>)=>({
+    [UI]:<button onClick={increment(s)}>{s.count}</button>
+}));
+export const App=pattern((s:PatternState<Counter>)=>({[UI]:<Button count={s.count}/>}));
+"#,
+    );
+    let (app, plan) = linked(&req);
+    let child = decode_hashed_executable(&app.links[0].plan_bytes)
+        .unwrap()
+        .0;
+    let state = child
+        .handlers
+        .values()
+        .next()
+        .unwrap()
+        .state
+        .values()
+        .next()
+        .unwrap();
+    let TemplateNode::Application { bindings, .. } = &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    assert_eq!(
+        bindings[state],
+        Binding::Input {
+            input: InputId(app.updated_lock.exports.active["state:entry#App.count"])
+        }
+    );
+}
+
+#[test]
+fn two_named_slots_keep_their_ids_when_reordered() {
+    let mut req = request(
+        r#"
+import {UI,pattern,type PatternState} from '@commonfabric/pattern-language';
+export const Leaf=pattern((s:PatternState<{text:string}>)=>({[UI]:<span>{s.text}</span>}));
+export const App=pattern((s:PatternState<{a:string;b:string}>)=>{
+    const first=Leaf({text:s.a});
+    const second=Leaf({text:s.b});
+    return {[UI]:<div>{first[UI]}{second[UI]}</div>};
+});
+"#,
+    );
+    let (before, plan) = linked(&req);
+    assert_eq!(plan.sub_plans.len(), 2);
+    assert_eq!(before.links.len(), 1);
+    let source = req.modules.get_mut("main.tsx").unwrap();
+    *source = source.replace("{first[UI]}{second[UI]}", "{second[UI]}{first[UI]}");
+    req.lock = Some(before.updated_lock);
+    req.lock_mode = LockMode::Check;
+    let (_, changed) = linked(&req);
+    assert_eq!(plan.sub_plans, changed.sub_plans);
+}

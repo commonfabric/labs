@@ -14,16 +14,33 @@ use crate::{
 use commonfabric_core_ir::plan::*;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
+mod composition;
 mod data;
 mod function;
 mod iteration;
 mod query;
 mod schema;
 mod view;
+use crate::LinkedPlan;
+use commonfabric_core_verify::InstalledPlan;
+use composition::{Application, Pattern, declarations, entry, order};
 use function::{Binding, Frame, Value};
+
+// Input flows travel from callers to children. Hashes become available
+// in the other direction, after the child passes verification.
+struct PendingUse {
+    site: SiteId,
+    target: String,
+    bindings: Map<InputId, commonfabric_core_ir::plan::Binding>,
+    mode: SubPlanMode,
+}
 
 struct Lower<'a, 'b> {
     graph: Graph<'a, 'b>,
+    applications: Map<u32, Application>,
+    pending: Map<SubPlanUseId, PendingUse>,
+    arguments: Map<InputId, Trace>,
+    providers: schema::Providers,
     plan: ExecutablePlan,
     lock: PlanLock,
     state: Map<String, Slot>,
@@ -94,24 +111,11 @@ pub(crate) fn compile(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     })
 }
 
-fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
+fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     let req = graph.request;
     let file = &req.entry;
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
     let reachable = lock::reachable(graph.analysis, file);
-    let mut patterns = graph
-        .facts
-        .calls
-        .iter()
-        .filter(|((module, _, _), (_, t, _))| {
-            reachable.contains(module.as_str()) && matches!(t,Ty::Author(n) if n=="pattern")
-        });
-    let Some(((module, _, _), (call, _, types))) = patterns.next() else {
-        return Ok(None);
-    };
-    if module != file || patterns.next().is_some() {
-        return Err(error("PLAN-19", "use one entry pattern per bundle".into()));
-    }
     if let Some((module, start)) = graph
         .facts
         .decorated_records
@@ -126,156 +130,14 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             "apply policies and scope to individual fields",
         ));
     }
-    let (body_file, body) = graph.resolved_callback(file, call)?;
-    let root = format!("entry#{}", graph.declaration(file, call));
-    let state = types[0]
-        .fields()
-        .cloned()
-        .ok_or_else(|| error("PLAN-14", "expected state fields".into()))?;
-    let output = types
-        .get(1)
-        .and_then(Ty::fields)
-        .cloned()
-        .unwrap_or_default();
     let mut decl = Declarations::default();
-    let rows = schema::inventory(&root, &state, &mut decl).map_err(|s| error("PLAN-50", s))?;
-    let Some(Expression::ObjectExpression(record)) =
-        body.returned().map(Expression::get_inner_expression)
-    else {
-        return Err(graph.error(
-            &body_file,
-            body.body.span,
-            "PLAN-61",
-            "return a record of outputs",
-        ));
-    };
-    let mut outputs = Map::new();
-    let mut regions = Map::new();
-    let mut lists = Map::new();
-    for prop in &record.properties {
-        let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
-        };
-        let name = if p.computed && graph.author(&body_file, p.key.span(), "UI") {
-            "[UI]".into()
-        } else if !p.computed
-            && let Some(name) = p.key.static_name()
-        {
-            name.into_owned()
-        } else {
-            return Err(graph.error(&body_file, p.span, "PLAN-4", "unresolved output key"));
-        };
-        if outputs.insert(name.clone(), &p.value).is_some() {
-            return Err(graph.error(&body_file, p.span, "PLAN-61", "duplicate output"));
-        }
-        let path = format!("{root}.{name}");
-        let verb = output
-            .get(&name)
-            .is_some_and(|f| matches!(f.ty, Ty::Verb(_)));
-        decl.exports
-            .push(export_path(req.lock.as_ref(), &path, verb));
-        if verb {
-            if !output[&name].attributes.is_empty() {
-                return Err(graph.error(&body_file, p.span, "PLAN-50", "unsupported verb policy"));
-            }
-            continue;
-        }
-        decl.views.push(path.clone());
-        if name == "[UI]" {
-            decl.templates.push(path.clone());
-            let span = p.value.span();
-            for ((module, start, end), (call, method, _)) in graph
-                .facts
-                .calls
-                .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
-            {
-                if matches!(method,Ty::Method(_,name) if name=="map")
-                    && matches!(graph.facts.expressions.get(&(module.clone(),*start,*end)),Some(Ty::Array(t,_)) if **t==Ty::View)
-                {
-                    let list = format!("{path}/list/{}", lists.len());
-                    decl.views.push(list.clone());
-                    decl.templates.push(list.clone());
-                    lists.insert((module.clone(), call.span.start), list);
-                }
-            }
-            let children = graph
-                .facts
-                .regions
-                .range((body_file.clone(), span.start)..(body_file.clone(), span.end));
-            for (index, key) in children.enumerate() {
-                let arms = [0, 1].map(|tag| format!("{path}/region/{index}/{tag}"));
-                decl.templates.extend(arms.iter().cloned());
-                regions.insert(key.clone(), arms);
-            }
-        }
-        decl.derived_sites.push(format!("{path}/apply"));
-        if let Some(field) = output.get(&name) {
-            schema::declare_policies(&path, field, &mut decl)?;
-        }
+    let mut patterns = declarations(&mut graph, &reachable, &mut decl)?;
+    if patterns.is_empty() {
+        return Ok(None);
     }
-    let mut handlers = vec![];
-    let mut sites = Map::new();
-    for ((module, start, _), (call, t, ts)) in &graph.facts.calls {
-        if !reachable.contains(module.as_str()) || !matches!(t,Ty::Author(n) if n=="handler") {
-            continue;
-        }
-        if let Some(fields) = ts[1].fields() {
-            for (name, field) in fields {
-                if field
-                    .attributes
-                    .iter()
-                    .any(|attr| state.get(name).is_none_or(|f| !f.attributes.contains(attr)))
-                {
-                    return Err(graph.error(
-                        module,
-                        call.span,
-                        "PLAN-50",
-                        format!("handler and pattern disagree about policies or scope for {name}"),
-                    ));
-                }
-            }
-        }
-        let name = format!(
-            "{}#{}",
-            if module == file { "entry" } else { module },
-            graph.declaration(module, call)
-        );
-        decl.handlers.push(name.clone());
-        let callback = graph.callback(module, call)?;
-        for (key, (site, ty, _)) in graph.facts.calls.range(
-            (module.clone(), callback.body.span.start, 0)
-                ..(module.clone(), callback.body.span.end, 0),
-        ) {
-            if matches!(ty,Ty::Method(_,n) if n=="push") && graph.writes(module, site) {
-                let target = site
-                    .callee
-                    .as_member_expression()
-                    .and_then(|m| m.object().as_member_expression())
-                    .and_then(|m| m.static_property_info())
-                    .map(|(_, n)| n)
-                    .ok_or_else(|| {
-                        graph.error(
-                            module,
-                            site.span,
-                            "PLAN-12",
-                            "name the allocated relation directly",
-                        )
-                    })?;
-                let path = format!("{name}/row-create:{target}");
-                if decl.derived_sites.contains(&path) {
-                    return Err(graph.error(
-                        module,
-                        site.span,
-                        "PLAN-12",
-                        "indistinguishable allocation sites, use separate declarations",
-                    ));
-                }
-                decl.derived_sites.push(path.clone());
-                sites.insert((key.0.clone(), key.1), path);
-            }
-        }
-        handlers.push(((module.clone(), *start), name, callback, ts.clone()));
-    }
+    let selected = entry(&graph, &patterns)?;
+    let sequence = order(&patterns, &selected)?;
+    composition::storage(&mut patterns, &sequence, &mut decl)?;
     let lineage = req
         .lock
         .as_ref()
@@ -308,46 +170,131 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         *b = u8::from_str_radix(&lineage[2 * i..2 * i + 2], 16)
             .map_err(|_| error("PLAN-11", "invalid lineage".into()))?
     }
-    let mut l = Lower {
-        graph,
-        plan: emit::new_plan(LineageId(bytes)),
-        lock,
-        state: Map::new(),
-        names: Map::new(),
-        variants: Map::new(),
-        row_types: Map::new(),
-        handlers: Map::new(),
-        events: Map::new(),
-        sinks: vec![],
-        notices: vec![],
-        active: Set::new(),
-        sites,
-        regions,
-        lists,
-        projection: None,
-    };
-    for (key, name, _, _) in &handlers {
-        l.handlers
-            .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
+    let mut lock = lock;
+    let mut lowered = vec![];
+    let mut inputs = Map::<InputId, Trace>::new();
+    let mut policies = Map::new();
+    let mut providers = schema::Providers::default();
+    for root in sequence.into_iter().rev() {
+        let Pattern {
+            body_file,
+            body,
+            rows,
+            handlers,
+            sites,
+            regions,
+            lists,
+            outputs,
+            output,
+            applications,
+            ..
+        } = patterns.remove(&root).unwrap();
+        let mut l = Lower {
+            graph,
+            applications,
+            pending: Map::new(),
+            arguments: Map::new(),
+            providers,
+            plan: emit::new_plan(LineageId(bytes)),
+            lock,
+            state: Map::new(),
+            names: Map::new(),
+            variants: Map::new(),
+            row_types: Map::new(),
+            handlers: Map::new(),
+            events: Map::new(),
+            sinks: vec![],
+            notices: vec![],
+            active: Set::new(),
+            sites,
+            regions,
+            lists,
+            projection: None,
+        };
+        for (key, name, _, _) in &handlers {
+            l.handlers
+                .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
+        }
+        l.schema(&root, rows)?;
+        for (key, name, callback, ts) in handlers {
+            l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
+            let id = HandlerId(l.lock.handlers.active[&name]);
+            l.handler(&key.0, id, callback, &ts)?;
+        }
+        l.outputs(&body_file, body, &root, outputs, &output)?;
+        if let Some((&start, _)) = l.applications.first_key_value() {
+            return Err(l.graph.error(
+                &body_file,
+                Span::new(start, start),
+                "PLAN-61",
+                "mount the child view at its application site",
+            ));
+        }
+        policies.extend(l.plan.policies.clone());
+        let flows = flow::check(&policies, l.sinks, &inputs, l.graph.budget)?;
+        for (id, mut trace) in l.arguments {
+            flow::expand(&mut trace, &inputs, l.graph.budget)?;
+            inputs.entry(id).or_default().extend(trace);
+        }
+        graph = l.graph;
+        lock = l.lock;
+        providers = l.providers;
+        lowered.push((root, l.plan, l.pending, flows, l.notices));
     }
-    l.schema(&root, rows)?;
-    for (key, name, callback, ts) in handlers {
-        l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
-        let id = HandlerId(l.lock.handlers.active[&name]);
-        l.handler(&key.0, id, callback, &ts)?;
+
+    let mut links = vec![];
+    let mut installed = Map::<String, InstalledPlan>::new();
+    let mut primary = None;
+    for (root, mut plan, pending, flows, diagnostics) in lowered.into_iter().rev() {
+        let mut targets = Set::new();
+        for (id, child) in pending {
+            let hash = installed[&child.target].verified().hash();
+            targets.insert(child.target);
+            plan.sub_plans.insert(
+                id,
+                SubPlanUse {
+                    site: child.site,
+                    target: SubPlanTarget::Plan { hash },
+                    mode: child.mode,
+                    bindings: child.bindings,
+                },
+            );
+        }
+        let imports = targets
+            .iter()
+            .map(|name| &installed[name])
+            .collect::<Vec<_>>();
+        let debug = flow::debug(&plan, &flows, &diagnostics);
+        let (artifact, debug_frame) = emit::with_debug(plan, debug, &imports)
+            .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+        let result = LinkedPlan {
+            root: root.clone(),
+            plan_bytes: artifact.bytes,
+            debug_frame,
+            plan_hash: artifact.hash.0,
+            diagnostics,
+            flows,
+        };
+        if root == selected {
+            primary = Some(result);
+        } else {
+            let child =
+                InstalledPlan::install_with_imports(&result.plan_bytes, artifact.hash, &imports)
+                    .map_err(|e| error("PLAN-7", format!("invalid library plan: {e:?}")))?;
+            installed.insert(root, child);
+            links.push(result);
+        }
     }
-    l.outputs(&body_file, body, &root, outputs, &output)?;
-    let flows = flow::check(&l.plan, l.sinks, l.graph.budget)?;
-    let debug = flow::debug(&l.plan, &flows, &l.notices);
-    let (artifact, debug_frame) = emit::with_debug(l.plan, debug)
-        .map_err(|e| error("PLAN-7", format!("invalid executable: {e:?}")))?;
+    let primary = primary.unwrap();
     Ok(Some(CompiledPlan {
-        plan_bytes: artifact.bytes,
-        debug_frame,
-        plan_hash: artifact.hash.0,
-        updated_lock: l.lock,
-        diagnostics: l.notices,
-        flows,
+        root: primary.root,
+        plan_bytes: primary.plan_bytes,
+        debug_frame: primary.debug_frame,
+        plan_hash: primary.plan_hash,
+        updated_lock: lock,
+        diagnostics: primary.diagnostics,
+        flows: primary.flows,
+        links,
     }))
 }
 

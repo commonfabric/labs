@@ -23,6 +23,7 @@ pub struct Influence {
     pub read: String,
     pub location: String,
     pub calls: Vec<String>,
+    pub input: Option<u32>,
     pub policy: Option<u32>,
     pub dynamic: bool,
 }
@@ -46,6 +47,7 @@ pub(crate) fn location(d: &Error) -> String {
     format!("{}:{}:{}", d.file, d.line, d.column)
 }
 
+#[derive(Clone)]
 pub(crate) struct Sink {
     pub site: InstructionSite,
     pub name: String,
@@ -106,110 +108,162 @@ fn readers<'a>(labels: impl Iterator<Item = &'a kernel::Label>) -> String {
     }
 }
 
+/// The shared lock makes input IDs unique across the bundle. The caller
+/// already expanded its own inputs, so each binding needs one lookup.
+pub(crate) fn expand(
+    trace: &mut Trace,
+    bindings: &BTreeMap<InputId, Trace>,
+    budget: &mut crate::limits::Budget,
+) -> Result<(), Error> {
+    let mut inherited = Trace::new();
+    for read in trace.iter() {
+        if let Some(source) = read.input.and_then(|id| bindings.get(&InputId(id))) {
+            for origin in source {
+                budget.charge(
+                    &read.file,
+                    128 + origin.file.len() + origin.read.len() + origin.location.len(),
+                )?;
+                let mut origin = origin.clone();
+                // Function IDs and instruction paths are local to the child.
+                origin.function = read.function;
+                origin.calls.clone_from(&read.calls);
+                inherited.insert(origin);
+            }
+        }
+    }
+    trace.extend(inherited);
+    Ok(())
+}
+
 pub(crate) fn check(
-    plan: &ExecutablePlan,
+    definitions: &PlanTable<PolicyId, PolicyDef>,
     sinks: Vec<Sink>,
+    bindings: &BTreeMap<InputId, Trace>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Vec<Verdict>, Error> {
     let mut out = vec![];
-    for sink in sinks {
-        let mut at = sink.at;
-        let inputs = sink
+    for mut sink in sinks {
+        let linked = sink
             .value
             .iter()
             .chain(&sink.branch)
-            .chain(&sink.destination);
-        let mut work = 0usize;
-        for read in inputs.clone() {
-            work = work.saturating_add(
-                128 + read.file.len()
-                    + read.read.len()
-                    + read.calls.iter().map(String::len).sum::<usize>(),
-            );
-        }
-        budget.charge(&at.file, work)?;
-        let dynamic = sink.dynamic || inputs.clone().any(|i| i.dynamic);
-        let labels = inputs
-            .clone()
-            .filter_map(|i| i.policy.map(PolicyId))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .chain(sink.ceiling.iter().copied())
-            .map(|id| label(&plan.policies[&id]))
-            .collect::<Vec<_>>();
-        let policies = labels
-            .iter()
-            .map(|l| {
-                l.as_ref().map_or(
-                    kernel::DeclaredPolicy::Runtime,
-                    kernel::DeclaredPolicy::ConfidentialityOnly,
-                )
-            })
-            .collect::<Vec<_>>();
-        let terms = (0..labels.len())
-            .map(|i| kernel::LabelExpr::Declared(i as u32))
-            .collect::<Vec<_>>();
-        let (src, dst) = terms.split_at(terms.len() - sink.ceiling.len());
-        let source = if dynamic {
-            kernel::LabelExpr::Dynamic
-        } else {
-            kernel::LabelExpr::Join(src)
-        };
-        let answer = kernel::check_flows(&policies, &[(&source, &kernel::LabelExpr::Join(dst))])
-            .map_err(|_| at.clone())?;
-        let decision = match answer[0] {
-            kernel::FlowVerdict::Allowed => Decision::Allowed,
-            kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
-            kernel::FlowVerdict::Refused => Decision::Refused,
-        };
-        if decision == Decision::Refused {
-            let mut message = format!(
-                "{} at {} refused by the kernel (destination readers {})",
-                sink.name,
-                location(&at),
-                readers(labels[src.len()..].iter().flatten())
-            );
-            for (kind, trace) in [
-                ("value", &sink.value),
-                ("branch", &sink.branch),
-                ("destination", &sink.destination),
-            ] {
-                for i in trace {
-                    message.push_str(&format!(
-                        ". {kind} reads {} at {}{} (readers {})",
-                        i.read,
-                        i.location,
-                        if i.calls.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" via {}", i.calls.join(" → "))
-                        },
-                        readers(
-                            i.policy
-                                .and_then(|p| label(&plan.policies[&PolicyId(p)]))
-                                .iter()
-                        )
-                    ));
-                }
+            .chain(&sink.destination)
+            .any(|read| {
+                read.input
+                    .is_some_and(|id| bindings.contains_key(&InputId(id)))
+            });
+        if linked {
+            // A dynamic argument must never mask a forbidden local flow.
+            verdict(definitions, sink.clone(), budget)?;
+            for trace in [&mut sink.value, &mut sink.branch, &mut sink.destination] {
+                expand(trace, bindings, budget)?;
             }
-            at.message =
-                format!("{message}. Write to a destination with the same readers as the source.");
-            at.severity = Severity::Error;
-            return Err(at);
         }
-        out.push(Verdict {
-            function: sink.site.function.0,
-            block_path: sink.site.block_path,
-            instruction: sink.site.instruction,
-            location: location(&at),
-            sink: sink.name,
-            value: sink.value.into_iter().collect(),
-            destination: sink.destination.into_iter().collect(),
-            branch: sink.branch.into_iter().collect(),
-            decision,
-        });
+        out.push(verdict(definitions, sink, budget)?);
     }
     Ok(out)
+}
+
+fn verdict(
+    definitions: &PlanTable<PolicyId, PolicyDef>,
+    sink: Sink,
+    budget: &mut crate::limits::Budget,
+) -> Result<Verdict, Error> {
+    let mut at = sink.at;
+    let inputs = sink
+        .value
+        .iter()
+        .chain(&sink.branch)
+        .chain(&sink.destination);
+    let mut work = 0usize;
+    for read in inputs.clone() {
+        work = work.saturating_add(
+            128 + read.file.len()
+                + read.read.len()
+                + read.calls.iter().map(String::len).sum::<usize>(),
+        );
+    }
+    budget.charge(&at.file, work)?;
+    let dynamic = sink.dynamic || inputs.clone().any(|i| i.dynamic);
+    let labels = inputs
+        .clone()
+        .filter_map(|i| i.policy.map(PolicyId))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .chain(sink.ceiling.iter().copied())
+        .map(|id| label(&definitions[&id]))
+        .collect::<Vec<_>>();
+    let policies = labels
+        .iter()
+        .map(|l| {
+            l.as_ref().map_or(
+                kernel::DeclaredPolicy::Runtime,
+                kernel::DeclaredPolicy::ConfidentialityOnly,
+            )
+        })
+        .collect::<Vec<_>>();
+    let terms = (0..labels.len())
+        .map(|i| kernel::LabelExpr::Declared(i as u32))
+        .collect::<Vec<_>>();
+    let (src, dst) = terms.split_at(terms.len() - sink.ceiling.len());
+    let source = if dynamic {
+        kernel::LabelExpr::Dynamic
+    } else {
+        kernel::LabelExpr::Join(src)
+    };
+    let answer = kernel::check_flows(&policies, &[(&source, &kernel::LabelExpr::Join(dst))])
+        .map_err(|_| at.clone())?;
+    let decision = match answer[0] {
+        kernel::FlowVerdict::Allowed => Decision::Allowed,
+        kernel::FlowVerdict::NotStatic => Decision::DecidedAtRunTime,
+        kernel::FlowVerdict::Refused => Decision::Refused,
+    };
+    if decision == Decision::Refused {
+        let mut message = format!(
+            "{} at {} refused by the kernel (destination readers {})",
+            sink.name,
+            location(&at),
+            readers(labels[src.len()..].iter().flatten())
+        );
+        for (kind, trace) in [
+            ("value", &sink.value),
+            ("branch", &sink.branch),
+            ("destination", &sink.destination),
+        ] {
+            for i in trace {
+                message.push_str(&format!(
+                    ". {kind} reads {} at {}{} (readers {})",
+                    i.read,
+                    i.location,
+                    if i.calls.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" via {}", i.calls.join(" → "))
+                    },
+                    readers(
+                        i.policy
+                            .and_then(|p| label(&definitions[&PolicyId(p)]))
+                            .iter()
+                    )
+                ));
+            }
+        }
+        at.message =
+            format!("{message}. Write to a destination with the same readers as the source.");
+        at.severity = Severity::Error;
+        return Err(at);
+    }
+    Ok(Verdict {
+        function: sink.site.function.0,
+        block_path: sink.site.block_path,
+        instruction: sink.site.instruction,
+        location: location(&at),
+        sink: sink.name,
+        value: sink.value.into_iter().collect(),
+        destination: sink.destination.into_iter().collect(),
+        branch: sink.branch.into_iter().collect(),
+        decision,
+    })
 }
 
 /// Computes the transitive contract in callee-first order. An arm forwards

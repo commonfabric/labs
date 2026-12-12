@@ -647,6 +647,7 @@ pub(crate) fn analyze(
             let graph = crate::resolve::Graph {
                 request,
                 sources: &sources,
+                exports: &linked,
                 facts,
                 analysis: &analysis,
                 budget,

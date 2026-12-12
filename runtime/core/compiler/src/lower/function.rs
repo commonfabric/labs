@@ -354,6 +354,7 @@ impl<'a> Lower<'a, '_> {
             read: name.into(),
             location: flow::location(&self.graph.error(&f.file, span, "D18", "read")),
             calls: f.calls.clone(),
+            input: None,
             policy: policy.map(|id| id.0),
             dynamic,
         }
@@ -413,14 +414,15 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(array, Operation::RowScan { relation }, trace));
         };
         let def = &rel.fields[&field];
-        let trace: Trace = [self.influence(
+        let mut read = self.influence(
             f,
             name,
             span,
             def.floor,
             def.write_ceiling.is_some() && def.write_ceiling != def.floor,
-        )]
-        .into();
+        );
+        read.input = Some(slot.input.0);
+        let trace: Trace = [read].into();
         let v = f
             .slots
             .get(name)
@@ -760,6 +762,11 @@ impl<'a> Lower<'a, '_> {
                     },
                     len.trace,
                 ))
+            }
+            Expression::CallExpression(c)
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
+            {
+                self.library_call(f, c)
             }
             Expression::CallExpression(c) => {
                 if let Ty::Method(_, n) = self.graph.operation(&f.file, c)?
@@ -1264,6 +1271,16 @@ impl<'a> Lower<'a, '_> {
                         .ok_or_else(|| f.fail("initialize the binding"))?
                         .get_inner_expression();
                     if matches!(e, Expression::ArrowFunctionExpression(_)) {
+                        continue;
+                    }
+                    if v.kind == VariableDeclarationKind::Const
+                        && let Expression::CallExpression(c) = e
+                        && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
+                        && output
+                            .fields()
+                            .is_some_and(|fields| fields.contains_key("[UI]"))
+                        && self.applications.contains_key(&c.span.start)
+                    {
                         continue;
                     }
                     let binding = if v.kind == VariableDeclarationKind::Let {

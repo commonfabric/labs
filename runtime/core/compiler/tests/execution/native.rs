@@ -15,7 +15,10 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{
     Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
 };
-use commonfabric_core_verify::verify_plan;
+use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
+
+#[path = "../fixtures/composites.rs"]
+mod composites;
 
 #[test]
 fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
@@ -226,6 +229,7 @@ use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
 /// Owns only authenticated inputs and the admitted snapshot. All mutations and
 /// projections run through the executable decoded from the compiler response.
 struct Survey {
+    library: Vec<(InstalledPlan, ViewId)>,
     plan: ExecutablePlan,
     lock: PlanLock,
     world: World,
@@ -269,26 +273,38 @@ impl Survey {
             lock_mode: LockMode::Init,
             limits: Default::default(),
         };
+        Self::compile(req)
+    }
+
+    fn compile(req: CompileRequest) -> Self {
+        let response = compile_in_process(&req);
         let CompileResponse::Analyzed {
             executable: Some(compiled),
             ..
-        } = compile_in_process(&req)
+        } = response
         else {
-            panic!("failed to compile {dir}/{entry}")
+            panic!("{response:?}")
         };
-        let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
-        assert_eq!(verify_plan(&plan).unwrap().hash(), hash);
+        let mut library = Vec::<(InstalledPlan, ViewId)>::new();
         let lock = compiled.updated_lock;
-        let root = lock
-            .relations
-            .active
-            .keys()
-            .next()
-            .unwrap()
-            .split(['.', '/'])
-            .next()
-            .unwrap()
-            .to_string();
+        for child in compiled.links {
+            let imports = library.iter().map(|(plan, _)| plan).collect::<Vec<_>>();
+            let installed = InstalledPlan::install_with_imports(
+                &child.plan_bytes,
+                PlanHash(child.plan_hash),
+                &imports,
+            )
+            .unwrap();
+            let view = ViewId(lock.views.active[&format!("{}.[UI]", child.root)]);
+            library.push((installed, view));
+        }
+        let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        let imports = library.iter().map(|(plan, _)| plan).collect::<Vec<_>>();
+        assert_eq!(
+            verify_plan_with_imports(&plan, &imports).unwrap().hash(),
+            hash
+        );
+        let root = compiled.root;
         let mut world = World::default();
         let mut labels = LabelDictionary::new();
         let public = labels.public();
@@ -298,93 +314,114 @@ impl Survey {
                 integrity: vec![],
             })
             .unwrap();
-        for (&id, policy) in &plan.policies {
-            let label = if policy.confidentiality.clauses.is_empty() {
-                &public
-            } else {
-                &private
-            };
-            world.policies.insert(id, label.clone());
-            if policy.integrity != IntegrityExpr::None {
-                world.integrity.insert(
-                    id,
-                    Clearance::new(
-                        &make_principal(0, &[Atom::User("alice".into())]),
-                        &[
-                            commonfabric_core_kernel::IntegrityPattern::RepresentsPrincipal {
-                                subject: "alice".into(),
-                            },
-                        ],
-                        MemoPosition::default(),
-                    ),
-                );
-            }
-        }
-        for (path, &id) in &lock.relations.active {
-            let relation = RelationId(id);
-            let def = &plan.relations[&relation];
-            world.existence.insert(relation, public.clone());
-            world.destinations.insert(
-                Destination::Membership(relation),
-                WritePolicy {
-                    ceiling: def
-                        .policies
-                        .write_ceiling
-                        .map(|id| world.policies[&id].clone())
-                        .unwrap_or_else(|| public.clone()),
-                    integrity: None,
-                },
-            );
-            let key = RowKey {
-                relation,
-                id: Id::from_bytes([1; 32]),
-            };
-            let mut row = Row {
-                existence: public.clone(),
-                fields: Default::default(),
-            };
-            for (name, &col) in &lock.fields[&id].active {
-                let field = FieldId(col);
-                let column = &def.fields[&field];
-                let label = column.floor.map(|p| &world.policies[&p]).unwrap_or(&public);
-                world.field_labels.insert((relation, field), label.clone());
-                world.destinations.insert(
-                    Destination::Field(relation, field),
-                    WritePolicy {
-                        ceiling: column
-                            .write_ceiling
-                            .or(def.policies.write_ceiling)
-                            .map(|id| world.policies[&id].clone())
-                            .unwrap_or_else(|| label.clone()),
-                        integrity: column
-                            .ty
-                            .requires_integrity
-                            .map(|id| world.integrity[&id].clone()),
-                    },
-                );
-                if !path.starts_with(&format!("{root}/")) {
-                    continue;
-                }
-                if let Some(default) = column.default {
-                    let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
-                        panic!()
-                    };
-                    row.fields.insert(
-                        field,
-                        commonfabric_core_exec::eval::constant_datum(value, label),
+        for (root, plan) in std::iter::once((root.as_str(), &plan)).chain(library.iter().map(
+            |(installed, view)| {
+                let path = lock
+                    .views
+                    .active
+                    .iter()
+                    .find(|(_, id)| **id == view.0)
+                    .unwrap()
+                    .0;
+                (
+                    path.strip_suffix(".[UI]").unwrap(),
+                    installed.verified().executable(),
+                )
+            },
+        )) {
+            for (&id, policy) in &plan.policies {
+                let label = if policy.confidentiality.clauses.is_empty() {
+                    &public
+                } else {
+                    &private
+                };
+                world.policies.insert(id, label.clone());
+                if policy.integrity != IntegrityExpr::None {
+                    world.integrity.insert(
+                        id,
+                        Clearance::new(
+                            &make_principal(0, &[Atom::User("alice".into())]),
+                            &[
+                                commonfabric_core_kernel::IntegrityPattern::RepresentsPrincipal {
+                                    subject: "alice".into(),
+                                },
+                            ],
+                            MemoPosition::default(),
+                        ),
                     );
                 }
-                for prefix in ["state", "input"] {
-                    let input = InputId(lock.exports.active[&format!("{prefix}:{root}.{name}")]);
-                    world.inputs.insert(input, (key.clone(), field));
-                }
             }
-            if path.starts_with(&format!("{root}/")) {
-                world.partitions.insert(key.clone(), vec![1]);
-                world.rows.insert(key, row);
+            for (path, &id) in &lock.relations.active {
+                let relation = RelationId(id);
+                let Some(def) = plan.relations.get(&relation) else {
+                    continue;
+                };
+                world.existence.insert(relation, public.clone());
+                world.destinations.insert(
+                    Destination::Membership(relation),
+                    WritePolicy {
+                        ceiling: def
+                            .policies
+                            .write_ceiling
+                            .map(|id| world.policies[&id].clone())
+                            .unwrap_or_else(|| public.clone()),
+                        integrity: None,
+                    },
+                );
+                let key = RowKey {
+                    relation,
+                    id: Id::from_bytes([1; 32]),
+                };
+                let mut row = Row {
+                    existence: public.clone(),
+                    fields: Default::default(),
+                };
+                for (name, &col) in &lock.fields[&id].active {
+                    let field = FieldId(col);
+                    let column = &def.fields[&field];
+                    let label = column.floor.map(|p| &world.policies[&p]).unwrap_or(&public);
+                    world.field_labels.insert((relation, field), label.clone());
+                    world.destinations.insert(
+                        Destination::Field(relation, field),
+                        WritePolicy {
+                            ceiling: column
+                                .write_ceiling
+                                .or(def.policies.write_ceiling)
+                                .map(|id| world.policies[&id].clone())
+                                .unwrap_or_else(|| label.clone()),
+                            integrity: column
+                                .ty
+                                .requires_integrity
+                                .map(|id| world.integrity[&id].clone()),
+                        },
+                    );
+                    if !path.starts_with(&format!("{root}/")) {
+                        continue;
+                    }
+                    if let Some(default) = column.default {
+                        let Constant::Value { value, .. } = &plan.constants[default.0 as usize]
+                        else {
+                            panic!()
+                        };
+                        row.fields.insert(
+                            field,
+                            commonfabric_core_exec::eval::constant_datum(value, label),
+                        );
+                    }
+                    for prefix in ["state", "input"] {
+                        let input =
+                            InputId(lock.exports.active[&format!("{prefix}:{root}.{name}")]);
+                        world.inputs.insert(input, (key.clone(), field));
+                    }
+                }
+                if path.starts_with(&format!("{root}/")) {
+                    world.partitions.insert(key.clone(), vec![1]);
+                    world.rows.insert(key, row);
+                }
             }
         }
         Self {
+            library,
             plan,
             lock,
             world,
@@ -440,9 +477,27 @@ impl Survey {
     }
 
     fn invoke(&mut self, name: &str, event: Value, label: TimedLabel) -> Result<(), RunFault> {
-        self.ingress += 1;
         let handler = HandlerId(self.lock.handlers.active[&format!("entry#{name}")]);
-        let verified = verify_plan(&self.plan).unwrap();
+        self.dispatch(None, handler, event, label)
+    }
+
+    fn dispatch(
+        &mut self,
+        child: Option<PlanHash>,
+        handler: HandlerId,
+        event: Value,
+        label: TimedLabel,
+    ) -> Result<(), RunFault> {
+        self.ingress += 1;
+        let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
+        let verified = match child {
+            Some(hash) => imports
+                .iter()
+                .find(|p| p.verified().hash() == hash)
+                .unwrap()
+                .verified(),
+            None => verify_plan_with_imports(&self.plan, &imports).unwrap(),
+        };
         let session = self.session();
         let identity = SpaceIdentity::new(&[8; 32]);
         let bindings = Default::default();
@@ -456,7 +511,7 @@ impl Survey {
             &authority,
         );
         let mut args = vec![Datum::new(event, label)];
-        for input in self.plan.handlers[&handler].state.values() {
+        for input in verified.executable().handlers[&handler].state.values() {
             args.push(eval.input(*input, &mut self.labels).unwrap());
         }
         let changes = match eval.handler(
@@ -473,7 +528,7 @@ impl Survey {
                     .unwrap();
                 return Err(trace.result.unwrap_err().fault);
             }
-            Err(e) => panic!("{name} refused before execution: {e:?}"),
+            Err(e) => panic!("{handler:?} refused before execution: {e:?}"),
         };
         apply_rows(&mut self.world, &changes, &[1]);
         Ok(())
@@ -485,7 +540,8 @@ impl Survey {
     }
 
     fn query(&mut self, id: QueryId) -> Vec<Datum> {
-        let verified = verify_plan(&self.plan).unwrap();
+        let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
+        let verified = verify_plan_with_imports(&self.plan, &imports).unwrap();
         let session = self.session();
         let identity = SpaceIdentity::new(&[8; 32]);
         let bindings = Default::default();
@@ -803,4 +859,243 @@ fn topics_dispatches_tagged_actions_and_projects_activity() {
         panic!()
     };
     assert_eq!(hits.len(), 1);
+}
+
+struct Snapshot<'a> {
+    library: &'a [(InstalledPlan, ViewId)],
+    world: &'a World,
+}
+
+impl render::Snapshot for Snapshot<'_> {
+    fn child(
+        &self,
+        key: &render::ChildKey,
+        _: &PlanTable<InputId, Datum>,
+    ) -> Result<render::ChildSnapshot<'_>, Refusal> {
+        let render::ChildKey::Application {
+            target: SubPlanTarget::Plan { hash },
+            site,
+            owner,
+            ..
+        } = key
+        else {
+            return Err(Refusal::Missing);
+        };
+        let (installed, view) = self
+            .library
+            .iter()
+            .find(|(p, _)| p.verified().hash() == *hash)
+            .ok_or(Refusal::Missing)?;
+        let mut instance = site.0.to_vec();
+        if let Some(row) = owner {
+            instance.extend(row.as_bytes());
+        }
+        Ok(render::ChildSnapshot {
+            installed,
+            view: *view,
+            world: self.world,
+            instance,
+            provider: None,
+        })
+    }
+
+    fn reference(
+        &self,
+        _: &commonfabric_core_exec::subs::Subscription,
+        _: Option<&commonfabric_core_exec::eval::OutputRow>,
+        binding: &Binding,
+    ) -> Result<Datum, Refusal> {
+        let Binding::Collection { relation } = binding else {
+            return Err(Refusal::Missing);
+        };
+        let label = self.world.existence.get(relation).ok_or(Refusal::Missing)?;
+        let mut handle = [0; 32];
+        handle[..4].copy_from_slice(&relation.0.to_le_bytes());
+        Ok(Datum::new(
+            Value::Reference(Reference::Handle(Id::from_bytes(handle))),
+            label.clone(),
+        ))
+    }
+
+    fn minimum(&self, _: InterfaceId, _: Id) -> Result<(ExportFieldId, Datum), Refusal> {
+        Err(Refusal::Missing)
+    }
+}
+
+impl Survey {
+    fn paint(&mut self, tree: &mut render::Composition) -> Vec<render::Command> {
+        let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
+        let plan = verify_plan_with_imports(&self.plan, &imports).unwrap();
+        let session = self.session();
+        let request = commonfabric_core_exec::subs::Subscription {
+            space: vec![1],
+            instance: vec![2],
+            plan: plan.hash(),
+            view: ViewId(self.lock.views.active[&format!("{}.[UI]", self.root)]),
+            display: session.clearance().clone(),
+            session: session.clone(),
+            parameters: vec![],
+            window: Default::default(),
+        };
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &plan,
+            &self.world,
+            &session,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let snapshot = Snapshot {
+            library: &self.library,
+            world: &self.world,
+        };
+        tree.refresh(
+            &eval,
+            &request,
+            &snapshot,
+            &mut self.labels,
+            &mut EvalCounters::default(),
+            1_000_000,
+        )
+        .unwrap()
+        .commands
+    }
+}
+
+fn rendered(commands: &[render::Command], expected: Value) -> &Datum {
+    commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            render::Command::Render(render::Change::SetHole { value, .. })
+                if *value.value == expected =>
+            {
+                Some(value)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing {expected:?} in {commands:?}"))
+}
+
+#[test]
+fn home_mounts_removes_and_readds_an_item_with_a_fresh_owner() {
+    let mut app = Survey::compile(composites::home());
+    let mut tree = render::Composition::default();
+    let first = app.paint(&mut tree);
+    rendered(&first, number(0.));
+    assert!(first.iter().any(|cmd| matches!(
+        cmd,
+        render::Command::MountSlot {
+            key: render::ChildKey::Application { owner: None, .. },
+            ..
+        }
+    )));
+    let mut prior = None;
+    for _ in 0..2 {
+        app.send("add", vec![text("Notes")]);
+        app.send("add", vec![text("Notes")]);
+        let item = app.only_row("favorites");
+        assert_ne!(prior, Some(item.id));
+        prior = Some(item.id);
+        let added = app.paint(&mut tree);
+        rendered(&added, text("Notes"));
+        rendered(&added, number(1.));
+        assert!(added.iter().any(|cmd|matches!(cmd,render::Command::MountSlot{key:render::ChildKey::Application{owner:Some(owner),..},..} if *owner==item.id)));
+        app.send("remove", vec![Value::Reference(Reference::Row(item))]);
+        assert_eq!(app.output("count"), number(0.));
+        let removed = app.paint(&mut tree);
+        rendered(&removed, number(0.));
+        assert!(removed.iter().any(|cmd| matches!(
+            cmd,
+            render::Command::Render(render::Change::SetRegion { .. })
+        )));
+    }
+}
+
+#[test]
+fn fabrichat_routes_thread_input_and_keeps_both_drafts_private() {
+    let mut app = Survey::compile(composites::fabrichat());
+    let mut tree = render::Composition::default();
+    app.send("edit", vec![app.record(vec![text("room draft")])]);
+    app.send("post", vec![text("Lunch?")]);
+    let message = app.only_row("messages");
+    let first = app.paint(&mut tree);
+    rendered(&first, text("Lunch?"));
+    let room = rendered(&first, text("room draft"));
+    let (plan, view) = app
+        .library
+        .iter()
+        .find(|(p, _)| !p.verified().executable().handlers.is_empty())
+        .unwrap();
+    let editor = plan.verified();
+    let hash = editor.hash();
+    assert!(editor.executable().views.contains_key(view));
+    let instance = first
+        .iter()
+        .find_map(|cmd| match cmd {
+            render::Command::MountSlot {
+                instance,
+                plan,
+                key:
+                    render::ChildKey::Application {
+                        owner: Some(owner), ..
+                    },
+                ..
+            } if *plan == hash && *owner == message.id => Some(*instance),
+            _ => None,
+        })
+        .unwrap();
+    let gesture = commonfabric_core_exec::client::Gesture {
+        instance: render::InstanceRef::Explicit(instance),
+        binding: 0,
+        event_type: "cf-input".into(),
+        handles: Default::default(),
+        payload: Default::default(),
+    };
+    let (_, binding, _) = tree.event(&editor, &gesture).unwrap();
+    let EventBindingTarget::Handler { handler } = binding.target else {
+        panic!()
+    };
+    assert!(
+        matches!(&binding.arguments[&FieldId(0)],EventArgument::Payload{name} if *name==Text::from("detail"))
+    );
+    app.dispatch(
+        Some(hash),
+        handler,
+        app.record(vec![app.record(vec![text("thread draft")])]),
+        app.labels.public(),
+    )
+    .unwrap();
+    app.send(
+        "reply",
+        vec![Value::Reference(Reference::Row(message)), text("Noon!")],
+    );
+    let next = app.paint(&mut tree);
+    rendered(&next, text("Noon!"));
+    rendered(&next, number(1.));
+    let thread = rendered(&next, text("thread draft"));
+    let bob = Clearance::new(
+        &make_principal(0, &[Atom::User("bob".into())]),
+        &[],
+        MemoPosition::default(),
+    );
+    for draft in [room, thread] {
+        assert!(
+            commonfabric_core_exec::cfc::readable(
+                draft,
+                app.session().clearance(),
+                &mut app.labels
+            )
+            .unwrap()
+        );
+        assert!(!commonfabric_core_exec::cfc::readable(draft, &bob, &mut app.labels).unwrap());
+    }
+    let (row, field) = app.input("draft");
+    assert_eq!(
+        *app.world.rows[&row].fields[&field].value,
+        text("room draft")
+    );
+    assert_eq!(app.output("replyCount"), number(1.));
 }
