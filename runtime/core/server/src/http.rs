@@ -40,8 +40,14 @@ use tower_http::services::ServeFile;
 use crate::{
     HostResult,
     auth::{Auth, Challenge, PROTOCOL, hex},
+    config::MultiConfig,
+    directory::SpaceId,
     protocol::{ClientMessage, MAX_FRAME_BYTES},
     queue::{Queue, Space},
+    runtime::{
+        SpaceRuntime,
+        browser::{Browser, Catalog, Endpoint, Root},
+    },
     session::{Outbound, Session},
 };
 
@@ -133,11 +139,18 @@ pub struct HttpConfig {
     pub auth: Auth,
 }
 
+enum Routes {
+    Single(Endpoint),
+    Multi {
+        pool: Arc<SpaceRuntime<Browser>>,
+        plans: Arc<Catalog>,
+    },
+}
+
 struct HttpState {
-    queue: Arc<Queue>,
+    routes: Routes,
     address: SocketAddr,
     static_dir: PathBuf,
-    plans: Arc<PlanAssets>,
     auth: Auth,
     connections: TaskTracker,
     stopping: CancellationToken,
@@ -146,7 +159,7 @@ struct HttpState {
 /// Serves the configured assets and WebSockets until the shutdown signal.
 /// A production deployment terminates TLS before forwarding to this listener.
 pub async fn serve(
-    mut listener: TcpListener,
+    listener: TcpListener,
     config: HttpConfig,
     space: Space,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -171,26 +184,75 @@ pub async fn serve(
         space.shutdown().await?;
         return Err("The space database must be outside the public asset root".into());
     }
-    let connections = TaskTracker::new();
-    let queue = space.queue.clone();
-    let stopping = CancellationToken::new();
-    let state = Arc::new(HttpState {
-        queue: queue.clone(),
-        address,
-        static_dir,
+    let routes = Routes::Single(Endpoint {
+        queue: space.queue.clone(),
         plans: config.plans,
-        auth: config.auth,
+    });
+    listen(
+        listener,
+        static_dir,
+        config.auth,
+        routes,
+        Some(space),
+        shutdown,
+    )
+    .await
+}
+
+/// Serves the same assets and handshake with a space-scoped API and shared workers.
+pub async fn serve_multi(
+    listener: TcpListener,
+    static_dir: PathBuf,
+    auth: Auth,
+    config: MultiConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    if auth.development_enabled() && !listener.local_addr()?.ip().is_loopback() {
+        return Err("Development principals require a loopback listener".into());
+    }
+    let static_dir = static_dir.canonicalize()?;
+    if !static_dir.is_dir() {
+        return Err("The static asset root must be a directory".into());
+    }
+    let (pool, plans) = config.start(&static_dir, auth.principals())?;
+    let routes = Routes::Multi {
+        pool: Arc::new(pool),
+        plans,
+    };
+    listen(listener, static_dir, auth, routes, None, shutdown).await
+}
+
+async fn listen(
+    mut listener: TcpListener,
+    static_dir: PathBuf,
+    auth: Auth,
+    routes: Routes,
+    space: Option<Space>,
+    shutdown: impl Future<Output = ()> + Send,
+) -> HostResult<()> {
+    let connections = TaskTracker::new();
+    let stopping = CancellationToken::new();
+    let scoped = Router::new()
+        .route("/api/bootstrap", get(bootstrap))
+        .route("/health", get(health))
+        .route("/ws", get(websocket));
+    let router = match routes {
+        Routes::Single(_) => scoped,
+        Routes::Multi { .. } => Router::new().nest("/spaces/{space}", scoped),
+    };
+    let state = Arc::new(HttpState {
+        routes,
+        address: listener.local_addr()?,
+        static_dir,
+        auth,
         connections: connections.clone(),
         stopping: stopping.clone(),
     });
-    let router = Router::new()
-        .route("/api/bootstrap", get(bootstrap))
-        .route("/health", get(health))
+    let router = router
         .route("/auth/dev/{principal}", post(development))
-        .route("/ws", get(websocket))
         .route("/plans/{file}", get(plan))
         .fallback(static_file)
-        .with_state(state);
+        .with_state(state.clone());
     let mut shutdown = pin!(shutdown);
     let mut http = JoinSet::new();
     loop {
@@ -205,7 +267,7 @@ pub async fn serve(
         }
     }
     drop(listener);
-    queue.stop();
+    drop(router);
     stopping.cancel();
     let drain_http = async {
         if timeout(HTTP_DRAIN_TIMEOUT, async {
@@ -217,9 +279,18 @@ pub async fn serve(
             http.shutdown().await;
         }
     };
-    let (parked, ()) = tokio::join!(space.shutdown(), drain_http);
+    let (parked, ()) = tokio::join!(
+        async {
+            match space {
+                Some(space) => space.shutdown().await,
+                None => Ok(()),
+            }
+        },
+        drain_http
+    );
     connections.close();
     connections.wait().await;
+    tokio::task::spawn_blocking(move || drop(state)).await?;
     parked
 }
 
@@ -242,8 +313,57 @@ async fn serve_connection(stream: TcpStream, router: Router, stopping: Cancellat
     }
 }
 
-async fn bootstrap(State(state): State<Arc<HttpState>>) -> Response {
-    let instances = state
+type Route = Path<BTreeMap<String, String>>;
+
+impl HttpState {
+    fn target(&self, path: &Route) -> Result<Option<SpaceId>, StatusCode> {
+        match &self.routes {
+            Routes::Single(_) => Ok(None),
+            Routes::Multi { pool, .. } => path
+                .get("space")
+                .and_then(|s| crate::auth::decode_hex(s))
+                .filter(|id| pool.has_sessions(*id))
+                .map(Some)
+                .ok_or(StatusCode::NOT_FOUND),
+        }
+    }
+
+    async fn metadata(&self, path: &Route) -> Result<Metadata, StatusCode> {
+        match (&self.routes, self.target(path)?) {
+            (Routes::Single(endpoint), _) => Ok(Metadata::read(endpoint)),
+            (Routes::Multi { pool, .. }, Some(id)) => pool
+                .access(id, |r| r.endpoint().map(Metadata::read))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .ok_or(StatusCode::NOT_FOUND),
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    }
+}
+
+/// Capture readiness before the read releases its pin, even with zero idle time.
+struct Metadata {
+    space: String,
+    plans: Arc<PlanAssets>,
+    ready: bool,
+}
+
+impl Metadata {
+    fn read(endpoint: &Endpoint) -> Self {
+        Self {
+            space: hex(&endpoint.queue.id),
+            plans: endpoint.plans.clone(),
+            ready: endpoint.queue.is_ready(),
+        }
+    }
+}
+
+async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response {
+    let endpoint = match state.metadata(&path).await {
+        Ok(e) => e,
+        Err(status) => return status.into_response(),
+    };
+    let instances = endpoint
         .plans
         .entries
         .iter()
@@ -262,7 +382,7 @@ async fn bootstrap(State(state): State<Arc<HttpState>>) -> Response {
         })
         .collect::<Vec<_>>();
     let body = Json(serde_json::json!({
-        "spaceId": hex(&state.queue.id),
+        "spaceId": endpoint.space,
         "instances": instances,
         "viewers": state.auth.viewers()
     }));
@@ -276,8 +396,12 @@ struct Health {
     installed_plan_hashes: Vec<String>,
 }
 
-async fn health(State(state): State<Arc<HttpState>>) -> Response {
-    let ready = state.queue.is_ready();
+async fn health(State(state): State<Arc<HttpState>>, path: Route) -> Response {
+    let endpoint = match state.metadata(&path).await {
+        Ok(e) => e,
+        Err(status) => return status.into_response(),
+    };
+    let ready = endpoint.ready;
     (
         if ready {
             StatusCode::OK
@@ -287,8 +411,8 @@ async fn health(State(state): State<Arc<HttpState>>) -> Response {
         [(header::CACHE_CONTROL, "no-store")],
         Json(Health {
             status: if ready { "ready" } else { "unavailable" },
-            space: hex(&state.queue.id),
-            installed_plan_hashes: state
+            space: endpoint.space,
+            installed_plan_hashes: endpoint
                 .plans
                 .entries
                 .keys()
@@ -349,6 +473,7 @@ async fn websocket(
     State(state): State<Arc<HttpState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
+    path: Route,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if state.auth.development_enabled() && !local_origin(&state, peer, &headers) {
@@ -363,7 +488,11 @@ async fn websocket(
     if !has_protocol {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if !state.queue.is_ready() {
+    let target = match state.target(&path) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    if matches!(&state.routes, Routes::Single(e) if !e.queue.is_ready()) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let tracked = state.connections.token();
@@ -377,15 +506,34 @@ async fn websocket(
                 _ = state.stopping.cancelled() => return,
                 principal = authenticate(&state.auth, &mut socket) => principal,
             };
-            let Some((session, output)) =
-                principal.and_then(|principal| state.queue.connect(principal))
-            else {
+            let established = match (&state.routes, target, principal) {
+                (Routes::Single(endpoint), _, Some(p)) => endpoint
+                    .queue
+                    .connect(p)
+                    .map(|(s, o)| (endpoint.queue.clone(), s, o, None)),
+                (Routes::Multi { pool, .. }, Some(id), Some(p)) => pool
+                    .access(id, move |root| {
+                        let Root::Sessions(endpoint, connections) = root else {
+                            return None;
+                        };
+                        let (session, output) = endpoint.queue.connect(p)?;
+                        let browser = crate::exec_core::browser(connections, session.acting);
+                        Some((endpoint.queue.clone(), session, output, Some((id, browser))))
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            let Some((queue, session, output, target)) = established else {
                 let _ = timeout(WRITE_DEADLINE, socket.send(Message::Close(None))).await;
                 return;
             };
             let connection = Connection {
-                queue: state.queue.clone(),
+                queue,
                 session,
+                state,
+                target,
             };
             connection.run(socket, output).await;
         })
@@ -410,6 +558,8 @@ async fn authenticate(
 }
 
 struct Connection {
+    state: Arc<HttpState>,
+    target: Option<(SpaceId, commonfabric_core_exec::client::BrowserSession)>,
     queue: Arc<Queue>,
     session: Arc<Session>,
 }
@@ -417,14 +567,22 @@ struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.queue.disconnect(&self.session);
+        self.notify();
     }
 }
 
 impl Connection {
+    fn notify(&self) {
+        if let (Routes::Multi { pool, .. }, Some((id, _))) = (&self.state.routes, &self.target) {
+            pool.notify(*id);
+        }
+    }
+
     async fn run(&self, mut socket: WebSocket, mut output: mpsc::Receiver<Outbound>) {
         loop {
             tokio::select! {
                 biased;
+                _ = self.state.stopping.cancelled(), if self.target.is_some() => break,
                 _ = self.session.closed.cancelled() => break,
                 _ = self.session.finished.cancelled() => {
                     output.close();
@@ -448,20 +606,33 @@ impl Connection {
                             let Ok(message) = ClientMessage::decode(&bytes) else {
                                 break;
                             };
+                            if let ClientMessage::Subscribe(request) = &message
+                                && request.space != self.queue.id
+                                && let (Routes::Multi { pool, .. }, Some((id, browser))) = (&self.state.routes, &self.target)
+                            {
+                                let reply = pool.snapshot(
+                                    *id, self.session.acting, browser.clone(), request.clone()
+                                ).await;
+                                self.session.send(reply);
+                                continue;
+                            }
                             let queue = self.queue.clone();
                             let session = self.session.clone();
                             let size = bytes.len();
                             let result = tokio::task::spawn_blocking(move || queue.request(session, message, size)).await;
+                            self.notify();
                             match result {
                                 Ok(Ok(())) => {}
                                 Ok(Err(error)) => {
                                     eprintln!("Space admission failed: {error}");
                                     self.queue.stop();
+                                    self.notify();
                                     break;
                                 }
                                 Err(error) => {
                                     eprintln!("Space admission task failed: {error}");
                                     self.queue.stop();
+                                    self.notify();
                                     break;
                                 }
                             }
@@ -482,10 +653,27 @@ impl Connection {
 }
 
 async fn plan(State(state): State<Arc<HttpState>>, Path(file): Path<String>) -> Response {
-    let asset = file
+    let Some(hash) = file
         .strip_suffix(".plan")
         .and_then(crate::auth::decode_hex::<32>)
-        .and_then(|hash| state.plans.entries.get(&PlanHash(hash)));
+        .map(PlanHash)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let plans = match &state.routes {
+        Routes::Single(endpoint) => endpoint.plans.clone(),
+        Routes::Multi { plans, .. } => {
+            if !plans.hashes.contains_key(&hash) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let plans = plans.clone();
+            let Ok(Ok(assets)) = tokio::task::spawn_blocking(move || plans.load(hash)).await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            assets
+        }
+    };
+    let asset = plans.entries.get(&hash);
     match asset {
         Some(asset) => (
             [

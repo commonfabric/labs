@@ -1,12 +1,17 @@
-//! Bounded admission and durable sequencing on one worker per space.
+//! Bounded admission and durable sequencing for authenticated sessions.
 
 mod admission;
 mod worker;
+pub(crate) use worker::{Running, journal};
 
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Condvar, Mutex, mpsc as thread_channel},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc as thread_channel,
+    },
     thread::{self, JoinHandle},
     time::Instant,
 };
@@ -101,15 +106,7 @@ pub struct Space {
 impl Space {
     /// Opens the space on its worker, returning only when it is ready.
     pub fn start(config: SpaceConfig, core: impl SpaceCore + Send + 'static) -> HostResult<Self> {
-        config.validate()?;
-        let queue = Arc::new(Queue {
-            id: config.id.clone(),
-            limits: config.limits.clone(),
-            slots: Arc::new(Semaphore::new(config.limits.max_sessions)),
-            origin: Instant::now(),
-            state: Mutex::default(),
-            wake: Condvar::new(),
-        });
+        let queue = config.queue(false)?;
         let (ready, startup) = thread_channel::sync_channel(1);
         let worker = thread::Builder::new().name("row-space".into()).spawn({
             let queue = queue.clone();
@@ -148,26 +145,43 @@ impl Drop for Space {
 }
 
 impl SpaceConfig {
-    fn validate(&self) -> HostResult<()> {
-        let l = &self.limits;
-        if self.id.is_empty()
-            || self.id.len() > 4_096
-            || [
-                l.max_batch_events,
-                l.max_batch_bytes,
-                l.max_sequencer_bytes,
-                l.max_queued_requests,
-                l.max_queue_bytes,
-                l.max_sessions,
-                l.max_subscriptions_per_session,
-                l.max_outbound_messages,
-                l.max_outbound_bytes,
-                l.events_per_principal_instance_per_second,
-                l.max_rate_buckets,
-                l.max_busy_ids_per_session,
-                l.retry_after_ms as usize,
-            ]
-            .contains(&0)
+    pub(crate) fn queue(&self, pooled: bool) -> HostResult<Arc<Queue>> {
+        if self.id.is_empty() || self.id.len() > 4096 {
+            return Err("Invalid space identifier".into());
+        }
+        self.limits.validate()?;
+        Ok(Arc::new(Queue {
+            pooled,
+            connected: AtomicBool::new(false),
+            id: self.id.clone(),
+            limits: self.limits.clone(),
+            slots: Arc::new(Semaphore::new(self.limits.max_sessions)),
+            origin: Instant::now(),
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        }))
+    }
+}
+
+impl Limits {
+    pub(crate) fn validate(&self) -> HostResult<()> {
+        let l = self;
+        if [
+            l.max_batch_events,
+            l.max_batch_bytes,
+            l.max_sequencer_bytes,
+            l.max_queued_requests,
+            l.max_queue_bytes,
+            l.max_sessions,
+            l.max_subscriptions_per_session,
+            l.max_outbound_messages,
+            l.max_outbound_bytes,
+            l.events_per_principal_instance_per_second,
+            l.max_rate_buckets,
+            l.max_busy_ids_per_session,
+            l.retry_after_ms as usize,
+        ]
+        .contains(&0)
             || l.max_batch_fuel == 0
             || l.max_batch_events > 65_536
             || [
@@ -178,13 +192,15 @@ impl SpaceConfig {
             .into_iter()
             .any(|value| value > Semaphore::MAX_PERMITS)
         {
-            return Err("Invalid space identifier or queue limits".into());
+            return Err("Invalid queue limits".into());
         }
         Ok(())
     }
 }
 
 pub(crate) struct Queue {
+    pooled: bool,
+    connected: AtomicBool,
     pub id: Identifier,
     limits: Limits,
     slots: Arc<Semaphore>,
@@ -216,11 +232,13 @@ struct Request<T> {
 }
 
 enum Pending {
+    Rule(Box<AdmittedRequest>),
     Event(Request<Box<AdmittedRequest>>),
     View(Request<ClientMessage>),
 }
 
 enum Turn {
+    Rule(Box<AdmittedRequest>),
     Events(Vec<(Arc<Session>, AdmittedRequest)>, Work),
     View(Request<ClientMessage>),
     Closed(Vec<Arc<Session>>),
@@ -232,7 +250,13 @@ struct CloseOnExit<'a>(&'a Queue);
 
 impl Drop for CloseOnExit<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().expect("queue lock");
+        self.0.finish();
+    }
+}
+
+impl Queue {
+    pub(crate) fn finish(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.done = true;
         for session in state.sessions.values() {
             session.finished.cancel();
@@ -243,9 +267,7 @@ impl Drop for CloseOnExit<'_> {
         state.waiters.clear();
         state.closed.clear();
     }
-}
 
-impl Queue {
     pub fn connect(
         &self,
         principal: PrincipalId,
@@ -264,6 +286,7 @@ impl Queue {
             slot,
         );
         state.sessions.insert(id, session.clone());
+        self.connected.store(true, Ordering::Release);
         Some((session, output))
     }
 
@@ -272,6 +295,8 @@ impl Queue {
         let mut state = self.state.lock().expect("queue lock");
         if let Some(closed) = state.sessions.remove(&session.acting.id) {
             state.closed.push(closed);
+            self.connected
+                .store(!state.sessions.is_empty(), Ordering::Release);
         }
         self.wake.notify_one();
     }
@@ -347,6 +372,9 @@ impl Queue {
         event: EventMessage,
         wire_size: usize,
     ) -> HostResult<Option<Outcome>> {
+        if event.client_event_id.starts_with(b"rule\0") && self.pooled {
+            return Ok(Some(refused()));
+        }
         let Some(target) = event_target(&event).filter(|_| event.space == self.id) else {
             return Ok(Some(refused()));
         };
@@ -476,35 +504,131 @@ impl Queue {
         true
     }
 
+    /// Enqueues a verified clock transition in admission order. The reserved
+    /// session number has no socket or outbound delivery.
+    pub(crate) fn schedule(&self, rule: &commonfabric_core_exec::rules::Rule) -> HostResult<bool> {
+        let commonfabric_core_exec::rules::Trigger::Schedule { due_ms } = rule.trigger else {
+            return Err("Expected a clock trigger".into());
+        };
+        let mut key = b"rule\0clock".to_vec();
+        key.extend(rule.plan);
+        key.extend(rule.id.to_be_bytes());
+        key.extend(due_ms.to_be_bytes());
+        let session = ActingSession {
+            id: SessionId(0),
+            principal: PrincipalId(rule.principal),
+        };
+        let message = EventMessage {
+            client_event_id: key,
+            space: self.id.clone(),
+            instance: rule.plan.to_vec(),
+            verb: rule.target.verb,
+            created_at_ms: 0.0,
+            owning_row: None,
+            arguments: vec![],
+            session_values: vec![],
+            dependencies: vec![],
+            evidence: None,
+        };
+        let mut state = self.state.lock().unwrap();
+        let admission = state.admission.as_mut().ok_or("Space closed")?;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        )?
+        .saturating_mul(1000)
+        .max(admission.last_time);
+        let entry = match admission.events.admit(
+            session.principal,
+            rule.target,
+            Some(message.client_event_id.clone()),
+            now,
+            now,
+        )? {
+            Some(Admission::New(entry)) => entry,
+            Some(Admission::Redelivery { .. } | Admission::InFlight { .. }) => return Ok(true),
+            None => return Ok(false),
+            _ => return Err("Rule admission failed".into()),
+        };
+        let mut request = AdmittedRequest::new(
+            session,
+            message,
+            entry,
+            now,
+            EventInput {
+                plan_hash: rule.plan,
+                arguments: vec![],
+                fuel: rule.cost.fuel.try_into()?,
+            },
+        )?;
+        request.rule = Some(commonfabric_core_ir::plan::RuleId(rule.id));
+        if request.byte_len() > self.limits.batch_bytes()
+            || request.fuel() > self.limits.max_batch_fuel
+            || request.byte_len() > self.limits.max_queue_bytes
+        {
+            return Err("Rule exceeds configured limits".into());
+        }
+        if self.full(&state, request.byte_len()) {
+            state
+                .admission
+                .as_mut()
+                .unwrap()
+                .events
+                .release(&request.entry);
+            return Ok(false);
+        }
+        state.admission.as_mut().unwrap().last_time = now;
+        state.queued_bytes += request.byte_len();
+        state.pending.push_back(Pending::Rule(Box::new(request)));
+        Ok(true)
+    }
+
     fn next(&self) -> (Turn, bool) {
         let mut state = self.state.lock().expect("queue lock");
         loop {
-            let reserve = !state.stopping
-                && state
-                    .admission
-                    .as_ref()
-                    .expect("active admission")
-                    .events
-                    .needs_ingress();
-            let turn = match state.pending.front() {
-                _ if !state.closed.is_empty() => Turn::Closed(std::mem::take(&mut state.closed)),
-                Some(Pending::Event(_)) => self.next_batch(&mut state),
-                Some(Pending::View(_)) => {
-                    let Some(Pending::View(request)) = state.pending.pop_front() else {
-                        unreachable!()
-                    };
-                    state.queued_bytes -= request.size;
-                    Turn::View(request)
-                }
-                None if state.stopping => Turn::Stop,
-                None if reserve => Turn::ReserveIngress,
-                None => {
-                    state = self.wake.wait(state).expect("queue lock");
-                    continue;
-                }
-            };
-            return (turn, reserve);
+            if let Some(turn) = self.take(&mut state) {
+                return turn;
+            }
+            state = self.wake.wait(state).expect("queue lock");
         }
+    }
+
+    fn take(&self, state: &mut State) -> Option<(Turn, bool)> {
+        let reserve = !state.stopping
+            && state
+                .admission
+                .as_ref()
+                .expect("active admission")
+                .events
+                .needs_ingress();
+        let turn = match state.pending.front() {
+            _ if !state.closed.is_empty() => Turn::Closed(std::mem::take(&mut state.closed)),
+            Some(Pending::Event(_)) => self.next_batch(state),
+            Some(Pending::Rule(_)) => {
+                let Some(Pending::Rule(request)) = state.pending.pop_front() else {
+                    unreachable!()
+                };
+                state.queued_bytes -= request.byte_len();
+                Turn::Rule(request)
+            }
+            Some(Pending::View(_)) => {
+                let Some(Pending::View(request)) = state.pending.pop_front() else {
+                    unreachable!()
+                };
+                state.queued_bytes -= request.size;
+                Turn::View(request)
+            }
+            None if state.stopping => Turn::Stop,
+            None if reserve => Turn::ReserveIngress,
+            None => return None,
+        };
+        Some((turn, reserve))
+    }
+
+    /// Called under the scheduler lock, independently of SQLite retry lookups.
+    pub(crate) fn idle(&self) -> bool {
+        !self.connected.load(Ordering::Acquire)
     }
 
     fn next_batch(&self, state: &mut State) -> Turn {

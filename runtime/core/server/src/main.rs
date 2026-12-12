@@ -1,4 +1,4 @@
-//! Runs a single compiled-row space with operator-configured public assets.
+//! Runs compiled-row spaces with operator-configured public assets.
 
 #![forbid(unsafe_code)]
 
@@ -12,8 +12,9 @@ mod native {
     use commonfabric_core_server::{
         HostResult,
         auth::{Auth, parse_did, random_key},
+        config::MultiConfig,
         exec_core::{Bootstrap, ExecSpaceCore},
-        http::{HttpConfig, PlanAssets, serve},
+        http::{HttpConfig, PlanAssets, serve, serve_multi},
         queue::{Limits, Space, SpaceConfig},
     };
     use serde::Deserialize;
@@ -22,16 +23,29 @@ mod native {
     const USAGE: &str = "Usage: commonfabric-row-server [--dev-principals COUNT] CONFIG.json";
 
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Config {
         #[serde(default = "local_address")]
         listen: SocketAddr,
-        database: PathBuf,
         static_dir: PathBuf,
-        space: String,
         server: Option<String>,
         #[serde(default)]
         principals: Vec<String>,
+        #[serde(flatten)]
+        mode: Mode,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Mode {
+        Single(Single),
+        Multi(MultiConfig),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Single {
+        database: PathBuf,
+        space: String,
         #[serde(default)]
         plans: Vec<PathBuf>,
         #[serde(default)]
@@ -88,6 +102,18 @@ mod native {
         }
         let auth = Auth::new(server, principals, dev, Duration::from_secs(30), 1_024)
             .map_err(std::io::Error::other)?;
+        let static_dir = config.static_dir.canonicalize()?;
+        let listener = TcpListener::bind(config.listen).await?;
+        let config = match config.mode {
+            Mode::Multi(multi) => {
+                eprintln!(
+                    "Compiled-row server listening on {}",
+                    listener.local_addr()?
+                );
+                return serve_multi(listener, static_dir, auth, multi, shutdown()).await;
+            }
+            Mode::Single(single) => single,
+        };
         let space_id = config
             .space
             .as_bytes()
@@ -103,9 +129,7 @@ mod native {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("The space identifier must be lowercase hex")?;
-        let static_dir = config.static_dir.canonicalize()?;
         let plans = Arc::new(PlanAssets::load(&config.plans)?);
-        let listener = TcpListener::bind(config.listen).await?;
         let space = Space::start(
             SpaceConfig {
                 id: space_id,

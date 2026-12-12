@@ -134,7 +134,44 @@ pub(super) fn run<C: SpaceCore>(
     queue: &Queue,
     ready: SyncSender<HostResult<PathBuf>>,
 ) -> HostResult<()> {
-    let startup = (|| -> HostResult<_> {
+    let mut running = match Running::open(&config, &mut core, queue) {
+        Ok(running) => running,
+        Err(error) => {
+            ready
+                .send(Err(error))
+                .map_err(|_| "Startup receiver closed")?;
+            return Err("Space startup failed".into());
+        }
+    };
+    ready
+        .send(Ok(running.store.path().to_owned()))
+        .map_err(|_| "Startup receiver closed")?;
+    let mut worlds = crate::exec_core::Worlds::default();
+    let result = (|| {
+        while running.process(queue, &mut core, &mut worlds, queue.next())? {}
+        Ok(())
+    })();
+    running.release(&mut core, &mut worlds);
+    queue.stop();
+    drop(core);
+    result.and(running.park(queue))
+}
+
+/// Durable writer and subscription state that can move between pool workers.
+pub(crate) struct Running {
+    store: Store,
+    labels: LabelStore,
+    sequencing: SequencerState,
+    ingress: IngressReservations<'static>,
+    subscribed: HashMap<SessionId, (ActingSession, HashSet<u32>)>,
+}
+
+impl Running {
+    pub(crate) fn open<C: SpaceCore>(
+        config: &SpaceConfig,
+        core: &mut C,
+        queue: &Queue,
+    ) -> HostResult<Self> {
         if let Some(parent) = config
             .database
             .parent()
@@ -145,7 +182,7 @@ pub(super) fn run<C: SpaceCore>(
         let mut store = Store::open(&config.database)?;
         core.open(&mut store)?;
         let labels = LabelStore::open(&store)?;
-        let sequencing = SequencerState::open(
+        let mut sequencing = SequencerState::open(
             &mut store,
             BatchLimits {
                 max_events: config.limits.max_batch_events,
@@ -158,108 +195,112 @@ pub(super) fn run<C: SpaceCore>(
         let admission = ReadAdmission::open(&store, admission_config, block)?;
         admission.take_work();
         store.take_work();
-        Ok((store, labels, sequencing, ingress, admission))
-    })();
-    let (mut store, mut labels, mut sequencing, mut ingress, admission) = match startup {
-        Ok(values) => values,
-        Err(error) => {
-            ready
-                .send(Err(error))
-                .map_err(|_| "Startup receiver closed")?;
-            return Err("Space startup failed".into());
-        }
-    };
-    let last_time = Sequencer::resume(&mut store, &mut sequencing).coarse_time_ms();
-    queue.state.lock().expect("queue lock").admission = Some(AdmissionState {
-        events: admission,
-        prepare: core.event_preparer(),
-        redeliver: C::redeliver,
-        last_time,
-        lookups: 0,
-    });
-
-    let result = ready
-        .send(Ok(store.path().to_owned()))
-        .map_err(|_| "Startup receiver closed".into())
-        .and_then(|()| {
-            serve(
-                queue,
-                &mut core,
-                &mut store,
-                &mut labels,
-                &mut sequencing,
-                &mut ingress,
-            )
+        let last_time = Sequencer::resume(&mut store, &mut sequencing).coarse_time_ms();
+        queue.state.lock().expect("queue lock").admission = Some(AdmissionState {
+            events: admission,
+            prepare: core.event_preparer(),
+            redeliver: C::redeliver,
+            last_time,
+            lookups: 0,
         });
-    queue.stop();
-    drop(core);
-    drop(labels);
-    drop(ingress);
-    let admission = queue.state.lock().expect("queue lock").admission.take();
-    drop(admission);
-    let park = store.park();
-    if result.is_err() {
-        eprintln!("Space worker stopped with a core or storage error");
+
+        Ok(Self {
+            store,
+            labels,
+            sequencing,
+            ingress,
+            subscribed: HashMap::new(),
+        })
     }
-    result.and(park.map_err(Into::into))
-}
 
-fn serve<C: SpaceCore>(
-    queue: &Queue,
-    core: &mut C,
-    store: &mut Store,
-    labels: &mut LabelStore,
-    sequencing: &mut SequencerState,
-    ingress: &mut IngressReservations<'_>,
-) -> HostResult<()> {
-    let mut subscribed = HashMap::new();
-    let mut worlds = crate::exec_core::Worlds::default();
-    let result = (|| -> HostResult<()> {
-        loop {
-            let (turn, reserve) = queue.next();
-            if reserve {
-                let block = ingress.take_block(store)?;
-                queue
-                    .state
-                    .lock()
-                    .expect("queue lock")
-                    .admission
-                    .as_mut()
-                    .expect("active admission")
-                    .events
-                    .supply_ingress(block);
-            }
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
 
-            let mut sequencer = Sequencer::resume(store, sequencing);
-            let mut worker = Worker {
-                core,
-                sequencer: &mut sequencer,
-                labels,
-                subscribed: &mut subscribed,
-                worlds: &mut worlds,
-            };
-            match turn {
-                Turn::Stop => return Ok(()),
-                Turn::ReserveIngress => {}
-                Turn::Closed(closed) => {
-                    for session in closed {
-                        worker.release(session.acting.id);
-                    }
-                }
-                Turn::Events(requests, work) => worker.events(queue, requests, work)?,
-                Turn::View(request) => worker.view(queue, request)?,
-            }
+    /// Runs one bounded turn. A worker's temporary evaluation cache contains
+    /// thread-local references and is discarded before yielding the writer.
+    pub(crate) fn step(&mut self, queue: &Queue, core: &mut impl SpaceCore) -> HostResult<bool> {
+        let turn = queue.take(&mut queue.state.lock().unwrap());
+        let Some(turn) = turn else { return Ok(false) };
+        if !self.process(queue, core, &mut Default::default(), turn)? {
+            return Err("Space stopped".into());
         }
-    })();
-    Worker {
-        core,
-        sequencer: &mut Sequencer::resume(store, sequencing),
-        labels,
-        subscribed: &mut subscribed,
-        worlds: &mut worlds,
+        let state = queue.state.lock().unwrap();
+        Ok(!state.pending.is_empty()
+            || !state.closed.is_empty()
+            || state.stopping
+            || state.admission.as_ref().unwrap().events.needs_ingress())
     }
-    .release_all();
-    result
+
+    fn process(
+        &mut self,
+        queue: &Queue,
+        core: &mut impl SpaceCore,
+        worlds: &mut crate::exec_core::Worlds,
+        (turn, reserve): (Turn, bool),
+    ) -> HostResult<bool> {
+        let Self {
+            store,
+            labels,
+            sequencing,
+            ingress,
+            subscribed,
+        } = self;
+        if reserve {
+            let block = ingress.take_block(store)?;
+            queue
+                .state
+                .lock()
+                .expect("queue lock")
+                .admission
+                .as_mut()
+                .expect("active admission")
+                .events
+                .supply_ingress(block);
+        }
+
+        let mut sequencer = Sequencer::resume(store, sequencing);
+        let mut worker = Worker {
+            core,
+            sequencer: &mut sequencer,
+            labels,
+            subscribed,
+            worlds,
+        };
+        match turn {
+            Turn::Stop => return Ok(false),
+            Turn::ReserveIngress => {}
+            Turn::Closed(closed) => {
+                for session in closed {
+                    worker.release(session.acting.id);
+                }
+            }
+            Turn::Events(requests, work) => {
+                let (sessions, admitted) = requests.into_iter().unzip();
+                worker.events(queue, sessions, admitted, work)?;
+            }
+            Turn::Rule(event) => worker.events(queue, vec![], vec![*event], Work::default())?,
+            Turn::View(request) => worker.view(queue, request)?,
+        }
+
+        Ok(true)
+    }
+
+    fn release(&mut self, core: &mut impl SpaceCore, worlds: &mut crate::exec_core::Worlds) {
+        Worker {
+            core,
+            worlds,
+            sequencer: &mut Sequencer::resume(&mut self.store, &mut self.sequencing),
+            labels: &mut self.labels,
+            subscribed: &mut self.subscribed,
+        }
+        .release_all();
+    }
+
+    pub(crate) fn park(self, queue: &Queue) -> HostResult<()> {
+        queue.state.lock().unwrap().admission.take();
+        Ok(self.store.park()?)
+    }
 }
 
 struct Worker<'a, 'store, C> {
@@ -384,10 +425,10 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
     fn events(
         &mut self,
         queue: &Queue,
-        requests: Vec<(Arc<Session>, AdmittedRequest)>,
+        sessions: Vec<Arc<Session>>,
+        admitted: Vec<AdmittedRequest>,
         admission_work: Work,
     ) -> HostResult<()> {
-        let (sessions, admitted): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
         let prior = self.sequencer.durable().batch;
         let delivery = self.core.batch(
             SpaceResources {
@@ -512,6 +553,18 @@ fn open_ingress(
     store: &mut Store,
     config: AdmissionConfig,
 ) -> HostResult<IngressReservations<'static>> {
+    let (bound, append) = journal(store)?;
+    Ok(IngressReservations::open(
+        store,
+        config.block_size,
+        bound,
+        append,
+    )?)
+}
+
+pub(crate) fn journal(
+    store: &Store,
+) -> HostResult<(u64, impl FnMut(u64) -> binding::Result<()> + Send + use<>)> {
     let journal = sidecar(store.path(), ".ingress");
     let bound = match fs::read(&journal) {
         Ok(bytes) => u64::from_le_bytes(bytes.try_into().map_err(|_| "Invalid ingress journal")?),
@@ -519,19 +572,14 @@ fn open_ingress(
         Err(error) => return Err(error.into()),
     };
     let parent = journal.parent().expect("absolute journal path").to_owned();
-    Ok(IngressReservations::open(
-        store,
-        config.block_size,
-        bound,
-        move |bound| -> binding::Result<()> {
-            let mut next = tempfile::NamedTempFile::new_in(&parent)?;
-            next.write_all(&bound.to_le_bytes())?;
-            next.as_file().sync_all()?;
-            next.persist(&journal).map_err(|error| error.error)?;
-            File::open(&parent)?.sync_all()?;
-            Ok(())
-        },
-    )?)
+    Ok((bound, move |bound: u64| -> binding::Result<()> {
+        let mut next = tempfile::NamedTempFile::new_in(&parent)?;
+        next.write_all(&bound.to_le_bytes())?;
+        next.as_file().sync_all()?;
+        next.persist(&journal).map_err(|error| error.error)?;
+        File::open(&parent)?.sync_all()?;
+        Ok(())
+    }))
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {

@@ -1,4 +1,4 @@
-//! Authenticated transport and a single-space scheduler for a compiled-row core.
+//! Authenticated transport and fair scheduling for a compiled-row core.
 
 #![forbid(unsafe_code)]
 
@@ -7,6 +7,8 @@ pub mod protocol;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod auth;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod config;
 pub mod directory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod exec_core;

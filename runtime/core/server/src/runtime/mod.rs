@@ -4,10 +4,13 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
+mod backend;
+pub(crate) mod browser;
 mod turn;
+use backend::Backend;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex,
@@ -25,7 +28,6 @@ use crate::{
     queue::Limits,
 };
 
-use turn::Live;
 pub use turn::{Core, Event, Receipt};
 
 /// A queued operation's single completion, including wake and storage errors.
@@ -40,8 +42,11 @@ enum Request {
 }
 
 /// State retained only during work or while a space is open.
-struct Lane<R> {
-    live: Option<Live>,
+struct Lane<R, L> {
+    live: Option<L>,
+    service: bool,
+    park: bool,
+    idle_at: Option<SystemTime>,
     root: Option<Arc<R>>,
     active: bool,
     pending: VecDeque<Request>,
@@ -50,10 +55,13 @@ struct Lane<R> {
     readers: usize,
 }
 
-impl<R> Default for Lane<R> {
+impl<R, L> Default for Lane<R, L> {
     fn default() -> Self {
         Self {
             live: None,
+            service: false,
+            park: false,
+            idle_at: None,
             root: None,
             active: false,
             pending: VecDeque::new(),
@@ -64,9 +72,9 @@ impl<R> Default for Lane<R> {
     }
 }
 
-impl<R> Lane<R> {
+impl<R, L> Lane<R, L> {
     fn has_work(&self) -> bool {
-        !self.pending.is_empty() || !self.waiting.is_empty()
+        self.service || self.park || !self.pending.is_empty() || !self.waiting.is_empty()
     }
 
     /// Takes one FIFO prefix. A scheduled activation occupies a turn of its own.
@@ -78,6 +86,9 @@ impl<R> Lane<R> {
             let at = *at;
             self.pending.pop_front();
             return Turn::Due(at);
+        }
+        if std::mem::take(&mut self.service) {
+            return Turn::Service;
         }
         let mut events = Vec::new();
         let mut replies = Vec::new();
@@ -104,21 +115,23 @@ impl<R> Lane<R> {
 }
 
 enum Turn {
+    Service,
     Wake,
     Due(SystemTime),
     Batch(Vec<Event>, Vec<Sender<HostResult<Receipt>>>),
 }
 
-struct State<R> {
+struct State<R, L> {
+    idle_at: BTreeSet<(SystemTime, SpaceId)>,
     directory: SpaceDirectory,
-    lanes: BTreeMap<SpaceId, Lane<R>>,
+    lanes: BTreeMap<SpaceId, Lane<R, L>>,
     ready: VecDeque<SpaceId>,
     reads: VecDeque<(SpaceId, Arc<R>, Read<R>)>,
     stopping: bool,
 }
 
-struct Shared<C: Core> {
-    state: Mutex<State<C::Root>>,
+struct Shared<C: Backend> {
+    state: Mutex<State<C::Root, C::Writer>>,
     core: C,
     limits: Limits,
     work: Condvar,
@@ -128,14 +141,14 @@ struct Shared<C: Core> {
 }
 
 /// Owns the shared FIFO, its fixed thread pools and the deadline timer.
-pub struct SpaceRuntime<C: Core> {
+pub struct SpaceRuntime<C: Backend> {
     shared: Arc<Shared<C>>,
     workers: Vec<JoinHandle<()>>,
     readers: Vec<JoinHandle<()>>,
     timer: Option<JoinHandle<()>>,
 }
 
-impl<C: Core> SpaceRuntime<C> {
+impl<C: Backend> SpaceRuntime<C> {
     /// Starts a bounded pool and arms the first deadline in the directory.
     pub fn start(
         directory: SpaceDirectory,
@@ -157,6 +170,7 @@ impl<C: Core> SpaceRuntime<C> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 directory,
+                idle_at: BTreeSet::new(),
                 lanes: BTreeMap::new(),
                 ready: VecDeque::new(),
                 reads: VecDeque::new(),
@@ -227,9 +241,26 @@ impl<C: Core> SpaceRuntime<C> {
         Ok(())
     }
 
+    /// Coalesces session arrivals while a writer is running.
+    pub(crate) fn notify(&self, id: SpaceId) {
+        let mut state = self.shared.state.lock().unwrap();
+        if let Some(lane) = state.lanes.get_mut(&id)
+            && lane.root.is_some()
+        {
+            let enqueue = !lane.active && !lane.has_work();
+            lane.service = true;
+            if enqueue {
+                self.shared.enqueue(&mut state, id);
+            }
+        }
+    }
+
     /// Enqueues one bounded input. A full queue fails before admission.
-    pub fn submit(&self, id: SpaceId, event: Event) -> HostResult<Reply<Receipt>> {
-        self.shared.check(&event)?;
+    pub fn submit(&self, id: SpaceId, event: Event) -> HostResult<Reply<Receipt>>
+    where
+        C: Core,
+    {
+        backend::check(&self.shared.limits, &event)?;
         let mut state = self.shared.state.lock().unwrap();
         let lane = self.shared.lane(&mut state, id)?;
         if lane.pending.len() >= self.shared.limits.max_queued_requests
@@ -263,6 +294,32 @@ impl<C: Core> SpaceRuntime<C> {
                 let _ = sender.send(result);
             })
         });
+        self.queue_read(id, read)?;
+        Ok(reply)
+    }
+
+    /// Completes a pinned read without blocking an async network worker.
+    pub(crate) async fn access<T: Send + 'static>(
+        &self,
+        id: SpaceId,
+        query: impl FnOnce(&C::Root) -> T + Send + 'static,
+    ) -> HostResult<T> {
+        let (sender, reply) = tokio::sync::oneshot::channel();
+        self.queue_read(
+            id,
+            Box::new(move |root| {
+                let result = root.and_then(|r| {
+                    catch_unwind(AssertUnwindSafe(|| query(r))).map_err(|_| "Read fault".into())
+                });
+                Box::new(move || {
+                    let _ = sender.send(result);
+                })
+            }),
+        )?;
+        reply.await?
+    }
+
+    fn queue_read(&self, id: SpaceId, read: Read<C::Root>) -> HostResult<()> {
         let mut state = self.shared.state.lock().unwrap();
         let lane = self.shared.lane(&mut state, id)?;
         if lane.waiting.len() + lane.readers >= self.shared.limits.max_queued_requests {
@@ -279,7 +336,7 @@ impl<C: Core> SpaceRuntime<C> {
                 self.shared.enqueue(&mut state, id);
             }
         }
-        Ok(reply)
+        Ok(())
     }
 
     /// Waits for outstanding turns and pinned reads, then checkpoints and
@@ -294,65 +351,77 @@ impl<C: Core> SpaceRuntime<C> {
         {
             state = shared.idle.wait(state).unwrap();
         }
+        shared.park(id, state)
+    }
+}
+
+impl<C: Backend> Shared<C> {
+    fn park(
+        &self,
+        id: SpaceId,
+        mut state: std::sync::MutexGuard<'_, State<C::Root, C::Writer>>,
+    ) -> HostResult<()> {
         let schedule = state.directory.schedule(id).ok_or("Unknown space")?.clone();
         let Some(lane) = state.lanes.get_mut(&id) else {
             return Ok(());
         };
-        let Some(mut live) = lane.live.take() else {
+        let mut live = lane.live.take();
+        if live.is_none() {
             return Ok(());
         };
         lane.active = true;
         let mut root = lane.root.take();
         drop(state);
-        let result = live.lifecycle.park(&schedule, |_| Ok(()));
-        if result.is_ok() {
+        let result = self.core.park(&mut live, &schedule);
+        if live.is_none() {
             drop(root.take());
         }
-        let mut state = shared.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let lane = state.lanes.get_mut(&id).unwrap();
-        if result.is_err() {
-            lane.live = Some(live);
+        if live.is_some() {
+            lane.live = live;
             lane.root = root;
         } else {
             state.directory.mark_open(id, false);
         }
-        shared.finish(&mut state, id);
-        Ok(result?)
+        self.finish(&mut state, id);
+        result
     }
-}
 
-impl<C: Core> Shared<C> {
-    fn check(&self, event: &Event) -> HostResult<()> {
-        if event.bytes() > self.limits.max_queue_bytes
-            || event.fuel.get() > self.limits.max_batch_fuel
-            || event.bytes()
-                > self
-                    .limits
-                    .max_batch_bytes
-                    .min(self.limits.max_sequencer_bytes)
-        {
-            return Err("Event exceeds batch limits".into());
+    fn arm_idle(&self, state: &mut State<C::Root, C::Writer>, id: SpaceId) {
+        let lane = state.lanes.get_mut(&id).unwrap();
+        if let Some(at) = lane.idle_at.take() {
+            state.idle_at.remove(&(at, id));
         }
-        Ok(())
+        if !lane.active
+            && lane.readers == 0
+            && !lane.has_work()
+            && let Some(delay) = lane.root.as_deref().and_then(|root| self.core.idle(root))
+            && let Some(at) = SystemTime::now().checked_add(delay)
+        {
+            lane.idle_at = Some(at);
+            state.idle_at.insert((at, id));
+            self.timer.notify_one();
+        }
     }
 
     fn lane<'a>(
         &self,
-        state: &'a mut State<C::Root>,
+        state: &'a mut State<C::Root, C::Writer>,
         id: SpaceId,
-    ) -> HostResult<&'a mut Lane<C::Root>> {
+    ) -> HostResult<&'a mut Lane<C::Root, C::Writer>> {
         state.directory.path(id).ok_or("Unknown space")?;
         Ok(state.lanes.entry(id).or_default())
     }
 
-    fn enqueue(&self, state: &mut State<C::Root>, id: SpaceId) {
+    fn enqueue(&self, state: &mut State<C::Root, C::Writer>, id: SpaceId) {
         state.ready.push_back(id);
         self.work.notify_one();
     }
 
     /// Releases exclusivity and requeues at the tail under the same lock
     /// as admission, so a concurrent arrival cannot lose or double a turn.
-    fn finish(&self, state: &mut State<C::Root>, id: SpaceId) {
+    fn finish(&self, state: &mut State<C::Root, C::Writer>, id: SpaceId) {
         let lane = state.lanes.get_mut(&id).unwrap();
         lane.active = false;
         if let Some(root) = &lane.root {
@@ -362,6 +431,8 @@ impl<C: Core> Shared<C> {
                 self.read.notify_one();
             }
         }
+        self.arm_idle(state, id);
+        let lane = state.lanes.get(&id).unwrap();
         if lane.has_work() {
             self.enqueue(state, id);
         } else if lane.live.is_none() && lane.readers == 0 {
@@ -386,6 +457,8 @@ impl<C: Core> Shared<C> {
             let mut state = self.state.lock().unwrap();
             let lane = state.lanes.get_mut(&id).unwrap();
             lane.readers -= 1;
+            self.arm_idle(&mut state, id);
+            let lane = state.lanes.get(&id).unwrap();
             if lane.readers == 0 && !lane.active && !lane.has_work() && lane.live.is_none() {
                 state.lanes.remove(&id);
             }
@@ -399,12 +472,24 @@ impl<C: Core> Shared<C> {
     fn timer(&self) {
         let mut state = self.state.lock().unwrap();
         while !state.stopping {
-            let Some((at, id)) = state.directory.first_deadline() else {
+            let idle = state.idle_at.first().copied();
+            let due = state.directory.first_deadline();
+            let Some((at, id)) = idle.into_iter().chain(due).min() else {
                 state = self.timer.wait(state).unwrap();
                 continue;
             };
             if let Ok(delay) = at.duration_since(SystemTime::now()) {
                 state = self.timer.wait_timeout(state, delay).unwrap().0;
+                continue;
+            }
+            if idle == Some((at, id)) {
+                state.idle_at.remove(&(at, id));
+                let lane = state.lanes.get_mut(&id).unwrap();
+                lane.idle_at = None;
+                if !lane.active && !lane.has_work() && lane.readers == 0 {
+                    lane.park = true;
+                    self.enqueue(&mut state, id);
+                }
                 continue;
             }
             state.directory.reschedule(id, None).unwrap();
@@ -429,36 +514,46 @@ impl<C: Core> Shared<C> {
             let id = state.ready.pop_front().unwrap();
             let lane = state.lanes.get_mut(&id).unwrap();
             assert!(!lane.active);
+            if std::mem::take(&mut lane.park) && !lane.has_work() {
+                if lane.readers == 0
+                    && lane
+                        .root
+                        .as_deref()
+                        .is_some_and(|r| self.core.idle(r).is_some())
+                    && let Err(error) = self.park(id, state)
+                {
+                    eprintln!("Idle park failed for space {id:?}: {error}");
+                }
+                continue;
+            }
             lane.active = true;
             let mut turn = lane.take(&self.limits);
             let root = lane.root.clone();
-            let mut live = lane.live.take().unwrap_or_else(|| {
-                Live::new(state.directory.path(id).unwrap().to_owned(), &self.limits)
-            });
+            let mut live = lane.live.take();
+            let path = live
+                .is_none()
+                .then(|| state.directory.path(id).unwrap().to_owned());
             drop(state);
 
             let mut receipts = Vec::new();
             let mut next = None;
+            let mut more = false;
             let result = catch_unwind(AssertUnwindSafe(|| -> HostResult<_> {
-                let space = live.open()?;
-                let events = match &mut turn {
-                    Turn::Wake => Vec::new(),
-                    Turn::Due(at) => {
-                        let (event, deadline) =
-                            self.core.scheduled(id, *at, root.as_deref().unwrap())?;
-                        self.check(&event)?;
-                        if deadline.is_some_and(|t| t <= *at) {
-                            return Err("Rule deadline must advance".into());
-                        }
-                        next = deadline;
-                        vec![event]
-                    }
-                    Turn::Batch(events, _) => std::mem::take(events),
-                };
-                if !events.is_empty() {
-                    receipts = turn::commit(&self.core, id, space, events)?;
+                if let Some(path) = path {
+                    live = Some(self.core.open(id, path, &self.limits)?);
                 }
-                self.core.root(id, space).map(Arc::new)
+                let mut work = backend::Work {
+                    id,
+                    turn: &mut turn,
+                    root: root.as_deref(),
+                    limits: &self.limits,
+                    receipts: &mut receipts,
+                    next: &mut next,
+                    more: &mut more,
+                };
+                self.core
+                    .process(live.as_mut().unwrap(), &mut work)
+                    .map(Arc::new)
             }))
             .unwrap_or_else(|_| Err("Core fault".into()));
             drop(root);
@@ -482,7 +577,8 @@ impl<C: Core> Shared<C> {
             let lane = state.lanes.get_mut(&id).unwrap();
             let old = lane.root.take();
             if let Some((live, root)) = published {
-                lane.live = Some(live);
+                lane.live = live;
+                lane.service |= more;
                 lane.root = Some(root);
             }
             if next.is_some() {
@@ -505,6 +601,8 @@ impl<C: Core> Shared<C> {
     fn fail(&self, id: SpaceId, turn: Turn, message: String) {
         let mut state = self.state.lock().unwrap();
         let lane = state.lanes.get_mut(&id).unwrap();
+        eprintln!("Space {id:?} failed: {message}");
+        lane.service = false;
         let old = lane.root.take();
         let waiting = std::mem::take(&mut lane.waiting);
         let mut retry = matches!(turn, Turn::Due(_));
@@ -520,7 +618,7 @@ impl<C: Core> Shared<C> {
                     }
                 }
             }
-            Turn::Due(_) => {}
+            Turn::Due(_) | Turn::Service => {}
         }
         state.directory.mark_open(id, false);
         if retry {
@@ -543,7 +641,7 @@ impl<C: Core> Shared<C> {
     }
 }
 
-impl<C: Core> Drop for SpaceRuntime<C> {
+impl<C: Backend> Drop for SpaceRuntime<C> {
     fn drop(&mut self) {
         self.shared.state.lock().unwrap().stopping = true;
         self.shared.timer.notify_all();

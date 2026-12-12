@@ -2,17 +2,23 @@
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use commonfabric_core_exec::{
-    label_test::Authenticate,
-    members::{ReaderPlans, from_reader},
-};
+use commonfabric_core_exec::{label_test::Authenticate, members::Plans};
 
 use commonfabric_core_store::binding::{Result, Store};
 use ed25519_dalek::{Signature, VerifyingKey};
 
+use commonfabric_core_ir::plan::PlanHash;
+
+/// A reader-backed member cache that travels with the exclusive writer.
+pub type ReaderPlans = Plans<Box<dyn FnMut(PlanHash) -> Result<Option<Vec<u8>>> + Send>>;
+
 /// Opens a space-local plan cache without enumerating any installed code.
 pub fn open(store: &Store, capacity: usize) -> Result<ReaderPlans> {
-    Ok(from_reader(store.reader()?, capacity))
+    let mut reader = store.reader()?;
+    Ok(Plans::new(
+        capacity,
+        Box::new(move |hash| reader.read(|snapshot| snapshot.plan_bytes(hash))),
+    ))
 }
 
 /// The key is pinned by the host to an independent reviewed surface.
