@@ -11,9 +11,12 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+use commonfabric_core_ir::plan::{Confidentiality, IntegrityExpr, PolicyDef, PolicyId};
+use commonfabric_core_kernel::{Atom, Label};
+
 use crate::{
     binding::{Error, Store},
-    labels::LabelStore,
+    labels::{Grant, LabelStore},
     park::{ParkSchedule, WakeError, fault, lock::sidecar},
 };
 
@@ -65,8 +68,13 @@ impl Heap {
     }
 
     fn released_since(self, before: Self, context: &str) {
+        // Process statistics include bookkeeping for threads and allocation
+        // size classes. The four attempts share one baseline.
+        const PROCESS_SLACK: usize = 32 * 1024;
         assert!(
-            self.rust <= before.rust && self.sqlite <= before.sqlite,
+            self.process <= before.process + PROCESS_SLACK
+                && self.rust <= before.rust
+                && self.sqlite <= before.sqlite,
             "{context} baseline {before:?}, released {self:?}"
         );
     }
@@ -102,7 +110,7 @@ fn resource_child() {
         let events = (0..100_u16)
             .map(|offset| admit(open, &(batch * 100 + offset).to_le_bytes()))
             .collect();
-        submit(open, events, true, None).unwrap();
+        submit(open, events, true, &[]).unwrap();
     }
     open.load_relation(RELATION, &columns()).unwrap();
     assert!(open.image_row(RELATION, &id(2)).is_some());
@@ -156,31 +164,41 @@ fn resource_child() {
 
     for step in [
         "lock",
+        "WAL validation",
         "database",
         "format and generation",
         "catalog",
-        "label dictionary",
+        "checkpoint worker startup",
         "sequencer",
         "admission",
+        "restore journal reconciliation",
+        "restore database reconciliation",
     ] {
+        // Exercise both directions of reconciliation using the real callback.
+        if step == "restore journal reconciliation" {
+            fs::write(path.with_extension("journal"), 0_u64.to_le_bytes()).unwrap();
+        } else if step == "restore database reconciliation" {
+            fs::write(path.with_extension("journal"), 8192_u64.to_le_bytes()).unwrap();
+        }
         let baseline = Heap::read();
-        fault::fail_wake(step);
-        let error = wake(&mut space, &path)
-            .err()
-            .expect("Injected wake must fail");
-        assert!(
-            matches!(error, WakeError::Store(Error::Format(failed)) if failed == step),
-            "{error}"
-        );
-        drop(error);
-        assert!(space.is_parked(), "{step}");
-        assert_eq!(space_fds(&path), 0, "{step}");
-        let failed_heap = Heap::read();
-        probe_lock(&directory, true);
-        failed_heap.released_since(baseline, step);
+        for _ in 0..4 {
+            fault::fail_wake(step);
+            let error = wake(&mut space, &path)
+                .err()
+                .expect("Injected wake must fail");
+            assert!(
+                matches!(error, WakeError::Store(Error::Format(failed)) if failed == step),
+                "{error}"
+            );
+            drop(error);
+            Heap::read().released_since(baseline, step);
+            assert!(space.is_parked(), "{step}");
+            assert_eq!(space_fds(&path), 0, "{step}");
+            probe_lock(&directory, true);
+        }
 
         let open = wake(&mut space, &path).unwrap();
-        assert!(open.labels().label(0).is_some());
+        assert!(open.labels().unwrap().label(0).is_some());
         open.load_relation(RELATION, &columns()).unwrap();
         assert!(open.image_row(RELATION, &id(2)).is_some());
         let held = Heap::read();
@@ -197,6 +215,32 @@ fn resource_child() {
         );
         parked.released_since(baseline, step);
     }
+}
+
+#[test]
+fn park_refuses_an_owned_reader_until_its_connection_is_closed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("space.sqlite");
+    let store = Store::open(&path).unwrap();
+    let mut reader = store.reader().unwrap();
+    reader.read(|_| Ok(())).unwrap();
+    assert!(matches!(
+        store.checkpoint_for_park(),
+        Err(Error::ReadersOpen)
+    ));
+    assert!(space_fds(&path) > 0);
+    assert!(matches!(store.park(), Err(Error::ReadersOpen)));
+    assert!(space_fds(&path) > 0);
+    drop(reader);
+
+    let store = Store::open(&path).unwrap();
+    store.checkpoint_for_park().unwrap();
+    store.park().unwrap();
+    assert_eq!(space_fds(&path), 0);
 }
 
 fn probe_lock(directory: &Path, available: bool) {
@@ -298,18 +342,26 @@ fn wake_reads_a_bounded_head_and_first_batch_has_one_sync() {
     let mut observations = Vec::new();
     for rows in [100_u64, 1_000, 10_000] {
         let path = directory.path().join(format!("history-{rows}.sqlite"));
+        seed_labels(&path, rows);
         let mut space = lifecycle(&path, 32_768);
         let open = wake(&mut space, &path).unwrap();
         open.install_plan(&plan()).unwrap();
         for n in 1..=rows {
             let event = admit(open, &n.to_le_bytes());
-            submit(open, vec![event], false, None).unwrap();
+            submit(open, vec![event], false, &[]).unwrap();
         }
         space.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
-        assert!(fs::metadata(sidecar(&path, "-wal")).unwrap().len() > 0);
+        // Leave the same WAL workload in each file: one writer epoch in a
+        // restarted cycle, with the full history already checkpointed.
+        wake(&mut space, &path).unwrap();
+        space.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
+        let wal_len = fs::metadata(sidecar(&path, "-wal")).unwrap().len();
+        assert!(wal_len > 0);
         let open = wake(&mut space, &path).unwrap();
         let wake = open.take_work();
         assert_eq!(wake.rows_decoded, 0, "{wake:?}");
+        assert_eq!(wake.wal_validation_bytes, wal_len, "{wake:?}");
+        assert!(wake.bytes_read > wal_len, "{wake:?}");
         assert_eq!(open.durable().batch, rows);
         let (found, read) = open
             .read(|snapshot| snapshot.get(RELATION, &id(2)))
@@ -318,6 +370,7 @@ fn wake_reads_a_bounded_head_and_first_batch_has_one_sync() {
         assert_eq!(read.rows_decoded, 1, "{read:?}");
         observations.push((
             wake.pages_read,
+            wake.bytes_read,
             read.pages_read,
             wake.rows_read,
             wake.read_steps,
@@ -332,20 +385,70 @@ fn wake_reads_a_bounded_head_and_first_batch_has_one_sync() {
             (1, 1),
             "{admission:?}"
         );
-        let report = submit(open, events, false, None).unwrap();
+        let report = submit(open, events, false, &[]).unwrap();
         let work = open.take_work();
         assert_eq!((work.transactions, work.syncs), (1, 1), "{work:?}");
         assert_eq!(report.physical_row_writes, 100);
         if cfg!(target_os = "macos") {
             assert_eq!(work.full_syncs, 1);
         }
+        assert!(open.labels().unwrap().label(rows as u32).is_some());
+        assert!(open.take_work().rows_read >= 4 * rows);
     }
-    eprintln!("Wake pages, keyed read pages, wake rows, and wake VM steps {observations:?}");
-    let (first_wake, first_read, rows, steps) = observations[0];
-    assert!(first_wake <= 20 && first_read <= 10, "{observations:?}");
-    for (wake, read, wake_rows, wake_steps) in observations {
-        assert_eq!((wake_rows, wake_steps), (rows, steps));
+    eprintln!(
+        "Wake pages and total bytes, keyed read pages, wake rows and VM steps {observations:?}"
+    );
+    let (first_wake, first_bytes, first_read, rows, steps) = observations[0];
+    assert!(
+        first_wake <= 20 && first_bytes <= 128 * 1024 && first_read <= 10,
+        "{observations:?}"
+    );
+    for (wake, bytes, read, wake_rows, wake_steps) in &observations {
+        assert_eq!((*wake_rows, *wake_steps), (rows, steps));
         // A point lookup can acquire one more B-tree level as the file grows.
-        assert!(first_wake.abs_diff(wake) <= 1 && first_read.abs_diff(read) <= 1);
+        assert!(
+            first_wake.abs_diff(*wake) <= 1 && first_read.abs_diff(*read) <= 1,
+            "{observations:?}"
+        );
+        assert!(first_bytes.abs_diff(*bytes) <= 4096, "{observations:?}");
     }
+}
+
+fn seed_labels(path: &Path, count: u64) {
+    let mut store = Store::open(path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    for start in (1..=count).step_by(100) {
+        labels
+            .write(&mut store, |tx| {
+                for number in start..=(start + 99).min(count) {
+                    let grantee = Atom::User(format!("user-{number}"));
+                    tx.intern_class(Label {
+                        confidentiality: vec![vec![grantee.clone()]],
+                        integrity: Vec::new(),
+                    })?;
+                    tx.record_policy(
+                        (RELATION.lineage, PolicyId(number as u32)),
+                        PolicyDef {
+                            confidentiality: Confidentiality {
+                                clauses: Default::default(),
+                            },
+                            integrity: IntegrityExpr::None,
+                            authorship: None,
+                            represented_principal: None,
+                            authorized_writers: None,
+                        },
+                    )?;
+                    tx.record_grant(Grant {
+                        id: id(number),
+                        kind: "release".into(),
+                        resource: id(0),
+                        grantee,
+                        deadline: None,
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    store.park().unwrap();
 }

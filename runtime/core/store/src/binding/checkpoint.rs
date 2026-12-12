@@ -39,6 +39,8 @@ impl Checkpointer {
             db.keep_wal_on_close()?;
         }
         let (sender, receiver) = mpsc::sync_channel(1);
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("checkpoint worker startup")?;
         let worker = thread::Builder::new()
             .name("cf-store-checkpoint".into())
             .spawn(move || {

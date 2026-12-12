@@ -10,7 +10,7 @@ use crate::{
     binding::{Database, Error, Result, Store, Writer},
     log::{
         BatchRecord, EventOutcome, Header, LoggedEvent, PlaneRecord, RemoteBasisEntry, capture,
-        head_batch, meta, read_head_header, sql_position,
+        head_batch, meta, read_batch_header, sql_position,
     },
     schema::{RelationKey, Schema},
 };
@@ -310,18 +310,16 @@ pub(super) fn read_positions(db: &Database) -> Result<SpacePositions> {
         ));
     }
     if positions.batch > 0 {
-        let mut header = read_head_header(db, positions.batch)?;
+        let mut header = read_batch_header(db, positions.batch)?;
         let complete_head = meta(db, "complete_log_positions")?;
         let logged_space = header.partition_positions.remove(&0);
         let matches = if complete_head == positions.batch {
             logged_space == Some(positions.space_position)
                 && header.partition_positions == positions.partition_positions
         } else {
-            // A legacy writer records only the partitions touched by its batch.
             logged_space.is_none_or(|position| position == positions.space_position)
-                && header.partition_positions.iter().all(|(part, position)| {
-                    positions.partition_positions.get(part) == Some(position)
-                })
+                && complete_head < positions.batch
+                && check_legacy_head(db, &positions, header.partition_positions)?
         };
         // A restore may raise the generation before it writes another batch.
         if header.generation > positions.generation
@@ -334,6 +332,64 @@ pub(super) fn read_positions(db: &Database) -> Result<SpacePositions> {
         }
     }
     Ok(positions)
+}
+
+/// Recovers the last logged position of every partition from sparse headers.
+/// Saves the verified result alongside its head batch for subsequent wakes.
+fn check_legacy_head(
+    db: &Database,
+    positions: &SpacePositions,
+    head_partitions: BTreeMap<u32, u64>,
+) -> Result<bool> {
+    type LegacyHead = (u64, BTreeMap<u32, u64>);
+    let mut saved = db.query(
+        "SELECT v FROM meta WHERE k = 'legacy_head_positions'",
+        [],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let saved: Option<LegacyHead> = saved
+        .pop()
+        .map(|bytes| {
+            rmp_serde::from_slice(&bytes)
+                .map_err(|_| Error::Format("Invalid legacy head positions"))
+        })
+        .transpose()?;
+    let (recovered, needs_save) = match saved {
+        Some((batch, recovered)) if batch == positions.batch => (recovered, false),
+        _ => {
+            let mut recovered = head_partitions.clone();
+            for batch in (1..positions.batch).rev() {
+                for (part, position) in read_batch_header(db, batch)?.partition_positions {
+                    if part != 0 {
+                        recovered.entry(part).or_insert(position);
+                    }
+                }
+            }
+            (recovered, true)
+        }
+    };
+    // A partition allocated at zero has no log record until its first write.
+    let advanced = positions
+        .partition_positions
+        .iter()
+        .filter(|(_, position)| **position != 0);
+    if recovered.iter().ne(advanced)
+        || head_partitions
+            .iter()
+            .any(|(part, position)| recovered.get(part) != Some(position))
+    {
+        return Ok(false);
+    }
+    if needs_save {
+        let bytes = rmp_serde::to_vec(&(positions.batch, recovered))
+            .map_err(|_| Error::Format("Cannot encode legacy head positions"))?;
+        db.execute(
+            "INSERT INTO meta VALUES ('legacy_head_positions', ?)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            [bytes],
+        )?;
+    }
+    Ok(true)
 }
 
 fn set_meta(db: &Database, key: &str, value: u64) -> Result<()> {

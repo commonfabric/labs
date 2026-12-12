@@ -15,6 +15,8 @@ use crate::{
     schema::Value,
 };
 
+use std::collections::BTreeMap;
+
 use super::fixture::{RELATION, admit, id, lifecycle, plan, submit, wake};
 
 fn committed_files(directory: &Path) -> (PathBuf, Vec<u8>, usize) {
@@ -25,7 +27,7 @@ fn committed_files(directory: &Path) -> (PathBuf, Vec<u8>, usize) {
     for batch in 1..=4 {
         let event = admit(open, &[batch]);
         assert_eq!(event.ingress, u64::from(batch));
-        submit(open, vec![event], batch < 4, None).unwrap();
+        submit(open, vec![event], batch < 4, &[]).unwrap();
     }
     drop(space);
     let wal = fs::read(sidecar(&path, "-wal")).unwrap();
@@ -59,7 +61,7 @@ fn every_incomplete_last_frame_preserves_earlier_commits() {
     let (source, wal, frame) = committed_files(directory.path());
     let target = directory.path().join("each-offset.sqlite");
     let start = wal.len() - frame;
-    for offset in 1..frame {
+    for offset in 0..frame {
         copy_without_index(&source, &target, &wal[..start + offset]);
         // Use the same validated open as Store::open, with automatic
         // checkpoint-on-close disabled to keep thousands of copies cheap.
@@ -85,6 +87,44 @@ fn every_incomplete_last_frame_preserves_earlier_commits() {
             })
             .unwrap();
     }
+}
+
+#[test]
+fn rejects_both_salts_corrupted_in_the_commit_after_a_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let (source, before, frame) = committed_files(directory.path());
+    let mut space = lifecycle(&source, 16);
+    let open = wake(&mut space, &source).unwrap();
+    let event = admit(open, b"after restart");
+    let ingress = event.ingress;
+    assert_eq!(
+        submit(open, vec![event], false, &[]).unwrap().outcomes[0].0,
+        ingress
+    );
+    drop(space);
+    let wal = fs::read(sidecar(&source, "-wal")).unwrap();
+    assert_ne!(&wal[16..24], &before[16..24], "The WAL must restart");
+    assert_ne!(&wal[12..16], &[0; 4], "The test requires a restart cycle");
+    let target = directory.path().join("restarted.sqlite");
+    copy_without_index(&source, &target, &wal);
+    let mut control = lifecycle(&target, 16);
+    assert_eq!(wake(&mut control, &target).unwrap().durable().batch, 5);
+    drop(control);
+
+    let start = wal.len() - frame;
+    assert_ne!(
+        &wal[start + 4..start + 8],
+        &[0; 4],
+        "The last frame commits"
+    );
+    let mut corrupt = wal;
+    let salt = u32::from_be_bytes(corrupt[16..20].try_into().unwrap()).wrapping_sub(1);
+    corrupt[start + 8..start + 12].copy_from_slice(&salt.to_be_bytes());
+    corrupt[start + 12] ^= 0x80;
+    copy_without_index(&source, &target, &corrupt);
+    let error = Store::open(&target).err().expect("Both salts are corrupt");
+    assert!(matches!(error, Error::WalCorrupt { offset } if offset == start as u64));
+    assert_eq!(fs::read(sidecar(&target, "-wal")).unwrap(), corrupt);
 }
 
 #[test]
@@ -143,4 +183,73 @@ fn open_rejects_head_positions_that_disagree_with_the_log() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn legacy_head_validates_partitions_untouched_by_the_last_batch() {
+    let directory = tempfile::tempdir().unwrap();
+    let (source, wal, _) = committed_files(directory.path());
+    let target = directory.path().join("legacy.sqlite");
+    copy_without_index(&source, &target, &wal);
+    let db = Connection::open(&target).unwrap();
+    let transaction = db.unchecked_transaction().unwrap();
+    transaction
+        .execute("DELETE FROM meta WHERE k = 'complete_log_positions'", [])
+        .unwrap();
+    for batch in 1..=4 {
+        let bytes: Vec<u8> = transaction
+            .query_row(
+                "SELECT record FROM batch_log WHERE batch = ?",
+                [batch],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut record = crate::log::BatchRecord::decode(&bytes).unwrap();
+        if batch == 4 {
+            assert_eq!(record.header.partition_positions.remove(&7), Some(3));
+        }
+        transaction
+            .execute(
+                "UPDATE batch_log SET record = ? WHERE batch = ?",
+                rusqlite::params![record.encode().unwrap(), batch],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    db.execute("UPDATE partitions SET position = 100 WHERE part = 7", [])
+        .unwrap();
+    drop(db);
+    let reject = || {
+        let error = Store::open(&target)
+            .err()
+            .expect("The untouched partition is corrupt");
+        assert!(
+            matches!(
+                error,
+                Error::Format("Head batch record disagrees with durable positions")
+            ),
+            "{error}"
+        );
+    };
+    reject();
+
+    let db = Connection::open(&target).unwrap();
+    db.execute("UPDATE partitions SET position = 3 WHERE part = 7", [])
+        .unwrap();
+    drop(db);
+    let mut space = lifecycle(&target, 16);
+    assert_eq!(
+        wake(&mut space, &target)
+            .unwrap()
+            .durable()
+            .partition_positions,
+        BTreeMap::from([(7, 3)])
+    );
+    drop(space);
+
+    let db = Connection::open(&target).unwrap();
+    db.execute("UPDATE partitions SET position = 100 WHERE part = 7", [])
+        .unwrap();
+    drop(db);
+    reject();
 }

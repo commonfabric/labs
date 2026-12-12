@@ -179,7 +179,7 @@ pub(super) fn submit(
     open: &mut OpenSpace<'_>,
     events: Vec<QueuedEvent>,
     pair: bool,
-    firing: Option<RuleFiring>,
+    firings: &[RuleFiring],
 ) -> Result<BatchReport> {
     open.submit(
         events,
@@ -191,9 +191,7 @@ pub(super) fn submit(
                     .upserts
                     .push((RELATION, row(event.ingress * 2 + 1, 7)));
             }
-            if let Some(firing) = firing.clone() {
-                overlay.rule_firings.push(firing);
-            }
+            overlay.rule_firings.extend_from_slice(firings);
             Ok(overlay)
         },
         BatchOptions::default(),

@@ -42,9 +42,13 @@ impl<'a> Ingress<'a> {
                 Ok(false)
             })?;
         if journal_bound > bound {
+            #[cfg(all(test, unix))]
+            crate::park::fault::wake("restore database reconciliation")?;
             persist_bound(store, journal_bound)?;
             bound = journal_bound;
         } else if bound > journal_bound {
+            #[cfg(all(test, unix))]
+            crate::park::fault::wake("restore journal reconciliation")?;
             append_to_journal(bound)?;
         }
         Ok(Self {

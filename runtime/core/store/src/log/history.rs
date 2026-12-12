@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use crate::{
     binding::{
-        BLOB_THRESHOLD, Database, Error, Result, Row, Snapshot, Writer, external_hash, fetch_blob,
-        retain_blob,
+        BLOB_THRESHOLD, Database, Error, Result, Row, Snapshot, Store, Writer, external_hash,
+        fetch_blob, release_blob, retain_blob,
     },
     schema::{RelationKey, Value},
 };
@@ -29,6 +29,59 @@ pub fn read_batch(
     read_batch_from(snapshot.db(), batch)
 }
 
+/// Returns the oldest retained history position in this snapshot.
+pub fn history_floor(snapshot: &Snapshot<'_>) -> Result<u64> {
+    meta(snapshot.db(), "history_floor")
+}
+
+/// Advances the history floor toward `keep_from` by dropping at most one
+/// batch and releasing its prior-value blobs in the same transaction.
+/// Returns the new floor for the caller to continue in a later transaction.
+pub fn trim_batch_log(store: &mut Store, keep_from: u64) -> Result<u64> {
+    let floor = store.write(|writer| {
+        writer.write_op(|db| {
+            if keep_from > head_batch(db)? {
+                return Err(Error::Format("History floor cannot pass the head"));
+            }
+            let floor = meta(db, "history_floor")?;
+            if keep_from <= floor {
+                return Ok(floor);
+            }
+            let next = if floor == 0 {
+                1
+            } else {
+                let removed = read_batch_from(db, floor)?
+                    .ok_or(Error::Format("Batch log has a gap in retained history"))?;
+                for change in removed.prior_rows {
+                    if let PriorRowState::Existed(prior) = change.prior {
+                        for field in prior.changed_fields.into_values() {
+                            if let PriorFieldValue::BlobHash { hash, .. } = field {
+                                release_blob(db, &hash)?;
+                            }
+                        }
+                    }
+                }
+                db.execute(
+                    "DELETE FROM batch_log WHERE batch = ?",
+                    [sql_position(floor)?],
+                )?;
+                floor + 1
+            };
+            db.execute(
+                "INSERT INTO meta VALUES ('history_floor', ?)
+                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                [next.to_le_bytes()],
+            )?;
+            #[cfg(all(test, unix))]
+            crate::park::fault::crash("during history trim");
+            Ok(next)
+        })
+    })?;
+    #[cfg(all(test, unix))]
+    crate::park::fault::crash("after history trim sync");
+    Ok(floor)
+}
+
 /// Reads the record at the specified primary key and checks its identity.
 pub(crate) fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchRecord>> {
     let records = db.query(
@@ -43,8 +96,8 @@ pub(crate) fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchR
         .transpose()
 }
 
-/// Reads only the last record's header, without decoding its changes or inputs.
-pub(crate) fn read_head_header(db: &Database, batch: u64) -> Result<Header> {
+/// Reads only a batch header, without decoding its changes or inputs.
+pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
     let header = db.run(|connection| {
         let mut record = connection.blob_open(
             DatabaseName::Main,

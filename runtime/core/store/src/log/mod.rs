@@ -17,7 +17,7 @@ use crate::{
 };
 
 pub use codec::CodecError;
-pub use history::{RebuiltState, read_batch, rebuild_at_batch};
+pub use history::{RebuiltState, history_floor, read_batch, rebuild_at_batch, trim_batch_log};
 
 /// The identity and positions assigned to a committed batch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -270,4 +270,4 @@ fn restore_row(id: [u8; 32], prior: PriorRow, fields: BTreeMap<u32, Value>) -> R
 }
 
 pub(crate) use codec::visibility::encode_index;
-pub(crate) use history::{capture, head_batch, meta, read_head_header, sql_position};
+pub(crate) use history::{capture, head_batch, meta, read_batch_header, sql_position};

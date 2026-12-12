@@ -557,6 +557,8 @@ impl<'a> Sequencer<'a> {
                     image.publish_durable();
                 }
                 self.state.durable = self.state.sequenced.clone();
+                #[cfg(all(test, unix))]
+                crate::park::fault::crash("before subscriber deliveries");
                 Ok(report)
             }
             Err(error) => {

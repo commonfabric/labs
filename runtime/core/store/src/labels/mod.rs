@@ -218,16 +218,16 @@ impl LabelStore {
 
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
-        Self::load_db(snapshot.db())
+        Self::load_db(&snapshot.db().read_only())
     }
 
     pub(crate) fn load_for_writer(store: &Store) -> Result<Self> {
-        let mut labels = Self::load_db(store.db())?;
+        let mut labels = Self::load_db(&store.db())?;
         labels.path = Some(store.path().to_owned());
         Ok(labels)
     }
 
-    fn load_db(db: &Database) -> Result<Self> {
+    fn load_db(db: &binding::ReadOnlyDb<'_>) -> Result<Self> {
         let mut labels = Self {
             identity: Some(db.identity()?),
             ..Self::default()
@@ -342,7 +342,7 @@ impl LabelStore {
         row: &Row,
         position: LabelPosition,
     ) -> Result<TimedLabel> {
-        let db = snapshot.db();
+        let db = snapshot.db().read_only();
         if self.identity != Some(db.identity()?) {
             return Err(Error::Write("row snapshot belongs to a different database"));
         }
@@ -822,7 +822,7 @@ fn check_position(record: Record<'_>, previous: u64) -> Result<u64> {
 
 /// Decodes directly from the row buffer under the caller's stable snapshot.
 fn scan(
-    db: &Database,
+    db: &binding::ReadOnlyDb<'_>,
     table: &'static str,
     column: &'static str,
     mut visit: impl FnMut(Record<'_>) -> Result<()>,

@@ -2,6 +2,7 @@
 
 mod fixture;
 pub(crate) mod io;
+mod maintenance;
 mod resources;
 mod wal;
 
@@ -19,7 +20,8 @@ use crate::{
     events::{Admission, pending_internal},
     log::{EventOutcome, read_batch},
     park::{ParkSchedule, fault},
-    sequencer::RuleFiring,
+    schema::{Index, Value},
+    sequencer::{ChangeWindow, IndexedChange, RuleFiring, read_changes},
 };
 
 use fixture::{PRINCIPAL, RELATION, TARGET, admit, id, lifecycle, outcome, plan, submit, wake};
@@ -35,7 +37,8 @@ fn every_fault_point_recovers_whole_batches_and_fresh_ingress() {
         ("before batch commit", false, 2),
         ("during WAL write", false, 2),
         ("during WAL sync", true, 2),
-        ("after batch sync", true, 3),
+        ("after batch sync", true, 5),
+        ("before subscriber deliveries", true, 2),
         ("before park checkpoint", true, 2),
         ("during checkpoint", true, 2),
         ("after park checkpoint", true, 2),
@@ -94,11 +97,45 @@ fn every_fault_point_recovers_whole_batches_and_fresh_ingress() {
             assert_eq!(logged, head.partition_positions, "{point}");
             let pending = pending_internal(snapshot)?;
             if point == "after batch sync" {
-                assert_eq!(pending.len(), 1);
-                assert_eq!(pending[0].event.ingress(), 3);
-                assert_eq!(pending[0].causing_batch, Some(2));
+                assert_eq!(
+                    pending
+                        .iter()
+                        .map(|item| (item.event.ingress(), item.causing_batch))
+                        .collect::<Vec<_>>(),
+                    [(3, Some(2)), (4, Some(2)), (5, Some(2))]
+                );
             } else {
                 assert!(pending.is_empty(), "{point}");
+            }
+            if point == "before subscriber deliveries" {
+                let cursor = fs::read(directory.path().join("subscriber-cursor"))?;
+                let cursor = u64::from_le_bytes(cursor.try_into().unwrap());
+                assert_eq!(cursor, 1);
+                let key = [Some(Value::Ref(PRINCIPAL.0))];
+                let changes = read_changes(
+                    snapshot,
+                    RELATION,
+                    ChangeWindow {
+                        index: Index::Owner,
+                        partition: 0,
+                        visibility: 0,
+                        lower: &key,
+                        upper: &key,
+                        after: cursor,
+                    },
+                )?;
+                assert_eq!(
+                    changes,
+                    [IndexedChange {
+                        id: id(4),
+                        position: 2,
+                        present: true
+                    }]
+                );
+                assert_eq!(
+                    snapshot.get(RELATION, &changes[0].id)?.unwrap().fields[&1],
+                    Value::Int(4)
+                );
             }
             Ok(())
         })
@@ -173,10 +210,16 @@ fn crash_child() {
     open.install_plan(&plan()).unwrap();
     let first = admit(open, b"acknowledged");
     assert_eq!(
-        submit(open, vec![first], true, None).unwrap().outcomes,
+        submit(open, vec![first], true, &[]).unwrap().outcomes,
         [(1, outcome())]
     );
     assert_redelivery(open, b"acknowledged", 1);
+    if point == "before subscriber deliveries" {
+        let mut file = File::create(directory.join("subscriber-cursor")).unwrap();
+        file.write_all(&open.durable().space_position.to_le_bytes())
+            .unwrap();
+        file.sync_all().unwrap();
+    }
 
     if matches!(
         point.as_str(),
@@ -185,27 +228,44 @@ fn crash_child() {
         fault::arm();
     }
     let second = admit(open, b"candidate");
-    let firing = (point == "after batch sync").then(|| {
-        let pending = open.reserve_internal(PRINCIPAL, TARGET).unwrap();
-        RuleFiring {
-            ingress: pending.ingress(),
-            source_ingress: second.ingress,
-            rule: 1,
-            principal: PRINCIPAL.0,
-            target: second.target.clone(),
-        }
-    });
+    let firings = if point == "after batch sync" {
+        (1..=3)
+            .map(|rule| {
+                let pending = open.reserve_internal(PRINCIPAL, TARGET).unwrap();
+                RuleFiring {
+                    ingress: pending.ingress(),
+                    source_ingress: second.ingress,
+                    rule,
+                    principal: PRINCIPAL.0,
+                    target: second.target.clone(),
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if matches!(
         point.as_str(),
-        "before batch commit" | "during WAL write" | "during WAL sync" | "after batch sync"
+        "before batch commit"
+            | "during WAL write"
+            | "during WAL sync"
+            | "after batch sync"
+            | "before subscriber deliveries"
     ) {
         fault::arm();
     }
     assert_eq!(
-        submit(open, vec![second], true, firing).unwrap().outcomes,
+        submit(open, vec![second], true, &firings).unwrap().outcomes,
         [(2, outcome())]
     );
 
+    if matches!(
+        point.as_str(),
+        "during derived backfill" | "during history trim" | "after history trim sync"
+    ) {
+        drop(space);
+        maintenance::crash_at(&point, &path);
+    }
     if point == "before checkpoint truncation" {
         drop(space);
         let store = Store::open(&path).unwrap();

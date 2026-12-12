@@ -2,11 +2,11 @@
 
 use std::{
     fs::OpenOptions,
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Read, Seek},
     path::Path,
 };
 
-use crate::binding::{Error, Result};
+use crate::binding::{Error, Result, WAL_PAGE_BOUND};
 
 use super::lock::sidecar;
 
@@ -14,15 +14,15 @@ const HEADER: usize = 32;
 const FRAME_HEADER: usize = 24;
 const VERSION: u32 = 3_007_000;
 
-/// Verifies each complete frame of the current WAL cycle in checksum order.
-pub(crate) fn validate(path: &Path) -> Result<()> {
+/// Verifies each complete frame in checksum order and returns bytes read.
+pub(crate) fn validate(path: &Path) -> Result<u64> {
     let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .open(sidecar(path, "-wal"))
     {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.into()),
     };
     let len = file.metadata()?.len();
@@ -30,7 +30,7 @@ pub(crate) fn validate(path: &Path) -> Result<()> {
         if len != 0 {
             file.set_len(0)?;
         }
-        return Ok(());
+        return Ok(0);
     }
     let mut file = BufReader::new(file);
     let mut header = [0; HEADER];
@@ -56,25 +56,18 @@ pub(crate) fn validate(path: &Path) -> Result<()> {
 
     let mut frame = vec![0; FRAME_HEADER + page_size];
     let frame_size = frame.len() as u64;
-    let cycle = be(&header[12..16]);
-    let salt = be(&header[16..20]);
-    let mut stale_suffix = false;
+    let frames = (len - HEADER as u64) / frame_size;
+    if frames > WAL_PAGE_BOUND {
+        return Err(error(HEADER as u64 + WAL_PAGE_BOUND * frame_size));
+    }
     let mut committed_end = HEADER as u64;
-    for item in 0..(len - HEADER as u64) / frame_size {
+    for item in 0..frames {
         let offset = HEADER as u64 + item * frame_size;
         file.read_exact(&mut frame)?;
-        let frame_salt = be(&frame[8..12]);
-        if frame[8..16] != header[16..24] {
-            // Older stores can retain a suffix from earlier SQLite WAL
-            // cycles. SQLite increments the first salt on every restart.
-            let age = salt.wrapping_sub(frame_salt);
-            if age != 0 && age <= cycle && frame[12..16] != header[20..24] && be(&frame[..4]) != 0 {
-                stale_suffix = true;
-                continue;
-            }
-            return Err(error(offset));
-        }
-        if stale_suffix || be(&frame[..4]) == 0 {
+        // The VFS removes old frames before publishing a new WAL header.
+        // The frame checksum excludes its salts, so a mismatch is ambiguous
+        // even when the checksum is valid.
+        if frame[8..16] != header[16..24] || be(&frame[..4]) == 0 {
             return Err(error(offset));
         }
         checksum.add(&frame[..8]);
@@ -88,10 +81,11 @@ pub(crate) fn validate(path: &Path) -> Result<()> {
     }
     // Remove the ignored bytes before a later crash can leave a new frame
     // header above an old payload at the same physical offset.
+    let bytes_read = file.get_mut().stream_position()?;
     if committed_end < len {
         file.get_ref().set_len(committed_end)?;
     }
-    Ok(())
+    Ok(bytes_read)
 }
 
 struct Checksum {

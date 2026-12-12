@@ -132,21 +132,19 @@ impl<'journal> SpaceLifecycle<'journal> {
             let mut store =
                 Store::open_locked(&self.descriptor.path, self.descriptor.generation, true)?;
             #[cfg(all(test, unix))]
-            fault::wake("label dictionary")?;
-            let labels = LabelStore::load_for_writer(&store)?;
-            #[cfg(all(test, unix))]
             fault::wake("sequencer")?;
             store.restart_wal_for_wake()?;
             let sequencer = SequencerState::open(&mut store, self.descriptor.batch)?;
             let image = image_at_head(sequencer.durable());
             let admission =
                 EventAdmission::open(store, self.descriptor.admission, journal_bound, journal)?;
+            admission.store().finish_wake_accounting()?;
             #[cfg(all(test, unix))]
             fault::wake("admission")?;
             self.open = Some(Box::new(OpenSpace {
                 admission,
                 sequencer,
-                labels,
+                labels: None,
                 image,
             }));
         }
@@ -179,7 +177,7 @@ impl<'journal> SpaceLifecycle<'journal> {
 pub struct OpenSpace<'journal> {
     // The writer lock lives in admission's store and outlasts the caches.
     image: MemoryImage,
-    labels: LabelStore,
+    labels: Option<LabelStore>,
     sequencer: SequencerState,
     admission: EventAdmission<'journal>,
 }
@@ -190,7 +188,7 @@ impl OpenSpace<'_> {
         self.sequencer.durable()
     }
 
-    /// Takes the writer's observed work, including wake on the first call.
+    /// Takes observed work, including WAL validation and checkpoint work on wake.
     pub fn take_work(&self) -> Work {
         self.admission.store().take_work()
     }
@@ -210,9 +208,12 @@ impl OpenSpace<'_> {
         Ok((value, reader.take_work()))
     }
 
-    /// Exposes the space's current label metadata.
-    pub fn labels(&self) -> &LabelStore {
-        &self.labels
+    /// Loads label metadata on first use and keeps it until the space parks.
+    pub fn labels(&mut self) -> labels::Result<&LabelStore> {
+        if self.labels.is_none() {
+            self.labels = Some(LabelStore::load_for_writer(self.admission.store())?);
+        }
+        Ok(self.labels.as_ref().expect("loaded label dictionary"))
     }
 
     /// Installs a plan through the store that holds this space's writer lock.
