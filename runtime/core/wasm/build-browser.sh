@@ -36,19 +36,11 @@ select_smaller() {
   fi
 }
 
-if command -v python3 >/dev/null && {
-  command -v wasm-tools >/dev/null ||
-    (command -v wasm-dis >/dev/null && command -v wasm-as >/dev/null)
-}; then
-  python3 "$core/wasm/layout.py" "$input" "$scratch/layout.wasm"
-  select_smaller "$scratch/layout.wasm" layout
-fi
-
 if command -v wasm-opt >/dev/null 2>&1; then
   # Nearby specializations already share gzip history. Merging them into
   # parameterized functions saves raw bytes but costs wire bytes there.
   dedup=(--duplicate-function-elimination)
-  if [[ "$input" != "$scratch/layout.wasm" ]]; then
+  if ! command -v python3 >/dev/null; then
     dedup+=(--merge-similar-functions --duplicate-function-elimination)
   fi
   # Folding common branch tails exposes redundant local stores and branches.
@@ -60,6 +52,16 @@ if command -v wasm-opt >/dev/null 2>&1; then
     "$input" -o "$scratch/dedup.wasm"
   select_smaller "$scratch/dedup.wasm" "wasm-opt dedup"
 fi
+
+# Score the final bodies and assign short indices after deduplication.
+if command -v python3 >/dev/null; then
+  python3 "$core/wasm/layout.py" "$input" "$scratch/layout.wasm"
+  if command -v wasm-tools >/dev/null; then
+    wasm-tools validate "$scratch/layout.wasm"
+  fi
+  select_smaller "$scratch/layout.wasm" layout
+fi
+
 cp "$input" "$output"
 chmod 644 "$output"
 mv -f "$output" "$1"

@@ -1,69 +1,202 @@
 """Places similar Rust specializations within gzip's 32 KiB history window."""
 
-import re
-import shutil
-import subprocess
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-WINDOW = 32 * 1024
+# Leave room for matches across adjacent clusters and for length prefixes.
+CLUSTER_BYTES = 29 * 1024
+HEADER = b"\0asm\1\0\0\0"
 
 
-def bodies(module):
-    """Reads length-prefixed function bodies for scoring, without decoding opcodes."""
-    pos = 8
+def leb(value):
+    """Encodes a nonnegative index or length."""
+    data = bytearray()
+    while value >= 128:
+        data.append((value & 127) | 128)
+        value >>= 7
+    data.append(value)
+    return data
 
-    def length():
-        nonlocal pos
+
+def frame(data):
+    return leb(len(data)) + data
+
+
+class Reader:
+    """Reads the stripped, import-free module emitted by the browser build."""
+
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def take(self, size):
+        start = self.pos
+        self.pos += size
+        if self.pos > len(self.data):
+            raise ValueError("Truncated Wasm field")
+        return self.data[start : self.pos]
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def integer(self):
+        # Signed immediates are skipped. Only unsigned values are interpreted.
         value = 0
-        for shift in range(0, 35, 7):
-            byte = module[pos]
-            pos += 1
+        for shift in range(0, 70, 7):
+            byte = self.byte()
             value |= (byte & 127) << shift
             if byte < 128:
                 return value
-        raise ValueError("Invalid Wasm length")
+        raise ValueError("Invalid Wasm integer")
 
-    while pos < len(module):
-        section = module[pos]
-        pos += 1
-        size = length()
-        if section == 10:
-            for _ in range(length()):
-                size = length()
-                yield module[pos : pos + size]
-                pos += size
-            return
-        pos += size
-    raise ValueError("Missing Wasm code section")
+    def frame(self):
+        return self.take(self.integer())
+
+    def finish(self):
+        if self.pos != len(self.data):
+            raise ValueError("Trailing Wasm bytes")
+
+    def reference(self):
+        start = self.pos
+        index = self.integer()
+        return start, self.pos, index
+
+    def calls(self):
+        """Visits function indices at instruction boundaries in a Rust body."""
+        for _ in range(self.integer()):
+            self.integer()
+            if self.byte() not in (0x7F, 0x7E, 0x7D, 0x7C):
+                raise ValueError("Unsupported Wasm local type")
+        while self.pos < len(self.data):
+            op = self.byte()
+            if op in (0x10, 0x12, 0xD2):  # call, return_call, ref.func
+                yield self.reference()
+            elif op in (0x02, 0x03, 0x04):
+                # A typed reference would also have a heap type immediate.
+                if self.integer() not in (0x40, 0x7F, 0x7E, 0x7D, 0x7C):
+                    raise ValueError("Unsupported Wasm block type")
+            elif op in (0x0C, 0x0D, 0x3F, 0x40, 0x41, 0x42) or 0x20 <= op <= 0x26:
+                self.integer()
+            elif op in (0x11, 0x13):
+                self.integer()  # type index
+                self.integer()  # table index
+            elif 0x28 <= op <= 0x3E:
+                # Multi-memory operands also carry a memory index.
+                if self.integer() > 3:
+                    raise ValueError("Unsupported Wasm memory flags")
+                self.integer()  # offset
+            elif op == 0x0E:
+                for _ in range(self.integer() + 1):
+                    self.integer()
+            elif op in (0x43, 0x44):
+                self.take(4 if op == 0x43 else 8)
+            elif op == 0xFC:
+                sub = self.integer()
+                if sub == 10:  # memory.copy
+                    self.integer()
+                    self.integer()
+                elif sub == 11:  # memory.fill
+                    self.integer()
+                elif sub > 7:
+                    raise ValueError(f"Unsupported Wasm opcode 0xfc {sub}")
+            elif op not in (0, 1, 5, 0x0B, 0x0F, 0x1A, 0x1B) and not 0x45 <= op <= 0xC4:
+                raise ValueError(f"Unsupported Wasm opcode {op:#x}")
+
+    def offset(self):
+        if self.byte() != 0x41:
+            raise ValueError("Expected i32.const")
+        self.integer()
+        if self.byte() != 0x0B:
+            raise ValueError("Expected end of constant")
+
+    def references(self, section):
+        """Visits all references outside code, rejecting other initializer forms."""
+        for _ in range(self.integer()):
+            if section == 4:
+                if self.byte() != 0x70:
+                    raise ValueError("Expected funcref table")
+                flags = self.integer()
+                if flags > 1:
+                    raise ValueError("Unsupported Wasm table limits")
+                for _ in range(1 + flags):
+                    self.integer()
+            elif section == 6:
+                if self.byte() != 0x7F:
+                    raise ValueError("Expected i32 global")
+                self.byte()  # mutability
+                self.offset()
+            elif section == 7:
+                self.frame()
+                if self.byte() == 0:
+                    yield self.reference()
+                else:
+                    self.integer()
+            elif section == 9:
+                if self.integer() != 0:
+                    raise ValueError("Expected active function indices in table zero")
+                self.offset()
+                for _ in range(self.integer()):
+                    yield self.reference()
+        self.finish()
 
 
-# Use symbolic references throughout, including exports and indirect calls.
-# Binaryen ships both text tools alongside wasm-opt in the budget workflow.
-WASM_TOOLS = (
-    ["wasm-tools", "print", "--name-unnamed"],
-    ["wasm-tools", "strip", "--all"],
-)
-BINARYEN = (
-    ["wasm-dis", "--all-features", "-"],
-    ["wasm-as", "--all-features", "-o", "-", "-"],
-)
+def rewrite(data, references, indices):
+    """Copies every byte except the recorded function indices."""
+    result = bytearray()
+    pos = 0
+    for start, end, index in references:
+        result.extend(data[pos:start])
+        result.extend(leb(indices[index]))
+        pos = end
+    result.extend(data[pos:])
+    return result
 
 
-def spans(module, tools):
-    """Splits the stripped module at top-level definitions in the printer's WAT."""
-    text = subprocess.check_output(tools[0], input=module)
-    starts = list(re.finditer(rb"^ {1,2}\(func \$(?:#func)?(\d+) ", text, re.M))
-    if not starts or any(int(item[1]) != i for i, item in enumerate(starts)):
-        raise ValueError("Expected sequential browser function definitions")
-    # wasm-tools puts data after functions. Binaryen puts it before them.
-    suffix = re.compile(rb"^(?: {1,2}\(data |\))", re.M).search(text, starts[-1].start())
-    if not suffix:
-        raise ValueError("Missing end of browser functions")
-    offsets = [item.start() for item in starts] + [suffix.start()]
-    functions = [text[i:j] for i, j in zip(offsets, offsets[1:])]
-    return text[: offsets[0]], functions, text[offsets[-1] :]
+def permute(module, choose_order):
+    reader = Reader(module)
+    if reader.take(8) != HEADER:
+        raise ValueError("Invalid Wasm header")
+    sections = {}
+    while reader.pos < len(module):
+        section = reader.byte()
+        if section not in (1, 3, 4, 5, 6, 7, 9, 10, 11, 12) or section in sections:
+            raise ValueError(f"Unsupported browser section {section}")
+        sections[section] = reader.frame()
+
+    functions = Reader(sections[3])
+    types = [functions.integer() for _ in range(functions.integer())]
+    functions.finish()
+    code = Reader(sections[10])
+    bodies = [code.frame() for _ in range(code.integer())]
+    code.finish()
+    refs = [list(Reader(body).calls()) for body in bodies]
+    order = choose_order(refs, bodies)
+    if len(types) != len(bodies) or sorted(order) != list(range(len(types))):
+        raise ValueError("Invalid browser function permutation")
+    inverse = [0] * len(order)
+    for new, old in enumerate(order):
+        inverse[old] = new
+
+    count = leb(len(order))
+    sections[3] = count + b"".join(leb(types[i]) for i in order)
+    sections[10] = count + b"".join(
+        frame(rewrite(bodies[i], refs[i], inverse)) for i in order
+    )
+    for section in (4, 6, 7, 9):
+        if section in sections:
+            data = sections[section]
+            sections[section] = rewrite(data, Reader(data).references(section), inverse)
+    return HEADER + b"".join(bytes([k]) + frame(v) for k, v in sections.items()), inverse
+
+
+def reorder(module, choose_order):
+    """Checks the permutation by reversing it and comparing the entire module."""
+    result, inverse = permute(module, choose_order)
+    original, _ = permute(result, lambda refs, bodies: inverse)
+    if original != module:
+        raise ValueError("Reversing the function layout changed the browser module")
+    return result
 
 
 def features(body):
@@ -94,14 +227,14 @@ def neighbors(bodies):
     return sorted(scores, reverse=True)
 
 
-def layout(functions, bodies):
+def layout(refs, bodies):
     """Greedily joins the closest groups that fit in one compression window."""
     groups = [[i] for i in range(len(bodies))]
     sizes = list(map(len, bodies))
     for _, i, j in neighbors(bodies):
         left, right = groups[i], groups[j]
         size = sizes[i] + sizes[j]
-        if left is right or size > WINDOW:
+        if left is right or size > CLUSTER_BYTES:
             continue
         if left[0] > right[0]:
             left, right = right, left
@@ -109,40 +242,17 @@ def layout(functions, bodies):
         for member in group:
             groups[member] = group
             sizes[member] = size
-    order = [j for i, group in enumerate(groups) if group[0] == i for j in group]
+    # Small wrappers share short sequences even across groups. Keep large
+    # bodies together so they displace fewer wrappers from the window.
+    clusters = [group for i, group in enumerate(groups) if group[0] == i]
+    clusters.sort(key=lambda group: sizes[group[0]] / len(group))
+    order = [i for group in clusters for i in group]
 
     # The first 128 direct call targets have one-byte indices.
-    calls = Counter()
-    for function in functions:
-        calls.update(map(int, re.findall(rb"\bcall \$(?:#func)?(\d+)", function)))
+    calls = Counter(index for body in refs for _, _, index in body)
     frequent = set(sorted(order, key=lambda i: -calls[i])[:128])
     return sorted(order, key=lambda i: i not in frequent)
 
 
-def reorder(module, choose_order, tools):
-    """Checks the permutation by reversing it and comparing the entire module."""
-
-    def assemble(prefix, functions, suffix, order):
-        text = prefix + b"".join(functions[i] for i in order) + suffix
-        return subprocess.check_output(tools[1], input=text)
-
-    prefix, functions, suffix = spans(module, tools)
-    code = list(bodies(module))
-    if len(code) != len(functions):
-        raise ValueError("Browser function count mismatch")
-    order = choose_order(functions, code)
-    result = assemble(prefix, functions, suffix, order)
-    if tools == BINARYEN:
-        # Binaryen normalizes some instructions even without a permutation.
-        module = assemble(prefix, functions, suffix, range(len(code)))
-    else:
-        subprocess.run(["wasm-tools", "validate"], input=result, check=True)
-    inverse = sorted(range(len(order)), key=order.__getitem__)
-    if assemble(*spans(result, tools), inverse) != module:
-        raise ValueError("Reversing the function layout changed the browser module")
-    return result
-
-
 if __name__ == "__main__":
-    tools = WASM_TOOLS if shutil.which("wasm-tools") else BINARYEN
-    Path(sys.argv[2]).write_bytes(reorder(Path(sys.argv[1]).read_bytes(), layout, tools))
+    Path(sys.argv[2]).write_bytes(reorder(Path(sys.argv[1]).read_bytes(), layout))

@@ -23,11 +23,11 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
         ("length", []) => Data::number(length as f64),
         ("keys", []) => {
             fuel.charge(length as u64 * VALUE_HEADER as u64)?;
-            Data::Array(
-                (0..length)
-                    .map(|index| Data::number(index as f64))
-                    .collect(),
-            )
+            let mut keys = Vec::with_capacity(length);
+            for index in 0..length {
+                keys.push(Data::number(index as f64));
+            }
+            Data::Array(keys)
         }
         ("entries", []) => {
             let weight = values.iter().try_fold(VALUE_HEADER, |bytes, value| {
@@ -36,13 +36,11 @@ pub(super) fn run(op: &str, arguments: Vec<Data>, fuel: &mut Fuel) -> Result<Dat
             let expansion = length * 2 * VALUE_HEADER;
             bytes_add(weight, expansion)?;
             fuel.charge(expansion as u64)?;
-            Data::Array(
-                values
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, item)| Data::Array(vec![Data::number(index as f64), item]))
-                    .collect(),
-            )
+            for (index, item) in values.iter_mut().enumerate() {
+                let value = std::mem::replace(item, UNDEFINED);
+                *item = Data::Array(vec![Data::number(index as f64), value]);
+            }
+            Data::Array(values)
         }
         ("destructure", []) => {
             let mut items = values.into_iter();

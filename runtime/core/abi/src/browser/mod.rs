@@ -395,17 +395,16 @@ impl Core {
             }
             _ => return Err(Error::Encoding),
         }
-        let hashes: Vec<_> = self.browser.held_plan_hashes().collect();
         let mut output = Writer::success();
         output.u64(sequence)?;
-        output.len(hashes.len())?;
-        for hash in hashes {
+        output.len(self.browser.held_plan_hashes().count())?;
+        for hash in self.browser.held_plan_hashes() {
             output.bytes(&hash.0)?;
         }
-        let cancellations = self.browser.cancellations().collect::<Vec<_>>();
-        if !cancellations.is_empty() {
-            count(&mut output, cancellations.len())?;
-            for id in cancellations {
+        let cancellations = self.browser.cancellations().count();
+        if cancellations != 0 {
+            count(&mut output, cancellations)?;
+            for id in self.browser.cancellations() {
                 blob_out(&mut output, id)?;
             }
         }

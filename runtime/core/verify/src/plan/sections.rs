@@ -415,22 +415,11 @@ impl Schema<'_> {
                 default,
             } => {
                 let hole = template.holes.get(selector).ok_or(UnknownHole(*selector))?;
-                let tag_shape = self.ty(hole.ty)?;
-                let (count, valid): (usize, bool) = match tag_shape {
-                    TypeDef::Enum { cases } => {
-                        (cases.len(), arms.keys().all(|key| cases.contains_key(key)))
-                    }
-                    TypeDef::Union { cases } => {
-                        (cases.len(), arms.keys().all(|key| cases.contains_key(key)))
-                    }
-                    TypeDef::Optional { .. } | TypeDef::Available { .. } | TypeDef::Bool => {
-                        (2, arms.keys().all(|key| *key < 2))
-                    }
-                    _ => return Err(InvalidTemplate),
-                };
-                require(
-                    valid && (default.is_some() || arms.len() == count),
-                    InvalidTemplate,
+                check_cases(
+                    self.ty(hole.ty)?,
+                    arms.keys(),
+                    default.is_some(),
+                    CaseContext::Region,
                 )?;
                 for &id in arms.values().chain(default) {
                     self.template(id)?;
@@ -703,7 +692,7 @@ impl Schema<'_> {
             EventArgument::Constant { value } => self.value_constant(*value)?,
             EventArgument::Handle { name } => {
                 require(
-                    !name.to_utf16().is_empty()
+                    !name.index_key().is_empty()
                         && matches!(self.ty(expected.ty)?, TypeDef::Reference { .. }),
                     InvalidReferenceOrigin,
                 )?;
@@ -711,7 +700,7 @@ impl Schema<'_> {
             }
             EventArgument::Payload { name } => {
                 require(
-                    !name.to_utf16().is_empty()
+                    !name.index_key().is_empty()
                         && self.payload_safe(expected.ty)?
                         && expected.requires_integrity.is_none(),
                     InvalidEventBinding,
@@ -1026,19 +1015,20 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
         }
         if native {
             // These are the native control properties admitted by the row renderer.
-            return matches!(
-                property.index_key(),
-                b"checked"
-                    | b"defaultChecked"
-                    | b"defaultValue"
-                    | b"disabled"
-                    | b"indeterminate"
-                    | b"multiple"
-                    | b"readOnly"
-                    | b"required"
-                    | b"selected"
-                    | b"value"
-            ) && name.index_key().eq_ignore_ascii_case(property.index_key());
+            const PROPERTIES: &[&[u8]] = &[
+                b"checked",
+                b"defaultChecked",
+                b"defaultValue",
+                b"disabled",
+                b"indeterminate",
+                b"multiple",
+                b"readOnly",
+                b"required",
+                b"selected",
+                b"value",
+            ];
+            return PROPERTIES.contains(&property.index_key())
+                && name.index_key().eq_ignore_ascii_case(property.index_key());
         }
         return property == name;
     }
@@ -1047,26 +1037,59 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
 }
 
 fn destination(name: &Text) -> Option<SinkClass> {
-    let name = std::str::from_utf8(name.index_key())
-        .ok()?
-        .to_ascii_lowercase();
-    if name.starts_with("on")
-        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+    const BLOCKED: &[&[u8]] = &[
+        b"__proto__",
+        b"archive",
+        b"attributionsrc",
+        b"codebase",
+        b"constructor",
+        b"http-equiv",
+        b"imagesrcset",
+        b"innerhtml",
+        b"innertext",
+        b"is",
+        b"outerhtml",
+        b"outertext",
+        b"ping",
+        b"prototype",
+        b"srcdoc",
+        b"srcset",
+        b"textcontent",
+        b"form",
+    ];
+    const URLS: &[&[u8]] = &[
+        b"action",
+        b"background",
+        b"cite",
+        b"data",
+        b"formaction",
+        b"href",
+        b"longdesc",
+        b"manifest",
+        b"poster",
+        b"profile",
+        b"src",
+        b"usemap",
+        b"xlink:href",
+    ];
+    let name = name.index_key();
+    if !name
+        .first()
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
         || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(c))
+        || name
+            .get(..2)
+            .is_some_and(|start| start.eq_ignore_ascii_case(b"on"))
+        || BLOCKED.iter().any(|key| name.eq_ignore_ascii_case(key))
     {
-        return None;
-    }
-    match name.as_str() {
-        "__proto__" | "archive" | "attributionsrc" | "codebase" | "constructor" | "http-equiv"
-        | "imagesrcset" | "innerhtml" | "innertext" | "is" | "outerhtml" | "outertext" | "ping"
-        | "prototype" | "srcdoc" | "srcset" | "textcontent" | "form" => None,
-        "action" | "background" | "cite" | "data" | "formaction" | "href" | "longdesc"
-        | "manifest" | "poster" | "profile" | "src" | "usemap" | "xlink:href" => {
-            Some(SinkClass::Url)
-        }
-        "style" => Some(SinkClass::Style),
-        _ => Some(SinkClass::Attribute),
+        None
+    } else if URLS.iter().any(|key| name.eq_ignore_ascii_case(key)) {
+        Some(SinkClass::Url)
+    } else if name.eq_ignore_ascii_case(b"style") {
+        Some(SinkClass::Style)
+    } else {
+        Some(SinkClass::Attribute)
     }
 }

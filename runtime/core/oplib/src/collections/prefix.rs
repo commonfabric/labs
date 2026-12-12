@@ -29,15 +29,12 @@ pub fn sorted_prefix<T, E, C>(
             return Ok(if limit == 0 { vec![] } else { vec![value] });
         }
         let split = count / 2;
-        let mut left = run(context, start, split, limit, item, compare)?
-            .into_iter()
-            .peekable();
-        let mut right = run(context, start + split, count - split, limit, item, compare)?
-            .into_iter()
-            .peekable();
+        let mut left = run(context, start, split, limit, item, compare)?.into_iter();
+        let mut right =
+            run(context, start + split, count - split, limit, item, compare)?.into_iter();
         let mut output = Vec::with_capacity(count.min(limit));
         while output.len() < limit {
-            let (Some(a), Some(b)) = (left.peek(), right.peek()) else {
+            let (Some(a), Some(b)) = (left.as_slice().first(), right.as_slice().first()) else {
                 break;
             };
             let next = if compare(context, a, b)?.is_gt() {
@@ -47,7 +44,9 @@ pub fn sorted_prefix<T, E, C>(
             };
             output.push(next.expect("peeked item"));
         }
-        output.extend(left.chain(right).take(limit - output.len()));
+        for value in left.chain(right).take(limit - output.len()) {
+            output.push(value);
+        }
         Ok(output)
     }
     run(context, 0, count, limit, &mut item, &mut compare)

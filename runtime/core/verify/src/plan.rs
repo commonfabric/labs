@@ -397,12 +397,60 @@ fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Artifa
     })
 }
 
+enum CaseContext {
+    Switch,
+    Region,
+}
+
+/// Checks the tag domain and coverage of a switch or template region.
+/// Only regions can select a branch directly with a boolean.
+fn check_cases<'a>(
+    selector: &TypeDef,
+    mut tags: impl ExactSizeIterator<Item = &'a u32>,
+    has_default: bool,
+    kind: CaseContext,
+) -> Check {
+    let (invalid, incomplete) = match kind {
+        CaseContext::Switch => (reasons::OperandType, reasons::NonExhaustiveSwitch),
+        CaseContext::Region => (reasons::InvalidTemplate, reasons::InvalidTemplate),
+    };
+    let len = tags.len();
+    let (count, valid) = match selector {
+        TypeDef::Enum { cases } => (cases.len(), tags.all(|key| cases.contains_key(key))),
+        TypeDef::Union { cases } => (cases.len(), tags.all(|key| cases.contains_key(key))),
+        TypeDef::Bool if matches!(kind, CaseContext::Region) => (2, tags.all(|key| *key < 2)),
+        TypeDef::Optional { .. } | TypeDef::Available { .. } => (2, tags.all(|key| *key < 2)),
+        _ => return Err(invalid),
+    };
+    require(valid && (has_default || len == count), incomplete)
+}
+
 fn require(condition: bool, rejection: PlanRejection) -> Check {
     if condition { Ok(()) } else { Err(rejection) }
 }
 
 fn lookup<K: Ord, V>(map: &PlanTable<K, V>, id: K, rejection: PlanRejection) -> Check<&V> {
     map.get(&id).ok_or(rejection)
+}
+
+#[test]
+fn boolean_regions_and_switches_have_distinct_tag_domains() {
+    let cases =
+        |tags: &[u32], default, kind| check_cases(&TypeDef::Bool, tags.iter(), default, kind);
+    assert_eq!(cases(&[0, 1], false, CaseContext::Region), Ok(()));
+    assert_eq!(
+        cases(&[0], false, CaseContext::Region),
+        Err(reasons::InvalidTemplate)
+    );
+    assert_eq!(cases(&[1], true, CaseContext::Region), Ok(()));
+    assert_eq!(
+        cases(&[2], true, CaseContext::Region),
+        Err(reasons::InvalidTemplate)
+    );
+    assert_eq!(
+        cases(&[0, 1], false, CaseContext::Switch),
+        Err(reasons::OperandType)
+    );
 }
 
 #[cfg(test)]

@@ -92,24 +92,25 @@ impl InstructionCheck<'_, '_, '_> {
                     return Err(ResultType);
                 };
                 require(fields.len() == 3, ResultType)?;
-                for (index, ty) in [
-                    TypeDef::String,
-                    TypeDef::Bool,
-                    TypeDef::Vector {
-                        source: VectorSource::Embedding {
-                            sink: sink.clone(),
-                            repeatable: true,
-                        },
-                    },
-                ]
-                .iter()
-                .enumerate()
-                {
-                    let field = fields.get(&(index as u32)).ok_or(ResultType)?;
+                for index in 0..3 {
+                    let field = fields.get(&index).ok_or(ResultType)?;
                     require(
                         field.optional == (index != 1)
                             && field.requires_integrity.is_none()
-                            && s.ty(field.ty)? == ty,
+                            && match (index, s.ty(field.ty)?) {
+                                (0, TypeDef::String) | (1, TypeDef::Bool) => true,
+                                (
+                                    2,
+                                    TypeDef::Vector {
+                                        source:
+                                            VectorSource::Embedding {
+                                                sink: source,
+                                                repeatable: true,
+                                            },
+                                    },
+                                ) => source == sink,
+                                _ => false,
+                            },
                         ResultType,
                     )?;
                 }

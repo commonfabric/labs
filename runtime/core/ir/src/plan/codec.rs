@@ -570,6 +570,20 @@ impl<'a> Reader<'a> {
         Ok(self.bytes(1)?[0])
     }
 
+    /// Reads only the prefix selected by the tag. Each nested operand
+    /// consumes its own depth and entry budget through its wire reader.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn operands<T: Wire, const N: usize>(
+        &mut self,
+        mut values: [T; N],
+        n: usize,
+    ) -> Result<[T; N]> {
+        for value in &mut values[..n] {
+            *value = T::read(self)?;
+        }
+        Ok(values)
+    }
+
     fn unsigned(&mut self) -> Result<u64> {
         integer::read_unsigned(|| self.tag(), CodecError::InvalidInteger)
     }
@@ -1051,4 +1065,65 @@ fn compact_tables_keep_wire_order_when_varint_order_differs_from_id_order() {
             Err(CodecError::UnorderedKey)
         );
     }
+}
+
+#[test]
+fn grouped_operands_stop_at_the_variant_boundary() {
+    use super::{JoinKind, NodeId, Operation, QueryEdge, SiteId, ValueId};
+
+    // Three variable-width IDs precede the count and elements of the insert.
+    let bytes = [84, 0, 128, 1, 255, 1, 2, 3, 4];
+    let op = Operation::ArraySplice {
+        array: ValueId(0),
+        start: ValueId(128),
+        delete: ValueId(255),
+        insert: vec![ValueId(3), ValueId(4)],
+    };
+    let mut writer = Writer {
+        bytes: Vec::new(),
+        budget: Budget::default(),
+    };
+    op.write(&mut writer).unwrap();
+    assert_eq!(writer.bytes, bytes);
+    let mut reader = Reader::new(&bytes);
+    assert_eq!(Operation::read(&mut reader), Ok(op));
+    assert_eq!(reader.finish(), Ok(()));
+    for end in 0..bytes.len() {
+        let mut reader = Reader::new(&bytes[..end]);
+        assert_eq!(Operation::read(&mut reader), Err(CodecError::UnexpectedEnd));
+        assert_eq!(reader.position(), end);
+        assert_eq!(reader.budget.depth, 0);
+    }
+    let mut reader = Reader::new(&[2, 1, 128, 0, 3]);
+    assert_eq!(
+        Operation::read(&mut reader),
+        Err(CodecError::InvalidInteger)
+    );
+    assert_eq!(reader.position(), 4);
+
+    let mut bytes = vec![5, 1, 2, 3, 4, 0, 0];
+    bytes.extend([8; 32]);
+    let mut reader = Reader::new(&bytes);
+    assert_eq!(
+        Operator::read(&mut reader),
+        Ok(Operator::Join {
+            left: QueryEdge {
+                node: NodeId(1),
+                row_type: TypeId(2)
+            },
+            right: QueryEdge {
+                node: NodeId(3),
+                row_type: TypeId(4)
+            },
+            on: Vec::new(),
+            kind: JoinKind::Inner,
+            site: SiteId([8; 32]),
+        })
+    );
+    reader.finish().unwrap();
+    reader = Reader::new(&bytes);
+    reader.budget.depth = MAX_DEPTH - 1;
+    assert_eq!(Operator::read(&mut reader), Err(CodecError::LimitExceeded));
+    assert_eq!(reader.position(), 1);
+    assert_eq!(reader.budget.depth, MAX_DEPTH - 1);
 }

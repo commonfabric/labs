@@ -45,21 +45,28 @@ macro_rules! record {
     };
 }
 
+// Brackets group the leading operands that use the same reader. The
+// number of names determines the arity, including zero for other tags.
 macro_rules! tagged {
     ($(#[$meta:meta])* $name:ident {
-        $($tag:literal => $variant:ident $({ $($field:ident: $ty:ty $(=> $read:ident)?),+ $(,)? })?),* $(,)?
-    } $(validate $validate:ident)?) => {
+        $($tag:literal => $variant:ident $({
+            $([$($id:ident: $prefix:ty),+])?
+            $($field:ident: $ty:ty $(=> $read:ident)?),* $(,)?
+        })?),* $(,)?
+    } $(operands($init:expr))? $(validate $validate:ident)?) => {
         $(#[$meta])*
         #[derive(Clone, Debug, Eq, PartialEq)]
-        pub enum $name { $($variant $({ $($field: $ty),+ })?),* }
+        pub enum $name {
+            $($variant $({ $($($id: $prefix,)+)? $($field: $ty),* })?),*
+        }
 
         impl Wire for $name {
             fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
                 writer.nested(|writer| {
                     match self {
-                        $(Self::$variant $({ $($field),+ })? => {
+                        $(Self::$variant $({ $($($id,)+)? $($field),* })? => {
                             writer.tag($tag)?;
-                            $($($field.write(writer)?;)+)?
+                            $($($($id.write(writer)?;)+)? $($field.write(writer)?;)*)?
                         }),*
                     }
                     $(self.$validate()?;)?
@@ -69,8 +76,20 @@ macro_rules! tagged {
 
             fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
                 reader.nested(|reader| {
-                    let value = match reader.tag()? {
-                        $($tag => Self::$variant $({ $($field: read_field!(reader, $ty $(, $read)?)?),+ })?),*,
+                    let tag = reader.tag()?;
+                    let _arity: u8 = match tag {
+                        $($($($tag => [$(stringify!($id)),+].len() as u8,)?)?)*
+                        _ => 0,
+                    };
+                    $(let operands = reader.operands($init, usize::from(_arity))?;)?
+                    let value = match tag {
+                        $($tag => {
+                            $($(let [$($id,)+ ..] = operands;)?)?
+                            Self::$variant $({
+                                $($($id,)+)?
+                                $($field: read_field!(reader, $ty $(, $read)?)?),*
+                            })?
+                        },)*
                         tag => return Err(CodecError::UnknownTag(tag)),
                     };
                     $(value.$validate()?;)?

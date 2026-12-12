@@ -75,7 +75,7 @@ impl Schema<'_> {
         }
         for effect in self.plan.effects.values() {
             let (_, request) = self.pure(effect.request)?;
-            require(!effect.sink.to_utf16().is_empty(), InvalidBinding)?;
+            require(!effect.sink.index_key().is_empty(), InvalidBinding)?;
             self.storable(request)?;
             self.storable(effect.response)?;
             require(
@@ -99,7 +99,7 @@ impl Schema<'_> {
                 }
                 RuleTrigger::Freshness { seconds } => require(*seconds > 0, InvalidRule)?,
                 RuleTrigger::Schedule { schedule } => {
-                    require(!schedule.to_utf16().is_empty(), InvalidRule)?
+                    require(!schedule.index_key().is_empty(), InvalidRule)?
                 }
                 RuleTrigger::Change => {}
             }

@@ -377,25 +377,22 @@ impl<'p> Body<'_, 'p> {
             self.schema.runtime_reads[self.id.0 as usize].set(true);
         }
         let provenance = match operation {
-            Operation::LocalGet { local } => {
-                let ty = self
+            Operation::LocalGet { local } | Operation::LocalSet { local, .. } => {
+                let index = local.0 as usize;
+                let ty = *self
                     .function
                     .locals
-                    .get(local.0 as usize)
+                    .get(index)
                     .ok_or(UnknownLocal(*local))?;
-                check.exact_result(Some(*ty))?;
-                locals[local.0 as usize].ok_or(UninitializedLocal(*local))?
-            }
-            Operation::LocalSet { local, value } => {
-                let ty = self
-                    .function
-                    .locals
-                    .get(local.0 as usize)
-                    .ok_or(UnknownLocal(*local))?;
-                let value = check.typed(*value, *ty)?;
-                check.exact_result(None)?;
-                locals[local.0 as usize] = Some(value.provenance);
-                Provenance::default()
+                if let Operation::LocalSet { value, .. } = operation {
+                    let value = check.typed(*value, ty)?;
+                    check.exact_result(None)?;
+                    locals[index] = Some(value.provenance);
+                    Provenance::default()
+                } else {
+                    check.exact_result(Some(ty))?;
+                    locals[index].ok_or(UninitializedLocal(*local))?
+                }
             }
             Operation::Block { arm } => {
                 self.arms(check, [(arm.as_ref(), None)].into_iter(), locals, frames)?
@@ -419,30 +416,12 @@ impl<'p> Body<'_, 'p> {
                 default,
             } => {
                 let selector = check.value(*value)?;
-                match self.schema.ty(selector.ty)? {
-                    TypeDef::Enum { cases } => {
-                        require(
-                            arms.keys().all(|key| cases.contains_key(key))
-                                && (default.is_some() || cases.len() == arms.len()),
-                            NonExhaustiveSwitch,
-                        )?;
-                    }
-                    TypeDef::Union { cases } => {
-                        require(
-                            arms.keys().all(|key| cases.contains_key(key))
-                                && (default.is_some() || cases.len() == arms.len()),
-                            NonExhaustiveSwitch,
-                        )?;
-                    }
-                    TypeDef::Optional { .. } | TypeDef::Available { .. } => {
-                        require(
-                            arms.keys().all(|tag| *tag < 2)
-                                && (default.is_some() || arms.len() == 2),
-                            NonExhaustiveSwitch,
-                        )?;
-                    }
-                    _ => return Err(OperandType),
-                }
+                check_cases(
+                    self.schema.ty(selector.ty)?,
+                    arms.keys(),
+                    default.is_some(),
+                    CaseContext::Switch,
+                )?;
                 self.arms(
                     check,
                     arms.iter()
