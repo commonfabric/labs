@@ -24,6 +24,8 @@ mod plan;
 mod wire;
 
 pub use browser::server::{encode_first, encode_frame};
+#[cfg(feature = "tooling")]
+pub use browser::source;
 pub use browser::{event_arguments, view_parameters};
 #[cfg(feature = "tooling")]
 pub use flows::check_flows;

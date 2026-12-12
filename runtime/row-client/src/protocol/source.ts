@@ -1,0 +1,244 @@
+/** CRAB source payloads for the session host (CLIENT-86 and CLIENT-87). */
+
+import { utf8Compare } from "@commonfabric/text/utf8";
+
+import type { FrameReader, FrameWriter } from "./binary.ts";
+import type {
+  LockMode,
+  SaveResult,
+  SourceBundle,
+  SourceDiagnostic,
+  SourceResult,
+} from "./messages.ts";
+
+/** Byte tags in compiler policy order. */
+export const lockModes: readonly LockMode[] = ["check", "init", "update"];
+
+const maxModules = 4096;
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+
+function text(value: string): string {
+  if (!value || !value.isWellFormed()) {
+    throw new TypeError("Invalid source text");
+  }
+  return value;
+}
+
+function path(value: string): string {
+  if (
+    text(value).length > 1024 || encoder.encode(value).length > 1024 ||
+    /[\0\\:?#]/.test(value) ||
+    value.split("/").some((s) => !s || s === "." || s === "..")
+  ) throw new TypeError("Invalid module path");
+  return value;
+}
+
+/** Requires the root and any declaring module to be present. */
+function requireModule(bundle: SourceBundle, name: string): string {
+  if (!bundle.modules.has(name)) throw new TypeError("Missing source module");
+  return name;
+}
+
+/** Writes the module table in byte order, independent of insertion order. */
+export function writeBundle(w: FrameWriter, bundle: SourceBundle): void {
+  w.text(requireModule(bundle, bundle.entry));
+  if (bundle.modules.size > maxModules) {
+    throw new RangeError("Too many modules");
+  }
+  const modules = [...bundle.modules];
+  modules.sort(([a], [b]) => utf8Compare(a, b));
+  w.list(modules, ([name, bytes]) => {
+    w.text(path(name));
+    w.blob(bytes);
+    decoder.decode(bytes);
+  });
+  w.bool(bundle.lock !== undefined);
+  if (bundle.lock !== undefined) w.blob(bundle.lock);
+}
+
+/** Rejects duplicate and out-of-order keys before constructing the map. */
+export function readBundle(r: FrameReader): SourceBundle {
+  const entry = path(r.text());
+  let previous = "";
+  const modules = new Map(r.list(() => {
+    const name = path(r.text());
+    if (utf8Compare(previous, name) >= 0) {
+      throw new TypeError("Unsorted or duplicate modules");
+    }
+    previous = name;
+    const bytes = r.blob();
+    decoder.decode(bytes);
+    return [name, bytes] as const;
+  }, maxModules));
+  const bundle = { entry, modules };
+  requireModule(bundle, entry);
+  return r.bool() ? { ...bundle, lock: r.blob() } : bundle;
+}
+
+/** Writes a canonical plan or bundle digest as 32 raw bytes. */
+export function writeHash(w: FrameWriter, hash: string): void {
+  if (!/^[0-9a-f]{64}$/.test(hash)) throw new TypeError("Invalid hash");
+  w.bytes(Uint8Array.fromHex(hash));
+}
+
+/** Emits a uniform refusal without any server-supplied detail. */
+export function writeSourceResult(w: FrameWriter, result: SourceResult): void {
+  writeHash(w, result.planHash);
+  switch (result.kind) {
+    case "found":
+      w.u8(0);
+      writeHash(w, result.bundleHash);
+      writeBundle(w, result);
+      w.text(text(result.compilerVersion));
+      w.bool(result.declaration !== undefined);
+      if (result.declaration) {
+        w.text(requireModule(result, result.declaration.module));
+        w.text(text(result.declaration.export));
+      }
+      w.bool(result.debug !== undefined);
+      if (result.debug !== undefined) w.blob(result.debug);
+      break;
+    case "no-source":
+      w.u8(1);
+      break;
+    case "refused":
+      if (result.reason !== "refused") throw new TypeError("Invalid refusal");
+      w.u8(2);
+      break;
+    default:
+      throw new TypeError("Invalid source result");
+  }
+}
+
+/** Reads the requested plan's source and optional debug section. */
+export function readSourceResult(r: FrameReader): SourceResult {
+  const planHash = r.bytes(32).toHex();
+  switch (r.u8()) {
+    case 0: {
+      const bundleHash = r.bytes(32).toHex();
+      const bundle = readBundle(r);
+      const compilerVersion = text(r.text());
+      const declaration = r.bool()
+        ? { module: requireModule(bundle, r.text()), export: text(r.text()) }
+        : undefined;
+      return {
+        kind: "found",
+        planHash,
+        bundleHash,
+        ...bundle,
+        compilerVersion,
+        ...(declaration && { declaration }),
+        ...(r.bool() && { debug: r.blob() }),
+      };
+    }
+    case 1:
+      return { kind: "no-source", planHash };
+    case 2:
+      return { kind: "refused", planHash, reason: "refused" };
+    default:
+      throw new TypeError("Invalid source result");
+  }
+}
+
+function location(value: number): number {
+  if (value === 0) throw new RangeError("Invalid diagnostic location");
+  return value;
+}
+
+/** Checks that a compiler error prevents admission and a mismatch differs. */
+function checked(result: SaveResult): SaveResult {
+  if (
+    "diagnostics" in result &&
+    result.diagnostics.some((d) => d.severity === "error") !==
+      (result.kind === "rejected")
+  ) throw new TypeError("Inconsistent save diagnostics");
+  if (
+    result.kind === "mismatch" && result.expectedPlanHash === result.planHash
+  ) {
+    throw new TypeError("Expected different plan hashes");
+  }
+  return result;
+}
+
+/** Writes the install outcome and locations returned to the editor. */
+export function writeSaveResult(w: FrameWriter, result: SaveResult): void {
+  checked(result);
+  switch (result.kind) {
+    case "accepted":
+    case "rejected":
+      if (result.kind === "accepted") {
+        w.u8(0);
+        writeHash(w, result.planHash);
+        w.list(result.subPlanHashes, (hash) => writeHash(w, hash));
+        w.blob(result.lock);
+      } else w.u8(1);
+      w.list(result.diagnostics, (d) => {
+        w.text(text(d.file));
+        w.u32(location(d.line));
+        w.u32(location(d.column));
+        w.text(text(d.rule));
+        w.u8(["error", "notice"].indexOf(d.severity));
+        w.text(text(d.message));
+      });
+      break;
+    case "busy":
+      w.u8(2);
+      w.u32(result.retryAfterMs);
+      break;
+    case "mismatch":
+      w.u8(3);
+      writeHash(w, result.expectedPlanHash);
+      writeHash(w, result.planHash);
+      w.text(text(result.compilerVersion));
+      break;
+    case "refused":
+      w.u8(4);
+      break;
+    case "fault":
+      w.u8(5);
+      break;
+    default:
+      throw new TypeError("Invalid save result");
+  }
+}
+
+/** Reads a compile or admission result, including a server retry interval. */
+export function readSaveResult(r: FrameReader): SaveResult {
+  const diagnostics = () =>
+    r.list<SourceDiagnostic>(() => ({
+      file: text(r.text()),
+      line: location(r.u32()),
+      column: location(r.u32()),
+      rule: text(r.text()),
+      severity: r.bool() ? "notice" : "error",
+      message: text(r.text()),
+    }));
+  switch (r.u8()) {
+    case 0:
+      return checked({
+        kind: "accepted",
+        planHash: r.bytes(32).toHex(),
+        subPlanHashes: r.list(() => r.bytes(32).toHex()),
+        lock: r.blob(),
+        diagnostics: diagnostics(),
+      });
+    case 1:
+      return checked({ kind: "rejected", diagnostics: diagnostics() });
+    case 2:
+      return { kind: "busy", retryAfterMs: r.u32() };
+    case 3:
+      return checked({
+        kind: "mismatch",
+        expectedPlanHash: r.bytes(32).toHex(),
+        planHash: r.bytes(32).toHex(),
+        compilerVersion: text(r.text()),
+      });
+    case 4:
+      return { kind: "refused" };
+    case 5:
+      return { kind: "fault" };
+    default:
+      throw new TypeError("Invalid save result");
+  }
+}

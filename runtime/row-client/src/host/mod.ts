@@ -5,6 +5,8 @@ export type {
   TemplateRegistration,
 } from "./core-codec.ts";
 export {
+  type PatternSave,
+  type PatternSaveResult,
   RowClientHost,
   type RowClientHostOptions,
   type ViewSubscription,

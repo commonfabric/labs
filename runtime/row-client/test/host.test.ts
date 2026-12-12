@@ -420,6 +420,196 @@ function fixture(
 }
 
 describe("host", () => {
+  describe("source on demand", () => {
+    const bundle = {
+      entry: "a.ts",
+      modules: new Map([["a.ts", Uint8Array.of(65)]]),
+    };
+    const missing = { kind: "no-source", planHash: oldHash } as const;
+    const denied = {
+      kind: "refused",
+      planHash: newHash,
+      reason: "refused",
+    } as const;
+    const diagnostic = {
+      severity: "error",
+      file: "a.ts",
+      line: 9,
+      column: 4,
+      rule: "D16",
+      message: "limit",
+    } as const;
+
+    it("correlates concurrent reads and saves across view frames and ignores unrelated replies", async () => {
+      const f = fixture();
+      f.show();
+      const firstRead = f.host.fetchSource(oldHash);
+      const save = f.host.savePattern({ ...bundle, expectedPlanHash: newHash });
+      const secondRead = f.host.fetchSource(newHash);
+      expect(f.transport.sent.slice(1)).toEqual([
+        { kind: "source", requestId: 2, space: id("space"), planHash: oldHash },
+        {
+          kind: "save",
+          requestId: 3,
+          space: id("space"),
+          bundle,
+          lockMode: "init",
+          expectedPlanHash: newHash,
+        },
+        { kind: "source", requestId: 4, space: id("space"), planHash: newHash },
+      ]);
+      f.transport.receive({
+        kind: "bundle",
+        seq: 2n,
+        requestId: 3,
+        result: missing,
+      });
+      f.transport.receive({
+        kind: "bundle",
+        seq: 3n,
+        requestId: 4,
+        result: denied,
+      });
+      f.transport.receive({
+        kind: "bundle",
+        seq: 4n,
+        requestId: 999,
+        result: denied,
+      });
+      f.transport.receive(frame(5n));
+      f.transport.receive({
+        kind: "saved",
+        seq: 6n,
+        requestId: 3,
+        result: { kind: "rejected", diagnostics: [diagnostic] },
+      });
+      f.transport.receive({
+        kind: "bundle",
+        seq: 7n,
+        requestId: 2,
+        result: missing,
+      });
+      expect(await firstRead).toEqual(missing);
+      expect(await secondRead).toEqual(denied);
+      expect(await save).toEqual({
+        kind: "rejected",
+        diagnostics: [diagnostic],
+      });
+      expect(f.deliveries.map((message) => message.seq)).toEqual([1n, 5n]);
+      expect(f.entries).toEqual(["deliver", "tick", "deliver"]);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+
+    it("retries the same snapshot after the requested delay and returns the installed hashes and lock", async () => {
+      const f = fixture();
+      f.show();
+      const bytes = Uint8Array.of(65);
+      const save = f.host.savePattern({
+        ...bundle,
+        modules: new Map([["a.ts", bytes]]),
+        lock: Uint8Array.of(1),
+      });
+      const original = f.transport.sent.at(-1);
+      if (original?.kind !== "save") throw new Error("Missing save");
+      expect(original.lockMode).toBe("update");
+      bytes[0] = 66;
+      f.transport.receive({
+        kind: "saved",
+        seq: 2n,
+        requestId: original.requestId,
+        result: { kind: "busy", retryAfterMs: 100 },
+      });
+      f.scheduler.advance(99);
+      expect(f.transport.sent).toHaveLength(2);
+      f.scheduler.advance(1);
+      expect(f.transport.sent.slice(1)).toEqual([original, original]);
+      expect(original.bundle.modules.get("a.ts")).toEqual(Uint8Array.of(65));
+      const result = {
+        kind: "accepted",
+        planHash: newHash,
+        subPlanHashes: [oldHash],
+        lock: Uint8Array.of(2),
+        diagnostics: [{ ...diagnostic, severity: "notice" }],
+      } as const;
+      f.transport.receive({
+        kind: "saved",
+        seq: 3n,
+        requestId: original.requestId,
+        result,
+      });
+      expect(await save).toEqual(result);
+      expect(f.entries).toEqual(["deliver", "tick"]);
+      expect(f.scheduler.timers.size).toBe(0);
+      await f.host.close();
+    });
+
+    it("cancels reads and delayed saves on disconnect without replay on reconnect", async () => {
+      const f = fixture();
+      f.show();
+      const read = f.host.fetchSource(oldHash);
+      const save = f.host.savePattern(bundle);
+      f.transport.receive({
+        kind: "saved",
+        seq: 2n,
+        requestId: 3,
+        result: { kind: "busy", retryAfterMs: 60 },
+      });
+      f.transport.setConnected(false);
+      await expect(read).rejects.toThrow("disconnected");
+      await expect(save).rejects.toThrow("disconnected");
+      await expect(f.host.fetchSource(oldHash)).rejects.toThrow("disconnected");
+      expect(f.scheduler.timers.size).toBe(0);
+      f.transport.setConnected(true);
+      f.scheduler.advance(100);
+      expect(f.transport.sent.map((m) => m.kind)).toEqual([
+        "subscribe",
+        "source",
+        "save",
+        "subscribe",
+      ]);
+      const next = f.host.fetchSource(oldHash);
+      f.transport.receive({
+        kind: "bundle",
+        seq: 1n,
+        requestId: 2,
+        result: missing,
+      });
+      const closed = f.host.close();
+      await expect(next).rejects.toThrow("closed");
+      await closed;
+    });
+
+    it("rejects ambiguous spaces, mismatched hashes, failed sends and sequence gaps", async () => {
+      const f = fixture();
+      f.show();
+      f.open(2, "other");
+      await expect(f.host.fetchSource(oldHash)).rejects.toThrow("Specify");
+      await expect(f.host.savePattern(bundle)).rejects.toThrow("Specify");
+      const read = f.host.fetchSource(oldHash, id("other"));
+      const request = f.transport.sent.at(-1);
+      if (request?.kind !== "source") throw new Error("Missing source request");
+      expect(request.space).toBe(id("other"));
+      f.transport.receive({
+        kind: "bundle",
+        seq: 2n,
+        requestId: request.requestId,
+        result: denied,
+      });
+      await expect(read).rejects.toThrow("plan hash");
+      f.transport.connected = false;
+      await expect(f.host.savePattern({ ...bundle, space: id("other") }))
+        .rejects.toThrow("not sent");
+      f.transport.connected = true;
+      const gap = f.host.fetchSource(oldHash, id("other"));
+      f.transport.receive(frame(4n));
+      await expect(gap).rejects.toThrow("sequence gap");
+      expect(f.transport.subscriptions()).toHaveLength(4);
+      expect(f.errors).toEqual([]);
+      await f.host.close();
+    });
+  });
+
   describe("gestures and frames", () => {
     it("applies a gesture before paint and enters once per message and animation frame for a 50-item batch", () => {
       const f = fixture();
@@ -1674,6 +1864,149 @@ describe("host", () => {
       }
       return { component, scan, baseline, release, instance };
     }
+
+    it("keeps a 1 MiB bundle and debug section out of subscribe, first and delta bytes (T-CLIENT-22)", async () => {
+      const modules = new Map(
+        Array.from(
+          { length: 16 },
+          (_, i) => [i + ".ts", new Uint8Array(65536).fill(65 + i)] as const,
+        ),
+      );
+      // Replay the checked Rust releases with the same view and transport
+      // sequence in both sessions. Only the explicit reply can differ.
+      async function replay(hasSource: boolean) {
+        const { instance, baseline, release } = await releaseCore();
+        const initial = decodeServerMessage(baseline);
+        const delta = decodeServerMessage(release);
+        if (initial.kind !== "first" || delta.kind !== "frame") {
+          throw new Error("Expected view releases");
+        }
+        const { document, root } = testDom();
+        const transport = new MemoryTransport();
+        const scheduler = new TestScheduler();
+        const entries: CoreEntry[] = [];
+        const errors: unknown[] = [];
+        const host = new RowClientHost({
+          document,
+          root,
+          transport,
+          sessionId: "01",
+          core: bindWasmCore(instance.exports),
+          codec: browserCoreCodec,
+          entryCounter: {
+            count(entry) {
+              entries.push(entry);
+            },
+          },
+          clock: scheduler,
+          scheduler,
+          onError: (e) => errors.push(e),
+        });
+        const plans = new FrameReader(initial.plans, "payload");
+        const [planHash] = plans.list(() => {
+          const hash = plans.bytes(32).toHex();
+          plans.blob();
+          return hash;
+        });
+        if (!planHash) throw new Error("Expected a released plan");
+        const found = {
+          kind: "found",
+          planHash,
+          bundleHash: newHash,
+          compilerVersion: "v1",
+          entry: "0.ts",
+          modules,
+          lock: Uint8Array.of(42),
+          debug: Uint8Array.of(99, 98),
+        } as const;
+
+        using send = spy(transport, "send");
+        const extra = hasSource ? { bundle: found, debug: found.debug } : {};
+        host.subscribe({
+          subId: 1,
+          space: "01",
+          instance: "02",
+          view: 0,
+          parameters: empty,
+          window: { cursor: empty, count: 5 },
+          includeChanges: true,
+          ...extra,
+        });
+        expect(transport.sent.map((m) => m.kind)).toEqual(["subscribe"]);
+        const subscribe = send.calls[0]!.args[0];
+        const screen = encodeMessage({ ...initial, ...extra });
+        expect(screen).toEqual(baseline);
+        transport.listener!.receive(screen);
+        scheduler.paint();
+        const read = host.fetchSource(planHash);
+        const request = transport.sent.at(-1);
+        if (request?.kind !== "source") {
+          throw new Error("Missing source request");
+        }
+        transport.receive({
+          kind: "bundle",
+          seq: 2n,
+          requestId: request.requestId,
+          result: hasSource ? found : { kind: "no-source", planHash },
+        });
+        const result = await read;
+        expect(result.kind).toBe(hasSource ? "found" : "no-source");
+        if (result.kind === "found") {
+          expect(result.debug).toEqual(found.debug);
+          expect(result.modules.size).toBe(modules.size);
+          for (const [name, bytes] of modules) {
+            expect(result.modules.get(name)?.toHex()).toBe(bytes.toHex());
+          }
+        }
+        expect(entries).toEqual(["deliver", "tick"]);
+        const update = encodeMessage({
+          ...delta,
+          seq: 3n,
+          ...extra,
+          deltas: delta.deltas.map((d) => ({ ...d, ...extra })),
+        });
+        expect(update).toEqual(encodeMessage({ ...delta, seq: 3n }));
+        transport.listener!.receive(update);
+        scheduler.paint();
+        expect(errors).toEqual([]);
+        expect(entries).toEqual(["deliver", "tick", "deliver", "tick"]);
+        expect(root.elements("button")[0]?.textContent).toBe("2");
+        if (result.kind === "found") {
+          const edited = new Map(result.modules);
+          edited.set(
+            result.entry,
+            new TextEncoder().encode("export const a =\n;"),
+          );
+          const save = host.savePattern({ ...result, modules: edited });
+          const sent = transport.sent.at(-1);
+          if (sent?.kind !== "save") throw new Error("Missing save request");
+          expect(sent.bundle.modules.get(result.entry)).toEqual(
+            edited.get(result.entry),
+          );
+          expect(sent.bundle.lock).toEqual(found.lock);
+          expect(sent.bundle).not.toHaveProperty("debug");
+          const diagnostics = [{
+            file: result.entry,
+            line: 2,
+            column: 1,
+            rule: "syntax",
+            severity: "error",
+            message: "Missing expression",
+          }] as const;
+          transport.receive({
+            kind: "saved",
+            seq: 4n,
+            requestId: sent.requestId,
+            result: { kind: "rejected", diagnostics },
+          });
+          expect(await save).toEqual({ kind: "rejected", diagnostics });
+        }
+        await host.close();
+        return [subscribe, screen, update];
+      }
+
+      expect(await replay(true)).toEqual(await replay(false));
+    });
 
     it("sends mounted handles and payloads, refuses bad gestures, and expires idle rows", async () => {
       const { instance, component } = await releaseCore();

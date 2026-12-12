@@ -19,15 +19,15 @@ limit nesting to 32 levels.
 ## Requests and replies
 
 - `deliver` accepts a [server message](../../row-client/src/protocol/codec.ts)
-  with two local changes. The host owns the transport sequence and correlates
-  request IDs before dispatch. It replaces the sequence with a contiguous u64
-  delivery number starting at one. The tag's high nibble identifies a live
-  delivery (0), replacement first (1), deferred frame fragment (2), or window
-  refusal (3). The reply echoes the applied number followed by a sorted list of
-  plan hashes. If the core canceled events, a list of their identifiers follows
-  the hashes. A gap or repeat fails the call. The host advances confirmed
-  positions, settles events, and stops retries for canceled events on this
-  acknowledgment, before the next paint.
+  for a view with two local changes. The host owns the transport sequence and
+  correlates request IDs before dispatch. It replaces the sequence with a
+  contiguous u64 delivery number starting at one. The tag's high nibble
+  identifies a live delivery (0), replacement first (1), deferred frame fragment
+  (2), or window refusal (3). The reply echoes the applied number followed by a
+  sorted list of plan hashes. If the core canceled events, a list of their
+  identifiers follows the hashes. A gap or repeat fails the call. The host
+  advances confirmed positions, settles events, and stops retries for canceled
+  events on this acknowledgment, before the next paint.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, and a
   list of named payload fields. Each entry is text then a value. Payload values
@@ -53,6 +53,53 @@ An instance reference is tag 0 and a u32 explicit mount, or tag 1 and an
 instance reference followed by a u32 region number. A list reference is an
 instance reference followed by a u32 list number. The TypeScript adapter
 represents binary identifiers as lowercase hex.
+
+## Source on demand
+
+The [Rust source codec](src/browser/source.rs) and the
+[session codec](../../row-client/src/protocol/codec.ts) exchange complete CRAB
+frames. The tag follows the header. Each request starts with a positive u32
+request ID and a space identifier. Each reply starts with the session's positive
+u64 sequence number and the request ID. These replies consume no core delivery
+number. Only a requested bundle reply can carry source or debug data to the
+client (CLIENT-86).
+
+| Tag | Message                     | Fields after the request or reply prefix                                        |
+| --- | --------------------------- | ------------------------------------------------------------------------------- |
+| 8   | SavePattern (`save`)        | Bundle, lock mode byte (0 check, 1 init, 2 update), optional expected plan hash |
+| 9   | FetchSource (`source`)      | Plan hash                                                                       |
+| 10  | SavePatternResult (`saved`) | Save result                                                                     |
+| 11  | SourceReply (`bundle`)      | Requested plan hash, source result                                              |
+
+A bundle carries entry path text, a list of path text and UTF-8 source blob
+pairs, and an optional lock blob. At most 4,096 paths appear in strictly
+increasing UTF-8 byte order. Each is relative, at most 1,024 UTF-8 bytes long
+and contains no empty, dot, or dot-dot segment. The entry names a listed module.
+The host preserves all source bytes including line endings. Text fields in these
+four messages use nonempty, well-formed UTF-16. The lock and debug blobs are
+opaque. The bundle hash denotes the PLAN-92 manifest.
+
+A source result starts with a byte. Tag 0 (found) carries the bundle hash,
+bundle, compiler version text, optional declaration (module and export text) and
+optional debug blob. Tag 1 (no source) ends the message. Tag 2 denotes the
+uniform reason `refused` and also ends the message. The server decides access
+under LABEL-96.
+
+A save result starts with a byte. Tag 0 (accepted) carries the root plan hash, a
+list of sub-plan hashes, the updated lock blob and the diagnostics. Tag 1
+(rejected) carries diagnostics including at least one error. Tag 2 (busy)
+carries a u32 delay in milliseconds. Tag 3 (mismatch) carries the expected hash,
+compiled hash and compiler version text. Tags 4 (refused) and 5 (fault) end the
+message. Diagnostics are a list of file text, one-based u32 line and UTF-16
+column, rule text, severity byte (0 error, 1 notice) and message text.
+
+`RowClientHost.fetchSource(planHash, space?)` and
+`RowClientHost.savePattern({ entry, modules, lock?, lockMode?, expectedPlanHash?, space? })`
+infer a single subscribed space. Otherwise the caller supplies the space.
+Modules are a map from paths to byte arrays. Save initializes a missing lock or
+updates a supplied one by default. The host retries a busy save with the same
+bytes after the given delay. A disconnect, sequence gap or close rejects
+outstanding requests and cancels retries.
 
 ## Server message blobs
 

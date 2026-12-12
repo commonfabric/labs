@@ -20,7 +20,7 @@ fn count(write: &mut Writer, count: usize) -> Result<()> {
     write.len(count)
 }
 
-fn identifier(write: &mut Writer, value: &[u8]) -> Result<()> {
+pub(super) fn identifier(write: &mut Writer, value: &[u8]) -> Result<()> {
     if value.is_empty() || value.len() > 4096 {
         return Err(Error::Arguments);
     }

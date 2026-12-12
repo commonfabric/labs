@@ -1,3 +1,5 @@
+/** Checks the session protocol against the native CRAB encoder. */
+
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 import {
@@ -6,8 +8,12 @@ import {
   decodeMessage,
   decodeServerMessage,
   encodeMessage,
+  FrameReader,
+  MAX_FRAME_BYTES,
   type RowMessage,
 } from "../src/mod.ts";
+
+import * as abi from "../../core/abi/browser-codec.ts";
 
 describe("protocol", () => {
   const empty = new Uint8Array();
@@ -178,5 +184,241 @@ describe("protocol", () => {
         subId: 1,
       }))
     ).toThrow("Expected a server");
+  });
+
+  describe("source messages", () => {
+    const planHash = "ab".repeat(32);
+    const otherHash = "cd".repeat(32);
+    const bundle = {
+      entry: "a.ts",
+      modules: new Map([
+        ["a.ts", Uint8Array.of(97, 13, 10)],
+        ["\uE000.ts", empty],
+        ["\u{10000}.ts", Uint8Array.of(0)],
+      ]),
+    };
+    const locked = { ...bundle, lock: bytes };
+    const save = { kind: "save", space: "0100" } as const;
+    const saved = { kind: "saved", requestId: 2 } as const;
+    const diagnostic = {
+      file: "a.ts",
+      line: 12,
+      column: 3,
+      rule: "D16",
+      message: "limit 🪶",
+    };
+    const reply = { kind: "bundle", requestId: 4 } as const;
+    const found = {
+      kind: "found",
+      planHash,
+      bundleHash: "ef".repeat(32),
+      compilerVersion: "v1",
+    } as const;
+    const vectors: readonly RowMessage[] = [
+      { ...save, requestId: 1, bundle, lockMode: "init" },
+      {
+        ...save,
+        requestId: 2,
+        bundle: locked,
+        lockMode: "update",
+        expectedPlanHash: planHash,
+      },
+      { ...save, requestId: 3, bundle: locked, lockMode: "check" },
+      { kind: "source", requestId: 4, space: "0100", planHash },
+      {
+        ...saved,
+        seq: 1n,
+        result: {
+          kind: "accepted",
+          planHash,
+          subPlanHashes: [otherHash],
+          lock: bytes,
+          diagnostics: [{ ...diagnostic, severity: "notice" }],
+        },
+      },
+      {
+        ...saved,
+        seq: 2n,
+        result: {
+          kind: "rejected",
+          diagnostics: [{ ...diagnostic, severity: "error" }],
+        },
+      },
+      { ...saved, seq: 3n, result: { kind: "busy", retryAfterMs: 250 } },
+      {
+        ...saved,
+        seq: 4n,
+        result: {
+          kind: "mismatch",
+          expectedPlanHash: otherHash,
+          planHash,
+          compilerVersion: "v1",
+        },
+      },
+      { ...saved, seq: 5n, result: { kind: "refused" } },
+      { ...saved, seq: 6n, result: { kind: "fault" } },
+      {
+        ...reply,
+        seq: 7n,
+        result: {
+          ...found,
+          ...locked,
+          declaration: { module: "\uE000.ts", export: "part" },
+          debug: Uint8Array.of(7, 8),
+        },
+      },
+      { ...reply, seq: 8n, result: { ...found, ...bundle } },
+      { ...reply, seq: 9n, result: { kind: "no-source", planHash } },
+      {
+        ...reply,
+        seq: 10n,
+        result: { kind: "refused", planHash, reason: "refused" },
+      },
+    ];
+
+    it("matches the pinned bytes and Rust browser vectors in both directions", async () => {
+      const cwd = new URL("../../core/", import.meta.url);
+      const pinned =
+        (await Deno.readTextFile(new URL("abi/tests/source.hex", cwd))).trim()
+          .split("\n");
+      const result = await new Deno.Command("cargo", {
+        cwd,
+        args: [
+          "run",
+          "--locked",
+          "--offline",
+          "-q",
+          "-p",
+          "commonfabric-core-abi",
+          "--example",
+          "browser_vectors",
+          "--",
+          "--source",
+        ],
+      }).output();
+      if (!result.success) {
+        throw new Error(new TextDecoder().decode(result.stderr));
+      }
+      const rust = new FrameReader(result.stdout, "payload");
+      expect(pinned.length).toBe(vectors.length);
+      for (const [index, message] of vectors.entries()) {
+        const frame = rust.blob();
+        expect(frame.toHex()).toBe(pinned[index]);
+        expect(encodeMessage(message)).toEqual(frame);
+        const decoded = "seq" in message
+          ? abi.decodeServerMessage(frame)
+          : abi.decodeClientMessage(frame);
+        expect(decoded).toEqual(message);
+        expect(abi.encodeMessage(decoded)).toEqual(frame);
+        const wrong = "seq" in message
+          ? decodeClientMessage
+          : decodeServerMessage;
+        expect(() => wrong(frame)).toThrow();
+        expect(() => abi.browserCoreCodec.encodeDelivery(frame, 1n, "live"))
+          .toThrow();
+        for (let n = 0; n < frame.length; n++) {
+          expect(() => decodeMessage(frame.subarray(0, n))).toThrow();
+        }
+        const padded = new Uint8Array(frame.length + 1);
+        padded.set(frame);
+        expect(() => decodeMessage(padded)).toThrow("Trailing frame bytes");
+      }
+      rust.end();
+    });
+
+    it("sorts modules in UTF-8 order and rejects duplicate or unsorted wire keys", () => {
+      const message = {
+        ...save,
+        requestId: 1,
+        bundle,
+        lockMode: "init",
+      } as const;
+      const frame = encodeMessage(message);
+      const reversed = new Map([...bundle.modules].reverse());
+      expect(
+        encodeMessage({ ...message, bundle: { ...bundle, modules: reversed } }),
+      ).toEqual(frame);
+      for (const byte of [97, 65]) {
+        const changed = frame.slice();
+        changed.set([byte, 0], 55);
+        expect(() => decodeMessage(changed)).toThrow(
+          "Unsorted or duplicate modules",
+        );
+      }
+      for (
+        const entry of [
+          "b.ts",
+          "../a.ts",
+          "/a.ts",
+          "a//b.ts",
+          "a\\b.ts",
+          "\ud800.ts",
+          "x".repeat(1025),
+        ]
+      ) {
+        const modules = entry === "b.ts"
+          ? bundle.modules
+          : new Map([[entry, bytes]]);
+        expect(() => encodeMessage({ ...message, bundle: { entry, modules } }))
+          .toThrow();
+      }
+    });
+
+    it("rejects invalid flags, tags, identifiers, locations and lengths", () => {
+      const corrupt = (index: number, offset: number, value: number) => {
+        const frame = encodeMessage(vectors[index]!);
+        frame[offset] = value;
+        expect(() => decodeMessage(frame)).toThrow();
+      };
+      corrupt(0, 20, 98);
+      corrupt(0, 31, 1);
+      corrupt(0, 36, 47);
+      corrupt(0, 47, 1);
+      corrupt(0, 48, 0xff);
+      corrupt(0, 56, 0xd8);
+      corrupt(0, 86, 2);
+      corrupt(0, 87, 3);
+      corrupt(0, 88, 2);
+      corrupt(3, 6, 0);
+      corrupt(4, 6, 0);
+      corrupt(5, 35, 0);
+      corrupt(5, 39, 0);
+      corrupt(5, 53, 1);
+      corrupt(5, 53, 2);
+      corrupt(6, 18, 6);
+      corrupt(13, 50, 3);
+      for (const hash of ["ab", planHash.toUpperCase(), planHash + "00"]) {
+        expect(() =>
+          encodeMessage({
+            kind: "source",
+            requestId: 1,
+            space: "01",
+            planHash: hash,
+          })
+        ).toThrow();
+      }
+      const modules = new Map(
+        Array.from({ length: 4097 }, (_, i) => [i + ".ts", empty] as const),
+      );
+      expect(() =>
+        encodeMessage({
+          ...save,
+          requestId: 1,
+          lockMode: "init",
+          bundle: { entry: "0.ts", modules },
+        })
+      ).toThrow("Too many modules");
+      const huge = new Uint8Array(MAX_FRAME_BYTES + 1);
+      huge.set(encodeMessage(vectors[0]!));
+      expect(() => decodeMessage(huge)).toThrow("Oversized frame");
+      expect(() =>
+        encodeMessage({
+          ...save,
+          requestId: 1,
+          lockMode: "check",
+          bundle: { ...bundle, lock: huge },
+        })
+      ).toThrow("Oversized frame");
+    });
   });
 });

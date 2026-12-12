@@ -7,11 +7,18 @@ import {
   encodeMessage,
   type EventOutcome,
   type FrameMessage,
+  type LockMode,
   type Positions,
   type RefusalMessage,
+  type SavePatternResult,
+  type SaveResult,
   type ServerMessage,
+  type SourceBundle,
+  type SourceReply,
+  type SourceResult,
   type SubscribeMessage,
   type SubscriptionDelta,
+  type ViewMessage,
   type ViewWindow,
   type WindowMessage,
 } from "../protocol/mod.ts";
@@ -77,6 +84,33 @@ export interface RowClientHostOptions {
   readonly releaseCore?: () => void;
 }
 
+/** Source and compile options for one save. A single open space is implicit. */
+export interface PatternSave extends SourceBundle {
+  readonly space?: string;
+  readonly lockMode?: LockMode;
+  readonly expectedPlanHash?: string;
+}
+
+/** Terminal save outcome after any server-directed retries. */
+export type PatternSaveResult = Exclude<SaveResult, { kind: "busy" }>;
+
+/** A request lives only for the connection on which it was issued. */
+type PendingSource =
+  & { readonly reject: (error: Error) => void }
+  & (
+    | {
+      readonly kind: "source";
+      readonly planHash: string;
+      readonly resolve: (result: SourceResult) => void;
+    }
+    | {
+      readonly kind: "save";
+      readonly bytes: Bytes;
+      readonly resolve: (result: PatternSaveResult) => void;
+      cancelRetry?: () => void;
+    }
+  );
+
 type Request = SubscribeMessage | WindowMessage;
 type SubscriptionReply = Extract<ServerMessage, { kind: "first" | "refusal" }>;
 
@@ -123,6 +157,7 @@ export class RowClientHost {
   readonly #clock: Clock;
   readonly #scheduler: FrameScheduler;
   readonly #pending = new PendingEvents();
+  readonly #sourceRequests = new Map<number, PendingSource>();
   readonly #subscriptions = new Map<number, Subscription>();
   readonly #usedSubIds = new Set<number>();
   readonly #recoveringSubs = new Map<number, string>();
@@ -214,6 +249,58 @@ export class RowClientHost {
     });
   }
 
+  /**
+   * Requests source by plan hash. Supply the space when there is no unique
+   * subscribed space. A disconnect or sequence gap rejects the request.
+   */
+  async fetchSource(planHash: string, space?: string): Promise<SourceResult> {
+    const requestId = ++this.#nextRequest;
+    const bytes = encodeMessage({
+      kind: "source",
+      requestId,
+      space: this.#sourceSpace(space),
+      planHash,
+    });
+    const { promise, resolve, reject } = Promise.withResolvers<SourceResult>();
+    this.#sourceRequests.set(requestId, {
+      kind: "source",
+      planHash,
+      resolve,
+      reject,
+    });
+    this.#sendSource(requestId, bytes);
+    return await promise;
+  }
+
+  /**
+   * Sends a snapshot of the bundle. Initializes a missing lock or updates
+   * the supplied lock by default. Returns diagnostics at compiler locations.
+   * A disconnect or sequence gap rejects the save without replaying it.
+   */
+  async savePattern(bundle: PatternSave): Promise<PatternSaveResult> {
+    const requestId = ++this.#nextRequest;
+    const bytes = encodeMessage({
+      kind: "save",
+      requestId,
+      space: this.#sourceSpace(bundle.space),
+      bundle,
+      lockMode: bundle.lockMode ??
+        (bundle.lock === undefined ? "init" : "update"),
+      expectedPlanHash: bundle.expectedPlanHash,
+    });
+    const { promise, resolve, reject } = Promise.withResolvers<
+      PatternSaveResult
+    >();
+    this.#sourceRequests.set(requestId, {
+      kind: "save",
+      bytes,
+      resolve,
+      reject,
+    });
+    this.#sendSource(requestId, bytes);
+    return await promise;
+  }
+
   /** Sets a subscription's desired window. */
   window(subId: number, window: ViewWindow): void {
     const sub = this.#subscriptions.get(subId);
@@ -288,6 +375,7 @@ export class RowClientHost {
     if (this.#closing) return this.#closing;
     // Cleanup can dispose the renderer once a synchronous callback returns.
     this.#closing = Promise.resolve().then(() => this.#releaseSession());
+    this.#cancelSources("Row session closed");
     this.#queue = [];
     this.#queuedDeliveryBytes = 0;
     return this.#closing;
@@ -374,6 +462,7 @@ export class RowClientHost {
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) {
+      this.#cancelSources("Row session disconnected");
       this.#pending.disconnect([
         this.#deliveringOutcomes,
         ...Array.from(this.#deferredFrames, ({ message }) => message.outcomes),
@@ -408,6 +497,10 @@ export class RowClientHost {
       return;
     }
     this.#lastSeq = message.seq;
+    if (message.kind === "saved" || message.kind === "bundle") {
+      this.#sourceReply(message);
+      return;
+    }
     const response = message.kind === "first" || message.kind === "refusal"
       ? message
       : undefined;
@@ -561,7 +654,7 @@ export class RowClientHost {
 
   /** Delivers a frame or baseline and applies its host state on success. */
   #deliver(
-    delivery: ServerMessage,
+    delivery: ViewMessage,
     epoch: number,
     done?: () => void | Promise<void>,
     input = encodeMessage(delivery),
@@ -639,6 +732,7 @@ export class RowClientHost {
   }
 
   #recover(gap: ServerMessage, deliveryBytes: number): void {
+    this.#cancelSources("Row session sequence gap");
     if (this.#subscriptions.size === 0) {
       this.#fail(
         new Error("Cannot recover row sequence without a subscription"),
@@ -700,7 +794,7 @@ export class RowClientHost {
     this.#cancelEventRetry = undefined;
   }
 
-  #applyDelivery(message: ServerMessage, epoch: number): void {
+  #applyDelivery(message: ViewMessage, epoch: number): void {
     switch (message.kind) {
       case "first": {
         if (message.identifiers.length) {
@@ -785,6 +879,72 @@ export class RowClientHost {
     }
   }
 
+  /** Resolves routing only. The server decides access to the plan. */
+  #sourceSpace(space?: string): string {
+    if (!this.#connected || this.#closing) {
+      throw new Error("Row session disconnected");
+    }
+    if (space !== undefined) return space;
+    const spaces = new Set(
+      Array.from(this.#subscriptions.values(), (sub) => sub.view.space),
+    );
+    if (spaces.size !== 1) throw new Error("Specify the source space");
+    return spaces.values().next().value!;
+  }
+
+  /** Registers failures against the caller even on a synchronous send. */
+  #sendSource(id: number, bytes: Bytes): void {
+    const pending = this.#sourceRequests.get(id);
+    if (!pending) return;
+    try {
+      if (!this.#options.transport.send(bytes)) {
+        throw new Error("Source request was not sent");
+      }
+    } catch (error) {
+      this.#sourceRequests.delete(id);
+      pending.reject(
+        error instanceof Error
+          ? error
+          : new Error("Source request failed", { cause: error }),
+      );
+    }
+  }
+
+  /** Consumes a session sequence number without consuming a core ordinal. */
+  #sourceReply(message: SourceReply | SavePatternResult): void {
+    const { requestId } = message;
+    const pending = this.#sourceRequests.get(requestId);
+    if (!pending) return;
+    if (pending.kind === "save" && message.kind === "saved") {
+      const result = message.result;
+      pending.cancelRetry?.();
+      if (result.kind === "busy") {
+        const deadline = this.#clock.now() + result.retryAfterMs;
+        pending.cancelRetry = this.#retryAt(deadline, () => {
+          pending.cancelRetry = undefined;
+          this.#sendSource(requestId, pending.bytes);
+        });
+        return;
+      }
+      this.#sourceRequests.delete(requestId);
+      pending.resolve(result);
+    } else if (pending.kind === "source" && message.kind === "bundle") {
+      this.#sourceRequests.delete(requestId);
+      if (pending.planHash === message.result.planHash) {
+        pending.resolve(message.result);
+      } else pending.reject(new Error("Unexpected source plan hash"));
+    }
+  }
+
+  /** Discards unsatisfied requests and any delayed save snapshots. */
+  #cancelSources(reason: string): void {
+    for (const pending of this.#sourceRequests.values()) {
+      if (pending.kind === "save") pending.cancelRetry?.();
+      pending.reject(new Error(reason));
+    }
+    this.#sourceRequests.clear();
+  }
+
   #request(sub: Subscription, kind: Request["kind"]): void {
     const subId = sub.view.subId;
     if (this.#closing || !this.#subscriptions.has(subId)) return;
@@ -850,25 +1010,26 @@ export class RowClientHost {
   ): void {
     sub.retryAt = retryAt;
     sub.cancelRetry?.();
-    const retry = () => {
+    sub.cancelRetry = this.#retryAt(retryAt, () => {
       sub.cancelRetry = undefined;
-      if (
-        sub.request !== request || !this.#connected || this.#closing
-      ) {
-        return;
-      }
-      const remaining = retryAt - this.#clock.now();
-      if (remaining > 0) {
-        sub.cancelRetry = this.#scheduler.delay(retry, remaining);
-      } else {
-        sub.retryAt = undefined;
-        this.#send(request);
-      }
+      if (sub.request !== request || !this.#connected || this.#closing) return;
+      sub.retryAt = undefined;
+      this.#send(request);
+    });
+  }
+
+  /** Honors a server deadline even when the scheduler clamps long delays. */
+  #retryAt(deadline: number, send: () => void): () => void {
+    const retry = () => {
+      const remaining = deadline - this.#clock.now();
+      if (remaining > 0) cancel = this.#scheduler.delay(retry, remaining);
+      else send();
     };
-    sub.cancelRetry = this.#scheduler.delay(
+    let cancel = this.#scheduler.delay(
       retry,
-      Math.max(0, retryAt - this.#clock.now()),
+      Math.max(0, deadline - this.#clock.now()),
     );
+    return () => cancel();
   }
 
   #completeRequest(sub: Subscription): void {

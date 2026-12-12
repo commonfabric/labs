@@ -130,19 +130,119 @@ export interface StreamMessage {
   readonly text: string;
 }
 
+/** Exact module and lock bytes, indexed by relative path (PLAN-91). */
+export interface SourceBundle {
+  readonly entry: string;
+  readonly modules: ReadonlyMap<string, Bytes>;
+  readonly lock?: Bytes;
+}
+
+/** Compiler policy for the bundle's declaration identifiers. */
+export type LockMode = "check" | "init" | "update";
+
+/** A request to compile and install a bundle in one space. */
+export interface SavePattern {
+  readonly kind: "save";
+  readonly requestId: number;
+  readonly space: string;
+  readonly bundle: SourceBundle;
+  readonly lockMode: LockMode;
+  readonly expectedPlanHash?: string;
+}
+
+/** A request for the source of one plan in one space. */
+export interface FetchSource {
+  readonly kind: "source";
+  readonly requestId: number;
+  readonly space: string;
+  readonly planHash: string;
+}
+
+/** Compiler diagnostic with a one-based line and UTF-16 column. */
+export interface SourceDiagnostic {
+  readonly file: string;
+  readonly line: number;
+  readonly column: number;
+  readonly rule: string;
+  readonly severity: "error" | "notice";
+  readonly message: string;
+}
+
+/** The install outcome or the reason compilation did not reach admission. */
+export type SaveResult =
+  | {
+    readonly kind: "accepted";
+    readonly planHash: string;
+    readonly subPlanHashes: readonly string[];
+    readonly lock: Bytes;
+    readonly diagnostics: readonly SourceDiagnostic[];
+  }
+  | {
+    readonly kind: "rejected";
+    readonly diagnostics: readonly SourceDiagnostic[];
+  }
+  | { readonly kind: "busy"; readonly retryAfterMs: number }
+  | {
+    readonly kind: "mismatch";
+    readonly expectedPlanHash: string;
+    readonly planHash: string;
+    readonly compilerVersion: string;
+  }
+  | { readonly kind: "refused" }
+  | { readonly kind: "fault" };
+
+/** A sequenced response to a save. */
+export interface SavePatternResult {
+  readonly kind: "saved";
+  readonly seq: bigint;
+  readonly requestId: number;
+  readonly result: SaveResult;
+}
+
+/** Only a permitted read distinguishes a plan without source (LABEL-96). */
+export type SourceResult =
+  & { readonly planHash: string }
+  & (
+    | (SourceBundle & {
+      readonly kind: "found";
+      readonly bundleHash: string;
+      readonly compilerVersion: string;
+      readonly declaration?: {
+        readonly module: string;
+        readonly export: string;
+      };
+      readonly debug?: Bytes;
+    })
+    | { readonly kind: "no-source" }
+    | { readonly kind: "refused"; readonly reason: "refused" }
+  );
+
+/** A sequenced response to a source request. */
+export interface SourceReply {
+  readonly kind: "bundle";
+  readonly seq: bigint;
+  readonly requestId: number;
+  readonly result: SourceResult;
+}
+
 /** Messages carried from the client to its authenticated server. */
 export type ClientMessage =
   | SubscribeMessage
   | WindowMessage
   | UnsubscribeMessage
-  | EventMessage;
+  | EventMessage
+  | SavePattern
+  | FetchSource;
 
-/** Messages carried from the server to its authenticated client. */
-export type ServerMessage =
+/** Server messages that enter the browser core. */
+export type ViewMessage =
   | FirstMessage
   | FrameMessage
   | RefusalMessage
   | StreamMessage;
+
+/** Messages carried from the server to its authenticated client. */
+export type ServerMessage = ViewMessage | SavePatternResult | SourceReply;
 
 /** The two directions of the compiled-row session protocol. */
 export type RowMessage = ClientMessage | ServerMessage;
