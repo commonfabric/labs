@@ -17,18 +17,20 @@ uses a server as a relying party, where a server records the passkey's public
 key and additional metadata to map a key to a "user", however our usage
 currently remains entirely client-side.
 
-The derived 32-bytes is used as raw private key material for a `RootKey`, from
-which all identities are derived. The `RootKey` is securely stored in IndexedDb
-at a well-known location, and on page load, is retrieved, acting as a
-pseudo-cookie for authentication, so that the user does not need to
-reauthenticate their passkey.
+The derived 32 bytes are used as raw private key material for a `RootKey`, an
+Ed25519 principal. The same assertion evaluates the PRF for a second input,
+whose output, when the authenticator gives it, is the separate ML-DSA-65 seed
+the `RootKey` binds; the Ed25519 seed never derives the ML-DSA-65 key. The
+`RootKey` is securely stored in IndexedDb at a well-known location, and on page
+load, is retrieved, acting as a pseudo-cookie for authentication, so that the
+user does not need to reauthenticate their passkey.
 
-Every key derives from a 32-byte seed. An identity is either an ML-DSA-65
-principal, named by the `did:peer:3` of the ML-DSA-65 key its ML-DSA-65 seed
-derives, or an Ed25519 principal, named by its Ed25519 public key, which may
-bind an ML-DSA-65 key derived from an ML-DSA-65 seed of its own and sign with
-it. Both are specified in
-[`docs/specs/hybrid-identity.md`](../../docs/specs/hybrid-identity.md), along
+Every identity's keys derive from a 32-byte seed (a space's generated key,
+below, does not). An identity is either an ML-DSA-65 principal, named by the
+`did:peer:3` of the ML-DSA-65 key its ML-DSA-65 seed derives, or an Ed25519
+principal, named by its Ed25519 public key, which may bind an ML-DSA-65 key
+derived from an ML-DSA-65 seed of its own and sign with it. Both are specified
+in [`docs/specs/hybrid-identity.md`](../../docs/specs/hybrid-identity.md), along
 with the signature formats, the binding that hands an Ed25519 principal's
 authority to its ML-DSA-65 key, and the test vectors in
 [`test/vectors/`](test/vectors/).
@@ -40,10 +42,10 @@ access to a `PersonaKey` before burning its private key.
 ## Key Derivation
 
 Keys, child identities, and named secrets derive from the seed with HKDF-SHA-256
-under fixed info strings, listed in the specification. No key is derived from a
-signature. `Identity.legacyDerivedDid()` recomputes the identifiers that the old
-derivation (a SHA-256 hash of an Ed25519 signature over a name) gave legacy
-spaces and the replica service's spaces; it makes nothing that signs.
+under fixed info strings, listed in the specification. No signing key is derived
+from a signature. `Identity.legacyDerivedDid()` recomputes the identifiers that
+the old derivation (a SHA-256 hash of an Ed25519 signature over a name) gave
+legacy spaces and the replica service's spaces; it makes nothing that signs.
 
 ## Browser Support
 
@@ -119,7 +121,7 @@ if (rootKey) {
   setRootKey(rootKey);
 }
 
-// If no root ML-DSA-65 key, wait for user to authenticate a PassKey,
+// If no root key set, wait for user to authenticate a PassKey,
 // either by creating a new one, or reauthenticating.
 onRegister(async () => {
   // passkeys can store a "name" and "displayname" for use

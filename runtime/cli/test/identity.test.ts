@@ -106,7 +106,7 @@ describe("identity", () => {
       await Deno.writeTextFile(path, "\u0001\u0002not-a-key");
       const error = await failureOf(loadIdentity(path));
       expect(error.message).toContain(
-        `Identity keyfile ${path} does not hold an Ed25519 PKCS#8 key. ` +
+        `Identity keyfile ${path} does not hold an Ed25519 PKCS#8 key or an ML-DSA-65 seed. ` +
           "Point --identity or CF_IDENTITY at a keyfile written by `",
       );
       expect(error.message).toContain("id from-mnemonic`.");

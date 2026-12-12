@@ -19,8 +19,8 @@
  *   P-256 algorithm name (`Ed25519`, `P-256`, `prime256v1`, `secp256r1`) in
  *   any letter case;
  * - an import, static or dynamic, of `@noble/ed25519`, or of the Ed25519,
- *   NIST-curve, generic Edwards-curve or WebCrypto modules of
- *   `@noble/curves`.
+ *   NIST-curve, generic Edwards-curve, generic Weierstrass-curve or WebCrypto
+ *   modules of `@noble/curves`.
  *
  * It reads the source as written, so an algorithm name that reaches the call
  * through a variable or another module is not followed. The check holds the
@@ -37,7 +37,7 @@
 import { dirname, fromFileUrl } from "@std/path";
 import ts from "typescript";
 
-import { gitLsFiles } from "./repository-files.ts";
+import { gitIn, gitLsFiles } from "./repository-files.ts";
 import { runOnRoot } from "./root-argument.ts";
 
 const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
@@ -64,7 +64,7 @@ const REFUSED_ALGORITHMS = new Set([
 
 /** The module specifiers this check refuses, less any `npm:` prefix. */
 const REFUSED_MODULE =
-  /^@noble\/(?:ed25519(?:@[^/]*)?(?:\/.*)?|curves(?:@[^/]*)?\/(?:ed25519|nist|p256|webcrypto|abstract\/edwards)(?:\.js)?)$/;
+  /^@noble\/(?:ed25519(?:@[^/]*)?(?:\/.*)?|curves(?:@[^/]*)?\/(?:ed25519|nist|p256|webcrypto|abstract\/(?:edwards|weierstrass))(?:\.js)?)$/;
 
 /** Paths the repository's conventions mark as tests. */
 const CONVENTIONAL_TEST =
@@ -166,6 +166,9 @@ function refusedAlgorithm(node: ts.Node): string | undefined {
  * a test by convention or by the `test` attribute, which git applies itself.
  */
 async function productionSources(root: string): Promise<string[]> {
+  // Paths are relative to `root`; the identity package is named from the
+  // repository's top, so a scan of a subdirectory still leaves it out.
+  const prefix = (await gitIn(root)("rev-parse", "--show-prefix")).trim();
   const [listed, deleted] = await Promise.all([
     gitLsFiles(root, [
       "--cached",
@@ -180,7 +183,7 @@ async function productionSources(root: string): Promise<string[]> {
   const gone = new Set(deleted);
   return listed.filter((path) =>
     !gone.has(path) && SOURCE.test(path) &&
-    !path.startsWith(IDENTITY_PACKAGE) &&
+    !`${prefix}${path}`.startsWith(IDENTITY_PACKAGE) &&
     !CONVENTIONAL_TEST.test(path)
   );
 }

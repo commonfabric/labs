@@ -6,10 +6,9 @@
  * - A `PRIVATE KEY` block is an Ed25519 PKCS#8 key, whose 32 private-key
  *   bytes are the seed of an Ed25519 principal.
  * - A `COMMONFABRIC ML-DSA-65 SEED` block is the 32-byte seed of an ML-DSA-65
- *   key: of
- * an ML-DSA-65 principal when it stands alone, and of the ML-DSA-65 key an
- * Ed25519
- *   principal binds when it follows that principal's PKCS#8 block.
+ *   key: of an ML-DSA-65 principal when it stands alone, and of the ML-DSA-65
+ *   key an Ed25519 principal binds when it follows that principal's PKCS#8
+ *   block.
  */
 
 import { decode, encode } from "@commonfabric/text/utf8";
@@ -55,7 +54,8 @@ export function toPEM(label: KeyFileLabel, bytes: Uint8Array): Uint8Array {
  * body with one more than that carries the prefix.
  *
  * @throws If `input` holds no block, a block of another kind or a damaged
- *   one, two blocks of one label, or a body of any other form.
+ *   one, two blocks of one label, an ML-DSA-65 seed block before a PKCS#8
+ *   block, or a body of any other form.
  */
 export function readKeyFile(
   input: Uint8Array,
@@ -65,13 +65,21 @@ export function readKeyFile(
   const text = decode(input);
   const blocks = [...text.matchAll(PEM_BLOCK)];
   // A block this cannot read, a damaged one among them, would otherwise be
-  // skipped, and the file read as a different identity than it holds.
-  if ((text.match(/BEGIN/g) ?? []).length !== blocks.length) {
+  // skipped, and the file read as a different identity than it holds. A
+  // marker is a BEGIN after a dash and nothing but punctuation, damaged or
+  // not; a BEGIN in the text around the blocks is not one.
+  if ((text.match(/-[^A-Za-z0-9\s]*BEGIN/g) ?? []).length !== blocks.length) {
     throw new SyntaxError("The input holds a PEM block that is not a key.");
   }
   const found: { pkcs8?: Uint8Array; mldsa65Seed?: Uint8Array } = {};
   for (const [, label, rawBody] of blocks) {
     const field = label === PKCS8_LABEL ? "pkcs8" : "mldsa65Seed";
+    if (field === "pkcs8" && found.mldsa65Seed !== undefined) {
+      throw new SyntaxError(
+        `The ${MLDSA65_SEED_LABEL} block comes before the ${PKCS8_LABEL} ` +
+          "block it belongs to.",
+      );
+    }
     if (found[field] !== undefined) {
       throw new SyntaxError(`The input holds two ${label} blocks.`);
     }

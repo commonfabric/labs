@@ -83,7 +83,7 @@ export interface IssueIndexChainOptions {
  * Issues an `/index` link from `issuer` to `to` about the member's root and
  * returns the whole chain `to` presents, root first.
  *
- * @throws DelegationError when `to` is not an ed25519 `did:key` or is the
+ * @throws DelegationError when `to` is not a principal's DID or is the
  *   issuer, when the expiry is not after now or is further off than the
  *   index accepts for the signer's link, when `held` is not a chain the
  *   index would accept ending at `issuer`, or when another link would make
