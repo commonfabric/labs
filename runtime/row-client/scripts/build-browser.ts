@@ -1,5 +1,6 @@
 /** Builds a standalone browser directory and a private instance descriptor. */
 
+import { parseArgs } from "@std/cli/parse-args";
 import { dirname, fromFileUrl, resolve } from "@std/path";
 
 import {
@@ -112,12 +113,13 @@ async function writePlans(entry: string, output: string) {
   return { lock: result.lock, plans, compiled: result };
 }
 
-/** Compiles a module and maps its permanent input IDs to state columns. */
+/** Builds both shell modes and returns the command to serve the selected one. */
 export async function build(
   entry: string,
   directory: string,
   listen = "127.0.0.1:8090",
   bootstrapPath?: string | ((compiled: CompiledPattern) => object),
+  cacheAssets = false,
 ) {
   const output = resolve(directory);
   const assets = resolve(output, "public");
@@ -176,6 +178,7 @@ export async function build(
   );
   return [
     resolve(root, "runtime/row-client/demo/serve.ts"),
+    ...(cacheAssets ? ["--cache-assets"] : []),
     "--dev-principals",
     "2",
     config,
@@ -183,21 +186,27 @@ export async function build(
 }
 
 if (import.meta.main) {
-  const [entry, output, flag, descriptor] = Deno.args;
-  if (
-    !entry || Deno.args.length > 4 ||
-    (flag !== undefined && (flag !== "--bootstrap" || !descriptor))
-  ) {
-    throw new Error(
-      "Usage: build-browser.ts ENTRY [OUTPUT [--bootstrap FILE]]",
-    );
+  const usage =
+    "Usage: build-browser.ts ENTRY [OUTPUT] [--bootstrap FILE] [--cache-assets]";
+  const args = parseArgs(Deno.args, {
+    boolean: ["cache-assets"],
+    string: ["_", "bootstrap"],
+    unknown(arg) {
+      if (arg.startsWith("-")) throw new Error(usage);
+      return true;
+    },
+  });
+  const [entry, output] = args._;
+  if (!entry || args._.length > 2 || args.bootstrap === "") {
+    throw new Error(usage);
   }
   console.log(
     (await build(
       entry,
       output ?? await Deno.makeTempDir(),
       undefined,
-      descriptor,
+      args.bootstrap,
+      args["cache-assets"],
     )).join(" "),
   );
 }

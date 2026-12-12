@@ -258,7 +258,7 @@ export async function launch(
   exercise: (sessions: Sessions) => Promise<void>,
 ) {
   const args = parseArgs(Deno.args, {
-    boolean: ["serve", "verify", "extended"],
+    boolean: ["serve", "verify", "extended", "cache-assets"],
     string: ["port", "dev-origin"],
     collect: ["dev-origin"],
     unknown() {
@@ -272,7 +272,7 @@ export async function launch(
     Number(port) > 65535
   ) {
     throw new Error(
-      "Choose `--verify` or `--serve [--port PORT] [--dev-origin ORIGIN]...`.",
+      "Choose `--verify` or `--serve [--port PORT] [--dev-origin ORIGIN]...`. Both accept `--cache-assets`.",
     );
   }
   const dir = await Deno.makeTempDir();
@@ -282,6 +282,7 @@ export async function launch(
       dir,
       "127.0.0.1:" + Number(port),
       (compiled) => bootstrap(compiled, rows),
+      args["cache-assets"],
     );
     const child = new Deno.Command(server, {
       args: [

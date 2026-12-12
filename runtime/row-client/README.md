@@ -9,7 +9,8 @@ serves the output. Keep the database, descriptor and lock outside the public
 subdirectory.
 
 ```sh
-deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/lunch-poll.json
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/topics.json --cache-assets
 deno run -A runtime/row-client/scripts/two-browser.ts
 deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify
 deno run -A runtime/row-client/scripts/home-browser.ts --verify
@@ -20,10 +21,18 @@ The server descriptor lists root executables in `plans` and dependencies in
 numeric relation and field IDs. A supplied `inputs` array replaces the singleton
 bindings derived from the compiler lock.
 
-The development shell selects a signer with `?viewer=0` or `?viewer=1` and
-includes the first delivery, registered components and worker assets in the
-navigation response. The worker verifies the first paint before adopting it.
-Development signers last for one server process.
+The development shell selects a signer with `?viewer=0` or `?viewer=1`.
+Development signers last for one server process. Each navigation gets a fresh,
+private document with the filled view and its first delivery. The worker
+verifies the first paint before adopting it.
+
+By default the document includes the entire browser build in one response. Add
+`--cache-assets` to serve the page module, worker and WebAssembly core at
+immutable URLs based on their contents. Chrome can then reuse all three on
+reload. The remaining transfer depends on the size of the filled view.
+`build-browser.ts` passes the flag to the printed `serve.ts` command. Run that
+command to start the server. You can also add or remove the flag on the command
+without rebuilding.
 
 Both survey launchers compile the source module and start a loopback server. The
 fixture loader resolves signer indices and loads ordered rows and tagged values
@@ -40,9 +49,9 @@ Run each launcher from the repository root in its own terminal. The examples use
 name when running elsewhere.
 
 ```sh
-deno run -A runtime/row-client/scripts/fabrichat-browser.ts --serve --port 8092 \
+deno run -A runtime/row-client/scripts/fabrichat-browser.ts --serve --port 8092 --cache-assets \
   --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8092
-deno run -A runtime/row-client/scripts/home-browser.ts --serve --port 8093 \
+deno run -A runtime/row-client/scripts/home-browser.ts --serve --port 8093 --cache-assets \
   --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8093
 ```
 
@@ -50,7 +59,8 @@ Open `http://127.0.0.1:8092/` for the Garden club conversation or
 `http://127.0.0.1:8093/` for the Home owner's overview, spaces and favorites.
 Append `?viewer=1` for a second participant or the Home visitor. Each launcher
 keeps its seeded database and signers alive until you stop it with Ctrl+C.
-Restarting creates a fresh fixture.
+Restarting creates a fresh fixture. Both launchers also accept `--cache-assets`
+with `--verify`.
 
 Restrict the proxy to trusted tailnet users. Anyone who can reach a demo can
 select either development signer. To enable HTTPS, run these commands in another

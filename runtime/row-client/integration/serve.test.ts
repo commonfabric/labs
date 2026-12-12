@@ -3,6 +3,8 @@
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
+import type { Page } from "playwright-core";
+
 import { sha256 } from "@commonfabric/content-hash";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -43,6 +45,111 @@ async function withShell(
     if (log.includes("Row shell listening on")) child.kill("SIGTERM");
     await Promise.all([child.status, drain]);
   }
+}
+
+/** Runs in both Chrome performance timelines. The worker fetches the core. */
+function httpResources() {
+  return (performance.getEntriesByType(
+    "resource",
+  ) as PerformanceResourceTiming[])
+    .filter((entry) => /^https?:/.test(entry.name))
+    .map(({ name, transferSize }) => ({ name, transferSize }));
+}
+
+/** Counts every HTTP resource through takeover, including cache hits. */
+async function transfers(page: Page) {
+  const workers = page.workers();
+  expect(workers).toHaveLength(1);
+  const resources = [
+    ...await page.evaluate(httpResources),
+    ...await workers[0].evaluate(httpResources),
+  ];
+  const navigation = await page.evaluate(() =>
+    (performance.getEntriesByType(
+      "navigation",
+    )[0] as PerformanceNavigationTiming)
+      .transferSize
+  );
+  expect(navigation).toBeGreaterThan(0);
+  const total = resources.reduce(
+    (sum, entry) => sum + entry.transferSize,
+    navigation,
+  );
+  return { resources, total };
+}
+
+/** Opens the earlier message and toggles its quote in just one session. */
+async function expandConversation(page: Page, other: Page) {
+  expect(await page.locator("article").count()).toBe(30);
+  await page.getByRole("button", { name: "Show earlier messages" }).click();
+  await page.locator("article").nth(30).waitFor();
+  await page.getByRole("button", { name: "Show quote" }).click();
+  const quote = page.locator("blockquote");
+  await quote.getByText("The first seedlings are ready.").waitFor();
+  expect(await other.locator("blockquote").count()).toBe(0);
+  await page.getByRole("button", { name: "Hide quote" }).click();
+  await quote.waitFor({ state: "detached" });
+}
+
+/** Checks the same gestures after each viewer has adopted the filled view. */
+async function visitChat(
+  alice: Page,
+  bob: Page,
+  origin: string,
+  reload: boolean,
+) {
+  const samples = await Promise.all([alice, bob].map(async (page, viewer) => {
+    if (reload) await page.reload();
+    else await page.goto(origin + "/?viewer=" + viewer);
+    await page.locator('body[data-ready="true"]').waitFor();
+    const identity = await page.getByLabel("Development identity").inputValue();
+    const { resources, total } = await transfers(page);
+    const urls = resources.map((entry) => entry.name).sort();
+    const bytes = resources.map((entry) => entry.transferSize);
+    return { identity, urls, bytes, total };
+  }));
+  expect(samples[0].identity).not.toBe(samples[1].identity);
+  await expandConversation(alice, bob);
+  await expandConversation(bob, alice);
+  return samples;
+}
+
+/** Checks the printed launch command and replaces stale assets before serving. */
+async function rebuildFixture(dir: string) {
+  await Deno.mkdir(dir + "/public");
+  for (const file of ["main.js", "worker.js", "commonfabric_core_wasm.wasm"]) {
+    await Deno.writeTextFile(dir + "/public/" + file, "stale");
+  }
+  const result = await runDenoCommandWithTemporaryLock({
+    root: fromFileUrl(root),
+    args: (lock) => [
+      "run",
+      "--frozen",
+      "--lock=" + lock,
+      "-A",
+      "runtime/row-client/scripts/build-browser.ts",
+      "runtime/row-client/integration/fixture.tsx",
+      dir,
+      "--cache-assets",
+    ],
+  });
+  const decoder = new TextDecoder();
+  if (!result.success) throw new Error(decoder.decode(result.stderr));
+  const config = dir + "/server.json";
+  const command = [
+    fromFileUrl(new URL("../demo/serve.ts", import.meta.url)),
+    "--cache-assets",
+    "--dev-principals",
+    "2",
+    config,
+  ];
+  expect(decoder.decode(result.stdout).trimEnd().split("\n").at(-1)).toBe(
+    command.join(" "),
+  );
+  const descriptor = JSON.parse(await Deno.readTextFile(config));
+  descriptor.listen = "127.0.0.1:0";
+  await Deno.writeTextFile(config, JSON.stringify(descriptor));
+  return command;
 }
 
 describe("serve", () => {
@@ -151,6 +258,7 @@ describe("serve", () => {
       await withShell([
         "runtime/row-client/scripts/home-browser.ts",
         "--serve",
+        "--cache-assets",
         "--port",
         "0",
         "--dev-origin",
@@ -192,6 +300,14 @@ describe("serve", () => {
           const response = await navigate(authority);
           expect(response.status).toBe(200);
           const html = await response.text();
+          const assets = html.match(/\/assets\/[a-f0-9]{64}\.(?:js|wasm)/g) ??
+            [];
+          expect(new Set(assets).size).toBe(3);
+          for (const path of assets) {
+            const asset = await request(path, { host: authority });
+            await asset.body?.cancel();
+            expect(asset.status).toBe(200);
+          }
           const live = /"live":"(\/live\/[\da-f-]+)"/.exec(html)![1];
           const cookie = response.headers.get("set-cookie")!.split(";")[0];
           expect(response.headers.get("set-cookie")).toContain("Path=" + live);
@@ -222,18 +338,74 @@ describe("serve", () => {
       });
     });
 
+    const chat = [
+      "runtime/row-client/scripts/fabrichat-browser.ts",
+      "--serve",
+      "--port",
+      "0",
+    ];
+
+    it("serves the complete T-CLIENT-15 conversation without HTTP subresources by default", async () => {
+      await withShell(chat, (local) =>
+        chrome(async (page) => {
+          const response = await page.goto("http://" + local);
+          const main = (await response!.text()).split("</main>")[0];
+          expect(main).toContain("Garden club");
+          expect(main.match(/<article\b/g)).toHaveLength(30);
+          expect(main).toContain("When do we plant?");
+          await page.locator('body[data-ready="true"]').waitFor();
+          expect(await page.locator("article").count()).toBe(30);
+          expect((await transfers(page)).resources).toEqual([]);
+        }));
+    });
+
+    it("reloads two interactive viewers under 60 KB each at a development origin", async () => {
+      // Map the proxy's authority to the ephemeral listener without intercepting
+      // requests. Playwright routing disables Chrome's HTTP cache.
+      const proxy = "http://demo.localhost:8092";
+      await withShell(
+        [...chat, "--dev-origin", proxy, "--cache-assets"],
+        (local) =>
+          chrome(async (alice) => {
+            const bob = await alice.context().browser()!.newPage();
+            const failed = Promise.withResolvers<never>();
+            for (const page of [alice, bob]) {
+              page.on("pageerror", failed.reject);
+            }
+
+            const visit = (reload: boolean) =>
+              Promise.race([
+                visitChat(alice, bob, proxy, reload),
+                failed.promise,
+              ]);
+
+            const cold = await visit(false);
+            const warm = await visit(true);
+            for (const [viewer, first] of cold.entries()) {
+              const next = warm[viewer];
+              console.log({
+                viewer,
+                coldBytes: first.total,
+                reloadBytes: next.total,
+              });
+              expect(new Set(first.urls).size).toBe(3);
+              expect(first.urls.map((url) => url.split(".").pop()).sort())
+                .toEqual(["js", "js", "wasm"]);
+              for (const size of first.bytes) expect(size).toBeGreaterThan(0);
+              expect(next.identity).toBe(first.identity);
+              expect(next.urls).toEqual(first.urls);
+              expect(next.bytes).toEqual([0, 0, 0]);
+              expect(next.total).toBeLessThan(60_000);
+            }
+          }, ["--host-resolver-rules=MAP demo.localhost " + local]),
+      );
+    });
+
     it("reuses the immutable modules and core across fresh navigations", async () => {
-      // deno-lint-ignore cf-imports/no-inline-module-import -- The compiler reads the environment outside the unit runner's grants.
-      const { build } = await import("../scripts/build-browser.ts");
       const dir = await Deno.makeTempDir();
       try {
-        const [entry, ...args] = await build(
-          fromFileUrl(new URL("./fixture.tsx", import.meta.url)),
-          dir,
-          "127.0.0.1:0",
-        );
         await withShell(
-          [entry, "--cache-assets", ...args],
+          await rebuildFixture(dir),
           (local) =>
             chrome(async (page) => {
               const base = "http://" + local;
@@ -281,14 +453,10 @@ describe("serve", () => {
               expect(await next!.headerValue("set-cookie")).not.toBe(
                 await first!.headerValue("set-cookie"),
               );
-              const transfers = () =>
-                (performance.getEntriesByType(
-                  "resource",
-                ) as PerformanceResourceTiming[])
-                  .filter((entry) => entry.name.includes("/assets/"))
-                  .map((entry) => entry.transferSize);
-              expect(await page.evaluate(transfers)).toEqual([0, 0]);
-              expect(await page.workers()[0].evaluate(transfers)).toEqual([0]);
+              const main = await page.evaluate(httpResources);
+              const worker = await page.workers()[0].evaluate(httpResources);
+              expect(main.map((entry) => entry.transferSize)).toEqual([0, 0]);
+              expect(worker.map((entry) => entry.transferSize)).toEqual([0]);
             }),
         );
       } finally {
