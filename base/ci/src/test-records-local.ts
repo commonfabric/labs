@@ -269,8 +269,8 @@ export async function startRunRecording(
     warnOnConsole("no spool root: neither XDG_CACHE_HOME nor HOME is set");
     return { mode: "off" };
   }
-  const checkout = Deno.realPathSync(Deno.cwd());
   try {
+    const checkout = Deno.realPathSync(Deno.cwd());
     const context = await buildLocalContext(repository, checkout, env);
     const spool = await createRunSpool(spoolRoot, context);
     return {
@@ -283,7 +283,7 @@ export async function startRunRecording(
       spoolRoot,
     };
   } catch (error) {
-    warnOnConsole(`cannot create a spool under ${spoolRoot}: ${error}`);
+    warnOnConsole(`cannot record this run under ${spoolRoot}: ${error}`);
     return { mode: "off" };
   }
 }
