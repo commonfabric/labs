@@ -29,27 +29,30 @@ directory and plan files as public.
 
 ## Opening a browser session
 
-Fetch `GET /auth/challenge` for a one-use nonce. Check the `server` in the
-response against the expected Ed25519 DID. Sign the concatenation of the ASCII
-domain `commonfabric-row-session/v1` followed by a NUL byte, the server's
-32-byte Ed25519 public key, and the 32-byte nonce decoded from hex. Offer these
-two subprotocol strings when opening `/ws`.
+Open `/ws` with the `cf-row-v1` subprotocol. The server's first WebSocket
+message is a JSON text frame with `server` and `nonce`. Check `server` against
+the expected Ed25519 DID. Sign the concatenation of the ASCII domain
+`commonfabric-row-session/v1` followed by a NUL byte, the server's 32-byte
+Ed25519 public key, and the 32-byte nonce decoded from hex.
 
-- `cf-row-v1`
-- `cf-auth.<nonce hex>.<signer key token>.<signature hex>`
+Send the following proof in a text frame on that WebSocket. Use the signer's
+`did:key` suffix beginning with `z` as the key token.
 
-Use the signer's `did:key` suffix beginning with `z` as the key token. An
-accepted upgrade selects `cf-row-v1`. The server binds the connection to the
-verified key and assigns its principal to every request. Treat the proof
-subprotocol as a credential in proxy logs. Reconnect with a fresh challenge and
-the last confirmed subscription positions.
+```text
+cf-auth.<nonce hex>.<signer key token>.<signature hex>
+```
+
+Send binary application messages after the proof. The server verifies the proof
+against the challenge it issued on that connection and assigns the verified
+principal to every request. Reconnect with a fresh exchange and the last
+confirmed subscription positions.
 
 For local tabs, pass `--dev-principals COUNT` before the configuration file. The
 server generates that many ephemeral Ed25519 keypairs and requires a loopback
-listen address. Each tab can make a same-origin `POST /auth/dev/{index}`, with
-an index starting at zero, and use the returned `proof` as its second
-subprotocol. Each request produces a fresh, one-use signature through the same
-verifier used for configured identities.
+listen address. After receiving the WebSocket challenge, each tab can send it as
+the JSON body of a same-origin `POST /auth/dev/{index}`, with an index starting
+at zero. Send the returned `proof` over the same WebSocket for signature
+verification.
 
 ## Connecting an execution core
 
@@ -59,19 +62,24 @@ server crate with a `SpaceCore` that installs the configured `PlanAssets` when
 the space opens, evaluates decoded requests, and provides per-session
 deliveries.
 
-Authenticated requests enter a bounded FIFO. The worker assigns ingress IDs and
-resolves retry keys as it builds the admitted batch for the sequencer. Each turn
-takes the queued events up to the wire byte and event caps. A view operation
-forms a boundary so it observes preceding durable turns. The sequencer
-separately bounds its serialized inputs. After a durable commit the worker
-combines each viewer's deltas and the outcomes for their own session into a
-sequenced frame. A slow reader reconnects and resumes from its confirmed
-positions.
+Admission resolves an authenticated event's retry key and assigns fresh ingress
+IDs before enqueueing. A committed retry receives its durable outcome even while
+the queue is full. An in-flight retry can wait for the original commit within
+the queue's bounds.
 
-The default rate is 100 events per principal and instance per second, with up to
-16 held for the next second. When the queue or rate fills, events receive a
-retry interval. A dependent event on the same connection receives `busy` until
-its prerequisite is admitted on retry. On shutdown the worker stops admission,
-drains queued work, and parks the store.
+The execution adapter supplies the sequencer arguments and fuel budget at
+admission. The worker batches events in admission order, using the sequencer
+input sizes and both configured byte bounds, the event cap, and the aggregate
+fuel cap. A view operation forms a boundary so it observes preceding durable
+turns. After a durable commit the worker combines each viewer's deltas and the
+outcomes for their own session into a sequenced frame. A slow reader reconnects
+and resumes from its confirmed positions.
+
+The default rate is 100 events per principal and instance per second. Requests
+above that rate receive `busy` with a retry interval. A dependent event on the
+same connection receives `busy` until its prerequisite is admitted on retry. On
+shutdown the worker stops admission, drains queued work, and parks the store.
+HTTP connections have up to two seconds to finish their responses after shutdown
+begins.
 
 [server host specification]: ../../../docs/specs/compiled-row-runtime/11-server-host.md

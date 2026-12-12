@@ -1,16 +1,16 @@
 //! One-use WebSocket challenges signed by an authorized Ed25519 identity.
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Mutex,
+    collections::HashSet,
     time::{Duration, Instant},
 };
 
 use commonfabric_core_store::events::PrincipalId;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
-/// The WebSocket subprotocol returned to the client after authentication.
+/// The WebSocket subprotocol selected before the authentication exchange.
 pub const PROTOCOL: &str = "cf-row-v1";
 
 const DOMAIN: &[u8] = b"commonfabric-row-session/v1\0";
@@ -35,7 +35,7 @@ impl Challenge {
         Some([DOMAIN, server.as_ref(), nonce.as_ref()].concat())
     }
 
-    /// Creates the proof subprotocol offered alongside [PROTOCOL].
+    /// Creates the signed proof sent in the WebSocket's authentication exchange.
     pub fn proof(&self, identity: &SigningKey, expected_server: &str) -> Option<String> {
         let signature = identity.sign(&self.signing_bytes(expected_server)?);
         Some(format!(
@@ -52,9 +52,8 @@ pub struct Auth {
     server: String,
     allowed: HashSet<PrincipalId>,
     dev: Vec<SigningKey>,
-    pending: Mutex<HashMap<[u8; 32], Instant>>,
+    pending: Semaphore,
     lifetime: Duration,
-    max_challenges: usize,
 }
 
 impl Auth {
@@ -76,9 +75,8 @@ impl Auth {
             server: did(&server),
             allowed,
             dev,
-            pending: Mutex::new(HashMap::new()),
+            pending: Semaphore::new(max_challenges),
             lifetime,
-            max_challenges,
         })
     }
 
@@ -87,57 +85,53 @@ impl Auth {
         !self.dev.is_empty()
     }
 
-    /// Issues a short-lived challenge from the operating system's random source.
-    pub fn challenge(&self) -> Option<Challenge> {
-        let mut pending = self.pending.lock().expect("challenge lock");
-        let now = Instant::now();
-        pending.retain(|_, expires| *expires > now);
-        if pending.len() >= self.max_challenges {
-            return None;
-        }
+    /// Issues a short-lived challenge owned by the upgrading connection.
+    pub(crate) fn challenge(&self) -> Option<PendingChallenge<'_>> {
+        let permit = self.pending.try_acquire().ok()?;
         let mut nonce = [0; 32];
         getrandom::fill(&mut nonce).ok()?;
-        if pending.contains_key(&nonce) {
-            return None;
-        }
-        pending.insert(nonce, now.checked_add(self.lifetime)?);
-        Some(Challenge {
-            server: self.server.clone(),
-            nonce: hex(&nonce),
+        Some(PendingChallenge {
+            message: Challenge {
+                server: self.server.clone(),
+                nonce: hex(&nonce),
+            },
+            expires: Instant::now().checked_add(self.lifetime)?,
+            _permit: permit,
         })
     }
 
-    /// Signs a fresh challenge with a local development identity.
-    pub(crate) fn development_proof(&self, index: usize) -> Option<String> {
-        let key = self.dev.get(index)?;
-        self.challenge()?.proof(key, &self.server)
+    /// Signs the challenge supplied by a same-origin development tab.
+    pub(crate) fn development_proof(&self, index: usize, challenge: &Challenge) -> Option<String> {
+        challenge.proof(self.dev.get(index)?, &self.server)
     }
 
-    /// Verifies and consumes a proof before the WebSocket is upgraded.
-    pub fn authenticate(&self, proof: &str) -> Option<PrincipalId> {
+    /// Verifies and consumes the connection's challenge.
+    pub(crate) fn authenticate(
+        &self,
+        challenge: PendingChallenge<'_>,
+        proof: &str,
+    ) -> Option<PrincipalId> {
         let mut fields = proof.strip_prefix("cf-auth.")?.split('.');
-        let nonce = decode_hex::<32>(fields.next()?)?;
+        if fields.next()? != challenge.message.nonce || Instant::now() >= challenge.expires {
+            return None;
+        }
         let key = parse_key_token(fields.next()?)?;
         let signature = Signature::from_bytes(&decode_hex::<64>(fields.next()?)?);
         let identity = principal(key);
         if fields.next().is_some() || !self.allowed.contains(&identity) {
             return None;
         }
-        let challenge = Challenge {
-            server: self.server.clone(),
-            nonce: hex(&nonce),
-        };
-        let payload = challenge.signing_bytes(&self.server)?;
-        {
-            let pending = self.pending.lock().expect("challenge lock");
-            if *pending.get(&nonce)? <= Instant::now() {
-                return None;
-            }
-        }
+        let payload = challenge.message.signing_bytes(&self.server)?;
         key.verify_strict(&payload, &signature).ok()?;
-        let mut pending = self.pending.lock().expect("challenge lock");
-        (pending.remove(&nonce)? > Instant::now()).then_some(identity)
+        (Instant::now() < challenge.expires).then_some(identity)
     }
+}
+
+/// One pending authentication attempt and its bounded handshake slot.
+pub(crate) struct PendingChallenge<'a> {
+    pub message: Challenge,
+    pub expires: Instant,
+    _permit: tokio::sync::SemaphorePermit<'a>,
 }
 
 /// Returns the canonical Ed25519 did:key for a public key.
@@ -209,5 +203,33 @@ fn digit(byte: u8) -> Option<u8> {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_pending_challenge_requires_its_own_signed_nonce() {
+        let server = SigningKey::from_bytes(&[1; 32]).verifying_key();
+        let identity = SigningKey::from_bytes(&[2; 32]);
+        let auth = Auth::new(
+            server,
+            [identity.verifying_key()],
+            0,
+            Duration::from_secs(30),
+            2,
+        )
+        .unwrap();
+        let expected_server = did(&server);
+        let first = auth.challenge().unwrap();
+        let second = auth.challenge().unwrap();
+        let proof = first.message.proof(&identity, &expected_server).unwrap();
+        assert_eq!(auth.authenticate(second, &proof), None);
+        assert_eq!(
+            auth.authenticate(first, &proof),
+            Some(principal(identity.verifying_key()))
+        );
     }
 }

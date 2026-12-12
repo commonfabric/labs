@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
+    num::NonZeroU64,
     sync::{Arc, mpsc as thread_channel},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -20,8 +21,8 @@ use commonfabric_core_server::{
         WindowMessage,
     },
     queue::{
-        AdmittedRequest, BatchDelivery, CoreRead, FrameDelivery, Limits, Space, SpaceConfig,
-        SpaceCore, SpaceResources, ViewReply,
+        AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery, Limits,
+        Space, SpaceConfig, SpaceCore, SpaceResources, ViewReply,
     },
     session::{ActingSession, SessionId},
 };
@@ -62,7 +63,14 @@ enum Observation {
     },
 }
 
+#[derive(PartialEq)]
+enum GateAt {
+    Batch(u64),
+    Subscribe,
+}
+
 struct Gate {
+    at: GateAt,
     entered: oneshot::Sender<()>,
     release: thread_channel::Receiver<()>,
 }
@@ -75,9 +83,33 @@ struct StoreBackedTestCore {
     gate: Option<Gate>,
 }
 
+impl StoreBackedTestCore {
+    fn wait_at(&mut self, at: GateAt) {
+        if self.gate.as_ref().is_some_and(|gate| gate.at == at) {
+            let gate = self.gate.take().unwrap();
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
+    }
+}
+
 impl SpaceCore for StoreBackedTestCore {
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.plans.install(store)
+    }
+
+    fn event_preparer(&self) -> EventPreparer {
+        let plan_hash = self.plan_hash;
+        Box::new(move |_, event| {
+            Some(EventInput {
+                plan_hash,
+                arguments: vec![LoggedArgument {
+                    value: event.arguments.clone(),
+                    label: 0,
+                }],
+                fuel: NonZeroU64::new(u64::from(event.verb)).unwrap(),
+            })
+        })
     }
 
     fn subscribe(
@@ -86,6 +118,7 @@ impl SpaceCore for StoreBackedTestCore {
         session: ActingSession,
         message: SubscribeMessage,
     ) -> HostResult<ViewReply<FirstMessage>> {
+        self.wait_at(GateAt::Subscribe);
         self.subscriptions
             .entry(session.id)
             .or_default()
@@ -141,38 +174,23 @@ impl SpaceCore for StoreBackedTestCore {
     ) -> HostResult<BatchDelivery> {
         let sequencer = resources.sequencer;
         sequencer.store().take_work();
-        let gate = &mut self.gate;
+        self.wait_at(GateAt::Batch(sequencer.durable().batch + 1));
         let mut handler = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
-            if let Some(gate) = gate.take() {
-                let _ = gate.entered.send(());
-                let _ = gate.release.recv();
-            }
             Ok(EventOverlay::new(EventOutcome::Accepted(
                 event.principal.to_vec(),
             )))
         };
         let options = BatchOptions {
-            coarse_time_ms: events.last().unwrap().admitted_at_ms,
+            coarse_time_ms: events.last().unwrap().admitted_at_ms(),
             ..BatchOptions::default()
         };
         let report = sequencer.submit(
-            events
-                .iter()
-                .map(|event| {
-                    event.queued(
-                        self.plan_hash,
-                        vec![LoggedArgument {
-                            value: event.message.arguments.clone(),
-                            label: 0,
-                        }],
-                    )
-                })
-                .collect(),
+            events.iter().map(AdmittedRequest::queued).collect(),
             &mut handler,
             options,
         )?;
         let work = sequencer.store().take_work();
-        let ingress_work = resources.admission_store.take_work();
+        let ingress_work = resources.admission_work;
         assert_eq!(report.events_processed, events.len());
         let positions = Positions {
             space: report.durable.space_position,
@@ -243,9 +261,18 @@ struct TestServer {
 
 impl TestServer {
     async fn start(limits: Limits, gate: Option<Gate>, lifetime: Duration, dev: usize) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::open(tempfile::tempdir().unwrap(), limits, gate, lifetime, dev).await
+    }
+
+    async fn open(
+        dir: tempfile::TempDir,
+        limits: Limits,
+        gate: Option<Gate>,
+        lifetime: Duration,
+        dev: usize,
+    ) -> Self {
         let public = dir.path().join("public");
-        std::fs::create_dir(&public).unwrap();
+        std::fs::create_dir_all(&public).unwrap();
         std::fs::write(public.join("index.html"), "<main>Row client</main>").unwrap();
         std::fs::write(public.join("core.wasm"), b"\0asm").unwrap();
 
@@ -319,13 +346,25 @@ impl TestServer {
     }
 
     async fn http(&self, method: &str, path: &str, origin: Option<&str>) -> (String, Vec<u8>) {
+        self.http_json(method, path, origin, &[]).await
+    }
+
+    async fn http_json(
+        &self,
+        method: &str,
+        path: &str,
+        origin: Option<&str>,
+        body: &[u8],
+    ) -> (String, Vec<u8>) {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let origin = origin.map_or(String::new(), |origin| format!("Origin: {origin}\r\n"));
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{origin}Connection: close\r\nContent-Length: 0\r\n\r\n",
-            self.address
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{origin}Connection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.address,
+            body.len()
         );
         stream.write_all(request.as_bytes()).await.unwrap();
+        stream.write_all(body).await.unwrap();
         let mut raw = Vec::new();
         timeout(BACKSTOP, stream.read_to_end(&mut raw))
             .await
@@ -341,25 +380,18 @@ impl TestServer {
         )
     }
 
-    async fn challenge(&self) -> Challenge {
-        let (header, body) = self.http("GET", "/auth/challenge", None).await;
-        assert!(header.starts_with("HTTP/1.1 200"), "{header}");
-        serde_json::from_slice(&body).unwrap()
-    }
-
     async fn upgrade(
         &self,
-        proof: Option<&str>,
+        protocol: bool,
         origin: Option<&str>,
     ) -> Result<Socket, tungstenite::Error> {
         let mut request = format!("ws://{}/ws", self.address)
             .into_client_request()
             .unwrap();
-        if let Some(proof) = proof {
-            request.headers_mut().insert(
-                "sec-websocket-protocol",
-                format!("{PROTOCOL}, {proof}").parse().unwrap(),
-            );
+        if protocol {
+            request
+                .headers_mut()
+                .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
         }
         if let Some(origin) = origin {
             request
@@ -372,11 +404,13 @@ impl TestServer {
     }
 
     async fn connect(&self, index: usize) -> Socket {
-        let challenge = self.challenge().await;
+        let mut socket = self.upgrade(true, None).await.unwrap();
+        let challenge = challenge(&mut socket).await;
         let proof = challenge
             .proof(&self.keys[index], &did(&self.server_key.verifying_key()))
             .unwrap();
-        self.upgrade(Some(&proof), None).await.unwrap()
+        send_proof(&mut socket, proof).await;
+        socket
     }
 
     async fn observation(&mut self) -> Observation {
@@ -460,6 +494,11 @@ async fn received_through(socket: &mut Socket) {
 }
 
 async fn subscribe(socket: &mut Socket, sub_id: u32) {
+    send_subscribe(socket, sub_id).await;
+    expect_subscription(socket, sub_id).await;
+}
+
+async fn send_subscribe(socket: &mut Socket, sub_id: u32) {
     send(
         socket,
         ClientMessage::Subscribe(SubscribeMessage {
@@ -479,6 +518,9 @@ async fn subscribe(socket: &mut Socket, sub_id: u32) {
         }),
     )
     .await;
+}
+
+async fn expect_subscription(socket: &mut Socket, sub_id: u32) {
     let ServerMessage::First(first) = receive(socket).await else {
         panic!("expected first delivery")
     };
@@ -504,10 +546,15 @@ fn event(id: u8) -> EventMessage {
 }
 
 fn gate() -> (Gate, oneshot::Receiver<()>, thread_channel::Sender<()>) {
+    gate_at(GateAt::Batch(1))
+}
+
+fn gate_at(at: GateAt) -> (Gate, oneshot::Receiver<()>, thread_channel::Sender<()>) {
     let (entered, entry) = oneshot::channel();
     let (release, blocked) = thread_channel::channel();
     (
         Gate {
+            at,
             entered,
             release: blocked,
         },
@@ -523,35 +570,54 @@ fn check_unauthorized(result: Result<Socket, tungstenite::Error>) {
     assert_eq!(response.status(), 401);
 }
 
-#[tokio::test]
-async fn rejects_missing_bad_tampered_and_replayed_proofs_before_core_requests() {
-    let mut server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 0).await;
-    check_unauthorized(server.upgrade(None, None).await);
-    let challenge = server.challenge().await;
-    let expected = did(&server.server_key.verifying_key());
-    let proof = challenge.proof(&server.keys[0], &expected).unwrap();
-    let mut bad = proof.clone();
-    let last = bad.pop().unwrap();
-    bad.push(if last == '0' { '1' } else { '0' });
-    check_unauthorized(server.upgrade(Some(&bad), None).await);
-    let other = server.challenge().await;
-    let tampered = proof.replacen(&challenge.nonce, &other.nonce, 1);
-    check_unauthorized(server.upgrade(Some(&tampered), None).await);
-    let outsider = SigningKey::from_bytes(&[4; 32]);
-    let wrong_server = Challenge {
-        server: did(&outsider.verifying_key()),
-        nonce: challenge.nonce.clone(),
+async fn challenge(socket: &mut Socket) -> Challenge {
+    let Some(Ok(Message::Text(message))) = timeout(BACKSTOP, socket.next()).await.unwrap() else {
+        panic!("expected authentication challenge");
     };
-    let wrong_binding = wrong_server
-        .proof(&server.keys[0], &wrong_server.server)
+    serde_json::from_str(message.as_str()).unwrap()
+}
+
+async fn send_proof(socket: &mut Socket, proof: String) {
+    socket.send(Message::Text(proof.into())).await.unwrap();
+}
+
+async fn expect_close(socket: &mut Socket) {
+    assert!(matches!(
+        timeout(BACKSTOP, socket.next()).await.unwrap(),
+        Some(Ok(Message::Close(_)))
+    ));
+}
+
+#[tokio::test]
+async fn authenticates_each_connection_before_accepting_application_messages() {
+    let mut server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 0).await;
+    check_unauthorized(server.upgrade(false, None).await);
+    let mut unauthenticated = server.upgrade(true, None).await.unwrap();
+    let first = challenge(&mut unauthenticated).await;
+    send(&mut unauthenticated, ClientMessage::Event(event(1))).await;
+    expect_close(&mut unauthenticated).await;
+
+    let mut invalid_signature = server.upgrade(true, None).await.unwrap();
+    let second = challenge(&mut invalid_signature).await;
+    assert_ne!(first.nonce, second.nonce);
+    let expected = did(&server.server_key.verifying_key());
+    let mut proof = second.proof(&server.keys[0], &expected).unwrap();
+    let last = proof.pop().unwrap();
+    proof.push(if last == '0' { '1' } else { '0' });
+    send_proof(&mut invalid_signature, proof).await;
+    expect_close(&mut invalid_signature).await;
+
+    let mut outsider = server.upgrade(true, None).await.unwrap();
+    let untrusted = SigningKey::from_bytes(&[4; 32]);
+    let proof = challenge(&mut outsider)
+        .await
+        .proof(&untrusted, &expected)
         .unwrap();
-    check_unauthorized(server.upgrade(Some(&wrong_binding), None).await);
-    let untrusted = challenge.proof(&outsider, &expected).unwrap();
-    check_unauthorized(server.upgrade(Some(&untrusted), None).await);
+    send_proof(&mut outsider, proof).await;
+    expect_close(&mut outsider).await;
     assert!(server.observed.try_recv().is_err());
 
-    let mut socket = server.upgrade(Some(&proof), None).await.unwrap();
-    check_unauthorized(server.upgrade(Some(&proof), None).await);
+    let mut socket = server.connect(0).await;
     subscribe(&mut socket, 7).await;
     let Observation::Subscribed(actor, 7) = server.observation().await else {
         panic!("expected subscription")
@@ -561,13 +627,14 @@ async fn rejects_missing_bad_tampered_and_replayed_proofs_before_core_requests()
 }
 
 #[tokio::test]
-async fn rejects_expired_proofs_at_upgrade() {
+async fn closes_an_expired_authentication_exchange() {
     let mut server = TestServer::start(Limits::default(), None, Duration::ZERO, 0).await;
-    let challenge = server.challenge().await;
-    let proof = challenge
-        .proof(&server.keys[0], &did(&server.server_key.verifying_key()))
-        .unwrap();
-    check_unauthorized(server.upgrade(Some(&proof), None).await);
+    let mut socket = server.upgrade(true, None).await.unwrap();
+    match timeout(BACKSTOP, socket.next()).await.unwrap() {
+        Some(Ok(Message::Text(_))) => expect_close(&mut socket).await,
+        Some(Ok(Message::Close(_))) => {}
+        other => panic!("expected the authentication exchange to close, got {other:?}"),
+    }
     assert!(server.observed.try_recv().is_err());
     server.stop().await;
 }
@@ -612,6 +679,30 @@ async fn binds_events_to_the_authenticated_principal_and_redelivers_durable_retr
         Some(other.as_slice())
     );
     assert_eq!(committed.events[0].admitted_at_ms % 1_000, 0);
+}
+
+#[tokio::test]
+async fn an_in_flight_retry_shares_the_original_commit() {
+    let (gate, entered, release) = gate();
+    let mut server =
+        TestServer::start(Limits::default(), Some(gate), Duration::from_secs(30), 0).await;
+    let mut original = server.connect(0).await;
+    let mut resumed = server.connect(0).await;
+    send(&mut original, ClientMessage::Event(event(1))).await;
+    timeout(BACKSTOP, entered).await.unwrap().unwrap();
+    send(&mut resumed, ClientMessage::Event(event(1))).await;
+    received_through(&mut resumed).await;
+    release.send(()).unwrap();
+
+    let first = frame(&mut original).await.outcomes.remove(0);
+    assert!(matches!(first.kind, Outcome::Committed { .. }));
+    assert_eq!(frame(&mut resumed).await.outcomes, [first]);
+    let Observation::Batch { events, .. } = server.observation().await else {
+        panic!("expected the original batch");
+    };
+    assert_eq!(events.len(), 1);
+    assert!(server.observed.try_recv().is_err());
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -671,6 +762,11 @@ async fn commits_one_hundred_queued_events_in_one_transaction_and_sync() {
         panic!("expected batch")
     };
     assert_eq!(events, want);
+    assert_one_commit(work, ingress_work);
+    server.stop().await;
+}
+
+fn assert_one_commit(work: Work, ingress_work: Work) {
     assert_eq!(
         work.transactions + ingress_work.transactions,
         1,
@@ -687,7 +783,78 @@ async fn commits_one_hundred_queued_events_in_one_transaction_and_sync() {
         1,
         "{work:?} {ingress_work:?}"
     );
-    server.stop().await;
+}
+
+#[tokio::test]
+async fn commits_the_first_hundred_events_after_parking_in_one_transaction_and_sync() {
+    let server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 0).await;
+    let mut socket = server.connect(0).await;
+    send(&mut socket, ClientMessage::Event(event(0))).await;
+    assert!(matches!(
+        frame(&mut socket).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let dir = server.stop().await;
+
+    let (gate, entered, release) = gate_at(GateAt::Subscribe);
+    let mut server = TestServer::open(
+        dir,
+        Limits::default(),
+        Some(gate),
+        Duration::from_secs(30),
+        0,
+    )
+    .await;
+    let mut socket = server.connect(0).await;
+    let subscribe_task = tokio::spawn(async move {
+        subscribe(&mut socket, 7).await;
+        socket
+    });
+    timeout(BACKSTOP, entered).await.unwrap().unwrap();
+    let mut writer = server.connect(1).await;
+    for id in 1..=100 {
+        send(&mut writer, ClientMessage::Event(event(id))).await;
+    }
+    received_through(&mut writer).await;
+    release.send(()).unwrap();
+    let _subscriber = subscribe_task.await.unwrap();
+    let outcomes = frame(&mut writer).await.outcomes;
+    assert_eq!(outcomes.len(), 100);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome.kind, Outcome::Committed { .. }))
+    );
+    assert!(matches!(
+        server.observation().await,
+        Observation::Subscribed(_, 7)
+    ));
+    let Observation::Batch {
+        events,
+        work,
+        ingress_work,
+    } = server.observation().await
+    else {
+        panic!("expected the first batch after reopening");
+    };
+    assert_eq!(events.len(), 100);
+    assert_one_commit(work, ingress_work);
+
+    let dir = server.stop().await;
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let (before, after) = store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            Ok((
+                read_batch(snapshot, 0, 1)?.unwrap(),
+                read_batch(snapshot, 0, 2)?.unwrap(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(after.events.len(), 100);
+    assert!(after.events[0].ingress > before.events[0].ingress);
+    assert!(after.header.coarse_time_ms >= before.header.coarse_time_ms);
 }
 
 #[tokio::test]
@@ -799,6 +966,70 @@ async fn reports_busy_for_a_full_queue_and_later_dependents_after_it_drains() {
 }
 
 #[tokio::test]
+async fn redelivers_a_committed_retry_while_the_queue_is_full() {
+    let (gate, entered, release) = gate_at(GateAt::Batch(2));
+    let limits = Limits {
+        max_queued_requests: 1,
+        ..Limits::default()
+    };
+    let mut server = TestServer::start(limits, Some(gate), Duration::from_secs(30), 0).await;
+    let mut socket = server.connect(0).await;
+    let original = event(1);
+    send(&mut socket, ClientMessage::Event(original.clone())).await;
+    let committed = frame(&mut socket).await.outcomes.remove(0);
+    assert!(matches!(committed.kind, Outcome::Committed { .. }));
+    let _ = server.observation().await;
+
+    send(&mut socket, ClientMessage::Event(event(2))).await;
+    timeout(BACKSTOP, entered).await.unwrap().unwrap();
+    send(&mut socket, ClientMessage::Event(event(3))).await;
+    send(&mut socket, ClientMessage::Event(event(4))).await;
+    assert!(matches!(
+        frame(&mut socket).await.outcomes[0].kind,
+        Outcome::Busy { .. }
+    ));
+
+    let mut resumed = server.connect(0).await;
+    send(&mut resumed, ClientMessage::Event(original)).await;
+    assert_eq!(frame(&mut resumed).await.outcomes, [committed]);
+    assert!(server.observed.try_recv().is_err());
+    release.send(()).unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn rate_limited_events_leave_another_principals_event_and_view_runnable() {
+    let (gate, entered, release) = gate();
+    let limits = Limits {
+        events_per_principal_instance_per_second: 1,
+        ..Limits::default()
+    };
+    let server = TestServer::start(limits, Some(gate), Duration::from_secs(30), 0).await;
+    let mut alice = server.connect(0).await;
+    let mut bob = server.connect(1).await;
+    let mut viewer = server.connect(1).await;
+    send(&mut alice, ClientMessage::Event(event(1))).await;
+    timeout(BACKSTOP, entered).await.unwrap().unwrap();
+    // Sending several events covers a burst that straddles a rate-window boundary.
+    for id in 2..=4 {
+        send(&mut alice, ClientMessage::Event(event(id))).await;
+    }
+    let busy = frame(&mut alice).await.outcomes.remove(0);
+    assert!(matches!(busy.kind, Outcome::Busy { .. }));
+    send(&mut bob, ClientMessage::Event(event(5))).await;
+    received_through(&mut bob).await;
+    send_subscribe(&mut viewer, 7).await;
+    received_through(&mut viewer).await;
+    release.send(()).unwrap();
+
+    let outcome = frame(&mut bob).await.outcomes.remove(0);
+    assert_eq!(outcome.client_event_id, [5]);
+    assert!(matches!(outcome.kind, Outcome::Committed { .. }));
+    expect_subscription(&mut viewer, 7).await;
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn serves_configured_assets_plan_bytes_and_installed_hashes() {
     let server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 0).await;
     let (headers, index) = server.http("GET", "/", None).await;
@@ -839,27 +1070,22 @@ async fn serves_configured_assets_plan_bytes_and_installed_hashes() {
 async fn development_tabs_use_distinct_signers_and_the_same_one_use_proof_path() {
     let mut server = TestServer::start(Limits::default(), None, Duration::from_secs(30), 2).await;
     let origin = format!("http://{}", server.address);
-    let (headers, _) = server
-        .http("POST", "/auth/dev/0", Some("http://untrusted.invalid"))
-        .await;
-    assert!(headers.starts_with("HTTP/1.1 403"));
+    check_unauthorized(server.upgrade(true, None).await);
     let mut principals = Vec::new();
     let mut sockets = Vec::new();
     for index in 0..2 {
-        let (headers, body) = server
-            .http("POST", &format!("/auth/dev/{index}"), Some(&origin))
+        let mut socket = server.upgrade(true, Some(&origin)).await.unwrap();
+        let challenge = challenge(&mut socket).await;
+        let body = serde_json::to_vec(&challenge).unwrap();
+        let path = format!("/auth/dev/{index}");
+        let (headers, _) = server
+            .http_json("POST", &path, Some("http://untrusted.invalid"), &body)
             .await;
+        assert!(headers.starts_with("HTTP/1.1 403"));
+        let (headers, body) = server.http_json("POST", &path, Some(&origin), &body).await;
         assert!(headers.starts_with("HTTP/1.1 200"));
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let proof = body["proof"].as_str().unwrap();
-        assert!(
-            proof
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
-        );
-        check_unauthorized(server.upgrade(Some(proof), None).await);
-        let mut socket = server.upgrade(Some(proof), Some(&origin)).await.unwrap();
-        check_unauthorized(server.upgrade(Some(proof), Some(&origin)).await);
+        send_proof(&mut socket, body["proof"].as_str().unwrap().to_owned()).await;
         subscribe(&mut socket, index as u32).await;
         let Observation::Subscribed(acting, _) = server.observation().await else {
             panic!("expected subscription")
@@ -873,18 +1099,42 @@ async fn development_tabs_use_distinct_signers_and_the_same_one_use_proof_path()
 }
 
 #[tokio::test]
-async fn drains_the_accepted_queue_on_shutdown_with_both_batch_caps() {
+async fn drains_the_accepted_queue_with_event_byte_and_fuel_caps() {
     let wire_size = ClientMessage::Event(event(1)).encode().unwrap().len();
-    for (max_batch_events, max_batch_bytes, expected_sizes) in [
-        (2, 1_024, vec![2, 1]),
-        (100, 2 * wire_size - 1, vec![1, 1, 1]),
-    ] {
+    let byte_cap = 256;
+    assert!(2 * wire_size <= byte_cap);
+    let cases = [
+        (
+            Limits {
+                max_batch_events: 2,
+                ..Limits::default()
+            },
+            vec![2, 1],
+        ),
+        (
+            Limits {
+                max_batch_bytes: byte_cap,
+                ..Limits::default()
+            },
+            vec![1, 1, 1],
+        ),
+        (
+            Limits {
+                max_sequencer_bytes: byte_cap,
+                ..Limits::default()
+            },
+            vec![1, 1, 1],
+        ),
+        (
+            Limits {
+                max_batch_fuel: 18,
+                ..Limits::default()
+            },
+            vec![2, 1],
+        ),
+    ];
+    for (limits, expected_sizes) in cases {
         let (gate, entered, release) = gate();
-        let limits = Limits {
-            max_batch_events,
-            max_batch_bytes,
-            ..Limits::default()
-        };
         let server = TestServer::start(limits, Some(gate), Duration::from_secs(30), 0).await;
         let mut socket = server.connect(0).await;
         send(&mut socket, ClientMessage::Event(event(0))).await;
@@ -914,4 +1164,61 @@ async fn drains_the_accepted_queue_on_shutdown_with_both_batch_caps() {
         ));
         timeout(BACKSTOP, stop).await.unwrap().unwrap();
     }
+}
+
+#[tokio::test]
+async fn parks_and_closes_an_unfinished_static_response_on_shutdown() {
+    let (gate, entered, release) = gate();
+    let server = TestServer::start(Limits::default(), Some(gate), Duration::from_secs(30), 0).await;
+    let body_size = 32 * 1024 * 1024;
+    let asset = std::fs::File::create(server.dir.path().join("public/large.bin")).unwrap();
+    asset.set_len(body_size).unwrap();
+    drop(asset);
+
+    let mut slow = TcpStream::connect(server.address).await.unwrap();
+    slow.write_all(
+        format!(
+            "GET /large.bin HTTP/1.1\r\nHost: {}\r\n\r\n",
+            server.address
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut prefix = [0; 12];
+    timeout(BACKSTOP, slow.read_exact(&mut prefix))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&prefix, b"HTTP/1.1 200");
+
+    let mut socket = server.connect(0).await;
+    send(&mut socket, ClientMessage::Event(event(1))).await;
+    timeout(BACKSTOP, entered).await.unwrap().unwrap();
+    let stopped = tokio::spawn(server.stop());
+    release.send(()).unwrap();
+    assert!(matches!(
+        frame(&mut socket).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    expect_close(&mut socket).await;
+    let dir = stopped.await.unwrap();
+
+    let mut remaining = Vec::new();
+    let received = timeout(BACKSTOP, slow.read_to_end(&mut remaining))
+        .await
+        .unwrap();
+    if let Err(error) = received {
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    assert!((remaining.len() as u64) < body_size);
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    assert!(
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| read_batch(snapshot, 0, 1))
+            .unwrap()
+            .is_some()
+    );
 }

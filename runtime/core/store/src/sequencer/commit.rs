@@ -10,7 +10,7 @@ use crate::{
     binding::{Database, Error, Result, Store, Writer},
     log::{
         BatchRecord, EventOutcome, Header, LoggedEvent, PlaneRecord, RemoteBasisEntry, capture,
-        head_batch, meta, read_batch_from, sql_position,
+        head_batch, meta, read_batch_header, sql_position,
     },
     schema::{RelationKey, Schema},
 };
@@ -241,10 +241,10 @@ impl ReplayPlan {
 }
 
 /// Claims an epoch atomically with the head it authorizes (STORE-27, STORE-49).
-pub(super) fn claim_epoch(store: &mut Store) -> Result<(u64, SpacePositions)> {
+pub(super) fn claim_epoch(store: &mut Store) -> Result<(u64, SpacePositions, i64)> {
     store.write(|writer| {
         writer.write_op(|db| {
-            let positions = read_positions(db)?;
+            let (positions, coarse_time_ms) = read_positions(db)?;
             let epoch = meta(db, "writer_epoch")?
                 .checked_add(1)
                 .ok_or(Error::Format("Writer epoch is exhausted"))?;
@@ -257,7 +257,7 @@ pub(super) fn claim_epoch(store: &mut Store) -> Result<(u64, SpacePositions)> {
                 state INTEGER NOT NULL DEFAULT 0
              ) WITHOUT ROWID;",
             )?;
-            Ok((epoch, positions))
+            Ok((epoch, positions, coarse_time_ms))
         })
     })
 }
@@ -291,7 +291,7 @@ pub(super) fn load_schema(db: &Database, relation: RelationKey) -> Result<Schema
     rmp_serde::from_slice(&bytes).map_err(|_| Error::Format("Invalid catalog bytes"))
 }
 
-fn read_positions(db: &Database) -> Result<SpacePositions> {
+fn read_positions(db: &Database) -> Result<(SpacePositions, i64)> {
     let positions = SpacePositions {
         generation: meta(db, "generation")?,
         batch: head_batch(db)?,
@@ -309,10 +309,9 @@ fn read_positions(db: &Database) -> Result<SpacePositions> {
             "Space partition position belongs in metadata",
         ));
     }
-    if positions.batch > 0 {
-        let header = read_batch_from(db, positions.batch)?
-            .ok_or(Error::Format("Missing head batch record"))?
-            .header;
+    let coarse_time_ms = if positions.batch > 0 {
+        let header = read_batch_header(db, positions.batch)?
+            .ok_or(Error::Format("Missing head batch record"))?;
         // A restore may raise the generation before it writes another batch.
         if header.generation > positions.generation
             || header.space_position != positions.space_position
@@ -331,8 +330,11 @@ fn read_positions(db: &Database) -> Result<SpacePositions> {
                 "Head batch record disagrees with durable positions",
             ));
         }
-    }
-    Ok(positions)
+        header.coarse_time_ms
+    } else {
+        0
+    };
+    Ok((positions, coarse_time_ms))
 }
 
 fn set_meta(db: &Database, key: &str, value: u64) -> Result<()> {

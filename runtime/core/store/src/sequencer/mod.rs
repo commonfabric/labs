@@ -293,19 +293,21 @@ pub struct Sequencer<'a> {
     epoch: u64,
     sequenced: SpacePositions,
     durable: SpacePositions,
+    coarse_time_ms: i64,
     needs_reopen: bool,
 }
 
 impl<'a> Sequencer<'a> {
     /// Claims a writer epoch and loads the last durable positions.
     pub fn open(store: &'a mut Store, limits: BatchLimits) -> Result<Self> {
-        let (epoch, durable) = claim_epoch(store)?;
+        let (epoch, durable, coarse_time_ms) = claim_epoch(store)?;
         Ok(Self {
             store,
             limits,
             epoch,
             sequenced: durable.clone(),
             durable,
+            coarse_time_ms,
             needs_reopen: false,
         })
     }
@@ -318,6 +320,11 @@ impl<'a> Sequencer<'a> {
     /// Returns the last position visible to readers and acknowledgments.
     pub fn durable(&self) -> &SpacePositions {
         &self.durable
+    }
+
+    /// Returns the coarse time of the last durable batch, or zero at genesis.
+    pub fn coarse_time_ms(&self) -> i64 {
+        self.coarse_time_ms
     }
 
     /// Returns the sequenced position, including rollback to durable on failure.
@@ -449,6 +456,7 @@ impl<'a> Sequencer<'a> {
         match outcome {
             Ok(report) => {
                 self.durable = self.sequenced.clone();
+                self.coarse_time_ms = options.coarse_time_ms;
                 Ok(report)
             }
             Err(error) => {

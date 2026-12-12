@@ -1436,7 +1436,14 @@ fn reopening_recovers_generation_and_positions_even_for_partitions_untouched_at_
     };
     for n in 1..=2 {
         sequencer
-            .submit(vec![event(n)], &mut handler, BatchOptions::default())
+            .submit(
+                vec![event(n)],
+                &mut handler,
+                BatchOptions {
+                    coarse_time_ms: n as i64 * 1_000,
+                    ..BatchOptions::default()
+                },
+            )
             .unwrap();
     }
     let expected = SpacePositions {
@@ -1456,6 +1463,7 @@ fn reopening_recovers_generation_and_positions_even_for_partitions_untouched_at_
     );
     assert_eq!(sequencer.durable(), &expected);
     assert_eq!(sequencer.sequenced(), &expected);
+    assert_eq!(sequencer.coarse_time_ms(), 2_000);
     let report = sequencer
         .submit(vec![event(3)], &mut handler, BatchOptions::default())
         .unwrap();

@@ -13,14 +13,14 @@ mod native {
         HostResult,
         auth::{Auth, parse_did, random_key},
         http::{HttpConfig, PlanAssets, serve},
-        protocol::{EventMessage, FirstMessage, Refusal, SubscribeMessage, WindowMessage},
+        protocol::{FirstMessage, Refusal, SubscribeMessage, WindowMessage},
         queue::{
-            AdmittedRequest, BatchDelivery, CoreRead, FrameDelivery, Limits, Space, SpaceConfig,
-            SpaceCore, SpaceResources, ViewReply,
+            AdmittedRequest, BatchDelivery, CoreRead, EventPreparer, FrameDelivery, Limits, Space,
+            SpaceConfig, SpaceCore, SpaceResources, ViewReply,
         },
         session::ActingSession,
     };
-    use commonfabric_core_store::{binding::Store, events::EventTarget};
+    use commonfabric_core_store::binding::Store;
     use serde::Deserialize;
     use tokio::{net::TcpListener, signal};
 
@@ -56,8 +56,8 @@ mod native {
             self.0.install(store)
         }
 
-        fn target(&mut self, _event: &EventMessage) -> Option<EventTarget> {
-            None
+        fn event_preparer(&self) -> EventPreparer {
+            Box::new(|_, _| None)
         }
 
         fn subscribe(

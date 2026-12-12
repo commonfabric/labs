@@ -26,7 +26,7 @@ pub(crate) struct Session {
     pub acting: ActingSession,
     pub finished: CancellationToken,
     pub closed: CancellationToken,
-    pub busy: Mutex<HashSet<Identifier>>,
+    busy: Mutex<HashSet<Identifier>>,
     output: Mutex<Output>,
     _slot: OwnedSemaphorePermit,
 }
@@ -63,6 +63,25 @@ impl Session {
             _slot: slot,
         });
         (session, receiver)
+    }
+
+    pub fn depends_on_busy(&self, dependencies: &[Identifier]) -> bool {
+        let busy = self.busy.lock().expect("busy event lock");
+        dependencies.iter().any(|id| busy.contains(id))
+    }
+
+    pub fn clear_busy(&self, id: &[u8]) {
+        self.busy.lock().expect("busy event lock").remove(id);
+    }
+
+    /// Records a busy outcome and reports when the session must reconnect.
+    pub fn mark_busy(&self, id: &[u8], limit: usize) -> bool {
+        let mut busy = self.busy.lock().expect("busy event lock");
+        if busy.len() >= limit {
+            return !busy.contains(id);
+        }
+        busy.insert(id.to_vec());
+        false
     }
 
     pub fn send(&self, mut message: ServerMessage) {

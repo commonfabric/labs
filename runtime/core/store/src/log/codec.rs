@@ -9,7 +9,7 @@ use serde::{
 
 use crate::{LabelClassId, binding::ReferenceLabels, schema::Index};
 
-use super::{BatchRecord, EventOutcome, PriorFieldValue, PriorRowState, Value};
+use super::{BatchRecord, EventOutcome, Header, PriorFieldValue, PriorRowState, Value};
 
 const BATCH_PREFIX: &[u8] = b"CFBL\x01";
 const OUTCOME_PREFIX: &[u8] = b"CFEO\x01";
@@ -48,6 +48,20 @@ impl BatchRecord {
         let record: Self = decode(BATCH_PREFIX, bytes)?;
         record.validate(bytes)?;
         Ok(record)
+    }
+
+    /// Reads the leading header without traversing the batch's payloads.
+    pub(super) fn decode_header(bytes: &[u8]) -> Result<Header, CodecError> {
+        let body = record_body(BATCH_PREFIX, bytes)?;
+        let mut cursor = Cursor::new(body);
+        if rmp::decode::read_array_len(&mut cursor).ok() != Some(5) {
+            return Err(invalid(BATCH_PREFIX.len(), "invalid batch record array"));
+        }
+        let offset = BATCH_PREFIX.len() + cursor.position() as usize;
+        let mut reader = rmp_serde::Deserializer::new(cursor);
+        reader.set_max_depth(128);
+        Header::deserialize(&mut reader)
+            .map_err(|error| invalid(offset, format!("batch header decoding failed: {error}")))
     }
 
     fn validate(&self, bytes: &[u8]) -> Result<(), CodecError> {
@@ -170,7 +184,7 @@ fn encode(prefix: &[u8], value: &impl Serialize) -> Result<Vec<u8>, CodecError> 
     Ok(frame)
 }
 
-fn decode<T: DeserializeOwned + Serialize>(prefix: &[u8], bytes: &[u8]) -> Result<T, CodecError> {
+fn record_body<'a>(prefix: &[u8], bytes: &'a [u8]) -> Result<&'a [u8], CodecError> {
     for (offset, expected) in prefix.iter().enumerate() {
         match bytes.get(offset) {
             None => return Err(invalid(offset, "truncated record prefix")),
@@ -181,7 +195,11 @@ fn decode<T: DeserializeOwned + Serialize>(prefix: &[u8], bytes: &[u8]) -> Resul
             Some(_) => return Err(invalid(offset, "invalid record magic")),
         }
     }
-    let body = &bytes[prefix.len()..];
+    Ok(&bytes[prefix.len()..])
+}
+
+fn decode<T: DeserializeOwned + Serialize>(prefix: &[u8], bytes: &[u8]) -> Result<T, CodecError> {
+    let body = record_body(prefix, bytes)?;
     let mut reader = rmp_serde::Deserializer::new(Cursor::new(body));
     reader.set_max_depth(128);
     let value = T::deserialize(&mut reader).map_err(|error| {

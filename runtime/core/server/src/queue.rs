@@ -1,5 +1,6 @@
 //! Bounded admission and durable sequencing on one worker per space.
 
+mod admission;
 mod worker;
 
 use std::{
@@ -7,44 +8,59 @@ use std::{
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, mpsc as thread_channel},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use commonfabric_core_store::events::PrincipalId;
+use commonfabric_core_store::{
+    binding::Work,
+    events::{Admission, IngressId, PrincipalId},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::{
     HostResult,
     protocol::{
-        ClientMessage, EventOutcome, FrameMessage, Identifier, MAX_FRAME_BYTES, Outcome, Refusal,
-        RefusalMessage, ServerMessage,
+        ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, Outcome, Refusal, RefusalMessage,
+        ServerMessage,
     },
     session::{ActingSession, Outbound, Session, SessionId},
 };
 
-pub use worker::{
-    AdmittedRequest, BatchDelivery, CoreRead, FrameDelivery, SpaceCore, SpaceResources, ViewReply,
-};
+use admission::{AdmissionState, event_target, send_outcome};
+pub use admission::{AdmittedRequest, EventInput, EventPreparer};
+pub use worker::{BatchDelivery, CoreRead, FrameDelivery, SpaceCore, SpaceResources, ViewReply};
 
 /// Limits for the queue, network sessions, and each sequencing turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub max_batch_events: usize,
+    /// Host byte cap using the sequencer's input encoding.
     pub max_batch_bytes: usize,
+
     pub max_sequencer_bytes: usize,
+    /// Sum of the execution fuel budgets in one batch.
+    pub max_batch_fuel: u64,
+
     pub max_queued_requests: usize,
+    /// Combined wire and prepared input bytes held by the queue.
     pub max_queue_bytes: usize,
+
     pub max_sessions: usize,
     pub max_subscriptions_per_session: usize,
     pub max_outbound_messages: usize,
     pub max_outbound_bytes: usize,
     pub events_per_principal_instance_per_second: usize,
-    pub max_rate_held_per_principal_instance: usize,
     pub max_rate_buckets: usize,
     pub max_busy_ids_per_session: usize,
     pub retry_after_ms: u32,
+}
+
+impl Limits {
+    fn batch_bytes(&self) -> usize {
+        self.max_batch_bytes.min(self.max_sequencer_bytes)
+    }
 }
 
 impl Default for Limits {
@@ -53,6 +69,7 @@ impl Default for Limits {
             max_batch_events: 100,
             max_batch_bytes: MAX_FRAME_BYTES,
             max_sequencer_bytes: MAX_FRAME_BYTES,
+            max_batch_fuel: 100_000_000,
             max_queued_requests: 1_024,
             max_queue_bytes: 4 * MAX_FRAME_BYTES,
             max_sessions: 64,
@@ -60,7 +77,6 @@ impl Default for Limits {
             max_outbound_messages: 256,
             max_outbound_bytes: 2 * MAX_FRAME_BYTES,
             events_per_principal_instance_per_second: 100,
-            max_rate_held_per_principal_instance: 16,
             max_rate_buckets: 4_096,
             max_busy_ids_per_session: 1_024,
             retry_after_ms: 100,
@@ -152,6 +168,7 @@ impl SpaceConfig {
                 l.retry_after_ms as usize,
             ]
             .contains(&0)
+            || l.max_batch_fuel == 0
             || l.max_batch_events > 65_536
             || [
                 l.max_sessions,
@@ -178,32 +195,34 @@ pub(crate) struct Queue {
 
 #[derive(Default)]
 struct State {
-    pending: VecDeque<Request>,
+    admission: Option<AdmissionState>,
+    pending: VecDeque<Pending>,
+    waiters: HashMap<IngressId, Vec<Request<Identifier>>>,
+    waiter_count: usize,
     queued_bytes: usize,
     sessions: HashMap<SessionId, Arc<Session>>,
     closed: Vec<Arc<Session>>,
     next_session: u64,
     stopping: bool,
     done: bool,
-    rates: HashMap<(PrincipalId, Identifier), Rate>,
+    rates: HashMap<(PrincipalId, [u8; 32]), usize>,
     rate_second: u64,
 }
 
-#[derive(Default)]
-struct Rate {
-    current: usize,
-    next: usize,
+struct Request<T> {
+    session: Arc<Session>,
+    message: T,
+    size: usize,
 }
 
-struct Request {
-    session: Arc<Session>,
-    message: ClientMessage,
-    size: usize,
-    eligible: Instant,
+enum Pending {
+    Event(Request<Box<AdmittedRequest>>),
+    View(Request<ClientMessage>),
 }
 
 enum Turn {
-    Requests(Vec<Request>),
+    Events(Vec<(Arc<Session>, AdmittedRequest)>, Work),
+    View(Request<ClientMessage>),
     Closed(Vec<Arc<Session>>),
     Stop,
 }
@@ -218,7 +237,9 @@ impl Drop for CloseOnExit<'_> {
             session.finished.cancel();
         }
         state.sessions.clear();
+        state.admission.take();
         state.pending.clear();
+        state.waiters.clear();
         state.closed.clear();
     }
 }
@@ -259,69 +280,42 @@ impl Queue {
         !state.stopping && !state.done
     }
 
-    pub fn request(&self, session: &Arc<Session>, message: ClientMessage, size: usize) {
+    pub fn request(
+        &self,
+        session: Arc<Session>,
+        message: ClientMessage,
+        size: usize,
+    ) -> HostResult<()> {
         let mut state = self.state.lock().expect("queue lock");
         if state.done
             || state.stopping
             || session.closed.is_cancelled()
             || session.finished.is_cancelled()
         {
-            return;
+            return Ok(());
         }
-        let full = state.pending.len() >= self.limits.max_queued_requests
-            || size > self.limits.max_queue_bytes - state.queued_bytes;
-        let now = Instant::now();
-        let mut eligible = now;
-        if let ClientMessage::Event(event) = &message {
-            let mut busy = session.busy.lock().expect("busy event lock");
-            let refused_request = size > self.limits.max_batch_bytes || event.space != self.id;
-            let blocked = event.dependencies.iter().any(|id| busy.contains(id));
-            let ready = (!full && !refused_request && !blocked)
-                .then(|| {
-                    self.reserve_rate(&mut state, session.acting.principal, &event.instance, now)
-                })
-                .flatten();
-            let Some(ready) = ready else {
-                let mut reconnect = false;
-                let kind = if refused_request {
-                    refused()
-                } else {
-                    if busy.len() >= self.limits.max_busy_ids_per_session {
-                        reconnect = !busy.contains(&event.client_event_id);
-                    } else {
-                        busy.insert(event.client_event_id.clone());
-                    }
-                    Outcome::Busy {
-                        retry_after_ms: if blocked || full {
-                            self.limits.retry_after_ms
-                        } else {
-                            self.limits.retry_after_ms.max(1_000)
-                        },
-                    }
-                };
-                drop(state);
-                session.send(ServerMessage::Frame(FrameMessage {
-                    outcomes: vec![EventOutcome {
-                        client_event_id: event.client_event_id.clone(),
-                        kind,
-                    }],
-                    ..FrameMessage::default()
-                }));
+        if let ClientMessage::Event(event) = message {
+            let id = event.client_event_id.clone();
+            let outcome = self.event(&mut state, &session, event, size)?;
+            drop(state);
+            if let Some(outcome) = outcome {
+                let reconnect = matches!(outcome, Outcome::Busy { .. })
+                    && session.mark_busy(&id, self.limits.max_busy_ids_per_session);
+                send_outcome(&session, id, outcome);
                 if reconnect {
                     session.finished.cancel();
                 }
-                return;
-            };
-            busy.remove(&event.client_event_id);
-            eligible = ready;
-        } else if full {
+            }
+            return Ok(());
+        }
+        if self.full(&state, size) {
             drop(state);
             let (sub_id, request_id) = match message {
                 ClientMessage::Subscribe(m) => (m.sub_id, m.request_id),
                 ClientMessage::Window(m) => (m.sub_id, m.request_id),
                 ClientMessage::Unsubscribe(_) => {
                     session.closed.cancel();
-                    return;
+                    return Ok(());
                 }
                 ClientMessage::Event(_) => unreachable!(),
             };
@@ -333,54 +327,146 @@ impl Queue {
                     retry_after_ms: self.limits.retry_after_ms,
                 },
             }));
-            return;
+            return Ok(());
         }
         state.queued_bytes += size;
-        state.pending.push_back(Request {
-            session: session.clone(),
+        state.pending.push_back(Pending::View(Request {
+            session,
             message,
             size,
-            eligible,
-        });
+        }));
         self.wake.notify_one();
+        Ok(())
+    }
+
+    fn event(
+        &self,
+        state: &mut State,
+        session: &Arc<Session>,
+        event: EventMessage,
+        wire_size: usize,
+    ) -> HostResult<Option<Outcome>> {
+        let Some(target) = event_target(&event).filter(|_| event.space == self.id) else {
+            return Ok(Some(refused()));
+        };
+        let admission = state.admission.as_mut().expect("active admission");
+        let (decision, admitted_at_ms) = admission.admit(session.acting, &event, target)?;
+        match decision {
+            Admission::Redelivery { outcome, .. } => {
+                session.clear_busy(&event.client_event_id);
+                Ok(Some((admission.redeliver)(
+                    session.acting,
+                    &event,
+                    &outcome,
+                )?))
+            }
+            Admission::InFlight { ingress } => {
+                if self.full(state, wire_size) {
+                    return Ok(Some(Outcome::Busy {
+                        retry_after_ms: self.limits.retry_after_ms,
+                    }));
+                }
+                session.clear_busy(&event.client_event_id);
+                state.waiters.entry(ingress).or_default().push(Request {
+                    session: session.clone(),
+                    message: event.client_event_id,
+                    size: wire_size,
+                });
+                state.waiter_count += 1;
+                state.queued_bytes += wire_size;
+                Ok(None)
+            }
+            Admission::Refused(_) => Ok(Some(refused())),
+            Admission::New(entry) => {
+                let Some(input) = (admission.prepare)(session.acting, &event) else {
+                    admission.events.release(&entry);
+                    return Ok(Some(refused()));
+                };
+                let request =
+                    AdmittedRequest::new(session.acting, event, entry, admitted_at_ms, input)?;
+                let size = wire_size.saturating_add(request.byte_len());
+                if let Some(outcome) = self.admission_refusal(state, session, &request, size) {
+                    state
+                        .admission
+                        .as_mut()
+                        .expect("active admission")
+                        .events
+                        .release(&request.entry);
+                    return Ok(Some(outcome));
+                }
+                state
+                    .admission
+                    .as_mut()
+                    .expect("active admission")
+                    .last_time = admitted_at_ms;
+                session.clear_busy(&request.message.client_event_id);
+                state.queued_bytes += size;
+                state.pending.push_back(Pending::Event(Request {
+                    session: session.clone(),
+                    message: Box::new(request),
+                    size,
+                }));
+                self.wake.notify_one();
+                Ok(None)
+            }
+        }
+    }
+
+    fn admission_refusal(
+        &self,
+        state: &mut State,
+        session: &Session,
+        request: &AdmittedRequest,
+        size: usize,
+    ) -> Option<Outcome> {
+        if request.byte_len() > self.limits.batch_bytes()
+            || request.fuel() > self.limits.max_batch_fuel
+        {
+            return Some(refused());
+        }
+        let retry_after_ms =
+            if session.depends_on_busy(&request.message.dependencies) || self.full(state, size) {
+                self.limits.retry_after_ms
+            } else if !self.reserve_rate(
+                state,
+                session.acting.principal,
+                request.target.instance,
+                Instant::now(),
+            ) {
+                self.limits.retry_after_ms.max(1_000)
+            } else {
+                return None;
+            };
+        Some(Outcome::Busy { retry_after_ms })
+    }
+
+    fn full(&self, state: &State, size: usize) -> bool {
+        state.pending.len() + state.waiter_count >= self.limits.max_queued_requests
+            || size > self.limits.max_queue_bytes - state.queued_bytes
     }
 
     fn reserve_rate(
         &self,
         state: &mut State,
         principal: PrincipalId,
-        instance: &[u8],
+        instance: [u8; 32],
         now: Instant,
-    ) -> Option<Instant> {
+    ) -> bool {
         let second = now.duration_since(self.origin).as_secs();
         if state.rate_second != second {
-            let consecutive = second - state.rate_second == 1;
-            state.rates.retain(|_, rate| {
-                rate.current = if consecutive { rate.next } else { 0 };
-                rate.next = 0;
-                rate.current > 0
-            });
+            state.rates.clear();
             state.rate_second = second;
         }
-        let key = (principal, instance.to_vec());
+        let key = (principal, instance);
         if state.rates.len() == self.limits.max_rate_buckets && !state.rates.contains_key(&key) {
-            return None;
+            return false;
         }
-        let rate = state.rates.entry(key).or_default();
-        if rate.current < self.limits.events_per_principal_instance_per_second {
-            rate.current += 1;
-            Some(now)
-        } else if rate.next
-            < self
-                .limits
-                .max_rate_held_per_principal_instance
-                .min(self.limits.events_per_principal_instance_per_second)
-        {
-            rate.next += 1;
-            Some(self.origin + Duration::from_secs(second + 1))
-        } else {
-            None
+        let count = state.rates.entry(key).or_default();
+        if *count >= self.limits.events_per_principal_instance_per_second {
+            return false;
         }
+        *count += 1;
+        true
     }
 
     fn next(&self) -> Turn {
@@ -389,38 +475,68 @@ impl Queue {
             if !state.closed.is_empty() {
                 return Turn::Closed(std::mem::take(&mut state.closed));
             }
-            let Some(front) = state.pending.front() else {
-                if state.stopping {
-                    return Turn::Stop;
+            match state.pending.front() {
+                Some(Pending::Event(_)) => return self.next_batch(&mut state),
+                Some(Pending::View(_)) => {
+                    let Some(Pending::View(request)) = state.pending.pop_front() else {
+                        unreachable!()
+                    };
+                    state.queued_bytes -= request.size;
+                    return Turn::View(request);
                 }
-                state = self.wake.wait(state).expect("queue lock");
-                continue;
-            };
-            let now = Instant::now();
-            if front.eligible > now {
-                let wait = front.eligible - now;
-                (state, _) = self.wake.wait_timeout(state, wait).expect("queue lock");
-                continue;
+                None if state.stopping => return Turn::Stop,
+                None => state = self.wake.wait(state).expect("queue lock"),
             }
-            let mut bytes = 0;
-            let count = if matches!(front.message, ClientMessage::Event(_)) {
-                state
-                    .pending
-                    .iter()
-                    .take(self.limits.max_batch_events)
-                    .take_while(|request| {
-                        bytes += request.size;
-                        request.eligible <= now
-                            && bytes <= self.limits.max_batch_bytes
-                            && matches!(request.message, ClientMessage::Event(_))
-                    })
-                    .count()
-            } else {
-                1
+        }
+    }
+
+    fn next_batch(&self, state: &mut State) -> Turn {
+        let mut bytes_left = self.limits.batch_bytes();
+        let mut fuel_left = self.limits.max_batch_fuel;
+        let mut requests = Vec::new();
+        while let Some(Pending::Event(request)) = state.pending.front() {
+            let bytes = request.message.byte_len();
+            let fuel = request.message.fuel();
+            if requests.len() == self.limits.max_batch_events
+                || bytes > bytes_left
+                || fuel > fuel_left
+            {
+                break;
+            }
+            bytes_left -= bytes;
+            fuel_left -= fuel;
+            let Some(Pending::Event(request)) = state.pending.pop_front() else {
+                unreachable!()
             };
-            let requests: Vec<_> = state.pending.drain(..count).collect();
-            state.queued_bytes -= requests.iter().map(|request| request.size).sum::<usize>();
-            return Turn::Requests(requests);
+            state.queued_bytes -= request.size;
+            requests.push((request.session, *request.message));
+        }
+        let work = state
+            .admission
+            .as_ref()
+            .expect("active admission")
+            .events
+            .store()
+            .take_work();
+        Turn::Events(requests, work)
+    }
+
+    fn complete(&self, event: &AdmittedRequest, outcome: &Outcome) {
+        let mut state = self.state.lock().expect("queue lock");
+        state
+            .admission
+            .as_mut()
+            .expect("active admission")
+            .events
+            .release(&event.entry);
+        let Some(waiters) = state.waiters.remove(&event.entry.ingress()) else {
+            return;
+        };
+        state.waiter_count -= waiters.len();
+        state.queued_bytes -= waiters.iter().map(|request| request.size).sum::<usize>();
+        drop(state);
+        for request in waiters {
+            send_outcome(&request.session, request.message, outcome.clone());
         }
     }
 
@@ -433,54 +549,5 @@ impl Queue {
 fn refused() -> Outcome {
     Outcome::Refused {
         reason: "Refused".encode_utf16().collect(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reserves_rate_capacity_per_principal_and_instance_and_bounds_held_work() {
-        let origin = Instant::now();
-        let queue = Queue {
-            id: vec![1],
-            limits: Limits {
-                events_per_principal_instance_per_second: 2,
-                max_rate_held_per_principal_instance: 1,
-                ..Limits::default()
-            },
-            slots: Arc::new(Semaphore::new(1)),
-            origin,
-            state: Mutex::default(),
-            wake: Condvar::new(),
-        };
-        let mut state = State::default();
-        let a = PrincipalId([1; 32]);
-        let b = PrincipalId([2; 32]);
-        let next = origin + Duration::from_secs(1);
-        assert_eq!(
-            queue.reserve_rate(&mut state, a, &[1], origin),
-            Some(origin)
-        );
-        assert_eq!(
-            queue.reserve_rate(&mut state, a, &[1], origin),
-            Some(origin)
-        );
-        assert_eq!(queue.reserve_rate(&mut state, a, &[1], origin), Some(next));
-        assert_eq!(queue.reserve_rate(&mut state, a, &[1], origin), None);
-        assert_eq!(
-            queue.reserve_rate(&mut state, b, &[1], origin),
-            Some(origin)
-        );
-        assert_eq!(
-            queue.reserve_rate(&mut state, a, &[2], origin),
-            Some(origin)
-        );
-        assert_eq!(queue.reserve_rate(&mut state, a, &[1], next), Some(next));
-        assert_eq!(
-            queue.reserve_rate(&mut state, a, &[1], next),
-            Some(next + Duration::from_secs(1))
-        );
     }
 }

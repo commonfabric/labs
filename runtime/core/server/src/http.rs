@@ -1,12 +1,12 @@
 //! HTTP asset delivery and the authenticated binary session endpoint.
 
 use std::{
-    collections::BTreeMap, fs, future::Future, net::SocketAddr, path::PathBuf, sync::Arc,
+    collections::BTreeMap, fs, future::Future, net::SocketAddr, path::PathBuf, pin::pin, sync::Arc,
     time::Duration,
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, Bytes},
     extract::{
         ConnectInfo, Path, Request, State, WebSocketUpgrade,
@@ -15,26 +15,38 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::Listener,
 };
 use commonfabric_core_ir::plan::{
     PlanHash, SubPlanTarget, decode_executable, decode_plan, encode_executable, executable_hash,
 };
 use commonfabric_core_store::binding::Store;
 use commonfabric_core_verify::InstalledPlan;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
 use serde::Serialize;
-use tokio::{net::TcpListener, sync::mpsc, time::timeout};
-use tokio_util::task::TaskTracker;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    task::JoinSet,
+    time::{timeout, timeout_at},
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tower_http::services::ServeFile;
 
 use crate::{
     HostResult,
-    auth::{Auth, PROTOCOL, hex},
+    auth::{Auth, Challenge, PROTOCOL, hex},
     protocol::{ClientMessage, MAX_FRAME_BYTES},
     queue::{Queue, Space},
     session::{Outbound, Session},
 };
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Verified plan files supplied by the operator for HTTP delivery.
 #[derive(Default)]
@@ -128,12 +140,13 @@ struct HttpState {
     plans: Arc<PlanAssets>,
     auth: Auth,
     connections: TaskTracker,
+    stopping: CancellationToken,
 }
 
 /// Serves the configured assets and WebSockets until the shutdown signal.
 /// A production deployment terminates TLS before forwarding to this listener.
 pub async fn serve(
-    listener: TcpListener,
+    mut listener: TcpListener,
     config: HttpConfig,
     space: Space,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -160,37 +173,72 @@ pub async fn serve(
     }
     let connections = TaskTracker::new();
     let queue = space.queue.clone();
-    let accepting = queue.clone();
+    let stopping = CancellationToken::new();
     let state = Arc::new(HttpState {
-        queue,
+        queue: queue.clone(),
         address,
         static_dir,
         plans: config.plans,
         auth: config.auth,
         connections: connections.clone(),
+        stopping: stopping.clone(),
     });
     let router = Router::new()
         .route("/health", get(health))
-        .route("/auth/challenge", get(challenge))
         .route("/auth/dev/{principal}", post(development))
         .route("/ws", get(websocket))
         .route("/plans/{file}", get(plan))
         .fallback(static_file)
         .with_state(state);
-    let network = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        shutdown.await;
-        accepting.stop();
-    })
-    .await;
-    let parked = space.shutdown().await;
+    let mut shutdown = pin!(shutdown);
+    let mut http = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            Some(_) = http.join_next() => {},
+            (stream, peer) = Listener::accept(&mut listener) => {
+                let router = router.clone().layer(Extension(ConnectInfo(peer)));
+                http.spawn(serve_connection(stream, router, stopping.clone()));
+            }
+        }
+    }
+    drop(listener);
+    queue.stop();
+    stopping.cancel();
+    let drain_http = async {
+        if timeout(HTTP_DRAIN_TIMEOUT, async {
+            while http.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            http.shutdown().await;
+        }
+    };
+    let (parked, ()) = tokio::join!(space.shutdown(), drain_http);
     connections.close();
     connections.wait().await;
-    network?;
     parked
+}
+
+/// Serves one HTTP connection with graceful shutdown until its task is aborted.
+async fn serve_connection(stream: TcpStream, router: Router, stopping: CancellationToken) {
+    let service = TowerToHyperService::new(router);
+    let mut builder = http1::Builder::new();
+    builder.timer(TokioTimer::new());
+    let mut connection = pin!(
+        builder
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
+    );
+    tokio::select! {
+        _ = &mut connection => {}
+        _ = stopping.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -223,13 +271,6 @@ async fn health(State(state): State<Arc<HttpState>>) -> Response {
         .into_response()
 }
 
-async fn challenge(State(state): State<Arc<HttpState>>) -> Response {
-    match state.auth.challenge() {
-        Some(challenge) => ([(header::CACHE_CONTROL, "no-store")], Json(challenge)).into_response(),
-        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
-}
-
 #[derive(Serialize)]
 struct DevelopmentProof {
     proof: String,
@@ -240,6 +281,7 @@ async fn development(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(index): Path<usize>,
     headers: HeaderMap,
+    Json(challenge): Json<Challenge>,
 ) -> Response {
     if !state.auth.development_enabled() {
         return StatusCode::NOT_FOUND.into_response();
@@ -247,7 +289,7 @@ async fn development(
     if !local_origin(&state, peer, &headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match state.auth.development_proof(index) {
+    match state.auth.development_proof(index, &challenge) {
         Some(proof) => (
             [(header::CACHE_CONTROL, "no-store")],
             Json(DevelopmentProof { proof }),
@@ -284,44 +326,59 @@ async fn websocket(
     if state.auth.development_enabled() && !local_origin(&state, peer, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let mut protocols = headers
+    let has_protocol = headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)
         .iter()
         .filter_map(|header| header.to_str().ok())
         .flat_map(|header| header.split(','))
-        .map(str::trim);
-    let mut has_protocol = false;
-    let mut proof = None;
-    for protocol in &mut protocols {
-        if protocol == PROTOCOL {
-            has_protocol = true;
-        } else if protocol.starts_with("cf-auth.") && proof.replace(protocol).is_some() {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-    }
-    let principal = has_protocol
-        .then_some(proof)
-        .flatten()
-        .and_then(|proof| state.auth.authenticate(proof));
-    let Some(principal) = principal else {
+        .any(|protocol| protocol.trim() == PROTOCOL);
+    if !has_protocol {
         return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Some((session, output)) = state.queue.connect(principal) else {
+    }
+    if !state.queue.is_ready() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    };
-    let connection = Connection {
-        queue: state.queue.clone(),
-        session,
-    };
+    }
     let tracked = state.connections.token();
     upgrade
         .protocols([PROTOCOL])
         .max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| async move {
+        .on_upgrade(move |mut socket| async move {
             let _tracked = tracked;
+            let principal = tokio::select! {
+                _ = state.stopping.cancelled() => return,
+                principal = authenticate(&state.auth, &mut socket) => principal,
+            };
+            let Some((session, output)) =
+                principal.and_then(|principal| state.queue.connect(principal))
+            else {
+                let _ = timeout(WRITE_DEADLINE, socket.send(Message::Close(None))).await;
+                return;
+            };
+            let connection = Connection {
+                queue: state.queue.clone(),
+                session,
+            };
             connection.run(socket, output).await;
         })
+}
+
+/// Completes the connection's text handshake before reading application frames.
+async fn authenticate(
+    auth: &Auth,
+    socket: &mut WebSocket,
+) -> Option<commonfabric_core_store::events::PrincipalId> {
+    let challenge = auth.challenge()?;
+    let deadline = challenge.expires.into();
+    let message = serde_json::to_string(&challenge.message).ok()?;
+    timeout_at(deadline, socket.send(Message::Text(message.into())))
+        .await
+        .ok()?
+        .ok()?;
+    let Message::Text(proof) = timeout_at(deadline, socket.recv()).await.ok()??.ok()? else {
+        return None;
+    };
+    auth.authenticate(challenge, proof.as_str())
 }
 
 struct Connection {
@@ -363,7 +420,23 @@ impl Connection {
                             let Ok(message) = ClientMessage::decode(&bytes) else {
                                 break;
                             };
-                            self.queue.request(&self.session, message, bytes.len());
+                            let queue = self.queue.clone();
+                            let session = self.session.clone();
+                            let size = bytes.len();
+                            let result = tokio::task::spawn_blocking(move || queue.request(session, message, size)).await;
+                            match result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    eprintln!("Space admission failed: {error}");
+                                    self.queue.stop();
+                                    break;
+                                }
+                                Err(error) => {
+                                    eprintln!("Space admission task failed: {error}");
+                                    self.queue.stop();
+                                    break;
+                                }
+                            }
                         }
                         Some(Ok(Message::Ping(bytes))) => {
                             let send = socket.send(Message::Pong(bytes));

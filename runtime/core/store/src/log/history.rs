@@ -12,8 +12,8 @@ use crate::{
 use rusqlite::params;
 
 use super::{
-    BatchRecord, BlobKind, PriorFieldValue, PriorRow, PriorRowChange, PriorRowState, RowHeader,
-    restore_row,
+    BatchRecord, BlobKind, Header, PriorFieldValue, PriorRow, PriorRowChange, PriorRowState,
+    RowHeader, restore_row,
 };
 
 /// A materialized historical snapshot of the requested relations.
@@ -30,7 +30,7 @@ pub fn read_batch(
 }
 
 /// Reads the record at the specified primary key and checks its identity.
-pub(crate) fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchRecord>> {
+fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchRecord>> {
     let records = db.query(
         "SELECT record FROM batch_log WHERE batch = ?",
         [sql_position(batch)?],
@@ -41,6 +41,27 @@ pub(crate) fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchR
         .next()
         .map(|bytes| decode_at(batch, &bytes))
         .transpose()
+}
+
+/// Reads the header in place and checks the batch number against the table key.
+pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Option<Header>> {
+    let mut header = None;
+    db.scan(
+        "SELECT record FROM batch_log WHERE batch = ?",
+        [sql_position(batch)?],
+        |row| {
+            let bytes = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+            let decoded = BatchRecord::decode_header(bytes)?;
+            if decoded.batch != batch {
+                return Err(Error::Format(
+                    "Batch record number differs from its table key",
+                ));
+            }
+            header = Some(decoded);
+            Ok(false)
+        },
+    )?;
+    Ok(header)
 }
 
 /// Rewinds the named relations from the snapshot's head to a retained batch.
