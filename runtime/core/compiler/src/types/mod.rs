@@ -86,6 +86,7 @@ pub(crate) enum Ty {
     Generic(Key),
     Verb(Rc<Ty>),
     Handler(Rc<Ty>, Rc<Ty>),
+    Writer(Key),
     Pattern(Rc<Ty>, Rc<Ty>),
     Instance(Rc<Ty>),
     Author(String),
@@ -95,6 +96,26 @@ pub(crate) enum Ty {
 }
 use Ty as T;
 impl Ty {
+    // Mutable collections require the same row shape in both directions.
+    // A narrower handler state may omit policies enforced by the stored row.
+    fn same_element_type(&self, other: &Self) -> bool {
+        if let (Self::Row(_, actual), Self::Row(_, expected)) = (self, other) {
+            return actual.len() == expected.len()
+                && expected.iter().all(|(name, want)| {
+                    actual.get(name).is_some_and(|field| {
+                        field.ty == want.ty
+                            && field.readonly == want.readonly
+                            && field.default == want.default
+                            && want
+                                .attributes
+                                .iter()
+                                .all(|attr| field.attributes.contains(attr))
+                    })
+                });
+        }
+        self == other
+    }
+
     fn array(self) -> Self {
         Self::Array(self.into(), Mode::Mutable)
     }
@@ -218,7 +239,7 @@ impl Ty {
             Self::Bytes => "Bytes",
             Self::Map(..) => "Map",
             Self::Set(_) => "Set",
-            Self::Handler(..) => "Handler",
+            Self::Handler(..) | Self::Writer(_) => "Handler",
             Self::Pattern(..) => "PatternRef",
             Self::Verb(_) => "Verb",
             Self::Instance(_) => "InstanceRef",
@@ -239,6 +260,7 @@ pub(crate) struct Source<'a> {
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
     pub constant: Set<SymbolId>,
+    stable: Set<SymbolId>,
     forbidden: Vec<(Span, &'static str)>,
     calls: Map<u32, usize>,
 }
@@ -251,12 +273,21 @@ impl<'a> Source<'a> {
             origins: Map::new(),
             type_only: Set::new(),
             constant: Set::new(),
+            stable: Set::new(),
             forbidden: vec![],
             calls: Map::new(),
         }
     }
     pub fn index(&mut self, node: AstKind<'a>, scopes: &oxc_semantic::Scoping) {
         let name = match node {
+            AstKind::BindingIdentifier(id) => {
+                if let Some(symbol) = id.symbol_id.get()
+                    && !scopes.symbol_is_mutated(symbol)
+                {
+                    self.stable.insert(symbol);
+                }
+                None
+            }
             AstKind::IdentifierReference(id) => {
                 if let Some(s) = id
                     .reference_id
@@ -278,13 +309,6 @@ impl<'a> Source<'a> {
             AstKind::TSTypeAliasDeclaration(d) => Some(&d.id),
             AstKind::Function(f) => f.id.as_ref(),
             AstKind::VariableDeclarator(v) => v.id.get_binding_identifier(),
-            AstKind::TSIntersectionType(_) => {
-                self.forbidden.push((
-                    node.span(),
-                    "intersection; write a record or extend an interface",
-                ));
-                None
-            }
             AstKind::TSConditionalType(_) => {
                 self.forbidden
                     .push((node.span(), "conditional type; write a concrete type"));
@@ -320,6 +344,7 @@ type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
+    pub regions: Set<(String, u32)>,
     pub decorated_records: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
 }
@@ -381,10 +406,7 @@ pub(crate) fn check<'a>(
             errors.push(c.bad(span, msg));
         }
         for r in &c.analysis[file].references {
-            if r.called
-                && matches!(r.export.as_str(), "handler" | "pattern")
-                && s.calls.get(&r.start).is_some_and(|n| *n == 0)
-            {
+            if r.called && r.export == "handler" && s.calls.get(&r.start).is_some_and(|n| *n == 0) {
                 c.budget.charge(file, r.start as usize + 1)?;
                 errors.push(c.bad(
                     Span::new(r.start, r.end),
@@ -469,7 +491,7 @@ impl<'a> Checker<'a, '_> {
             self.source()
                 .origins
                 .get(&s)
-                .filter(|_| !self.source().decls.contains_key(&s))
+                .filter(|o| !matches!(o, Origin::Other) && !self.source().decls.contains_key(&s))
                 .cloned()
                 .unwrap_or(Origin::Local(file, s)),
         )
@@ -601,7 +623,7 @@ impl<'a> Checker<'a, '_> {
                     } else {
                         *m != Mode::Readonly
                             && (*n != Mode::Collection || *m == Mode::Collection)
-                            && x == y
+                            && x.same_element_type(y)
                     }
                 }
                 (T::Tuple(x), T::Tuple(y)) => {
@@ -616,6 +638,10 @@ impl<'a> Checker<'a, '_> {
                     true
                 }
                 (T::Row(k, _), T::Ref(l)) | (T::Ref(k), T::Row(l, _)) => k == l,
+                (T::Handler(event, state), T::Function(params, result, _)) => {
+                    matches!(params.as_slice(), [input] if c.assignable(input, state)?)
+                        && matches!(&**result, T::Verb(e) if e==event)
+                }
                 (_, T::Record(fs)) => {
                     let Some(g) = a.fields() else {
                         return Ok(false);

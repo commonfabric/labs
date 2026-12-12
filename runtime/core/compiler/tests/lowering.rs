@@ -8,7 +8,7 @@ use commonfabric_core_verify::verify_plan;
 use std::time::Duration;
 
 const COUNTER: &str = r#"
-import {handler,pattern,UI,type Default,type PerSpace,type PerUser,type PerSession,type Verb} from '@commonfabric/pattern-language';
+import {handler,pattern,type PatternState,UI,type Default,type PerSpace,type PerUser,type PerSession,type Verb} from '@commonfabric/pattern-language';
 interface State { count:PerSpace<Default<number,0>>; step:PerUser<Default<number,1>>; seen:PerSession<Default<boolean,false>> }
 const increment=handler<void,State>((_,s)=>{
     const step=s.step;
@@ -111,13 +111,13 @@ fn interactive_counter_has_verifiable_identical_bytes_in_both_hosts() {
 }
 
 const SECRET: &str = r#"
-import {handler,pattern,type Confidential,type MaxConfidentiality} from '@commonfabric/pattern-language';
+import {handler,pattern,type PatternState,type Confidential,type MaxConfidentiality} from '@commonfabric/pattern-language';
 type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
 type State = { secret:Confidential<number,Team>; visible:number }
 function lookup(s:State):number{return s.secret;}
 function read(s:State):number{return lookup(s);}
 const copy=handler<void,State>((_,s)=>{if(read(s)>0){s.visible=1;}});
-export const App=pattern<State>(s=>({copy:copy(s)}));
+export const App=pattern((s:PatternState<State>)=>({copy:copy(s)}));
 "#;
 #[test]
 fn flow_error_traces_branch_through_two_helpers() {
@@ -181,7 +181,10 @@ fn event_dependent_flows_keep_the_commit_check() {
 #[test]
 fn record_policies_cannot_be_erased_by_type_resolution() {
     refused(
-        &request(&SECRET.replace("pattern<State>", "pattern<Confidential<State,Team>>")),
+        &request(&SECRET.replace(
+            "PatternState<State>",
+            "PatternState<Confidential<State,Team>>",
+        )),
         "PLAN-50",
     );
 }
@@ -204,11 +207,11 @@ fn errors_publish_no_artifact() {
 }
 
 const LIST: &str = r#"
-import {handler,pattern,UI,type Default,type PerSpace} from '@commonfabric/pattern-language';
+import {handler,pattern,type PatternState,UI,type Default,type PerSpace} from '@commonfabric/pattern-language';
 type Item={title:string;priority:Default<number,1>};
 type State={items:PerSpace<Default<Item[],[]>>};
 const add=handler<{title:string},State>(({title},s)=>{s.items.push({title});});
-export const List=pattern<State>(s=>({add:add(s),count:s.items.length,[UI]:<div>{s.items.length}</div>}));
+export const List=pattern((s:PatternState<State>)=>({add:add(s),count:s.items.length,[UI]:<div>{s.items.length}</div>}));
 "#;
 
 #[test]
@@ -265,12 +268,12 @@ fn checked_lock_rejects_changes_and_update_retires_without_reuse() {
 #[test]
 fn imports_and_helper_effects_are_resolved_through_symbols() {
     let src = r#"
-import {pattern as start,handler,type Writable} from './api';
+import {pattern as start,type PatternState,handler,type Writable} from './api';
 import {inc} from './lib';
 type State={count:Writable<number>};
 function step(x:Writable<number>):void {inc(x);}
 const add=handler<void,State>((_,s)=>{step(s.count)});
-export default start<State>(s=>({add:add(s),count:s.count.get()}));
+export default start((s:PatternState<State>)=>({add:add(s),count:s.count.get()}));
 "#;
     let mut r = request(src);
     r.modules.insert(
@@ -285,8 +288,8 @@ export default start<State>(s=>({add:add(s),count:s.count.get()}));
     r.modules.insert(
         r.entry.clone(),
         src.replace(
-            "s=>({add:add(s),count:s.count.get()})",
-            "s=>{step(s.count);return {}}",
+            "(s:PatternState<State>)=>({add:add(s),count:s.count.get()})",
+            "(s:PatternState<State>)=>{step(s.count);return {}}",
         ),
     );
     refused(&r, "Type error");
@@ -374,7 +377,7 @@ fn indexed_confidential_type_and_unused_read_still_contribute_to_admission() {
 
 #[test]
 fn private_predicate_reaching_public_titles_is_rejected() {
-    let src=LIST.replace("type Item=", "type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];type Item=").replace("handler,pattern,UI,", "handler,pattern,UI,type Confidential,").replace("priority:Default<number,1>","priority:Confidential<number,Team>").replace("const add=handler<{title:string},State>(({title},s)=>{s.items.push({title});});","").replace("add:add(s),count:s.items.length","titles:s.items.filter(item=>item.priority>0).map(item=>item.title)");
+    let src=LIST.replace("type Item=", "type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];type Item=").replace("handler,pattern,", "handler,pattern,type Confidential,").replace("priority:Default<number,1>","priority:Confidential<number,Team>").replace("const add=handler<{title:string},State>(({title},s)=>{s.items.push({title});});","").replace("add:add(s),count:s.items.length","titles:s.items.filter(item=>item.priority>0).map(item=>item.title)");
     let d = refused(&request(&src), "D18");
     assert!(d.message.contains("titles") && d.message.contains("priority"));
 }
@@ -382,10 +385,10 @@ fn private_predicate_reaching_public_titles_is_rejected() {
 #[test]
 fn captured_event_columns_are_not_rendered_as_text() {
     let source = r#"
-    import {handler,pattern,UI} from '@commonfabric/pattern-language';
+    import {handler,pattern,type PatternState,UI} from '@commonfabric/pattern-language';
     type State={count:number};
     const set=handler<{n:number},State>(({n},s)=>{s.count=n;});
-    export default pattern<State>(s=>{const change=set(s);return {[UI]:<button onClick={()=>change({n:s.count})}>Save</button>}});
+    export default pattern((s:PatternState<State>)=>{const change=set(s);return {[UI]:<button onClick={()=>change({n:s.count})}>Save</button>}});
     "#;
     let (_, p) = accepted(&request(source));
     let template = p.templates.values().next().unwrap();
@@ -411,10 +414,10 @@ fn unsupported_syntax_cannot_publish_partial_handlers() {
 #[test]
 fn ballot_uses_the_voter_flag_to_guard_the_shared_total() {
     let src = r#"
-import {pattern,handler,UI,type PerUser,type PerSpace,type Default} from '@commonfabric/pattern-language';
+import {pattern,handler,type PatternState,UI,type PerUser,type PerSpace,type Default} from '@commonfabric/pattern-language';
 type Ballot={voted:PerUser<Default<boolean,false>>;total:PerSpace<Default<number,0>>};
 const vote=handler<void,Ballot>((_,s)=>{if(s.voted){return;} s.total+=1;s.voted=true;});
-export const Poll=pattern<Ballot>(s=>({vote:vote(s),total:s.total,[UI]:<button disabled={s.voted} onClick={vote(s)}>Vote</button>}));
+export const Poll=pattern((s:PatternState<Ballot>)=>({vote:vote(s),total:s.total,[UI]:<button disabled={s.voted} onClick={vote(s)}>Vote</button>}));
 "#;
     let (a, p) = accepted(&request(src));
     let h = p.handlers.values().next().unwrap();
@@ -424,4 +427,356 @@ export const Poll=pattern<Ballot>(s=>({vote:vote(s),total:s.total,[UI]:<button d
             .iter()
             .any(|v| v.sink == "write to total" && v.branch.iter().any(|i| i.read == "voted"))
     );
+}
+
+#[test]
+fn sorted_window_keeps_both_rows_and_its_input_limit() {
+    use commonfabric_core_ir::plan::{Operator, QueryArgument, WindowAnchor};
+    let src=LIST.replace("type State={items","type State={limit:number;items")
+        .replace("count:s.items.length", "titles:s.items.filter(item=>item.priority>0).toSorted(compare).slice(0,s.limit).map(({title})=>title)");
+    let mut req = request(&src);
+    req.modules
+        .get_mut("main.tsx")
+        .unwrap()
+        .push_str("import {compare} from './api';");
+    req.modules.insert(
+        "api.ts".into(),
+        "export {byRank as compare} from './rank'".into(),
+    );
+    req.modules.insert("rank.ts".into(),"export function byRank(a:{priority:number},b:{priority:number}) {return b.priority-a.priority}".into());
+    let (a, p) = accepted(&req);
+    let q = p.queries.values().find(|q| q.nodes.len() == 5).unwrap();
+    let Operator::Sort { compare, .. } = q.nodes[2].operator else {
+        panic!()
+    };
+    let cmp = &p.functions[compare.0 as usize].body;
+    assert!(matches!(cmp.instructions[0].operation,Operation::RowGet{row,..} if row.0==1));
+    assert!(matches!(cmp.instructions[1].operation,Operation::RowGet{row,..} if row.0==0));
+    let Operator::Window { spec, .. } = &q.nodes[3].operator else {
+        panic!()
+    };
+    assert_eq!(spec.anchor, WindowAnchor::Slice);
+    assert!(matches!(spec.count, QueryArgument::Parameter { .. }));
+    assert_eq!(q.parameters.len(), 1);
+    req.lock = Some(a.updated_lock);
+    req.lock_mode = LockMode::Check;
+    assert_eq!(accepted(&req).0.plan_bytes, a.plan_bytes);
+}
+
+#[test]
+fn policies_link_to_the_locked_writer_and_current_principal() {
+    use commonfabric_core_ir::plan::{AtomParameter, ContextValue, IntegrityExpr, atom_kind};
+    let src = r#"
+    import {handler,pattern,type PatternState,type WriteAuthorizedBy,type AuthoredByCurrentUser,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
+    const set=handler<void,{n:number}>((_,s)=>{s.n=2});
+    type State={n:WriteAuthorizedBy<AuthoredByCurrentUser<number>,typeof set>;other:RequiresIntegrity<number,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>};
+    export const App=pattern((s:PatternState<State>)=>({set:set(s)}));
+    "#;
+    let (a, p) = accepted(&request(src));
+    let rel = p.relations.values().next().unwrap();
+    let field = rel.fields.values().find(|f| f.floor.is_some()).unwrap();
+    let claim = p.policies[&field.floor.unwrap()]
+        .authorship
+        .as_ref()
+        .unwrap();
+    assert_eq!(claim.kind, atom_kind::AUTHORED_BY);
+    assert_eq!(
+        claim.parameters,
+        [AtomParameter::Context {
+            value: ContextValue::Principal
+        }]
+    );
+    let writers = p.policies[&field.write_ceiling.unwrap()]
+        .authorized_writers
+        .as_ref()
+        .unwrap();
+    let atom = writers
+        .clauses
+        .iter()
+        .next()
+        .unwrap()
+        .alternatives
+        .iter()
+        .next()
+        .unwrap();
+    assert_eq!(atom.kind, atom_kind::HANDLER);
+    assert_eq!(
+        atom.parameters,
+        [AtomParameter::Int {
+            value: i64::from(a.updated_lock.handlers.active["entry#set"])
+        }]
+    );
+    let req = rel
+        .fields
+        .values()
+        .find_map(|f| f.ty.requires_integrity)
+        .unwrap();
+    assert!(matches!(&p.policies[&req].integrity, IntegrityExpr::All{terms} if terms.len()==1));
+    refused(&request(&src.replace("typeof set", "string")), "PLAN-50");
+}
+
+#[test]
+fn optional_fields_and_enums_keep_their_plan_types() {
+    let src = r#"
+    import {pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+    interface State{ title?:string; mode:Default<"title"|"date","date"> }
+    export const List=pattern((s:PatternState<State>)=>({has:s.title!==undefined,byDate:s.mode==="date"}));
+    "#;
+    let (_, p) = accepted(&request(src));
+    let instructions = p
+        .functions
+        .iter()
+        .flat_map(|f| &f.body.instructions)
+        .collect::<Vec<_>>();
+    assert!(
+        instructions
+            .iter()
+            .any(|i| matches!(i.operation, Operation::OptionalIsSome { .. }))
+    );
+    assert!(
+        instructions
+            .iter()
+            .any(|i| matches!(i.operation, Operation::EnumEq { .. }))
+    );
+    assert!(
+        p.relations
+            .values()
+            .any(|r| r.fields.values().any(|f| f.ty.optional))
+    );
+}
+
+#[test]
+fn handler_context_reads_are_declared_and_integrity_requires_runtime_evidence() {
+    use commonfabric_core_ir::plan::ContextValue;
+    let src = r#"
+    import {handler,pattern,type PatternState,type Principal,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
+    type State={n:RequiresIntegrity<number,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>; day:number;user:Principal};
+    const set=handler<void,State>((_,s,{issuer,utcDay})=>{s.n=1;s.day=utcDay;s.user=issuer;});
+    export const App=pattern((s:PatternState<State>)=>({set:set(s)}));
+    "#;
+    let (a, p) = accepted(&request(src));
+    let h = p.handlers.values().next().unwrap();
+    assert_eq!(
+        h.effects.context,
+        [ContextValue::Principal, ContextValue::Time].into()
+    );
+    assert_eq!(a.flows.len(), 3);
+    assert!(
+        a.flows
+            .iter()
+            .all(|v| v.decision == flow::Decision::DecidedAtRunTime)
+    );
+}
+
+#[test]
+fn reductions_keep_predicate_influences_and_return_a_single_row() {
+    use commonfabric_core_ir::plan::{ElementIdentity, Operator};
+    let src=LIST.replace("count:s.items.length","n:s.items.filter(i=>i.priority>0).length,any:s.items.some(i=>i.priority>0),all:s.items.every(i=>i.priority>0)");
+    let (a, p) = accepted(&request(&src));
+    for (id, output) in &p.interface.outputs {
+        let q = &p.queries[&p.views[id].query];
+        assert_eq!(q.identity, ElementIdentity::Untraced);
+        assert!(matches!(q.nodes[2].operator, Operator::Apply { .. }));
+        let Operator::Filter { predicate, .. } = q.nodes[1].operator else {
+            panic!()
+        };
+        let reversed = p.functions[predicate.0 as usize]
+            .body
+            .instructions
+            .iter()
+            .any(|i| matches!(i.operation, Operation::Not { .. }));
+        assert_eq!(reversed, output.name.current.index_key() == b"all");
+    }
+    assert_eq!(
+        a.flows
+            .iter()
+            .filter(|v| v.branch.iter().any(|i| i.read == "priority"))
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn private_order_and_slice_bounds_cannot_select_public_rows() {
+    let src = r#"import {pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+    type Team=readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:"alice"}];
+    type State={items:{title:string;priority:Confidential<number,Team>}[];limit:Confidential<number,Team>};
+    export const List=pattern((s:PatternState<State>)=>({names:s.items.slice(0,s.limit).map(i=>i.title)}))"#;
+    refused(&request(src), "D18");
+    refused(
+        &request(&src.replace("slice(0,s.limit)", "toSorted((a,b)=>a.priority-b.priority)")),
+        "D18",
+    );
+}
+
+#[test]
+fn subset_update_preserves_ids_from_the_full_lock() {
+    let mut r = request(
+        r#"
+    import {handler,pattern,type PatternState,type PerSession,type Confidential,type CurrentPrincipal,type Default} from '@commonfabric/pattern-language';
+    type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+    type State={confirmReset:PerSession<Private<Default<boolean,false>>>};
+    const reset=handler<void,State>((_,s)=>{s.confirmReset=false});
+    export const LunchPoll=pattern((s:PatternState<State>)=>({reset:reset(s)}));
+    "#,
+    );
+    let full = PlanLock::parse(include_str!("fixtures/lunch-poll.plan.lock")).unwrap();
+    r.lock = Some(full.clone());
+    r.lock_mode = LockMode::Update;
+    let (a, _) = accepted(&r);
+    let updated = &a.updated_lock;
+    assert_eq!(updated.lineage, full.lineage);
+    for (now, old) in [
+        (&updated.handlers, &full.handlers),
+        (&updated.relations, &full.relations),
+        (&updated.exports, &full.exports),
+        (&updated.policies, &full.policies),
+    ] {
+        assert!(!now.active.is_empty());
+        for (name, id) in &now.active {
+            assert_eq!(old.active[name], *id);
+        }
+        assert!(
+            old.active
+                .values()
+                .all(|id| now.active.values().any(|other| other == id) || now.retired.contains(id))
+        );
+    }
+    r.lock = Some(updated.clone());
+    r.lock_mode = LockMode::Check;
+    assert_eq!(accepted(&r).0, a);
+}
+
+#[test]
+fn pattern_function_resolves_through_reexports() {
+    let mut r = request(
+        "import {pattern} from '@commonfabric/pattern-language'; import {render} from './api'; export const App=pattern(render)",
+    );
+    r.modules.insert(
+        "api.ts".into(),
+        "export {body as render} from './body'".into(),
+    );
+    r.modules.insert(
+        "body.tsx".into(),
+        r#"
+        import {type PatternState,UI} from '@commonfabric/pattern-language';
+        export function body(state:PatternState<{n:number}>) {
+            return {count:state.n,[UI]:<span>{state.n}</span>} satisfies {count:number};
+        }"#
+        .into(),
+    );
+    let (_, p) = accepted(&r);
+    assert_eq!(p.templates.len(), 1);
+    assert_eq!(p.interface.outputs.len(), 1);
+}
+
+#[test]
+fn conditional_children_select_templates_on_the_same_view() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let src = r#"
+    import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+    export const App=pattern((s:PatternState<{visible:boolean; title:string; detail:string}>)=>({
+        [UI]:<section>{s.visible ? <span>{s.title}</span> : <span>{s.detail}</span>}{s.visible && <cf-button>Save</cf-button>}</section>
+    }));
+    "#;
+    let (a, p) = accepted(&request(src));
+    assert!(a.diagnostics.is_empty());
+    assert_eq!(p.templates.len(), 5);
+    let root = p
+        .templates
+        .values()
+        .find(|t| matches!(&t.root,TemplateNode::Element{tag,..} if tag == &commonfabric_core_ir::plan::Text::from("section")))
+        .unwrap();
+    let TemplateNode::Element { children, .. } = &root.root else {
+        unreachable!()
+    };
+    assert_eq!(children.len(), 2);
+    for node in children {
+        let TemplateNode::Region { arms, selector, .. } = node else {
+            panic!()
+        };
+        assert_eq!(arms.len(), 2);
+        assert!(root.holes.contains_key(selector));
+        assert!(arms.values().all(|id| p.templates[id].view == root.view));
+    }
+}
+
+#[test]
+fn text_validation_faults_before_the_write() {
+    use commonfabric_core_ir::plan::Exit;
+    let src = r#"
+    import {pattern,handler,type PatternState} from '@commonfabric/pattern-language';
+    type State={title:string};
+    const set=handler<{title:string},State>(({title},state)=>{
+        const value=title.trim();
+        if (value==="") throw new Error("Empty title");
+        state.title=value;
+    });
+    export const Title=pattern((s:PatternState<State>)=>({
+        set:set(s), length:s.title.length, matches:s.title.toLowerCase().includes("abc")
+    }));
+    "#;
+    let (_, p) = accepted(&request(src));
+    assert!(p.functions.iter().flat_map(|f| &f.body.instructions).any(
+        |i| matches!(&i.operation, Operation::If{yes,..} if matches!(yes.body.exit,Exit::Fault{..}))
+    ));
+}
+
+#[test]
+fn value_branches_are_lazy_and_retain_only_live_inputs() {
+    let src = r#"
+    import {pattern,type PatternState} from '@commonfabric/pattern-language';
+    type State={unused:number;shown:boolean; enabled:boolean; count:number};
+    export const App=pattern((s:PatternState<State>)=>({
+        count:s.shown && s.enabled ? s.count : 0
+    }));
+    "#;
+    let (_, p) = accepted(&request(src));
+    let query = p.queries.values().next().unwrap();
+    assert_eq!(query.parameters.len(), 3);
+    let guarded=src.replace("type PatternState","type PatternState,type Confidential")
+      .replace("shown:boolean", "shown:Confidential<boolean,readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}]>");
+    refused(&request(&guarded), "D18");
+}
+
+#[test]
+fn context_inputs_are_separate_for_each_output() {
+    use commonfabric_core_ir::plan::ViewInput;
+    let src = r#"
+    import {pattern,type PatternState} from '@commonfabric/pattern-language';
+    export const App=pattern((s:PatternState<{count:number}>,{viewer,utcDay})=>({
+        who:viewer, day:utcDay, count:s.count
+    }));
+    "#;
+    let (_, p) = accepted(&request(src));
+    assert_eq!(p.queries.len(), 3);
+    assert_eq!(p.queries.values().filter(|q| q.viewer_dependent).count(), 1);
+    for (id, output) in &p.interface.outputs {
+        let query = &p.queries[&p.views[id].query];
+        assert_eq!(query.parameters.len(), 1);
+        assert_eq!(
+            query.inputs.contains(&ViewInput::Viewer),
+            output.name.current == "who".into()
+        );
+        assert_eq!(
+            query.inputs.contains(&ViewInput::CurrentDate),
+            output.name.current == "day".into()
+        );
+    }
+}
+
+#[test]
+fn a_reference_and_its_collection_share_one_row_type() {
+    use commonfabric_core_ir::plan::{RefKind, TypeDef};
+    let src = r#"
+    import {pattern,type PatternState} from '@commonfabric/pattern-language';
+    interface Item {title:string}
+    interface State {selected?:Item; items:Item[]}
+    export const List=pattern((s:PatternState<State>)=>({has:s.selected!==undefined}));
+    "#;
+    let (a, p) = accepted(&request(src));
+    let items =
+        commonfabric_core_ir::plan::RelationId(a.updated_lock.relations.active["entry#List.items"]);
+    assert_eq!(p.relations.len(), 2);
+    assert!(p.types.iter().any(|ty|matches!(ty,TypeDef::Reference{kind:RefKind::RowRef{row_type}} if *row_type==p.relations[&items].row_type)));
 }

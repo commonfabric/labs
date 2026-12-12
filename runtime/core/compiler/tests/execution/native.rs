@@ -20,13 +20,13 @@ use commonfabric_core_verify::verify_plan;
 #[test]
 fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
     let source = r#"
-        import {handler,pattern,UI,type Default,type MaxConfidentiality} from '@commonfabric/pattern-language';
+        import {handler,pattern,type PatternState,UI,type Default,type MaxConfidentiality} from '@commonfabric/pattern-language';
         type State={step:Default<number,1>;count:MaxConfidentiality<Default<number,0>,readonly []>};
         const add=handler<{delta:number},State>(({delta},s)=>{s.count+=delta*s.step;});
         const reset=handler<void,State>((_,s)=>{s.count=0;});
-        export const Counter=pattern<State>(s=>({
+        export const Counter=pattern((s:PatternState<State>)=>({
           add:add(s),reset:reset(s),doubled:s.count*2,
-          [UI]:<button onClick={reset(s)}>{s.count}</button>
+          [UI]:<div>{s.count>0 ? <button onClick={reset(s)}>{s.count}</button> : <span>Empty</span>}</div>
         }));
     "#;
     let req = CompileRequest {

@@ -25,12 +25,14 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     state: Map<String, Slot>,
+    row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
     events: Map<HandlerId, Map<String, FieldId>>,
     sinks: Vec<Sink>,
     notices: Vec<Error>,
     active: Set<Key>,
     sites: Map<(String, u32), String>,
+    regions: Map<(String, u32), [String; 2]>,
 }
 
 struct Slot {
@@ -48,6 +50,17 @@ fn field_type(ty: TypeId) -> FieldType {
         requires_integrity: None,
     }
 }
+// Keep unqualified names when replaying a lock that already assigned them.
+fn export_path(lock: Option<&PlanLock>, path: &str, verb: bool) -> String {
+    if lock.is_some_and(|l| l.exports.active.contains_key(path)) {
+        path.into()
+    } else if verb {
+        format!("verb:{path}")
+    } else {
+        format!("output:{path}")
+    }
+}
+
 fn export(name: &str) -> ExportName {
     ExportName {
         current: name.into(),
@@ -79,18 +92,26 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     let req = graph.request;
     let file = &req.entry;
     let error = |rule: &str, msg: String| Error::error(file, rule, msg);
+    let reachable = lock::reachable(graph.analysis, file);
     let mut patterns = graph
         .facts
         .calls
         .iter()
-        .filter(|(_, (_, t, _))| matches!(t,Ty::Author(n) if n=="pattern"));
+        .filter(|((module, _, _), (_, t, _))| {
+            reachable.contains(module.as_str()) && matches!(t,Ty::Author(n) if n=="pattern")
+        });
     let Some(((module, _, _), (call, _, types))) = patterns.next() else {
         return Ok(None);
     };
     if module != file || patterns.next().is_some() {
         return Err(error("PLAN-19", "use one entry pattern per bundle".into()));
     }
-    if let Some((module, start)) = graph.facts.decorated_records.first() {
+    if let Some((module, start)) = graph
+        .facts
+        .decorated_records
+        .iter()
+        .find(|(module, _)| reachable.contains(module.as_str()))
+    {
         return Err(Error::at(
             module,
             &req.modules[module],
@@ -99,7 +120,7 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             "apply policies and scope to individual fields",
         ));
     }
-    let body = graph.callback(file, call)?;
+    let (body_file, body) = graph.resolved_callback(file, call)?;
     let root = format!("entry#{}", graph.declaration(file, call));
     let state = types[0]
         .fields()
@@ -116,43 +137,55 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         body.returned().map(Expression::get_inner_expression)
     else {
         return Err(graph.error(
-            file,
+            &body_file,
             body.body.span,
             "PLAN-61",
             "return a record of outputs",
         ));
     };
     let mut outputs = Map::new();
+    let mut regions = Map::new();
     for prop in &record.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
-            return Err(graph.error(file, prop.span(), "PLAN-61", "name each output"));
+            return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
         };
-        let name = if p.computed && graph.author(file, p.key.span(), "UI") {
+        let name = if p.computed && graph.author(&body_file, p.key.span(), "UI") {
             "[UI]".into()
         } else if !p.computed
             && let Some(name) = p.key.static_name()
         {
             name.into_owned()
         } else {
-            return Err(graph.error(file, p.span, "PLAN-4", "unresolved output key"));
+            return Err(graph.error(&body_file, p.span, "PLAN-4", "unresolved output key"));
         };
         if outputs.insert(name.clone(), &p.value).is_some() {
-            return Err(graph.error(file, p.span, "PLAN-61", "duplicate output"));
+            return Err(graph.error(&body_file, p.span, "PLAN-61", "duplicate output"));
         }
         let path = format!("{root}.{name}");
-        decl.exports.push(path.clone());
-        if output
+        let verb = output
             .get(&name)
-            .is_some_and(|f| matches!(f.ty, Ty::Verb(_)))
-        {
+            .is_some_and(|f| matches!(f.ty, Ty::Verb(_)));
+        decl.exports
+            .push(export_path(req.lock.as_ref(), &path, verb));
+        if verb {
             if !output[&name].attributes.is_empty() {
-                return Err(graph.error(file, p.span, "PLAN-50", "unsupported verb policy"));
+                return Err(graph.error(&body_file, p.span, "PLAN-50", "unsupported verb policy"));
             }
             continue;
         }
         decl.views.push(path.clone());
         if name == "[UI]" {
-            decl.templates.push(path.clone())
+            decl.templates.push(path.clone());
+            let span = p.value.span();
+            let children = graph
+                .facts
+                .regions
+                .range((body_file.clone(), span.start)..(body_file.clone(), span.end));
+            for (index, key) in children.enumerate() {
+                let arms = [0, 1].map(|tag| format!("{path}/region/{index}/{tag}"));
+                decl.templates.extend(arms.iter().cloned());
+                regions.insert(key.clone(), arms);
+            }
         }
         decl.derived_sites.push(format!("{path}/apply"));
         if let Some(field) = output.get(&name) {
@@ -162,15 +195,15 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     let mut handlers = vec![];
     let mut sites = Map::new();
     for ((module, start, _), (call, t, ts)) in &graph.facts.calls {
-        if !matches!(t,Ty::Author(n) if n=="handler") {
+        if !reachable.contains(module.as_str()) || !matches!(t,Ty::Author(n) if n=="handler") {
             continue;
         }
         if let Some(fields) = ts[1].fields() {
             for (name, field) in fields {
-                if !field.attributes.is_empty()
-                    && state
-                        .get(name)
-                        .is_none_or(|f| f.attributes != field.attributes)
+                if field
+                    .attributes
+                    .iter()
+                    .any(|attr| state.get(name).is_none_or(|f| !f.attributes.contains(attr)))
                 {
                     return Err(graph.error(
                         module,
@@ -227,10 +260,28 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         .as_ref()
         .map(|l| l.lineage.clone())
         .unwrap_or_else(|| lock::default_lineage(graph.analysis, file));
+    for name in &mut decl.policies {
+        if let Some(path) = name.strip_suffix(":Confidential") {
+            *name = schema::policy_path(req.lock.as_ref(), path, "Confidential");
+        }
+    }
     let (lock, _) = req
         .lock_mode
         .reconcile(req.lock.as_ref(), &lineage, &decl, Map::new())
-        .map_err(|e| error("PLAN-11", format!("{e:?}")))?;
+        .map_err(|e| {
+            let message = match e {
+                lock::LockError::Changes(diff) => format!(
+                    "lock differs by {} additions and {} retirements",
+                    diff.added.len(),
+                    diff.retired.len()
+                ),
+                lock::LockError::Ambiguous(scope) => {
+                    format!("confirm renames or retirements in {scope}")
+                }
+                lock::LockError::Invalid(reason) => reason,
+            };
+            error("PLAN-11", message)
+        })?;
     let mut bytes = [0; 32];
     for (i, b) in bytes.iter_mut().enumerate() {
         *b = u8::from_str_radix(&lineage[2 * i..2 * i + 2], 16)
@@ -241,21 +292,26 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         plan: emit::new_plan(LineageId(bytes)),
         lock,
         state: Map::new(),
+        row_types: Map::new(),
         handlers: Map::new(),
         events: Map::new(),
         sinks: vec![],
         notices: vec![],
         active: Set::new(),
         sites,
+        regions,
     };
+    for (key, name, _, _) in &handlers {
+        l.handlers
+            .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
+    }
     l.schema(&root, rows)?;
     for (key, name, callback, ts) in handlers {
         l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
         let id = HandlerId(l.lock.handlers.active[&name]);
         l.handler(&key.0, id, callback, &ts)?;
-        l.handlers.insert(key, id);
     }
-    l.outputs(file, body, &root, outputs, &output)?;
+    l.outputs(&body_file, body, &root, outputs, &output)?;
     let flows = flow::check(&l.plan, l.sinks, l.graph.budget)?;
     let debug = flow::debug(&l.plan, &flows, &l.notices);
     let (artifact, debug_frame) = emit::with_debug(l.plan, debug)

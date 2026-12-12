@@ -87,3 +87,75 @@ fn typing_consumes_the_remaining_work_budget() {
         CompileResponse::Analyzed { .. }
     ));
 }
+
+#[test]
+fn intersection_fields_must_agree_including_wrappers() {
+    let prefix = "import type {PerUser,PerSpace} from '@commonfabric/pattern-language'; interface A { id:number; name?:string } ";
+    for text in [
+        "type Both=A & {id:number; active:boolean}; const b:Both={id:1,active:true}",
+        "type Both=Pick<A,'id'> & Pick<A,'name'>; const b:Both={id:1}",
+        "type Both={n:PerUser<number>} & {n:PerUser<number>}",
+    ] {
+        let response = check(&format!("{prefix}{text}"));
+        assert!(
+            matches!(response, CompileResponse::Analyzed { .. }),
+            "{response:?}"
+        );
+    }
+    for text in [
+        "type Bad=A & {id:string}",
+        "type Bad=A & {name:string}",
+        "type Bad={n:PerUser<number>} & {n:PerSpace<number>}",
+        "type Bad=A & number",
+        "type Bad=A & ({kind:'open'} | {kind:'closed'})",
+        "type U={kind:'open'} | {kind:'closed'}; type Bad=A & U",
+    ] {
+        let CompileResponse::Rejected(ds) = check(&format!("{prefix}{text}")) else {
+            panic!("{text}")
+        };
+        assert_eq!(ds[0].rule, "Unresolved type", "{text}");
+        assert!(ds[0].message.contains("intersection"), "{ds:?}");
+    }
+}
+
+#[test]
+fn pattern_state_requires_an_authoring_type_and_satisfies_checks_the_result() {
+    let api = "import {pattern,type PatternState as State} from '@commonfabric/pattern-language'; type Input={n:number};";
+    for text in [
+        "pattern<Input>(s=>({n:s.n}))",
+        "pattern(s=>({n:1}))",
+        "pattern((s:Input)=>({n:s.n}))",
+        "type PatternState<T>=T;pattern((s:PatternState<Input>)=>({n:s.n}))",
+        "pattern<Input,{n:string}>(s=>({n:s.n}))",
+        "pattern((s:State<Input>)=>({n:s.n} satisfies {n:string}))",
+    ] {
+        let response = check(&format!("{api}{text}"));
+        assert!(matches!(response, CompileResponse::Rejected(_)), "{text}");
+    }
+    let result = check(&format!(
+        "{api} const result={{kind:'open'}} satisfies {{kind:'open'|'closed'}}; const tag:'open'=result.kind; pattern((s:State<Input>)=>({{n:s.n}} satisfies {{n:number}}))"
+    ));
+    assert!(
+        matches!(result, CompileResponse::Analyzed { .. }),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn closures_only_keep_narrowing_for_stable_bindings() {
+    let src = r#"
+    function size(name:string|undefined):number {
+        if (name===undefined) return 0;
+        const read=()=>name.length;
+        return read();
+    }
+    "#;
+    let ok = check(src);
+    assert!(matches!(ok, CompileResponse::Analyzed { .. }), "{ok:?}");
+    let reassigned = src.replace("return read()", "name=undefined;return read()");
+    let response = check(&reassigned);
+    assert!(
+        matches!(response, CompileResponse::Rejected(_)),
+        "{response:?}"
+    );
+}

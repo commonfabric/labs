@@ -2,14 +2,23 @@
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
 
-#[derive(Default)]
 struct Projection {
+    view: ViewId,
     values: Vec<(FieldId, Value)>,
     holes: Map<HoleId, Hole>,
     nodes: u32,
 }
 
 impl Projection {
+    fn new(view: ViewId) -> Self {
+        Self {
+            view,
+            values: vec![],
+            holes: Map::new(),
+            nodes: 0,
+        }
+    }
+
     fn column(&mut self, v: Value) -> FieldId {
         let field = FieldId(self.values.len() as u32);
         self.values.push((field, v));
@@ -151,6 +160,105 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    fn install_template(&mut self, id: TemplateId, root: TemplateNode, p: &mut Projection) {
+        self.plan.templates.insert(
+            id,
+            TemplateDef {
+                view: p.view,
+                root,
+                holes: std::mem::take(&mut p.holes),
+            },
+        );
+        for node in 0..p.nodes {
+            self.plan.labels.insert(
+                LabelTarget::TemplateExistence { template: id, node },
+                LabelExpr::Dynamic,
+            );
+        }
+    }
+
+    fn template_root(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: Option<&'a Expression<'a>>,
+    ) -> Result<TemplateNode> {
+        match e.map(Expression::get_inner_expression) {
+            Some(Expression::JSXElement(x)) => self.element(f, p, x),
+            Some(Expression::JSXFragment(x)) => {
+                p.nodes += 1;
+                Ok(TemplateNode::Fragment {
+                    children: self.children(f, p, &x.children)?,
+                })
+            }
+            None => {
+                p.nodes += 1;
+                Ok(TemplateNode::Fragment { children: vec![] })
+            }
+            Some(other) => {
+                Err(self
+                    .graph
+                    .error(&f.file, other.span(), "PLAN-61", "return JSX for UI"))
+            }
+        }
+    }
+
+    fn region(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        e: &'a Expression<'a>,
+        ids: [TemplateId; 2],
+    ) -> Result<TemplateNode> {
+        let (test, branches) = match e {
+            Expression::ConditionalExpression(c) => {
+                (&c.test, [Some(&c.alternate), Some(&c.consequent)])
+            }
+            Expression::LogicalExpression(l) if l.operator.as_str() == "&&" => {
+                (&l.left, [None, Some(&l.right)])
+            }
+            _ => return Err(f.fail("expected a conditional JSX child")),
+        };
+        let condition = self.expr(f, test)?;
+        if self.plan.types[condition.ty.0 as usize] != TypeDef::Bool {
+            return Err(self.graph.error(
+                &f.file,
+                test.span(),
+                "PLAN-61",
+                "use a boolean template selector",
+            ));
+        }
+        p.nodes += 1;
+        let selector = p.hole(condition, SinkClass::Text);
+        let start = f.block.instructions.len();
+        for (id, branch) in ids.into_iter().zip(branches) {
+            // The renderer selects a template on the same projection row.
+            // Field indices span the row but hole indices belong to one arm.
+            let mut arm = Projection::new(p.view);
+            arm.values = std::mem::take(&mut p.values);
+            let root = self.template_root(f, &mut arm, branch)?;
+            self.install_template(id, root, &mut arm);
+            p.values = arm.values;
+        }
+        // Computing an inactive branch eagerly could introduce an error.
+        if f.block.instructions[start..]
+            .iter()
+            .any(|i| !matches!(i.operation, Operation::Constant { .. }))
+        {
+            return Err(self.graph.error(
+                &f.file,
+                e.span(),
+                "PLAN-61",
+                "use projected fields or literals in conditional templates",
+            ));
+        }
+        Ok(TemplateNode::Region {
+            selector,
+            arms: [(0, ids[0]), (1, ids[1])].into(),
+            default: None,
+        })
+    }
+
     fn children(
         &mut self,
         f: &mut Frame,
@@ -188,6 +296,15 @@ impl<'a> Lower<'a, '_> {
                 }
                 JSXChild::ExpressionContainer(c) => {
                     if let Some(e) = c.expression.as_expression() {
+                        let inner = e.get_inner_expression();
+                        if let Some(paths) = self.regions.get(&(f.file.clone(), inner.span().start))
+                        {
+                            let ids = paths
+                                .each_ref()
+                                .map(|path| TemplateId(self.lock.templates.active[path]));
+                            nodes.push(self.region(f, p, inner, ids)?);
+                            continue;
+                        }
                         let v = self.expr(f, e)?;
                         p.nodes += 1;
                         nodes.push(TemplateNode::Hole {
@@ -347,8 +464,35 @@ impl<'a> Lower<'a, '_> {
             }
             f.bind(&param.pattern, Binding::State)?;
         }
-        if body.params.items.len() > 1 {
-            return Err(f.fail("unsupported pattern context"));
+        if let Some(param) = body.params.items.get(1) {
+            if param.initializer.is_some() {
+                return Err(f.fail("use the supplied pattern context"));
+            }
+            f.bind(&param.pattern, Binding::Context)?;
+            for (name, definition, source, input) in [
+                (
+                    "viewer",
+                    TypeDef::Principal,
+                    ParameterSource::Viewer,
+                    ViewInput::Viewer,
+                ),
+                (
+                    "utcDay",
+                    TypeDef::Date,
+                    ParameterSource::CurrentDate,
+                    ViewInput::CurrentDate,
+                ),
+            ] {
+                let ty = self.ty(definition);
+                let v = f.param(ty);
+                parameters.push(Parameter {
+                    id: ParameterId(v.id.0),
+                    source,
+                    ty,
+                });
+                inputs.insert(input);
+                f.context.insert(name.into(), v);
+            }
         }
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(&mut f, st)?
@@ -357,8 +501,17 @@ impl<'a> Lower<'a, '_> {
         let mut first = true;
         for (name, e) in outputs {
             let path = format!("{root}.{name}");
-            let id = self.lock.exports.active[&path];
-            if let Some(handler) = self.verb(&base, e)? {
+            let verb = self.verb(&base, e)?;
+            let key = export_path(Some(&self.lock), &path, verb.is_some());
+            let id = *self.lock.exports.active.get(&key).ok_or_else(|| {
+                self.graph.error(
+                    file,
+                    e.span(),
+                    "PLAN-18",
+                    "expected a declared verb binding",
+                )
+            })?;
+            if let Some(handler) = verb {
                 let h = self.plan.handlers.get_mut(&handler).unwrap();
                 if h.exported_verb.replace(VerbId(id)).is_some() {
                     return Err(base.fail("export each handler once"));
@@ -388,11 +541,18 @@ impl<'a> Lower<'a, '_> {
             first = false;
             let mut inputs = inputs.clone();
             let mut parameters = parameters.clone();
-            let mut projection = Projection::default();
             let view = ViewId(self.lock.views.active[&path]);
-            if let Expression::CallExpression(c) = e.get_inner_expression()
-                && matches!(self.graph.operation(file,c)?,Ty::Method(_,method) if method=="map")
-            {
+            let mut projection = Projection::new(view);
+            let collection_output = match e.get_inner_expression() {
+                Expression::CallExpression(c) => {
+                    matches!(self.graph.operation(file,c)?,Ty::Method(_,method) if matches!(method.as_str(),"map"|"some"|"every"))
+                }
+                Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+                    matches!(m.object.get_inner_expression(),Expression::CallExpression(c) if matches!(self.graph.operation(file,c)?,Ty::Method(t,method) if matches!(&**t, Ty::Array(..)) && matches!(method.as_str(),"filter"|"toSorted"|"slice")))
+                }
+                _ => false,
+            };
+            if collection_output {
                 if declared
                     .get(&name)
                     .is_some_and(|d| !d.attributes.is_empty())
@@ -404,41 +564,16 @@ impl<'a> Lower<'a, '_> {
                         "unsupported collection output policy",
                     ));
                 }
-                self.mapped(f, c, &name, view, id)?;
+                self.collection_output(f, e, &name, view, id)?;
                 continue;
             }
             let mut fields = Map::new();
             let mut template = None;
             let (value, dynamic) = if name == "[UI]" {
-                let root = match e.get_inner_expression() {
-                    Expression::JSXElement(x) => self.element(&mut f, &mut projection, x)?,
-                    Expression::JSXFragment(x) => {
-                        projection.nodes += 1;
-                        TemplateNode::Fragment {
-                            children: self.children(&mut f, &mut projection, &x.children)?,
-                        }
-                    }
-                    _ => return Err(f.fail("return JSX for UI")),
-                };
+                let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
-                self.plan.templates.insert(
-                    tid,
-                    TemplateDef {
-                        view,
-                        root,
-                        holes: std::mem::take(&mut projection.holes),
-                    },
-                );
-                for node in 0..projection.nodes {
-                    self.plan.labels.insert(
-                        LabelTarget::TemplateExistence {
-                            template: tid,
-                            node,
-                        },
-                        LabelExpr::Dynamic,
-                    );
-                }
+                self.install_template(tid, root, &mut projection);
                 (
                     projection
                         .values
@@ -626,7 +761,7 @@ impl<'a> Lower<'a, '_> {
                     parameters: parameters.clone(),
                     nodes,
                     output: QueryEdge { node, row_type },
-                    viewer_dependent: false,
+                    viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs: inputs.clone(),
                     identity: ElementIdentity::Untraced,
                     row_set_mode: RowSetMode::Strict,
@@ -668,21 +803,43 @@ impl<'a> Lower<'a, '_> {
     }
 }
 
-/// A projection has straight-line, pure expressions. Trace its returned row
+/// A projection has pure expressions and value-producing arms. Trace its returned row
 /// backwards so an unrelated column cannot introduce a binding or a label.
 fn compact(
     block: &mut Block,
     inputs: &mut Set<ViewInput>,
     parameters: &mut Vec<Parameter>,
 ) -> Result<()> {
-    let Exit::Return {
+    let ids = compact_block(block)?;
+    parameters.retain_mut(|p| {
+        if let Some(new) = ids.get(&ValueId(p.id.0)) {
+            p.id = ParameterId(new.0);
+            true
+        } else {
+            match p.source {
+                ParameterSource::Input { input } => inputs.remove(&ViewInput::Binding { input }),
+                ParameterSource::Viewer => inputs.remove(&ViewInput::Viewer),
+                ParameterSource::CurrentDate => inputs.remove(&ViewInput::CurrentDate),
+                _ => false,
+            };
+            false
+        }
+    });
+    Ok(())
+}
+
+fn compact_block(block: &mut Block) -> Result<Map<ValueId, ValueId>> {
+    let (Exit::Return {
         value: Some(result),
-    } = &mut block.exit
+    }
+    | Exit::Yield {
+        value: Some(result),
+    }) = &mut block.exit
     else {
         unreachable!()
     };
     let mut live = Set::from([*result]);
-    let first = parameters.len();
+    let first = block.parameters.len();
     for (i, ins) in block.instructions.iter_mut().enumerate().rev() {
         if ins.result.is_none() {
             return Err(Error::error(
@@ -692,6 +849,16 @@ fn compact(
             ));
         }
         if live.contains(&ValueId((first + i) as u32)) {
+            if let Operation::If { yes, no, .. } = &mut ins.operation {
+                for arm in [yes, no] {
+                    let live = compact_block(&mut arm.body)?;
+                    let mut arg = 0;
+                    arm.arguments.retain(|_| {
+                        arg += 1;
+                        live.contains_key(&ValueId(arg - 1))
+                    });
+                }
+            }
             operands(&mut ins.operation, |id| {
                 live.insert(*id);
             })?;
@@ -707,17 +874,6 @@ fn compact(
         i += 1;
         live.contains(&ValueId(i - 1))
     });
-    parameters.retain_mut(|p| {
-        if let Some(new) = ids.get(&ValueId(p.id.0)) {
-            p.id = ParameterId(new.0);
-            true
-        } else {
-            if let ParameterSource::Input { input } = p.source {
-                inputs.remove(&ViewInput::Binding { input });
-            }
-            false
-        }
-    });
     block.instructions.retain(|_| {
         i += 1;
         live.contains(&ValueId(i - 1))
@@ -726,23 +882,37 @@ fn compact(
         operands(&mut ins.operation, |id| *id = ids[id])?;
     }
     *result = ids[result];
-    Ok(())
+    Ok(ids)
 }
 
 fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<()> {
     match op {
         Operation::Constant { .. } | Operation::RowScan { .. } => {}
+        Operation::If { condition, yes, no } => {
+            visit(condition);
+            yes.arguments
+                .iter_mut()
+                .chain(&mut no.arguments)
+                .for_each(visit);
+        }
         Operation::NumberArithmetic { left, right, .. }
         | Operation::NumberCompare { left, right, .. }
+        | Operation::EnumEq { left, right }
         | Operation::BoolEq { left, right } => {
             visit(left);
             visit(right);
         }
-        Operation::Not { value }
+        Operation::ContextNumber { value }
+        | Operation::OptionalIsSome { value }
+        | Operation::Not { value }
         | Operation::NumberNegate { value }
         | Operation::ArrayLen { array: value }
         | Operation::Convert { value, .. } => visit(value),
         Operation::ArrayNew { elements }
+        | Operation::Library {
+            arguments: elements,
+            ..
+        }
         | Operation::Call {
             arguments: elements,
             ..

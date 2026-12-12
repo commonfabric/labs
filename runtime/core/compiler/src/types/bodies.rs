@@ -124,13 +124,17 @@ impl<'a> Checker<'a, '_> {
             (None, Some(t)) => t,
             (Some(e), Some(t)) => {
                 let actual = self.checked(e, &t)?;
-                if let Some(k) = &key
-                    && matches!(t, T::Union(_))
-                    && matches!(actual, T::Record(_))
-                {
-                    self.flow.facts.insert((k.clone(), vec![]), actual);
+                if matches!(actual, T::Handler(..)) {
+                    actual
+                } else {
+                    if let Some(k) = &key
+                        && matches!(t, T::Union(_))
+                        && matches!(actual, T::Record(_))
+                    {
+                        self.flow.facts.insert((k.clone(), vec![]), actual);
+                    }
+                    t
                 }
-                t
             }
             (Some(e), None) => {
                 let t = self.expr(e, None)?;
@@ -265,6 +269,11 @@ impl<'a> Checker<'a, '_> {
     ) -> Result<Ty> {
         self.body_depth += 1;
         let prior = std::mem::take(&mut self.flow);
+        for ((key, path), ty) in &prior.facts {
+            if path.is_empty() && self.sources[key.0.as_str()].stable.contains(&key.1) {
+                self.flow.facts.insert((key.clone(), vec![]), ty.clone());
+            }
+        }
         let mut results = vec![];
         let ends = if expression
             && let [Statement::ExpressionStatement(st)] = body.statements.as_slice()

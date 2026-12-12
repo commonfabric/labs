@@ -28,6 +28,14 @@ pub(crate) struct Body<'a> {
 }
 
 impl<'a> Body<'a> {
+    fn function(f: &'a Function<'a>) -> Option<Self> {
+        Some(Self {
+            params: &f.params,
+            body: f.body.as_deref()?,
+            expression: false,
+        })
+    }
+
     pub fn arrow(f: &'a ArrowFunctionExpression<'a>) -> Self {
         Self {
             params: &f.params,
@@ -93,14 +101,11 @@ impl<'a> Graph<'a, '_> {
 
     pub fn helper(&self, key: &Key) -> Option<Body<'a>> {
         if let Some(AstKind::Function(f)) = self.sources[key.0.as_str()].decls.get(&key.1) {
-            return Some(Body {
-                params: &f.params,
-                body: f.body.as_deref()?,
-                expression: false,
-            });
+            return Body::function(f);
         }
         match self.initializer(key)? {
             Expression::ArrowFunctionExpression(f) => Some(Body::arrow(f)),
+            Expression::FunctionExpression(f) => Body::function(f),
             _ => None,
         }
     }
@@ -129,14 +134,38 @@ impl<'a> Graph<'a, '_> {
         Ok(free)
     }
 
+    /// Resolves a callback in its defining module, including a named re-export.
+    pub fn resolved_callback(
+        &self,
+        file: &str,
+        call: &'a CallExpression<'a>,
+    ) -> Result<(String, Body<'a>)> {
+        if let [arg] = call.arguments.as_slice()
+            && let Some(Expression::Identifier(id)) =
+                arg.as_expression().map(Expression::get_inner_expression)
+            && let Some(key) = self.target(file, id)
+            && let Some(body) = self.helper(&key)
+        {
+            return Ok((key.0, body));
+        }
+        Ok((file.into(), self.callback(file, call)?))
+    }
+
     pub fn callback(&self, file: &str, call: &'a CallExpression<'a>) -> Result<Body<'a>> {
         if let [arg] = call.arguments.as_slice()
-            && let Some(Expression::ArrowFunctionExpression(f)) =
-                arg.as_expression().map(Expression::get_inner_expression)
+            && let Some(e) = arg.as_expression()
         {
-            return Ok(Body::arrow(f));
+            match e.get_inner_expression() {
+                Expression::ArrowFunctionExpression(f) => return Ok(Body::arrow(f)),
+                Expression::FunctionExpression(f) => {
+                    if let Some(body) = Body::function(f) {
+                        return Ok(body);
+                    }
+                }
+                _ => {}
+            }
         }
-        Err(self.error(file, call.span, "PLAN-4", "use a single arrow callback"))
+        Err(self.error(file, call.span, "PLAN-4", "use a single function callback"))
     }
 
     pub fn declaration(&self, file: &str, call: &CallExpression) -> String {

@@ -125,21 +125,30 @@ fn require(ok: bool, reason: &str) -> Result<(), LockError> {
     }
 }
 
-/// Matches the TypeScript compiler's default lineage over reachable pattern
-/// bindings. Ancillary files still participate in the source hash.
-pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
+/// Collects modules reachable through imports from the requested entry.
+pub(crate) fn reachable<'a>(analysis: &'a crate::Analysis, entry: &'a str) -> BTreeSet<&'a str> {
     let mut seen = BTreeSet::new();
     let mut pending = vec![entry];
-    let mut names: Vec<&String> = vec![];
+
     while let Some(file) = pending.pop() {
         if !seen.insert(file) {
             continue;
         }
         if let Some(module) = analysis.get(file) {
-            names.extend(&module.pattern_names);
             pending.extend(module.imports.iter().map(String::as_str));
         }
     }
+    seen
+}
+
+/// Matches the TypeScript compiler's default lineage over reachable pattern
+/// bindings. Ancillary files still participate in the source hash.
+pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
+    let mut names: Vec<&String> = reachable(analysis, entry)
+        .into_iter()
+        .filter_map(|file| analysis.get(file))
+        .flat_map(|module| &module.pattern_names)
+        .collect();
     names.sort_unstable();
     let bytes = serde_json::to_vec(&names).expect("strings serialize to JSON");
     format!("{:x}", Sha256::digest(bytes))

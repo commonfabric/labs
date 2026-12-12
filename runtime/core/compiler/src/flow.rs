@@ -247,6 +247,9 @@ pub(crate) fn derive(
                 Operation::RowCreate { relation, .. } => {
                     effects.creates.insert(*relation);
                 }
+                Operation::Context { value } => {
+                    effects.context.insert(value.clone());
+                }
                 Operation::RowScan { relation } => {
                     effects.reads.relations.insert(*relation);
                 }
@@ -259,6 +262,7 @@ pub(crate) fn derive(
                 } => {
                     calls.insert(*function);
                     let e = &plan.functions[function.0 as usize].effects;
+                    effects.context.extend(e.context.iter().cloned());
                     effects.creates.extend(&e.creates);
                     effects.reads.relations.extend(&e.reads.relations);
                     effects.reads.fields.extend(e.reads.fields.iter().cloned());

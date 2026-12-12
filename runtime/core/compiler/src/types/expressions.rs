@@ -61,7 +61,16 @@ impl<'a> Checker<'a, '_> {
                 .filter(|x| {
                     x.fields()
                         .and_then(|f| f.get(&n))
-                        .is_some_and(|f| (&f.ty == v) == equal)
+                        .is_some_and(|f| match &f.ty {
+                            T::Union(tags) => {
+                                if equal {
+                                    tags.contains(v)
+                                } else {
+                                    tags.iter().any(|tag| tag != v)
+                                }
+                            }
+                            t => (t == v) == equal,
+                        })
                 })
                 .cloned()
                 .collect();
@@ -246,10 +255,19 @@ impl<'a> Checker<'a, '_> {
         }
         if write
             && let Some((_, f)) = m.static_property_info()
-            && obj
-                .fields()
-                .and_then(|fs| fs.get(f))
-                .is_none_or(|f| f.readonly)
+            && match &obj {
+                T::Union(arms) => {
+                    let first = arms[0].fields().and_then(|fs| fs.get(f));
+                    first.is_none_or(|x| x.readonly)
+                        || arms
+                            .iter()
+                            .any(|t| t.fields().and_then(|fs| fs.get(f)) != first)
+                }
+                _ => obj
+                    .fields()
+                    .and_then(|fs| fs.get(f))
+                    .is_none_or(|f| f.readonly),
+            }
         {
             return Err(self.error(m.span(), "field is not writable"));
         }
@@ -304,7 +322,10 @@ impl<'a> Checker<'a, '_> {
                     if let Some(t) = xs.iter().find(|x| {
                         x.fields()
                             .and_then(|f| f.get(&key))
-                            .is_some_and(|f| f.ty == T::Literal(literal(l)))
+                            .is_some_and(|f| match &f.ty {
+                                T::Union(tags) => tags.contains(&T::Literal(literal(l))),
+                                t => *t == T::Literal(literal(l)),
+                            })
                     }) {
                         want = Some(t.clone());
                         break;
@@ -328,16 +349,22 @@ impl<'a> Checker<'a, '_> {
                         return Err(self.bad(p.span, "write a data field"));
                     }
                     let k = self.property_key(&p.key)?;
-                    let ty = if let Some(f) = fields.and_then(|fs| fs.get(&k)) {
-                        self.checked(&p.value, &f.ty)?;
-                        f.ty.clone()
+                    let field = if let Some(f) = fields.and_then(|fs| fs.get(&k)) {
+                        let mut field = f.clone();
+                        let actual = self.checked(&p.value, &f.ty)?;
+                        field.ty = if matches!(f.ty.present(), T::Union(_) | T::Literal(_)) {
+                            actual
+                        } else {
+                            actual.wide()
+                        };
+                        field
                     } else {
                         if fields.is_some() && k != "[UI]" {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
-                        self.expr(&p.value, None)?.wide()
+                        Field::new(self.expr(&p.value, None)?.wide())
                     };
-                    fs.insert(k, Field::new(ty));
+                    fs.insert(k, field);
                 }
             }
         }
@@ -494,7 +521,8 @@ impl<'a> Checker<'a, '_> {
                 c.flow.facts.retain(|k, v| saved.get(k) == Some(v));
                 if op == "??" && matches!(a, T::Undefined | T::Null) {
                     b
-                } else if op == "&&" && b == T::View {
+                } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
+                {
                     T::View
                 } else if op == "??" || op == "||" {
                     c.join(a.present(), b, s)?
@@ -506,11 +534,25 @@ impl<'a> Checker<'a, '_> {
                 c.expr(&x.test, None)?;
                 let saved = c.flow.facts.clone();
                 c.narrow(&x.test, true)?;
-                let a = c.expr(&x.consequent, expected)?;
+                let empty = |e: &Expression| matches!(e.get_inner_expression(), Expression::ArrayExpression(a) if a.elements.is_empty());
+                let deferred = expected.is_none() && empty(&x.consequent);
+                let a = if deferred {
+                    None
+                } else {
+                    Some(c.expr(&x.consequent, expected)?)
+                };
                 let yes = std::mem::replace(&mut c.flow.facts, saved);
                 c.narrow(&x.test, false)?;
-                let b = c.expr(&x.alternate, expected)?;
+                let context = expected.or_else(|| {
+                    a.as_ref()
+                        .filter(|t| empty(&x.alternate) && matches!(t, T::Array(..)))
+                });
+                let b = c.expr(&x.alternate, context)?;
                 c.flow.facts.retain(|k, v| yes.get(k) == Some(v));
+                let a = match a {
+                    Some(t) => t,
+                    None => c.expr(&x.consequent, Some(&b))?,
+                };
                 c.join(a, b, s)?
             }
             AssignmentExpression(a) => {
