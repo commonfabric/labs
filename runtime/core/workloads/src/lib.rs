@@ -12,6 +12,7 @@ use commonfabric_core_ir::{
 };
 
 mod examples;
+pub mod lunch_poll;
 pub use examples::{generated_plan, sample_flow_check, sample_plan};
 
 /// Assembles typed plan sections in the same order the executable codec uses.
