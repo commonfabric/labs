@@ -138,10 +138,7 @@ impl Read<'_, '_> {
                         best = value;
                     }
                 }
-                let label = self
-                    .labels
-                    .join_ids(&self.observation, &best.label)
-                    .map_err(|_| Refusal::Refused)?;
+                let label = cfc::join(self.labels, &self.observation, &best.label)?;
                 return Ok(Datum::new((*best.value).clone(), label));
             }
             AggregateKind::Sum | AggregateKind::Average => {
@@ -197,10 +194,7 @@ impl Read<'_, '_> {
 
     fn canonical_distinct(&mut self, value: Datum) -> Result<Datum, Refusal> {
         self.charge(1)?;
-        let label = self
-            .labels
-            .join_ids(&self.observation, &value.label)
-            .map_err(|_| Refusal::Refused)?;
+        let label = cfc::join(self.labels, &self.observation, &value.label)?;
         let value = match &*value.value {
             Value::Number(number) if number.bits() == (-0.0_f64).to_bits() => {
                 Value::Number(Number::new(0.0))

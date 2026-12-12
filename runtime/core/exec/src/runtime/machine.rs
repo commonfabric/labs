@@ -27,7 +27,7 @@ struct Failure(Box<FailureKind>);
 
 enum FailureKind {
     Run(RunFault),
-    Policy(PolicyError),
+    Policy,
 }
 
 impl From<RunFault> for Failure {
@@ -44,8 +44,8 @@ impl From<super::numeric::NumericFault> for Failure {
 }
 
 impl From<PolicyError> for Failure {
-    fn from(value: PolicyError) -> Self {
-        Self(Box::new(FailureKind::Policy(value)))
+    fn from(_: PolicyError) -> Self {
+        Self(Box::new(FailureKind::Policy))
     }
 }
 
@@ -194,7 +194,7 @@ pub(crate) fn execute(
     origin: ExecutionOrigin,
     labels: &mut LabelDictionary,
     budget: u64,
-) -> Result<(Run, Option<FunctionId>), PolicyError> {
+) -> Result<(Run, Option<FunctionId>), crate::Refusal> {
     let environment = Evaluator {
         world,
         ..*evaluator
@@ -247,12 +247,12 @@ pub(crate) fn execute(
         Ok(value) => Ok(value),
         Err(Failure(cause)) => {
             let fault = match *cause {
-                FailureKind::Policy(error) => return Err(error),
+                FailureKind::Policy => return Err(crate::Refusal::Refused),
                 FailureKind::Run(fault) => fault,
             };
             vm.overlay.staged.clear();
-            let label = vm.current_label()?;
-            vm.observe(&label)?;
+            let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
+            vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
             Err(FaultObservation { fault, label })
         }
     };
@@ -278,48 +278,61 @@ pub(crate) fn execute(
 }
 
 impl<'p> Machine<'p, '_, '_> {
+    /// Accumulates a dependency, validating even the first label.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn join_label(
+    fn accumulate(
         labels: &mut LabelDictionary,
-        left: Option<&TimedLabel>,
-        right: &TimedLabel,
-    ) -> Result<TimedLabel, PolicyError> {
-        Ok(match left {
-            Some(left) => labels.join_ids(left, right)?,
+        target: &mut Option<TimedLabel>,
+        label: &TimedLabel,
+    ) -> Step<()> {
+        *target = Some(match target {
+            Some(left) => Self::join(labels, left, label)?,
             None => {
-                labels.resolve(right)?;
-                right.clone()
+                labels.resolve(label)?;
+                label.clone()
             }
-        })
+        });
+        Ok(())
     }
 
-    fn observe(&mut self, label: &TimedLabel) -> Result<(), PolicyError> {
-        self.fuel_label = Some(Self::join_label(
-            self.labels,
-            self.fuel_label.as_ref(),
-            label,
-        )?);
+    /// Converts kernel errors at the join boundary. A policy failure
+    /// refuses the whole run, including any pending fault observation.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn join(
+        labels: &mut LabelDictionary,
+        left: &TimedLabel,
+        right: &TimedLabel,
+    ) -> Step<TimedLabel> {
+        labels.join_ids(left, right).map_err(Failure::from)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn join_into(
+        labels: &mut LabelDictionary,
+        left: Option<&TimedLabel>,
+        right: &mut TimedLabel,
+    ) -> Step<()> {
+        if let Some(left) = left {
+            *right = Self::join(labels, left, right)?;
+        } else {
+            labels.resolve(right)?;
+        }
         Ok(())
+    }
+
+    fn observe(&mut self, label: &TimedLabel) -> Step<()> {
+        Self::accumulate(self.labels, &mut self.fuel_label, label)
     }
 
     fn operand(&mut self, label: &TimedLabel) -> Step<()> {
         self.observe(label)?;
-        self.operands = Some(Self::join_label(
-            self.labels,
-            self.operands.as_ref(),
-            label,
-        )?);
-        Ok(())
+        Self::accumulate(self.labels, &mut self.operands, label)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn operation_label(&mut self) -> Step<TimedLabel> {
-        self.current_label().map_err(Failure::from)
-    }
-
-    fn current_label(&mut self) -> Result<TimedLabel, PolicyError> {
         match (&self.branch, &self.operands) {
-            (Some(a), Some(b)) => self.labels.join_ids(a, b),
+            (Some(a), Some(b)) => Self::join(self.labels, a, b),
             (Some(label), None) | (None, Some(label)) => Ok(label.clone()),
             (None, None) => Ok(self.labels.public()),
         }
@@ -327,17 +340,14 @@ impl<'p> Machine<'p, '_, '_> {
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn branch_on(&mut self) -> Step<()> {
-        if let Some(label) = &self.operands {
-            self.branch = Some(match &self.branch {
-                Some(branch) => self.labels.join_ids(branch, label)?,
-                None => label.clone(),
-            });
+        if self.operands.is_some() {
+            self.branch = Some(self.operation_label()?);
         }
         Ok(())
     }
 
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        value.label = Self::join_label(self.labels, self.branch.as_ref(), &value.label)?;
+        Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
         Ok(value)
     }
 
@@ -347,7 +357,7 @@ impl<'p> Machine<'p, '_, '_> {
             let current = &cell.borrow().datum;
             datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
-            datum.label = self.labels.join_ids(&datum.label, &current.label)?;
+            datum.label = Self::join(self.labels, &datum.label, &current.label)?;
         }
         self.operand(&datum.label)?;
         Ok(datum)
@@ -735,12 +745,14 @@ impl<'p> Machine<'p, '_, '_> {
     ) -> Step<Datum> {
         self.branch_on()?;
         let branch = self.branch.clone().unwrap_or_else(|| self.labels.public());
-        let mut world = self.environment.world.clone();
-        super::apply_rows(
-            &mut world,
-            &self.overlay.staged,
-            self.environment.session.partition(),
-        );
+        let mut world = std::borrow::Cow::Borrowed(self.environment.world);
+        if !self.overlay.staged.is_empty() {
+            super::apply_rows(
+                world.to_mut(),
+                &self.overlay.staged,
+                self.environment.session.partition(),
+            );
+        }
         let evaluator = Evaluator {
             world: &world,
             depth,

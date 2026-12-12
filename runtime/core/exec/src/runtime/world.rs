@@ -158,6 +158,7 @@ impl EmbeddingBinding {
 #[derive(Clone, Default)]
 pub struct World {
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
     pub partitions: RowTable<Vec<u8>>,
@@ -401,6 +402,20 @@ impl RowKey {
 }
 
 impl World {
+    // Browser snapshots carry confirmed results. Only a host with a
+    // snapshot reader can install a binding for a new embedding request.
+    pub(super) fn embedding(&self, sink: &str) -> Option<&EmbeddingBinding> {
+        #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+        {
+            self.embeddings.get(sink)
+        }
+        #[cfg(all(not(feature = "server"), target_arch = "wasm32"))]
+        {
+            let _ = sink;
+            None
+        }
+    }
+
     /// Retains row identity order within each occurrence position.
     pub(super) fn sort_keys(&self, keys: &mut [RowKey]) {
         let position = |key: &RowKey| {

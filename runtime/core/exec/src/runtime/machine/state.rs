@@ -5,11 +5,14 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{
-    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel, integrity_satisfies_floor,
+    FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary, TimedLabel,
+    integrity_satisfies_floor,
 };
 
 use super::{Datum, Failure, Frame, Machine, RunFault, Step, Value};
-use crate::runtime::{Change, Destination, Read, Reference, Row, RowKey, Staged, World};
+use crate::runtime::{
+    Change, Destination, Read, Reference, Row, RowKey, SnapshotReader, Staged, World,
+};
 
 impl Machine<'_, '_, '_> {
     pub(super) fn reference(value: &Datum) -> Step<&Reference> {
@@ -59,10 +62,15 @@ impl Machine<'_, '_, '_> {
             .map_err(|_| Failure::policy_unavailable())
     }
 
-    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
+    /// Records the row dependency before resolving its membership label.
+    fn link_label(&mut self, key: &RowKey, link: &Datum) -> Step<TimedLabel> {
         self.overlay.reads.rows.insert(key.clone());
         let relation = self.relation_existence(key.relation)?;
-        let label = self.labels.join_ids(&relation, &link.label)?;
+        Self::join(self.labels, &relation, &link.label)
+    }
+
+    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
+        let label = self.link_label(key, link)?;
         self.use_read_label(&label)?;
         let last_existence = self
             .row(key)
@@ -85,7 +93,7 @@ impl Machine<'_, '_, '_> {
                     .filter(|_| self.environment.in_scope(key))
             });
         if let Some(actual) = last_existence.cloned() {
-            let label = self.labels.join_ids(&label, &actual)?;
+            let label = Self::join(self.labels, &label, &actual)?;
             self.use_read_label(&label)?;
         }
         // Updating the observation leaves the overlay and snapshot unchanged.
@@ -198,13 +206,11 @@ impl Machine<'_, '_, '_> {
 
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
         let key = Self::row_key(link)?;
-        self.overlay.reads.rows.insert(key.clone());
-        let relation = self.relation_existence(key.relation)?;
-        let label = self.labels.join_ids(&relation, &link.label)?;
+        let label = self.link_label(key, link)?;
         // RULING-NEEDED: LABEL-80
         // A membership floor checks evidence at admission. The snapshot has
         // no common witness guaranteed for every present and absent answer.
-        let label = self.labels.join_ids(&label, &self.labels.public())?;
+        let label = Self::join(self.labels, &label, &self.labels.public())?;
         self.use_read_label(&label)?;
         Ok(self.row(key).is_some())
     }
@@ -304,6 +310,11 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn resolve<'a>(labels: &'a LabelDictionary, label: &'a TimedLabel) -> Step<&'a FactoredLabel> {
+        labels.resolve(label).map_err(Failure::from)
+    }
+
     /// Retains evidence only for the exact reference witnessed in this run.
     fn remember_representation(&mut self, value: &Datum) -> Step<()> {
         let inner = match &*value.value {
@@ -311,7 +322,7 @@ impl Machine<'_, '_, '_> {
             value => value,
         };
         if let Value::Reference(Reference::Row(key)) = inner {
-            for atom in self.labels.resolve(&value.label)?.integrity() {
+            for atom in Self::resolve(self.labels, &value.label)?.integrity() {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
                     if prior.is_some_and(|other| other != *subject) {
@@ -405,7 +416,7 @@ impl Machine<'_, '_, '_> {
                     _ => return Ok(None),
                 };
                 Ok(Some(integrity_satisfies_floor(
-                    self.labels.resolve(label)?.integrity(),
+                    Self::resolve(self.labels, label)?.integrity(),
                     &[pattern],
                     &Default::default(),
                 )))
@@ -431,13 +442,12 @@ impl Machine<'_, '_, '_> {
         &mut self,
         key: &RowKey,
         field: FieldId,
-        value: &Value,
-        label: TimedLabel,
+        datum: &mut Datum,
         creating: bool,
-    ) -> Step<TimedLabel> {
+    ) -> Step<()> {
         let column = &self.plan.relations[&key.relation].fields[&field];
         let Some(policy) = column.floor.map(|id| &self.plan.policies[&id]) else {
-            return Ok(label);
+            return Ok(());
         };
         let mut evidence = Vec::new();
         // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
@@ -489,7 +499,7 @@ impl Machine<'_, '_, '_> {
                 }
             } else {
                 // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
-                match value {
+                match &*datum.value {
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
@@ -508,9 +518,9 @@ impl Machine<'_, '_, '_> {
             evidence.push(claim);
         }
         if evidence.is_empty() {
-            return Ok(label);
+            return Ok(());
         }
-        let observed = self.labels.resolve(&label)?;
+        let observed = Self::resolve(self.labels, &datum.label)?;
         evidence.extend_from_slice(observed.integrity());
         stable_sort_by(&mut evidence, Ord::cmp);
         evidence.dedup();
@@ -521,7 +531,8 @@ impl Machine<'_, '_, '_> {
             },
             observed.exchange_units().to_vec(),
         )?;
-        Ok(self.labels.intern(value)?)
+        datum.label = self.labels.intern(value)?;
+        Ok(())
     }
 
     fn writer_allowed(&self, destination: &Destination) -> bool {
@@ -550,12 +561,18 @@ impl Machine<'_, '_, '_> {
         })
     }
 
-    pub(super) fn read(&mut self, request: Read) -> Step<Datum> {
+    // Evaluate operands and observe the branch even when the host has
+    // no reader. Only an installed reader needs the request payload.
+    pub(super) fn read(&mut self, request: impl FnOnce() -> Read) -> Step<Datum> {
         self.branch_on()?;
         let reader = self
             .environment
-            .reader
+            .snapshot_reader()
             .ok_or_else(Failure::policy_unavailable)?;
+        self.read_from(reader, request())
+    }
+
+    fn read_from(&mut self, reader: &dyn SnapshotReader, request: Read) -> Step<Datum> {
         let read = match reader.read(
             request,
             self.environment.world,
@@ -703,12 +720,13 @@ impl Machine<'_, '_, '_> {
             .map(|label| self.overwrite_label(label, &attempted))
             .transpose()?;
         for entry in &mut changes {
-            entry.label = Self::join_label(self.labels, admission.as_ref(), &entry.label)?;
+            Self::join_into(self.labels, admission.as_ref(), &mut entry.label)?;
             self.charge(1)?;
             if let Change::Set(key, field, value) = &mut entry.change {
-                let label = Self::join_label(self.labels, overwrite.as_ref(), &value.label)?;
-                let label = self.attest(key, *field, &value.value, label, false)?;
-                let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
+                Self::join_into(self.labels, overwrite.as_ref(), &mut value.label)?;
+                self.attest(key, *field, value, false)?;
+                let has_integrity_floor =
+                    self.admit(&entry.destination, &value.label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -716,23 +734,24 @@ impl Machine<'_, '_, '_> {
                     .get(&(key.relation, *field))
                     .ok_or_else(Failure::policy_unavailable)?;
                 let existence = self.relation_existence(key.relation)?;
-                let readable_at = self.labels.join_ids(declared, &existence)?;
+                let readable_at = Self::join(self.labels, declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
                 // RULING-NEEDED: LABEL-92
-                if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
+                if !has_integrity_floor
+                    && !self.preserves_field_integrity(key, *field, &value.label)?
+                {
                     return Err(Failure::write_refused(&entry.site));
                 }
-                value.label = label;
             } else {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                row.existence = Self::join_label(self.labels, admission.as_ref(), &row.existence)?;
+                Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
-                    let label = Self::join_label(self.labels, self.branch.as_ref(), &value.label)?;
-                    value.label = self.attest(key, *field, &value.value, label, true)?;
+                    Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
+                    self.attest(key, *field, value, true)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -747,8 +766,7 @@ impl Machine<'_, '_, '_> {
                 Change::Create(..) | Change::Set(..) => {}
                 change => {
                     for value in change.payloads() {
-                        value.label =
-                            Self::join_label(self.labels, self.branch.as_ref(), &value.label)?;
+                        Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
                     }
                 }
             }
@@ -763,8 +781,8 @@ impl Machine<'_, '_, '_> {
         admission: &TimedLabel,
         attempted: &TimedLabel,
     ) -> Step<TimedLabel> {
-        let observed = self.labels.resolve(admission)?;
-        let integrity = self.labels.resolve(attempted)?.integrity();
+        let observed = Self::resolve(self.labels, admission)?;
+        let integrity = Self::resolve(self.labels, attempted)?.integrity();
         if observed.integrity() == integrity {
             return Ok(admission.clone());
         }
@@ -788,8 +806,8 @@ impl Machine<'_, '_, '_> {
         let Some(previous) = previous_field_label(self.environment.world, key, field) else {
             return Ok(true);
         };
-        let previous = self.labels.resolve(previous)?.integrity();
-        let replacement = self.labels.resolve(replacement)?.integrity();
+        let previous = Self::resolve(self.labels, previous)?.integrity();
+        let replacement = Self::resolve(self.labels, replacement)?.integrity();
         Ok(previous
             .iter()
             .all(|atom| replacement.binary_search(atom).is_ok()))
@@ -839,8 +857,8 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
-        let attempted = self.operation_label()?;
-        value.label = self.attest(key, field, &value.value, attempted, false)?;
+        value.label = self.operation_label()?;
+        self.attest(key, field, &mut value, false)?;
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
@@ -902,8 +920,8 @@ impl Machine<'_, '_, '_> {
                 return Err(Failure::invalid_value());
             }
             Self::storable(&value)?;
-            let attempted = self.labels.join_ids(&existence, &value.label)?;
-            value.label = self.attest(&key, *field, &value.value, attempted, true)?;
+            Self::join_into(self.labels, Some(&existence), &mut value.label)?;
+            self.attest(&key, *field, &mut value, true)?;
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {
