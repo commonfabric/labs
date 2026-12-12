@@ -1,0 +1,347 @@
+/* Observe SQLite I/O and bound WAL writes. */
+
+#include <sqlite3.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <unistd.h>
+
+/* SQLite's file-control interface exposes sqlite3_file, but no Unix fd.
+ * This prefix of the bundled unixFile must match the pinned amalgamation. */
+#if SQLITE_VERSION_NUMBER != 3046000
+#error Recheck the bundled SQLite unixFile layout before upgrading
+#endif
+typedef struct {
+    sqlite3_file file;
+    sqlite3_vfs *vfs;
+    void *inode;
+    int fd;
+    unsigned char lock;
+    unsigned short flags;
+} UnixFilePrefix;
+
+enum { UNIX_DIRSYNC = 0x08 };
+static int (*open_directory)(const char *, int *);
+#endif
+
+typedef struct {
+    sqlite3_file file;
+    const sqlite3_io_methods *methods;
+    int wal_frame_size;
+    sqlite3_int64 wal_limit_bytes;
+    sqlite3_int64 wal_first_frame;
+    int wal_limit_hit;
+    int wal_abort_unconfirmed;
+    int wal_pad_commit;
+    int wal_commit_reserved;
+#ifdef __APPLE__
+    const char *path;
+    sqlite3_int64 last_synced_wal_size;
+    sqlite3_int64 wal_write_end;
+#endif
+} ObservedFile;
+
+static sqlite3_vfs vfs;
+static sqlite3_vfs *original_vfs;
+static _Thread_local uint64_t bytes_read;
+static _Thread_local uint64_t bytes_written;
+static _Thread_local uint64_t syncs;
+static _Thread_local uint64_t full_syncs;
+#ifdef __APPLE__
+enum { FAIL_COMMIT_SYNC = 1, FAIL_WAL_CLEANUP = 2, FAIL_WAL_CLEANUP_SYNC = 3 };
+static _Thread_local int fail_fullfsync;
+
+void cf_store_fail_fullfsync(int fail) {
+    fail_fullfsync = fail;
+}
+#endif
+
+static sqlite3_file *underlying(sqlite3_file *file) {
+    return (sqlite3_file *)((ObservedFile *)file + 1);
+}
+
+#define FORWARD(name, declaration, arguments)                              \
+    static int name declaration {                                         \
+        return ((ObservedFile *)file)->methods->x##name arguments;          \
+    }
+
+FORWARD(Close, (sqlite3_file *file), (underlying(file)))
+FORWARD(Truncate, (sqlite3_file *file, sqlite3_int64 size),
+        (underlying(file), size))
+FORWARD(FileSize, (sqlite3_file *file, sqlite3_int64 *size),
+        (underlying(file), size))
+FORWARD(Lock, (sqlite3_file *file, int flags), (underlying(file), flags))
+FORWARD(Unlock, (sqlite3_file *file, int flags), (underlying(file), flags))
+FORWARD(CheckReservedLock, (sqlite3_file *file, int *result),
+        (underlying(file), result))
+FORWARD(FileControl, (sqlite3_file *file, int command, void *arg),
+        (underlying(file), command, arg))
+FORWARD(SectorSize, (sqlite3_file *file), (underlying(file)))
+FORWARD(DeviceCharacteristics, (sqlite3_file *file), (underlying(file)))
+FORWARD(ShmMap,
+        (sqlite3_file *file, int page, int size, int extend, void volatile **result),
+        (underlying(file), page, size, extend, result))
+FORWARD(ShmLock, (sqlite3_file *file, int offset, int size, int flags),
+        (underlying(file), offset, size, flags))
+FORWARD(ShmUnmap, (sqlite3_file *file, int remove), (underlying(file), remove))
+
+static void ShmBarrier(sqlite3_file *file) {
+    ((ObservedFile *)file)->methods->xShmBarrier(underlying(file));
+}
+
+static int Read(sqlite3_file *file, void *buffer, int size, sqlite3_int64 offset) {
+    int result = ((ObservedFile *)file)->methods->xRead(underlying(file), buffer, size, offset);
+    if (result == SQLITE_OK) bytes_read += (uint64_t)size;
+    return result;
+}
+
+enum { WAL_HEADER_SIZE = 32, WAL_FRAME_HEADER_SIZE = 24 };
+
+static int exceeds_wal_budget(ObservedFile *file, const unsigned char *buffer,
+                              int size, sqlite3_int64 offset) {
+    if (file->wal_frame_size == 0 || offset < WAL_HEADER_SIZE) return 0;
+    if (file->wal_first_frame == 0) file->wal_first_frame = offset;
+
+    sqlite3_int64 end = offset + size;
+    // With cache spill off, SQLite writes consecutive frames. A nonzero
+    // database size in the frame header marks the commit. Reserve any sector
+    // padding before publishing that header, so rejection can only leave
+    // uncommitted frames in the WAL. Padding repeats the commit mark.
+    if (!file->wal_commit_reserved && size == WAL_FRAME_HEADER_SIZE &&
+        (offset - WAL_HEADER_SIZE) % file->wal_frame_size == 0 &&
+        (buffer[4] || buffer[5] || buffer[6] || buffer[7])) {
+        end = offset + file->wal_frame_size;
+        sqlite3_file *inner = underlying(&file->file);
+        if (file->wal_pad_commit) {
+            int sector = file->methods->xSectorSize(inner);
+            if (sector < 32) sector = 512;
+            if (sector > 65536) sector = 65536;
+            sqlite3_int64 boundary = (end + sector - 1) / sector * sector;
+            end += (boundary - end + file->wal_frame_size - 1) /
+                   file->wal_frame_size * file->wal_frame_size;
+        }
+        file->wal_commit_reserved = 1;
+    }
+    return end - file->wal_first_frame > file->wal_limit_bytes;
+}
+
+static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64 offset) {
+    ObservedFile *observed = (ObservedFile *)file;
+    if (exceeds_wal_budget(observed, buffer, size, offset)) {
+        observed->wal_limit_hit = 1;
+        return SQLITE_FULL;
+    }
+    int result = observed->methods->xWrite(underlying(file), buffer, size, offset);
+    if (result == SQLITE_OK) {
+        bytes_written += (uint64_t)size;
+#ifdef __APPLE__
+        if (observed->wal_frame_size != 0) {
+            // The first write under the WAL writer lock gives the logical
+            // end of the prior log. A restarted WAL begins at offset zero.
+            if (observed->wal_write_end == 0) {
+                observed->last_synced_wal_size = offset;
+            }
+            if (offset + size > observed->wal_write_end) {
+                observed->wal_write_end = offset + size;
+            }
+        }
+#endif
+    }
+    return result;
+}
+
+#ifdef __APPLE__
+/** Persists removal or invalidation of a failed commit's WAL tail. */
+static int discard_unsynced_wal(ObservedFile *file, int fd) {
+    sqlite3_file *inner = underlying(&file->file);
+    sqlite3_int64 restore_size = file->last_synced_wal_size;
+    if (fail_fullfsync == FAIL_WAL_CLEANUP ||
+        file->methods->xTruncate(inner, restore_size) != SQLITE_OK) {
+        // Recovery stops at an invalid WAL magic number or frame page number.
+        const unsigned char zero[4] = {0};
+        int result = fail_fullfsync == FAIL_WAL_CLEANUP ? SQLITE_IOERR_WRITE :
+            file->methods->xWrite(inner, zero, sizeof(zero), restore_size);
+        if (result != SQLITE_OK) return result;
+    }
+
+    // Persist the cleanup so crash recovery cannot replay the failed commit.
+    if (fail_fullfsync == FAIL_WAL_CLEANUP_SYNC ||
+        fcntl(fd, F_FULLFSYNC, 0) != 0) {
+        return SQLITE_IOERR_FSYNC;
+    }
+    full_syncs++;
+    return SQLITE_OK;
+}
+#endif
+
+static int Sync(sqlite3_file *file, int flags) {
+    ObservedFile *observed = (ObservedFile *)file;
+    int full = (flags & 0x0f) == SQLITE_SYNC_FULL;
+    syncs++;
+#ifdef __APPLE__
+    if (full) {
+        char *inner = (char *)underlying(file);
+        int fd;
+        memcpy(&fd, inner + offsetof(UnixFilePrefix, fd), sizeof(fd));
+        if (fail_fullfsync || fcntl(fd, F_FULLFSYNC, 0) != 0) {
+            // A checkpoint sync can run on a connection that never wrote
+            // these frames. Cleanup belongs to the writer holding the lock.
+            if (observed->wal_frame_size != 0 &&
+                observed->wal_write_end > observed->last_synced_wal_size) {
+                int result = discard_unsynced_wal(observed, fd);
+                if (result != SQLITE_OK) {
+                    observed->wal_abort_unconfirmed = 1;
+                    sqlite3_log(result, "Cannot persist WAL cleanup for %s",
+                                observed->path);
+                }
+            }
+            return SQLITE_IOERR_FSYNC;
+        }
+        if (observed->wal_frame_size != 0 && observed->wal_write_end != 0) {
+            observed->last_synced_wal_size = observed->wal_write_end;
+        }
+        // A newly opened journal also needs its directory entry flushed.
+        unsigned short control;
+        char *control_bytes = inner + offsetof(UnixFilePrefix, flags);
+        memcpy(&control, control_bytes, sizeof(control));
+        if (control & UNIX_DIRSYNC) {
+            int dirfd = -1;
+            if (open_directory(observed->path, &dirfd) == SQLITE_OK
+                && dirfd >= 0) {
+                fsync(dirfd);
+                close(dirfd);
+            }
+            control &= ~UNIX_DIRSYNC;
+            memcpy(control_bytes, &control, sizeof(control));
+        }
+        full_syncs++;
+        return SQLITE_OK;
+    }
+#endif
+    int result = observed->methods->xSync(underlying(file), flags);
+    if (result == SQLITE_OK && full) full_syncs++;
+    return result;
+}
+
+static const sqlite3_io_methods methods_v1 = {
+    .iVersion = 1,
+    .xClose = Close, .xRead = Read, .xWrite = Write, .xTruncate = Truncate,
+    .xSync = Sync, .xFileSize = FileSize, .xLock = Lock, .xUnlock = Unlock,
+    .xCheckReservedLock = CheckReservedLock, .xFileControl = FileControl,
+    .xSectorSize = SectorSize, .xDeviceCharacteristics = DeviceCharacteristics,
+};
+
+static const sqlite3_io_methods methods_v2 = {
+    .iVersion = 2,
+    .xClose = Close, .xRead = Read, .xWrite = Write, .xTruncate = Truncate,
+    .xSync = Sync, .xFileSize = FileSize, .xLock = Lock, .xUnlock = Unlock,
+    .xCheckReservedLock = CheckReservedLock, .xFileControl = FileControl,
+    .xSectorSize = SectorSize, .xDeviceCharacteristics = DeviceCharacteristics,
+    .xShmMap = ShmMap, .xShmLock = ShmLock, .xShmBarrier = ShmBarrier,
+    .xShmUnmap = ShmUnmap,
+};
+
+static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int flags, int *actual) {
+    (void)wrapper;
+    memset(file, 0, sizeof(ObservedFile));
+    sqlite3_file *inner = underlying(file);
+    int result = original_vfs->xOpen(original_vfs, path, inner, flags, actual);
+    if (inner->pMethods != NULL) {
+        ((ObservedFile *)file)->methods = inner->pMethods;
+        file->pMethods = inner->pMethods->iVersion >= 2 ? &methods_v2 : &methods_v1;
+#ifdef __APPLE__
+        // SQLite keeps a named xOpen filename alive until xClose.
+        ((ObservedFile *)file)->path = path;
+#endif
+    }
+    return result;
+}
+
+int cf_store_install_probe(void) {
+#ifdef __APPLE__
+    if (sqlite3_libversion_number() != SQLITE_VERSION_NUMBER) return SQLITE_ERROR;
+    original_vfs = sqlite3_vfs_find("unix");
+    if (original_vfs == NULL || original_vfs->iVersion < 3) return SQLITE_ERROR;
+    open_directory = (int (*)(const char *, int *))
+        original_vfs->xGetSystemCall(original_vfs, "openDirectory");
+    if (open_directory == NULL) return SQLITE_ERROR;
+#else
+    original_vfs = sqlite3_vfs_find(NULL);
+    if (original_vfs == NULL) return SQLITE_ERROR;
+#endif
+    vfs = *original_vfs;
+    vfs.pNext = NULL;
+    vfs.zName = "cf_store_observed";
+    vfs.szOsFile += sizeof(ObservedFile);
+    vfs.xOpen = Open;
+    return sqlite3_vfs_register(&vfs, 0);
+}
+
+void cf_store_probe_counts(uint64_t counts[4]) {
+    counts[0] = bytes_read;
+    counts[1] = bytes_written;
+    counts[2] = syncs;
+    counts[3] = full_syncs;
+}
+
+int cf_store_budget_begin(sqlite3 *db, int page_size, int frames) {
+    sqlite3_file *main = NULL;
+    int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &main);
+    if (rc != SQLITE_OK) return rc;
+    sqlite3_file *wal = NULL;
+    rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &wal);
+    if (rc != SQLITE_OK) return rc;
+    if (main == NULL || wal == NULL || wal->pMethods != &methods_v2) return SQLITE_ERROR;
+    ObservedFile *file = (ObservedFile *)wal;
+    file->wal_frame_size = page_size + WAL_FRAME_HEADER_SIZE;
+    file->wal_limit_bytes = (sqlite3_int64)frames * file->wal_frame_size;
+    file->wal_first_frame = 0;
+    file->wal_limit_hit = 0;
+    file->wal_abort_unconfirmed = 0;
+    file->wal_commit_reserved = 0;
+#ifdef __APPLE__
+    file->wal_write_end = 0;
+#endif
+    // SQLite takes the padding policy from the main file and the sector size
+    // from the WAL file.
+    file->wal_pad_commit = !(main->pMethods->xDeviceCharacteristics(main) &
+                             SQLITE_IOCAP_POWERSAFE_OVERWRITE);
+    return SQLITE_OK;
+}
+
+enum { WAL_STATUS_OK = 0, WAL_LIMIT_HIT = 1, WAL_ABORT_UNCONFIRMED = 2 };
+
+int cf_store_budget_end(sqlite3 *db) {
+    sqlite3_file *wal = NULL;
+    int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_JOURNAL_POINTER, &wal);
+    if (rc != SQLITE_OK || wal == NULL || wal->pMethods != &methods_v2) {
+        return WAL_STATUS_OK;
+    }
+    ObservedFile *file = (ObservedFile *)wal;
+    file->wal_frame_size = 0;
+    if (file->wal_abort_unconfirmed) return WAL_ABORT_UNCONFIRMED;
+    return file->wal_limit_hit ? WAL_LIMIT_HIT : WAL_STATUS_OK;
+}
+
+static _Thread_local int wal_frames;
+
+static int ObserveWal(void *context, sqlite3 *db, const char *name, int frames) {
+    (void)context;
+    (void)db;
+    (void)name;
+    wal_frames = frames;
+    return SQLITE_OK;
+}
+
+void cf_store_watch_wal(sqlite3 *db) {
+    sqlite3_wal_hook(db, ObserveWal, NULL);
+}
+
+int cf_store_take_wal_frames(void) {
+    int frames = wal_frames;
+    wal_frames = 0;
+    return frames;
+}
