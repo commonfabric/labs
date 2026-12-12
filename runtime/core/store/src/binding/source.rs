@@ -3,16 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use commonfabric_core_ir::bundle::{BundleError, SourceManifest, content_hash, valid_path};
 use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash};
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
-use serde_bytes::ByteArray;
-use sha2::{Digest, Sha256};
 
-use super::{
-    Database, Error, Result, Snapshot, Store, fetch_blob, from_bytes, release_blob, retain_blob,
-    to_bytes,
-};
+use super::{Database, Error, Result, Snapshot, Store, fetch_blob, release_blob, retain_blob};
 
 type Hash = [u8; 32];
 
@@ -54,44 +49,33 @@ pub struct StoredSourceBundle {
     pub files: Option<SourceFiles>,
 }
 
-// The store's MessagePack tuple follows PLAN-92 field order. Binary digests
-// keep the encoding independent of integer widths.
-#[derive(Serialize, Deserialize)]
-struct Manifest {
-    modules: BTreeMap<String, ByteArray<32>>,
-    entry: String,
-    lock: ByteArray<32>,
-}
-
-fn digest(bytes: &[u8]) -> Hash {
-    Sha256::digest(bytes).into()
-}
-
-fn valid_path(path: &str) -> bool {
-    !path.contains(['\0', '\\', ':']) && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
+impl From<BundleError> for Error {
+    fn from(error: BundleError) -> Self {
+        Error::Format(match error {
+            BundleError::InvalidPath | BundleError::MissingEntry => {
+                "Invalid source module or entry path"
+            }
+            BundleError::InvalidText => "Source module is not UTF-8",
+            BundleError::LimitExceeded => "Source bundle exceeds limits",
+            _ => "Invalid source manifest",
+        })
+    }
 }
 
 impl SourceFiles {
-    fn manifest(&self) -> Result<Manifest> {
-        if !self.modules.contains_key(&self.entry) || !self.modules.keys().all(|p| valid_path(p)) {
-            return Err(Error::Format("Invalid source module or entry path"));
-        }
-        Ok(Manifest {
-            modules: self
-                .modules
-                .iter()
-                .map(|(name, bytes)| (name.clone(), ByteArray::new(digest(bytes))))
-                .collect(),
-            entry: self.entry.clone(),
-            lock: ByteArray::new(digest(&self.lock)),
-        })
+    fn manifest(&self) -> Result<SourceManifest> {
+        Ok(SourceManifest::from_files(
+            &self.entry,
+            &self.modules,
+            Some(&self.lock),
+        )?)
     }
 
     /// Computes a canonical manifest for `install_plans_with_source`.
     pub fn record(&self, compiler_version: impl Into<String>) -> Result<SourceBundleRecord> {
-        let bytes = to_bytes(&self.manifest()?)?;
+        let (bytes, hash) = self.manifest()?.encode_hashed()?;
         Ok(SourceBundleRecord {
-            bundle_hash: digest(&bytes),
+            bundle_hash: hash.0,
             entry: self.entry.clone(),
             compiler_version: compiler_version.into(),
             bytes,
@@ -120,7 +104,7 @@ impl SourceBundleRecord {
         {
             return Err(Error::Format("Invalid source record"));
         }
-        if digest(&self.bytes) != self.bundle_hash {
+        if content_hash(&self.bytes) != self.bundle_hash {
             return Err(Error::Format("Source bundle hash mismatch"));
         }
         let mut checked = CheckedBundle {
@@ -131,19 +115,19 @@ impl SourceBundleRecord {
             let manifest = files.manifest()?;
             if self.entry != files.entry
                 || plans.iter().any(|p| !files.modules.contains_key(p.entry))
-                || to_bytes(&manifest)? != self.bytes
+                || manifest.encode()? != self.bytes
             {
                 return Err(Error::Format(
                     "Source files differ from the bundle manifest",
                 ));
             }
             for (name, hash) in manifest.modules {
-                checked.files.insert(*hash, &files.modules[&name]);
+                checked.files.insert(hash, &files.modules[&name]);
             }
-            checked.files.insert(*manifest.lock, &files.lock);
-        } else if let Ok(manifest) = from_bytes::<Manifest>(&self.bytes)
-            && to_bytes(&manifest)? == self.bytes
-        {
+            if let Some(hash) = manifest.lock_hash {
+                checked.files.insert(hash, &files.lock);
+            }
+        } else if SourceManifest::decode(&self.bytes).is_ok() {
             // Accepting the manifest alone would let a re-save release all
             // of its files while leaving the same bundle hash installed.
             return Err(Error::Format(
@@ -267,15 +251,20 @@ fn read(db: &Database, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
     };
     let bytes = blob(db, &bundle_hash)?;
     let files = if has_files {
-        let manifest: Manifest = from_bytes(&bytes)?;
+        let manifest = SourceManifest::decode(&bytes)?;
+        let lock_hash = manifest
+            .lock_hash
+            .ok_or(Error::Format("Stored source has no lock"))?;
         let mut modules = BTreeMap::new();
         for (name, hash) in manifest.modules {
-            modules.insert(name, blob(db, &hash)?);
+            let source = blob(db, &hash)?;
+            str::from_utf8(&source).map_err(|_| BundleError::InvalidText)?;
+            modules.insert(name, source);
         }
         Some(SourceFiles {
             entry: manifest.entry,
             modules,
-            lock: blob(db, &manifest.lock)?,
+            lock: blob(db, &lock_hash)?,
         })
     } else {
         None
@@ -325,7 +314,7 @@ pub(super) fn link(
         )?
         .pop()
         .ok_or(Error::Format("Source has no installed plan"))?;
-    let debug = item.debug.map(digest);
+    let debug = item.debug.map(content_hash);
     if previous != Some(record.bundle_hash) {
         retain_blob(db, &record.bundle_hash, &record.bytes)?;
     }
@@ -356,11 +345,11 @@ pub(super) fn link(
         && old != record.bundle_hash
     {
         if had_files == Some(true) && !held(db, &old)? {
-            let manifest: Manifest = from_bytes(&blob(db, &old)?)?;
+            let manifest = SourceManifest::decode(&blob(db, &old)?)?;
             let hashes: BTreeSet<_> = manifest
                 .modules
                 .into_values()
-                .chain([manifest.lock])
+                .chain(manifest.lock_hash)
                 .collect();
             for hash in hashes {
                 release_blob(db, &hash)?;

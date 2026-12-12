@@ -19,3 +19,6 @@ fn canonical_number_bits(value: f64) -> u64 {
         value.to_bits()
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod bundle;
