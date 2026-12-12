@@ -184,6 +184,13 @@ impl<'a> Graph<'a, '_> {
             .unwrap_or_else(|| "default".into())
     }
 
+    pub fn checked(&self, file: &str, span: Span) -> Result<&Ty> {
+        self.facts
+            .expressions
+            .get(&(file.into(), span.start, span.end))
+            .ok_or_else(|| self.error(file, span, "PLAN-14", "missing checked expression type"))
+    }
+
     pub fn operation(&self, file: &str, call: &CallExpression) -> Result<&Ty> {
         self.facts
             .calls

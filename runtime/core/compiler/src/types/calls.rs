@@ -340,7 +340,17 @@ impl<'a> Checker<'a, '_> {
                     &T::record([("sink", T::String), ("text", T::String)]),
                     s,
                 )?;
-                let sink = self.member(t, "sink", s)?;
+                let mut sink = self.member(t, "sink", s)?;
+                if let Expression::ObjectExpression(o) = x.get_inner_expression() {
+                    for p in &o.properties {
+                        if let ObjectPropertyKind::ObjectProperty(p) = p
+                            && p.key.static_name().as_deref() == Some("sink")
+                            && let Expression::StringLiteral(l) = &p.value
+                        {
+                            sink = T::Literal(literal(l));
+                        }
+                    }
+                }
                 T::record([
                     ("pending", T::Bool),
                     ("result", T::Vector(sink.into()).optional()),

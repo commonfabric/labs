@@ -439,7 +439,12 @@ impl<'a> Checker<'a, '_> {
         }
     }
     pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
-        self.step(|c| c.expression(e, expected))
+        let ty = self.step(|c| c.expression(e, expected))?;
+        let span = e.get_inner_expression().span();
+        self.facts
+            .expressions
+            .insert((self.file.clone(), span.start, span.end), ty.clone());
+        Ok(ty)
     }
     fn expression(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
         use Expression::*;

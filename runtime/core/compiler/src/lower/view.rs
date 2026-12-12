@@ -1,6 +1,7 @@
 //! A query returns one projected row for a scalar output or a JSX frame.
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
+mod list;
 
 struct Projection {
     view: ViewId,
@@ -122,7 +123,12 @@ impl<'a> Lower<'a, '_> {
                     let id = *event_fields
                         .get(key.as_ref())
                         .ok_or_else(|| f.fail("unknown event field"))?;
-                    let value = self.expr(f, &prop.value)?;
+                    let TypeDef::Row { fields } = &self.plan.types[argument_row_type.0 as usize]
+                    else {
+                        return Err(f.fail("invalid event row"));
+                    };
+                    let want = self.read_type(&fields[&id].clone());
+                    let value = self.expected(f, &prop.value, want)?;
                     let field = p.column(value);
                     if arguments
                         .insert(id, EventArgument::Column { field })
@@ -191,6 +197,11 @@ impl<'a> Lower<'a, '_> {
                     children: self.children(f, p, &x.children)?,
                 })
             }
+            Some(Expression::CallExpression(c))
+                if self.lists.contains_key(&(f.file.clone(), c.span.start)) =>
+            {
+                self.list(f, p, c)
+            }
             None => {
                 p.nodes += 1;
                 Ok(TemplateNode::Fragment { children: vec![] })
@@ -229,28 +240,65 @@ impl<'a> Lower<'a, '_> {
             ));
         }
         p.nodes += 1;
-        let selector = p.hole(condition, SinkClass::Text);
-        let start = f.block.instructions.len();
-        for (id, branch) in ids.into_iter().zip(branches) {
-            // The renderer selects a template on the same projection row.
-            // Field indices span the row but hole indices belong to one arm.
+        let selector = p.hole(condition.clone(), SinkClass::Text);
+        for (index, (id, branch)) in ids.into_iter().zip(branches).enumerate() {
             let mut arm = Projection::new(p.view);
+            let start = p.values.len();
             arm.values = std::mem::take(&mut p.values);
-            let root = self.template_root(f, &mut arm, branch)?;
+            let mut inner = self.branch_frame(f, (1 - index) as u32)?;
+            let root = self.template_root(&mut inner, &mut arm, branch)?;
             self.install_template(id, root, &mut arm);
             p.values = arm.values;
-        }
-        // Computing an inactive branch eagerly could introduce an error.
-        if f.block.instructions[start..]
-            .iter()
-            .any(|i| !matches!(i.operation, Operation::Constant { .. }))
-        {
-            return Err(self.graph.error(
-                &f.file,
-                e.span(),
-                "PLAN-61",
-                "use projected fields or literals in conditional templates",
-            ));
+            // A region shares its parent's row. Evaluate its computed columns
+            // together on the selected edge, leaving unused holes inert.
+            let mut computed = p.values[start..]
+                .iter_mut()
+                .filter(|(_, v)| v.id.0 as usize >= f.types.len())
+                .collect::<Vec<_>>();
+            if computed.is_empty() {
+                continue;
+            }
+            let mut inactive = self.branch_frame(f, index as u32)?;
+            let mut empty = vec![];
+            for (_, v) in &computed {
+                let literal = match self.plan.types[v.ty.0 as usize] {
+                    TypeDef::Bool => Literal::Bool { value: false },
+                    TypeDef::String => Literal::String { value: "".into() },
+                    TypeDef::Number => Literal::Number {
+                        value: Number::new(0.),
+                    },
+                    TypeDef::Optional { .. } => Literal::None,
+                    TypeDef::Enum { ref cases } => Literal::Enum {
+                        tag: *cases.keys().next().ok_or_else(|| f.fail("empty enum"))?,
+                    },
+                    TypeDef::Array { .. } => Literal::Array { elements: vec![] },
+                    _ => return Err(f.fail("bind the event reference before the conditional")),
+                };
+                let constant = self.constant(v.ty, literal);
+                empty.push(inactive.push(v.ty, Operation::Constant { constant }, Trace::new()));
+            }
+            let values = computed.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>();
+            let ty = self.layout(&values.iter().map(|v| v.ty).collect::<Vec<_>>());
+            let record = self.value_record(&mut inner, ty, &values);
+            let blank = self.value_record(&mut inactive, ty, &empty);
+            let mut yes = Box::new(inner.arm(ty, Some(record.id)));
+            let mut no = Box::new(inactive.arm(ty, Some(blank.id)));
+            if index == 0 {
+                std::mem::swap(&mut yes, &mut no)
+            }
+            let selected = f.push(
+                ty,
+                Operation::If {
+                    condition: condition.id,
+                    yes,
+                    no,
+                },
+                condition.trace.clone(),
+            );
+            for (field, (_, v)) in computed.iter_mut().enumerate() {
+                v.id = f.column(&selected, field as u32, v.ty).id;
+                v.trace.extend(condition.trace.clone());
+            }
         }
         Ok(TemplateNode::Region {
             selector,
@@ -303,6 +351,12 @@ impl<'a> Lower<'a, '_> {
                                 .each_ref()
                                 .map(|path| TemplateId(self.lock.templates.active[path]));
                             nodes.push(self.region(f, p, inner, ids)?);
+                            continue;
+                        }
+                        if let Expression::CallExpression(c) = inner
+                            && self.lists.contains_key(&(f.file.clone(), c.span.start))
+                        {
+                            nodes.push(self.list(f, p, c)?);
                             continue;
                         }
                         let v = self.expr(f, e)?;
@@ -412,6 +466,12 @@ impl<'a> Lower<'a, '_> {
         })
     }
 
+    fn fork_projection(&mut self, f: &mut Frame) {
+        let locals = self.plan.functions[f.id.0 as usize].locals.clone();
+        f.id = self.frame(&f.file, true).id;
+        self.plan.functions[f.id.0 as usize].locals = locals;
+    }
+
     pub(super) fn outputs(
         &mut self,
         file: &str,
@@ -433,7 +493,10 @@ impl<'a> Lower<'a, '_> {
             .collect::<Vec<_>>()
         {
             let row_type = self.plan.relations[&relation].row_type;
-            let ty = self.ty(TypeDef::Array { element: row_type });
+            let element = self.ty(TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            });
+            let ty = self.ty(TypeDef::Array { element });
             let v = f.param(ty);
             parameters.push(Parameter {
                 id: ParameterId(v.id.0),
@@ -497,6 +560,9 @@ impl<'a> Lower<'a, '_> {
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(&mut f, st)?
         }
+        if !self.lists.is_empty() {
+            self.projection = Some((f.clone(), parameters.clone()));
+        }
         let base = f;
         let mut first = true;
         for (name, e) in outputs {
@@ -536,7 +602,7 @@ impl<'a> Lower<'a, '_> {
             )?;
             let mut f = base.clone();
             if !first {
-                f.id = self.frame(file, true).id
+                self.fork_projection(&mut f);
             }
             first = false;
             let mut inputs = inputs.clone();
@@ -552,7 +618,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => false,
             };
-            if collection_output {
+            if collection_output && base.block.instructions.is_empty() {
                 if declared
                     .get(&name)
                     .is_some_and(|d| !d.attributes.is_empty())
@@ -602,11 +668,17 @@ impl<'a> Lower<'a, '_> {
                 for role in ["Confidential", "MaxConfidentiality"] {
                     ceiling.extend(self.policy(&path, field, role)?)
                 }
-                if field
-                    .attributes
-                    .iter()
-                    .any(|(role, _)| role != "Confidential")
-                {
+                if field.attributes.iter().any(|(role, _)| {
+                    !matches!(
+                        role.as_str(),
+                        "Confidential"
+                            | "Default"
+                            | "PerSpace"
+                            | "PerUser"
+                            | "PerSession"
+                            | "WriteAuthorizedBy"
+                    )
+                }) {
                     return Err(self.graph.error(
                         file,
                         e.span(),
@@ -658,6 +730,7 @@ impl<'a> Lower<'a, '_> {
             let mut site = f.site();
             site.instruction -= 2;
             self.sinks.push(Sink {
+                destination: Trace::new(),
                 site,
                 at: self.graph.error(file, e.span(), "D18", "output"),
                 name: format!("output {name}"),
@@ -677,21 +750,13 @@ impl<'a> Lower<'a, '_> {
                 {
                     let node = NodeId(nodes.len() as u32);
                     let rel = &self.plan.relations[&relation];
-                    let row_type = rel.row_type;
+                    let row_type = self.plan.types.iter().position(|t|matches!(t,TypeDef::Reference{kind:RefKind::RowRef{row_type}} if *row_type==rel.row_type)).map(|id|TypeId(id as u32)).unwrap();
                     nodes.push(QueryNode {
                         row_type,
                         operator: Operator::Scan { relation },
                     });
                     sources.push(QueryEdge { node, row_type });
                     scans.insert(relation);
-                    for &field in rel.fields.keys() {
-                        self.plan.labels.insert(
-                            LabelTarget::OperatorColumn { query, node, field },
-                            LabelExpr::Field {
-                                field: FieldUse { relation, field },
-                            },
-                        );
-                    }
                     self.plan.labels.insert(
                         LabelTarget::ElementExistence { query, node },
                         LabelExpr::Existence { relation },
@@ -704,6 +769,13 @@ impl<'a> Lower<'a, '_> {
                 }
                 true
             });
+            for &relation in &self.plan.functions[function.0 as usize]
+                .effects
+                .reads
+                .relations
+            {
+                inputs.insert(ViewInput::Relation { relation });
+            }
             for &relation in &scans {
                 inputs.insert(ViewInput::Relation { relation });
                 self.plan
@@ -810,7 +882,7 @@ fn compact(
     inputs: &mut Set<ViewInput>,
     parameters: &mut Vec<Parameter>,
 ) -> Result<()> {
-    let ids = compact_block(block)?;
+    let ids = compact_block(block, None)?;
     parameters.retain_mut(|p| {
         if let Some(new) = ids.get(&ValueId(p.id.0)) {
             p.id = ParameterId(new.0);
@@ -828,96 +900,242 @@ fn compact(
     Ok(())
 }
 
-fn compact_block(block: &mut Block) -> Result<Map<ValueId, ValueId>> {
-    let (Exit::Return {
-        value: Some(result),
+// Before compaction, child parameters have the same IDs as their
+// enclosing slots. Discard a pure aggregation loop if no live projection
+// reads the maps it populates. Keep control exits and local mutations.
+fn needs_iteration(block: &Block, live: &Set<ValueId>) -> bool {
+    if matches!(block.exit, Exit::Return { .. } | Exit::Fault { .. }) {
+        return true;
     }
-    | Exit::Yield {
-        value: Some(result),
-    }) = &mut block.exit
-    else {
-        unreachable!()
-    };
-    let mut live = Set::from([*result]);
-    let first = block.parameters.len();
-    for (i, ins) in block.instructions.iter_mut().enumerate().rev() {
-        if ins.result.is_none() {
-            return Err(Error::error(
-                "",
-                "PLAN-37",
-                "a query must contain only value expressions",
-            ));
+    block.instructions.iter().any(|i| match &i.operation {
+        Operation::MapSet { map, .. } => live.contains(map),
+        Operation::LocalSet { .. } | Operation::Switch { .. } | Operation::Loop { .. } => true,
+        Operation::If { yes, no, .. } => {
+            needs_iteration(&yes.body, live) || needs_iteration(&no.body, live)
         }
-        if live.contains(&ValueId((first + i) as u32)) {
-            if let Operation::If { yes, no, .. } = &mut ins.operation {
-                for arm in [yes, no] {
-                    let live = compact_block(&mut arm.body)?;
-                    let mut arg = 0;
-                    arm.arguments.retain(|_| {
-                        arg += 1;
-                        live.contains_key(&ValueId(arg - 1))
-                    });
+        _ => false,
+    })
+}
+
+/// Compacts forwarded arguments along with the receiving block. Unchanged
+/// loop arguments on the back edge alone do not keep a parameter alive.
+fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId, ValueId>> {
+    let mut live = Set::from_iter(keep);
+    match &block.exit {
+        Exit::Return { value } | Exit::Yield { value } => live.extend(value),
+        Exit::Fault { reason } => {
+            live.insert(*reason);
+        }
+        Exit::Branch { target } => {
+            for (i, &arg) in target.arguments.iter().enumerate() {
+                if target.kind != BranchKind::Continue || i as u32 != arg.0 {
+                    live.insert(arg);
                 }
             }
-            operands(&mut ins.operation, |id| {
-                live.insert(*id);
-            })?;
         }
+        _ => return Err(Error::error("", "PLAN-61", "unsupported projection exit")),
+    }
+    let mut next = block.parameters.len()
+        + block
+            .instructions
+            .iter()
+            .filter(|i| i.result.is_some())
+            .count();
+    let mut retained = vec![];
+    for ins in block.instructions.iter_mut().rev() {
+        if ins.result.is_some() {
+            next -= 1
+        }
+        if ins.result.is_none()
+            && let Operation::Loop { body, .. } = &ins.operation
+            && !needs_iteration(body, &live)
+        {
+            retained.push(false);
+            continue;
+        }
+        let used = ins.result.is_none()
+            || live.contains(&ValueId(next as u32))
+            || matches!(
+                ins.operation,
+                Operation::MapSet { .. } | Operation::ArrayPush { .. } | Operation::SetAdd { .. }
+            );
+        retained.push(used);
+        if !used {
+            continue;
+        }
+        if ins.result.is_some() {
+            live.insert(ValueId(next as u32));
+        }
+        let arm = |a: &mut Arm| -> Result<()> {
+            let ids = compact_block(&mut a.body, None)?;
+            prune(&mut a.arguments, &ids);
+            Ok(())
+        };
+        match &mut ins.operation {
+            Operation::If { yes, no, .. } => {
+                arm(yes)?;
+                arm(no)?;
+            }
+            Operation::Switch { arms, default, .. } => {
+                for a in arms.values_mut() {
+                    arm(a)?
+                }
+                if let Some(a) = default {
+                    arm(a)?
+                }
+            }
+            Operation::Loop { initial, body } => {
+                let ids = compact_block(body, None)?;
+                prune(initial, &ids);
+            }
+            _ => {}
+        }
+        operands(&mut ins.operation, |v| {
+            live.insert(*v);
+        })?;
     }
     let ids = live
-        .iter()
+        .into_iter()
         .enumerate()
-        .map(|(i, &v)| (v, ValueId(i as u32)))
+        .map(|(i, v)| (v, ValueId(i as u32)))
         .collect::<Map<_, _>>();
-    let mut i = 0;
-    block.parameters.retain(|_| {
-        i += 1;
-        live.contains(&ValueId(i - 1))
-    });
-    block.instructions.retain(|_| {
-        i += 1;
-        live.contains(&ValueId(i - 1))
-    });
+    prune(&mut block.parameters, &ids);
+    block.instructions.retain(|_| retained.pop().unwrap());
+    let rename = |v: &mut ValueId| *v = ids[v];
     for ins in &mut block.instructions {
-        operands(&mut ins.operation, |id| *id = ids[id])?;
+        operands(&mut ins.operation, rename)?
     }
-    *result = ids[result];
+    match &mut block.exit {
+        Exit::Return { value } | Exit::Yield { value } => value.iter_mut().for_each(rename),
+        Exit::Fault { reason } => rename(reason),
+        Exit::Branch { target } => {
+            if target.kind == BranchKind::Continue {
+                prune(&mut target.arguments, &ids)
+            }
+            target.arguments.iter_mut().for_each(rename)
+        }
+        _ => unreachable!(),
+    }
     Ok(ids)
 }
 
+fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
+    let mut index = 0;
+    slots.retain(|_| {
+        index += 1;
+        ids.contains_key(&ValueId(index - 1))
+    })
+}
+
 fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<()> {
+    use Operation::*;
     match op {
-        Operation::Constant { .. } | Operation::RowScan { .. } => {}
-        Operation::If { condition, yes, no } => {
+        Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
+        If { condition, yes, no } => {
             visit(condition);
             yes.arguments
                 .iter_mut()
                 .chain(&mut no.arguments)
-                .for_each(visit);
+                .for_each(visit)
         }
-        Operation::NumberArithmetic { left, right, .. }
-        | Operation::NumberCompare { left, right, .. }
-        | Operation::EnumEq { left, right }
-        | Operation::BoolEq { left, right } => {
+        Switch {
+            value,
+            arms,
+            default,
+        } => {
+            visit(value);
+            for a in arms.values_mut().chain(default.as_deref_mut()) {
+                a.arguments.iter_mut().for_each(&mut visit)
+            }
+        }
+        Loop { initial, .. } => initial.iter_mut().for_each(visit),
+        NumberArithmetic { left, right, .. }
+        | NumberCompare { left, right, .. }
+        | IntCompare { left, right, .. }
+        | IntArithmetic { left, right, .. }
+        | EnumEq { left, right }
+        | BoolEq { left, right }
+        | RefEq { left, right }
+        | ArrayPush {
+            array: left,
+            value: right,
+        }
+        | ArrayGet {
+            array: left,
+            index: right,
+            ..
+        }
+        | MapGet {
+            map: left,
+            key: right,
+        }
+        | SetHas {
+            set: left,
+            value: right,
+        }
+        | SetAdd {
+            set: left,
+            value: right,
+        }
+        | SearchRanks {
+            keys: left,
+            target: right,
+            ..
+        } => {
             visit(left);
-            visit(right);
+            visit(right)
         }
-        Operation::ContextNumber { value }
-        | Operation::OptionalIsSome { value }
-        | Operation::Not { value }
-        | Operation::NumberNegate { value }
-        | Operation::ArrayLen { array: value }
-        | Operation::Convert { value, .. } => visit(value),
-        Operation::ArrayNew { elements }
-        | Operation::Library {
+        ContextNumber { value }
+        | OptionalIsSome { value }
+        | OptionalSome { value }
+        | OptionalGet { value }
+        | Not { value }
+        | NumberNegate { value }
+        | ArrayLen { array: value }
+        | Convert { value, .. }
+        | RowResolve { row: value, .. }
+        | RowGet { row: value, .. }
+        | RecordGet { record: value, .. }
+        | SetValues { set: value }
+        | SetSize { set: value }
+        | Embedding { text: value, .. }
+        | LocalSet { value, .. }
+        | UnionGet { union: value, .. }
+        | UnionNew { value, .. }
+        | ArrayReverse { array: value } => visit(value),
+        ArrayNew { elements }
+        | Library {
             arguments: elements,
             ..
         }
-        | Operation::Call {
+        | Call {
             arguments: elements,
             ..
-        } => elements.iter_mut().for_each(visit),
-        Operation::RecordNew { fields } => fields.iter_mut().for_each(|f| visit(&mut f.value)),
+        }
+        | SetNew { values: elements } => elements.iter_mut().for_each(visit),
+        RecordNew { fields } => fields.iter_mut().for_each(|field| visit(&mut field.value)),
+        ArraySort {
+            array, captures, ..
+        } => {
+            visit(array);
+            captures.iter_mut().for_each(visit)
+        }
+        ArraySlice { array, start, end } => {
+            visit(array);
+            visit(start);
+            end.iter_mut().for_each(visit)
+        }
+        MapNew { entries } => {
+            for e in entries {
+                visit(&mut e.key);
+                visit(&mut e.value)
+            }
+        }
+        MapSet { map, key, value } => {
+            visit(map);
+            visit(key);
+            visit(value)
+        }
         _ => {
             return Err(Error::error(
                 "",

@@ -51,6 +51,7 @@ pub(crate) struct Sink {
     pub name: String,
     pub at: Error,
     pub value: Trace,
+    pub destination: Trace,
     pub branch: Trace,
     pub ceiling: Vec<PolicyId>,
     pub dynamic: bool,
@@ -113,7 +114,11 @@ pub(crate) fn check(
     let mut out = vec![];
     for sink in sinks {
         let mut at = sink.at;
-        let inputs = sink.value.iter().chain(&sink.branch);
+        let inputs = sink
+            .value
+            .iter()
+            .chain(&sink.branch)
+            .chain(&sink.destination);
         let mut work = 0usize;
         for read in inputs.clone() {
             work = work.saturating_add(
@@ -164,7 +169,11 @@ pub(crate) fn check(
                 location(&at),
                 readers(labels[src.len()..].iter().flatten())
             );
-            for (kind, trace) in [("value", &sink.value), ("branch", &sink.branch)] {
+            for (kind, trace) in [
+                ("value", &sink.value),
+                ("branch", &sink.branch),
+                ("destination", &sink.destination),
+            ] {
                 for i in trace {
                     message.push_str(&format!(
                         ". {kind} reads {} at {}{} (readers {})",
@@ -195,7 +204,7 @@ pub(crate) fn check(
             location: location(&at),
             sink: sink.name,
             value: sink.value.into_iter().collect(),
-            destination: vec![],
+            destination: sink.destination.into_iter().collect(),
             branch: sink.branch.into_iter().collect(),
             decision,
         });
@@ -213,10 +222,14 @@ pub(crate) fn derive(
     let mut calls = PlanKeys::new();
     let mut blocks = vec![block];
     while let Some(b) = blocks.pop() {
+        let mut types = b.parameters.clone();
         for ins in &b.instructions {
+            if let Some(ty) = ins.result {
+                types.push(ty)
+            }
             match &ins.operation {
                 Operation::FieldGet { reference } | Operation::FieldSet { reference, .. } => {
-                    let ty = b.parameters[reference.0 as usize];
+                    let ty = types[reference.0 as usize];
                     let TypeDef::Reference {
                         kind: RefKind::Writable { field, .. },
                     } = plan.types[ty.0 as usize]
@@ -233,15 +246,62 @@ pub(crate) fn derive(
                         .or_default()
                         .insert(field);
                 }
-                Operation::RowGet { row, field } => {
+                Operation::RowGet { row, field } | Operation::RowSet { row, field, .. } => {
+                    let ty = types[row.0 as usize];
+                    let row_type = match plan.types[ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { row_type },
+                        } => row_type,
+                        _ => ty,
+                    };
+                    if ty != row_type {
+                        for (i, &param) in block.parameters.iter().enumerate() {
+                            if param == ty {
+                                let through = if matches!(ins.operation, Operation::RowSet { .. }) {
+                                    &mut effects.writes_through_parameters
+                                } else {
+                                    &mut effects.reads.through_parameters
+                                };
+                                through
+                                    .entry(ParameterId(i as u32))
+                                    .or_default()
+                                    .insert(*field);
+                            }
+                        }
+                    }
                     for (&relation, def) in &plan.relations {
-                        if def.row_type == b.parameters[row.0 as usize] {
-                            effects.reads.fields.insert(FieldUse {
+                        if def.row_type == row_type {
+                            let access = FieldUse {
                                 relation,
                                 field: *field,
-                            });
-                            effects.reads.relations.insert(relation);
+                            };
+                            if matches!(ins.operation, Operation::RowSet { .. }) {
+                                effects.writes.insert(access);
+                            } else {
+                                effects.reads.relations.insert(relation);
+                                effects.reads.fields.insert(access);
+                            }
                         }
+                    }
+                }
+                Operation::RowRemove { row } | Operation::RowMoveAfter { row, .. } => {
+                    if let TypeDef::Reference {
+                        kind: RefKind::RowRef { row_type },
+                    } = plan.types[types[row.0 as usize].0 as usize]
+                    {
+                        effects.removes.extend(
+                            plan.relations
+                                .iter()
+                                .filter(|(_, def)| def.row_type == row_type)
+                                .map(|(&id, _)| id),
+                        );
+                    }
+                }
+                Operation::Loop { body, .. } => blocks.push(body),
+                Operation::Switch { arms, default, .. } => {
+                    blocks.extend(arms.values().map(|a| &a.body));
+                    if let Some(a) = default {
+                        blocks.push(&a.body)
                     }
                 }
                 Operation::RowCreate { relation, .. } => {
@@ -250,13 +310,18 @@ pub(crate) fn derive(
                 Operation::Context { value } => {
                     effects.context.insert(value.clone());
                 }
-                Operation::RowScan { relation } => {
+                Operation::RowResolve { relation, .. } | Operation::RowScan { relation } => {
                     effects.reads.relations.insert(*relation);
                 }
                 Operation::If { yes, no, .. } => {
                     blocks.extend([&yes.body, &no.body]);
                 }
-                Operation::Call {
+                Operation::ArraySort {
+                    compare: function,
+                    captures: arguments,
+                    ..
+                }
+                | Operation::Call {
                     function,
                     arguments,
                 } => {
@@ -264,6 +329,8 @@ pub(crate) fn derive(
                     let e = &plan.functions[function.0 as usize].effects;
                     effects.context.extend(e.context.iter().cloned());
                     effects.creates.extend(&e.creates);
+                    effects.writes.extend(e.writes.iter().cloned());
+                    effects.removes.extend(&e.removes);
                     effects.reads.relations.extend(&e.reads.relations);
                     effects.reads.fields.extend(e.reads.fields.iter().cloned());
                     for (from, to) in [
@@ -277,9 +344,18 @@ pub(crate) fn derive(
                         ),
                     ] {
                         for (p, fields) in from {
-                            to.entry(ParameterId(arguments[p.0 as usize].0))
-                                .or_default()
-                                .extend(fields);
+                            let offset = if matches!(ins.operation, Operation::ArraySort { .. }) {
+                                2
+                            } else {
+                                0
+                            };
+                            let arg = (p.0 as usize)
+                                .checked_sub(offset)
+                                .and_then(|i| arguments.get(i))
+                                .ok_or_else(|| {
+                                    Error::error("", "PLAN-45", "missing reference argument")
+                                })?;
+                            to.entry(ParameterId(arg.0)).or_default().extend(fields);
                         }
                     }
                 }
@@ -315,6 +391,23 @@ pub(crate) fn debug(plan: &ExecutablePlan, flows: &[Verdict], notices: &[Error])
         while let Some((path, block)) = todo.pop() {
             for (i, ins) in block.instructions.iter().enumerate() {
                 match &ins.operation {
+                    Operation::Loop { body, .. } => {
+                        let mut nested = path.clone();
+                        nested.extend([i as u32, 0]);
+                        todo.push((nested, body));
+                    }
+                    Operation::Switch { arms, default, .. } => {
+                        for (&tag, arm) in arms {
+                            let mut nested = path.clone();
+                            nested.extend([i as u32, tag]);
+                            todo.push((nested, &arm.body));
+                        }
+                        if let Some(arm) = default {
+                            let mut nested = path.clone();
+                            nested.extend([i as u32, arms.len() as u32]);
+                            todo.push((nested, &arm.body));
+                        }
+                    }
                     Operation::Call { function, .. } => {
                         callers.entry(*function).or_default().push(InstructionSite {
                             function: FunctionId(index as u32),

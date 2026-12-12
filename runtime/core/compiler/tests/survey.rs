@@ -57,105 +57,112 @@ fn compile(req: &CompileRequest, expected: &CompileResponse) {
     assert_eq!(&local, expected);
 }
 
-// A type failure must be identical at both stages. A lowering failure requires
-// a successful type check of every module, including the other Topics entry.
-type Fixture = (&'static str, Option<(usize, usize)>);
-fn survey(name: &str, entry: &str, expected: CompileResponse, fixture: Option<Fixture>) {
+fn survey(name: &str, entry: &str, expected: CompileResponse, fixture: Option<&str>) {
     let mut req = request(name, entry);
     resolve_bindings(&req).unwrap();
-    let local = check_types(&req);
-    let child = SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"))
-        .check_types(&req, TIMEOUT, MEMORY)
-        .unwrap();
-    assert_eq!(local.encode().unwrap(), child.encode().unwrap());
-    let typed =
-        matches!(&expected,CompileResponse::Rejected(ds) if ds[0].rule.starts_with("PLAN-"));
-    if typed {
-        let CompileResponse::Analyzed {
-            analysis,
-            executable: None,
-            ..
-        } = local
-        else {
-            panic!("{local:?}")
-        };
-        for module in req.modules.keys() {
-            assert!(!analysis[module].types.is_empty(), "{module}");
-        }
-    } else {
-        assert_eq!(local, expected);
-    }
+    let worker = SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"));
+    assert_eq!(check_types(&req), expected);
+    assert_eq!(worker.check_types(&req, TIMEOUT, MEMORY).unwrap(), expected);
     compile(&req, &expected);
-    if let Some((lock, diff)) = fixture {
+    if let Some(lock) = fixture {
         req.lock = Some(PlanLock::parse(lock).unwrap());
         req.lock_mode = LockMode::Check;
-        assert_eq!(typed, diff.is_some());
-        let locked = if let Some((added, retired)) = diff {
-            diagnostic(
-                entry,
-                1,
-                1,
-                "PLAN-11",
-                &format!("lock differs by {added} additions and {retired} retirements"),
-            )
-        } else {
-            expected
-        };
-        compile(&req, &locked);
+        compile(&req, &expected);
     }
 }
 
+fn verified(req: &CompileRequest) -> Box<CompiledPlan> {
+    let local = compile_in_process(req);
+    let CompileResponse::Analyzed {
+        executable: Some(ref plan),
+        ..
+    } = local
+    else {
+        panic!("{local:?}")
+    };
+    let worker = SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"));
+    let child = worker.compile_isolated(req, TIMEOUT, MEMORY).unwrap();
+    assert_eq!(local.encode().unwrap(), child.encode().unwrap());
+    let CompileResponse::Analyzed {
+        executable: Some(other),
+        ..
+    } = child
+    else {
+        panic!()
+    };
+    assert_eq!(plan.plan_bytes, other.plan_bytes);
+    assert_eq!(plan.plan_hash, other.plan_hash);
+    assert_eq!(plan.updated_lock, other.updated_lock);
+    assert_eq!(plan.flows, other.flows);
+    assert!(!plan.flows.is_empty());
+    let (decoded, hash) =
+        commonfabric_core_ir::plan::decode_hashed_executable(&plan.plan_bytes).unwrap();
+    let full = commonfabric_core_ir::plan::decode_plan(&plan.with_debug()).unwrap();
+    assert_eq!(full.executable, decoded);
+    let writes = decoded
+        .labels
+        .keys()
+        .filter(|l| matches!(l, commonfabric_core_ir::plan::LabelTarget::SinkValue { .. }))
+        .count();
+    assert_eq!(plan.flows.len(), writes + decoded.views.len());
+    assert_eq!(decoded.views.len(), decoded.queries.len());
+    for handler in decoded.handlers.values() {
+        // A handler can delegate its only write to a helper.
+        let mut pending = vec![handler.function];
+        let mut covered = false;
+        while let Some(id) = pending.pop() {
+            if plan.flows.iter().any(|f| f.function == id.0) {
+                covered = true;
+                break;
+            }
+            pending.extend(decoded.functions[id.0 as usize].calls.iter().copied());
+        }
+        assert!(covered, "missing D18 write for {:?}", handler.function);
+    }
+    assert_eq!(full.debug.unwrap().influences.len(), plan.flows.len());
+    assert_eq!(hash.0, plan.plan_hash);
+    assert_eq!(
+        commonfabric_core_verify::verify_plan(&decoded)
+            .unwrap()
+            .hash(),
+        hash
+    );
+    other
+}
+
+fn executable(name: &str, entry: &str) {
+    let mut req = request(name, entry);
+    resolve_bindings(&req).unwrap();
+    let typed = check_types(&req);
+    let worker = SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"));
+    assert_eq!(typed, worker.check_types(&req, TIMEOUT, MEMORY).unwrap());
+    let CompileResponse::Analyzed {
+        analysis,
+        executable: None,
+        ..
+    } = typed
+    else {
+        panic!("{typed:?}")
+    };
+    for module in req.modules.keys() {
+        assert!(!analysis[module].types.is_empty());
+    }
+    let plan = verified(&req);
+    req.lock = Some(plan.updated_lock.clone());
+    req.lock_mode = LockMode::Check;
+    assert_eq!(verified(&req), plan);
+}
 #[test]
 fn lunch_poll() {
-    survey(
-        "lunch-poll",
-        "main.tsx",
-        diagnostic(
-            "main.tsx",
-            92,
-            35,
-            "PLAN-61",
-            "cannot lower nested field read .principal",
-        ),
-        Some((
-            include_str!("fixtures/lunch-poll.plan.lock"),
-            Some((48, 86)),
-        )),
-    );
+    executable("lunch-poll", "main.tsx")
 }
-
-const TOPICS: &str = include_str!("fixtures/topics.plan.lock");
-
 #[test]
 fn topics() {
-    survey(
-        "topics",
-        "main.ts",
-        diagnostic(
-            "main.ts",
-            104,
-            3,
-            "PLAN-61",
-            "switch statements require branch lowering",
-        ),
-        Some((TOPICS, Some((30, 89)))),
-    );
+    executable("topics", "main.ts")
 }
-
 #[test]
 fn topics_ui() {
-    survey(
-        "topics",
-        "ui.tsx",
-        diagnostic(
-            "ui.tsx",
-            124,
-            5,
-            "PLAN-61",
-            "mutable bindings require local variable lowering",
-        ),
-        Some((TOPICS, Some((49, 113)))),
-    );
+    executable("topics", "ui.tsx")
 }
 
 #[test]
@@ -170,7 +177,7 @@ fn home() {
             "Unresolved type",
             "give each record a distinct literal tag",
         ),
-        Some((include_str!("fixtures/home.plan.lock"), None)),
+        Some(include_str!("fixtures/home.plan.lock")),
     );
 }
 
@@ -186,7 +193,7 @@ fn fabrichat() {
             "Unresolved type",
             "intersection requires records or rows",
         ),
-        Some((include_str!("fixtures/fabrichat.plan.lock"), None)),
+        Some(include_str!("fixtures/fabrichat.plan.lock")),
     );
 }
 
@@ -209,4 +216,31 @@ fn mixed_board() {
         diagnostic("main.tsx", 399, 32, "Unresolved type", OBJECT),
         None,
     );
+}
+
+#[test]
+fn differing_fixture_declarations_require_explicit_migration() {
+    for (name, entry, lock) in [
+        (
+            "lunch-poll",
+            "main.tsx",
+            include_str!("fixtures/lunch-poll.plan.lock"),
+        ),
+        (
+            "topics",
+            "main.ts",
+            include_str!("fixtures/topics.plan.lock"),
+        ),
+    ] {
+        let mut req = request(name, entry);
+        let before = PlanLock::parse(lock).unwrap();
+        req.lock = Some(before);
+        req.lock_mode = LockMode::Check;
+        let result = compile_in_process(&req);
+        let CompileResponse::Rejected(ref errors) = result else {
+            panic!("unexpected lock match")
+        };
+        assert_eq!(errors[0].rule, "PLAN-11");
+        compile(&req, &result);
+    }
 }

@@ -32,7 +32,7 @@ pub(crate) struct Field {
     pub ty: Ty,
     pub attributes: Vec<(String, Option<Ty>)>,
     readonly: bool,
-    default: bool,
+    pub(crate) default: bool,
 }
 impl Field {
     fn new(ty: Ty) -> Self {
@@ -343,6 +343,8 @@ type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
+    pub expressions: Map<(String, u32, u32), Ty>,
+    pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
     pub regions: Set<(String, u32)>,
     pub decorated_records: Set<(String, u32)>,
