@@ -60,6 +60,30 @@ impl Machine<'_, '_, '_> {
         (site, row_type): (SiteId, TypeId),
         calls: usize,
     ) -> Step<Vec<QueryRow>> {
+        if !matches!(
+            self.plan.types.get(row_type.0 as usize),
+            Some(commonfabric_core_ir::plan::TypeDef::Row { .. })
+        ) {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut output = Vec::new();
+            for row in rows {
+                let key = self.query_function(function, vec![row.record.clone()], calls)?;
+                let id = self.query_key_id(site, &key, DeriveKey::Distinct)?;
+                if seen.insert(id) {
+                    self.reserve_query_values(1, 64)?;
+                    let record = self.canonical_distinct_key(row.record.clone())?;
+                    self.push_query_row(
+                        &mut output,
+                        QueryRow {
+                            id,
+                            record,
+                            order: row.order.clone(),
+                        },
+                    )?;
+                }
+            }
+            return Ok(output);
+        }
         let columns = self.query_fields(row_type)?;
         let mut keys = BTreeMap::new();
         for row in rows {
@@ -121,6 +145,12 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Compares like-typed ordered fields, including same-value-zero numeric keys.
+    /// Compares typed equality keys with the source language's strict equality.
+    pub(super) fn strict_query_equal(&mut self, left: &Value, right: &Value) -> Step<bool> {
+        Ok(self.compare_query_values(left, right)?.is_eq()
+            && !matches!(left, Value::Number(n) if f64::from_bits(n.bits()).is_nan()))
+    }
+
     pub(super) fn compare_query_values(&mut self, left: &Value, right: &Value) -> Step<Ordering> {
         self.charge(1)?;
         Ok(match (left, right) {
@@ -132,6 +162,7 @@ impl Machine<'_, '_, '_> {
             | (Value::Time(l), Value::Time(r))
             | (Value::Date(l), Value::Date(r)) => l.cmp(r),
             (Value::Enum(l), Value::Enum(r)) => l.cmp(r),
+            (Value::Reference(Reference::Row(l)), Value::Reference(Reference::Row(r))) => l.cmp(r),
             (Value::Text(l), Value::Text(r)) | (Value::Principal(l), Value::Principal(r)) => {
                 l.compare(r, &mut self.fuel).map_err(numeric::fault)?
             }

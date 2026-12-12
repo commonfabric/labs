@@ -176,6 +176,21 @@ impl Schema {
             }
         }
 
+        for index in plan
+            .relations
+            .values()
+            .flat_map(|relation| relation.indexes.values())
+        {
+            if let IndexDef::Search {
+                key, filter, parts, ..
+            } = index
+            {
+                functions.push(*key);
+                functions.extend(*filter);
+                functions.extend(parts);
+            }
+        }
+
         let mut function_fields = BTreeMap::<RelationId, BTreeSet<FieldId>>::new();
         let mut visited = BTreeSet::<FunctionId>::new();
         while let Some(id) = functions.pop() {
@@ -232,6 +247,7 @@ impl Schema {
                             vec![(Column::Field(reference.0), false)]
                         }
                         IndexDef::Owner => vec![(Column::Owner, false)],
+                        IndexDef::Search { .. } => continue,
                         IndexDef::Text { fields, .. } => {
                             columns.extend(fields.iter().map(|field| field.column));
                             continue;

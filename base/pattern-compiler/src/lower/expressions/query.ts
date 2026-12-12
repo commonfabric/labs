@@ -2,29 +2,42 @@
 
 import ts from "typescript";
 
-import { type Body, bodyOf, symbolAt, unwrap } from "../../check/symbols.ts";
+import {
+  type Body,
+  bodyOf,
+  memberKey,
+  symbolAt,
+  unwrap,
+} from "../../check/symbols.ts";
 import type {
+  AggregateKind,
   CollectionRead,
   ElementIdentity,
   Function as PlanFunction,
   FunctionId,
   GuardedInput,
   IndexDef,
-  Metric,
+  IndexedSearchSource,
+  Literal,
   Operator,
   OrderKey,
   Parameter,
+  ParameterSource,
   QueryArgument,
   QueryDef,
   QueryEdge,
   QueryId,
   QueryNode,
   RelationId,
+  SearchSpec,
   TypeId,
   ViewInput,
 } from "../../plan/schema.ts";
-import { buildExpression, buildFunction } from "./body.ts";
+import { type BodyScope, buildExpression, buildFunction } from "./body.ts";
+
+type BodyValue = ReturnType<BodyScope["expression"]>;
 import {
+  type ExpressionInput,
   type ExpressionLowerContext,
   fieldAt,
   type LowerDiagnostic,
@@ -35,6 +48,7 @@ import {
   report,
 } from "./context.ts";
 import {
+  availabilityGuards,
   initializer,
   isMember,
   type Member,
@@ -43,11 +57,6 @@ import {
   parameterField,
   singleResult,
 } from "./syntax.ts";
-
-/** Requests the raw indexed rows used by a search consumer that owns scoring. */
-export interface QueryOptions {
-  readonly searchCandidates?: boolean;
-}
 
 /** A query and, for `Kept<T>`, the relation that materializes its output. */
 export interface LoweredQuery {
@@ -71,14 +80,22 @@ interface Collection {
 interface Dependency {
   readonly node: ts.Expression;
   readonly source: Collection;
-  readonly singleton: boolean;
 }
 
 /** A row-only projection or filter whose search can use the source index. */
 interface SearchSource {
   readonly relation: RelationBinding;
   readonly projections: readonly Body[];
-  readonly filters: readonly { body: Body; depth: number }[];
+  readonly node: ts.Expression;
+  readonly terms: readonly SearchTerm[];
+}
+
+/** One row-only test or partition equality on a search branch. */
+interface SearchTerm {
+  readonly body: Body;
+  readonly depth: number;
+  readonly expression?: ts.Expression;
+  readonly value?: ts.Expression;
 }
 
 const ascending = { variant: "Ascending" } as const;
@@ -117,7 +134,6 @@ export function buildQuery(
   context: ExpressionLowerContext,
   source: ts.Expression | ts.VariableDeclaration,
   diagnostics: LowerDiagnostic[],
-  options: QueryOptions,
 ): LoweredQuery {
   const declaration = ts.isVariableDeclaration(source) ? source : undefined;
   const value = declaration ? declaration.initializer : source as ts.Expression;
@@ -138,14 +154,13 @@ export function buildQuery(
       ),
     );
   }
-  return new QueryBuilder(context, diagnostics, options).build(value, kept);
+  return new QueryBuilder(context, diagnostics).build(value, kept);
 }
 
 /** Collects dependencies and work accounting in operator dependency order. */
 class QueryBuilder {
   readonly #context: ExpressionLowerContext;
   readonly #diagnostics: LowerDiagnostic[];
-  readonly #settings: QueryOptions;
   readonly #nodes: QueryNode[] = [];
   readonly #inputs = new Map<string, ViewInput>();
   readonly #parameters: Parameter[] = [];
@@ -161,11 +176,9 @@ class QueryBuilder {
   constructor(
     context: ExpressionLowerContext,
     diagnostics: LowerDiagnostic[],
-    options: QueryOptions,
   ) {
     this.#context = context;
     this.#diagnostics = diagnostics;
-    this.#settings = options;
   }
 
   /** Chooses the evaluation strategy after the source graph is known. */
@@ -180,7 +193,7 @@ class QueryBuilder {
       ? "One"
       : "Many";
     let result: Collection | undefined;
-    if (!kept && ts.isCallExpression(base)) result = this.#guard(base);
+    if (!kept && ts.isCallExpression(base)) result = this.#aggregateCall(base);
     if (!kept && !result && (find || at)) {
       result = this.#one(base, base.expression);
       if (result) cardinality = "Optional";
@@ -297,12 +310,15 @@ class QueryBuilder {
   #record(
     node: ts.Node,
     kind: string,
-    read: CollectionRead["variant"],
+    read: "None" | "Point" | "Set" | CollectionRead,
     returned: boolean,
     relations: ReadonlySet<RelationId> = this.#relations,
   ): void {
     const site = this.#site(node, kind);
-    this.#context.recordCollectionRead(site, { variant: read });
+    this.#context.recordCollectionRead(
+      site,
+      typeof read === "string" ? { variant: read } : read,
+    );
     this.#context.recordWork(site, {
       rowsReturned: returned,
       changesSinceRead: false,
@@ -327,7 +343,7 @@ class QueryBuilder {
     ) this.#scoped = true;
   }
 
-  #dependency(body: PlanFunction, source?: ts.Node): FunctionId {
+  #dependency(body: PlanFunction): FunctionId {
     const id = this.#context.addFunction(body);
     for (const relation of body.effects.reads.relations) {
       this.#input({ variant: "Relation", relation });
@@ -337,31 +353,6 @@ class QueryBuilder {
     }
     for (const input of body.effects.reads.inputs) {
       this.#input({ variant: "Binding", input });
-    }
-    if (source) {
-      const guarded = new Set<number>();
-      const collect = (block: PlanFunction["body"]) => {
-        for (const { operation } of block.instructions) {
-          if (operation.variant === "ReasonOf") guarded.add(operation.input);
-          if (operation.variant === "Block") collect(operation.arm.body);
-          if (operation.variant === "Loop") collect(operation.body);
-          if (operation.variant === "If") {
-            collect(operation.yes.body);
-            collect(operation.no.body);
-          }
-          if (operation.variant === "Switch") {
-            operation.arms.forEach((arm) => collect(arm.body));
-            if (operation.default) collect(operation.default.body);
-          }
-        }
-      };
-      collect(body.body);
-      if (guarded.size) {
-        refuse(
-          source,
-          "A guarded consumer must have a declaration-bound query parameter.",
-        );
-      }
     }
     return id;
   }
@@ -382,7 +373,14 @@ class QueryBuilder {
     };
   }
 
-  #scan(relation: RelationBinding): Collection {
+  #scan(
+    relation: RelationBinding,
+    node: ts.Expression,
+    bare = true,
+  ): Collection {
+    if (bare) {
+      this.#record(node, "scan", "Set", true, new Set([relation.relation]));
+    }
     const prior = this.#scans.get(relation.relation);
     if (prior) return prior;
     this.#input({ variant: "Relation", relation: relation.relation });
@@ -403,25 +401,14 @@ class QueryBuilder {
 
   #boundInput(node: ts.Expression): Dependency | undefined {
     const input = this.#context.resolveInput?.(node);
-    if (!input) return;
+    if (!input || input.singleton) return;
     this.#input({ variant: "Binding", input: input.input });
-    switch (input.source?.variant) {
-      case "Viewer":
-        this.#input({ variant: "Viewer" });
-        break;
-      case "CurrentDate":
-        this.#input({ variant: "CurrentDate" });
-        break;
-      case "TimeBucket":
-        this.#input({ variant: "TimeBucket", seconds: input.source.seconds });
-        break;
-    }
     const source = this.#add(input.element, {
       variant: "Input",
       input: input.input,
       arguments: new Map(),
-    }, { bound: input.singleton ? 1 : input.bound, incremental: true });
-    return { node, source, singleton: input.singleton ?? false };
+    }, { bound: input.bound, incremental: true });
+    return { node, source };
   }
 
   #lower(raw: ts.Expression): Collection {
@@ -430,13 +417,15 @@ class QueryBuilder {
       refuse(node, "A collection cannot depend on itself.");
     }
     const relation = relationAt(this.#context, node);
-    if (relation) return this.#scan(relation);
+    if (relation) return this.#scan(relation, node);
     const input = this.#boundInput(node);
-    if (input && !input.singleton) return input.source;
+    if (input) return input.source;
     this.#active.add(node);
     try {
       const alias = initializer(this.#context, node);
       if (alias) return this.#lower(alias);
+      const distinct = this.#distinct(node);
+      if (distinct) return distinct;
       if (ts.isArrayLiteralExpression(node) && node.elements.length) {
         const spreads = node.elements.filter(ts.isSpreadElement);
         if (
@@ -509,9 +498,25 @@ class QueryBuilder {
     ) return;
     const callback = node.arguments.length === 1 &&
       bodyOf(this.#context.checker, node.arguments[0]);
-    if (
-      !callback || callback.parameters.length !== 1 || !this.#rowOnly(callback)
-    ) return;
+    if (!callback || callback.parameters.length !== 1) return;
+    if (name === "Array.flatMap") {
+      const join = this.#join(node, receiver, callback);
+      if (join) return join;
+    }
+    if (!this.#rowOnly(callback)) return;
+    if (name === "Array.flatMap") {
+      const element = this.#collectionType(node);
+      if (
+        element !== undefined &&
+        this.#subKeyKind(callback, element) === undefined
+      ) {
+        return this.#apply(
+          node,
+          element,
+          "flatMap needs an orderable, unique per-row sub-key for incremental identity.",
+        );
+      }
+    }
     const from = this.#lower(receiver);
     if (name === "Array.map") {
       const result = singleResult(callback.body);
@@ -535,17 +540,9 @@ class QueryBuilder {
         parameters: [from.edge.rowType],
         result,
       }),
-      callback,
     );
     if (name === "Array.flatMap") {
       const key = this.#subKey(callback, elementType);
-      if (key === undefined) {
-        return this.#apply(
-          node,
-          elementType,
-          "flatMap needs an orderable, unique per-row sub-key for incremental identity.",
-        );
-      }
       const site = this.#site(node, "flatMap");
       this.#record(node, "flatMap", "Set", true);
       return this.#add(elementType, {
@@ -566,7 +563,7 @@ class QueryBuilder {
       map
         ? { variant: "Map", from: from.edge, function: fn, subKey: undefined }
         : { variant: "Filter", from: from.edge, predicate: fn },
-      from,
+      map ? { ...from, order: [inputOrder, rowIdentity] } : from,
     );
   }
 
@@ -625,40 +622,217 @@ class QueryBuilder {
     }, { bound: from.bound, order: from.order, incremental: from.incremental });
   }
 
-  #subKey(callback: Body, element: TypeId): FunctionId | undefined {
+  #subKeyKind(
+    callback: Body,
+    element: TypeId,
+  ): "Singleton" | "Value" | undefined {
     const result = singleResult(callback.body);
-    if (!result || !ts.isArrayLiteralExpression(result)) return;
-    if (result.elements.length > 1) {
-      const strings = result.elements.filter(ts.isStringLiteralLike);
-      if (
-        this.#context.typeDef(element).variant !== "String" ||
-        strings.length !== result.elements.length ||
-        new Set(strings.map((item) => item.text)).size !== strings.length
-      ) return;
-      return this.#dependency(
-        buildExpression(
-          this.#context,
-          callback,
-          [element],
-          element,
-          (_, [item]) => item,
-        ),
-      );
-    }
-    // At most one element is emitted per input row, so a constant sub-key is
-    // unique within that row and independent of the value it projected.
-    return this.#dependency(
-      buildExpression(
-        this.#context,
-        callback,
-        [element],
-        this.#int(),
-        (scope) => scope.literal({ variant: "Int", value: 0n }),
-      ),
-    );
+    if (
+      !result || !ts.isArrayLiteralExpression(result) ||
+      result.elements.some(ts.isSpreadElement)
+    ) return;
+    if (result.elements.length <= 1) return "Singleton";
+    const strings = result.elements.filter(ts.isStringLiteralLike);
+    if (
+      this.#context.typeDef(element).variant === "String" &&
+      strings.length === result.elements.length &&
+      new Set(strings.map((item) => item.text)).size === strings.length
+    ) return "Value";
   }
 
-  #rowOnly(body: Body): boolean {
+  #subKey(callback: Body, element: TypeId): FunctionId {
+    const singleton = this.#subKeyKind(callback, element) === "Singleton";
+    return this.#dependency(buildExpression(
+      this.#context,
+      callback,
+      [element],
+      singleton ? this.#int() : element,
+      (scope, [item]) =>
+        singleton ? scope.literal({ variant: "Int", value: 0n }) : item,
+    ));
+  }
+
+  #join(
+    call: ts.CallExpression,
+    receiver: ts.Expression,
+    outer: Body,
+  ): Collection | undefined {
+    const result = singleResult(outer.body);
+    if (
+      !result || !ts.isCallExpression(result) || !isMember(result.expression) ||
+      method(this.#context, result.expression) !== "Array.filter" ||
+      result.arguments.length !== 1
+    ) return;
+    const inner = bodyOf(this.#context.checker, result.arguments[0]);
+    const innerSource = result.expression.expression;
+    if (
+      !inner || inner.parameters.length !== 1 ||
+      this.#rowLocal(innerSource, outer)
+    ) return;
+    const predicate = singleResult(inner.body);
+    if (
+      !predicate || !ts.isBinaryExpression(predicate) ||
+      predicate.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+    ) return;
+    const pair = (left: ts.Expression, right: ts.Expression) => {
+      const outerKey = parameterField(
+        this.#context,
+        left,
+        outer.parameters[0].name,
+      );
+      const innerKey = parameterField(
+        this.#context,
+        right,
+        inner.parameters[0].name,
+      );
+      return outerKey !== undefined && innerKey !== undefined
+        ? { outerKey, innerKey }
+        : undefined;
+    };
+    const keys = pair(predicate.left, predicate.right) ??
+      pair(predicate.right, predicate.left);
+    const leftType = this.#collectionType(receiver);
+    const rightType = this.#collectionType(innerSource);
+    if (!keys || leftType === undefined || rightType === undefined) return;
+    const a = fieldAt(this.#context, leftType, keys.outerKey);
+    const b = fieldAt(this.#context, rightType, keys.innerKey);
+    if (!a || !b || a.optional || b.optional || a.typeId !== b.typeId) return;
+    const type = this.#context.typeDef(a.typeId);
+    if (
+      !this.#equalityKey(a.typeId) &&
+      !(type.variant === "Reference" && type.kind.variant === "RowRef")
+    ) return;
+    const left = this.#lower(receiver);
+    const right = this.#lower(innerSource);
+    const field = (ty: TypeId) => ({
+      ty,
+      optional: false,
+      requiresIntegrity: undefined,
+    });
+    const leftFields = new Map([[0, field(a.typeId)]]);
+    const rightFields = new Map([[1, field(b.typeId)], [2, field(rightType)]]);
+    const project = (
+      source: Collection,
+      fields: typeof leftFields,
+      key: number,
+      name: string,
+      item?: number,
+    ): Collection => {
+      const row = this.#context.internTypeDef({ variant: "Row", fields });
+      const fn = this.#dependency(buildExpression(
+        this.#context,
+        call,
+        [source.edge.rowType],
+        row,
+        (scope, [value]) =>
+          scope.emit({
+            variant: "RecordNew",
+            fields: [
+              {
+                field: key,
+                value: scope.slot(scope.member(value, name, call)),
+              },
+              ...(item === undefined
+                ? []
+                : [{ field: item, value: scope.slot(value) }]),
+            ],
+          }, row),
+      ));
+      return this.#add(row, {
+        variant: "Map",
+        from: source.edge,
+        function: fn,
+        subKey: undefined,
+      }, {
+        ...source,
+        order: [inputOrder, rowIdentity],
+      });
+    };
+    const l = project(left, leftFields, 0, keys.outerKey);
+    const r = project(right, rightFields, 1, keys.innerKey, 2);
+    const row = this.#context.internTypeDef({
+      variant: "Row",
+      fields: new Map([...leftFields, ...rightFields]),
+    });
+    const site = this.#site(call, "join");
+    const joined = this.#add(row, {
+      variant: "Join",
+      left: l.edge,
+      right: r.edge,
+      on: [{ left: 0, right: 1 }],
+      kind: { variant: "Inner" },
+      site,
+    }, {
+      identity:
+        l.identity.variant === "Untraced" || r.identity.variant === "Untraced"
+          ? { variant: "Untraced" }
+          : { variant: "Join", left: l.edge.node, right: r.edge.node, site },
+    });
+    const fn = this.#dependency(
+      buildExpression(
+        this.#context,
+        call,
+        [row],
+        rightType,
+        (scope, [value]) =>
+          scope.emit(
+            { variant: "RowGet", row: scope.slot(value), field: 2 },
+            rightType,
+          ),
+      ),
+    );
+    this.#record(call, "join", "Set", true);
+    return this.#add(rightType, {
+      variant: "Map",
+      from: joined.edge,
+      function: fn,
+      subKey: undefined,
+    }, joined);
+  }
+
+  #distinct(node: ts.Expression): Collection | undefined {
+    const spread =
+      ts.isArrayLiteralExpression(node) && node.elements.length === 1 &&
+        ts.isSpreadElement(node.elements[0])
+        ? node.elements[0].expression
+        : undefined;
+    const fromCall = ts.isCallExpression(node) && isMember(node.expression) &&
+        method(this.#context, node.expression) === "ArrayConstructor.from" &&
+        node.arguments.length === 1
+      ? node.arguments[0]
+      : undefined;
+    const set = spread ?? fromCall;
+    if (!set || !ts.isNewExpression(unwrap(set))) return;
+    const calls = unwrap(set) as ts.NewExpression;
+    const constructor = symbolAt(this.#context.checker, calls.expression);
+    if (
+      constructor?.name !== "Set" ||
+      !this.#context.symbols.librarySymbol(constructor) ||
+      calls.arguments?.length !== 1
+    ) return;
+    const source = calls.arguments[0];
+    const type = this.#collectionType(source);
+    if (type === undefined || !this.#ordered(type)) return;
+    const from = this.#lower(source);
+    const key = this.#dependency(
+      buildExpression(this.#context, node, [type], type, (_, [value]) => value),
+    );
+    const site = this.#site(node, "distinct");
+    this.#record(node, "distinct", "Set", true);
+    return this.#add(type, {
+      variant: "Distinct",
+      from: from.edge,
+      key,
+      site,
+    }, {
+      bound: from.bound,
+      identity: from.identity.variant === "Untraced"
+        ? from.identity
+        : { variant: "Distinct", key, site },
+    });
+  }
+
+  #rowOnly(body: Body, expression: ts.Node = body.body): boolean {
     const checker = this.#context.checker;
     const file = body.getSourceFile();
     let captures = false;
@@ -680,7 +854,7 @@ class QueryBuilder {
       }
       ts.forEachChild(node, visit);
     };
-    visit(body.body);
+    visit(expression);
     return !captures;
   }
 
@@ -737,29 +911,101 @@ class QueryBuilder {
         }),
       };
     }
-    const id = this.#parameterKeys.get(this.#key(node)) ??
-      this.#parameters.length;
+    const binding = this.#scalarBinding(node);
+    if (binding && binding.type !== required) {
+      refuse(node, "The argument type disagrees with its operator.");
+    }
+    return this.#parameter(
+      node,
+      required,
+      binding?.source ?? { variant: "Caller" },
+    );
+  }
+
+  #scalarBinding(node: ts.Expression): {
+    type: TypeId;
+    source: ParameterSource;
+    binding?: ExpressionInput;
+  } | undefined {
+    const binding = this.#context.resolveInput?.(node);
+    const name = this.#context.resolveContext?.(node);
+    const source = binding?.source ??
+      (name === "viewer"
+        ? { variant: "Viewer" } as const
+        : name === "utcDay"
+        ? { variant: "CurrentDate" } as const
+        : name === "time"
+        ? { variant: "TimeBucket", seconds: 1n } as const
+        : binding?.singleton
+        ? { variant: "Input", input: binding.input } as const
+        : undefined);
+    if (!source) return;
+    const type = source.variant === "Viewer"
+      ? this.#context.internTypeDef({ variant: "Principal" })
+      : source.variant === "CurrentDate"
+      ? this.#context.internTypeDef({ variant: "Date" })
+      : source.variant === "TimeBucket"
+      ? this.#context.internTypeDef({ variant: "Time" })
+      : binding?.element ?? this.#type(node);
+    return { type, source, binding };
+  }
+
+  #parameter(
+    node: ts.Expression,
+    type: TypeId,
+    source: ParameterSource,
+  ): Extract<QueryArgument, { variant: "Parameter" }> {
+    const key = this.#key(node);
+    const id = this.#parameterKeys.get(key) ?? this.#parameters.length;
     if (id === this.#parameters.length) {
-      const resolved = this.#context.resolveInput?.(node);
-      const source = resolved?.source ?? { variant: "Caller" };
-      const type = resolved?.element ?? this.#type(node);
-      if (type !== required) {
-        refuse(node, "The argument type disagrees with its operator.");
-      }
       this.#parameters.push({ id, ty: type, source });
-      if (source.variant === "Caller") this.#arguments.set(id, node);
-      this.#parameterKeys.set(this.#key(node), id);
-      if (source.variant === "Viewer") this.#input({ variant: "Viewer" });
-      if (source.variant === "CurrentDate") {
-        this.#input({ variant: "CurrentDate" });
+      this.#parameterKeys.set(key, id);
+      switch (source.variant) {
+        case "Caller":
+          this.#arguments.set(id, node);
+          break;
+        case "Input":
+          this.#input({ variant: "Binding", input: source.input });
+          break;
+        case "Viewer":
+        case "CurrentDate":
+        case "TimeBucket":
+          this.#input(source);
+          break;
       }
-      if (source.variant === "TimeBucket") {
-        this.#input({ variant: "TimeBucket", seconds: source.seconds });
-      }
-    } else if (this.#parameters[id].ty !== required) {
+    } else if (this.#parameters[id].ty !== type) {
       refuse(node, "The same query parameter is used with incompatible types.");
     }
     return { variant: "Parameter", id };
+  }
+
+  #guardPath(raw: ts.Expression, seen = new Set<ts.Expression>()): {
+    parameter: number;
+    path: number[];
+    type: TypeId;
+  } | undefined {
+    const node = unwrap(raw);
+    if (seen.has(node)) return;
+    seen.add(node);
+    const bound = this.#scalarBinding(node);
+    if (bound) {
+      const { id } = this.#parameter(node, bound.type, bound.source);
+      return { parameter: id, path: [], type: bound.type };
+    }
+    const alias = initializer(this.#context, node);
+    if (alias) return this.#guardPath(alias, seen);
+    if (!isMember(node) || ts.isOptionalChain(node)) return;
+    const root = this.#guardPath(node.expression, seen);
+    const name = memberKey(node, this.#context.checker);
+    const field = root && name !== undefined &&
+      fieldAt(this.#context, root.type, name);
+    if (root && field && !field.optional) {
+      return {
+        ...root,
+        path: [...root.path, field.fieldId],
+        type: field.typeId,
+      };
+    }
   }
 
   #window(
@@ -865,7 +1111,7 @@ class QueryBuilder {
       },
     }, {
       identity: from.identity,
-      order,
+      order: [inputOrder, rowIdentity],
       bound: bound ?? from.bound,
       incremental,
     });
@@ -946,7 +1192,6 @@ class QueryBuilder {
         parameters: [from.edge.rowType],
         result: this.#bool(),
       }),
-      predicate,
     );
     const filtered = this.#add(from.edge.rowType, {
       variant: "Filter",
@@ -957,46 +1202,97 @@ class QueryBuilder {
     return this.#addWindow(filtered, from.order, this.#constant(1), 0, 1);
   }
 
-  #guard(node: ts.CallExpression): Collection | undefined {
-    const name = this.#context.symbols.callName(node);
-    if (
-      name !== "isPending" && name !== "isRefused" && name !== "hasIntegrity"
-    ) return;
-    const [argument] = node.arguments;
-    const binding = argument && this.#context.resolveInput?.(argument);
-    if (
-      !binding?.singleton ||
-      this.#context.typeDef(binding.element).variant !== "Available"
-    ) return;
-    const source = this.#boundInput(argument)!.source;
-    const parameter = this.#argument(argument, binding.element);
-    if (parameter.variant !== "Parameter") {
-      refuse(node, "The guard requires a query parameter.", name);
-    }
-    const fn = this.#dependency(
-      buildExpression(
-        this.#context,
-        node,
-        [binding.element],
-        this.#bool(),
-        (scope, [value]) => {
-          scope.bind(argument, value);
-          return scope.expression(node, this.#bool());
-        },
-      ),
+  #count(node: Member): Collection {
+    const number = this.#context.internTypeDef({ variant: "Number" });
+    return this.#aggregate(
+      node,
+      this.#lower(node.expression),
+      number,
+      "Count",
+      { variant: "Number", value: 0 },
     );
-    this.#guards.push({ parameter: parameter.id, path: [], consumer: fn });
-    return this.#add(this.#bool(), {
-      variant: "Map",
-      from: source.edge,
-      function: fn,
-      subKey: undefined,
-    }, { bound: 1 });
   }
 
-  #count(node: Member): Collection {
-    const from = this.#lower(node.expression);
-    const number = this.#context.internTypeDef({ variant: "Number" });
+  #aggregateCall(node: ts.CallExpression): Collection | undefined {
+    if (!isMember(node.expression)) return;
+    const methodName = method(this.#context, node.expression);
+    if (
+      (methodName === "Math.min" || methodName === "Math.max") &&
+      node.arguments.length === 1 && ts.isSpreadElement(node.arguments[0])
+    ) {
+      const receiver = node.arguments[0].expression;
+      const type = this.#collectionType(receiver);
+      if (
+        type === undefined || this.#context.typeDef(type).variant !== "Number"
+      ) return;
+      const from = this.#lower(receiver);
+      const value = this.#dependency(buildExpression(
+        this.#context,
+        node,
+        [type],
+        type,
+        (_, [value]) => value,
+      ));
+      return this.#aggregate(
+        node,
+        from,
+        type,
+        methodName === "Math.min" ? "Min" : "Max",
+        {
+          variant: "Number",
+          value: methodName === "Math.min" ? Infinity : -Infinity,
+        },
+        value,
+      );
+    }
+    if (methodName !== "Array.reduce" || node.arguments.length !== 2) return;
+    const [callback, initial] = node.arguments;
+    const zero = unwrap(initial);
+    const body = bodyOf(this.#context.checker, callback);
+    const result = body && singleResult(body.body);
+    if (
+      !body || body.parameters.length !== 2 || !result ||
+      !ts.isBinaryExpression(result) ||
+      result.operatorToken.kind !== ts.SyntaxKind.PlusToken ||
+      !ts.isBigIntLiteral(zero) ||
+      BigInt(zero.text.slice(0, -1)) !== 0n
+    ) return;
+    const [sum, row] = body.parameters;
+    if (
+      !ts.isIdentifier(result.left) || !ts.isIdentifier(sum.name) ||
+      symbolAt(this.#context.checker, result.left) !==
+        symbolAt(this.#context.checker, sum.name) ||
+      !parameterField(this.#context, result.right, row.name) ||
+      this.#type(result.right) !== this.#int()
+    ) return;
+    const receiver = node.expression.expression;
+    if (this.#collectionType(receiver) === undefined) return;
+    const from = this.#lower(receiver);
+    const type = this.#int();
+    const value = this.#dependency(buildExpression(
+      this.#context,
+      node,
+      [from.edge.rowType],
+      type,
+      (scope, [input]) => {
+        scope.bindParameter(row.name, input);
+        return scope.expression(result.right, type);
+      },
+    ));
+    return this.#aggregate(node, from, type, "Sum", {
+      variant: "Int",
+      value: 0n,
+    }, value);
+  }
+
+  #aggregate(
+    node: ts.Node,
+    from: Collection,
+    type: TypeId,
+    kind: AggregateKind["variant"],
+    empty: Literal,
+    value?: FunctionId,
+  ): Collection {
     const key = this.#dependency(
       buildExpression(
         this.#context,
@@ -1006,22 +1302,22 @@ class QueryBuilder {
         (scope) => scope.literal({ variant: "Int", value: 0n }),
       ),
     );
-    const countRow = this.#context.internTypeDef({
+    const groupRow = this.#context.internTypeDef({
       variant: "Row",
       fields: new Map([
         [0, { ty: this.#int(), optional: false, requiresIntegrity: undefined }],
-        [1, { ty: number, optional: false, requiresIntegrity: undefined }],
+        [1, { ty: type, optional: false, requiresIntegrity: undefined }],
       ]),
     });
-    const site = this.#site(node, "count");
-    const group = this.#add(countRow, {
+    const site = this.#site(node, kind.toLowerCase());
+    const group = this.#add(groupRow, {
       variant: "Group",
       from: from.edge,
       key,
       site,
       aggregates: new Map([[1, {
-        kind: { variant: "Count" },
-        value: undefined,
+        kind: { variant: kind },
+        value,
         predicate: undefined,
         empty: undefined,
       }]]),
@@ -1031,12 +1327,12 @@ class QueryBuilder {
         ? from.identity
         : { variant: "Group", key, site },
     });
-    const result = this.#array(number);
+    const result = this.#array(type);
     const fn = this.#dependency(
       buildExpression(
         this.#context,
         node,
-        [this.#array(countRow)],
+        [this.#array(groupRow)],
         result,
         (scope, [groups]) => {
           const zero = scope.literal({ variant: "Int", value: 0n });
@@ -1046,15 +1342,15 @@ class QueryBuilder {
           }, this.#int());
           const value = scope.when(
             scope.compare(size, zero, "Equal", node),
-            number,
-            () => scope.literal({ variant: "Number", value: 0 }),
+            type,
+            () => scope.literal(empty, type),
             () => {
-              const row = scope.arrayIndex(groups, zero, countRow);
+              const row = scope.arrayIndex(groups, zero, groupRow);
               return scope.emit({
                 variant: "RowGet",
                 row: scope.slot(row),
                 field: 1,
-              }, number);
+              }, type);
             },
           );
           return scope.emit({
@@ -1064,8 +1360,8 @@ class QueryBuilder {
         },
       ),
     );
-    this.#record(node, "count", "Set", true);
-    return this.#add(number, {
+    this.#record(node, kind.toLowerCase(), "Set", true);
+    return this.#add(type, {
       variant: "Apply",
       sources: [group.edge],
       function: fn,
@@ -1079,8 +1375,47 @@ class QueryBuilder {
   ): Collection {
     const dependencies = new Map<ts.Symbol | ts.Expression, Dependency>();
     const collectionCalls = new Map<ts.Node, string>();
+    const values = new Map<ts.Symbol | ts.Expression, {
+      node: ts.Expression;
+      type: TypeId;
+      argument: QueryArgument;
+      requirement?: number;
+      guard?: Omit<GuardedInput, "consumer">;
+    }>();
     const expanded = new Set<ts.Expression>();
     const visit = (part: ts.Node): void => {
+      if (ts.isCallExpression(part)) {
+        const name = this.#context.symbols.callName(part);
+        const raw = part.arguments[0] && unwrap(part.arguments[0]);
+        if (
+          raw && name &&
+          (availabilityGuards.has(name) || name === "hasIntegrity")
+        ) {
+          const guarded = this.#guardPath(raw);
+          if (guarded) {
+            const { parameter, path, type } = guarded;
+            const available = availabilityGuards.has(name) &&
+              this.#context.typeDef(type).variant !== "Available";
+            values.set(raw, {
+              node: raw,
+              type: available
+                ? this.#context.internTypeDef({
+                  variant: "Available",
+                  value: type,
+                })
+                : type,
+              argument: {
+                variant: "GuardedParameter",
+                id: parameter,
+                path,
+                available,
+              },
+              guard: { parameter, path },
+            });
+            return;
+          }
+        }
+      }
       if (ts.isCallExpression(part) && isMember(part.expression)) {
         const member = method(this.#context, part.expression);
         if (member?.startsWith("Array.")) {
@@ -1094,10 +1429,33 @@ class QueryBuilder {
       if (ts.isExpression(part)) {
         const raw = unwrap(part);
         const key = this.#key(raw);
-        if (dependencies.has(key)) return;
+        if (dependencies.has(key) || values.has(key)) return;
+        if (raw !== node && ts.isCallExpression(raw)) {
+          const called = this.#context.symbols.callName(raw);
+          if (
+            (called === "searchText" || called === "nearest") &&
+            !this.#rowLocal(raw, node, raw)
+          ) {
+            dependencies.set(key, {
+              node: raw,
+              source: this.#search(raw, called),
+            });
+            return;
+          }
+        }
+        const scalar = this.#scalarBinding(raw);
+        if (scalar) {
+          values.set(key, {
+            node: raw,
+            type: scalar.type,
+            argument: this.#parameter(raw, scalar.type, scalar.source),
+            requirement: scalar.binding?.requiresIntegrity,
+          });
+          return;
+        }
         const relation = relationAt(this.#context, raw);
         const dep = relation
-          ? { node: raw, source: this.#scan(relation), singleton: false }
+          ? { node: raw, source: this.#scan(relation, raw) }
           : this.#boundInput(raw);
         if (dep) {
           dependencies.set(key, dep);
@@ -1120,7 +1478,7 @@ class QueryBuilder {
               !this.#inside(target, node) && !this.#rowLocal(target, node)
             ) {
               const source = this.#lower(target);
-              dependencies.set(key, { node: raw, source, singleton: false });
+              dependencies.set(key, { node: raw, source });
               return;
             }
             if (!this.#inside(target, node)) visit(target);
@@ -1133,27 +1491,35 @@ class QueryBuilder {
     const sources = [...dependencies.values()];
     const rowType = element ?? this.#type(node);
     const result = this.#array(rowType);
-    const parameters = sources.map((dep) =>
-      this.#array(dep.source.edge.rowType)
-    );
+    const scalars = [...values.values()];
+    const parameters = [
+      ...sources.map((dep) => this.#array(dep.source.edge.rowType)),
+      ...scalars.map(({ type }) => type),
+    ];
     const fn = buildExpression(
       this.#context,
       node,
       parameters,
       result,
       (scope, args) => {
-        sources.forEach(({ node, singleton, source }, index) =>
-          scope.bind(
-            node,
-            singleton
-              ? scope.arrayIndex(
-                args[index],
-                scope.literal({ variant: "Int", value: 0n }),
-                source.edge.rowType,
-              )
-              : args[index],
-          )
-        );
+        sources.forEach(({ node }, index) => scope.bind(node, args[index]));
+        for (const [index, { node, type, requirement }] of scalars.entries()) {
+          let value = args[sources.length + index];
+          if (requirement !== undefined) {
+            value = scope.requireIntegrity(value, requirement);
+          }
+          if (
+            ["Date", "Time"].includes(this.#context.typeDef(type).variant) &&
+            this.#context.typeDef(this.#type(node)).variant === "Number"
+          ) {
+            value = scope.emit(
+              { variant: "ContextNumber", value: scope.slot(value) },
+              this.#type(node),
+            );
+          }
+          if (scalars[index].guard) scope.bindOccurrence(node, value);
+          else scope.bind(node, value);
+        }
         if (element !== undefined) return scope.expression(node, result);
         const value = scope.expression(node, rowType);
         return scope.emit({
@@ -1162,7 +1528,16 @@ class QueryBuilder {
         }, result);
       },
     );
-    const id = this.#dependency(fn, node);
+    const id = this.#dependency(fn);
+    for (const { guard } of scalars) {
+      if (
+        guard &&
+        !this.#guards.some(({ parameter, path, consumer }) =>
+          consumer === id && parameter === guard.parameter &&
+          path.join(",") === guard.path.join(",")
+        )
+      ) this.#guards.push({ ...guard, consumer: id });
+    }
     const unbounded = sources.some(({ source }) => source.bound === undefined);
     if (reason || unbounded) {
       this.#diagnostics.push(report(
@@ -1182,11 +1557,22 @@ class QueryBuilder {
       this.#record(site, kind, sources.length ? "Set" : "None", true);
     }
     this.#record(node, "apply", sources.length ? "Set" : "None", true);
-    return this.#add(rowType, {
-      variant: "Apply",
-      sources: sources.map(({ source }) => source.edge),
-      function: id,
-    }, { bound: element === undefined ? 1 : undefined });
+    const edges = sources.map(({ source }) => source.edge);
+    return this.#add(
+      rowType,
+      scalars.length
+        ? {
+          variant: "ApplyWithArguments",
+          sources: edges,
+          arguments: scalars.map(({ argument }) => argument),
+          function: id,
+          site: this.#site(node, "apply"),
+        }
+        : { variant: "Apply", sources: edges, function: id },
+      {
+        bound: element === undefined ? 1 : undefined,
+      },
+    );
   }
 
   #inside(node: ts.Node, outer: ts.Node): boolean {
@@ -1194,13 +1580,16 @@ class QueryBuilder {
       node.pos >= outer.pos && node.end <= outer.end;
   }
 
-  #rowLocal(target: ts.Node, outer: ts.Node): boolean {
+  #rowLocal(target: ts.Node, outer: ts.Node, own?: ts.Node): boolean {
     let found = false;
     const visit = (node: ts.Node): void => {
       if (ts.isIdentifier(node)) {
         const declaration = symbolAt(this.#context.checker, node)
           ?.valueDeclaration;
-        if (declaration && this.#inside(declaration, outer)) found = true;
+        if (
+          declaration && this.#inside(declaration, outer) &&
+          (!own || !this.#inside(declaration, own))
+        ) found = true;
       }
       if (!found) ts.forEachChild(node, visit);
     };
@@ -1209,232 +1598,467 @@ class QueryBuilder {
   }
 
   #search(call: ts.CallExpression, name: "searchText" | "nearest"): Collection {
-    const [receiver] = call.arguments;
-    if (!receiver) refuse(call, "The search requires a collection.", name);
-    const source = this.#searchSource(receiver);
-    if (!source) {
-      const explanation =
-        "The collection has no composable index. Kept is accepted only for an incrementally maintained collection with stable row identity.";
-      this.#diagnostics.push(
-        report(call, explanation, "notice", "SEARCH-40", name),
-      );
-      return refuse(
-        call,
-        "The bootstrap profile has no pure recomputing search operation.",
-        name,
-      );
+    const [receiver, second, third, fourth] = call.arguments;
+    if (
+      !receiver || !second || !third ||
+      call.arguments.length > (name === "nearest" ? 4 : 3)
+    ) {
+      refuse(call, "The search requires a collection, key, and target.", name);
     }
-    if (!this.#settings.searchCandidates) {
-      refuse(
-        call,
-        "The bootstrap search operator returns source rows. A scored hit with search metadata has no plan result type.",
-        name,
-      );
+    const text = name === "searchText";
+    const options = text
+      ? this.#options(third, ["fields", "weights", "match", "prefix"])
+      : fourth
+      ? this.#options(fourth, ["metric"])
+      : new Map<string, ts.Expression>();
+    const key = text ? options.get("fields") : second;
+    const callback = key && bodyOf(this.#context.checker, key);
+    if (
+      !callback || callback.parameters.length !== 1 || !this.#rowOnly(callback)
+    ) {
+      refuse(call, "The search key needs a row-only callable.", name);
     }
-    const scan = this.#scan(source.relation);
-    const projectionTypes: TypeId[] = [scan.edge.rowType];
-    const projects = source.projections.map((body) => {
-      const expression = singleResult(body.body);
-      if (!expression) {
-        refuse(body, "An indexed projection must have a single result.");
-      }
-      const result = this.#type(expression);
-      const fn = this.#indexFunction(
-        buildFunction(this.#context, body, {
-          parameters: [projectionTypes.at(-1)!],
-          result,
-        }),
-        body,
-      );
-      projectionTypes.push(result);
-      return { fn, result };
-    });
+    const target = text ? second : third;
+    const targetType = this.#type(target);
+    const spec = this.#searchSpec(call, options, text);
+    const argument = this.#argument(target, targetType);
+    const resultType = this.#collectionType(call);
+    if (resultType === undefined) {
+      refuse(call, "Search hits need an authored result layout.", name);
+    }
+    const branches = this.#searchSources(receiver);
     const site = this.#site(call, name);
-    const filter = source.filters.length
-      ? this.#indexFunction(
+    const keyType = spec.variant === "Text"
+      ? this.#array(this.#context.internTypeDef({ variant: "String" }))
+      : this.#returnType(callback);
+    let sources: IndexedSearchSource[] | undefined;
+    let fallback: Collection | undefined;
+    let rows = this.#collectionType(receiver);
+    let reason = this.#searchFallbackReason(receiver);
+    if (branches && rows !== undefined) {
+      try {
+        const indexes = branches.map((branch) =>
+          this.#prepareSearchIndex(branch, callback, keyType, spec, site, rows!)
+        );
+        sources = indexes.map(({ branch, index, values, project }) => ({
+          from: this.#scan(branch.relation, branch.node, false).edge,
+          index: this.#context.addSearchIndex(branch.relation.relation, index),
+          parts: values.map(({ value, type }) => this.#argument(value, type)),
+          project,
+        }));
+      } catch (error) {
+        if (!(error instanceof LoweringError)) throw error;
+        reason =
+          "The search projection or filter cannot be evaluated from its source row alone.";
+      }
+    }
+    if (!sources) {
+      fallback = this.#lower(receiver);
+      rows = fallback.edge.rowType;
+      const keptAccepted = !this.#scoped && fallback.incremental &&
+        fallback.identity.variant !== "Untraced" &&
+        this.#context.typeDef(rows).variant === "Row" &&
+        !relationAt(this.#context, receiver) && !this.#storedAlias(receiver);
+      this.#diagnostics.push({
+        ...report(
+          call,
+          `${reason} Search recomputes. Kept would ${
+            keptAccepted ? "be accepted" : "be refused"
+          }.`,
+          "notice",
+          "SEARCH-40",
+          name,
+        ),
+        searchFallback: { reason, keptAccepted },
+      });
+    }
+    const functionId = this.#searchFunction(
+      call,
+      callback,
+      spec,
+      rows!,
+      targetType,
+      keyType,
+      resultType,
+      sources !== undefined,
+    );
+    const relations = sources && branches
+      ? new Set(branches.map(({ relation }) => relation.relation))
+      : new Set(this.#relations);
+    this.#record(
+      call,
+      name,
+      {
+        variant: text ? "TextSearch" : "VectorSearch",
+        relations,
+        indexed: sources !== undefined,
+      },
+      true,
+      sources ? new Set() : relations,
+    );
+    return this.#add(
+      resultType,
+      sources
+        ? {
+          variant: "IndexedSearch",
+          sources,
+          target: argument,
+          rows: rows!,
+          function: functionId,
+          site,
+        }
+        : {
+          variant: "ApplyWithArguments",
+          sources: [fallback!.edge],
+          arguments: [argument],
+          function: functionId,
+          site,
+        },
+      sources?.length === 1
+        ? {
+          identity: { variant: "Input", from: sources[0].from.node },
+        }
+        : undefined,
+    );
+  }
+
+  #searchFallbackReason(raw: ts.Expression): string {
+    const node = unwrap(raw);
+    const alias = initializer(this.#context, node);
+    if (alias && alias !== node && !ts.isIdentifier(unwrap(alias))) {
+      return this.#searchFallbackReason(alias);
+    }
+    const operation = ts.isCallExpression(node) && isMember(node.expression)
+      ? method(this.#context, node.expression)
+      : undefined;
+    switch (operation) {
+      case "Array.slice":
+      case "Array.toSorted":
+        return "The search input is a window or reordered collection.";
+      case "Array.flatMap":
+        return "The search input is a flatMap, which can emit several elements per source row.";
+      case "Array.filter":
+        return "The filter cannot select search partitions by row-only tests and parameter equality.";
+      default:
+        return "The collection has no composable index.";
+    }
+  }
+
+  #searchSpec(
+    node: ts.Node,
+    options: ReadonlyMap<string, ts.Expression>,
+    text: boolean,
+  ): SearchSpec {
+    if (!text) {
+      const metric = options.get("metric");
+      if (
+        metric &&
+        (!ts.isStringLiteralLike(metric) ||
+          !["cosine", "euclidean"].includes(metric.text))
+      ) {
+        refuse(metric, "Expected a static vector metric.");
+      }
+      return {
+        variant: "Vector",
+        metric: {
+          variant: metric && ts.isStringLiteralLike(metric) &&
+              metric.text === "euclidean"
+            ? "Euclidean"
+            : "Cosine",
+        },
+      };
+    }
+    const prefix = options.get("prefix");
+    const match = options.get("match");
+    const weights = options.get("weights");
+    if (
+      prefix &&
+      ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(
+        prefix.kind,
+      )
+    ) {
+      refuse(prefix, "Expected a static prefix option.");
+    }
+    if (
+      match &&
+      (!ts.isStringLiteralLike(match) || !["all", "any"].includes(match.text))
+    ) {
+      refuse(match, "Expected a static match mode.");
+    }
+    if (weights && !ts.isArrayLiteralExpression(weights)) {
+      refuse(weights, "Expected a static array of search weights.");
+    }
+    const parsed = weights?.elements.map((weight) => {
+      if (
+        !ts.isNumericLiteral(weight) || !Number.isFinite(Number(weight.text)) ||
+        Number(weight.text) <= 0
+      ) {
+        refuse(weight, "Index weights must be finite positive numbers.");
+      }
+      return Number(weight.text);
+    });
+    if (!options.has("fields")) {
+      refuse(node, "Text search requires a fields callback.");
+    }
+    return {
+      variant: "Text",
+      prefix: prefix?.kind === ts.SyntaxKind.TrueKeyword,
+      any: !!match && ts.isStringLiteralLike(match) && match.text === "any",
+      weights: parsed,
+    };
+  }
+
+  #returnType(body: Body): TypeId {
+    const checker = this.#context.checker;
+    return this.#context.internType(checker.getReturnTypeOfSignature(
+      checker.getSignatureFromDeclaration(body)!,
+    ));
+  }
+
+  #prepareSearchIndex(
+    branch: SearchSource,
+    callback: Body,
+    keyType: TypeId,
+    spec: SearchSpec,
+    site: Uint8Array,
+    rows: TypeId,
+  ): {
+    branch: SearchSource;
+    index: IndexDef;
+    values: readonly { value: ts.Expression; type: TypeId }[];
+    project?: FunctionId;
+  } {
+    const row = branch.relation.rowType;
+    const staticTerms = branch.terms.filter(({ value }) => !value);
+    const projectionTypes = branch.projections.map((body) =>
+      this.#returnType(body)
+    );
+    if ((projectionTypes.at(-1) ?? row) !== rows) {
+      refuse(branch.node, "The indexed branch has a different item layout.");
+    }
+    const projected = (
+      scope: BodyScope,
+      input: BodyValue,
+      depth: number,
+    ): BodyValue => {
+      for (let i = 0; i < depth; i++) {
+        input = scope.callBody(
+          branch.projections[i],
+          [input],
+          projectionTypes[i],
+        );
+      }
+      return input;
+    };
+    const onRow = (
+      term: SearchTerm,
+      scope: BodyScope,
+      input: BodyValue,
+      result: TypeId,
+    ) => {
+      const value = projected(scope, input, term.depth);
+      if (!term.expression) return scope.callBody(term.body, [value], result);
+      scope.bindParameter(term.body.parameters[0].name, value);
+      return scope.expression(term.expression, result);
+    };
+    const indexFunction = (
+      type: TypeId,
+      build: (scope: BodyScope, row: BodyValue) => BodyValue,
+    ) =>
+      this.#indexFunction(
         buildExpression(
           this.#context,
-          call,
-          [scan.edge.rowType],
-          this.#bool(),
-          (scope, [row]) => {
-            const matches = (
-              value: typeof row,
-              depth: number,
-              index: number,
-            ): typeof row => {
-              const predicate = source.filters[index];
-              if (!predicate) {
-                return scope.literal({ variant: "Bool", value: true });
-              }
-              if (predicate.depth !== depth) {
-                const projected = scope.callBody(source.projections[depth], [
-                  value,
-                ], projectionTypes[depth + 1]);
-                return matches(projected, depth + 1, index);
-              }
-              return scope.when(
-                scope.callBody(predicate.body, [value], this.#bool()),
-                this.#bool(),
-                () => matches(value, depth, index + 1),
-                () => scope.literal({ variant: "Bool", value: false }),
-              );
-            };
-            return matches(row, 0, 0);
-          },
+          branch.node,
+          [row],
+          type,
+          (scope, [row]) => build(scope, row),
         ),
-        call,
+        branch.node,
+      );
+    const filter = staticTerms.length
+      ? indexFunction(this.#bool(), (scope, input) => {
+        const matches = (i: number): BodyValue => {
+          const term = staticTerms[i];
+          if (!term) return scope.literal({ variant: "Bool", value: true });
+          return scope.when(
+            onRow(term, scope, input, this.#bool()),
+            this.#bool(),
+            () => matches(i + 1),
+            () => scope.literal({ variant: "Bool", value: false }),
+          );
+        };
+        return matches(0);
+      })
+      : undefined;
+    const parts: FunctionId[] = [];
+    const values: { value: ts.Expression; type: TypeId }[] = [];
+    for (const term of branch.terms) {
+      if (!term.value || !term.expression) continue;
+      const type = this.#type(term.expression);
+      parts.push(
+        indexFunction(type, (scope, input) => onRow(term, scope, input, type)),
+      );
+      values.push({ value: term.value, type });
+    }
+    const project = branch.projections.length
+      ? indexFunction(
+        rows,
+        (scope, input) => projected(scope, input, branch.projections.length),
       )
       : undefined;
-    let index: IndexDef;
-    let operator: Operator;
-    if (name === "searchText") {
-      if (call.arguments.length !== 3) {
-        refuse(call, "Text search requires a query and options.", name);
-      }
-      const options = this.#options(call.arguments[2], [
-        "fields",
-        "weights",
-        "prefix",
-        "match",
-      ]);
-      const fieldsNode = options.get("fields");
-      const fields = fieldsNode && bodyOf(this.#context.checker, fieldsNode);
-      const result = fields && singleResult(fields.body);
-      if (
-        !fields || fields.parameters.length !== 1 || !result ||
-        !ts.isArrayLiteralExpression(result) || !result.elements.length
-      ) {
-        refuse(
-          call,
-          "A text index needs a fixed array of source columns.",
-          name,
-        );
-      }
-      const weights = options.get("weights");
-      const columns = result.elements.map((expression, i) => {
-        const field = this.#searchColumn(
-          expression,
-          fields.parameters[0].name,
-          source,
-        );
-        if (
-          !field || this.#context.typeDef(field.typeId).variant !== "String" ||
-          field.optional
-        ) {
-          refuse(
-            expression,
-            "The bootstrap text index requires a non-optional string column.",
-          );
-        }
-        let weight = 1;
-        if (weights) {
-          if (
-            !ts.isArrayLiteralExpression(weights) ||
-            weights.elements.length !== result.elements.length
-          ) refuse(weights, "Expected one weight per text field.");
-          const literal = weights.elements[i];
-          if (
-            !ts.isNumericLiteral(literal) ||
-            !Number.isFinite(Number(literal.text)) || Number(literal.text) <= 0
-          ) refuse(literal, "Index weights must be finite positive numbers.");
-          weight = Number(literal.text);
-        }
-        return { column: field.fieldId, weight };
-      });
-      const prefix = options.get("prefix");
-      const match = options.get("match");
-      if (
-        prefix && prefix.kind !== ts.SyntaxKind.TrueKeyword &&
-        prefix.kind !== ts.SyntaxKind.FalseKeyword
-      ) {
-        refuse(
-          prefix,
-          "An indexed text search requires a static prefix option.",
-        );
-      }
-      if (
-        match &&
-        (!ts.isStringLiteralLike(match) || !["all", "any"].includes(match.text))
-      ) {
-        refuse(match, "An indexed text search requires a static match mode.");
-      }
-      const text = this.#argument(
-        call.arguments[1],
-        this.#context.internTypeDef({ variant: "String" }),
-      );
-      index = { variant: "Text", site, fields: columns, filter };
-      operator = {
-        variant: "TextSearch",
-        from: scan.edge,
-        index: this.#context.addSearchIndex(source.relation.relation, index),
-        text,
-        mode: {
-          variant:
-            match && ts.isStringLiteralLike(match) && match.text === "any"
-              ? "Any"
-              : "All",
-        },
-        prefix: prefix?.kind === ts.SyntaxKind.TrueKeyword,
-      };
-    } else {
-      if (call.arguments.length < 3 || call.arguments.length > 4) {
-        refuse(call, "Nearest requires a key and target.", name);
-      }
-      const key = bodyOf(this.#context.checker, call.arguments[1]);
-      const ret = key && singleResult(key.body);
-      if (!key || !ret || key.parameters.length !== 1 || !this.#rowOnly(key)) {
-        refuse(call, "An indexed vector key needs a row-only callable.", name);
-      }
-      const field = this.#searchColumn(ret, key.parameters[0].name, source);
-      if (!field || this.#context.typeDef(field.typeId).variant !== "Vector") {
-        refuse(
-          ret,
-          "The bootstrap vector index requires a vector column.",
-          name,
-        );
-      }
-      const options = call.arguments[3]
-        ? this.#options(call.arguments[3], ["metric"])
-        : new Map<string, ts.Expression>();
-      const option = options.get("metric");
-      if (
-        option &&
-        (!ts.isStringLiteralLike(option) ||
-          !["cosine", "euclidean"].includes(option.text))
-      ) refuse(option, "Expected a static vector metric.");
-      const metric: Metric = {
-        variant: option && ts.isStringLiteralLike(option) &&
-            option.text === "euclidean"
-          ? "Euclidean"
-          : "Cosine",
-      };
-      const target = this.#argument(call.arguments[2], field.typeId);
-      index = { variant: "Vector", site, key: field.fieldId, metric, filter };
-      operator = {
-        variant: "Nearest",
-        from: scan.edge,
-        index: this.#context.addSearchIndex(source.relation.relation, index),
-        target,
-      };
+    const key = indexFunction(
+      keyType,
+      (scope, input) =>
+        scope.callBody(callback, [
+          projected(scope, input, branch.projections.length),
+        ], keyType),
+    );
+    return {
+      branch,
+      index: { variant: "Search", site, key, filter, parts, spec },
+      values,
+      project,
+    };
+  }
+
+  #searchFunction(
+    node: ts.CallExpression,
+    callback: Body,
+    spec: SearchSpec,
+    row: TypeId,
+    target: TypeId,
+    keyType: TypeId,
+    hit: TypeId,
+    indexed: boolean,
+  ): FunctionId {
+    const number = this.#context.internTypeDef({ variant: "Number" });
+    const authored = this.#context.typeDef(hit);
+    const text = spec.variant === "Text";
+    const item = fieldAt(this.#context, hit, "item") ??
+      fieldAt(this.#context, hit, "row");
+    const measure = fieldAt(this.#context, hit, text ? "score" : "distance");
+    const spans = text ? fieldAt(this.#context, hit, "spans") : undefined;
+    if (
+      !item || !measure || item.typeId !== row || measure.typeId !== number ||
+      (authored.variant !== "Record" && authored.variant !== "Row") ||
+      authored.fields.size !== (text ? 3 : 2) || (text && !spans)
+    ) {
+      refuse(node, "The authored hit layout disagrees with its search result.");
     }
-    // Search keeps source positions for subsequent windows. Search planning
-    // counts the index access separately from an unbounded collection scan.
-    this.#record(call, name, "Set", true, new Set());
-    let result = this.#add(scan.edge.rowType, operator, {
-      ...scan,
-      incremental: false,
-      order: [inputOrder, rowIdentity],
+    const field = (ty: TypeId) => ({
+      ty,
+      optional: false,
+      requiresIntegrity: undefined,
     });
-    for (const { fn, result: rowType } of projects) {
-      result = this.#add(rowType, {
-        variant: "Map",
-        from: result.edge,
-        function: fn,
-        subKey: undefined,
-      }, result);
-    }
-    return result;
+    const span = this.#context.internTypeDef({
+      variant: "Record",
+      fields: new Map([[0, field(number)], [1, field(number)], [
+        2,
+        field(number),
+      ]]),
+    });
+    const spanArray = this.#array(span);
+    const rank = this.#context.internTypeDef({
+      variant: "Record",
+      fields: new Map([
+        [0, field(this.#int())],
+        [1, field(number)],
+        ...(text ? [[2, field(spanArray)] as const] : []),
+      ]),
+    });
+    const entryType = indexed
+      ? this.#context.internTypeDef({
+        variant: "Record",
+        fields: new Map([[0, field(this.#int())], [1, field(hit)]]),
+      })
+      : hit;
+    const result = this.#array(entryType);
+    const keys = this.#array(keyType);
+    const parameters = indexed
+      ? [this.#array(row), keys, target]
+      : [this.#array(row), target];
+    return this.#dependency(
+      buildExpression(
+        this.#context,
+        node,
+        parameters,
+        result,
+        (scope, [items, arg, query]) => {
+          const read = (record: BodyValue, field: number, type: TypeId) =>
+            scope.emit({
+              variant: "RecordGet",
+              record: scope.slot(record),
+              field,
+            }, type);
+          const project = indexed ? arg : scope.mapValues(
+            items,
+            keys,
+            (item) => scope.callBody(callback, [item], keyType),
+          );
+          const ranks = scope.emit({
+            variant: "SearchRanks",
+            keys: scope.slot(project),
+            target: scope.slot(query ?? arg),
+            spec,
+          }, this.#array(rank));
+          return scope.mapValues(ranks, result, (entry) => {
+            const position = read(entry, 0, this.#int());
+            const record = [
+              {
+                field: item.fieldId,
+                value: scope.slot(
+                  scope.arrayIndex(items, position, row),
+                ),
+              },
+              {
+                field: measure.fieldId,
+                value: scope.slot(read(entry, 1, number)),
+              },
+            ];
+            if (spans) {
+              const layout = this.#context.typeDef(spans.typeId);
+              if (layout.variant !== "Array") {
+                refuse(node, "Search spans must be an array.");
+              }
+              const output = scope.mapValues(
+                read(entry, 2, spanArray),
+                spans.typeId,
+                (span) => {
+                  const fields = ["field", "start", "end"].map((name, i) => {
+                    const field = fieldAt(this.#context, layout.element, name);
+                    if (!field || field.typeId !== number) {
+                      refuse(node, "Search spans need numeric coordinates.");
+                    }
+                    return {
+                      field: field.fieldId,
+                      value: scope.slot(read(span, i, number)),
+                    };
+                  });
+                  return scope.emit(
+                    { variant: "RecordNew", fields },
+                    layout.element,
+                  );
+                },
+              );
+              record.push({ field: spans.fieldId, value: scope.slot(output) });
+            }
+            const value = scope.emit(
+              { variant: "RecordNew", fields: record },
+              hit,
+            );
+            return indexed
+              ? scope.emit({
+                variant: "RecordNew",
+                fields: [{ field: 0, value: scope.slot(position) }, {
+                  field: 1,
+                  value: scope.slot(value),
+                }],
+              }, entryType)
+              : value;
+          });
+        },
+      ),
+    );
   }
 
   #indexFunction(body: PlanFunction, node: ts.Node): FunctionId {
@@ -1445,61 +2069,131 @@ class QueryBuilder {
     ) {
       refuse(node, "The index function can read only its original row.");
     }
-    return this.#dependency(body, node);
+    return this.#dependency(body);
   }
 
-  #searchColumn(
-    expression: ts.Expression,
-    parameter: ts.BindingName,
-    source: SearchSource,
-  ) {
-    let field = parameterField(this.#context, expression, parameter);
-    for (const projection of [...source.projections].reverse()) {
-      const result = singleResult(projection.body);
-      if (!field || !result || !ts.isObjectLiteralExpression(result)) return;
-      const property = result.properties.find((property) =>
-        ts.isPropertyAssignment(property) && nameOf(property.name) === field
-      );
-      if (!property || !ts.isPropertyAssignment(property)) return;
-      field = parameterField(
-        this.#context,
-        property.initializer,
-        projection.parameters[0].name,
-      );
-    }
-    return field === undefined ? undefined : source.relation.fields.get(field);
-  }
-
-  #searchSource(
+  #searchSources(
     raw: ts.Expression,
-    active = new Set<ts.Expression>(),
-  ): SearchSource | undefined {
+    active: ReadonlySet<ts.Expression> = new Set(),
+  ): readonly SearchSource[] | undefined {
     const node = unwrap(raw);
     if (active.has(node)) return;
-    active.add(node);
+    active = new Set([...active, node]);
     const relation = relationAt(this.#context, node);
-    if (relation) return { relation, projections: [], filters: [] };
+    if (relation) return [{ node, relation, projections: [], terms: [] }];
     const alias = initializer(this.#context, node);
-    if (alias) return this.#searchSource(alias, active);
-    if (
-      !ts.isCallExpression(node) || !isMember(node.expression) ||
-      node.arguments.length !== 1
-    ) return;
-    const operation = method(this.#context, node.expression);
-    if (operation !== "Array.map" && operation !== "Array.filter") return;
-    const body = bodyOf(this.#context.checker, node.arguments[0]);
-    if (!body || body.parameters.length !== 1 || !this.#rowOnly(body)) return;
-    const source = this.#searchSource(node.expression.expression, active);
-    if (!source) return;
-    if (operation === "Array.map") {
-      return { ...source, projections: [...source.projections, body] };
+    if (alias) return this.#searchSources(alias, active);
+    const spreads = ts.isArrayLiteralExpression(node)
+      ? node.elements.filter(ts.isSpreadElement)
+      : [];
+    const spread = ts.isArrayLiteralExpression(node) && spreads.length &&
+        spreads.length === node.elements.length
+      ? spreads.map((element) => element.expression)
+      : undefined;
+    const member = ts.isCallExpression(node) && isMember(node.expression)
+      ? node.expression
+      : undefined;
+    const operation = member && method(this.#context, member);
+    const union = spread ??
+      (member && ts.isCallExpression(node) && operation === "Array.concat"
+        ? [member.expression, ...node.arguments]
+        : undefined);
+    if (union) {
+      const branches = union.map((branch) =>
+        this.#searchSources(branch, active)
+      );
+      if (branches.every((branch) => branch !== undefined)) {
+        return branches.flat();
+      }
+      return;
     }
-    // The wire index can hold one row predicate. Parameterized partitions
-    // need the SEARCH-39 selector and cannot be represented by this field.
-    return {
-      ...source,
-      filters: [...source.filters, { body, depth: source.projections.length }],
+    if (
+      !member || !ts.isCallExpression(node) || node.arguments.length !== 1 ||
+      (operation !== "Array.map" && operation !== "Array.filter")
+    ) return;
+    const body = bodyOf(this.#context.checker, node.arguments[0]);
+    if (!body || body.parameters.length !== 1) return;
+    const sources = this.#searchSources(member.expression, active);
+    if (!sources) return;
+    if (operation === "Array.map") {
+      if (!this.#rowOnly(body)) return;
+      return sources.map((branch) => ({
+        ...branch,
+        projections: [...branch.projections, body],
+      }));
+    }
+    const terms = this.#searchTerms(body);
+    if (!terms) return;
+    return sources.map((branch) => ({
+      ...branch,
+      terms: [
+        ...branch.terms,
+        ...terms.map((term) => ({ ...term, depth: branch.projections.length })),
+      ],
+    }));
+  }
+
+  #searchTerms(body: Body): readonly Omit<SearchTerm, "depth">[] | undefined {
+    const terms: Omit<SearchTerm, "depth">[] = [];
+    const collect = (raw: ts.Expression): boolean => {
+      const expression = unwrap(raw);
+      if (
+        ts.isBinaryExpression(expression) &&
+        expression.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+      ) {
+        return collect(expression.left) && collect(expression.right);
+      }
+      if (this.#rowOnly(body, expression)) {
+        terms.push({ body, expression });
+        return true;
+      }
+      if (
+        !ts.isBinaryExpression(expression) ||
+        expression.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+      ) return false;
+      for (
+        const [key, value] of [[expression.left, expression.right], [
+          expression.right,
+          expression.left,
+        ]]
+      ) {
+        if (
+          this.#rowLocal(key, body) && this.#rowOnly(body, key) &&
+          !this.#rowLocal(value, body) && this.#equalityKey(this.#type(key)) &&
+          this.#type(key) === this.#type(value)
+        ) {
+          terms.push({ body, expression: key, value });
+          return true;
+        }
+      }
+      return false;
     };
+    const expression = singleResult(body.body);
+    return expression
+      ? collect(expression) ? terms : undefined
+      : this.#rowOnly(body)
+      ? [{ body }]
+      : undefined;
+  }
+
+  #equalityKey(type: TypeId): boolean {
+    return this.#ordered(type) ||
+      this.#context.typeDef(type).variant === "Principal";
+  }
+
+  #ordered(type: TypeId): boolean {
+    return [
+      "Bool",
+      "Number",
+      "Int",
+      "Decimal",
+      "String",
+      "Time",
+      "Date",
+      "Enum",
+      "Opaque",
+    ]
+      .includes(this.#context.typeDef(type).variant);
   }
 
   #options(

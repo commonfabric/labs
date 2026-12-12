@@ -237,6 +237,13 @@ const metric = tagged({
   Euclidean: [1],
 });
 
+const searchSpec = tagged({
+  Text: [0, { weights: option(list(number)), any: bool, prefix: bool }],
+  Vector: [1, { metric }],
+});
+
+/** Settings for exact scoring over the selected search keys. */
+export type SearchSpec = Value<typeof searchSpec>;
 /** Metric. */
 export type Metric = Value<typeof metric>;
 
@@ -381,6 +388,8 @@ const collectionRead = tagged({
   None: [0],
   Point: [1],
   Set: [2],
+  TextSearch: [3, { relations: set(u32), indexed: bool }],
+  VectorSearch: [4, { relations: set(u32), indexed: bool }],
 });
 
 /** Collection read. */
@@ -586,6 +595,7 @@ const parameterSource = tagged({
   Owner: [4],
   Locale: [5],
   TimeZone: [6],
+  Input: [7, { input: u32 }],
 });
 
 /** Parameter source. */
@@ -631,6 +641,7 @@ const queryArgument = tagged({
   Constant: [1, { id: u32 }],
   Column: [2, { field: u32 }],
   Compute: [3, { function: u32 }],
+  GuardedParameter: [4, { id: u32, path: list(u32), available: bool }],
 });
 
 /** Query argument. */
@@ -1218,6 +1229,9 @@ const operation = tagged({
   ReasonIs: [92, { value: u32, reason: unavailableReason }],
   CollectionPointRead: [93, { collection: u32, reference: u32 }],
   Null: [94],
+  ContextNumber: [95, { value: u32 }],
+  RequireIntegrity: [96, { value: u32, meets: u32 }],
+  SearchRanks: [97, { keys: u32, target: u32, spec: searchSpec }],
 });
 
 /** Operation. */
@@ -1356,6 +1370,13 @@ const indexDef = tagged({
   Vector: [2, { site: digest, key: u32, metric: metric, filter: option(u32) }],
   Inverse: [3, { reference: u32 }],
   Owner: [4],
+  Search: [5, {
+    site: digest,
+    key: u32,
+    filter: option(u32),
+    parts: list(u32),
+    spec: searchSpec,
+  }],
 });
 
 /** Index definition. */
@@ -1614,6 +1635,16 @@ const block: Codec<Block> = record({
   exit: exit,
 });
 
+const searchSource = record({
+  from: queryEdge,
+  index: u32,
+  parts: list(queryArgument),
+  project: option(u32),
+});
+
+/** The index and selected partitions of one search branch. */
+export type IndexedSearchSource = Value<typeof searchSource>;
+
 const operator = tagged({
   Scan: [0, { relation: u32 }],
   Input: [1, { input: u32, arguments: map(u32, queryArgument) }],
@@ -1653,6 +1684,19 @@ const operator = tagged({
     collection: collectionSource,
     reference: queryArgument,
   }],
+  ApplyWithArguments: [18, {
+    sources: list(queryEdge),
+    arguments: list(queryArgument),
+    function: u32,
+    site: digest,
+  }],
+  IndexedSearch: [19, {
+    sources: list(searchSource),
+    target: queryArgument,
+    rows: u32,
+    function: u32,
+    site: digest,
+  }],
 });
 
 /** Operator. */
@@ -1677,7 +1721,7 @@ const confidentiality = record({
 /** A conjunction of clauses, each containing alternative atoms. */
 export type Confidentiality = Value<typeof confidentiality>;
 
-const interfaceDef = record({
+const interfaceExports = record({
   outputs: map(u32, exportOutput),
   queries: map(u32, exportQuery),
   verbs: map(u32, exportVerb),
@@ -1687,8 +1731,37 @@ const interfaceDef = record({
   collectionReads: map(u32, map(u32, collectionRead)),
 });
 
-/** Interface definition. */
-export type InterfaceDef = Value<typeof interfaceDef>;
+const collectionReadSites = map(digest, collectionRead);
+const relationWorkSites = map(digest, workCounts);
+
+/** Interface definition, including work at authored expression sites. */
+export interface InterfaceDef extends Value<typeof interfaceExports> {
+  readonly collectionReadSites?: Value<typeof collectionReadSites>;
+  readonly relationWorkSites?: Value<typeof relationWorkSites>;
+}
+
+const interfaceDef: Codec<InterfaceDef> = {
+  write(writer, value) {
+    interfaceExports.write(writer, value);
+    if (value.collectionReadSites?.size || value.relationWorkSites?.size) {
+      writer.tag(0xfe);
+      collectionReadSites.write(writer, value.collectionReadSites ?? new Map());
+      relationWorkSites.write(writer, value.relationWorkSites ?? new Map());
+    }
+  },
+  read(reader) {
+    const exports = interfaceExports.read(reader);
+    // A complete plan's debug suffix starts with 0 or 1.
+    if (reader.peekTag() !== 0xfe) return exports;
+    reader.tag();
+    const reads = collectionReadSites.read(reader);
+    const work = relationWorkSites.read(reader);
+    if (!reads.size && !work.size) {
+      reader.fail("InvalidInteger", "empty interface extension");
+    }
+    return { ...exports, collectionReadSites: reads, relationWorkSites: work };
+  },
+};
 
 const queryNode = record({
   rowType: u32,

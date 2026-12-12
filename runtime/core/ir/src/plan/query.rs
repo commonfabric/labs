@@ -38,6 +38,7 @@ tagged! {
         4 => Owner,
         5 => Locale,
         6 => TimeZone,
+        7 => Input { input: InputId },
     }
 }
 
@@ -86,6 +87,19 @@ tagged! {
         15 => Nearest { from: QueryEdge, index: SearchIndexId, target: QueryArgument },
         16 => PointRead { relation: RelationId, reference: QueryArgument },
         17 => CollectionPointRead { collection: CollectionSource, reference: QueryArgument },
+        18 => ApplyWithArguments { sources: Vec<QueryEdge>, arguments: Vec<QueryArgument>,
+                                   function: FunctionId, site: SiteId },
+        19 => IndexedSearch { sources: Vec<IndexedSearchSource>, target: QueryArgument,
+                             rows: TypeId, function: FunctionId, site: SiteId },
+    }
+}
+
+record! {
+    IndexedSearchSource {
+        from: QueryEdge,
+        index: SearchIndexId,
+        parts: Vec<QueryArgument>,
+        project: Option<FunctionId>,
     }
 }
 
@@ -113,6 +127,7 @@ tagged! {
         1 => Constant { id: ConstantId },
         2 => Column { field: FieldId },
         3 => Compute { function: FunctionId },
+        4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
     }
 }
 

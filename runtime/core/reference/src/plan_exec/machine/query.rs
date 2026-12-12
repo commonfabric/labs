@@ -15,6 +15,12 @@ use crate::plan_exec::{
     QueryCursor, QueryOrder, Row, RowKey, numeric, value::btree_allocation_bytes,
 };
 
+/// The authenticated value and declaration of one argument at the query boundary.
+struct BoundParameter<'a> {
+    declaration: &'a Parameter,
+    value: Datum,
+}
+
 /// A query element keeps its identity separate from its record and field labels.
 #[derive(Clone)]
 struct QueryRow {
@@ -68,7 +74,13 @@ impl<'p> Machine<'p, '_, '_> {
                     .cloned()
                     .ok_or(RunFault::PolicyUnavailable)?,
             };
-            parameters.insert(parameter.id, value);
+            parameters.insert(
+                parameter.id,
+                BoundParameter {
+                    declaration: parameter,
+                    value,
+                },
+            );
         }
         if arguments.next().is_some() {
             return Err(RunFault::InvalidPlan.into());
@@ -97,7 +109,7 @@ impl<'p> Machine<'p, '_, '_> {
         for (node, needed) in query.nodes.iter().zip(needed) {
             let rows = if needed {
                 self.charge(1)?;
-                self.query_node(node, &nodes, &parameters, calls)?
+                self.query_node(node, &query.nodes, &nodes, &parameters, calls)?
             } else {
                 Vec::new()
             };
@@ -165,8 +177,9 @@ impl<'p> Machine<'p, '_, '_> {
     fn query_node(
         &mut self,
         node: &QueryNode,
+        definitions: &[QueryNode],
         nodes: &[Vec<QueryRow>],
-        parameters: &BTreeMap<ParameterId, Datum>,
+        parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
     ) -> Step<Vec<QueryRow>> {
         let rows = |edge: &QueryEdge| -> Step<&[QueryRow]> {
@@ -286,28 +299,255 @@ impl<'p> Machine<'p, '_, '_> {
             Operator::Distinct { from, key, site } => {
                 self.distinct(rows(from)?, *key, (*site, node.row_type), calls)
             }
+            Operator::IndexedSearch {
+                sources,
+                target,
+                function,
+                ..
+            } => {
+                let mut selected = Vec::new();
+                let mut identities = Vec::new();
+                let mut keys = Vec::new();
+                for source in sources {
+                    let Operator::Scan { relation } = definitions
+                        .get(source.from.node.0 as usize)
+                        .ok_or(RunFault::InvalidPlan)?
+                        .operator
+                    else {
+                        return Err(RunFault::InvalidPlan.into());
+                    };
+                    let def = self
+                        .plan
+                        .relations
+                        .get(&relation)
+                        .and_then(|rel| rel.indexes.get(&source.index))
+                        .ok_or(RunFault::InvalidPlan)?;
+                    let IndexDef::Search {
+                        key, filter, parts, ..
+                    } = def
+                    else {
+                        return Err(RunFault::InvalidPlan.into());
+                    };
+                    self.reserve_query_values(source.parts.len(), 64)?;
+                    let parts = parts
+                        .iter()
+                        .zip(&source.parts)
+                        .map(|(&key, argument)| {
+                            self.query_argument(argument, parameters, calls)
+                                .map(|value| (key, value))
+                        })
+                        .collect::<Step<Vec<_>>>()?;
+                    for row in rows(&source.from)? {
+                        if let Some(filter) = filter
+                            && !self.query_predicate(*filter, row, calls)?
+                        {
+                            continue;
+                        }
+                        let mut matches = true;
+                        for (key, value) in &parts {
+                            let actual =
+                                self.query_function(*key, vec![row.record.clone()], calls)?;
+                            self.use_read_label(&actual.label)?;
+                            self.use_read_label(&value.label)?;
+                            // Strict equality excludes NaN in a parameter comparison.
+                            if !self.strict_query_equal(&actual.value, &value.value)? {
+                                matches = false;
+                                break;
+                            }
+                        }
+                        if matches {
+                            self.reserve_query_values(3, 64)?;
+                            identities.push(row.id);
+                            keys.push(self.query_function(
+                                *key,
+                                vec![row.record.clone()],
+                                calls,
+                            )?);
+                            selected.push(match source.project {
+                                Some(project) => {
+                                    self.query_function(project, vec![row.record.clone()], calls)?
+                                }
+                                None => row.record.clone(),
+                            });
+                        }
+                    }
+                }
+                let label = self.operation_label()?;
+                let target = self.query_argument(target, parameters, calls)?;
+                let result = self.query_function(
+                    *function,
+                    vec![
+                        Datum::new(Value::Array(selected), label.clone()),
+                        Datum::new(Value::Array(keys), label),
+                        target,
+                    ],
+                    calls,
+                )?;
+                self.use_read_label(&result.label)?;
+                let Value::Array(hits) = &*result.value else {
+                    return Err(RunFault::InvalidPlan.into());
+                };
+                let mut output = Vec::new();
+                let mut seen = std::collections::BTreeSet::new();
+                for (rank, hit) in hits.iter().enumerate() {
+                    let Value::Record(fields) = &*hit.value else {
+                        return Err(RunFault::InvalidPlan.into());
+                    };
+                    self.use_read_label(&hit.label)?;
+                    let position = fields.get(&0).ok_or(RunFault::InvalidPlan)?;
+                    self.use_read_label(&position.label)?;
+                    let Value::Int(position) = *position.value else {
+                        return Err(RunFault::InvalidPlan.into());
+                    };
+                    let position = usize::try_from(position).map_err(|_| RunFault::InvalidPlan)?;
+                    let id = *identities.get(position).ok_or(RunFault::InvalidPlan)?;
+                    self.reserve_query_values(1, 32)?;
+                    if !seen.insert(position) {
+                        return Err(RunFault::InvalidPlan.into());
+                    }
+                    let record = fields.get(&1).ok_or(RunFault::InvalidPlan)?.clone();
+                    let order = self.query_order(QueryOrder::Ordinal(rank as u64))?;
+                    self.push_query_row(&mut output, QueryRow { id, record, order })?;
+                }
+                Ok(output)
+            }
+            Operator::ApplyWithArguments {
+                sources,
+                arguments,
+                function,
+                site,
+            } => {
+                let mut args = self.query_arrays(sources, nodes)?;
+                for argument in arguments {
+                    args.push(self.query_argument(argument, parameters, calls)?);
+                }
+                self.apply_rows(*function, args, *site, calls)
+            }
+            Operator::Apply { sources, function } => {
+                let args = self.query_arrays(sources, nodes)?;
+                self.apply_rows(*function, args, SiteId([0; 32]), calls)
+            }
             Operator::Input { .. }
             | Operator::PerRow { .. }
             | Operator::PerRowRef { .. }
             | Operator::Members { .. }
-            | Operator::Apply { .. }
             | Operator::TextSearch { .. }
             | Operator::Nearest { .. }
             | Operator::CollectionPointRead { .. } => Err(RunFault::PolicyUnavailable.into()),
         }
     }
 
+    fn query_arrays(&mut self, sources: &[QueryEdge], nodes: &[Vec<QueryRow>]) -> Step<Vec<Datum>> {
+        self.reserve_query_values(sources.len(), 64)?;
+        let label = self.operation_label()?;
+        sources
+            .iter()
+            .map(|edge| {
+                let rows = nodes
+                    .get(edge.node.0 as usize)
+                    .ok_or(RunFault::InvalidPlan)?;
+                self.reserve_query_values(rows.len(), 64)?;
+                Ok(Datum::new(
+                    Value::Array(rows.iter().map(|row| row.record.clone()).collect()),
+                    label.clone(),
+                ))
+            })
+            .collect()
+    }
+
+    fn apply_rows(
+        &mut self,
+        function: FunctionId,
+        args: Vec<Datum>,
+        site: SiteId,
+        calls: usize,
+    ) -> Step<Vec<QueryRow>> {
+        let result = self.query_function(function, args, calls)?;
+        self.use_read_label(&result.label)?;
+        let Value::Array(values) = &*result.value else {
+            return Err(RunFault::InvalidPlan.into());
+        };
+        let mut rows = Vec::new();
+        for (index, value) in values.iter().enumerate() {
+            let id = mint(
+                self.environment.identity,
+                &Cause::Derived {
+                    site,
+                    from: Derivation::Distinct(
+                        commonfabric_core_ir::identity::IdentityKey::Integer(index as i64),
+                    ),
+                },
+            );
+            let order = self.query_order(QueryOrder::Ordinal(index as u64))?;
+            self.push_query_row(
+                &mut rows,
+                QueryRow {
+                    id,
+                    record: value.clone(),
+                    order,
+                },
+            )?;
+        }
+        Ok(rows)
+    }
+
     fn query_argument(
         &mut self,
         argument: &QueryArgument,
-        parameters: &BTreeMap<ParameterId, Datum>,
+        parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
     ) -> Step<Datum> {
         match argument {
-            QueryArgument::Parameter { id } => parameters
-                .get(id)
-                .cloned()
-                .ok_or(RunFault::InvalidPlan.into()),
+            QueryArgument::Parameter { id } => {
+                let bound = parameters.get(id).ok_or(RunFault::InvalidPlan)?;
+                if let ParameterSource::Input { input } = bound.declaration.source {
+                    let policy = self
+                        .plan
+                        .inputs
+                        .get(&input)
+                        .ok_or(RunFault::InvalidPlan)?
+                        .requires_integrity;
+                    self.check_integrity(policy, &bound.value.label)?;
+                }
+                Ok(bound.value.clone())
+            }
+            QueryArgument::GuardedParameter { id, path, .. } => {
+                let bound = parameters.get(id).ok_or(RunFault::InvalidPlan)?;
+                let mut value = bound.value.clone();
+                let mut ty = bound.declaration.ty;
+                if let ParameterSource::Input { input } = bound.declaration.source {
+                    let policy = self
+                        .plan
+                        .inputs
+                        .get(&input)
+                        .ok_or(RunFault::InvalidPlan)?
+                        .requires_integrity;
+                    value = self.guarded_integrity(policy, value)?;
+                }
+                for field in path {
+                    self.charge(1)?;
+                    self.use_read_label(&value.label)?;
+                    if matches!(*value.value, Value::Reason(_)) {
+                        return self.with_branch(value);
+                    }
+                    let Value::Record(fields) = &*value.value else {
+                        return Err(RunFault::InvalidValue.into());
+                    };
+                    let declared = match self.plan.types.get(ty.0 as usize) {
+                        Some(TypeDef::Row { fields }) => fields.get(field),
+                        Some(TypeDef::Record { fields }) => fields.get(&field.0),
+                        _ => None,
+                    }
+                    .ok_or(RunFault::InvalidPlan)?;
+                    ty = declared.ty;
+                    value = fields
+                        .get(&field.0)
+                        .cloned()
+                        .ok_or(RunFault::InvalidValue)?;
+                    value = self.guarded_integrity(declared.requires_integrity, value)?;
+                }
+                self.with_branch(value)
+            }
             QueryArgument::Constant { id } => self.constant(*id),
             QueryArgument::Compute { function } => {
                 self.query_function(*function, Vec::new(), calls)
@@ -531,11 +771,9 @@ impl<'p> Machine<'p, '_, '_> {
                 self.charge(1)?;
                 let mut equal = true;
                 for key in keys {
-                    if self.compare_query_values(
-                        &left.field(key.left)?.value,
-                        &right.field(key.right)?.value,
-                    )? != Ordering::Equal
-                    {
+                    let left = left.field(key.left)?;
+                    let right = right.field(key.right)?;
+                    if !self.strict_query_equal(&left.value, &right.value)? {
                         equal = false;
                         break;
                     }
@@ -620,7 +858,7 @@ impl<'p> Machine<'p, '_, '_> {
         &mut self,
         rows: &[QueryRow],
         spec: &Window,
-        parameters: &BTreeMap<ParameterId, Datum>,
+        parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
     ) -> Step<Vec<QueryRow>> {
         let count = self.window_bound(&spec.count, parameters, calls)?;
@@ -706,7 +944,7 @@ impl<'p> Machine<'p, '_, '_> {
     fn window_bound(
         &mut self,
         arg: &QueryArgument,
-        parameters: &BTreeMap<ParameterId, Datum>,
+        parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
     ) -> Step<usize> {
         let value = self.query_argument(arg, parameters, calls)?;
@@ -900,7 +1138,12 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
         | Operator::Window { from, .. }
         | Operator::Distinct { from, .. } => vec![from],
         Operator::Join { left, right, .. } => vec![left, right],
-        Operator::Union { sources } => sources.iter().collect(),
+        Operator::IndexedSearch { sources, .. } => {
+            sources.iter().map(|source| &source.from).collect()
+        }
+        Operator::Union { sources }
+        | Operator::Apply { sources, .. }
+        | Operator::ApplyWithArguments { sources, .. } => sources.iter().collect(),
         _ => Vec::new(),
     }
 }

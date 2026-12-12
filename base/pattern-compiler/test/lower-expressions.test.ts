@@ -20,10 +20,10 @@ import {
 } from "../src/plan/codec.ts";
 import type {
   Block,
+  CollectionRead,
   Constant,
   ExecutablePlan,
   Function as PlanFunction,
-  IndexDef,
   InputDef,
   MinimumInterface,
   Operation,
@@ -32,6 +32,7 @@ import type {
   RelationDef,
   SubPlanUse,
   TypeDef,
+  WorkCounts,
 } from "../src/plan/schema.ts";
 import lunchPoll from "../../pattern-language/survey/lunch-poll/main.tsx" with {
   type: "text",
@@ -63,13 +64,16 @@ const api = `
   export function handler<E, S>(f: Function): (state: S) => (event: E) => void;
   export function isPending<T>(input: Available<T>): boolean;
   export function isRefused<T>(input: Available<T>): boolean;
+  export function isSyncing<T>(input: Available<T>): boolean;
+  export function isObsolete<T>(input: Available<T>): boolean;
+  export function hasError<T>(input: Available<T>): boolean;
   export function isUnavailable<T>(input: Available<T>): boolean;
   export function hasIntegrity<T>(input: T): boolean;
   export function searchText<T>(rows: readonly T[], query: string, options: {
     fields: (row: T) => string[]; weights?: number[]; match?: "all" | "any"; prefix?: boolean;
-  }): { row: T; score: number }[];
+  }): { item: T; score: number; spans: { field: number; start: number; end: number }[] }[];
   export function nearest<T>(rows: readonly T[], key: (row: T) => Vector | undefined, target: Vector,
-    options?: {metric?: "cosine" | "euclidean"}): { row: T; distance: number }[];
+    options?: {metric?: "cosine" | "euclidean"}): { item: T; distance: number }[];
   export const UI: unique symbol;
 `;
 
@@ -77,7 +81,7 @@ const packageName = "@commonfabric/pattern-language";
 const searchImports =
   `import { type Vector, searchText, nearest } from "${packageName}";
   interface Item { title: string; live: boolean; vector: Vector }
-  declare const items: Item[], other: Item[], target: Vector;
+  declare const items: Item[], other: Item[], target: Vector, selected: boolean;
 `;
 
 /** A stand-alone declaration adapter with real TypeScript symbols and plan tables. */
@@ -116,6 +120,7 @@ function fixture(source: string) {
   const typeIds = new Map<string, number>();
   const translated = new Map<ts.Type, number>();
   const layouts = new Map<number, Map<string, FieldBinding>>();
+  const integrityFields = new Map<string, number>();
   const fieldIds = new Map<string, number>();
   const constants: Constant[] = [];
   const functions: PlanFunction[] = [];
@@ -130,6 +135,8 @@ function fixture(source: string) {
   const inputBindings = new Map<ts.Symbol, ExpressionInput>();
   const patterns = new Map<ts.Symbol, PatternBinding>();
   const work: { site: Uint8Array; read?: string; scans?: number }[] = [];
+  const collectionReads = new Map<Uint8Array, CollectionRead>();
+  const relationWork = new Map<Uint8Array, WorkCounts>();
   const sites = new Map<string, Uint8Array>();
   const names = new Map<
     string,
@@ -167,6 +174,7 @@ function fixture(source: string) {
             optional ? checker.getNonNullableType(field) : field,
           ),
           optional,
+          finite: name === "rank",
         }];
       }),
     );
@@ -233,12 +241,12 @@ function fixture(source: string) {
       def = {
         variant: "Record",
         fields: new Map(
-          [...layout.values()].map((
-            { fieldId, typeId, optional },
+          [...layout].map((
+            [name, { fieldId, typeId, optional }],
           ) => [fieldId, {
             ty: typeId,
             optional: optional ?? false,
-            requiresIntegrity: undefined,
+            requiresIntegrity: integrityFields.get(name),
           }]),
         ),
       };
@@ -306,13 +314,13 @@ function fixture(source: string) {
     const layout = fields(type);
     const rowType = internTypeDef({
       variant: "Row",
-      fields: new Map([...layout.values()].map(
+      fields: new Map([...layout].map(
         (
-          { fieldId, typeId, optional },
+          [name, { fieldId, typeId, optional }],
         ) => [fieldId, {
           ty: typeId,
           optional: optional ?? false,
-          requiresIntegrity: undefined,
+          requiresIntegrity: integrityFields.get(name),
         }],
       )),
     });
@@ -375,9 +383,11 @@ function fixture(source: string) {
       return id;
     },
     recordCollectionRead(site, read) {
+      collectionReads.set(site, read);
       work.push({ site, read: read.variant });
     },
     recordWork(site, counts) {
+      relationWork.set(site, counts);
       work.push({ site, scans: counts.relationsScanned.size });
     },
     addKeptRelation(query, definition) {
@@ -403,6 +413,8 @@ function fixture(source: string) {
     queries,
     relations,
     work,
+    interface: { collectionReads, relationWork },
+    integrityFields,
     patterns,
     policies,
     contracts,
@@ -438,7 +450,12 @@ function fixture(source: string) {
       );
     },
     /** Supplies a collection or singleton through a typed plan input. */
-    input(name: string, singleton = true, source?: ExpressionInput["source"]) {
+    input(
+      name: string,
+      singleton = true,
+      source?: ExpressionInput["source"],
+      requiresIntegrity?: number,
+    ) {
       const node = names.get(name)!;
       const type = checker.getTypeAtLocation(node.name!);
       const element = internType(
@@ -447,17 +464,22 @@ function fixture(source: string) {
           : checker.getTypeArguments(type as ts.TypeReference)[0],
       );
       const input = inputs.size;
-      inputs.set(input, {
-        ty: internTypeDef({ variant: "Array", element }),
-        kind: { variant: "Value" },
-        default: undefined,
-        requiresIntegrity: undefined,
-      });
+      if (!source) {
+        inputs.set(input, {
+          ty: singleton
+            ? element
+            : internTypeDef({ variant: "Array", element }),
+          kind: { variant: "Value" },
+          default: undefined,
+          requiresIntegrity,
+        });
+      }
       inputBindings.set(symbolAt(checker, node.name!)!, {
         input,
         element,
         singleton,
         source,
+        requiresIntegrity,
       });
     },
     /** Lowers a fixture function and registers its body in the encoded plan. */
@@ -469,12 +491,12 @@ function fixture(source: string) {
       return body;
     },
     /** Finds an authored declaration and runs the same entry point as M7.2. */
-    query(name: string, options?: Parameters<typeof lowerQuery>[2]) {
+    query(name: string) {
       const entry = names.get(name)!;
       if (!ts.isVariableDeclaration(entry)) {
         throw new TypeError(`Expected variable ${name}`);
       }
-      return lowerQuery(context, entry, options);
+      return lowerQuery(context, entry);
     },
     /** Encodes and decodes the complete plan assembled by the test. */
     roundTrip(): ExecutablePlan {
@@ -509,6 +531,8 @@ function fixture(source: string) {
           requires: contracts,
           relationWork: new Map(),
           collectionReads: new Map(),
+          collectionReadSites: collectionReads,
+          relationWorkSites: relationWork,
         },
       };
       const encoded = encodeExecutablePlan(plan);
@@ -607,67 +631,295 @@ describe("compiled-row expression lowering", () => {
     test.roundTrip();
   });
 
-  it("emits indexed text and vector search for direct, projected and filtered rows", () => {
+  it("keeps ranked search hits through projections, partition filters, unions and windows", () => {
     const test = fixture(
       searchImports + `
-      const text = searchText(items, "breakfast", {fields: (row) => [row.title]});
-      const mapped = searchText(items.map(row => ({text: row.title})), "breakfast", {fields: row => [row.text]}).slice(0, 3);
+      const text = searchText(items, "breakfast", {fields: row => [row.title]});
+      const mapped = searchText(items.filter(row => row.live === selected)
+        .map(row => { const title = row.title.trim(); return {title}; }), "breakfast", {fields: row => [row.title]}).slice(0, 3);
       const near = nearest(items.filter(row => row.live === true), row => row.vector, target, {metric: "euclidean"});
-      const projected = nearest(items.map(row => ({key: row.vector})), row => row.key, target).slice(0, 2);
-    `,
-    );
-    test.relation("items");
-    for (
-      const [name, expected] of [
-        ["text", ["Scan", "TextSearch"]],
-        ["mapped", ["Scan", "TextSearch", "Map", "Window"]],
-        ["near", ["Scan", "Nearest"]],
-        ["projected", ["Scan", "Nearest", "Map", "Window"]],
-      ] as const
-    ) {
-      expect(
-        success(test.query(name, { searchCandidates: true })).definition.nodes
-          .map(({ operator }) => operator.variant),
-      ).toEqual(expected);
-    }
-    expect(test.query("text").diagnostics[0].message).toContain("A scored hit");
-    const indexes = [...test.relations.get(0)!.indexes.values()] as IndexDef[];
-    expect(indexes.map(({ variant }) => variant)).toEqual([
-      "Text",
-      "Text",
-      "Vector",
-      "Vector",
-    ]);
-    expect(indexes[2]).toMatchObject({
-      variant: "Vector",
-      filter: expect.any(Number),
-    });
-    expect(test.work.filter(({ scans }) => scans === 0)).toHaveLength(4);
-    test.roundTrip();
-  });
-
-  it("reports unavailable search recomputation with Kept guidance at the authored call", () => {
-    const test = fixture(
-      searchImports + `
-      const hits = searchText(items.slice(0, 10), "breakfast", {fields: row => [row.title]});
-      const union = nearest([...items, ...other], row => row.vector, target);
+      const neighbors = nearest([...items, ...other], row => row.vector, target).slice(0, 2);
+      const union = searchText(items.concat(other), "breakfast", {fields: row => [row.title]});
+      const nested = searchText(items, "breakfast", {fields: row => [row.title]}).length > 0;
     `,
     );
     test.relation("items");
     test.relation("other");
-    for (const name of ["hits", "union"]) {
+    for (
+      const [name, expected] of [
+        ["text", ["Scan", "IndexedSearch"]],
+        ["mapped", ["Scan", "IndexedSearch", "Window"]],
+        ["near", ["Scan", "IndexedSearch"]],
+        ["neighbors", ["Scan", "Scan", "IndexedSearch", "Window"]],
+        ["union", ["Scan", "Scan", "IndexedSearch"]],
+        ["nested", ["Scan", "IndexedSearch", "Apply"]],
+      ] as const
+    ) {
       const result = test.query(name);
-      expect(result.value).toBeUndefined();
-      expect(result.diagnostics[0]).toMatchObject({
+      expect(result.diagnostics.some(({ rule }) => rule === "SEARCH-40")).toBe(
+        false,
+      );
+      expect(
+        success(result).definition.nodes.map(({ operator }) =>
+          operator.variant
+        ),
+      )
+        .toEqual(expected);
+      const search = success(result).definition.nodes.find(({ operator }) =>
+        operator.variant === "IndexedSearch"
+      )!.operator;
+      if (search.variant !== "IndexedSearch") {
+        throw new TypeError("Expected search");
+      }
+      expect(
+        operations(test.functions[search.function].body).find(({ variant }) =>
+          variant === "SearchRanks"
+        ),
+      ).toBeDefined();
+      if (name === "mapped") {
+        expect(search.sources[0]).toMatchObject({
+          project: expect.any(Number),
+          parts: [{ variant: "Parameter", id: 0 }],
+        });
+      }
+    }
+    const { interface: planInterface } = test.roundTrip();
+    const reads = [...planInterface.collectionReadSites!];
+    expect(reads.map(([, read]) => read)).toContainEqual({
+      variant: "TextSearch",
+      indexed: true,
+      relations: new Set([0, 1]),
+    });
+    expect(reads.map(([, read]) => read)).toContainEqual({
+      variant: "VectorSearch",
+      indexed: true,
+      relations: new Set([0, 1]),
+    });
+    for (const [site, read] of reads) {
+      if (read.variant === "TextSearch" || read.variant === "VectorSearch") {
+        const work = [...planInterface.relationWorkSites!].find(([key]) =>
+          key.every((byte, index) => byte === site[index])
+        )?.[1];
+        expect(work).toMatchObject({
+          rowsReturned: true,
+          relationsScanned: new Set(),
+        });
+      }
+    }
+  });
+
+  it("recomputes non-indexable text and vector searches and reports Kept eligibility at the call", () => {
+    const test = fixture(
+      searchImports + `
+      const hits = searchText(items.slice(0, 10), "breakfast", {fields: row => [row.title]});
+      const flat = nearest(items.flatMap(row => [row]), row => row.vector, target);
+      declare const lowerBound: string;
+      const ranged = searchText(items.filter(row => row.title > lowerBound), "breakfast", {fields: row => [row.title]});
+    `,
+    );
+    test.relation("items");
+    test.input("lowerBound");
+    for (
+      const [name, construct, keptAccepted, reason] of [
+        [
+          "hits",
+          "searchText",
+          true,
+          "The search input is a window or reordered collection.",
+        ],
+        [
+          "flat",
+          "nearest",
+          true,
+          "The search input is a flatMap, which can emit several elements per source row.",
+        ],
+        [
+          "ranged",
+          "searchText",
+          false,
+          "The filter cannot select search partitions by row-only tests and parameter equality.",
+        ],
+      ] as const
+    ) {
+      const result = test.query(name);
+      const { definition } = success(result);
+      expect(definition.nodes[definition.output.node].operator.variant).toBe(
+        "ApplyWithArguments",
+      );
+      const notices = result.diagnostics.filter(({ rule }) =>
+        rule === "SEARCH-40"
+      );
+      expect(notices).toHaveLength(1);
+      expect(notices[0]).toMatchObject({
         rule: "SEARCH-40",
         severity: "notice",
         file: "/fixture.tsx",
+        construct,
+        message: `\`${construct}\`: ${reason} Search recomputes. Kept would ${
+          keptAccepted ? "be accepted" : "be refused"
+        }.`,
+        searchFallback: {
+          reason,
+          keptAccepted,
+        },
       });
-      expect(result.diagnostics[0].message).toContain("Kept");
-      expect(result.diagnostics[1].message).toContain(
-        "no pure recomputing search operation",
-      );
     }
+    expect([...test.interface.collectionReads.values()]).toContainEqual({
+      variant: "VectorSearch",
+      indexed: false,
+      relations: new Set([0]),
+    });
+    test.roundTrip();
+  });
+
+  it("uses the upstream sequence for a window whose projection discarded the sort column", () => {
+    const test = fixture(`
+      declare const rows: { rank: number; title: string }[];
+      const titles = rows.toSorted((a, b) => a.rank - b.rank).slice(0, 10)
+        .map(row => ({ title: row.title })).slice(0, 2);
+    `);
+    test.relation("rows");
+    const { definition } = success(test.query("titles"));
+    const windows = definition.nodes.flatMap(({ operator }) =>
+      operator.variant === "Window"
+        ? [operator.spec.order.map(({ column }) => column.variant)]
+        : []
+    );
+    expect(windows).toEqual([["Field", "InputOrder", "RowIdentity"], [
+      "InputOrder",
+      "RowIdentity",
+    ]]);
+    test.roundTrip();
+  });
+
+  it("recomputes a spread flatMap and refuses to keep its untraced rows", () => {
+    const test = fixture(`
+      import type { Kept } from "${packageName}";
+      declare const rows: { items: string[] }[];
+      const spread = rows.flatMap(row => [...row.items]);
+      const kept: Kept<string[]> = rows.flatMap(row => [...row.items]);
+    `);
+    test.relation("rows");
+    const { definition } = success(test.query("spread"));
+    expect(definition.identity).toEqual({ variant: "Untraced" });
+    expect(definition.nodes.map(({ operator }) => operator.variant)).toEqual([
+      "Scan",
+      "Apply",
+    ]);
+    expect(test.query("kept").diagnostics.at(-1)).toMatchObject({
+      rule: "LANG-83",
+    });
+    test.roundTrip();
+  });
+
+  it("reads the live length of a for-of iterator and resolves Math by its receiver symbol", () => {
+    const test = fixture(`
+      function append(): number {
+        const xs = [1, 2];
+        let total = 0;
+        for (const x of xs) {
+          total += x;
+          if (x === 1) xs.push(4);
+        }
+        return total;
+      }
+      function builtin(x: number) { return Math.abs(x); }
+      function parameter(math: Math, x: number) { return math.abs(x); }
+      function shadow(Math: typeof globalThis.Math, x: number) { return Math.abs(x); }
+    `);
+    const loop = test.function("append").body;
+    expect(
+      loop.instructions.some(({ operation }) =>
+        operation.variant === "ArrayLen"
+      ),
+    ).toBe(false);
+    expect(operations(loop).filter(({ variant }) => variant === "ArrayLen"))
+      .toHaveLength(1);
+    expect(operations(test.function("builtin").body)).toContainEqual(
+      expect.objectContaining({ variant: "Library", op: 48 }),
+    );
+    const numeric = test.context.internTypeDef({ variant: "Number" });
+    for (const name of ["parameter", "shadow"]) {
+      const result = lowerFunction(test.context, test.names.get(name) as Body, {
+        parameters: [numeric, numeric],
+      });
+      expect(result.value).toBeUndefined();
+      expect(result.diagnostics[0].construct).toBe("abs");
+    }
+    test.roundTrip();
+  });
+
+  it("lowers a correlated join, first-occurrence distinct, and scalar groups", () => {
+    const test = fixture(`
+      declare const tallies: { participant: string; amount: bigint; count: number }[];
+      declare const visits: { participant: string; place: string }[];
+      const bare = visits;
+      const joined = tallies.flatMap(tally => visits.filter(visit => visit.participant === tally.participant));
+      const places = [...new Set(visits.map(visit => visit.place))];
+      const sum = tallies.reduce((sum, row) => sum + row.amount, (0_0n));
+      const float = tallies.reduce((sum, row) => sum + row.count, 0);
+      const size = tallies.length;
+      const min = Math.min(...tallies.map(row => row.count));
+      const max = Math.max(...tallies.map(row => row.count));
+    `);
+    test.relation("tallies");
+    test.relation("visits");
+    expect(success(test.query("bare")).definition.nodes[0].operator.variant)
+      .toBe("Scan");
+    const [bare] = test.interface.relationWork.values();
+    expect(bare.relationsScanned).toEqual(new Set([1]));
+    expect(success(test.query("joined")).definition.identity.variant).toBe(
+      "Join",
+    );
+    expect(success(test.query("places")).definition.identity.variant).toBe(
+      "Distinct",
+    );
+    const { definition: floating } = success(test.query("float"));
+    expect(floating.nodes[floating.output.node].operator.variant).toBe("Apply");
+    for (
+      const [name, kind] of [
+        ["sum", "Sum"],
+        ["size", "Count"],
+        ["min", "Min"],
+        ["max", "Max"],
+      ]
+    ) {
+      const { definition } = success(test.query(name));
+      const group = definition.nodes.find(({ operator }) =>
+        operator.variant === "Group"
+      )!.operator;
+      expect(group.variant === "Group" && group.aggregates.get(1)?.kind.variant)
+        .toBe(kind);
+    }
+    test.roundTrip();
+  });
+
+  it("registers nested and aliased availability guards on their bound field paths", () => {
+    const test = fixture(`
+      import {isUnavailable, isSyncing, hasError, isObsolete, type Available} from "${packageName}";
+      declare const input: { status: Available<string>; detail: number };
+      const status = input.status;
+      const ready = (!isUnavailable(status) && !isSyncing(input.status))
+        || (hasError(input.detail) ? false : isObsolete(input.detail));
+    `);
+    test.input("input");
+    const { definition } = success(test.query("ready"));
+    expect(definition.parameters.map(({ source }) => source)).toEqual([{
+      variant: "Input",
+      input: 0,
+    }]);
+    expect(definition.guards.map(({ parameter, path }) => [parameter, path]))
+      .toEqual([[0, [10]], [0, [11]]]);
+    const ops = operations(test.functions[definition.guards[0].consumer].body);
+    expect(
+      new Set(
+        ops.flatMap((op) =>
+          op.variant === "ReasonIs" ? [op.reason.variant] : []
+        ),
+      ),
+    )
+      .toEqual(new Set(["Pending", "Syncing", "Refused", "Error", "Obsolete"]));
+    test.roundTrip();
   });
 
   it("keeps a traced incremental query and refuses a stored collection or scalar", () => {
@@ -733,6 +985,57 @@ describe("compiled-row expression lowering", () => {
     test.roundTrip();
   });
 
+  it("checks required integrity when reading a bound input or row field", () => {
+    const test = fixture(`
+      import type { RequiresIntegrity } from "${packageName}";
+      declare const token: RequiresIntegrity<string>;
+      declare const rows: { reviewed: RequiresIntegrity<number> }[];
+      const bound = token.length;
+      const reviewed = rows.map(row => row.reviewed);
+    `);
+    test.policies.set(0, {
+      confidentiality: { clauses: new Set() },
+      integrity: { variant: "None" },
+      authorship: undefined,
+      representedPrincipal: undefined,
+      authorizedWriters: undefined,
+    });
+    test.integrityFields.set("reviewed", 0);
+    test.input("token", true, undefined, 0);
+    test.relation("rows");
+    for (const name of ["bound", "reviewed"]) {
+      const { definition } = success(test.query(name));
+      const operator = definition.nodes[definition.output.node].operator;
+      if (!("function" in operator)) {
+        throw new TypeError("Expected a query evaluator");
+      }
+      const ops = operations(test.functions[operator.function].body);
+      expect(ops).toContainEqual(
+        expect.objectContaining({ variant: "LabelMeets", requirement: 0 }),
+      );
+      expect(ops.some(({ variant }) => variant === "RequireIntegrity")).toBe(
+        true,
+      );
+    }
+    test.roundTrip();
+  });
+
+  it("binds a time bucket without requiring a caller argument or collection input", () => {
+    const test = fixture(`
+      declare const time: number;
+      const later = time + 1;
+    `);
+    test.input("time", true, { variant: "TimeBucket", seconds: 60n });
+    const result = success(test.query("later"));
+    expect(result.definition.parameters.map(({ source }) => source))
+      .toEqual([{ variant: "TimeBucket", seconds: 60n }]);
+    expect(result.definition.viewerDependent).toBe(false);
+    expect(result.arguments.size).toBe(0);
+    expect(result.definition.nodes.map(({ operator }) => operator.variant))
+      .toEqual(["ApplyWithArguments"]);
+    test.roundTrip();
+  });
+
   it("lowers the Lunch Poll derived declarations and selected profile helper from the survey", () => {
     const test = fixture(lunchPoll);
     test.reference("Profile");
@@ -748,15 +1051,25 @@ describe("compiled-row expression lowering", () => {
     const ops = operations(helper.body);
     expect(ops.some(({ variant }) => variant === "SetHas")).toBe(true);
     expect(ops.some(({ variant }) => variant === "Query")).toBe(true);
-    const own = success(test.query("own"));
-    expect(own.definition.viewerDependent).toBe(true);
-    for (
-      const name of ["joined", "isHost", "today", "tallies", "ranked", "winner"]
-    ) {
-      const result = success(test.query(name));
+    for (const name of ["own", "joined", "isHost"]) {
+      const { definition } = success(test.query(name));
+      expect(definition.viewerDependent).toBe(true);
+      expect(definition.parameters.map(({ source }) => source)).toContainEqual({
+        variant: "Viewer",
+      });
       expect(
-        result.definition.nodes[result.definition.output.node].operator.variant,
-      ).toBe("Apply");
+        definition.nodes.some(({ operator }) => operator.variant === "Input"),
+      ).toBe(false);
+    }
+    const { definition: today } = success(test.query("today"));
+    expect(today.viewerDependent).toBe(false);
+    expect(today.parameters.map(({ source }) => source)).toEqual([{
+      variant: "CurrentDate",
+    }]);
+    expect(today.nodes.some(({ operator }) => operator.variant === "Input"))
+      .toBe(false);
+    for (const name of ["tallies", "ranked", "winner"]) {
+      success(test.query(name));
     }
     test.roundTrip();
   });
@@ -910,7 +1223,11 @@ describe("compiled-row expression lowering", () => {
       path: [],
       consumer: 0,
     }]);
-    expect(query.arguments.get(0)?.getText()).toBe("input");
+    expect(query.arguments.size).toBe(0);
+    expect(query.definition.parameters[0].source).toEqual({
+      variant: "Input",
+      input: 0,
+    });
     test.roundTrip();
   });
 

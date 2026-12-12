@@ -44,12 +44,13 @@ export interface RelationBinding {
   readonly inputOrder?: boolean;
 }
 
-/** A bound collection or a scalar supplied as a singleton query input. */
+/** A collection binding or a scalar supplied to a query parameter. */
 export interface ExpressionInput {
   readonly input: InputId;
   readonly element: TypeId;
   readonly singleton?: boolean;
   readonly source?: ParameterSource;
+  readonly requiresIntegrity?: PolicyId;
   readonly bound?: number;
 }
 
@@ -105,6 +106,10 @@ export interface ExpressionLowerContext {
 export interface LowerDiagnostic extends CheckDiagnostic {
   readonly severity: "error" | "notice";
   readonly construct: string;
+  readonly searchFallback?: {
+    readonly reason: string;
+    readonly keptAccepted: boolean;
+  };
 }
 
 /** A successful lowering or a source-located refusal. */

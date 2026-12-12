@@ -708,6 +708,60 @@ impl<'a> Schema<'a> {
                     )?;
                     self.index_filter(*filter, relation.row_type)?;
                 }
+                IndexDef::Search {
+                    key,
+                    filter,
+                    parts,
+                    spec,
+                    ..
+                } => {
+                    self.index_filter(*filter, relation.row_type)?;
+                    let (params, result) = self.pure(*key)?;
+                    require(params == [relation.row_type], FunctionSignature)?;
+                    match spec {
+                        SearchSpec::Text { weights, .. } => {
+                            require(
+                                matches!(self.ty(result)?, TypeDef::Array { element }
+                                if matches!(self.ty(*element), Ok(TypeDef::String))),
+                                InvalidRelationShape,
+                            )?;
+                            if let Some(weights) = weights {
+                                self.charge(weights.len())?;
+                                require(
+                                    weights.iter().all(|weight| {
+                                        let weight = f64::from_bits(weight.bits());
+                                        weight.is_finite() && weight > 0.0
+                                    }),
+                                    InvalidRelationShape,
+                                )?;
+                            }
+                        }
+                        SearchSpec::Vector { .. } => {
+                            self.search_vector_type(result)?;
+                        }
+                    }
+                    self.charge(parts.len())?;
+                    for &key in parts {
+                        let (params, result) = self.pure(key)?;
+                        require(
+                            params == [relation.row_type] && self.equality_key(result)?,
+                            InvalidRelationShape,
+                        )?;
+                    }
+                    for function in [Some(*key), *filter]
+                        .into_iter()
+                        .flatten()
+                        .chain(parts.iter().copied())
+                    {
+                        let reads = &self.function(function)?.effects.reads;
+                        require(
+                            reads.inputs.is_empty()
+                                && reads.through_parameters.is_empty()
+                                && reads.queries.is_empty(),
+                            UndeclaredRead,
+                        )?;
+                    }
+                }
                 IndexDef::Inverse { reference } => {
                     require(
                         matches!(
@@ -742,6 +796,7 @@ impl<'a> Schema<'a> {
             require(seen.insert(parameter.id), InvalidParameter)?;
             let valid = match parameter.source {
                 ParameterSource::Caller => !matches!(ty, TypeDef::Signature { .. }),
+                ParameterSource::Input { input } => self.input(input)?.ty == parameter.ty,
                 ParameterSource::Viewer => matches!(ty, TypeDef::Principal),
                 ParameterSource::CurrentDate => matches!(ty, TypeDef::Date),
                 ParameterSource::TimeBucket { seconds } => {

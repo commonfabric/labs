@@ -30,6 +30,9 @@ const REASON: TypeId = TypeId(31);
 const TIME: TypeId = TypeId(32);
 const NULL: TypeId = TypeId(33);
 const OPTIONAL_NUMBER: TypeId = TypeId(37);
+const VECTOR_KEYS: TypeId = TypeId(38);
+const VECTOR_RANK: TypeId = TypeId(39);
+const VECTOR_RANKS: TypeId = TypeId(40);
 const OCCURRENCES: RelationId = RelationId(1);
 const ORDER: FieldId = FieldId(1);
 const CONTRACT: InterfaceId = InterfaceId(0);
@@ -455,19 +458,6 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
             ARRAY_ROW,
         ),
         (
-            LabelMeets {
-                value: integer,
-                requirement: PolicyId(0),
-            },
-            BOOL,
-        ),
-        (
-            Context {
-                value: ContextValue::Time,
-            },
-            TIME,
-        ),
-        (
             CollectionInsert {
                 collection,
                 value: entry,
@@ -493,6 +483,43 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
     ] {
         body.add(operation, Some(ty));
     }
+    let meets = body.add(
+        LabelMeets {
+            value: integer,
+            requirement: PolicyId(0),
+        },
+        Some(BOOL),
+    );
+    body.add(
+        RequireIntegrity {
+            value: integer,
+            meets,
+        },
+        Some(INT),
+    );
+    let time = body.add(
+        Context {
+            value: ContextValue::Time,
+        },
+        Some(TIME),
+    );
+    body.add(ContextNumber { value: time }, Some(NUMBER));
+    let keys = body.add(
+        ArrayNew {
+            elements: vec![vector],
+        },
+        Some(VECTOR_KEYS),
+    );
+    body.add(
+        SearchRanks {
+            keys,
+            target: vector,
+            spec: SearchSpec::Vector {
+                metric: Metric::Euclidean,
+            },
+        },
+        Some(VECTOR_RANKS),
+    );
     let reason = body.add(
         ReasonOf {
             input: ParameterId(9),
@@ -688,6 +715,19 @@ fn inventory_types(plan: &mut ExecutablePlan) {
             },
         ),
         (OPTIONAL_NUMBER, TypeDef::Optional { value: NUMBER }),
+        (VECTOR_KEYS, TypeDef::Array { element: VECTOR }),
+        (
+            VECTOR_RANK,
+            TypeDef::Record {
+                fields: BTreeMap::from([(0, field(INT)), (1, field(NUMBER))]),
+            },
+        ),
+        (
+            VECTOR_RANKS,
+            TypeDef::Array {
+                element: VECTOR_RANK,
+            },
+        ),
     ] {
         assert_eq!(add_type(plan, ty), id);
     }

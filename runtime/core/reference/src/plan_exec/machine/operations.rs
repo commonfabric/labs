@@ -505,16 +505,29 @@ impl Machine<'_, '_, '_> {
                     .ok_or(RunFault::PolicyUnavailable)?;
                 Value::Bool(self.labels.can_access_id(clearance, &value.label)?)
             }
-            ReasonOf { input } => {
-                let value = self
-                    .environment
-                    .world
-                    .reasons
-                    .get(input)
-                    .ok_or(RunFault::PolicyUnavailable)?
-                    .clone();
-                self.use_read_label(&value.label)?;
-                (*value.value).clone()
+            ContextNumber { value } => {
+                let value = self.arg(frame, *value)?;
+                match *value.value {
+                    Value::Time(ticks) | Value::Date(ticks) => {
+                        Value::Number(Number::new(ticks as f64))
+                    }
+                    _ => return Err(RunFault::InvalidValue.into()),
+                }
+            }
+            RequireIntegrity { value, meets } => {
+                let meets = self.arg(frame, *meets)?;
+                self.branch_on()?;
+                if *meets.value != Value::Bool(true) {
+                    return Err(RunFault::ReadRefused.into());
+                }
+                let value = self.arg(frame, *value)?;
+                return Ok(Some(Slot::immutable(self.with_branch(value)?)));
+            }
+            ReasonOf { .. } => return Err(RunFault::InvalidPlan.into()),
+            SearchRanks { keys, target, spec } => {
+                let keys = self.arg(frame, *keys)?;
+                let target = self.arg(frame, *target)?;
+                return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonIs { value, reason } => {
                 let value = self.arg(frame, *value)?;
@@ -670,6 +683,29 @@ impl Machine<'_, '_, '_> {
         self.result(value, false).map(Some)
     }
 
+    pub(super) fn reason_of(&mut self, root: &Frame<'_>, input: ParameterId) -> Step<Slot> {
+        let argument = self.arg(root, ValueId(input.0))?;
+        let reason = match &*argument.value {
+            Value::Reason(_) => {
+                self.use_read_label(&argument.label)?;
+                (*argument.value).clone()
+            }
+            _ if matches!(self.plan.functions.get(root.function.0 as usize),
+                Some(function) if function.kind == FunctionKind::Handler) =>
+            {
+                match self.environment.world.reasons.get(&input).cloned() {
+                    Some(reason) => {
+                        self.use_read_label(&reason.label)?;
+                        (*reason.value).clone()
+                    }
+                    None => Value::Undefined,
+                }
+            }
+            _ => Value::Undefined,
+        };
+        self.result(reason, false)
+    }
+
     fn relational(&mut self, request: Read) -> Step<Option<Slot>> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
@@ -728,7 +764,7 @@ impl Machine<'_, '_, '_> {
         Ok(Some(Slot::immutable(instance)))
     }
 
-    fn vector(&mut self, value: &Value) -> Step<vector::Vector> {
+    pub(super) fn vector(&mut self, value: &Value) -> Step<vector::Vector> {
         let Value::Vector { origin, components } = value else {
             return Err(RunFault::InvalidValue.into());
         };

@@ -185,6 +185,9 @@ tagged! {
         92 => ReasonIs { value: ValueId, reason: UnavailableReason },
         93 => CollectionPointRead { collection: ValueId, reference: ValueId },
         94 => Null,
+        95 => ContextNumber { value: ValueId },
+        96 => RequireIntegrity { value: ValueId, meets: ValueId },
+        97 => SearchRanks { keys: ValueId, target: ValueId, spec: SearchSpec },
     }
 }
 
@@ -323,5 +326,12 @@ record! {
         function: FunctionId,
         block_path: Vec<u32>,
         instruction: u32,
+    }
+}
+
+tagged! {
+    SearchSpec {
+        0 => Text { weights: Option<Vec<Number>>, any: bool, prefix: bool },
+        1 => Vector { metric: Metric },
     }
 }

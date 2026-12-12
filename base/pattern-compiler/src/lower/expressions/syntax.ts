@@ -3,6 +3,7 @@
 import ts from "typescript";
 
 import { memberKey, symbolAt, unwrap } from "../../check/symbols.ts";
+import type { UnavailableReason } from "../../plan/schema.ts";
 import type { ExpressionLowerContext } from "./context.ts";
 
 /** A static property or index expression. */
@@ -31,6 +32,17 @@ export function method(
   const receiver = context.checker.getNonNullableType(
     context.checker.getTypeAtLocation(member.expression),
   );
+  if (
+    ["Math", "NumberConstructor", "ObjectConstructor", "ArrayConstructor"]
+      .includes(owner)
+  ) {
+    const receiver = unwrap(member.expression);
+    const name = owner.replace("Constructor", "");
+    if (
+      !ts.isIdentifier(receiver) || receiver.text !== name ||
+      !context.symbols.librarySymbol(symbolAt(context.checker, receiver))
+    ) return;
+  }
   if (owner === "Array" || owner === "ReadonlyArray") {
     if (
       context.checker.isArrayType(receiver) ||
@@ -93,3 +105,16 @@ export function singleResult(body: ts.ConciseBody): ts.Expression | undefined {
     statement.expression
   ) return unwrap(statement.expression);
 }
+
+/** Maps authored availability guards to the reasons they test. */
+export const availabilityGuards = new Map<
+  string,
+  readonly UnavailableReason["variant"][]
+>([
+  ["isPending", ["Pending"]],
+  ["isSyncing", ["Syncing"]],
+  ["isRefused", ["Refused"]],
+  ["hasError", ["Error"]],
+  ["isObsolete", ["Obsolete"]],
+  ["isUnavailable", ["Pending", "Syncing", "Refused", "Error", "Obsolete"]],
+]);

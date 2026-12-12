@@ -100,6 +100,25 @@ impl Machine<'_, '_, '_> {
                 Some(constant) => return self.constant(constant),
                 None => Value::Undefined,
             },
+            AggregateKind::Min | AggregateKind::Max
+                if matches!(self.plan.types.get(ty.0 as usize), Some(TypeDef::Number)) =>
+            {
+                let mut numbers = values.iter().map(|value| numeric::as_number(&value.value));
+                let mut best = numbers.next().ok_or(RunFault::InvalidValue)??;
+                for number in numbers {
+                    self.charge(1)?;
+                    let number = number?;
+                    if best.is_nan() || number.is_nan() {
+                        best = f64::NAN;
+                    } else if (aggregate.kind == AggregateKind::Min
+                        && number.total_cmp(&best).is_lt())
+                        || (aggregate.kind == AggregateKind::Max && number.total_cmp(&best).is_gt())
+                    {
+                        best = number;
+                    }
+                }
+                numeric::number(best)
+            }
             AggregateKind::Min | AggregateKind::Max => {
                 let mut best = &values[0];
                 for value in &values[1..] {

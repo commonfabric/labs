@@ -11,7 +11,7 @@ import {
   LoweringError,
   type LowerResult,
 } from "./context.ts";
-import { buildQuery, type LoweredQuery, type QueryOptions } from "./query.ts";
+import { buildQuery, type LoweredQuery } from "./query.ts";
 
 export type { FunctionOptions } from "./body.ts";
 export type {
@@ -23,7 +23,7 @@ export type {
   PatternBinding,
   RelationBinding,
 } from "./context.ts";
-export type { LoweredQuery, QueryOptions } from "./query.ts";
+export type { LoweredQuery } from "./query.ts";
 
 /** Builds a verified-shape body for a checked helper, predicate, or handler. */
 export function lowerFunction(
@@ -38,11 +38,8 @@ export function lowerFunction(
 export function lowerQuery(
   context: ExpressionLowerContext,
   expression: ts.Expression | ts.VariableDeclaration,
-  options: QueryOptions = {},
 ): LowerResult<LoweredQuery> {
-  return capture((diagnostics) =>
-    buildQuery(context, expression, diagnostics, options)
-  );
+  return capture((diagnostics) => buildQuery(context, expression, diagnostics));
 }
 
 /** Turns a lowering refusal into the result the caller can report. */

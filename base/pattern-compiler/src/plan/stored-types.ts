@@ -42,8 +42,15 @@ export function findFunctionLocalType(
       visit(operator.left.rowType);
       visit(operator.right.rowType);
     }
-    if (operator.variant === "Union" || operator.variant === "Apply") {
+    if (
+      operator.variant === "Union" || operator.variant === "Apply" ||
+      operator.variant === "ApplyWithArguments"
+    ) {
       for (const source of operator.sources) visit(source.rowType);
+    }
+    if (operator.variant === "IndexedSearch") {
+      visit(operator.rows);
+      for (const source of operator.sources) visit(source.from.rowType);
     }
   };
   const visitContract = (contract: MinimumInterface) => {

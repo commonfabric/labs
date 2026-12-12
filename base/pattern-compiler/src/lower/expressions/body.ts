@@ -26,6 +26,7 @@ import type {
   Instruction,
   Literal,
   Operation,
+  PolicyId,
   QueryId,
   RelationId,
   TypeDef,
@@ -35,6 +36,7 @@ import type {
 import { type ExpressionLowerContext, fieldAt, refuse } from "./context.ts";
 import { library, profile, type Shape } from "./profile.ts";
 import {
+  availabilityGuards,
   initializer,
   isMember,
   type Member,
@@ -83,8 +85,11 @@ export interface BodyScope {
   literal(literal: Literal, type?: TypeId): Value;
   slot(value: Value): ValueId;
   bind(node: ts.Expression, value: Value): void;
+  bindOccurrence(node: ts.Expression, value: Value): void;
   bindParameter(node: ts.BindingName, value: Value): void;
   member(value: Value, name: string, node: ts.Node): Value;
+  mapValues(array: Value, result: TypeId, map: (item: Value) => Value): Value;
+  requireIntegrity(value: Value, requirement: PolicyId): Value;
   callBody(body: Body, args: readonly Value[], result: TypeId): Value;
   compare(
     left: Value,
@@ -336,6 +341,11 @@ class Builder implements BodyScope {
     );
   }
 
+  /** Supplies the raw argument for one authored guard occurrence. */
+  bindOccurrence(node: ts.Expression, value: Value): void {
+    this.#bindings.set(node, value);
+  }
+
   /** Binds a parameter pattern to the value an operator supplies. */
   bindParameter(node: ts.BindingName, value: Value): void {
     this.#bindName(node, value, false);
@@ -404,11 +414,14 @@ class Builder implements BodyScope {
       ? this.#optional(field.typeId)
       : field.typeId;
     if (base.variant === "Record") {
-      return this.emit({
+      const read = this.emit({
         variant: "RecordGet",
         record: this.slot(value),
         field: field.fieldId,
       }, type);
+      return declared.requiresIntegrity === undefined
+        ? read
+        : this.requireIntegrity(read, declared.requiresIntegrity);
     }
     if (base.variant === "Row") {
       for (const { relation } of this.#context.relationsForType?.(row) ?? []) {
@@ -430,11 +443,38 @@ class Builder implements BodyScope {
       fields.add(field.fieldId);
       this.#through.set(value.id, fields);
     }
-    return this.emit({
+    const read = this.emit({
       variant: "RowGet",
       row: this.slot(value),
       field: field.fieldId,
     }, type);
+    return declared.requiresIntegrity === undefined
+      ? read
+      : this.requireIntegrity(read, declared.requiresIntegrity);
+  }
+
+  /** Projects an array through a generated expression. */
+  mapValues(array: Value, result: TypeId, map: (item: Value) => Value): Value {
+    const output = this.emit({ variant: "ArrayNew", elements: [] }, result);
+    this.#iterate(array, this.#arrayElement(array.type, this.#node), (item) => {
+      this.#push(output, map(item));
+    });
+    return output;
+  }
+
+  /** Refuses a read whose label lacks the integrity required by its type. */
+  requireIntegrity(value: Value, requirement: PolicyId): Value {
+    // RULING-NEEDED: LABEL-92
+    const meets = this.emit({
+      variant: "LabelMeets",
+      value: this.slot(value),
+      requirement,
+    }, this.#bool());
+    return this.emit({
+      variant: "RequireIntegrity",
+      value: this.slot(value),
+      meets: this.slot(meets),
+    }, value.type);
   }
 
   /** Emits a core array read with explicit bounds semantics. */
@@ -488,7 +528,7 @@ class Builder implements BodyScope {
     const key = ts.isIdentifier(node)
       ? symbolAt(this.#context.checker, node) ?? node
       : node;
-    const known = this.#bindings.get(key) ?? this.#bindings.get(node);
+    const known = this.#bindings.get(node) ?? this.#bindings.get(key);
     let value: Value;
     if (known) {
       value = this.#load(known);
@@ -1481,7 +1521,7 @@ class Builder implements BodyScope {
     const name = this.#context.symbols.callName(node);
     const callee = unwrap(node.expression);
     if (name === "hasIntegrity") {
-      // RULING-NEEDED: LABEL-80
+      // RULING-NEEDED: LABEL-92
       const policy = this.#context.resolveIntegrity?.(node);
       if (policy === undefined || node.arguments.length !== 1) {
         refuse(node, "The integrity requirement has no plan policy.", name);
@@ -1492,9 +1532,8 @@ class Builder implements BodyScope {
         requirement: policy,
       }, this.#bool());
     }
-    if (
-      name === "isUnavailable" || name === "isPending" || name === "isRefused"
-    ) {
+    const reasons = name && availabilityGuards.get(name);
+    if (reasons) {
       if (node.arguments.length !== 1) {
         refuse(node, "Expected one guarded input.", name);
       }
@@ -1510,22 +1549,24 @@ class Builder implements BodyScope {
           name,
         );
       }
-      if (name === "isUnavailable") {
-        refuse(
-          node,
-          "The bootstrap profile has no availability-presence test.",
-          name,
-        );
-      }
       const reason = this.emit(
         { variant: "ReasonOf", input: value.id },
         this.#type({ variant: "UnavailableReason" }),
       );
-      return this.emit({
-        variant: "ReasonIs",
-        value: this.slot(reason),
-        reason: { variant: name === "isPending" ? "Pending" : "Refused" },
-      }, this.#bool());
+      const matches = (index: number): Value => {
+        const matched = this.emit({
+          variant: "ReasonIs",
+          value: this.slot(reason),
+          reason: { variant: reasons[index] },
+        }, this.#bool());
+        return index === reasons.length - 1 ? matched : this.when(
+          matched,
+          this.#bool(),
+          () => matched,
+          () => matches(index + 1),
+        );
+      };
+      return matches(0);
     }
     if (name === "toVector" && node.arguments.length === 1) {
       const numbers = this.expression(
@@ -1854,6 +1895,25 @@ class Builder implements BodyScope {
             captures: captures.map(({ value }) => this.slot(value)),
           }, array.type);
         }
+      }
+      if (name === "reduce" && args.length === 2) {
+        const callback = bodyOf(this.#context.checker, args[0]);
+        if (!callback || callback.parameters.length > 4) {
+          refuse(node, "Expected a static reduction callback.", name);
+        }
+        const type = this.#authored(node);
+        const accumulator = this.#local(type, this.expression(args[1], type));
+        this.#iterate(array, element, (item, index) => {
+          const inputs = [
+            this.#load(accumulator),
+            item,
+            this.#numberFromInt(index),
+            array,
+          ]
+            .slice(0, callback.parameters.length);
+          this.#store(accumulator, this.#inline(callback, inputs, type));
+        });
+        return this.#load(accumulator);
       }
       if (
         name &&
@@ -2533,18 +2593,26 @@ class Builder implements BodyScope {
     array: Value,
     element: TypeId,
     run: (item: Value, index: Value, loop: Frame) => void,
+    liveLength = false,
   ): void {
-    const bound = this.emit(
-      { variant: "ArrayLen", array: this.slot(array) },
-      this.#int(),
-    );
+    const length = () =>
+      this.emit(
+        { variant: "ArrayLen", array: this.slot(array) },
+        this.#int(),
+      );
+    const initialLength = liveLength ? undefined : length();
     const cursor = this.#local(
       this.#int(),
       this.literal({ variant: "Int", value: 0n }),
     );
     this.#loop((loop) => {
       const index = this.#load(cursor);
-      const proceed = this.compare(index, bound, "Less", this.#node);
+      const proceed = this.compare(
+        index,
+        initialLength ?? length(),
+        "Less",
+        this.#node,
+      );
       this.#if(proceed, undefined, () => {
         const item = this.arrayIndex(array, index, element);
         this.#store(
@@ -2723,7 +2791,7 @@ class Builder implements BodyScope {
         );
       });
       this.#emitOptional({ variant: "Block", arm }, undefined);
-    });
+    }, true);
   }
 
   #withControl(control: Control, run: () => void): void {
