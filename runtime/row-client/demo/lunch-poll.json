@@ -1,18 +1,18 @@
 {
   "rows": [
     {
-      "relation": 3474901655,
+      "relation": "/PerUser",
       "fields": {
-        "603295149": { "row": 540002363 }
+        "profile": { "row": "people.profile/row" }
       },
-      "attest": [603295149]
+      "attest": ["profile"]
     },
     {
-      "relation": 540002363,
+      "relation": "people.profile/row",
       "each_principal": true,
       "fields": {
-        "393587729": { "context": "principal" },
-        "419965849": { "context": "subject" }
+        "principal": { "context": "principal" },
+        "name": { "context": "subject" }
       }
     }
   ]

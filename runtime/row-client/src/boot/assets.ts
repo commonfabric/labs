@@ -64,6 +64,7 @@ interface Navigation {
   live: string;
   viewer: number;
   viewers: string[];
+  localEditors?: [number, number][];
 }
 
 /** Appends fixed DEFLATE blocks inside one gzip member for HTTP decoders. */

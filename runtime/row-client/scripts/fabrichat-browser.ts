@@ -9,16 +9,13 @@ import { fromFileUrl, join } from "@std/path";
 
 import { chromium, type Page, type WebSocket } from "playwright-core";
 
-import type { CompiledPattern } from "@commonfabric/pattern-compiler";
-
 import { developmentOrigins } from "../demo/origins.ts";
-import {
-  decodeClientMessage,
-  decodeServerMessage,
-} from "../src/protocol/mod.ts";
-import { transfers } from "./browser-transfers.ts";
+import { decodeServerMessage } from "../src/protocol/mod.ts";
+import { commitGesture, transfers } from "./browser-transfers.ts";
 import { build } from "./build-browser.ts";
 import { buildFixture } from "./native-fixture.ts";
+
+export { commitGesture };
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
 
@@ -36,38 +33,17 @@ export interface SeedRow {
   fields: Record<string, unknown>;
 }
 
-/** Resolves fixture field and relation names against the executable lock. */
-function bootstrap({ lock, name }: CompiledPattern, rows: SeedRow[]) {
-  const relationId = (path: string) => {
-    const key = "entry#" + name + (path.startsWith("/") ? "" : ".") + path;
-    const id = lock.relations.active[key];
-    if (id === undefined) throw new Error("Unknown relation " + path);
-    return id;
-  };
+/** Marks singleton rows for the extended fixture loader. */
+function bootstrap(rows: SeedRow[]) {
   return {
-    rows: rows.map(({ relation: path, fields: values, ...row }) => {
-      const relation = relationId(path);
-      const fields: Record<number, unknown> = {};
-      for (const [column, value] of Object.entries(values)) {
-        const id = lock.fields[relation].active[column];
-        if (id === undefined) throw new Error("Unknown field " + column);
-        fields[id] = typeof value === "object" && value && "row" in value &&
-            typeof value.row === "string"
-          ? { row: relationId(value.row) }
-          : value;
-      }
-      return {
-        ...row,
-        relation,
-        fields,
-        ...(row.id || row.private ||
-            Object.values(values).some((v) =>
-              typeof v === "object" && v && "enum" in v
-            )
-          ? { singleton: path.startsWith("/") }
-          : {}),
-      };
-    }),
+    rows: rows.map((row) =>
+      row.id || row.private ||
+        Object.values(row.fields).some((v) =>
+          typeof v === "object" && v && "enum" in v
+        )
+        ? { ...row, singleton: row.relation.startsWith("/") }
+        : row
+    ),
   };
 }
 
@@ -249,7 +225,7 @@ export async function launch(
       join(root, "base/pattern-language/survey", survey, "main.tsx"),
       dir,
       "127.0.0.1:" + Number(port),
-      (compiled) => bootstrap(compiled, rows),
+      () => bootstrap(rows),
       args["cache-assets"],
       pattern,
     );
@@ -367,30 +343,6 @@ function room(): SeedRow[] {
       fields: { root: { ref: "root" }, text: thread },
     },
   ];
-}
-
-/** Waits for the receipt of the event sent by one gesture. */
-export async function commitGesture(
-  socket: WebSocket,
-  act: () => Promise<void>,
-) {
-  let id: string | undefined;
-  const sent = socket.waitForEvent("framesent", ({ payload }) => {
-    if (typeof payload === "string") return false;
-    const message = decodeClientMessage(new Uint8Array(payload));
-    if (message.kind !== "event") return false;
-    id = message.clientEventId;
-    return true;
-  });
-  const committed = socket.waitForEvent("framereceived", ({ payload }) => {
-    if (!id || typeof payload === "string") return false;
-    const message = decodeServerMessage(new Uint8Array(payload));
-    return message.kind === "frame" &&
-      message.outcomes.some((outcome) =>
-        outcome.clientEventId === id && outcome.kind === "committed"
-      );
-  });
-  await Promise.all([sent, committed, act()]);
 }
 
 /** Checks the conversation window, expansion and independent draft state. */

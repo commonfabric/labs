@@ -33,6 +33,7 @@ import {
   type UnsubscribeTarget,
 } from "../src/mod.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import { editorCodec } from "../src/boot/editors.ts";
 import { testDom } from "./dom.ts";
 import {
   binding,
@@ -428,6 +429,44 @@ function fixture(
 }
 
 describe("host", () => {
+  it("keeps only a single declared session text refresh local", () => {
+    const writer = new FrameWriter("payload");
+    writer.u32(1);
+    writer.u8(10);
+    writer.u32(17);
+    writer.bytes(new Uint8Array(32));
+    writer.u32(23);
+    writer.u8(4);
+    writer.text("draft");
+    const sessionValues = writer.finish();
+    const refresh = { ...event("edit"), verb: 0xffff_ffff, sessionValues };
+    const changes = [setHole(1, 0, "draft")];
+    const decode = (message: EventMessage, field = 23) =>
+      editorCodec(
+        {
+          ...browserCoreCodec,
+          decodeSubmit: () => ({ changes, subId: 1, event: message }),
+        },
+        refresh.instance,
+        [[17, field]],
+      ).decodeSubmit(empty);
+    expect(decode(refresh).event).toBeUndefined();
+    expect(decode(refresh).changes).toBe(changes);
+    expect(decode(refresh, 24).event).toBe(refresh);
+    const multiple = sessionValues.slice();
+    multiple[0] = 2;
+    for (
+      const message of [
+        { ...refresh, verb: 31 },
+        { ...refresh, instance: id("other") },
+        { ...refresh, sessionValues: multiple },
+        { ...refresh, sessionValues: sessionValues.slice(0, -1) },
+      ]
+    ) {
+      expect(decode(message).event).toBe(message);
+    }
+  });
+
   describe("source on demand", () => {
     const bundle = {
       entry: "a.ts",

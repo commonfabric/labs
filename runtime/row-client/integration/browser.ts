@@ -104,6 +104,9 @@ export async function withShell(
   );
   try {
     await visit(await ready.promise);
+  } catch (error) {
+    console.error(log);
+    throw error;
   } finally {
     if (log.includes("Row shell listening on")) child.kill("SIGTERM");
     await Promise.all([child.status, drain]);

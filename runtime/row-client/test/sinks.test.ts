@@ -374,6 +374,32 @@ describe("sinks", () => {
     expect(renderer.apply([setHole(1, 0, undefined)])).toEqual([]);
   });
 
+  it("reflects constant and changing ARIA names on component elements", () => {
+    const { root, renderer } = fixture();
+    renderer.registerTemplate(
+      key(1),
+      template({
+        kind: "Component",
+        component: "test-field",
+        properties: new Map([
+          ["aria-label", { kind: "Constant", value: 0 }],
+          ["aria-description", { kind: "Hole", hole: 0 }],
+        ]),
+        children: [],
+        events: new Map(),
+      }, [{ kind: "ComponentProperty", property: "aria-description" }]),
+      new Map([[0, "Title"]]),
+    );
+    expect(renderer.apply([mount(1, 1), setHole(1, 0, "Required")])).toEqual(
+      [],
+    );
+    const [field] = root.elements("test-field");
+    expect(field.attributes.get("aria-label")).toBe("Title");
+    expect(field.attributes.get("aria-description")).toBe("Required");
+    expect(renderer.apply([setHole(1, 0, undefined)])).toEqual([]);
+    expect(field.attributes.has("aria-description")).toBe(false);
+  });
+
   it("sets and resets a named component property and supports a registered binding", () => {
     const writes: unknown[] = [];
     const { root, renderer } = fixture({

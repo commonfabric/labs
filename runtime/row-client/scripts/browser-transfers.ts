@@ -2,7 +2,12 @@
 
 import { expect } from "@std/expect";
 
-import type { Page } from "playwright-core";
+import type { Page, WebSocket } from "playwright-core";
+
+import {
+  decodeClientMessage,
+  decodeServerMessage,
+} from "../src/protocol/mod.ts";
 
 /** Runs in both Chrome performance timelines. The worker fetches the core. */
 export function httpResources() {
@@ -33,4 +38,28 @@ export async function transfers(page: Page) {
     navigation,
   );
   return { resources, total };
+}
+
+/** Waits for the receipt of the event sent by one gesture. */
+export async function commitGesture(
+  socket: WebSocket,
+  act: () => Promise<void>,
+) {
+  let id: string | undefined;
+  const sent = socket.waitForEvent("framesent", ({ payload }) => {
+    if (typeof payload === "string") return false;
+    const message = decodeClientMessage(new Uint8Array(payload));
+    if (message.kind !== "event") return false;
+    id = message.clientEventId;
+    return true;
+  });
+  const committed = socket.waitForEvent("framereceived", ({ payload }) => {
+    if (!id || typeof payload === "string") return false;
+    const message = decodeServerMessage(new Uint8Array(payload));
+    return message.kind === "frame" &&
+      message.outcomes.some((outcome) =>
+        outcome.clientEventId === id && outcome.kind === "committed"
+      );
+  });
+  await Promise.all([sent, committed, act()]);
 }
