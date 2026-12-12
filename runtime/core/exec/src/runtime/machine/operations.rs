@@ -131,6 +131,19 @@ impl Machine<'_, '_, '_> {
         Ok(None)
     }
 
+    fn inspected_pair(
+        &mut self,
+        frame: &Frame<'_>,
+        left: ValueId,
+        right: ValueId,
+    ) -> Step<(Datum, Datum)> {
+        let left = self.arg(frame, left)?;
+        let right = self.arg(frame, right)?;
+        self.inspect(&left, true)?;
+        self.inspect(&right, true)?;
+        Ok((left, right))
+    }
+
     fn calculate(
         &mut self,
         frame: &Frame<'_>,
@@ -196,10 +209,7 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
             }
             RefEq { left, right } => {
-                let left = self.arg(frame, *left)?;
-                let right = self.arg(frame, *right)?;
-                self.inspect(&left, true)?;
-                self.inspect(&right, true)?;
+                let (left, right) = self.inspected_pair(frame, *left, *right)?;
                 let (left, right) = (Self::reference(&left)?, Self::reference(&right)?);
                 Value::Bool(match (left, right) {
                     (
@@ -665,7 +675,7 @@ impl Machine<'_, '_, '_> {
                 return self.transfer(source).map(Some);
             }
             LocalSet { local, value } => {
-                let slot = self.transfer(frame.slot(*value)?)?;
+                let slot = self.transfer(frame.slot(*value)?.clone())?;
                 frame.locals.borrow_mut()[local.0 as usize] = Some(slot);
                 return Ok(None);
             }
@@ -741,16 +751,10 @@ impl Machine<'_, '_, '_> {
                 right,
                 metric,
             } => {
-                let left = self.arg(frame, *left)?;
-                let right = self.arg(frame, *right)?;
-                self.inspect(&left, true)?;
-                self.inspect(&right, true)?;
+                let (left, right) = self.inspected_pair(frame, *left, *right)?;
                 let left = self.vector(&left.value)?;
                 let right = self.vector(&right.value)?;
-                let metric = match metric {
-                    Metric::Cosine => vector::Metric::Cosine,
-                    Metric::Euclidean => vector::Metric::Euclidean,
-                };
+                let metric = numeric::metric(metric);
                 match vector::distance(&left, &right, metric, &mut self.fuel)
                     .map_err(numeric::fault)?
                 {
@@ -956,10 +960,7 @@ impl Machine<'_, '_, '_> {
                 let target = available_vector(target);
                 if let Some(target) = target {
                     let target = self.vector(target)?;
-                    let metric = match metric {
-                        Metric::Cosine => vector::Metric::Cosine,
-                        Metric::Euclidean => vector::Metric::Euclidean,
-                    };
+                    let metric = numeric::metric(metric);
                     let target = vector::Prepared::new(&target, metric, &mut self.fuel)
                         .map_err(numeric::fault)?;
                     let mut matches = Vec::new();
@@ -998,15 +999,7 @@ impl Machine<'_, '_, '_> {
         let Value::Vector { origin, components } = value else {
             return Err(RunFault::InvalidValue.into());
         };
-        let source = match origin {
-            VectorOrigin::Numbers => "numbers".to_owned(),
-            VectorOrigin::Model { digest } => digest.iter().map(|b| format!("{b:02x}")).collect(),
-        };
-        let values = components
-            .iter()
-            .map(|n| f64::from(f32::from_bits(n.bits())))
-            .collect::<Vec<_>>();
-        Ok(vector::Vector::new(&source, &values, &mut self.fuel).map_err(numeric::fault)?)
+        Ok(numeric::vector(origin, components, &mut self.fuel).map_err(numeric::fault)?)
     }
 }
 

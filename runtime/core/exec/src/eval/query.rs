@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     rc::Rc,
 };
 
@@ -400,7 +400,7 @@ impl Read<'_, '_> {
         if self.unavailable.is_empty() {
             return Ok(());
         }
-        let mut explicit = BTreeSet::new();
+        let mut explicit = Vec::new();
         for (node, needed) in query.nodes.iter().zip(needed) {
             if *needed
                 && let Operator::ApplyWithArguments {
@@ -413,18 +413,19 @@ impl Read<'_, '_> {
                 for argument in arguments {
                     if let QueryArgument::GuardedParameter { id, path, .. } = argument {
                         self.charge(path.len())?;
-                        explicit.insert((*function, *id, path.as_slice()));
+                        explicit.push((*function, *id, path.as_slice()));
                     }
                 }
             }
         }
         self.charge(query.guards.len())?;
+        let explicit: PlanKeys<_> = explicit.into_iter().collect();
         let legacy = query
             .guards
             .iter()
             .filter(|g| !explicit.contains(&(g.consumer, g.parameter, g.path.as_slice())))
             .map(|g| (g.parameter, g.path.as_slice()))
-            .collect::<BTreeSet<_>>();
+            .collect::<PlanKeys<_>>();
         self.unavailable
             .retain(|input| legacy.contains(&(input.parameter, input.path.as_slice())));
         Ok(())
@@ -692,41 +693,12 @@ impl Read<'_, '_> {
             Operator::Apply { sources, function } => {
                 let args = self.query_arrays(sources, graph)?;
                 let result = self.function(*function, args)?;
-                self.observe(&result.label)?;
-                let Value::Array(items) = &*result.value else {
-                    return Err(Refusal::InvalidInput);
-                };
-                self.charge(items.len())?;
                 let mut site = self.evaluator.plan().header.lineage.0;
                 let ordinal = (graph.len() as u32).to_le_bytes();
                 for (index, byte) in id.0.to_le_bytes().into_iter().chain(ordinal).enumerate() {
                     site[index] ^= byte;
                 }
-                // Apply has untraced output. These keys address positions in
-                // this recomputation's output and are never allocation causes.
-                Ok(items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, record)| {
-                        let id = mint(
-                            self.evaluator.identity,
-                            &Cause::Derived {
-                                site: SiteId(site),
-                                from: Derivation::SubKey {
-                                    input: Id::from_bytes([0; 32]),
-                                    key: commonfabric_core_ir::identity::IdentityKey::Integer(
-                                        index as i64,
-                                    ),
-                                },
-                            },
-                        );
-                        OutputRow {
-                            id,
-                            record: record.clone(),
-                            order: Rc::new(QueryOrder::Ordinal(index as u64)),
-                        }
-                    })
-                    .collect())
+                self.applied_rows(result, SiteId(site), false)
             }
             Operator::ApplyWithArguments {
                 sources,
@@ -736,30 +708,7 @@ impl Read<'_, '_> {
             } => {
                 let (args, guarded) = self.query_arguments(sources, graph, arguments, params)?;
                 let result = self.call(*function, args, &guarded)?;
-                self.observe(&result.label)?;
-                let Value::Array(items) = &*result.value else {
-                    return Err(Refusal::InvalidInput);
-                };
-                self.charge(items.len())?;
-                Ok(items
-                    .iter()
-                    .enumerate()
-                    .map(|(index, record)| OutputRow {
-                        id: mint(
-                            self.evaluator.identity,
-                            &Cause::Derived {
-                                site: *site,
-                                from: Derivation::Distinct(
-                                    commonfabric_core_ir::identity::IdentityKey::Integer(
-                                        index as i64,
-                                    ),
-                                ),
-                            },
-                        ),
-                        record: record.clone(),
-                        order: Rc::new(QueryOrder::Ordinal(index as u64)),
-                    })
-                    .collect())
+                self.applied_rows(result, *site, true)
             }
             Operator::IndexedSearch {
                 sources,
@@ -808,6 +757,40 @@ impl Read<'_, '_> {
                 self.bound_output(provider.project(&node.operator, rows(from))?)
             }
         }
+    }
+
+    /// Preserves the two positional identity schemes for untraced apply output.
+    fn applied_rows(
+        &mut self,
+        result: Datum,
+        site: SiteId,
+        distinct: bool,
+    ) -> Result<Rows, Refusal> {
+        self.observe(&result.label)?;
+        let Value::Array(items) = &*result.value else {
+            return Err(Refusal::InvalidInput);
+        };
+        self.charge(items.len())?;
+        Ok(items
+            .iter()
+            .enumerate()
+            .map(|(index, record)| {
+                let key = commonfabric_core_ir::identity::IdentityKey::Integer(index as i64);
+                let from = if distinct {
+                    Derivation::Distinct(key)
+                } else {
+                    Derivation::SubKey {
+                        input: Id::from_bytes([0; 32]),
+                        key,
+                    }
+                };
+                OutputRow {
+                    id: mint(self.evaluator.identity, &Cause::Derived { site, from }),
+                    record: record.clone(),
+                    order: Rc::new(QueryOrder::Ordinal(index as u64)),
+                }
+            })
+            .collect())
     }
 
     /// Records guarded argument positions after the leading source arrays.

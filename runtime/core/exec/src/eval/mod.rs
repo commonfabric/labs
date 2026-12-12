@@ -408,7 +408,7 @@ impl<'a> Evaluator<'a> {
         let mut world = self.world.clone();
         self.session.context(&mut world, labels);
         self.bind_viewer(&mut world, labels);
-        let run = execute(
+        execute(
             self,
             &world,
             definition.function,
@@ -417,9 +417,7 @@ impl<'a> Evaluator<'a> {
             labels,
             budget,
         )
-        .map_err(|_| Refusal::Refused)?;
-        let shared = self.shared_result(definition.function, &run, labels);
-        Ok((run, shared))
+        .map_err(|_| Refusal::Refused)
     }
 
     /// Preserves observations of unavailable support without publishing partial writes.
@@ -517,10 +515,7 @@ impl<'a> Evaluator<'a> {
             &contextual
         };
         self.check_arguments_except(function, &args, guarded)?;
-        let run = execute(self, world, function, args, origin, labels, budget)
-            .map_err(|_| Refusal::Refused)?;
-        let shared = self.shared_result(function, &run, labels);
-        Ok((run, shared))
+        execute(self, world, function, args, origin, labels, budget).map_err(|_| Refusal::Refused)
     }
 
     pub(crate) fn check_arguments(

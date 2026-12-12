@@ -4,6 +4,7 @@ mod rank;
 use super::*;
 use commonfabric_core_oplib::search::Options;
 use commonfabric_core_store::{binding, schema::Value as Stored, search as fts};
+use std::collections::BTreeSet;
 
 /// A search fed exclusively by one stored scan. The ordinal is scoped to
 /// the installed executable and query, independent of the row numbers.

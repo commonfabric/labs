@@ -2,7 +2,6 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     fmt,
     rc::{Rc, Weak},
 };
@@ -60,7 +59,7 @@ impl LocalCollection {
 /// The height histogram lets a replacement lower the collection's depth.
 #[derive(Default)]
 pub(super) struct CollectionIndex {
-    pub positions: BTreeMap<ScalarKey, usize>,
+    pub positions: PlanTable<ScalarKey, usize>,
     heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
     aliases: usize,
 }

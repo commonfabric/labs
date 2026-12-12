@@ -4,6 +4,19 @@ mod machine;
 mod observe;
 pub use observe::{Projected, Visible, VisibleRun};
 pub(crate) mod numeric;
+
+commonfabric_core_oplib::select_build! {
+    browser {
+        mod rows;
+        pub use rows::RowTable;
+    }
+    full {
+        #[cfg(test)]
+        mod rows;
+        type RowTable<V> = BTreeMap<RowKey, V>;
+    }
+}
+
 mod value;
 mod world;
 pub(crate) use machine::{ExecutionOrigin, execute};
@@ -12,21 +25,21 @@ pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Read observations used to rebase optimistic events.
 #[derive(Default, Clone, Debug, Eq, PartialEq)]
 pub struct Observations {
-    pub rows: BTreeSet<RowKey>,
-    pub fields: BTreeMap<(RowKey, FieldId), Datum>,
-    pub scans: BTreeSet<RelationId>,
+    pub rows: PlanKeys<RowKey>,
+    pub fields: PlanTable<(RowKey, FieldId), Datum>,
+    pub scans: PlanKeys<RelationId>,
     pub allocations: BTreeMap<Id, (SiteId, u64)>,
 }
 
 #[derive(Default)]
 struct Overlay {
     staged: Vec<Staged>,
-    rows: BTreeMap<RowKey, Option<Row>>,
+    rows: RowTable<Option<Row>>,
     reads: Observations,
 }
 

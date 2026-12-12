@@ -529,17 +529,20 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         self.body.schema
     }
 
-    fn value(&self, id: ValueId) -> Check<Value> {
+    // Keep the parameter-read accounting in one place across Wasm dispatch arms.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn slot(&self, id: ValueId) -> Option<&Value> {
         // Nested blocks receive explicit arguments, checked in the outer
         // block. Only entry slots name the function's actual parameters.
         if self.entry && (id.0 as usize) < self.body.function.body.parameters.len() {
             let reads = &self.schema().parameter_reads[self.body.id.0 as usize];
             reads.set(reads.get() | (1 << id.0));
         }
-        self.slots
-            .get(id.0 as usize)
-            .copied()
-            .ok_or(UndefinedValue(id))
+        self.slots.get(id.0 as usize)
+    }
+
+    fn value(&self, id: ValueId) -> Check<Value> {
+        self.slot(id).copied().ok_or(UndefinedValue(id))
     }
 
     fn ty(&self, id: ValueId) -> Check<&'p TypeDef> {
@@ -568,9 +571,34 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         require(self.result == ty, ResultType)
     }
 
+    fn field_value(&self, id: ValueId, field: &FieldType) -> Check<Value> {
+        let value = self.value(id)?;
+        require(
+            value.ty == field.ty
+                || (field.optional
+                    && matches!(self.schema().ty(value.ty)?, TypeDef::Optional { value: ty } if *ty == field.ty)),
+            OperandType,
+        )?;
+        Ok(value)
+    }
+
+    fn array_result(&self) -> Check<&'p TypeId> {
+        match self.outcome()? {
+            TypeDef::Array { element } => Ok(element),
+            _ => Err(ResultType),
+        }
+    }
+
+    fn optional_result(&self, ty: TypeId) -> Check {
+        require(
+            matches!(self.outcome()?, TypeDef::Optional { value } if *value == ty),
+            ResultType,
+        )
+    }
+
     fn field_result(&self, field: &FieldType) -> Check {
         if field.optional {
-            self.result(&TypeDef::Optional { value: field.ty })
+            self.optional_result(field.ty)
         } else {
             self.exact_result(Some(field.ty))
         }

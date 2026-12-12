@@ -371,6 +371,7 @@ impl QueryCheck<'_, '_> {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn function(&self, id: FunctionId, parameters: &[TypeId]) -> Check<TypeId> {
         let (actual, result) = self.schema.pure(id)?;
         require(parameters == actual, FunctionSignature)?;
@@ -391,6 +392,18 @@ impl QueryCheck<'_, '_> {
                 matches!(self.schema.ty(parameter)?, TypeDef::Array { element } if *element == self.edge(source, index)?),
                 QueryOperatorType,
             )?;
+        }
+        Ok(())
+    }
+
+    fn consumer_arguments(
+        &self,
+        function: FunctionId,
+        parameters: &[TypeId],
+        arguments: &[QueryArgument],
+    ) -> Check {
+        for (&parameter, argument) in parameters.iter().zip(arguments) {
+            self.consumer_argument(function, parameter, argument)?;
         }
         Ok(())
     }
@@ -964,9 +977,7 @@ impl QueryCheck<'_, '_> {
                     FunctionSignature,
                 )?;
                 self.array_sources(index, sources, actual)?;
-                for (&parameter, argument) in actual[sources.len()..].iter().zip(arguments) {
-                    self.consumer_argument(*function, parameter, argument)?;
-                }
+                self.consumer_arguments(*function, &actual[sources.len()..], arguments)?;
                 require(actual.last() == Some(&edge(from)?), FunctionSignature)?;
                 self.function_dependencies(*function)?;
                 if *filter {
@@ -989,9 +1000,7 @@ impl QueryCheck<'_, '_> {
                     params.len() == sources.len() + arguments.len(),
                     FunctionSignature,
                 )?;
-                for (&parameter, argument) in params[sources.len()..].iter().zip(arguments) {
-                    self.consumer_argument(*function, parameter, argument)?;
-                }
+                self.consumer_arguments(*function, &params[sources.len()..], arguments)?;
                 self.array_sources(index, sources, params)?;
                 require(
                     matches!(s.ty(result)?, TypeDef::Array { element } if *element == out),

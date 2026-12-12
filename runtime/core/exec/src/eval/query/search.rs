@@ -1,10 +1,9 @@
 //! Search operator adapters for the deterministic operation library.
 
-use std::collections::BTreeSet;
-
 use commonfabric_core_oplib::{Fault, search, vector};
 
 use super::*;
+use crate::runtime::numeric;
 
 pub(super) fn index<'a>(
     query: &QueryDef,
@@ -161,7 +160,7 @@ impl Read<'_, '_> {
             return Err(Refusal::InvalidInput);
         };
         self.charge(hits.len())?;
-        let mut seen = BTreeSet::new();
+        let mut seen = vec![false; origins.len()];
         let mut output = Vec::with_capacity(hits.len());
         for hit in hits {
             self.observe(&hit.label)?;
@@ -173,7 +172,7 @@ impl Read<'_, '_> {
             };
             let position = usize::try_from(position).map_err(|_| Refusal::InvalidInput)?;
             let (id, input_order) = origins.get(position).ok_or(Refusal::InvalidInput)?;
-            if !seen.insert(position) {
+            if std::mem::replace(&mut seen[position], true) {
                 return Err(Refusal::InvalidInput);
             }
             let record = fields.get(&1).ok_or(Refusal::InvalidInput)?.clone();
@@ -282,19 +281,8 @@ impl Read<'_, '_> {
         let Value::Vector { origin, components } = &*target.value else {
             return Err(Refusal::InvalidInput);
         };
-        let target_values: Vec<_> = components
-            .iter()
-            .map(|c| f64::from(f32::from_bits(c.bits())))
-            .collect();
-        let source = match origin {
-            VectorOrigin::Numbers => "numbers".to_owned(),
-            VectorOrigin::Model { digest } => digest.iter().map(|b| format!("{b:02x}")).collect(),
-        };
-        let goal = vector::Vector::new(&source, &target_values, &mut self.fuel).map_err(fault)?;
-        let metric = match metric {
-            Metric::Cosine => vector::Metric::Cosine,
-            Metric::Euclidean => vector::Metric::Euclidean,
-        };
+        let goal = numeric::vector(origin, components, &mut self.fuel).map_err(fault)?;
+        let metric = numeric::metric(metric);
         if !goal.searchable(metric) {
             return Ok(Vec::new());
         }

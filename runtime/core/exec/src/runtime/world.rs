@@ -1,12 +1,12 @@
 //! Deterministic inputs and transactional effects of one full-plan run.
 
-use std::{collections::BTreeMap, rc::Rc};
+use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{Clearance, TimedLabel};
 use commonfabric_core_oplib::Fuel;
 
-use super::{Datum, RowKey, RunFault};
+use super::{Datum, RowKey, RowTable, RunFault};
 
 /// A materialized row with a separate existence label and labeled absent slots.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,10 +38,10 @@ pub struct World {
     pub inputs: PlanTable<InputId, (RowKey, FieldId)>,
     pub embeddings: PlanTable<String, EmbeddingBinding>,
     /// Only the authenticated session for this partition can see non-space rows.
-    pub partitions: BTreeMap<RowKey, Vec<u8>>,
+    pub partitions: RowTable<Vec<u8>>,
     pub policies: PlanTable<PolicyId, TimedLabel>,
-    pub rows: BTreeMap<RowKey, Row>,
-    pub tombstones: BTreeMap<RowKey, TimedLabel>,
+    pub rows: RowTable<Row>,
+    pub tombstones: RowTable<TimedLabel>,
     /// Declared existence labels of the relations.
     pub existence: PlanTable<RelationId, TimedLabel>,
     /// Authenticated bounds on row and tombstone existence, including rows that
@@ -49,10 +49,10 @@ pub struct World {
     /// supply a bound here or through its membership write ceiling.
     pub existence_ceilings: PlanTable<RelationId, TimedLabel>,
     /// Stored occurrence order where it differs from row-identifier order.
-    pub row_order: BTreeMap<RowKey, (u64, TimedLabel)>,
+    pub row_order: RowTable<(u64, TimedLabel)>,
     /// Order positions named by authenticated query cursors.
     /// The cursor value's label covers the saved order, including upstream keys.
-    pub cursors: BTreeMap<Bytes, QueryCursor>,
+    pub cursors: PlanTable<Bytes, QueryCursor>,
     /// Authenticated non-caller parameters for queries in this snapshot.
     pub query_parameters: PlanTable<(QueryId, ParameterId), Datum>,
     pub field_labels: PlanTable<(RelationId, FieldId), TimedLabel>,
@@ -300,12 +300,13 @@ impl World {
 
 /// Applies a transaction's row changes to a private working snapshot.
 pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
-    let mut sequences = BTreeMap::new();
+    let mut sequences = PlanTable::<RelationId, Option<_>>::new();
     for entry in changes {
         if let Change::Create(key, _) | Change::MoveAfter(key, _) = &entry.change {
             let (keys, label, moved) = sequences
                 .entry(key.relation)
-                .or_insert_with(|| (world.ordered_keys(key.relation), &entry.label, false));
+                .or_default()
+                .get_or_insert_with(|| (world.ordered_keys(key.relation), &entry.label, false));
             entry.change.reorder(keys);
             *label = &entry.label;
             *moved |= matches!(entry.change, Change::MoveAfter(..));
@@ -331,19 +332,17 @@ pub fn apply_rows(world: &mut World, changes: &[Staged], partition: &[u8]) {
             _ => {}
         }
     }
-    for (keys, label, moved) in sequences.into_values() {
+    for (keys, label, moved) in sequences.into_values().flatten() {
         for (index, key) in keys.into_iter().enumerate() {
             if world.rows.contains_key(&key) {
-                world
-                    .row_order
-                    .entry(key)
-                    .and_modify(|(position, prior)| {
-                        *position = index as u64;
-                        if moved {
-                            *prior = label.clone();
-                        }
-                    })
-                    .or_insert((index as u64, label.clone()));
+                if let Some((position, prior)) = world.row_order.get_mut(&key) {
+                    *position = index as u64;
+                    if moved {
+                        *prior = label.clone();
+                    }
+                } else {
+                    world.row_order.insert(key, (index as u64, label.clone()));
+                }
             }
         }
     }

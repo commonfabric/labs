@@ -45,7 +45,7 @@ impl InstructionCheck<'_, '_, '_> {
                 {
                     self.handler_only()?;
                     require(writable, InvalidReferenceKind)?;
-                    self.store_value(*assigned, ty)?;
+                    self.field_value(*assigned, ty)?;
                     self.exact_result(None)?;
                     self.field_access(value, row, field, true)?;
                     0
@@ -77,7 +77,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.handler_only()?;
                 let reference = self.value(*row)?;
                 let row = self.row_type(reference, true)?;
-                self.store_value(*value, s.row_field(row, *field)?)?;
+                self.field_value(*value, s.row_field(row, *field)?)?;
                 self.exact_result(None)?;
                 self.field_access(reference, row, *field, true)?;
                 0
@@ -265,7 +265,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let row = self.mutable_collection(collection)?;
                 self.typed(*value, row)?;
                 require(
-                    self.collection_effect(row, |id| effects.creates.contains(&id))?,
+                    self.collection_effect(row, |effects, id, _| effects.creates.contains(&id))?,
                     UndeclaredCreation,
                 )?;
                 if let Operation::CollectionInsert { before, .. } = operation {
@@ -289,10 +289,12 @@ impl InstructionCheck<'_, '_, '_> {
                 if let Some(before) = before {
                     self.occurrence(*before, row)?;
                 }
-                require(self.collection_effect(row, |id| {
-                    let def = &s.plan.relations[&id];
-                    matches!(def.source, RelationSource::Occurrences { order, .. } if effects.writes.contains(&FieldUse { relation: id, field: order }))
-                })?, UndeclaredWrite)?;
+                require(
+                    self.collection_effect(row, |effects, relation, field| {
+                        effects.writes.contains(&FieldUse { relation, field })
+                    })?,
+                    UndeclaredWrite,
+                )?;
                 self.exact_result(None)?;
                 0
             }
@@ -304,7 +306,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let row = self.mutable_collection(self.value(*collection)?)?;
                 self.occurrence(*occurrence, row)?;
                 require(
-                    self.collection_effect(row, |id| effects.removes.contains(&id))?,
+                    self.collection_effect(row, |effects, id, _| effects.removes.contains(&id))?,
                     UndeclaredRemoval,
                 )?;
                 self.exact_result(None)?;
@@ -381,7 +383,7 @@ impl InstructionCheck<'_, '_, '_> {
                         .inputs
                         .get(&ExportFieldId(id.0))
                         .ok_or(UnknownInput(id))?;
-                    self.store_value(argument, &field.ty)?;
+                    self.field_value(argument, &field.ty)?;
                 }
                 self.exact_result(Some(value.ty))?;
                 value.provenance.origins
@@ -544,13 +546,17 @@ impl InstructionCheck<'_, '_, '_> {
         Ok(row)
     }
 
-    fn collection_effect(&self, row: TypeId, covers: impl Fn(RelationId) -> bool) -> Check<bool> {
+    fn collection_effect(
+        &self,
+        row: TypeId,
+        covers: fn(&EffectSummary, RelationId, FieldId) -> bool,
+    ) -> Check<bool> {
         let s = self.schema();
         let mut found = false;
         for &id in s.relations_for(row) {
-            if matches!(s.relation(id)?.source, RelationSource::Occurrences { .. }) {
+            if let RelationSource::Occurrences { order, .. } = s.relation(id)?.source {
                 found = true;
-                if !covers(id) {
+                if !covers(&self.body.function.effects, id, order) {
                     return Ok(false);
                 }
             }
@@ -569,16 +575,6 @@ impl InstructionCheck<'_, '_, '_> {
         require_reference_origin(sources)?;
         self.body.mutation_origins.borrow_mut().required[self.body.id.0 as usize] |= sources;
         Ok(())
-    }
-
-    fn store_value(&self, id: ValueId, field: &FieldType) -> Check {
-        let ty = self.value(id)?.ty;
-        require(
-            ty == field.ty
-                || (field.optional
-                    && matches!(self.schema().ty(ty)?, TypeDef::Optional { value } if *value == field.ty)),
-            OperandType,
-        )
     }
 
     fn read_row(&self, row: TypeId) -> Check {
@@ -696,7 +692,7 @@ impl InstructionCheck<'_, '_, '_> {
     fn cardinality(&self, row: TypeId, cardinality: &Cardinality) -> Check {
         match cardinality {
             Cardinality::Many => self.result(&TypeDef::Array { element: row }),
-            Cardinality::OptionalRow => self.result(&TypeDef::Optional { value: row }),
+            Cardinality::OptionalRow => self.optional_result(row),
         }
     }
 
@@ -710,7 +706,7 @@ impl InstructionCheck<'_, '_, '_> {
                         .inputs
                         .get(&ExportFieldId(input.0))
                         .ok_or(UnknownInput(input))?;
-                    self.store_value(value, &field.ty)?;
+                    self.field_value(value, &field.ty)?;
                 }
                 SubPlanTarget::Plan { hash } => {
                     let remote = self.schema().imported(hash)?;
