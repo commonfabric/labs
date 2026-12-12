@@ -9649,8 +9649,8 @@ export class SpaceReplica
   }
 
   /**
-   * Watches on its own a document a release removed after something began to
-   * hold it. If that fails, the document keeps its value and the next pass
+   * Watches on its own a document a release removed while something holds it.
+   * If that fails, the document keeps its value and the next pass
    * tries again (`#owedWatches`), since a reader of it need not load it
    * again. If the space refuses the watch outright, the document is removed
    * as the release removed it, so that its readers meet the refusal rather
