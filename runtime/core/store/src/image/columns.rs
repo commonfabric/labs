@@ -9,10 +9,52 @@ use crate::{
 
 use super::{
     CHUNK_ROWS, Error, FieldKind, ReferenceLabels, Result, Row, RowId, RowLabels, Slot,
-    storage::{Allocation, Directory, Map, MemoryAccounting},
+    storage::{Allocation, Chunk, Directory, Map, MemoryAccounting},
 };
 
 type Chunks<T> = Directory<T>;
+
+// A common leaf representation gives every browser column the same
+// directory traversal and copy-on-write branches. The handle carries only
+// a tag and the original allocation pointer, even for large chunks.
+#[cfg(target_arch = "wasm32")]
+macro_rules! chunks {
+    ($($variant:ident: $chunk:ty),+ $(,)?) => {
+        #[derive(Clone)]
+        pub(super) enum Handle {
+            $($variant(Arc<Allocation<$chunk>>)),+
+        }
+        $(impl Chunk for $chunk {
+            type Handle = Handle;
+            fn wrap(leaf: Arc<Allocation<Self>>) -> Handle { Handle::$variant(leaf) }
+            fn get_leaf(handle: &Handle) -> &Arc<Allocation<Self>> {
+                let Handle::$variant(leaf) = handle else { unreachable!("Typed directory") };
+                leaf
+            }
+            fn edit_leaf(handle: &mut Handle) -> &mut Arc<Allocation<Self>> {
+                let Handle::$variant(leaf) = handle else { unreachable!("Typed directory") };
+                leaf
+            }
+        })+
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+chunks! {
+    Fields: FieldColumns,
+    Fixed: FixedChunk,
+    Variable: VarChunk,
+    Live: Bitmap,
+    Id: [RowId; CHUNK_ROWS],
+    Class: [u32; CHUNK_ROWS],
+    Version: [i64; CHUNK_ROWS],
+    Issuer: SparseChunk<RowId>,
+    Expiry: SparseChunk<i64>,
+    Label: SparseChunk<u32>,
+    Reference: SparseChunk<Reference>,
+    Labels: SparseChunk<ReferenceLabels>,
+    Scalar: u32,
+}
 
 impl Slot {
     fn chunk(self) -> u32 {
@@ -25,7 +67,7 @@ impl Slot {
 }
 
 #[derive(Clone, Copy, Default)]
-struct Bitmap([u64; CHUNK_ROWS / 64]);
+pub(super) struct Bitmap([u64; CHUNK_ROWS / 64]);
 
 impl Bitmap {
     fn get(&self, offset: usize) -> bool {
@@ -43,15 +85,23 @@ impl Bitmap {
 }
 
 #[derive(Clone)]
-struct Dense<T>(Chunks<[T; CHUNK_ROWS]>);
+struct Dense<T>(Chunks<[T; CHUNK_ROWS]>)
+where
+    [T; CHUNK_ROWS]: Chunk;
 
-impl<T> Default for Dense<T> {
+impl<T> Default for Dense<T>
+where
+    [T; CHUNK_ROWS]: Chunk,
+{
     fn default() -> Self {
         Self(Chunks::default())
     }
 }
 
-impl<T: Copy + Default + Eq> Dense<T> {
+impl<T: Copy + Default + Eq> Dense<T>
+where
+    [T; CHUNK_ROWS]: Chunk,
+{
     fn get(&self, slot: Slot) -> T {
         self.0
             .get(slot.chunk())
@@ -72,21 +122,29 @@ impl<T: Copy + Default + Eq> Dense<T> {
 }
 
 #[derive(Clone)]
-struct SparseChunk<T> {
+pub(super) struct SparseChunk<T> {
     present: Bitmap,
     values: [T; CHUNK_ROWS],
 }
 
 #[derive(Clone)]
-pub(super) struct Sparse<T>(Chunks<SparseChunk<T>>);
+pub(super) struct Sparse<T>(Chunks<SparseChunk<T>>)
+where
+    SparseChunk<T>: Chunk;
 
-impl<T> Default for Sparse<T> {
+impl<T> Default for Sparse<T>
+where
+    SparseChunk<T>: Chunk,
+{
     fn default() -> Self {
         Self(Chunks::default())
     }
 }
 
-impl<T: Copy + Default + Eq> Sparse<T> {
+impl<T: Copy + Default + Eq> Sparse<T>
+where
+    SparseChunk<T>: Chunk,
+{
     pub(super) fn get(&self, slot: Slot) -> Option<T> {
         let chunk = self.0.get(slot.chunk())?;
         let offset = slot.offset();
@@ -173,7 +231,7 @@ impl FixedColumn {
     }
 }
 
-struct VarChunk {
+pub(super) struct VarChunk {
     present: Bitmap,
     ends: [usize; CHUNK_ROWS],
     bytes: Vec<u8>,

@@ -118,29 +118,43 @@ impl<T> DerefMut for Allocation<T> {
 
 const FANOUT: usize = 16;
 
-enum DirectoryNode<T> {
-    Branch(Arc<Allocation<[Option<Self>; FANOUT]>>),
-    Leaf(Arc<Allocation<T>>),
+/// The typed allocation at the end of a directory path.
+pub(super) trait Chunk: Sized {
+    type Handle: Clone;
+    fn wrap(leaf: Arc<Allocation<Self>>) -> Self::Handle;
+    fn get_leaf(handle: &Self::Handle) -> &Arc<Allocation<Self>>;
+    fn edit_leaf(handle: &mut Self::Handle) -> &mut Arc<Allocation<Self>>;
 }
 
-impl<T> Clone for DirectoryNode<T> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Branch(branch) => Self::Branch(branch.clone()),
-            Self::Leaf(leaf) => Self::Leaf(leaf.clone()),
-        }
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> Chunk for T {
+    type Handle = Arc<Allocation<T>>;
+    fn wrap(leaf: Self::Handle) -> Self::Handle {
+        leaf
     }
+    fn get_leaf(handle: &Self::Handle) -> &Self::Handle {
+        handle
+    }
+    fn edit_leaf(handle: &mut Self::Handle) -> &mut Self::Handle {
+        handle
+    }
+}
+
+#[derive(Clone)]
+enum DirectoryNode<L> {
+    Branch(Arc<Allocation<[Option<Self>; FANOUT]>>),
+    Leaf(L),
 }
 
 /// Sparse direct indexing with a bounded number of array reads and path copies.
 /// A single chunk needs no branches. Each added level covers four more
 /// bits of the index, up to eight levels for a full-width field ID.
-pub(super) struct Directory<T> {
-    root: Option<DirectoryNode<T>>,
+pub(super) struct Directory<T: Chunk> {
+    root: Option<DirectoryNode<T::Handle>>,
     levels: usize,
 }
 
-impl<T> Default for Directory<T> {
+impl<T: Chunk> Default for Directory<T> {
     fn default() -> Self {
         Self {
             root: None,
@@ -149,7 +163,7 @@ impl<T> Default for Directory<T> {
     }
 }
 
-impl<T> Clone for Directory<T> {
+impl<T: Chunk> Clone for Directory<T> {
     fn clone(&self) -> Self {
         Self {
             root: self.root.clone(),
@@ -162,22 +176,9 @@ fn levels(index: u32) -> usize {
     (u32::BITS - index.leading_zeros()).div_ceil(4) as usize
 }
 
-impl<T> Directory<T> {
+impl<T: Chunk> Directory<T> {
     pub(super) fn get(&self, index: u32) -> Option<&Arc<Allocation<T>>> {
-        if levels(index) > self.levels {
-            return None;
-        }
-        let mut node = self.root.as_ref()?;
-        for level in (0..self.levels).rev() {
-            let DirectoryNode::Branch(branch) = node else {
-                unreachable!("Directory depth matches the root")
-            };
-            node = branch[digit(index, level)].as_ref()?;
-        }
-        let DirectoryNode::Leaf(leaf) = node else {
-            unreachable!("Directory depth matches the root")
-        };
-        Some(leaf)
+        leaf(&self.root, self.levels, index).map(T::get_leaf)
     }
 
     pub(super) fn edit(
@@ -189,51 +190,89 @@ impl<T> Directory<T> {
     where
         T: Clone,
     {
-        let required = levels(index);
-        while self.levels < required {
-            if let Some(previous) = self.root.take() {
-                let mut children = std::array::from_fn(|_| None);
-                children[0] = Some(previous);
-                self.root = Some(DirectoryNode::Branch(accounting.allocate(children, 0)));
-            }
-            self.levels += 1;
-        }
-        let mut node = &mut self.root;
-        for level in (0..self.levels).rev() {
-            let branch = node.get_or_insert_with(|| {
-                DirectoryNode::Branch(accounting.allocate(std::array::from_fn(|_| None), 0))
-            });
-            let DirectoryNode::Branch(branch) = branch else {
-                unreachable!("Directory depth matches the root")
-            };
-            node = &mut Arc::make_mut(branch)[digit(index, level)];
-        }
+        let node = leaf_slot(&mut self.root, &mut self.levels, index, accounting);
         let DirectoryNode::Leaf(leaf) = node.get_or_insert_with(|| {
             let (value, buffers) = create();
-            DirectoryNode::Leaf(accounting.allocate(value, buffers))
+            DirectoryNode::Leaf(T::wrap(accounting.allocate(value, buffers)))
         }) else {
             unreachable!("Directory depth matches the root")
         };
-        Arc::make_mut(leaf)
+        Arc::make_mut(T::edit_leaf(leaf))
     }
 
     pub(super) fn bytes(&self, children: impl Fn(&T) -> usize) -> usize {
-        fn walk<T>(node: &DirectoryNode<T>, children: &impl Fn(&T) -> usize) -> usize {
+        fn walk<T: Chunk>(
+            node: &DirectoryNode<T::Handle>,
+            children: &impl Fn(&T) -> usize,
+        ) -> usize {
             match node {
-                DirectoryNode::Leaf(leaf) => leaf.bytes() + children(leaf),
+                DirectoryNode::Leaf(leaf) => {
+                    let leaf = T::get_leaf(leaf);
+                    leaf.bytes() + children(leaf)
+                }
                 DirectoryNode::Branch(branch) => {
                     branch.bytes()
                         + branch
                             .iter()
                             .flatten()
-                            .map(|child| walk(child, children))
+                            .map(|child| walk::<T>(child, children))
                             .sum::<usize>()
                 }
             }
         }
 
-        self.root.as_ref().map_or(0, |node| walk(node, &children))
+        self.root
+            .as_ref()
+            .map_or(0, |node| walk::<T>(node, &children))
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn leaf<L>(root: &Option<DirectoryNode<L>>, levels_count: usize, index: u32) -> Option<&L> {
+    if levels(index) > levels_count {
+        return None;
+    }
+    let mut node = root.as_ref()?;
+    for level in (0..levels_count).rev() {
+        let DirectoryNode::Branch(branch) = node else {
+            unreachable!("Directory depth matches the root")
+        };
+        node = branch[digit(index, level)].as_ref()?;
+    }
+    let DirectoryNode::Leaf(leaf) = node else {
+        unreachable!("Directory depth matches the root")
+    };
+    Some(leaf)
+}
+
+/// Copies just the path to the requested slot, independently of the column type.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn leaf_slot<'a, L: Clone>(
+    root: &'a mut Option<DirectoryNode<L>>,
+    height: &mut usize,
+    index: u32,
+    accounting: &MemoryAccounting,
+) -> &'a mut Option<DirectoryNode<L>> {
+    let required = levels(index);
+    while *height < required {
+        if let Some(previous) = root.take() {
+            let mut children = std::array::from_fn(|_| None);
+            children[0] = Some(previous);
+            *root = Some(DirectoryNode::Branch(accounting.allocate(children, 0)));
+        }
+        *height += 1;
+    }
+    let mut node = root;
+    for level in (0..*height).rev() {
+        let branch = node.get_or_insert_with(|| {
+            DirectoryNode::Branch(accounting.allocate(std::array::from_fn(|_| None), 0))
+        });
+        let DirectoryNode::Branch(branch) = branch else {
+            unreachable!("Directory depth matches the root")
+        };
+        node = &mut Arc::make_mut(branch)[digit(index, level)];
+    }
+    node
 }
 
 fn digit(index: u32, level: usize) -> usize {

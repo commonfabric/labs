@@ -20,6 +20,82 @@ pub enum Target {
     Field(RowKey, FieldId),
 }
 
+/// Resolves one event record in binding order, preserving capture reads.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(super) fn arguments(
+    gesture: &Gesture,
+    binding: &EventBinding,
+    row: Option<&OutputRow>,
+    evaluator: &Evaluator,
+    labels: &mut LabelDictionary,
+    observed: &mut Observations,
+) -> Result<PlanTable<u32, Datum>, Refusal> {
+    let mut fields = PlanTable::new();
+    let owner = row.and_then(|row| evaluator.world.rows.keys().find(|key| key.id == row.id));
+    for (&field, argument) in &binding.arguments {
+        let value = match argument {
+            EventArgument::Column { field } => captured(
+                &Binding::Column { field: *field },
+                row,
+                evaluator,
+                labels,
+                observed,
+            )?,
+            EventArgument::Constant { value } => evaluator.constant(*value, labels)?,
+            EventArgument::Handle { name } => {
+                let reference = gesture.handles.get(name).ok_or(Refusal::Refused)?;
+                let mounted = row.ok_or(Refusal::Refused)?;
+                let value = Value::Reference(reference.clone());
+                if matches!(reference, Reference::Row(key) if Some(key) == owner) {
+                    Datum::new(value, mounted.record.label.clone())
+                } else {
+                    mounted
+                        .fields()?
+                        .values()
+                        .find(|field| *field.value == value)
+                        .ok_or(Refusal::Refused)?
+                        .clone()
+                }
+            }
+            EventArgument::Payload { name } => {
+                let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
+                let datum = crate::eval::constant_datum(value, &labels.public());
+                // A single-field record carries the scalar from a component event.
+                let plan = evaluator.plan().executable();
+                if let TypeDef::Row { fields } = &plan.types[binding.argument_row_type.0 as usize]
+                    && let Some(input) = fields.get(&field)
+                    && let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
+                    && fields.len() == 1
+                {
+                    Datum::new(
+                        Value::Record(PlanTable::from([(*fields.keys().next().unwrap(), datum)])),
+                        labels.public(),
+                    )
+                } else {
+                    datum
+                }
+            }
+            EventArgument::Compute { function } => {
+                let args = if evaluator.plan().executable().functions[function.0 as usize]
+                    .body
+                    .parameters
+                    .is_empty()
+                {
+                    Vec::new()
+                } else {
+                    vec![row.ok_or(Refusal::Missing)?.record.clone()]
+                };
+                let run = evaluator.function(*function, args, labels, BUDGET)?;
+                crate::cfc::event_admitted(&run, evaluator.session.clearance(), labels)?;
+                observed.extend_reads(run.observations);
+                run.result.map_err(|_| Refusal::Refused)?
+            }
+        };
+        fields.insert(field.0, value);
+    }
+    Ok(fields)
+}
+
 pub(super) fn captured(
     binding: &Binding,
     row: Option<&OutputRow>,
@@ -118,9 +194,15 @@ fn references(value: &Datum, ids: &mut PlanSet<Id>) {
     }
 }
 
+/// Only successful replays contribute writes or provisional identities.
+pub(super) struct Candidate<'a> {
+    pub id: &'a [u8],
+    pub edits: Vec<Staged>,
+    pub allocations: PlanTable<Id, (SiteId, u64)>,
+}
+
 pub(super) fn dependencies(
-    pending: &[Pending],
-    request: &BrowserSubscription,
+    pending: &[Candidate<'_>],
     read: &Observations,
     owner: Option<Id>,
     args: &[Datum],
@@ -147,7 +229,7 @@ pub(super) fn dependencies(
     let mut dependencies = Vec::new();
     let mut causes = PlanTable::new();
     let mut fields = PlanSet::new();
-    for event in pending.iter().rev().filter(|p| same_target(request, p)) {
+    for event in pending.iter().rev() {
         let mut depends = false;
         for (id, (site, ordinal)) in &event.allocations {
             if ids.contains(id) {
@@ -155,7 +237,7 @@ pub(super) fn dependencies(
                 causes.insert(
                     *id,
                     AllocationCause {
-                        event: event.id.clone(),
+                        event: event.id.to_vec(),
                         site: *site,
                         ordinal: *ordinal,
                     },
@@ -177,7 +259,7 @@ pub(super) fn dependencies(
             };
         }
         if depends {
-            dependencies.push(event.id.clone())
+            dependencies.push(event.id.to_vec())
         }
     }
     dependencies.reverse();
@@ -199,9 +281,7 @@ impl Pending {
     /// Replays at the original event time with the current authenticated clearance.
     pub(super) fn replay(
         &self,
-        plan: &crate::VerifiedPlan,
-        identity: &SpaceIdentity,
-        session: &Session,
+        replay: &Replay,
         world: &mut World,
         labels: &mut LabelDictionary,
         failed: &mut PlanSet<Vec<u8>>,
@@ -211,12 +291,12 @@ impl Pending {
             return None;
         }
         let handler = self.handler?;
-        let event_session = session.at_event_time(self.time);
+        let event_session = replay.session.at_event_time(self.time);
         let run = Evaluator::new(
-            plan,
+            replay.plan,
             world,
             &event_session,
-            identity,
+            replay.identity,
             &PlanTable::new(),
             &PlanTable::new(),
         )
@@ -225,7 +305,7 @@ impl Pending {
             failed.insert(self.id.clone());
             return None;
         };
-        apply(world, &run.changes, session.partition());
+        apply(world, &run.changes, replay.session.partition());
         Some(run)
     }
 

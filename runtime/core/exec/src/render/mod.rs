@@ -123,7 +123,7 @@ enum Slot {
 
 impl Scene {
     /// Combines one prediction with its preceding visible snapshot before diffing.
-    pub(crate) fn predict(&mut self, next: &Self, template: TemplateId, holes: &PlanKeys<HoleId>) {
+    pub(crate) fn predict(&mut self, next: Self, template: TemplateId, holes: &PlanKeys<HoleId>) {
         fn visit(
             current: &mut Node,
             next: &Node,
@@ -205,7 +205,7 @@ impl Scene {
         }
         if let (Some(current), Some(new)) = (&mut self.root, &next.root) {
             visit(current, new, template, holes, &next.registrations);
-            self.registrations.extend(next.registrations.clone());
+            self.registrations.extend(next.registrations);
         }
     }
 }

@@ -908,6 +908,51 @@ fn ordered_windows_match_reference_with_ties_and_offset() {
 }
 
 #[test]
+fn a_late_row_error_rolls_back_earlier_subscriptions_and_preserves_pending_events() {
+    let plan = fixture();
+    let mut core = BrowserCore::default();
+    core.first(baseline(&plan)).unwrap();
+    let mut second = baseline(&plan);
+    second.sequence = 2;
+    second.subscription.id = 2;
+    second.subscription.instance = vec![3];
+    core.first(second).unwrap();
+    let instance = hole(&core.tick(1000.).unwrap(), 1);
+    let submission = core.submit(click(instance), 1100.).unwrap();
+    assert_eq!(hole(&submission.render, 2), instance);
+    let event = submission.event.unwrap();
+    assert_eq!(event.subscription, 1);
+
+    let delta = |subscription, row| ConfirmedDelta {
+        subscription,
+        request_id: None,
+        policy: None,
+        window: None,
+        space_position: 2,
+        user_position: None,
+        edits: vec![RowEdit::Put(Box::new(row))],
+    };
+    // The image rejects reference metadata on an integer column at staging.
+    let mut invalid = confirmed(3, 2);
+    invalid
+        .row
+        .reference_labels
+        .insert(KEY.0, Default::default());
+    let mut frame = settled(3, event.id.clone(), Outcome::Refused);
+    frame.deltas = vec![delta(1, confirmed(2, 2)), delta(2, invalid)];
+    assert_eq!(core.frame(frame), Err(Refusal::InvalidInput));
+    assert!(core.tick(1200.).unwrap().changes.is_empty());
+
+    core.frame(settled(3, event.id.clone(), Outcome::Refused))
+        .unwrap();
+    let rollback = core.tick(1300.).unwrap();
+    assert_eq!(hole(&rollback, 1), instance);
+    assert!(rollback.changes.contains(&Change::Refused {
+        event: Some(event.id)
+    }));
+}
+
+#[test]
 fn a_reply_encoding_failure_preserves_pending_and_rendered_state() {
     let plan = fixture();
     let hash = executable_hash(&plan).unwrap();

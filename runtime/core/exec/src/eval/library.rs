@@ -17,6 +17,7 @@ use commonfabric_core_oplib::{
     value::ScalarValue,
 };
 
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(crate) fn run(
     id: LibraryOpId,
     args: &[Datum],

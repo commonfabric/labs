@@ -4,13 +4,13 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_oplib::{collections::MAX_ELEMENTS, text::relative_index};
 
 use super::super::value::{CollectionIndex, LocalCollection, ScalarKey};
-use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::numeric::{as_number, index, number};
 use std::rc::Rc;
 
 impl Machine<'_, '_, '_> {
     fn mutate(&mut self, slot: &Slot, value: Value) -> Step<()> {
-        let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
+        let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
         self.allocate_value(&value)?;
         let datum = Datum::new(value, self.operation_label()?);
         *cell.borrow_mut() = LocalCollection::new(datum);
@@ -25,10 +25,10 @@ impl Machine<'_, '_, '_> {
         let len = match &*datum.value {
             Value::Array(values) | Value::Set(values) => values.len(),
             Value::Map(entries) => entries.len(),
-            _ => return Err(RunFault::InvalidValue.into()),
+            _ => return Err(Failure::invalid_value()),
         };
         if len > MAX_ELEMENTS {
-            return Err(RunFault::ResourceLimit.into());
+            return Err(Failure::limit());
         }
         self.charge(if scan { len as u64 } else { 1 })?;
         Ok((slot, datum))
@@ -36,7 +36,7 @@ impl Machine<'_, '_, '_> {
 
     fn elements(&mut self, len: usize) -> Step<()> {
         if len > MAX_ELEMENTS {
-            return Err(RunFault::ResourceLimit.into());
+            return Err(Failure::limit());
         }
         self.charge(len as u64)
     }
@@ -76,7 +76,7 @@ impl Machine<'_, '_, '_> {
                 for array in arrays {
                     let (_, datum) = self.collection(frame, *array, true)?;
                     let Value::Array(items) = &*datum.value else {
-                        return Err(RunFault::InvalidValue.into());
+                        return Err(Failure::invalid_value());
                     };
                     self.elements(joined.len().saturating_add(items.len()))?;
                     joined.extend_from_slice(items);
@@ -96,7 +96,7 @@ impl Machine<'_, '_, '_> {
                     | ArrayReverse { array }
                     | ArrayFill { array, .. }
                     | ArraySort { array, .. } => *array,
-                    _ => return Err(RunFault::InvalidPlan.into()),
+                    _ => return Err(Failure::invalid_plan()),
                 };
                 let (slot, datum) = self.collection(
                     frame,
@@ -107,7 +107,7 @@ impl Machine<'_, '_, '_> {
                     ),
                 )?;
                 let Value::Array(items) = &*datum.value else {
-                    return Err(RunFault::InvalidValue.into());
+                    return Err(Failure::invalid_value());
                 };
                 match operation {
                     ArrayLen { .. } => self.size(instruction.result, items.len()),
@@ -115,23 +115,16 @@ impl Machine<'_, '_, '_> {
                         index: position,
                         out_of_range,
                         ..
-                    } => {
-                        let position = self.branch_arg(frame, *position)?;
-                        match array_index(index(&position.value)?)
-                            .and_then(|position| items.get(position))
-                        {
-                            Some(item) => {
-                                return self.select(item.clone());
-                            }
-                            None if *out_of_range == OutOfRange::Absent => Value::Undefined,
-                            None => return Err(RunFault::Range.into()),
-                        }
-                    }
+                    } => match self.array_position(frame, *position, items.len())? {
+                        Some(i) => return self.select(items[i].clone()),
+                        None if *out_of_range == OutOfRange::Absent => Value::Undefined,
+                        None => return Err(RunFault::Range.into()),
+                    },
                     ArrayPush { value, .. } => {
                         let value = self.arg(frame, *value)?;
                         let length = items.len() + 1;
                         drop(datum);
-                        let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
+                        let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
                         let mut local = cell.borrow_mut();
                         self.reserve_update(&mut local, length, &value)?;
                         let current = &mut local.datum;
@@ -147,14 +140,13 @@ impl Machine<'_, '_, '_> {
                         value,
                         ..
                     } => {
-                        let position = self.branch_arg(frame, *position)?;
-                        let position = array_index(index(&position.value)?)
-                            .filter(|p| *p < items.len())
+                        let position = self
+                            .array_position(frame, *position, items.len())?
                             .ok_or(RunFault::Range)?;
                         let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
                         items[position] = value.clone();
-                        self.mutate(&slot, Value::Array(items))?;
+                        self.replace_array(&slot, items)?;
                         (*value.value).clone()
                     }
                     ArraySlice { start, end, .. } => {
@@ -170,7 +162,7 @@ impl Machine<'_, '_, '_> {
                         } else {
                             Some(items.remove(0))
                         };
-                        self.mutate(&slot, Value::Array(items))?;
+                        self.replace_array(&slot, items)?;
                         if let Some(removed) = removed {
                             return self.select(removed);
                         } else {
@@ -196,11 +188,13 @@ impl Machine<'_, '_, '_> {
                         updated.extend(insert);
                         updated.extend_from_slice(&items[end..]);
                         let removed = items[start..end].to_vec();
-                        self.mutate(&slot, Value::Array(updated))?;
+                        self.replace_array(&slot, updated)?;
                         return self.array_result(removed);
                     }
                     ArrayReverse { .. } => {
-                        self.mutate(&slot, Value::Array(items.iter().rev().cloned().collect()))?;
+                        let mut reversed = items.clone();
+                        reversed.reverse();
+                        self.replace_array(&slot, reversed)?;
                         return Ok(Some(slot));
                     }
                     ArrayFill {
@@ -210,7 +204,7 @@ impl Machine<'_, '_, '_> {
                         let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
                         items[limits].fill(value);
-                        self.mutate(&slot, Value::Array(items))?;
+                        self.replace_array(&slot, items)?;
                         return Ok(Some(slot));
                     }
                     ArraySort {
@@ -218,14 +212,31 @@ impl Machine<'_, '_, '_> {
                     } => {
                         let captures = self.branch_arguments(frame, captures)?;
                         let items = self.sort(items, *compare, &captures, calls)?;
-                        self.mutate(&slot, Value::Array(items))?;
+                        self.replace_array(&slot, items)?;
                         return Ok(Some(slot));
                     }
-                    _ => return Err(RunFault::InvalidPlan.into()),
+                    _ => return Err(Failure::invalid_plan()),
                 }
             }
         };
-        self.result(value, false).map(Some)
+        self.immutable_result(value)
+    }
+
+    /// Observes the index even when an absent read is allowed.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn array_position(
+        &mut self,
+        frame: &Frame<'_>,
+        id: ValueId,
+        len: usize,
+    ) -> Step<Option<usize>> {
+        let position = self.branch_arg(frame, id)?;
+        Ok(array_index(index(&position.value)?).filter(|&p| p < len))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn replace_array(&mut self, slot: &Slot, items: Vec<Datum>) -> Step<()> {
+        self.mutate(slot, Value::Array(items))
     }
 
     fn array_limits(
@@ -245,6 +256,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// A stable merge sort runs the plan comparator on the same fuel and branch label.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn sort(
         &mut self,
         items: &[Datum],
@@ -315,7 +327,7 @@ impl Machine<'_, '_, '_> {
             }
             MapSize { map } | MapEntries { map } | MapClear { map } => (*map, None),
             SetSize { set } | SetValues { set } | SetClear { set } => (*set, None),
-            _ => return Err(RunFault::InvalidPlan.into()),
+            _ => return Err(Failure::invalid_plan()),
         };
         let (slot, current) = self.collection(
             frame,
@@ -337,14 +349,14 @@ impl Machine<'_, '_, '_> {
                 MapSet { value, .. } => Some(self.arg(frame, *value)?),
                 _ => None,
             };
-            self.put(&slot, probe.ok_or(RunFault::InvalidPlan)?, value)?;
+            self.put(&slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
             return Ok(Some(slot));
         }
         let data = current.value.as_ref();
         let len = match data {
             Value::Set(items) => items.len(),
             Value::Map(items) => items.len(),
-            _ => return Err(RunFault::InvalidValue.into()),
+            _ => return Err(Failure::invalid_value()),
         };
         let index = match &probe {
             Some(key) => self.position(&slot, data, key, len)?,
@@ -386,15 +398,15 @@ impl Machine<'_, '_, '_> {
                         Value::Set(values) => {
                             values.remove(at);
                         }
-                        _ => return Err(RunFault::InvalidPlan.into()),
+                        _ => return Err(Failure::invalid_plan()),
                     }
                     self.mutate(&slot, modified)?;
                 }
                 Value::Bool(index.is_some())
             }
-            _ => return Err(RunFault::InvalidPlan.into()),
+            _ => return Err(Failure::invalid_plan()),
         };
-        self.result(result, false).map(Some)
+        self.immutable_result(result)
     }
 
     fn put(&mut self, slot: &Slot, key: Datum, value: Option<Datum>) -> Step<()> {
@@ -402,14 +414,14 @@ impl Machine<'_, '_, '_> {
         let len = match current.value.as_ref() {
             Value::Map(entries) => entries.len(),
             Value::Set(entries) => entries.len(),
-            _ => return Err(RunFault::InvalidValue.into()),
+            _ => return Err(Failure::invalid_value()),
         };
         let index = self.position(slot, &current.value, &key, len)?;
         if value.is_none() && index.is_some() {
             return Ok(());
         }
         drop(current);
-        let cell = slot.mutable.as_ref().ok_or(RunFault::InvalidValue)?;
+        let cell = slot.mutable.as_ref().ok_or_else(Failure::invalid_value)?;
         {
             let mut local = cell.borrow_mut();
             let size = len + usize::from(index.is_none());
@@ -420,7 +432,7 @@ impl Machine<'_, '_, '_> {
                 ..
             } = &mut *local;
             if !key.fits_child() {
-                return Err(RunFault::ResourceLimit.into());
+                return Err(Failure::limit());
             }
             if let Some(cache) = cache {
                 if index.is_none() {
@@ -442,7 +454,7 @@ impl Machine<'_, '_, '_> {
                     None => entries.push((key, value)),
                 },
                 (Value::Set(entries), None) => entries.push(key),
-                _ => return Err(RunFault::InvalidPlan.into()),
+                _ => return Err(Failure::invalid_plan()),
             }
             if let Some(cache) = cache {
                 cache.apply(datum);
@@ -464,13 +476,13 @@ impl Machine<'_, '_, '_> {
         let datum = &mut local.datum;
         if len > MAX_ELEMENTS || !child.fits_child() {
             self.branch_on()?;
-            return Err(RunFault::ResourceLimit.into());
+            return Err(Failure::limit());
         }
         let shared = Rc::strong_count(&datum.value) > 1;
         let (old, width) = match &*datum.value {
             Value::Array(v) | Value::Set(v) => (v.len(), 64),
             Value::Map(v) => (v.len(), 128),
-            _ => return Err(RunFault::InvalidValue.into()),
+            _ => return Err(Failure::invalid_value()),
         };
         if shared {
             self.charge(old as u64)?;
@@ -496,7 +508,7 @@ impl Machine<'_, '_, '_> {
     fn index_key(&mut self, index: &mut CollectionIndex, key: &Datum, position: usize) -> Step<()> {
         // Covers a B-tree slot at minimum occupancy and variable-length keys.
         self.allocate(192 + key.value.allocation_bytes())?;
-        let key = ScalarKey::new(&key.value).ok_or(RunFault::InvalidValue)?;
+        let key = ScalarKey::new(&key.value).ok_or_else(Failure::invalid_value)?;
         remember_first(index, key, position);
         Ok(())
     }
@@ -527,7 +539,7 @@ impl Machine<'_, '_, '_> {
                     let mut index = Box::<CollectionIndex>::default();
                     for child in data.children() {
                         if !child.fits_child() {
-                            return Err(RunFault::ResourceLimit.into());
+                            return Err(Failure::limit());
                         }
                         index.add(child);
                     }

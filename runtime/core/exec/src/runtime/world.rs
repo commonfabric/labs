@@ -262,43 +262,47 @@ impl Change {
     }
 
     /// Returns the boundary values whose publication depends on admission.
-    pub(super) fn payloads(&mut self) -> Vec<&mut Datum> {
-        match self {
-            Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => vec![value],
+    pub(super) fn payloads(&mut self) -> impl Iterator<Item = &mut Datum> {
+        let values = match self {
+            Self::Set(_, _, value) | Self::Send(_, value) | Self::Enqueue(_, value) => {
+                [Some(value), None, None, None]
+            }
             Self::SendMember(target, _, _, value)
             | Self::SendVerb(target, value)
             | Self::CreateInstance {
                 target,
                 instance: value,
-            } => vec![target, value],
+            } => [Some(target), Some(value), None, None],
             Self::Collection(edit) => match edit {
                 CollectionEdit::Append {
                     collection,
                     value,
                     occurrence,
-                } => vec![collection, value, occurrence],
+                } => [Some(collection), Some(value), Some(occurrence), None],
                 CollectionEdit::Insert {
                     collection,
                     value,
                     before,
                     occurrence,
-                } => vec![collection, value, before, occurrence],
+                } => [
+                    Some(collection),
+                    Some(value),
+                    Some(before),
+                    Some(occurrence),
+                ],
                 CollectionEdit::Move {
                     collection,
                     occurrence,
                     before,
-                } => {
-                    let mut values = vec![collection, occurrence];
-                    values.extend(before.as_mut());
-                    values
-                }
+                } => [Some(collection), Some(occurrence), before.as_mut(), None],
                 CollectionEdit::Remove {
                     collection,
                     occurrence,
-                } => vec![collection, occurrence],
+                } => [Some(collection), Some(occurrence), None, None],
             },
-            Self::MoveAfter(..) | Self::Create(..) | Self::Remove(..) => Vec::new(),
-        }
+            Self::MoveAfter(..) | Self::Create(..) | Self::Remove(..) => [None, None, None, None],
+        };
+        values.into_iter().flatten()
     }
 }
 

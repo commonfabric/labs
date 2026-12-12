@@ -335,12 +335,12 @@ impl Frame<'_> {
                         inputs.extend(bindings.clone());
                     }
                 }
-                for (input, binding) in sub
-                    .bindings
-                    .iter()
-                    .filter(|(input, _)| !bindings.contains_key(input))
-                    .chain(bindings.iter())
-                {
+                for (input, binding) in &sub.bindings {
+                    if !bindings.contains_key(input) {
+                        inputs.insert(*input, self.capture(source, row, binding)?);
+                    }
+                }
+                for (input, binding) in bindings.iter() {
                     inputs.insert(*input, self.capture(source, row, binding)?);
                 }
                 ChildKey::Application {
@@ -441,7 +441,9 @@ impl Frame<'_> {
                 instance: child.instance,
                 parameters: vec![],
                 window: Default::default(),
-                ..request.clone()
+                space: request.space.clone(),
+                session: request.session.clone(),
+                display: request.display.clone(),
             };
             let mut world = std::borrow::Cow::Borrowed(child.world);
             for (id, datum) in &inputs {
@@ -506,6 +508,7 @@ impl Frame<'_> {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn capture(
         &mut self,
         source: Source<'_>,
