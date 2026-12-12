@@ -18,7 +18,7 @@ interface Pending {
   /** Earlier events this event depends on. */
   readonly dependencies: readonly string[];
 
-  /** Number of sends still awaiting a reply, including after retirement. */
+  /** Number of send attempts whose replies still need to settle. */
   outstandingSends: number;
 
   /** Retry state for a mounted view. */
@@ -124,6 +124,22 @@ export class PendingEvents {
     this.#replaying = true;
     for (const { transmission } of this.#events.values()) {
       if (transmission) transmission.sent = false;
+    }
+  }
+
+  /** Expires unanswered sends while retaining replies waiting for settlement. */
+  disconnect(receivedFrames: readonly (readonly EventOutcome[])[]): void {
+    const received = new Map<string, number>();
+    for (const outcomes of receivedFrames) {
+      for (const { clientEventId } of outcomes) {
+        received.set(clientEventId, (received.get(clientEventId) ?? 0) + 1);
+      }
+    }
+    for (const [id, pending] of this.#events) {
+      pending.outstandingSends = received.get(id) ?? 0;
+      if (!pending.transmission && pending.outstandingSends === 0) {
+        this.#events.delete(id);
+      }
     }
   }
 

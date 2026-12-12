@@ -796,17 +796,18 @@ describe("host", () => {
       f.submit({ event: retired, changes: [] }, 2);
       f.host.unmount(2);
       f.transport.receive(frame(4n));
-      const replacement = f.transport.subscriptions().at(-1)!;
       const reply = frame(5n, [committed("retired")]);
       f.transport.receive(reply);
       expect(f.deliveries.map(({ seq }) => seq)).toEqual([1n, 2n]);
 
-      f.transport.receive(first(replacement, 6n));
+      f.transport.setConnected(false);
+      const { pendingEventSpace } = f.host.accessForTestingOnly;
+      expect(pendingEventSpace(retired.clientEventId)).toBe(retired.space);
+      f.transport.setConnected(true);
+      const replacement = f.transport.subscriptions().at(-1)!;
+      f.transport.receive(first(replacement));
       expect(f.deliveries.at(-1)).toEqual(reply);
-      expect(
-        f.host.accessForTestingOnly.pendingEventSpace(retired.clientEventId),
-      )
-        .toBeUndefined();
+      expect(pendingEventSpace(retired.clientEventId)).toBeUndefined();
       expect(f.transport.events()).toEqual([retired]);
     });
 
@@ -879,6 +880,75 @@ describe("host", () => {
       expect(f.transport.events()).toEqual([pending]);
       f.transport.receive(first(retryB!, 2n));
       expect(f.transport.events()).toEqual([pending, pending]);
+    });
+
+    it("replays a deferred commit after reconnect installs replacement baselines", async () => {
+      const reconnectStarted = Promise.withResolvers<void>();
+      let reconnecting = false;
+      const f = fixture(undefined, {
+        onLoadingChange(subId, loading) {
+          if (reconnecting && subId === 2 && loading) {
+            reconnectStarted.resolve();
+          }
+        },
+      });
+      f.show();
+      f.open(2);
+      f.transport.receive(first(f.transport.subscriptions()[1]!, 2n));
+      const pending = event("pending");
+      f.submit({ event: pending, changes: [] });
+      f.transport.receive(frame(4n));
+      const [, , recoverA, recoverB] = f.transport.subscriptions();
+      f.transport.receive(first(recoverA!, 5n));
+
+      const earlier = frame(6n, [], [
+        { subId: 1, positions: { space: 11n }, delta: Uint8Array.of(1) },
+      ]);
+      const commit = frame(7n, [committed("pending")], [
+        { subId: 1, positions: { space: 12n }, delta: Uint8Array.of(2) },
+      ]);
+      const inFlight = Promise.withResolvers<Bytes>();
+      f.onDeliver((message) =>
+        message.kind === "frame" && message.seq === earlier.seq &&
+          message.deltas.length
+          ? inFlight.promise
+          : success()
+      );
+      f.transport.receive(earlier);
+      f.transport.receive(commit);
+      f.transport.receive(first(recoverB!, 8n));
+      expect(f.deliveries.at(-1)).toEqual(earlier);
+      const deliveryCount = f.deliveries.length;
+
+      reconnecting = true;
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      inFlight.resolve(success());
+      await reconnectStarted.promise;
+
+      expect(f.deliveries).toHaveLength(deliveryCount);
+      expect(f.transport.events()).toEqual([pending]);
+      const [replacementA, replacementB] = f.transport.subscriptions().slice(
+        -2,
+      );
+      f.transport.receive(first(replacementA!));
+      expect(f.transport.events()).toEqual([pending]);
+      f.transport.receive(first(replacementB!, 2n));
+      expect(f.transport.events()).toEqual([pending, pending]);
+
+      const replayedCommit = { ...commit, seq: 3n };
+      f.transport.receive(replayedCommit);
+      expect(f.deliveries.slice(deliveryCount)).toEqual([
+        first(replacementA!),
+        first(replacementB!, 2n),
+        replayedCommit,
+      ]);
+      expect(
+        f.host.accessForTestingOnly.pendingEventSpace(pending.clientEventId),
+      )
+        .toBeUndefined();
+      await f.host.close();
+      expect(f.errors).toEqual([]);
     });
   });
 
@@ -1274,6 +1344,31 @@ describe("host", () => {
         2,
         1,
       ]);
+    });
+
+    it("drops an unmounted event after its reconnect replay returns busy", () => {
+      const f = fixture();
+      f.show();
+      const pending = event("pending");
+      f.submit({ event: pending, changes: [] });
+      expect(f.transport.events()).toEqual([pending]);
+
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      f.transport.receive(first(f.transport.subscriptions().at(-1)!));
+      expect(f.transport.events()).toEqual([pending, pending]);
+      f.transport.receive(frame(2n, [{
+        kind: "busy",
+        clientEventId: pending.clientEventId,
+        retryAfterMs: 10,
+      }]));
+
+      const { pendingEventSpace } = f.host.accessForTestingOnly;
+      expect(pendingEventSpace(pending.clientEventId)).toBe(pending.space);
+      f.host.unmount(1);
+      expect(pendingEventSpace(pending.clientEventId)).toBeUndefined();
+      f.scheduler.advance(10);
+      expect(f.transport.events()).toEqual([pending, pending]);
     });
 
     it("cancels an unmounted view's busy retry and keeps the other view's deadline", () => {

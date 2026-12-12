@@ -15,12 +15,13 @@ Each baseline covers earlier deltas for its view. Frames for spaces with
 installed baselines continue to reach the core during recovery. The host checks
 transport sequence numbers before splitting frames, and deferred fragments
 retain their original frame numbers. Paint and event replay resume after all
-recovering subscriptions are resolved. A plan reload pauses event sends and
-retries for the affected space until its replacement baselines arrive.
-Unmounting a subscription cancels its sends and retries. The host tracks
-outstanding sends and retains replies received during recovery, so they can
-settle after recovery and a `plan-changed` outcome can still reload mounted
-views in the same space.
+recovering subscriptions are resolved and deferred frames are drained. If the
+connection drops during the drain, replacement baselines and replay supersede
+the remaining deltas and committed outcomes together. A plan reload pauses event
+sends and retries for the affected space until its replacement baselines arrive.
+Unmounting a subscription cancels its sends and retries. Disconnecting expires
+unanswered sends. Replies retained during recovery can settle after recovery,
+and a `plan-changed` outcome can still reload mounted views in the same space.
 
 Queued deliveries and deferred frames share a limit of 256 messages and a
 default byte budget of two maximum-size CRAB frames. Set

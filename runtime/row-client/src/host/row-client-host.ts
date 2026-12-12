@@ -128,6 +128,8 @@ export class RowClientHost {
   #queue: Job[] = [];
   #queuedDeliveryBytes = 0;
   #deferredDeliveryBytes = 0;
+  #deliveringOutcomes: readonly EventOutcome[] = [];
+  #drainingDeferredFrame = false;
   #running = false;
   #inFlight: Promise<void> | undefined;
   #closing: Promise<void> | undefined;
@@ -282,6 +284,7 @@ export class RowClientHost {
       this.#usedSubIds.clear();
       this.#pending.clear();
       this.#heldPlanHashes = [];
+      this.#deliveringOutcomes = [];
       this.#recoveringSubs.clear();
       this.#recoveryReplies.clear();
       this.#deferredFrames.clear();
@@ -334,10 +337,11 @@ export class RowClientHost {
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
     this.#recoveryEpoch++;
-    const recovering = this.#recoveringSubs.size > 0;
+    const interruptedDrain = !connected && this.#drainingDeferredFrame;
+    const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
     this.#recoveringSubs.clear();
     this.#recoveryReplies.clear();
-    this.#discardQueuedDeliveries();
+    this.#discardQueuedDeliveries(interruptedDrain);
     for (const sub of this.#subscriptions.values()) {
       if (recovering) {
         this.#recoveringSubs.set(sub.view.subId, sub.view.space);
@@ -345,7 +349,13 @@ export class RowClientHost {
       this.#cancelRequest(sub, true);
     }
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
-    if (!connected) return;
+    if (!connected) {
+      this.#pending.disconnect([
+        this.#deliveringOutcomes,
+        ...Array.from(this.#deferredFrames, ({ message }) => message.outcomes),
+      ]);
+      return;
+    }
     this.#enqueue(() => {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
@@ -504,6 +514,7 @@ export class RowClientHost {
     input = encodeMessage(delivery),
   ): void | Promise<void> {
     const { core, codec } = this.#options;
+    if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
     return this.#enter("deliver", () => core.deliver(input), (payload) => {
       this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
       this.#applyDelivery(delivery, epoch);
@@ -523,10 +534,15 @@ export class RowClientHost {
       if (deferred) frame.message = deferred;
       else this.#removeDeferredFrame(frame);
       if (!ready.deltas.length && !ready.outcomes.length) continue;
+      this.#drainingDeferredFrame = true;
       const delivery = this.#deliver(ready, epoch);
       if (delivery instanceof Promise) {
-        return delivery.then(() => this.#resumeAfterBaseline(epoch));
+        return delivery.then(() => {
+          this.#drainingDeferredFrame = false;
+          return this.#resumeAfterBaseline(epoch);
+        });
       }
+      this.#drainingDeferredFrame = false;
       if (this.#closing || epoch !== this.#recoveryEpoch) return;
     }
     this.#flushEvents();
@@ -582,20 +598,26 @@ export class RowClientHost {
     }, true);
   }
 
-  #discardQueuedDeliveries(): void {
-    // Fresh baselines replace held deltas. Keep replies for retired events,
-    // whose sends cannot be replayed, as well as replies for mounted views.
+  /** Discards deliveries from the old epoch and carries replies into recovery. */
+  #discardQueuedDeliveries(discardCommits = false): void {
+    // An interrupted drain replaces the remaining writes and commits together
+    // through fresh baselines and replay.
+    const outcomesOnly = (message: FrameMessage): FrameMessage => ({
+      ...message,
+      deltas: [],
+      outcomes: discardCommits
+        ? message.outcomes.filter(({ kind }) => kind !== "committed")
+        : message.outcomes,
+    });
     for (const frame of this.#deferredFrames) {
-      if (frame.message.outcomes.length) {
-        frame.message = { ...frame.message, deltas: [] };
-      } else {
-        this.#removeDeferredFrame(frame);
-      }
+      const message = outcomesOnly(frame.message);
+      if (message.outcomes.length) frame.message = message;
+      else this.#removeDeferredFrame(frame);
     }
     this.#queue = this.#queue.filter((job) => {
       if (job.recoveryFrame) {
         this.#deferFrame(
-          { ...job.recoveryFrame, deltas: [] },
+          outcomesOnly(job.recoveryFrame),
           job.deliveryBytes,
         );
       }
@@ -636,6 +658,7 @@ export class RowClientHost {
             this.#completeRequest(sub);
           }
         }
+        this.#deliveringOutcomes = [];
         const reloads = this.#pending.settle(
           message.outcomes,
           this.#clock.now(),
