@@ -22,6 +22,7 @@ export {
 } from "./check/mod.ts";
 
 export * from "./plan/mod.ts";
+export type { UnavailableReason as PlanUnavailableReason } from "./plan/schema.ts";
 
 export { evaluatePlain } from "./plain-eval/evaluate.ts";
 export { evaluatePlainSource } from "./plain-eval/source.ts";
