@@ -1290,7 +1290,8 @@ const viewDef = record({
 /** View definition. */
 export type ViewDef = Value<typeof viewDef>;
 
-const policyAtom = record({
+/** Wire codec for policy atoms. */
+export const policyAtom = record({
   kind: u32,
   parameters: list(lazy<AtomParameter>(() => atomParameter)),
   guards: map(u32, lazy<AtomParameter>(() => atomParameter)),
@@ -1307,7 +1308,8 @@ export type IntegrityExpr =
   | { readonly variant: "All"; readonly terms: readonly IntegrityExpr[] }
   | { readonly variant: "Any"; readonly terms: readonly IntegrityExpr[] };
 
-const integrityExpr: Codec<IntegrityExpr> = tagged({
+/** Wire codec for integrity expressions. */
+export const integrityExpr: Codec<IntegrityExpr> = tagged({
   None: [0],
   Atom: [1, { atom: policyAtom }],
   All: [2, { terms: list(lazy<IntegrityExpr>(() => integrityExpr)) }],
@@ -1479,7 +1481,8 @@ const rulePrincipal = tagged({
 /** Rule principal. */
 export type RulePrincipal = Value<typeof rulePrincipal>;
 
-const policyClause = record({
+/** Wire codec for confidentiality clauses. */
+export const policyClause = record({
   alternatives: set(policyAtom),
 });
 

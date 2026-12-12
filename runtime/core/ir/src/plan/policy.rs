@@ -2,13 +2,16 @@
 
 use super::*;
 
-/// Portable IDs for the M1 confidentiality atoms understood by static checking.
+/// Portable IDs for declared policy atoms.
 pub mod atom_kind {
     pub const USER: u32 = 0;
     pub const SERVICE: u32 = 1;
     pub const DISPLAYABLE_TO_USER: u32 = 2;
     pub const EXPIRES: u32 = 3;
     pub const TTL: u32 = 4;
+
+    /// An authorized writer whose `Int` parameter is the locked `VerbId`.
+    pub const HANDLER: u32 = 5;
 }
 
 record! {
