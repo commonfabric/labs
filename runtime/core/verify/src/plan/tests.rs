@@ -3866,3 +3866,73 @@ fn sinks_match_every_template_use_site() {
     plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Hole { hole: id };
     assert!(matches!(verify_plan(&plan), Err(InvalidTemplate)));
 }
+
+#[test]
+fn native_property_holes_require_browser_scalar_types() {
+    let property_field = FieldId(1);
+    let hole_id = HoleId(0);
+    let mut base = query_fixture();
+    let array = TypeId(base.types.len() as u32);
+    base.types.push(TypeDef::Array { element: INT });
+    for (property, ty, valid) in [
+        ("value", TypeDef::String, true),
+        ("checked", TypeDef::Bool, true),
+        ("disabled", TypeDef::Optional { value: BOOL }, true),
+        ("value", TypeDef::Array { element: INT }, false),
+        ("value", TypeDef::Optional { value: array }, false),
+        (
+            "value",
+            TypeDef::Record {
+                fields: [(0, field(INT))].into(),
+            },
+            false,
+        ),
+        ("value", TypeDef::Decimal { scale: 2 }, false),
+    ] {
+        let mut plan = base.clone();
+        let property_ty = TypeId(plan.types.len() as u32);
+        plan.types.push(ty);
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(property_field, field(property_ty));
+        let relation = plan.relations.get_mut(&RELATION).unwrap();
+        let mut definition = relation.fields[&FIELD].clone();
+        definition.ty = field(property_ty);
+        definition.default = None;
+        relation.fields.insert(property_field, definition);
+        let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+        template.holes.insert(
+            hole_id,
+            Hole {
+                ty: property_ty,
+                field: property_field,
+                sink: SinkClass::ComponentProperty {
+                    property: property.into(),
+                },
+            },
+        );
+        template.root = TemplateNode::Element {
+            tag: "input".into(),
+            attributes: [(property.into(), Attribute::Hole { hole: hole_id })].into(),
+            children: vec![],
+            events: BTreeMap::new(),
+        };
+        if valid {
+            verify_plan(&plan).unwrap();
+        } else {
+            assert!(
+                matches!(verify_plan(&plan), Err(InvalidTemplate)),
+                "{property}: {:?}",
+                plan.types[property_ty.0 as usize]
+            );
+        }
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Component {
+            component: "cf-input".into(),
+            properties: [(property.into(), Attribute::Hole { hole: hole_id })].into(),
+            children: vec![],
+            events: BTreeMap::new(),
+        };
+        verify_plan(&plan).unwrap();
+    }
+}

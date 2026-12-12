@@ -432,6 +432,10 @@ impl<'a> Frame<'a> {
             0
         };
         let mut rows = Vec::new();
+        let template = view.template.map(|id| {
+            let template = &evaluator.plan().templates[&id];
+            (template, render::hole_targets(&template.root))
+        });
         for row in output
             .rows
             .iter()
@@ -451,14 +455,13 @@ impl<'a> Frame<'a> {
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
                     let mut allowed = true;
-                    if let Some(template) = view.template {
-                        for hole in evaluator.plan().templates[&template]
-                            .holes
-                            .values()
-                            .filter(|hole| hole.field.0 == id)
+                    if let Some((template, targets)) = &template {
+                        for (hole_id, hole) in
+                            template.holes.iter().filter(|(_, hole)| hole.field.0 == id)
                         {
                             allowed &= cfc::sink_allowed(
                                 &hole.sink,
+                                targets.get(hole_id).copied().unwrap_or_default(),
                                 value,
                                 evaluator.world,
                                 display,
@@ -603,9 +606,10 @@ fn evaluate(
                 view,
             )
         },
-        &mut |hole, datum| {
+        &mut |hole, native, datum| {
             if cfc::sink_allowed(
                 &hole.sink,
+                native,
                 datum,
                 evaluator.world,
                 &request.display,

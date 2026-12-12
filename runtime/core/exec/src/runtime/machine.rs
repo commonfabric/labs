@@ -596,6 +596,7 @@ impl<'p> Machine<'p, '_, '_> {
         depth: usize,
     ) -> Step<Datum> {
         self.branch_on()?;
+        let branch = self.branch.clone().unwrap_or_else(|| self.labels.public());
         let mut world = self.environment.world.clone();
         super::apply_rows(
             &mut world,
@@ -611,7 +612,14 @@ impl<'p> Machine<'p, '_, '_> {
             observations: Some(Default::default()),
             ..Default::default()
         };
-        let result = evaluator.query(id, &args, self.labels, self.fuel.remaining(), &mut counters);
+        let result = evaluator.query_with_branch(
+            id,
+            &args,
+            branch,
+            self.labels,
+            self.fuel.remaining(),
+            &mut counters,
+        );
         self.charge(counters.fuel_used)?;
         if let Some(trace) = counters.observations {
             self.overlay.reads.scans.extend(trace.scans);

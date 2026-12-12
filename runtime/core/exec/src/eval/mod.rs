@@ -126,7 +126,20 @@ impl<'a> Evaluator<'a> {
         budget: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        query::recompute(self, query, arguments, labels, budget, counters)
+        self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
+    }
+
+    /// Starts recomputation in the calling function's control context.
+    pub(crate) fn query_with_branch(
+        &self,
+        query: QueryId,
+        arguments: &[Datum],
+        branch: TimedLabel,
+        labels: &mut LabelDictionary,
+        budget: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<QueryOutput, Refusal> {
+        query::recompute(self, query, arguments, branch, labels, budget, counters)
     }
 
     pub(crate) fn view_label(
@@ -407,10 +420,14 @@ impl<'a> Evaluator<'a> {
 
     /// Reads and labels a verified data constant.
     pub fn constant(&self, id: ConstantId, labels: &LabelDictionary) -> Result<Datum, Refusal> {
+        self.constant_with_label(id, &labels.public())
+    }
+
+    fn constant_with_label(&self, id: ConstantId, label: &TimedLabel) -> Result<Datum, Refusal> {
         let Some(Constant::Value { value, .. }) = self.plan().constants.get(id.0 as usize) else {
             return Err(Refusal::InvalidInput);
         };
-        Ok(constant_datum(value, &labels.public()))
+        Ok(constant_datum(value, label))
     }
 }
 

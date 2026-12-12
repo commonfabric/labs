@@ -204,7 +204,7 @@ impl Scene {
 }
 
 type ReadView<'a> = dyn FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal> + 'a;
-type ShowHole<'a> = dyn FnMut(&Hole, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
+type ShowHole<'a> = dyn FnMut(&Hole, bool, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
 
 pub(crate) fn scene(
     plan: &ExecutablePlan,
@@ -273,19 +273,19 @@ impl Builder<'_, '_, '_> {
             regions: Vec::new(),
             lists: Vec::new(),
         };
+        let targets = hole_targets(&definition.root);
         if let Some(row) = row {
             for (id, hole) in &definition.holes {
+                let native = targets.get(id).copied().unwrap_or_default();
                 if let Ok(value) = row.field(hole.field)
-                    && let Some(value) = (self.show_hole)(hole, value)?
+                    && let Some(value) = (self.show_hole)(hole, native, value)?
                 {
                     node.holes.insert(*id, value);
                 }
             }
         }
         self.visit(&definition.root, &mut node, depth)?;
-        let mut targets = BTreeSet::new();
-        target_holes(&definition.root, &mut targets);
-        node.holes.retain(|id, _| targets.contains(id));
+        node.holes.retain(|id, _| targets.contains_key(id));
         Ok(node)
     }
 
@@ -347,7 +347,14 @@ fn selector_arm(value: &Datum) -> Option<u32> {
     }
 }
 
-fn target_holes(node: &TemplateNode, targets: &mut BTreeSet<HoleId>) {
+/// Returns the rendered holes and whether any of their targets is native.
+pub(crate) fn hole_targets(node: &TemplateNode) -> BTreeMap<HoleId, bool> {
+    let mut targets = BTreeMap::new();
+    target_holes(node, &mut targets);
+    targets
+}
+
+fn target_holes(node: &TemplateNode, targets: &mut BTreeMap<HoleId, bool>) {
     let (attributes, children) = match node {
         TemplateNode::Element {
             attributes,
@@ -361,16 +368,18 @@ fn target_holes(node: &TemplateNode, targets: &mut BTreeSet<HoleId>) {
         } => (Some(properties), children),
         TemplateNode::Fragment { children } => (None, children),
         TemplateNode::Hole { hole } => {
-            targets.insert(*hole);
+            targets.entry(*hole).or_insert(false);
             return;
         }
         _ => return,
     };
     if let Some(attributes) = attributes {
-        targets.extend(attributes.values().filter_map(|attribute| match attribute {
-            Attribute::Hole { hole } => Some(*hole),
-            Attribute::Constant { .. } => None,
-        }));
+        let native = node.uses_native_properties();
+        for attribute in attributes.values() {
+            if let Attribute::Hole { hole } = attribute {
+                *targets.entry(*hole).or_default() |= native;
+            }
+        }
     }
     for child in children {
         target_holes(child, targets);

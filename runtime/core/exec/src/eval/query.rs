@@ -68,6 +68,7 @@ pub(super) fn recompute(
     evaluator: &Evaluator<'_>,
     query: QueryId,
     arguments: &[Datum],
+    branch: TimedLabel,
     labels: &mut LabelDictionary,
     budget: u64,
     counts: &mut EvalCounters,
@@ -75,7 +76,7 @@ pub(super) fn recompute(
     counts.query_evaluations += 1;
     let mut read = Read {
         evaluator,
-        observation: labels.public(),
+        observation: branch,
         labels,
         counts,
         fuel: Fuel::new(budget),
@@ -740,7 +741,7 @@ impl Read<'_, '_> {
         }
         Ok(OutputRow {
             id: key.id,
-            record: Datum::new(Value::Record(fields), row.existence.clone()),
+            record: Datum::new(Value::Record(fields), self.observation.clone()),
             order: Rc::new(QueryOrder::Scan {
                 occurrence: occurrence.map(|x| x.0),
                 id: key.id,
@@ -799,7 +800,9 @@ impl Read<'_, '_> {
             QueryArgument::GuardedParameter { id, path, .. } => {
                 self.guarded_parameter(*id, path, params)
             }
-            QueryArgument::Constant { id } => self.evaluator.constant(*id, self.labels),
+            QueryArgument::Constant { id } => {
+                self.evaluator.constant_with_label(*id, &self.observation)
+            }
             QueryArgument::Compute { function } => self.function(*function, Vec::new()),
             QueryArgument::ComputeWithParameter { id, function } => {
                 let value = self.parameter(*id, params)?;

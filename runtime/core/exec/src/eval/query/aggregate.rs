@@ -111,9 +111,7 @@ impl Read<'_, '_> {
             AggregateKind::Collect => Value::Array(values),
             _ if values.is_empty() => {
                 if let Some(id) = aggregate.empty {
-                    let mut datum = self.evaluator.constant(id, self.labels)?;
-                    datum.label = self.observation.clone();
-                    return Ok(datum);
+                    return self.evaluator.constant_with_label(id, &self.observation);
                 }
                 Value::Undefined
             }

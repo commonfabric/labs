@@ -3,9 +3,10 @@ use crate::{Datum, Refusal, Value, World};
 use commonfabric_core_ir::plan::SinkClass;
 use commonfabric_core_kernel::{Clearance, LabelDictionary};
 
-/// Checks the display principal, the destination ceiling, and the sink grammar.
+/// Checks the display principal, destination ceiling, and grammar at a hole's targets.
 pub fn sink_allowed(
     sink: &SinkClass,
+    native: bool,
     datum: &Datum,
     world: &World,
     display: &Clearance,
@@ -43,7 +44,8 @@ pub fn sink_allowed(
         SinkClass::Url if string.as_deref().is_some_and(safe_url) => labels.public(),
         SinkClass::Style if string.as_deref().is_some_and(safe_style) => labels.public(),
         SinkClass::ComponentProperty { property }
-            if commonfabric_core_verify::safe_property(property) =>
+            if commonfabric_core_verify::safe_property(property)
+                && (!native || native_property_value(&datum.value)) =>
         {
             labels.public()
         }
@@ -68,6 +70,27 @@ pub fn sink_allowed(
         Ok(true)
     }
     fits(datum, &ceiling, labels)
+}
+
+/// Matches the scalars produced by the browser codec for a native property.
+fn native_property_value(mut value: &Value) -> bool {
+    while let Value::Some(payload) = value {
+        value = &payload.value;
+    }
+    matches!(
+        value,
+        Value::Undefined
+            | Value::Null
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Number(_)
+            | Value::Text(_)
+            | Value::Principal(_)
+            | Value::Time(_)
+            | Value::Date(_)
+            | Value::Enum(_)
+            | Value::Reason(_)
+    )
 }
 
 fn safe_url(text: &str) -> bool {

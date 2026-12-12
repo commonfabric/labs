@@ -2125,9 +2125,150 @@ fn sink_checks_require_the_destination_and_the_grammar() {
             },
         );
         assert_eq!(
-            sink_allowed(&sink, &value, &world, viewer.clearance(), &mut labels).unwrap(),
+            sink_allowed(&sink, true, &value, &world, viewer.clearance(), &mut labels).unwrap(),
             expected
         );
+    }
+}
+
+#[test]
+fn native_property_sinks_accept_only_browser_scalars() {
+    use commonfabric_core_exec::cfc::sink_allowed;
+
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let public = labels.public();
+    let scalar = Datum::new(Value::Int(7), public.clone());
+    let array = Datum::new(Value::Array(vec![scalar.clone()]), public.clone());
+    for (property, value, expected) in [
+        ("value", Value::Text("abc".into()), true),
+        ("checked", Value::Bool(true), true),
+        ("value", Value::Undefined, true),
+        ("value", Value::Null, true),
+        ("value", Value::Some(scalar.clone()), true),
+        ("value", (*array.value).clone(), false),
+        ("value", Value::Some(array), false),
+        ("value", Value::Record([(0, scalar.clone())].into()), false),
+        (
+            "value",
+            Value::Object(vec![("x".into(), scalar.clone())]),
+            false,
+        ),
+        (
+            "value",
+            Value::Map(vec![(scalar.clone(), scalar.clone())]),
+            false,
+        ),
+        ("value", Value::Set(vec![scalar]), false),
+        (
+            "value",
+            Value::Decimal {
+                coefficient: 1,
+                scale: 2,
+            },
+            false,
+        ),
+    ] {
+        let sink = SinkClass::ComponentProperty {
+            property: property.into(),
+        };
+        let datum = Datum::new(value, public.clone());
+        assert_eq!(
+            sink_allowed(&sink, true, &datum, &world, viewer.clearance(), &mut labels).unwrap(),
+            expected,
+            "{property}: {:?}",
+            datum.value
+        );
+        assert!(
+            sink_allowed(
+                &sink,
+                false,
+                &datum,
+                &world,
+                viewer.clearance(),
+                &mut labels
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[test]
+fn native_property_values_are_checked_in_rows_and_render_commands() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    template.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::ComponentProperty {
+        property: "value".into(),
+    };
+    let attributes = BTreeMap::from([("value".into(), Attribute::Hole { hole: HoleId(0) })]);
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::Element {
+                tag: "input".into(),
+                attributes: attributes.clone(),
+                children: vec![],
+                events: BTreeMap::new(),
+            },
+            TemplateNode::Component {
+                component: "cf-input".into(),
+                properties: attributes,
+                children: vec![],
+                events: BTreeMap::new(),
+            },
+        ],
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[47; 32]);
+    for (stored, expected) in [
+        (Value::Int(7), Some(Value::Int(7))),
+        (Value::Array(vec![]), None),
+    ] {
+        let mut world = world(&labels);
+        insert_ordered(&mut world, REL, &identity, &labels, 0, [(KEY, stored)]);
+        let delivery = SubscriptionManager::default()
+            .subscribe(
+                0,
+                request(&verified, viewer.clone()),
+                &Evaluator::new(
+                    &verified,
+                    &world,
+                    &viewer,
+                    &identity,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                ),
+                &mut labels,
+                &mut EvalCounters::default(),
+                65_536,
+            )
+            .unwrap();
+        let [Delta::Insert { record, .. }] = delivery.deltas.as_slice() else {
+            panic!("expected an inserted row");
+        };
+        let Value::Record(fields) = &*record.value else {
+            panic!("expected row fields");
+        };
+        assert_eq!(
+            fields.get(&KEY.0).map(|datum| &*datum.value),
+            expected.as_ref()
+        );
+        let rendered = delivery
+            .render
+            .changes
+            .iter()
+            .find_map(|change| match change {
+                Change::SetHole {
+                    hole: HoleId(0),
+                    value,
+                    ..
+                } => Some(&*value.value),
+                _ => None,
+            });
+        assert_eq!(rendered, expected.as_ref());
     }
 }
 
@@ -3198,6 +3339,176 @@ fn insert_ordered(
         },
     );
     key
+}
+
+#[test]
+fn query_under_a_private_branch_matches_reference_nested_labels() {
+    let mut plan = fixture();
+    let query = QueryId(1);
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let rows = plan_type(&mut plan, TypeDef::Array { element: ROW });
+    let group = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(INT)), (COUNT, field(rows))].into(),
+        },
+    );
+    let groups = plan_type(&mut plan, TypeDef::Array { element: group });
+    let output = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(INT)), (COUNT.0, field(groups))].into(),
+        },
+    );
+    let outputs = plan_type(&mut plan, TypeDef::Array { element: output });
+    let mut apply = PureBody::new(vec![groups, INT]);
+    let record = apply.add(
+        output,
+        Operation::RecordNew {
+            fields: vec![
+                RecordEntry {
+                    field: KEY.0,
+                    value: ValueId(1),
+                },
+                RecordEntry {
+                    field: COUNT.0,
+                    value: ValueId(0),
+                },
+            ],
+        },
+    );
+    let result = apply.add(
+        outputs,
+        Operation::ArrayNew {
+            elements: vec![record],
+        },
+    );
+    let apply = apply.finish(&mut plan, outputs, result);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: REL },
+                },
+                QueryNode {
+                    row_type: group,
+                    operator: Operator::Group {
+                        from: edge(0, ROW),
+                        key: FunctionId(0),
+                        aggregates: [(
+                            COUNT,
+                            Aggregate {
+                                kind: AggregateKind::Collect,
+                                value: None,
+                                predicate: None,
+                                empty: None,
+                            },
+                        )]
+                        .into(),
+                        site: SiteId([35; 32]),
+                    },
+                },
+                QueryNode {
+                    row_type: output,
+                    operator: Operator::ApplyWithArguments {
+                        sources: vec![edge(1, group)],
+                        arguments: vec![QueryArgument::Constant { id: ConstantId(0) }],
+                        function: apply,
+                        site: SiteId([36; 32]),
+                    },
+                },
+            ],
+            output: edge(2, output),
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    let arm = |operation| {
+        Box::new(Arm {
+            arguments: vec![],
+            body: Block {
+                parameters: vec![],
+                result: Some(outputs),
+                instructions: vec![instruction(Some(outputs), operation)],
+                exit: Exit::Yield {
+                    value: Some(ValueId(0)),
+                },
+            },
+        })
+    };
+    let mut body = PureBody::new(vec![boolean]);
+    let value = body.add(
+        outputs,
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(Operation::Query {
+                query,
+                arguments: vec![],
+                cardinality: Cardinality::Many,
+            }),
+            no: arm(Operation::ArrayNew { elements: vec![] }),
+        },
+    );
+    let reader = body.finish(&mut plan, outputs, value);
+    plan.functions[reader.0 as usize].effects.reads = ReadSummary {
+        queries: [query].into(),
+        relations: [REL].into(),
+        ..Default::default()
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[46; 32]);
+    let mut world = world(&labels);
+    insert_ordered(
+        &mut world,
+        REL,
+        &identity,
+        &labels,
+        0,
+        [(KEY, Value::Int(7))],
+    );
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let args = [Datum::new(Value::Bool(true), private.clone())];
+    let expected = oracle_run(&evaluator, reader, &args, &mut labels)
+        .result
+        .unwrap();
+    let actual = evaluator
+        .function(reader, args.to_vec(), &mut labels, 1_000_000)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(oracle_value(&actual), expected);
+    let Value::Array(output) = &*actual.value else {
+        panic!("expected query output rows");
+    };
+    let Value::Record(fields) = &*output[0].value else {
+        panic!("expected apply result fields");
+    };
+    assert_eq!(fields[&KEY.0].label, private);
+    let Value::Array(groups) = &*fields[&COUNT.0].value else {
+        panic!("expected group rows");
+    };
+    let Value::Record(group) = &*groups[0].value else {
+        panic!("expected group fields");
+    };
+    let collected = &group[&COUNT.0];
+    assert_eq!(collected.label, private);
+    let Value::Array(members) = &*collected.value else {
+        panic!("expected collected rows");
+    };
+    assert_eq!(members[0].label, private);
 }
 
 #[test]

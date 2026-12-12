@@ -331,11 +331,12 @@ impl Schema<'_> {
                 events,
                 ..
             } => {
-                let (tag, native) = match node {
-                    TemplateNode::Element { tag, .. } => (tag, true),
-                    TemplateNode::Component { component, .. } => (component, false),
+                let tag = match node {
+                    TemplateNode::Element { tag, .. } => tag,
+                    TemplateNode::Component { component, .. } => component,
                     _ => unreachable!(),
                 };
+                let native = node.uses_native_properties();
                 for (name, attribute) in attributes {
                     match attribute {
                         Attribute::Constant { value } => {
@@ -347,6 +348,9 @@ impl Schema<'_> {
                                 attribute_sink(tag, name, &hole.sink, native),
                                 InvalidTemplate,
                             )?;
+                            if native && matches!(hole.sink, SinkClass::ComponentProperty { .. }) {
+                                require(self.native_property_type(hole.ty)?, InvalidTemplate)?;
+                            }
                         }
                     }
                 }
@@ -437,6 +441,30 @@ impl Schema<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Checks whether every value of the hole type decodes to a browser scalar.
+    fn native_property_type(&self, mut id: TypeId) -> Check<bool> {
+        loop {
+            match self.ty(id)? {
+                TypeDef::Optional { value } | TypeDef::Available { value } => id = *value,
+                ty => {
+                    return Ok(matches!(
+                        ty,
+                        TypeDef::Unit
+                            | TypeDef::Bool
+                            | TypeDef::Int
+                            | TypeDef::Number
+                            | TypeDef::String
+                            | TypeDef::Principal
+                            | TypeDef::Time
+                            | TypeDef::Date
+                            | TypeDef::Enum { .. }
+                            | TypeDef::UnavailableReason
+                    ));
+                }
+            }
+        }
     }
 
     fn event_binding(&self, template: &TemplateDef, event: &EventBinding, row: TypeId) -> Check {

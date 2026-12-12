@@ -29,6 +29,17 @@ tagged! {
     }
 }
 
+impl TemplateNode {
+    /// Reports whether the browser uses native property rules for this node.
+    pub fn uses_native_properties(&self) -> bool {
+        match self {
+            Self::Element { .. } => true,
+            Self::Component { component, .. } => !component.index_key().contains(&b'-'),
+            _ => false,
+        }
+    }
+}
+
 tagged! {
     Attribute {
         0 => Constant { value: ConstantId },
