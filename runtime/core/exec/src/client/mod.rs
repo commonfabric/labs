@@ -19,6 +19,7 @@ use crate::{
 
 mod image;
 mod prediction;
+pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Target};
 pub mod release;
@@ -173,6 +174,7 @@ struct SessionOverlay {
 }
 
 struct Snapshot {
+    views: views::Image,
     policy: BrowserPolicy,
     request_id: u32,
     request: BrowserSubscription,
@@ -263,8 +265,18 @@ impl BrowserCore {
         support: Vec<ConfirmedRow>,
         classes: Vec<(u32, commonfabric_core_kernel::Label)>,
     ) -> Result<(), Refusal> {
+        self.first_with_views(first, support, classes, Default::default())
+    }
+
+    pub fn first_with_views(
+        &mut self,
+        first: First,
+        support: Vec<ConfirmedRow>,
+        classes: Vec<(u32, commonfabric_core_kernel::Label)>,
+        changes: views::Changes,
+    ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
-        self.with_labels(classes, |core| core.baseline(first, support))
+        self.with_labels(classes, |core| core.baseline(first, support, changes))
     }
 
     /// Applies a frame and its label dictionary entries as one delivery.
@@ -273,8 +285,17 @@ impl BrowserCore {
         frame: Frame,
         classes: Vec<(u32, commonfabric_core_kernel::Label)>,
     ) -> Result<(), Refusal> {
+        self.frame_with_views(frame, classes, Default::default())
+    }
+
+    pub fn frame_with_views(
+        &mut self,
+        frame: Frame,
+        classes: Vec<(u32, commonfabric_core_kernel::Label)>,
+        views: views::Frames,
+    ) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
-        self.with_labels(classes, |core| core.frame(frame))
+        self.with_labels(classes, |core| core.advance_frame(frame, views))
     }
 
     fn with_labels(
@@ -295,10 +316,15 @@ impl BrowserCore {
 
     /// Installs a verified baseline and stages the corresponding view changes.
     pub fn first(&mut self, first: First) -> Result<(), Refusal> {
-        self.baseline(first, vec![])
+        self.baseline(first, vec![], Default::default())
     }
 
-    fn baseline(&mut self, mut first: First, support: Vec<ConfirmedRow>) -> Result<(), Refusal> {
+    fn baseline(
+        &mut self,
+        mut first: First,
+        support: Vec<ConfirmedRow>,
+        changes: views::Changes,
+    ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
         if self.session.as_ref().is_some_and(|current| {
             current.principal != first.session.principal
@@ -361,7 +387,11 @@ impl BrowserCore {
         {
             return Err(Refusal::InvalidInput);
         }
+        let mut views = views::Image::new();
+        views::apply(&mut views, &changes)?;
+        views::restore(plan.executable(), &views, &mut self.labels)?;
         let snapshot = Snapshot {
+            views,
             policy: first.policy,
             request_id: first.request_id,
             request,
@@ -391,7 +421,12 @@ impl BrowserCore {
 
     /// Applies a frame atomically and replays remaining pending events.
     pub fn frame(&mut self, frame: Frame) -> Result<(), Refusal> {
+        self.advance_frame(frame, Default::default())
+    }
+
+    fn advance_frame(&mut self, frame: Frame, mut changes: views::Frames) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
+        let mut projected = BTreeMap::new();
         let mut plans = self.plans.clone();
         install_plans(&mut plans, frame.plans)?;
         let mut replacement = BTreeMap::new();
@@ -407,6 +442,12 @@ impl BrowserCore {
                 return Err(Refusal::InvalidInput);
             }
             let plan = plans[&snapshot.request.plan].verified();
+            if let Some(edits) = changes.remove(&delta.subscription) {
+                let mut next = snapshot.views.clone();
+                views::apply(&mut next, &edits)?;
+                views::restore(plan.executable(), &next, &mut self.labels)?;
+                projected.insert(delta.subscription, next);
+            }
             let rows = snapshot.confirmed.rows(delta.edits.clone());
             if rows.len() > MAX_ROWS {
                 return Err(Refusal::Limit);
@@ -441,6 +482,9 @@ impl BrowserCore {
                 &self.classes,
             )?;
             replacement.insert(delta.subscription, (delta, support, deadlines));
+        }
+        if !changes.is_empty() {
+            return Err(Refusal::InvalidInput);
         }
         let mut rejected = BTreeSet::new();
         let mut completed = BTreeSet::new();
@@ -591,6 +635,9 @@ impl BrowserCore {
         {
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
+            if let Some(next) = projected.remove(&id) {
+                snapshot.views = next;
+            }
             snapshot.support = support;
             snapshot.deadlines = deadlines;
             if let Some(policy) = policy {
@@ -915,13 +962,57 @@ impl BrowserCore {
             {
                 return Err(Refusal::Refused);
             }
+            let inputs = views::session_fields(
+                verified.executable(),
+                &policy,
+                self.snapshots
+                    .values()
+                    .filter(|s| {
+                        s.request.plan == plan
+                            && s.request.space == request.space
+                            && s.request.instance == request.instance
+                    })
+                    .filter(|s| !s.views.is_empty())
+                    .flat_map(|s| {
+                        views::controllers(
+                            verified.executable(),
+                            s.request.view,
+                            s.views.keys().map(|key| key.0),
+                        )
+                    }),
+            );
+            let mut values = BTreeMap::new();
+            for entry in &edits {
+                if let RowChange::Set(key, field, value) = &entry.change
+                    && inputs.contains(&FieldUse {
+                        relation: key.relation,
+                        field: *field,
+                    })
+                {
+                    values.insert((key.clone(), *field), value.clone());
+                }
+            }
+            let refresh = (!values.is_empty()).then(|| Event {
+                subscription: id,
+                id: event_id,
+                space: request.space.clone(),
+                instance: request.instance.clone(),
+                verb: views::REFRESH,
+                target: None,
+                created_at: now_ms,
+                owning_row: None,
+                arguments: Default::default(),
+                dependencies: vec![],
+                causes: Default::default(),
+                session_values: values,
+            });
             self.session_local.push(SessionOverlay {
                 space: request.space,
                 instance: request.instance,
                 plan,
                 edits,
             });
-            None
+            refresh
         } else {
             let routed = if matches!(binding.target, EventBindingTarget::Handler { .. }) {
                 if verb.is_none() {
@@ -1265,6 +1356,20 @@ impl BrowserCore {
                 continue;
             }
             let mut world = self.world(&request, &policy)?;
+            let views = &self.snapshots[&request.id].views;
+            let mut delivered = views::restore(verified.executable(), views, &mut self.labels)?;
+            views::overlay(
+                &Evaluator::new(
+                    &verified, &world, &session, &identity, &bindings, &authority,
+                ),
+                &policy,
+                &mut delivered,
+                &mut self.labels,
+            )?;
+            let mut sub = sub;
+            if views.contains_key(&(request.view, 0)) {
+                sub.window = ViewWindow::default();
+            }
             let support = &self.snapshots[&request.id].support;
             let compose = |world: &World,
                            labels: &mut LabelDictionary,
@@ -1277,8 +1382,9 @@ impl BrowserCore {
                     visible.rows.retain(|key, _| !support.contains(&key.id));
                     &visible
                 };
-                let evaluator =
+                let mut evaluator =
                     Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+                evaluator.delivered = Some(&delivered);
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             let mut scene = compose(&world, &mut self.labels, &mut self.counters);

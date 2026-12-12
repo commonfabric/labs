@@ -1,0 +1,263 @@
+//! Evaluates mounted windows against the sequencer's published image.
+
+use super::*;
+use commonfabric_core_exec::{
+    Refusal,
+    demand::{Cached, Consumer, Key},
+    eval::{
+        EvalCounters, indexed,
+        invalidation::{Interest, Positions},
+    },
+};
+
+pub(super) struct Read<'a> {
+    pub sites: &'a text::Sites,
+    pub root: &'a image::Root,
+    pub actor: ActingSession,
+    pub session: &'a BrowserSession,
+    pub labels: &'a LabelStore,
+    pub policy: &'a BrowserPolicy,
+    pub identity: &'a SpaceIdentity,
+    pub revisions: &'a BTreeMap<RelationKey, u64>,
+    pub store: &'a Store,
+}
+
+impl Read<'_> {
+    fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
+        let pos = self.root.positions();
+        let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
+        let inputs = plan.views[&view]
+            .inputs
+            .iter()
+            .map(|input| {
+                let version = match input {
+                    ViewInput::Relation { relation }
+                    | ViewInput::BindingRelation { relation, .. } => revision(*relation),
+                    ViewInput::Binding { input } => {
+                        self.policy.inputs.get(input).map_or(pos.batch, |field| {
+                            demand
+                                .controls
+                                .get(field)
+                                .map_or_else(|| revision(field.relation), |v| v.0)
+                        })
+                    }
+                    ViewInput::ThroughField { field, target } => {
+                        revision(field.relation).max(revision(*target))
+                    }
+                    ViewInput::NextExpiry { .. } | ViewInput::Viewer => 0,
+                    _ => pos.batch,
+                };
+                (input.clone(), version)
+            })
+            .collect();
+        let mut result = Positions {
+            generation: pos.generation,
+            batch: pos.batch,
+            inputs,
+        };
+        result.tick(self.policy.time);
+        result
+    }
+
+    pub fn project(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        worlds: &mut Worlds,
+    ) -> HostResult<views::Image> {
+        if demand.remote.is_empty() {
+            return Ok(Default::default());
+        }
+        if demand.position != self.policy.position {
+            demand.cache.park();
+            demand.position = self.policy.position;
+        }
+        let plan = verified.executable();
+        let projection = worlds.project(
+            plan,
+            self.actor.principal,
+            self.policy,
+            self.labels,
+            self.root,
+            None,
+        )?;
+        let mut saved = BTreeMap::new();
+        let dictionary = &mut projection.dictionary;
+        let world = &mut projection.world;
+        let result = (|| {
+            for (field, (_, packed)) in &demand.controls {
+                let key = client::session_key(plan, field.relation, self.policy.partition);
+                let ty = &plan.relations[&field.relation].fields[&field.field].ty;
+                let value = checked(packed.restore(plan, ty, dictionary))?;
+                let row = world
+                    .rows
+                    .get_mut(&key)
+                    .ok_or("Missing session singleton")?;
+                saved.entry(key).or_insert_with(|| row.clone());
+                row.fields.insert(field.field, value);
+            }
+            let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
+            let bindings = BTreeMap::new();
+            let authority = BTreeMap::new();
+            let request = &demand.subscription.clone();
+            let params = request
+                .params
+                .iter()
+                .map(|p| commonfabric_core_exec::eval::constant_datum(p, &dictionary.public()))
+                .collect::<Vec<_>>();
+            let mut result = demand
+                .slots
+                .iter()
+                .map(|id| (*id, views::Output::default()))
+                .collect::<views::Image>();
+            let mut reader = self.store.reader()?;
+            let walk = reader.read(|snapshot| {
+                let postings = self.sites.get(&plan.header.lineage).map(|sites| {
+                    commonfabric_core_exec::eval::postings::Postings {
+                        expired: &projection.expired,
+                        snapshot,
+                        sites,
+                        classes: &projection.classes,
+                    }
+                });
+                let mut evaluator = Evaluator::new(
+                    verified,
+                    world,
+                    &session,
+                    self.identity,
+                    &bindings,
+                    &authority,
+                );
+                evaluator.postings = postings.as_ref();
+                let mut counters = EvalCounters::default();
+                let walk = views::walk(plan, request, |id, window| {
+                    let slot = window
+                        .map(|w| views::window_id(plan, w))
+                        .transpose()?
+                        .unwrap_or_default();
+                    let view = &plan.views[&id];
+                    let q = &plan.queries[&view.query];
+                    let args = if window.is_none()
+                        || q.parameters
+                            .iter()
+                            .any(|p| p.source == ParameterSource::Caller)
+                    {
+                        params.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let mut evaluate = || {
+                        let source = q.nodes.first().and_then(|n| match n.operator {
+                            Operator::Scan { relation } => self.root.relation(key(plan, relation)),
+                            _ => None,
+                        });
+                        let access = source.map(|s| indexed::Access {
+                            source: indexed::Source::Loaded(s),
+                            classes: &projection.classes,
+                        });
+                        let mut output = evaluator.read_view(
+                            id,
+                            args,
+                            access,
+                            dictionary,
+                            16_777_216,
+                            &mut counters,
+                        )?;
+                        if let Some(w) = window {
+                            output = evaluator.template_window(
+                                view.query,
+                                w,
+                                args,
+                                &output,
+                                dictionary,
+                                16_777_216,
+                                &mut counters,
+                            )?;
+                        } else {
+                            if let Some(after) = request.window.after {
+                                let at = output
+                                    .rows
+                                    .iter()
+                                    .position(|r| r.id == after)
+                                    .ok_or(Refusal::Refused)?;
+                                output.rows.drain(..=at);
+                            }
+                            if let Some(count) = request.window.count {
+                                output.rows.truncate(count as usize);
+                            }
+                        }
+                        views::pack(&evaluator, &display, id, &output, dictionary)
+                    };
+                    let rows = if demand.remote.contains(&id) {
+                        let mut current = self.positions(plan, demand, id);
+                        for input in &view.inputs {
+                            if let ViewInput::NextExpiry { relation } = input {
+                                current
+                                    .schedule_expiry(
+                                        snapshot,
+                                        key(plan, *relation),
+                                        self.policy.time as i64,
+                                    )
+                                    .map_err(|_| Refusal::Missing)?;
+                            }
+                        }
+                        // Parameters are fixed for this subscription. A root
+                        // window change explicitly parks its private cache.
+                        let key = Key {
+                            plan: request.plan,
+                            view: id,
+                            parameters: vec![],
+                            class: self.actor.principal.0.to_vec(),
+                            window: slot.to_le_bytes().to_vec(),
+                        };
+                        let consumer = Consumer::Subscription {
+                            session: self.actor.id.0,
+                            id: u64::from(request.id),
+                        };
+                        let value = demand
+                            .cache
+                            .acquire(key, consumer, self.policy.time, 0, &current, |_| Cached {
+                                value: evaluate(),
+                                positions: current.clone(),
+                                interests: view
+                                    .inputs
+                                    .iter()
+                                    .cloned()
+                                    .map(Interest::Input)
+                                    .collect(),
+                                ranges: vec![],
+                                bytes: 0,
+                            })
+                            .clone()?;
+                        result.insert((id, slot), value.clone());
+                        value
+                    } else {
+                        evaluate()?
+                    };
+                    let mut restored =
+                        views::restore(plan, &BTreeMap::from([((id, slot), rows)]), dictionary)?;
+                    Ok(restored
+                        .remove(&(view.query, slot))
+                        .ok_or(Refusal::Missing)?
+                        .rows)
+                });
+                Ok(walk)
+            })?;
+            checked(walk)?;
+            let evaluator = Evaluator::new(
+                verified,
+                world,
+                &session,
+                self.identity,
+                &bindings,
+                &authority,
+            );
+            checked(views::check(
+                evaluator, request, display, &result, dictionary,
+            ))?;
+            Ok(result)
+        })();
+        world.rows.extend(saved);
+        result
+    }
+}

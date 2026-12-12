@@ -193,7 +193,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
       for (let i = 0; i < rows.length;) {
         let end = i;
         let units = 0;
-        while (end < rows.length && end - i < 32) {
+        while (end < rows.length && end - i < (name === "file" ? 16 : 32)) {
           let size = 0;
           for (const field of rows[end]) {
             if (typeof field === "string") size += field.length;
@@ -201,7 +201,9 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
               for (const chunk of field) size += chunk.length;
             }
           }
-          if (end > i && units + size > 55000) break;
+          if (end > i && units + size > (name === "file" ? 40000 : 55000)) {
+            break;
+          }
           units += size;
           end++;
         }

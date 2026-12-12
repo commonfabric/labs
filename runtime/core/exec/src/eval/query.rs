@@ -25,6 +25,8 @@ use super::{
 use crate::{Datum, Reference, Refusal, RowKey, Value, cfc};
 
 mod aggregate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod postings;
 mod search;
 
 enum DerivedKey {
@@ -323,7 +325,24 @@ impl Read<'_, '_> {
                 }
             }
         }
-        for (i, (node, needed)) in query.nodes.iter().zip(needed).enumerate() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if needed.get(1) == Some(&true)
+            && let Some(source) = self.evaluator.postings
+            && let Some(site) = source.sites.get(&id)
+            && !source.expired.contains(&site.relation)
+        {
+            needed[0] = false;
+            needed[1] = false;
+            results.push(vec![]);
+            results.push(self.postings(source, site, query, &params)?);
+        }
+        for (i, (node, needed)) in query
+            .nodes
+            .iter()
+            .zip(needed)
+            .enumerate()
+            .skip(results.len())
+        {
             let rows = if let Some((source, key)) = fused[i].take() {
                 let Operator::Window { spec, .. } = &node.operator else {
                     unreachable!()
@@ -1696,7 +1715,7 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
 
 impl Evaluator<'_> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn template_window(
+    pub fn template_window(
         &self,
         query: QueryId,
         window: &Window,
@@ -1706,6 +1725,13 @@ impl Evaluator<'_> {
         fuel: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
+        if let Some(delivered) = self.delivered
+            && !delivered.is_empty()
+            && let Some(rows) =
+                delivered.get(&(query, crate::client::views::window_id(self.plan(), window)?))
+        {
+            return Ok(rows.clone());
+        }
         let mut args = caller.iter();
         let mut params = Params::new();
         for parameter in &self.plan().queries[&query].parameters {

@@ -21,6 +21,7 @@ use crate::{
 mod evidence;
 mod render;
 pub(super) mod server;
+mod views;
 
 const MAX_ITEMS: usize = 65_536;
 
@@ -146,7 +147,22 @@ impl Core {
                 let plans = plans(blob(&mut read)?)?;
                 let mut metadata = Reader::payload(blob(&mut read)?);
                 let label_bytes = blob(&mut read)?;
-                let rows = first_rows(blob(&mut read)?)?;
+                let raw = blob(&mut read)?;
+                let mut baseline = Reader::payload(raw);
+                let rows = if raw.is_empty() {
+                    vec![]
+                } else {
+                    list(&mut baseline, row)?
+                };
+                let extension = baseline.rest();
+                let projected = if extension.is_empty() {
+                    Default::default()
+                } else {
+                    let mut tail = Reader::payload(extension);
+                    let changes = views::read(&mut tail)?;
+                    tail.finish()?;
+                    changes
+                };
                 let support = first_rows(blob(&mut read)?)?;
                 let changes = optional_blob(&mut read)?;
                 read.finish()?;
@@ -190,7 +206,7 @@ impl Core {
                     render::batch(
                         &mut verified,
                         &first
-                            .initial_render_with_support(&classes, &support)
+                            .initial_render_with_views(&classes, &support, projected.clone())
                             .map_err(refusal)?,
                     )?;
                     if verified.finish() != changes {
@@ -200,7 +216,7 @@ impl Core {
                 let adopt = sequence == 1 && changes.is_some();
                 let time = first.policy.time;
                 self.browser
-                    .first_with_support(first, support, classes)
+                    .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
                 if adopt {
                     self.browser.tick(time as f64 * 1000.).map_err(refusal)?;
@@ -221,6 +237,7 @@ impl Core {
                     identifiers.finish()?;
                 }
                 let label_bytes = blob(&mut read)?;
+                let mut projected = BTreeMap::new();
                 let deltas = list(&mut read, |read| {
                     let subscription = read.u32()?;
                     let request = read.u32()?;
@@ -231,15 +248,26 @@ impl Core {
                         Vec::new()
                     } else {
                         let mut data = Reader::payload(bytes);
-                        let edits = list(&mut data, |read| match read.byte()? {
-                            0 => Ok(RowEdit::Put(Box::new(row(read)?))),
-                            2 => Ok(RowEdit::PutSupport(Box::new(row(read)?))),
-                            1 => Ok(RowEdit::Remove {
-                                relation: RelationId(read.u32()?),
-                                id: read.fixed()?,
-                            }),
-                            _ => Err(Error::Encoding),
-                        })?;
+                        let mut edits = Vec::new();
+                        for _ in 0..data.count(MAX_ITEMS, 1)? {
+                            let read = &mut data;
+                            edits.push(match read.byte()? {
+                                3 => {
+                                    if projected.insert(subscription, views::read(read)?).is_some()
+                                    {
+                                        return Err(Error::Encoding);
+                                    }
+                                    continue;
+                                }
+                                0 => RowEdit::Put(Box::new(row(read)?)),
+                                2 => RowEdit::PutSupport(Box::new(row(read)?)),
+                                1 => RowEdit::Remove {
+                                    relation: RelationId(read.u32()?),
+                                    id: read.fixed()?,
+                                },
+                                _ => return Err(Error::Encoding),
+                            });
+                        }
                         let extension = data.rest();
                         if !extension.is_empty() {
                             if request == 0 {
@@ -313,7 +341,7 @@ impl Core {
                 })?;
                 read.finish()?;
                 self.browser
-                    .frame_with_labels(
+                    .frame_with_views(
                         Frame {
                             sequence,
                             plans,
@@ -321,6 +349,7 @@ impl Core {
                             settlements,
                         },
                         labels(label_bytes)?,
+                        projected,
                     )
                     .map_err(refusal)?;
             }

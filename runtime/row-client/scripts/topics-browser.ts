@@ -4,6 +4,7 @@
  * Use --out DIR to retain the install and database for inspection.
  */
 
+import { searchText } from "@commonfabric/pattern-language";
 import { parseArgs } from "@std/cli/parse-args";
 import { expect } from "@std/expect";
 import { resolve } from "@std/path";
@@ -46,6 +47,14 @@ const title = (t: SnapshotTopic) => "#" + t.numericId + " " + t.title.trim();
 
 /** Records DOM readiness on the page clock, including the first core delivery. */
 async function open(page: Page, url: string, topics: SnapshotTopic[]) {
+  const frame = Promise.withResolvers<number>();
+  page.on("websocket", (socket) => {
+    socket.on("framereceived", ({ payload }) => {
+      if (typeof payload === "string") return;
+      if (payload[5] === 4) frame.resolve(payload.byteLength);
+      if (payload[5] === 5) console.log({ deltaBytes: payload.byteLength });
+    });
+  });
   await page.addInitScript(() => {
     const observer = new MutationObserver(() => {
       if (document.querySelectorAll("aside li button").length === 50) {
@@ -71,7 +80,9 @@ async function open(page: Page, url: string, topics: SnapshotTopic[]) {
         performance.getEntriesByName("row-deliver")[0].startTime,
     };
   });
-  console.log(url, timing);
+  const firstBytes = await frame.promise;
+  console.log(url, { firstBytes, ...timing });
+  expect(firstBytes).toBeLessThan(256 * 1024);
   await page.getByText(topics.length + " filed", { exact: true }).waitFor();
   const labels = await cards(page).allTextContents();
   expect(labels.length).toBe(50);
@@ -165,21 +176,38 @@ async function exercise(origin: string, topics: SnapshotTopic[]) {
     await cards(alice).nth(50).waitFor({ state: "detached" });
     expect(await cards(alice).count()).toBe(50);
     await button(alice, "Words").click();
+    const term = topics.some((t) => t.body.toLowerCase().includes("sqlite"))
+      ? "sqlite"
+      : "topics";
+    const expected = searchText(topics, term, {
+      fields: (row) => [row.title, row.body],
+      weights: [2, 1],
+      prefix: true,
+    }).slice(0, 50);
+    expect(expected.length).toBeGreaterThan(0);
     const search = performance.now();
-    await input(alice, "Search").fill("Topics");
-    const matches = topics.filter((t) =>
-      t.title.toLowerCase().includes("topics")
-    ).slice(0, 50);
-    expect(matches.length).toBeGreaterThan(0);
-    await cards(alice).filter({ hasText: title(matches[0]) }).waitFor();
+    await input(alice, "Search").fill(term);
+    await cards(alice).first().filter({ hasText: title(expected[0].row) })
+      .waitFor();
     const hits = await cards(alice).allTextContents();
-    expect(hits.length).toBe(matches.length);
-    for (const label of hits) expect(label.toLowerCase()).toContain("topics");
-    console.log({ searchMs: performance.now() - search });
+    expect(hits.map((label) => Number(label.match(/^#(\d+)/)?.[1]))).toEqual(
+      expected.map((hit) => hit.row.numericId),
+    );
+    const bodyOnly = expected.filter((hit) =>
+      hit.spans.every((span) => span.field === 1)
+    ).length;
+    const inTitle = expected.filter((hit) =>
+      hit.spans.some((span) => span.field === 0)
+    ).length;
+    console.log({ searchMs: performance.now() - search, bodyOnly, inTitle });
+    if (snapshot && topics.length === 4222) {
+      expect(bodyOnly).toBeGreaterThan(0);
+      expect(inTitle).toBeGreaterThan(0);
+    }
     await button(alice, "Activity").click();
     await cards(alice).nth(49).waitFor();
     await alice.locator("summary").click();
-    const subject = "Seed exchange " + crypto.randomUUID();
+    const subject = "Seed exchange " + crypto.randomUUID().replaceAll("-", "");
     const body = "Which seeds should we bring on Saturday?";
     await input(alice, "Display name").fill("Alex");
     await input(alice, "Title").fill(subject);
@@ -209,6 +237,11 @@ async function exercise(origin: string, topics: SnapshotTopic[]) {
       await page.locator("article ol").getByText("Blair", { exact: true })
         .waitFor();
     }
+    await button(alice, "Words").click();
+    await input(alice, "Search").fill(subject.split(" ").at(-1)!);
+    await cards(alice).nth(1).waitFor({ state: "detached" });
+    await cards(alice).filter({ hasText: subject }).waitFor();
+    expect(await cards(alice).count()).toBe(1);
     expect(loads).toEqual([1, 1]);
     expect(sockets).toEqual([1, 1]);
     expect(errors).toEqual([]);

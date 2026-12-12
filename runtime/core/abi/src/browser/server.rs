@@ -11,6 +11,7 @@ use commonfabric_core_store::schema::Value;
 
 use super::{MAX_ITEMS, Writer, blob_out, output_value};
 use crate::{Error, Result};
+use commonfabric_core_exec::client::views::{Changes, Frames, diff};
 
 fn count(write: &mut Writer, count: usize) -> Result<()> {
     if count > MAX_ITEMS {
@@ -160,7 +161,11 @@ fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
     }
 }
 
-fn optional_value(write: &mut Writer, value: Option<&Value>, depth: usize) -> Result<()> {
+pub(super) fn optional_value(
+    write: &mut Writer,
+    value: Option<&Value>,
+    depth: usize,
+) -> Result<()> {
     write.byte(u8::from(value.is_some()))?;
     if let Some(value) = value {
         values(write, value, depth)?;
@@ -204,11 +209,14 @@ fn row(write: &mut Writer, row: &ConfirmedRow) -> Result<()> {
     Ok(())
 }
 
-fn rows(write: &mut Writer, entries: &[ConfirmedRow]) -> Result<()> {
+fn rows(write: &mut Writer, entries: &[ConfirmedRow], views: &Changes) -> Result<()> {
     let mut table = Writer::payload();
     count(&mut table, entries.len())?;
     for entry in entries {
         row(&mut table, entry)?;
+    }
+    if !views.is_empty() {
+        super::views::write(&mut table, views)?;
     }
     blob_out(write, &table.finish())
 }
@@ -218,7 +226,14 @@ pub fn encode_first(
     delivery: &commonfabric_core_exec::client::release::CheckedFirst,
 ) -> Option<Vec<u8>> {
     let (message, support, labels, changes) = delivery.parts();
-    first(message, labels, support, changes).ok()
+    first(
+        message,
+        labels,
+        support,
+        changes,
+        &diff(&Default::default(), delivery.views()),
+    )
+    .ok()
 }
 
 fn first(
@@ -226,6 +241,7 @@ fn first(
     labels: &[(u32, Label)],
     support: &[ConfirmedRow],
     changes: Option<&commonfabric_core_exec::render::RenderBatch>,
+    views: &Changes,
 ) -> Result<Vec<u8>> {
     let request = message.request_id;
     if message.sequence == 0 || request == 0 {
@@ -273,8 +289,8 @@ fn first(
     write.u32(request)?;
     positions(&mut write, message.space_position, message.user_position)?;
     tables(&mut write, &message.plans, &meta.finish(), labels)?;
-    rows(&mut write, &message.rows)?;
-    rows(&mut write, support)?;
+    rows(&mut write, &message.rows, views)?;
+    rows(&mut write, support, &Default::default())?;
     write.byte(u8::from(changes.is_some()))?;
     if let Some(changes) = changes {
         let mut payload = Writer::payload();
@@ -289,10 +305,10 @@ pub fn encode_frame(
     delivery: &commonfabric_core_exec::client::release::CheckedFrame,
 ) -> Option<Vec<u8>> {
     let (message, labels) = delivery.parts();
-    frame(message, labels).ok()
+    frame(message, labels, delivery.views()).ok()
 }
 
-fn frame(message: &Frame, labels: &[(u32, Label)]) -> Result<Vec<u8>> {
+fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec<u8>> {
     if message.sequence == 0 {
         return Err(Error::Arguments);
     }
@@ -323,8 +339,16 @@ fn frame(message: &Frame, labels: &[(u32, Label)]) -> Result<Vec<u8>> {
         write.u32(delta.request_id.unwrap_or(0))?;
         positions(&mut write, delta.space_position, delta.user_position)?;
         let mut edits = Writer::payload();
-        if !delta.edits.is_empty() || delta.window.is_some() {
-            count(&mut edits, delta.edits.len())?;
+        let projection = views.get(&delta.subscription);
+        if !delta.edits.is_empty() || delta.window.is_some() || projection.is_some() {
+            count(
+                &mut edits,
+                delta.edits.len() + usize::from(projection.is_some()),
+            )?;
+        }
+        if let Some(projected) = projection {
+            edits.byte(3)?;
+            super::views::write(&mut edits, projected)?;
         }
         for edit in &delta.edits {
             match edit {
@@ -415,7 +439,7 @@ mod tests {
                 allocations: vec![],
             }],
         };
-        let bytes = frame(&message, &[]).expect("valid frame");
+        let bytes = frame(&message, &[], &Default::default()).expect("valid frame");
         assert_eq!(
             bytes,
             [

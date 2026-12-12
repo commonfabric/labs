@@ -16,6 +16,7 @@ import {
   type PerSpace,
   type PerUser,
   type Principal,
+  searchText,
   UI,
   type Verb,
   type WriteAuthorizedBy,
@@ -41,7 +42,6 @@ type AuthoredAudit<Writer> = AuthoredByCurrentUser<
 interface TopicRow {
   number: number;
   title: string;
-  searchTitle: string;
   body: string;
   continuation: string[];
   filed: AuthoredAudit<typeof file>;
@@ -132,8 +132,7 @@ const file: (state: Filing) => Verb<Filings> = handler<Filings, Filing>(
       state.topics.push({
         number,
         title,
-        searchTitle: title.toLowerCase(),
-        body: row.body,
+        body: row.body + row.continuation.join(""),
         continuation: row.continuation,
         filed: audit(row.author, issuer, time),
         commentCount: 0,
@@ -285,8 +284,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
   })).toSorted((a, b) => b.rank - a.rank).slice(0, shown).filter((_row) =>
     !searching
   );
-  const textHits = topics.filter((topic) => topic.searchTitle.includes(needle))
-    .slice(0, shown).filter((_row) => searching);
+  const textHits = searchText(topics, needle, {
+    fields: (row) => [row.title, row.body],
+    weights: [2, 1],
+    prefix: true,
+  }).slice(0, shown).filter((_row) => searching);
   const selected = topics.filter((topic) => topic.number === selectedNumber)
     .slice(0, 1);
   const comments = state.comments.filter((row) =>
@@ -333,7 +335,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
           </button>
           <cf-input
             aria-label="Search"
-            placeholder="Search titles"
+            placeholder="Search titles and bodies"
             value={query}
             oncf-input={setQuery(state)}
           />
@@ -398,9 +400,11 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   <button
                     type="button"
                     style="width:100%;text-align:left;padding:10px;background-color:#f1f5fa;border-width:0;margin-bottom:4px"
-                    onClick={() => choose({ number: hit.number })}
+                    onClick={() => choose({ number: hit.row.number })}
                   >
-                    #{hit.number} {hit.title} · {hit.commentCount} comments
+                    #{hit.row.number} {hit.row.title} · {hit.row.commentCount}
+                    {" "}
+                    comments
                   </button>
                 </li>
               ))}
@@ -415,7 +419,7 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 <h2>#{topic.number} {topic.title}</h2>
                 <strong>{topic.filed.by.name}</strong>
                 <p style="white-space:pre-wrap;line-height:1.5">
-                  {topic.body}
+                  {topic.body.slice(0, 32768)}
                   {topic.continuation.join("")}
                 </p>
                 <cf-input
