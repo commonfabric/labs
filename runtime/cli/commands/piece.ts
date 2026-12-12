@@ -6199,7 +6199,7 @@ export const REVISION_UNSUPPORTED_EXIT_CODE = 5;
  * `revision-exists`: the source log holds the `--revision-id`.
  * `revision-unsupported`: the deployment takes neither revision flag.
  * `invalid-arguments`: the command's arguments were refused before anything
- * was read or sent. Those four wrote nothing. `outcome-unknown`: any other
+ * was sent, a slug's path once the slug was read. Those four wrote nothing. `outcome-unknown`: any other
  * failure, after which the command does not say whether the source changed.
  */
 export type SetsrcFailureCode =
@@ -6508,9 +6508,9 @@ export async function applyPieceSourceCommandAction(
     const refusal = setsrcRefusal(error);
     if (options.json) {
       // Without a receipt, a script reads what happened from this object's
-      // `code` rather than from the prose on stderr. Arguments are parsed
-      // and refused before anything is read or sent, which a usage error
-      // says by its type.
+      // `code` rather than from the prose on stderr. Arguments are refused
+      // before anything is sent, a slug's path once the slug is read, which
+      // a usage error says by its type.
       (deps.render ?? render)(safeStringify(setsrcFailureJson(
         refusal?.code ??
           (error instanceof ValidationError
