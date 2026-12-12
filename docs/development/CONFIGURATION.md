@@ -215,7 +215,7 @@ Used by `/routes/sandbox/exec` to execute untrusted pattern code.
 | Var | Default | Notes |
 |---|---|---|
 | `SANDBOX_SERVICE_URL` | `https://sandbox.stage.commontools.dev` | External sandbox executor. |
-| `SANDBOX_TOOLSHED_URL` | _(falls back to `API_URL`)_ | URL injected into sandboxes as `CF_API_URL` so they can call back to this toolshed. A sandbox runs on another host, so `API_INTERNAL_URL` does not apply to it. The routes that require a first-party request proof accept requests naming its host (see [toolshed-access-control.md](../specs/toolshed-access-control.md)). |
+| `SANDBOX_TOOLSHED_URL` | _(falls back to `API_URL`)_ | Origin injected into sandboxes as `CF_API_URL` so they can call back to this toolshed. Anything but an HTTP or HTTPS origin refuses startup. A sandbox runs on another host, so `API_INTERNAL_URL` does not apply to it. The routes that require a first-party request proof accept requests naming its host (see [toolshed-access-control.md](../specs/toolshed-access-control.md)). |
 
 The executor itself is not in this repo; the toolshed only forwards to
 `SANDBOX_SERVICE_URL`. The service is `commonfabric/common-cluster` (Go): its
