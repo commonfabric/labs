@@ -46,6 +46,8 @@ defined once, here or in the module that owns it, and the module is named.
 - **Lock.** The file committed beside a pattern's source that records the
   permanent identifier of every relation, field, allocation site, and
   exported view the pattern has had ([03](03-compiler-and-plan.md)).
+- **Bundle.** What one compile reads: a pattern's source modules, the
+  entry module's name, and the lock ([03](03-compiler-and-plan.md)).
 - **Checker.** The program that reports every construct of a pattern's
   source that is outside the language. Run over every pattern in the tree,
   it is the _census_ ([03](03-compiler-and-plan.md)).
@@ -220,8 +222,9 @@ defined once, here or in the module that owns it, and the module is named.
   meaning of the function representation.
 - **Executor.** The part of the core that serves requests. It evaluates
   operators over columns for batches of rows.
-- **Compiler.** The build-time program that turns pattern source into a plan.
-  It is not trusted.
+- **Compiler.** The program that turns pattern source into a plan. It is a
+  Rust crate beside the core and outside it, and it is not trusted
+  ([03](03-compiler-and-plan.md)).
 
 ## The screen
 

@@ -43,7 +43,8 @@ The core is one Cargo workspace at `runtime/core/`. Its crates:
 | `exec` | The executor, operators, views, demand, rules | `ir`, `oplib`, `kernel`, `store`, `verify` |
 | `abi` | The entry points over bytes | All of the above |
 | `wasm` | The browser build's export shim | `abi` |
-| `server` | The server host binary | `abi` |
+| `compiler` | The pattern compiler of [Compiler and plan](03-compiler-and-plan.md), as a library and as a command-line program. It is not part of the core. | `ir`, `oplib`, `kernel`, `verify` |
+| `server` | The server host binary | `abi`, `compiler` |
 
 The workspace also holds members that are never part of a shipped build:
 `floors` (hand-written floors for
@@ -55,6 +56,11 @@ The workspace also holds members that are never part of a shipped build:
   does not depend on `reference`. The two share `ir`, `oplib`, and `kernel`
   and nothing else. A check in continuous integration reads the workspace's
   dependency graph and fails on any other edge between them.
+- **CORE-106.** The _core_ is the crates from `ir` to `wasm` in the table.
+  The `compiler` crate is outside it: no crate of the core depends on
+  `compiler`, neither WebAssembly build contains it, and its third-party
+  crates are dependencies of `compiler` alone. The check of CORE-1 fails on
+  an edge from a crate of the core to `compiler`.
 - **CORE-2.** Every crate forbids unsafe code with `#![forbid(unsafe_code)]`,
   with two exceptions: the crate that binds SQLite for `store`, and the
   export shim in `wasm`. A `forbid` cannot be lifted for one item, so each
@@ -753,7 +759,8 @@ which CORE-20, CORE-21, and CORE-61 remove.
   between `reference` and `exec` or `store`. The server binary and the
   shipped WebAssembly build do not contain `reference`. Unsafe code appears
   only in the two stated modules. No shipped crate contains an identifier
-  that a workload declares.
+  that a workload declares. No crate of the core depends on `compiler`,
+  and neither WebAssembly build contains it.
 - **T-CORE-2. Verifier mutations.** For each check CORE-28 to CORE-51, a
   valid plan with one mutation that breaks that check is rejected, and the
   rejection names that check. The suite includes a field identifier mapped
