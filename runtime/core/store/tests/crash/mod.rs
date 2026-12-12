@@ -4,6 +4,7 @@ mod fixture;
 pub(crate) mod io;
 mod maintenance;
 mod resources;
+mod source;
 mod wal;
 
 use std::{
@@ -172,7 +173,11 @@ fn child_command(test: &str, directory: &Path) -> Command {
 }
 
 fn kill_child_at(directory: &Path, point: &str) {
-    let mut child = child_command("crash_tests::crash_child", directory)
+    kill_test_at("crash_tests::crash_child", directory, point);
+}
+
+fn kill_test_at(test: &str, directory: &Path, point: &str) {
+    let mut child = child_command(test, directory)
         .env("CF_STORE_CRASH_POINT", point)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

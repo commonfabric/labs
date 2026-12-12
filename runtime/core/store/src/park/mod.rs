@@ -320,6 +320,21 @@ impl OpenSpace<'_> {
         Ok(())
     }
 
+    /// Installs the executables and source of one save under the writer epoch.
+    pub fn install_plans_with_source(
+        &mut self,
+        plans: &[binding::SourcePlan<'_>],
+        record: &binding::SourceBundleRecord,
+        files: Option<&binding::SourceFiles>,
+    ) -> binding::Result<()> {
+        self.ensure_writer()?;
+        self.admission
+            .store_mut()
+            .install_plans_with_source(plans, record, files)?;
+        self.image = image_at_head(self.head.durable());
+        Ok(())
+    }
+
     /// Admits an action or returns the outcome of a committed retry.
     pub fn admit(
         &mut self,
