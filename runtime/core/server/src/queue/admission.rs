@@ -137,7 +137,29 @@ impl AdmissionState {
 /// Resolves the wire invocation site to its canonical retry scope.
 pub(super) fn event_target(event: &EventMessage) -> Option<EventTarget> {
     let owning_row = match &event.owning_row {
-        Some(bytes) => Some(bytes.as_slice().try_into().ok()?),
+        Some(bytes) if bytes.len() == 32 => Some(bytes.as_slice().try_into().ok()?),
+        Some(bytes) => {
+            use commonfabric_core_ir::identity::{
+                Cause, Derivation, IdentityKey, SpaceIdentity, mint,
+            };
+            let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
+            if !event.dependencies.contains(&cause.event) {
+                return None;
+            }
+            // Retry scope must be stable before the creating event has run.
+            // The execution binding resolves the actual owner from its receipt.
+            let identity = SpaceIdentity::new(event.instance.as_slice().try_into().ok()?);
+            Some(
+                *mint(
+                    &identity,
+                    &Cause::Derived {
+                        site: cause.site,
+                        from: Derivation::Group(IdentityKey::Bytes(bytes)),
+                    },
+                )
+                .as_bytes(),
+            )
+        }
         None => None,
     };
     Some(EventTarget {

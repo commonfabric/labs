@@ -1769,6 +1769,60 @@ describe("host", () => {
       await host.close();
     });
 
+    it("adopts a new session ID on reconnect and closes that session", async () => {
+      const { instance, scan } = await releaseCore();
+      const { document, root } = testDom();
+      const scheduler = new TestScheduler();
+      const transport = new MemoryTransport();
+      const errors: unknown[] = [];
+      const core = bindWasmCore(instance.exports);
+      const unsubscribe = spy(core, "unsubscribe");
+      const host = new RowClientHost({
+        document,
+        root,
+        scheduler,
+        clock: scheduler,
+        transport,
+        sessionId: "01",
+        core,
+        codec: browserCoreCodec,
+        entryCounter: { count() {} },
+        onError: (error) => errors.push(error),
+      });
+      host.subscribe({
+        subId: 1,
+        space: "01",
+        instance: "02",
+        view: 0,
+        parameters: empty,
+        window: { cursor: empty, count: 5 },
+        includeChanges: true,
+      });
+      transport.receive(scan);
+      scheduler.paint();
+      const before = root.textContent;
+      transport.setConnected(false);
+      transport.setConnected(true);
+      const identifiers = scan.identifiers.slice();
+      expect(new FrameReader(identifiers, "payload").identifier()).toBe("01");
+      identifiers[4] = 2;
+      transport.receive({
+        ...scan,
+        identifiers,
+        requestId: transport.subscriptions().at(-1)!.requestId,
+      });
+      scheduler.paint();
+      expect(root.textContent).toBe(before);
+      root.elements("button")[0]!.dispatch(new Event("click"));
+      expect(transport.events()[0]?.clientEventId.startsWith("02")).toBe(true);
+      await host.close();
+      expect(unsubscribe.calls.at(-1)?.args).toEqual([{
+        kind: "session",
+        sessionId: "02",
+      }]);
+      expect(errors).toEqual([]);
+    });
+
     it("cancels a dependent event before reconnecting between delivery and paint", async () => {
       const { instance, scan } = await releaseCore();
       const { document, root } = testDom();

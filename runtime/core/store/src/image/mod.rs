@@ -226,13 +226,15 @@ pub struct Row {
 pub enum FieldKind {
     Value(key::Kind),
     Ref(RelationKey),
+    /// A reference with no single target for an inverse index.
+    Handle,
 }
 
 impl FieldKind {
     fn kind(self) -> key::Kind {
         match self {
             Self::Value(kind) => kind,
-            Self::Ref(_) => key::Kind::Ref,
+            Self::Ref(_) | Self::Handle => key::Kind::Ref,
         }
     }
 }

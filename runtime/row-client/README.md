@@ -9,9 +9,15 @@ serves the output. Keep the database, descriptor and lock outside the public
 subdirectory.
 
 ```sh
-deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)"
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/lunch-poll.json
 deno run -A runtime/row-client/scripts/two-browser.ts
 ```
+
+The optional `--bootstrap` JSON file supplies the server's numeric installation
+bindings. The build resolves singleton inputs from the emitted lock. A supplied
+`inputs` array replaces those bindings. Profile selection, principal and display
+columns are explicit in `identities`. Omit it for a module without identity
+seeds.
 
 The development page selects a signer with `?viewer=0` or `?viewer=1`. It
 verifies the first image against the selected DID and fetched plan. Development

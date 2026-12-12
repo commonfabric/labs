@@ -2,6 +2,7 @@
 use super::*;
 use crate::{VerifiedPlan, cfc};
 use commonfabric_core_kernel::Label;
+use std::sync::Arc;
 
 /// The authenticated session and current verified plan for one delivery.
 pub struct Release<'a> {
@@ -41,9 +42,10 @@ impl CheckedFirst<'_> {
 #[derive(Clone)]
 pub struct Recipient {
     session: BrowserSession,
-    subscriptions: BTreeMap<u32, Admitted>,
+    subscriptions: BTreeMap<u32, Arc<Admitted>>,
     labels: BTreeMap<u32, Label>,
     events: BTreeMap<Vec<u8>, u32>,
+    retired: BTreeMap<Vec<u8>, BTreeSet<[u8; 32]>>,
 }
 
 #[derive(Clone)]
@@ -61,6 +63,7 @@ impl Recipient {
             subscriptions: Default::default(),
             labels: Default::default(),
             events: Default::default(),
+            retired: Default::default(),
         }
     }
 
@@ -86,7 +89,7 @@ impl Recipient {
         next.extend_labels(labels)?;
         next.subscriptions.insert(
             message.subscription.id,
-            Admitted {
+            Arc::new(Admitted {
                 request: message.subscription.clone(),
                 policy: message.policy.clone(),
                 rows: message
@@ -96,10 +99,20 @@ impl Recipient {
                     .map(|r| (r.row.id, r.clone()))
                     .collect(),
                 support: support.iter().map(|r| r.row.id).collect(),
-            },
+            }),
         );
         *self = next;
         Ok(())
+    }
+
+    /// Returns the subscription responsible for settling an authenticated event.
+    pub fn pending_subscription(&self, id: &[u8]) -> Option<u32> {
+        self.events.get(id).copied()
+    }
+
+    /// Returns a row from the last checked image for this subscription.
+    pub fn confirmed(&self, subscription: u32, id: &[u8; 32]) -> Option<&ConfirmedRow> {
+        self.subscriptions.get(&subscription)?.rows.get(id)
     }
 
     /// Binds an authenticated incoming event to its originating subscription.
@@ -113,9 +126,20 @@ impl Recipient {
         Ok(())
     }
 
+    /// Records a durable allocation removed before the same batch was published.
+    pub fn retired(&mut self, event: &[u8], row: [u8; 32]) -> Result<(), Refusal> {
+        if !self.events.contains_key(event) {
+            return Err(Refusal::Refused);
+        }
+        self.retired.entry(event.to_vec()).or_default().insert(row);
+        Ok(())
+    }
+
     pub fn unsubscribe(&mut self, id: u32) {
         self.subscriptions.remove(&id);
         self.events.retain(|_, sub| *sub != id);
+        self.retired
+            .retain(|event, _| self.events.contains_key(event));
     }
 }
 
@@ -146,7 +170,7 @@ impl<'a> CheckedFrame<'a> {
         let mut touched = BTreeSet::new();
         for delta in &message.deltas {
             let sub = delta.subscription;
-            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
+            let state = Arc::make_mut(next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?);
             let release = releases.get(&sub).ok_or(Refusal::Refused)?;
             if !touched.insert(sub) || delta.policy.as_ref() != Some(release.policy) {
                 return Err(Refusal::Refused);
@@ -171,6 +195,8 @@ impl<'a> CheckedFrame<'a> {
                         }
                         if matches!(edit, RowEdit::PutSupport(_)) {
                             state.support.insert(id);
+                        } else {
+                            state.support.remove(&id);
                         }
                         state.rows.insert(id, *row.clone());
                         id
@@ -201,19 +227,25 @@ impl<'a> CheckedFrame<'a> {
             if settlement.outcome != Outcome::Busy {
                 next.events.remove(&settlement.id);
             }
+            let mut retired = next.retired.remove(&settlement.id).unwrap_or_default();
             let mut ids = BTreeSet::new();
             let mut sites = BTreeSet::new();
             for allocation in &settlement.allocations {
                 if settlement.outcome != Outcome::Committed
                     || !ids.insert(allocation.confirmed)
                     || !sites.insert((allocation.site, allocation.ordinal))
-                    || !next.subscriptions[&sub]
-                        .rows
-                        .contains_key(&allocation.confirmed)
                 {
                     return Err(Refusal::Refused);
                 }
-                touched.insert(sub);
+                if !retired.remove(&allocation.confirmed) {
+                    if !next.subscriptions[&sub]
+                        .rows
+                        .contains_key(&allocation.confirmed)
+                    {
+                        return Err(Refusal::Refused);
+                    }
+                    touched.insert(sub);
+                }
             }
         }
         let mut used = BTreeSet::new();
@@ -223,7 +255,7 @@ impl<'a> CheckedFrame<'a> {
             .map(|(id, l)| (*id, l.clone()))
             .collect::<Vec<_>>();
         for sub in touched {
-            let state = next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?;
+            let state = Arc::make_mut(next.subscriptions.get_mut(&sub).ok_or(Refusal::Refused)?);
             let release = releases.get(&sub).ok_or(Refusal::Refused)?;
             if release.session != &next.session
                 || state.request.plan != release.plan.hash()

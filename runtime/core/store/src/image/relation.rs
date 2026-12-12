@@ -498,7 +498,7 @@ impl RelationImage {
             .iter()
             .filter_map(|&(field, kind)| match kind {
                 FieldKind::Ref(target) => Some((field, target)),
-                FieldKind::Value(_) => None,
+                FieldKind::Value(_) | FieldKind::Handle => None,
             })
     }
 

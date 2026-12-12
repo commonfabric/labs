@@ -249,6 +249,7 @@ impl Bindings for FixtureBindings {
         event: &AdmittedRequest,
         overlay: &mut OverlayView,
         labels: &LabelStore,
+        _: &mut commonfabric_core_server::exec_core::Worlds,
     ) -> Result<EventOverlay, StoreError> {
         let mut rows = BTreeMap::new();
         for relation in RELATIONS {

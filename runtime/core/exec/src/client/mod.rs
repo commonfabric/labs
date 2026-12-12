@@ -22,7 +22,10 @@ mod prediction;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Target};
 pub mod release;
-pub use image::{ConfirmedRow, RowEdit, materialize};
+pub use image::{
+    ConfirmedRow, RowEdit, encode_field, materialize, session_key, storage_columns, update_rows,
+    valid_input,
+};
 
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
@@ -297,11 +300,12 @@ impl BrowserCore {
 
     fn baseline(&mut self, mut first: First, support: Vec<ConfirmedRow>) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|current| current != &first.session)
-        {
+        if self.session.as_ref().is_some_and(|current| {
+            current.principal != first.session.principal
+                || (current.id != first.session.id
+                    && !self.snapshots.is_empty()
+                    && !self.snapshots.contains_key(&first.subscription.id))
+        }) {
             return Err(Refusal::Refused);
         }
         if self
@@ -424,7 +428,9 @@ impl BrowserCore {
                     RowEdit::Remove { id, .. } => {
                         support.remove(&image::parse_id(id));
                     }
-                    RowEdit::Put(_) => {}
+                    RowEdit::Put(row) => {
+                        support.remove(&image::parse_id(&row.row.id));
+                    }
                 }
             }
             image::materialize(
@@ -842,11 +848,13 @@ impl BrowserCore {
         if event_id.len() + 4 + 32 + 8 > 4096 {
             return Err(Refusal::Limit);
         }
+        let mut session_fields = binding.session_reads.clone();
         let mut edits = vec![];
         let mut handler = None;
         let mut verb = None;
         if let Target::Handler(id, captures) = &target {
             let def = &verified.executable().handlers[id];
+            session_fields.extend(session_reads(verified.executable(), def, &policy));
             verb = def.exported_verb;
             args.extend_from_slice(captures);
             evaluator
@@ -860,7 +868,7 @@ impl BrowserCore {
                 .chain(effects.writes.iter().map(|f| &f.relation))
                 .any(|id| verified.executable().relations[id].scope == Scope::PerSession);
             if binding.prediction != Prediction::ConfirmedOnly
-                || !binding.session_reads.is_empty()
+                || !session_fields.is_empty()
                 || session_local
                 || writes_session
             {
@@ -885,7 +893,7 @@ impl BrowserCore {
         }
         let mut session_values = BTreeMap::new();
         for ((row, field), value) in &observed.fields {
-            if binding.session_reads.contains(&FieldUse {
+            if session_fields.contains(&FieldUse {
                 relation: row.relation,
                 field: *field,
             }) {
@@ -1349,6 +1357,28 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
         return Err(Refusal::InvalidInput);
     }
     Ok((now_ms / 1000.0) as i64)
+}
+
+/// Resolves session fields read directly or through a bound state parameter.
+pub fn session_reads(
+    plan: &ExecutablePlan,
+    handler: &HandlerDef,
+    policy: &BrowserPolicy,
+) -> BTreeSet<FieldUse> {
+    let reads = &handler.effects.reads;
+    let mut fields = reads.fields.clone();
+    for (param, input) in &handler.state {
+        if let Some(field) = policy.inputs.get(input)
+            && reads
+                .through_parameters
+                .get(param)
+                .is_some_and(|columns| columns.contains(&field.field))
+        {
+            fields.insert(field.clone());
+        }
+    }
+    fields.retain(|field| plan.relations[&field.relation].scope == Scope::PerSession);
+    fields
 }
 
 impl BrowserPolicy {

@@ -25,7 +25,9 @@ cargo run -p commonfabric-core-server -- path/to/server.json
 The optional `bootstrap` object maps permanent plan input IDs to state columns.
 Each entry in `inputs` is an array of input, relation and field IDs. Each entry
 in `identities` binds a per-user `selection` pair of relation and field IDs to a
-profile `relation`, its `principal` field and an optional `display` field.
+profile `relation`, its `principal` field and an optional `display` field. For a
+record-valued selection, an `inline` entry specifies the `selection` pair, the
+record's `principal` and `display` field IDs, and an authorized `subject` DID.
 `names` maps authenticated DIDs to display strings. The writer seeds missing
 rows on open. Existing rows survive reopening.
 
@@ -70,10 +72,13 @@ verification.
 
 The binary runs `ExecSpaceCore` with browser bindings. It installs `PlanAssets`
 under the single writer, resolves handler state from the current overlay, and
-checks each recipient's image or delta before delivery. The browser binding uses
-one instance per executable hash and one executable per lineage. A server
-embedding the crate can provide other `Bindings` for a verified plan with a
-different argument or projection format.
+checks each recipient's image or delta before delivery. The browser binding
+selects one executable per lineage. The wire protocol identifies that executable
+by its canonical hash. The store persists a separate owner for the lineage, so a
+compatible executable upgrade reuses its singleton rows. Installation checks the
+stored relation layouts, scopes, and state bindings before writing any plan. A
+server embedding the crate can provide other `Bindings` for a verified plan with
+a different argument or projection format.
 
 Admission resolves an authenticated event's retry key and assigns fresh ingress
 IDs before enqueueing. The space worker owns the SQLite writer and reserves

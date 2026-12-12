@@ -15,7 +15,11 @@ import {
   type ViewWindow,
   type WindowMessage,
 } from "../protocol/mod.ts";
-import { MAX_FRAME_BYTES, readCoreReply } from "../protocol/binary.ts";
+import {
+  FrameReader,
+  MAX_FRAME_BYTES,
+  readCoreReply,
+} from "../protocol/binary.ts";
 import {
   type DomContainer,
   type DomHost,
@@ -137,6 +141,7 @@ export class RowClientHost {
   #connected = false;
   #restoringConnection = false;
   #lastSeq = 0n;
+  #sessionId?: string;
   #recoveryEpoch = 0;
   #awaitingRecoveryAnchor = false;
   #nextRequest = 0;
@@ -327,7 +332,10 @@ export class RowClientHost {
   async #unsubscribeSession(): Promise<void> {
     const { core, sessionId, entryCounter } = this.#options;
     entryCounter.count("unsubscribe");
-    const reply = core.unsubscribe({ kind: "session", sessionId });
+    const reply = core.unsubscribe({
+      kind: "session",
+      sessionId: this.#sessionId ?? sessionId,
+    });
     if (!(reply instanceof Promise)) {
       readCoreReply(reply);
       return;
@@ -692,6 +700,10 @@ export class RowClientHost {
   #applyDelivery(message: ServerMessage, epoch: number): void {
     switch (message.kind) {
       case "first": {
+        if (message.identifiers.length) {
+          this.#sessionId = new FrameReader(message.identifiers, "payload")
+            .identifier();
+        }
         const sub = this.#subscriptions.get(message.subId);
         if (sub) {
           sub.positions = message.positions;

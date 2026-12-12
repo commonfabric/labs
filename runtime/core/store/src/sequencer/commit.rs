@@ -87,6 +87,7 @@ impl PreparedBatch {
         partition_positions.insert(0, self.positions.space_position);
         let mut report = BatchReport {
             events_processed: self.events.len(),
+            changed: self.rows.changes.keys().copied().collect(),
             handler_row_writes: self.handler_row_writes,
             physical_row_writes: self.rows.changes.len() - self.derived_row_writes,
             derived_row_writes: self.derived_row_writes,

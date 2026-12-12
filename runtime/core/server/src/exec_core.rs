@@ -1,5 +1,11 @@
 //! Installs verified instances and sequences their authenticated events.
 
+mod demand;
+use demand::Demand;
+mod install;
+mod world;
+pub use world::Worlds;
+
 use crate::{
     HostResult,
     auth::did,
@@ -12,7 +18,7 @@ use crate::{
     session::{ActingSession, SessionId},
 };
 use commonfabric_core_exec::{
-    Datum, Reference, Value,
+    Value,
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFrame, Recipient, Release},
@@ -25,12 +31,11 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{
-    Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label, LabelDictionary,
-};
+use commonfabric_core_kernel::{Atom, FactoredLabel, IntegrityAtom, IntegrityPattern, Label};
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::PrincipalId,
+    image::{self, MemoryImage},
     labels::LabelStore,
     log::{EventOutcome, LoggedArgument, RefusalReason},
     schema::{Index, RelationKey, Value as Stored},
@@ -50,10 +55,11 @@ pub struct Bootstrap {
     pub inputs: Vec<[u32; 3]>,
     pub identities: Vec<IdentitySeed>,
     pub names: BTreeMap<String, String>,
+    pub inline: Vec<InlineIdentity>,
 }
 
 /// A per-user selection pointing at an authenticated principal record.
-#[derive(Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentitySeed {
     pub selection: [u32; 2],
@@ -62,9 +68,14 @@ pub struct IdentitySeed {
     pub display: Option<u32>,
 }
 
-struct Demand {
-    subscription: BrowserSubscription,
-    rows: BTreeMap<[u8; 32], ConfirmedRow>,
+/// Explicit operator binding for a record-valued identity selection.
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineIdentity {
+    pub selection: [u32; 2],
+    pub principal: u32,
+    pub display: u32,
+    pub subject: String,
 }
 
 struct Peer {
@@ -74,7 +85,7 @@ struct Peer {
     demand: BTreeMap<u32, Demand>,
 }
 
-/// One installed instance per executable, with independent session release history.
+/// One installed instance per lineage, with independent session release history.
 pub struct BrowserBindings {
     assets: Arc<PlanAssets>,
     principals: Vec<PrincipalId>,
@@ -83,6 +94,9 @@ pub struct BrowserBindings {
     peers: BTreeMap<SessionId, Peer>,
     identity: Option<SpaceIdentity>,
     connections: SpaceIdentity,
+    installations: BTreeMap<LineageId, ([u8; 32], Vec<u8>)>,
+    root: Option<image::Root>,
+    supplied: BTreeMap<[u8; 32], u32>,
 }
 
 fn subject(principal: PrincipalId) -> String {
@@ -169,50 +183,6 @@ fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[Index]) -> Ro
     }
 }
 
-fn stored(d: &Datum) -> HostResult<Stored> {
-    Ok(match &*d.value {
-        Value::Bool(v) => Stored::Bool(*v),
-        Value::Int(v) | Value::Time(v) | Value::Date(v) => Stored::Int(*v),
-        Value::Number(v) => Stored::Number(v.bits()),
-        Value::Decimal { coefficient, scale } => Stored::Decimal {
-            coefficient: *coefficient,
-            scale: *scale,
-        },
-        Value::Principal(v) => Stored::Opaque(v.index_key().to_vec()),
-        Value::Text(v) => Stored::text(v),
-        Value::Enum(v) => Stored::Enum(*v),
-        Value::Reference(Reference::Row(k)) => Stored::Ref(*k.id.as_bytes()),
-        Value::Reference(Reference::Handle(k)) => Stored::Ref(*k.as_bytes()),
-        Value::Record(fields) => Stored::Record(
-            fields
-                .iter()
-                .filter(|(_, v)| !matches!(*v.value, Value::Undefined))
-                .map(|(&i, v)| Ok((i, stored(v)?)))
-                .collect::<HostResult<_>>()?,
-        ),
-        Value::Array(items) => Stored::Array(
-            items
-                .iter()
-                .map(|v| {
-                    (!matches!(*v.value, Value::Undefined))
-                        .then(|| stored(v))
-                        .transpose()
-                })
-                .collect::<HostResult<_>>()?,
-        ),
-        Value::Some(v) => stored(v)?,
-        Value::Bytes(v) => Stored::Bytes(v.0.clone()),
-        Value::Opaque(v) => Stored::Opaque(v.0.clone()),
-        Value::Union { tag, payload } => Stored::Union(
-            *tag,
-            (!matches!(*payload.value, Value::Undefined))
-                .then(|| stored(payload).map(Box::new))
-                .transpose()?,
-        ),
-        _ => return Err("Value has no durable encoding".into()),
-    })
-}
-
 impl BrowserBindings {
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
@@ -222,6 +192,9 @@ impl BrowserBindings {
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
             identity: None,
+            installations: Default::default(),
+            root: None,
+            supplied: Default::default(),
             connections: SpaceIdentity::new(
                 &crate::auth::random_key().expect("space entropy").to_bytes(),
             ),
@@ -255,13 +228,23 @@ impl BrowserBindings {
             }
             Ok(())
         })?;
-        let mut lineages = BTreeSet::new();
-        for (hash, asset) in &self.assets.entries {
+        for &principal in &self.principals {
+            self.supplied.insert(
+                principal.0,
+                class(
+                    &labels,
+                    claim(IntegrityAtom::AuthoredBy {
+                        sender: subject(principal),
+                        message_id: None,
+                    }),
+                )?,
+            );
+        }
+        for asset in self.assets.entries.values() {
             let verified = asset.installed.verified();
             let plan = verified.executable();
-            if !lineages.insert(plan.header.lineage) {
-                return Err("Conflicting instance lineages".into());
-            }
+            let (installed_owner, descriptor) = &self.installations[&plan.header.lineage];
+            store.record_installation(plan.header.lineage, descriptor)?;
             for &relation in plan.relations.keys() {
                 let k = key(plan, relation);
                 self.indexes.insert(k, store.indexes(k)?);
@@ -274,7 +257,7 @@ impl BrowserBindings {
                 *mint(
                     identity,
                     &Cause::State {
-                        owner: Id::from_bytes(hash.0),
+                        owner: Id::from_bytes(*installed_owner),
                         site: SiteId(site),
                         partition: name.as_deref().map_or(Partition::Space, Partition::User),
                     },
@@ -304,7 +287,7 @@ impl BrowserBindings {
                     }
                     let mut row = empty(
                         id,
-                        actor.map_or(hash.0, |p| p.0),
+                        actor.map_or(*installed_owner, |p| p.0),
                         actor.map_or(0, partition),
                         &self.indexes[&k],
                     );
@@ -316,12 +299,44 @@ impl BrowserBindings {
                             };
                             row.fields.insert(
                                 col.0,
-                                stored(&commonfabric_core_exec::eval::constant_datum(
-                                    value,
-                                    &labels.dictionary().public(),
+                                checked(client::encode_field(
+                                    plan,
+                                    f.ty.ty,
+                                    &commonfabric_core_exec::eval::constant_datum(
+                                        value,
+                                        &labels.dictionary().public(),
+                                    ),
                                 ))?,
                             );
                         }
+                    }
+                    for spec in self.seed.inline.iter().filter(|s| s.selection[0] == *r) {
+                        let name = &spec.subject;
+                        if !self.principals.iter().any(|&p| subject(p) == *name)
+                            || actor.is_some_and(|p| subject(p) != *name)
+                        {
+                            return Err("Unregistered identity subject".into());
+                        }
+                        let display = self.seed.names.get(name).unwrap_or(name);
+                        row.fields.insert(
+                            spec.selection[1],
+                            Stored::Record(BTreeMap::from([
+                                (
+                                    spec.principal,
+                                    Stored::Opaque(Text::from(name.as_str()).index_key().to_vec()),
+                                ),
+                                (spec.display, Stored::text(&Text::from(display.as_str()))),
+                            ])),
+                        );
+                        row.field_labels.insert(
+                            spec.selection[1],
+                            class(
+                                &labels,
+                                claim(IntegrityAtom::RepresentsPrincipal {
+                                    subject: name.clone(),
+                                }),
+                            )?,
+                        );
                     }
                     if let Some(actor) = actor {
                         for spec in self.seed.identities.iter().filter(|s| s.selection[0] == *r) {
@@ -434,30 +449,17 @@ impl BrowserBindings {
     }
 }
 
+#[track_caller]
 fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<T> {
-    result.map_err(|e| format!("Execution refused: {e:?}").into())
+    let location = std::panic::Location::caller();
+    result.map_err(|e| format!("Execution refused: {e:?} at {location}").into())
 }
 
-fn visible(plan: &ExecutablePlan, r: RelationId, row: &Row, p: PrincipalId) -> bool {
+fn visible(plan: &ExecutablePlan, r: RelationId, row: &image::Row, p: PrincipalId) -> bool {
     match plan.relations[&r].scope {
         Scope::PerSpace => row.partition == 0,
         Scope::PerUser => row.partition == partition(p) && row.owner == p.0,
         Scope::PerSession => false,
-    }
-}
-
-fn confirmed(plan: &ExecutablePlan, relation: RelationId, mut row: Row) -> ConfirmedRow {
-    for (id, value) in &mut row.fields {
-        let ty = plan.relations[&relation].fields[&FieldId(*id)].ty.ty;
-        if matches!(plan.types[ty.0 as usize], TypeDef::Principal)
-            && let Stored::Opaque(bytes) = value
-        {
-            *value = Stored::Text(std::mem::take(bytes));
-        }
-    }
-    ConfirmedRow {
-        relation,
-        row: row.into(),
     }
 }
 
@@ -493,18 +495,33 @@ fn table(
         .collect()
 }
 
-fn image(store: &Store, plan: &ExecutablePlan, p: PrincipalId) -> HostResult<Vec<ConfirmedRow>> {
-    Ok(store.reader()?.read(|snapshot| {
-        let mut rows = Vec::new();
-        for &r in plan.relations.keys() {
-            for row in snapshot.scan_relation(key(plan, r))? {
-                if visible(plan, r, &row, p) {
-                    rows.push(confirmed(plan, r, row));
-                }
-            }
-        }
-        Ok(rows)
-    })?)
+fn policy_time(seq: &Sequencer) -> HostResult<i64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    Ok(seq
+        .coarse_time_ms()
+        .max(i64::try_from(now.as_secs())?.saturating_mul(1000)))
+}
+
+fn declined(reason: &str) -> EventOverlay {
+    EventOverlay::new(EventOutcome::Refused(RefusalReason::Refused(reason.into())))
+}
+
+fn allocations(payload: &[u8]) -> HostResult<Vec<client::Allocation>> {
+    let (count, body) = payload
+        .split_first_chunk::<4>()
+        .ok_or("Missing allocation count")?;
+    if body.len() % 72 != 0 || body.len() / 72 != u32::from_le_bytes(*count) as usize {
+        return Err("Malformed allocation outcome".into());
+    }
+    body.chunks_exact(72)
+        .map(|bytes| {
+            Ok(client::Allocation {
+                site: SiteId(bytes[..32].try_into()?),
+                ordinal: u64::from_le_bytes(bytes[32..40].try_into()?),
+                confirmed: bytes[40..].try_into()?,
+            })
+        })
+        .collect()
 }
 
 fn browser(identity: &SpaceIdentity, actor: ActingSession) -> BrowserSession {
@@ -540,75 +557,166 @@ impl BrowserBindings {
         request: &AdmittedRequest,
         overlay: &mut OverlayView,
         labels: &LabelStore,
+        worlds: &mut Worlds,
     ) -> HostResult<EventOverlay> {
         let actor = request.session;
-
         let plan = verified.executable();
-        let handler = plan
-            .interface
-            .verbs
-            .get(&VerbId(request.target.verb))
-            .ok_or("Unknown verb")?
-            .handler;
-        let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
-        let mut dictionary = LabelDictionary::new();
-        dictionary.advance_positions(policy.position)?;
-        let (session, _) =
-            checked(policy.session(&browser(&self.connections, actor), 0, &dictionary))?;
-        let mut before = BTreeMap::new();
-        let mut rows = Vec::new();
-        for &r in plan.relations.keys() {
-            for row in overlay.read_derived(key(plan, r))? {
-                if visible(plan, r, &row, actor.principal) {
-                    before.insert((r, row.id), row.clone());
-                    rows.push(confirmed(plan, r, row));
-                }
+        let handler = plan.interface.verbs[&VerbId(request.target.verb)].handler;
+        let message = &request.message;
+        let mut resolved = BTreeMap::new();
+        for dependency in &message.dependencies {
+            let Some(EventOutcome::Accepted(payload)) =
+                overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
+            else {
+                return Ok(declined("dependency refused or unknown"));
+            };
+            for item in allocations(&payload)? {
+                resolved.insert(
+                    (dependency.clone(), item.site, item.ordinal),
+                    item.confirmed,
+                );
             }
         }
-        let mut classes = BTreeMap::new();
-        for (id, label) in table(labels, &policy, &rows)? {
-            classes.insert(id, dictionary.intern(label)?);
-        }
-        let mut world = checked(client::materialize(
-            &policy,
+        let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
+        let projection = worlds.project(
             plan,
-            rows,
-            &mut dictionary,
-            &classes,
-        ))?;
+            actor.principal,
+            &policy,
+            labels,
+            self.root.as_ref().ok_or("Missing image")?,
+            overlay,
+        )?;
+        let dictionary = &mut projection.dictionary;
+        let world = &mut projection.world;
+        let (session, _) =
+            checked(policy.session(&browser(&self.connections, actor), 0, dictionary))?;
+        if let Some(bytes) = &message.owning_row
+            && bytes.len() != 32
+        {
+            let Some(cause) = commonfabric_core_abi::Core::allocation_cause(bytes) else {
+                return Ok(declined("invalid owner"));
+            };
+            let Some(owner) = resolved.get(&(cause.event, cause.site, cause.ordinal)) else {
+                return Ok(declined("unknown allocation"));
+            };
+            if !world.rows.keys().any(|key| key.id.as_bytes() == owner) {
+                return Ok(declined("missing owner"));
+            }
+        }
+        let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
+            &message.arguments,
+            &dictionary.public(),
+            &resolved,
+        ) else {
+            return Ok(declined("invalid arguments"));
+        };
+        let supplied = dictionary.intern(claim(IntegrityAtom::AuthoredBy {
+            sender: subject(actor.principal),
+            message_id: None,
+        }))?;
+        let Some(values) = commonfabric_core_abi::Core::session_inputs(
+            &message.session_values,
+            &supplied,
+            &resolved,
+        ) else {
+            return Ok(declined("invalid session values"));
+        };
+        let definition = &plan.handlers[&handler];
+        let declared = client::session_reads(plan, definition, &policy);
+        for ((row, field), value) in &values {
+            let use_field = FieldUse {
+                relation: row.relation,
+                field: *field,
+            };
+            if !declared.contains(&use_field)
+                || !plan
+                    .relations
+                    .get(&row.relation)
+                    .is_some_and(|r| r.scope == Scope::PerSession)
+                || !world
+                    .inputs
+                    .values()
+                    .any(|pair| pair == &(row.clone(), *field))
+                || !client::valid_input(
+                    plan,
+                    &plan.relations[&row.relation].fields[field].ty,
+                    value,
+                )
+            {
+                return Ok(declined("undeclared session input"));
+            }
+        }
+        let supplied_fields = values.keys().cloned().collect::<BTreeSet<_>>();
+        let mut previous = Vec::new();
+        for ((row, field), value) in values {
+            let fields = &mut world
+                .rows
+                .get_mut(&row)
+                .ok_or("Missing session row")?
+                .fields;
+            previous.push((row, field, fields.insert(field, value)));
+        }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let evaluator = Evaluator::new(
             &verified,
-            &world,
+            world,
             &session,
             self.identity.as_ref().ok_or("Missing mint")?,
             &bindings,
             &authority,
         );
-        let event = commonfabric_core_abi::event_arguments(
-            &request.message.arguments,
-            &dictionary.public(),
-        )
-        .ok_or("Malformed arguments")?;
         let mut args = vec![event];
-        for &input in plan.handlers[&handler].state.values() {
-            args.push(checked(evaluator.input(input, &mut dictionary))?)
+        for &input in definition.state.values() {
+            args.push(checked(evaluator.input(input, dictionary))?);
         }
-        let run = checked(evaluator.run_handler(
-            handler,
-            args,
-            request.ingress(),
-            &mut dictionary,
-            request.fuel(),
-        ))?;
+        let execution =
+            evaluator.run_handler(handler, args, request.ingress(), dictionary, request.fuel());
+        for (row, field, value) in previous {
+            let fields = &mut world
+                .rows
+                .get_mut(&row)
+                .ok_or("Missing session row")?
+                .fields;
+            if let Some(value) = value {
+                fields.insert(field, value);
+            } else {
+                fields.remove(&field);
+            }
+        }
+        let mut run = match execution {
+            Ok(run) => run,
+            Err(commonfabric_core_exec::Refusal::Missing) => {
+                return Err("Missing execution binding".into());
+            }
+            Err(_) => return Ok(declined("refused")),
+        };
+        if run.observations.fields.keys().any(|key| {
+            plan.relations[&key.0.relation].scope == Scope::PerSession
+                && !supplied_fields.contains(key)
+        }) {
+            return Ok(declined("missing session input"));
+        }
+        run.changes.retain(|entry| match &entry.change {
+            Change::Create(k, _)
+            | Change::Remove(k)
+            | Change::Set(k, ..)
+            | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
+            _ => true,
+        });
         let mut allocations = Vec::new();
         let mut edited = BTreeSet::new();
 
+        let mut reordered = BTreeSet::new();
         for entry in &run.changes {
             match &entry.change {
                 Change::Create(row, _) => {
-                    let (site, ordinal) = run.observations.allocations[&row.id];
+                    reordered.insert(row.relation);
+                    let &(site, ordinal) = run
+                        .observations
+                        .allocations
+                        .get(&row.id)
+                        .ok_or("Missing creation cause")?;
                     allocations.extend_from_slice(&site.0);
                     allocations.extend_from_slice(&ordinal.to_le_bytes());
                     allocations.extend_from_slice(row.id.as_bytes());
@@ -617,7 +725,9 @@ impl BrowserBindings {
                 Change::Remove(row) | Change::Set(row, ..) => {
                     edited.insert(row.clone());
                 }
-                Change::MoveAfter(..) => {}
+                Change::MoveAfter(row, _) => {
+                    reordered.insert(row.relation);
+                }
                 _ => return Err("Unsupported effect destination".into()),
             }
         }
@@ -626,15 +736,24 @@ impl BrowserBindings {
             .to_vec();
         payload.extend(allocations);
         let mut result = EventOverlay::new(EventOutcome::Accepted(payload));
-        apply_rows(&mut world, &run.changes, &policy.partition.to_le_bytes());
-        for (k, (position, _)) in &world.row_order {
-            if before
-                .get(&(k.relation, *k.id.as_bytes()))
-                .is_some_and(|row| {
-                    row.occurrence.as_deref() != Some(position.to_be_bytes().as_slice())
-                })
-            {
-                edited.insert(k.clone());
+        let bounds = |relation| {
+            let key = |byte| commonfabric_core_exec::RowKey {
+                relation,
+                id: Id::from_bytes([byte; 32]),
+            };
+            key(0)..=key(255)
+        };
+        let positions = reordered
+            .iter()
+            .flat_map(|&r| world.row_order.range(bounds(r)))
+            .map(|(k, (pos, _))| (k.clone(), *pos))
+            .collect::<BTreeMap<_, _>>();
+        apply_rows(world, &run.changes, &policy.partition.to_le_bytes());
+        for relation in reordered {
+            for (k, (position, _)) in world.row_order.range(bounds(relation)) {
+                if positions.get(k) != Some(position) {
+                    edited.insert(k.clone());
+                }
             }
         }
         for row_key in edited {
@@ -645,13 +764,14 @@ impl BrowserBindings {
                 continue;
             }
             let id = *row_key.id.as_bytes();
+            let before = overlay.get(k, &id)?;
             let Some(data) = world.rows.get(&row_key) else {
-                if before.contains_key(&(r, id)) {
+                if before.is_some() {
                     result.deletes.push((k, id));
                 }
                 continue;
             };
-            let mut row = before.remove(&(r, id)).unwrap_or_else(|| {
+            let mut row = before.unwrap_or_else(|| {
                 empty(
                     id,
                     actor.principal.0,
@@ -681,7 +801,14 @@ impl BrowserBindings {
             for (field, value) in &data.fields {
                 row.field_labels.insert(field.0, resolve(&value.label)?);
                 if !matches!(*value.value, Value::Undefined) {
-                    row.fields.insert(field.0, stored(value)?);
+                    row.fields.insert(
+                        field.0,
+                        checked(client::encode_field(
+                            plan,
+                            plan.relations[&r].fields[field].ty.ty,
+                            value,
+                        ))?,
+                    );
                 }
             }
             for (index, class) in &mut row.visibility {
@@ -710,19 +837,7 @@ impl BrowserBindings {
             .installed
             .verified();
         let plan = verified.executable();
-        let policy = self.policy(
-            plan,
-            read.labels,
-            actor,
-            read.sequencer.coarse_time_ms().max(
-                i64::try_from(
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)?
-                        .as_secs(),
-                )? * 1000,
-            ),
-        )?;
-
+        let policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
         let subscription = BrowserSubscription {
             id: request.sub_id,
             space: request.space,
@@ -733,7 +848,13 @@ impl BrowserBindings {
                 .ok_or("Invalid parameters")?,
             window: window(&request.window)?,
         };
-        let rows = image(read.store(), plan, actor.principal)?;
+        let demand = Demand::new(plan, subscription.clone(), &policy)?;
+        let rows = world::rows(
+            self.root.as_ref().ok_or("Missing image")?,
+            plan,
+            actor.principal,
+            demand.relations.iter().copied(),
+        )?;
         let classes = table(read.labels, &policy, &rows)?
             .into_iter()
             .collect::<Vec<_>>();
@@ -780,13 +901,7 @@ impl BrowserBindings {
             return Err("Expected first".into());
         };
         checked(peer.recipient.admit(&checked_first))?;
-        peer.demand.insert(
-            request.sub_id,
-            Demand {
-                subscription,
-                rows: first.rows.into_iter().map(|r| (r.row.id, r)).collect(),
-            },
-        );
+        peer.demand.insert(request.sub_id, demand);
         Ok(reply)
     }
 
@@ -797,10 +912,12 @@ impl BrowserBindings {
         labels: &LabelStore,
         request: Option<&WindowMessage>,
         settlements: Vec<client::Settlement>,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
     ) -> HostResult<FrameDelivery> {
         let peer = &self.peers[&id];
         let mut classes = BTreeMap::new();
         let mut states = Vec::new();
+        let mut expanded = Vec::new();
         let mut frame = client::Frame {
             sequence: 1,
             deltas: vec![],
@@ -815,27 +932,75 @@ impl BrowserBindings {
                 .installed
                 .verified();
             let plan = verified.executable();
-            let policy = self.policy(plan, labels, peer.actor, seq.coarse_time_ms())?;
-            let rows = image(seq.store(), plan, peer.actor.principal)?;
-            classes.extend(table(labels, &policy, &rows)?);
-            let next = rows
-                .into_iter()
-                .map(|r| (r.row.id, r))
-                .collect::<BTreeMap<_, _>>();
+            let root = self.root.as_ref().ok_or("Missing image")?;
             let mut edits = Vec::new();
-            for (id, prior) in &demand.rows {
-                if !next.contains_key(id) {
-                    edits.push(client::RowEdit::Remove {
-                        relation: prior.relation,
-                        id: *id,
-                    })
+            for &(k, id) in changed {
+                if k.lineage != plan.header.lineage || !demand.relations.contains(&k.relation) {
+                    continue;
+                }
+                let source = root.relation(k).ok_or("Missing loaded relation")?;
+                let current = source
+                    .slot(&id)
+                    .and_then(|slot| source.row(slot))
+                    .filter(|row| visible(plan, k.relation, row, peer.actor.principal));
+                match (current, peer.recipient.confirmed(sub, &id)) {
+                    (Some(row), prior) if prior.is_none_or(|old| old.row != row) => {
+                        edits.push(client::RowEdit::Put(Box::new(ConfirmedRow {
+                            relation: k.relation,
+                            row,
+                        })));
+                    }
+                    (None, Some(_)) => edits.push(client::RowEdit::Remove {
+                        relation: k.relation,
+                        id,
+                    }),
+                    _ => {}
                 }
             }
-            for (id, row) in &next {
-                if demand.rows.get(id).is_none_or(|old| old.row != row.row) {
-                    edits.push(client::RowEdit::Put(Box::new(row.clone())))
+            // A direct verb invocation can allocate outside a template's declared
+            // reads. Admit those relations and their targets with the receipt.
+            let mut additions = BTreeSet::new();
+            for allocation in frame
+                .settlements
+                .iter()
+                .filter(|s| peer.recipient.pending_subscription(&s.id) == Some(sub))
+                .flat_map(|s| &s.allocations)
+            {
+                if let Some(&(k, _)) = changed
+                    .iter()
+                    .find(|(k, id)| k.lineage == plan.header.lineage && id == &allocation.confirmed)
+                    && !demand.relations.contains(&k.relation)
+                {
+                    additions.insert(k.relation);
                 }
             }
+            if !additions.is_empty() {
+                demand::include_targets(plan, &mut additions);
+                let incoming = world::rows(
+                    root,
+                    plan,
+                    peer.actor.principal,
+                    additions.difference(&demand.relations).copied(),
+                )?;
+                edits.extend(
+                    incoming
+                        .into_iter()
+                        .map(|row| client::RowEdit::Put(Box::new(row))),
+                );
+                expanded.push((sub, additions));
+            }
+            if request.is_none() && edits.is_empty() {
+                continue;
+            }
+            let policy = self.policy(plan, labels, peer.actor, policy_time(seq)?)?;
+            let updates = edits
+                .iter()
+                .filter_map(|edit| match edit {
+                    client::RowEdit::Put(row) => Some(row.as_ref().clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            classes.extend(table(labels, &policy, &updates)?);
             let pos = seq.durable();
             frame.deltas.push(client::ConfirmedDelta {
                 window: request.map(|w| window(&w.window)).transpose()?,
@@ -846,11 +1011,14 @@ impl BrowserBindings {
                 policy: Some(policy.clone()),
                 edits,
             });
-            states.push((sub, verified, policy, next));
+            states.push((sub, verified, policy));
+        }
+        if frame.deltas.is_empty() && frame.settlements.is_empty() {
+            return Ok(FrameDelivery::default());
         }
         let releases = states
             .iter()
-            .map(|(sub, plan, policy, _)| {
+            .map(|(sub, plan, policy)| {
                 (
                     *sub,
                     Release {
@@ -875,8 +1043,12 @@ impl BrowserBindings {
         };
         let peer = self.peers.get_mut(&id).unwrap();
         peer.recipient = delivery.into_recipient();
-        for (sub, _, _, rows) in states {
-            peer.demand.get_mut(&sub).unwrap().rows = rows;
+        for (sub, additions) in expanded {
+            peer.demand
+                .get_mut(&sub)
+                .unwrap()
+                .relations
+                .extend(additions);
         }
         Ok(FrameDelivery {
             dictionaries: reply.dictionaries,
@@ -886,12 +1058,25 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn preinstall(&mut self, store: &Store) -> HostResult<()> {
+        self.preflight(store)
+    }
+
+    fn load(&mut self, store: &Store) -> HostResult<Option<MemoryImage>> {
+        Ok(Some(world::load(store, &self.assets)?))
+    }
+
+    fn publish(&mut self, root: &image::Root) {
+        self.root = Some(root.clone());
+    }
+
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.initialize(store)
     }
     fn event_preparer(&self) -> EventPreparer {
         let assets = self.assets.clone();
-        Box::new(move |_, message| {
+        let supplied = self.supplied.clone();
+        Box::new(move |actor, message| {
             let plan_hash = message.instance.as_slice().try_into().ok()?;
             let verified = assets
                 .entries
@@ -903,15 +1088,22 @@ impl Bindings for BrowserBindings {
                 .interface
                 .verbs
                 .get(&VerbId(message.verb))?;
-            if !message.session_values.is_empty() || message.evidence.is_some() {
+            if message.evidence.is_some() {
                 return None;
+            }
+            let mut arguments = vec![LoggedArgument {
+                value: message.arguments.clone(),
+                label: 0,
+            }];
+            if !message.session_values.is_empty() {
+                arguments.push(LoggedArgument {
+                    value: message.session_values.clone(),
+                    label: *supplied.get(&actor.principal.0)?,
+                });
             }
             Some(EventInput {
                 plan_hash,
-                arguments: vec![LoggedArgument {
-                    value: message.arguments.clone(),
-                    label: 0,
-                }],
+                arguments,
                 fuel: NonZeroU64::new(1_000_000)?,
             })
         })
@@ -952,6 +1144,7 @@ impl Bindings for BrowserBindings {
             read.labels,
             Some(&request),
             vec![],
+            &[],
         ) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
@@ -980,15 +1173,19 @@ impl Bindings for BrowserBindings {
         request: &AdmittedRequest,
         overlay: &mut OverlayView,
         labels: &LabelStore,
+        worlds: &mut Worlds,
     ) -> binding::Result<EventOverlay> {
-        Ok(self
-            .evaluate(verified, request, overlay, labels)
-            .unwrap_or_else(|error| {
-                eprintln!("Event refused: {error}");
-                EventOverlay::new(EventOutcome::Refused(RefusalReason::Refused(
-                    "refused".into(),
-                )))
-            }))
+        let result = self
+            .evaluate(verified, request, overlay, labels, worlds)
+            .map_err(|error| {
+                eprintln!("Event preparation failed: {error}");
+                error
+                    .downcast::<binding::Error>()
+                    .map(|e| *e)
+                    .unwrap_or(binding::Error::Format("Event preparation failed"))
+            })?;
+        worlds.observe(&result);
+        Ok(result)
     }
 
     fn release(
@@ -998,13 +1195,13 @@ impl Bindings for BrowserBindings {
         report: BatchReport,
     ) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
-        let mut images = BTreeMap::new();
+
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         for (request, (ingress, decision)) in events.iter().zip(report.outcomes) {
             if request.ingress() != ingress {
                 return Err("Mismatched ingress".into());
             }
-            let mut outcome = Self::redeliver(decision)?;
+            let outcome = Self::redeliver(decision)?;
             if let Some(peer) = self.peers.get_mut(&request.session.id)
                 && let Some((&sub, _)) = peer
                     .demand
@@ -1014,41 +1211,23 @@ impl Bindings for BrowserBindings {
                 let id = request.message.client_event_id.clone();
                 checked(peer.recipient.pending(sub, id.clone()))?;
                 let mut confirmed = Vec::new();
-                let status = if let Outcome::Committed { allocations } = &mut outcome {
-                    // Later writes in the batch can retire a just-created row.
-                    let hash = PlanHash(request.target.instance);
-                    let image_key = (hash, request.session.principal.0);
-                    if allocations.len() > 4
-                        && let std::collections::btree_map::Entry::Vacant(entry) =
-                            images.entry(image_key)
-                    {
-                        let plan = self.assets.entries[&hash].installed.verified();
-                        entry.insert(
-                            image(
-                                resources.sequencer.store(),
-                                plan.executable(),
-                                request.session.principal,
-                            )?
-                            .into_iter()
-                            .map(|r| r.row.id)
-                            .collect::<BTreeSet<_>>(),
-                        );
-                    }
-                    let mut encoded = Vec::new();
-                    for bytes in allocations[4..].chunks_exact(72) {
-                        let row = bytes[40..].try_into()?;
-                        if images[&image_key].contains(&row) {
-                            confirmed.push(client::Allocation {
-                                site: SiteId(bytes[..32].try_into()?),
-                                ordinal: u64::from_le_bytes(bytes[32..40].try_into()?),
-                                confirmed: row,
-                            });
-                            encoded.extend_from_slice(bytes);
+                let status = if let Outcome::Committed {
+                    allocations: payload,
+                } = &outcome
+                {
+                    confirmed = allocations(payload)?;
+                    let plan = self.assets.entries[&PlanHash(request.target.instance)]
+                        .installed
+                        .verified();
+                    let root = self.root.as_ref().ok_or("Missing image")?;
+                    for item in &confirmed {
+                        if !plan.executable().relations.keys().any(|&r| {
+                            root.relation(key(plan.executable(), r))
+                                .is_some_and(|source| source.slot(&item.confirmed).is_some())
+                        }) {
+                            checked(peer.recipient.retired(&id, item.confirmed))?;
                         }
                     }
-                    allocations.clear();
-                    allocations.extend_from_slice(&u32::try_from(confirmed.len())?.to_le_bytes());
-                    allocations.extend(encoded);
                     client::Outcome::Committed
                 } else {
                     client::Outcome::Refused
@@ -1071,9 +1250,12 @@ impl Bindings for BrowserBindings {
                 resources.labels,
                 None,
                 replies.remove(&id).unwrap_or_default(),
+                &report.changed,
             ) {
                 Ok(frame) => {
-                    delivery.frames.insert(id, frame);
+                    if !frame.deltas.is_empty() {
+                        delivery.frames.insert(id, frame);
+                    }
                 }
                 Err(error) => {
                     eprintln!("Closing session after refused delivery: {error}");
@@ -1088,6 +1270,14 @@ impl Bindings for BrowserBindings {
 /// A binding supplies the host environment for a verified plan. The space
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
+    fn preinstall(&mut self, _store: &Store) -> HostResult<()> {
+        Ok(())
+    }
+    fn load(&mut self, _store: &Store) -> HostResult<Option<MemoryImage>> {
+        Ok(None)
+    }
+    fn publish(&mut self, _root: &image::Root) {}
+
     fn open(&mut self, store: &mut Store) -> HostResult<()>;
     fn event_preparer(&self) -> EventPreparer;
     fn subscribe(
@@ -1109,6 +1299,7 @@ pub trait Bindings {
         event: &AdmittedRequest,
         overlay: &mut OverlayView,
         labels: &LabelStore,
+        worlds: &mut Worlds,
     ) -> binding::Result<EventOverlay>;
     fn release(
         &mut self,
@@ -1119,6 +1310,9 @@ pub trait Bindings {
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
         Ok(match outcome {
             EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
+            EventOutcome::Refused(RefusalReason::Refused(reason)) => Outcome::Refused {
+                reason: reason.encode_utf16().collect(),
+            },
             EventOutcome::Refused(_) => Outcome::Refused {
                 reason: "refused".encode_utf16().collect(),
             },
@@ -1130,6 +1324,8 @@ pub trait Bindings {
 pub struct ExecSpaceCore<B = BrowserBindings> {
     assets: Arc<PlanAssets>,
     bindings: B,
+    image: Option<MemoryImage>,
+    observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
 }
 
 impl ExecSpaceCore {
@@ -1142,15 +1338,31 @@ impl ExecSpaceCore {
 }
 
 impl<B: Bindings> ExecSpaceCore<B> {
+    /// Reports binding measurements immediately after each durable batch.
+    pub fn observe_commits(&mut self, observer: impl Fn(usize, binding::Work) + Send + 'static) {
+        self.observer = Some(Box::new(observer));
+    }
+
     pub fn bind(assets: Arc<PlanAssets>, bindings: B) -> Self {
-        Self { assets, bindings }
+        Self {
+            assets,
+            bindings,
+            image: None,
+            observer: None,
+        }
     }
 }
 
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
+        self.bindings.preinstall(store)?;
         self.assets.install(store)?;
-        self.bindings.open(store)
+        self.bindings.open(store)?;
+        self.image = self.bindings.load(store)?;
+        if let Some(image) = &self.image {
+            self.bindings.publish(image.sequenced());
+        }
+        Ok(())
     }
     fn event_preparer(&self) -> EventPreparer {
         self.bindings.event_preparer()
@@ -1202,17 +1414,35 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 request,
                 overlay,
                 resources.labels,
+                resources.worlds,
             )
         };
         resources.sequencer.store().take_work();
-        let report = resources.sequencer.submit(
-            events.iter().map(AdmittedRequest::queued).collect(),
-            &mut run,
-            BatchOptions {
-                coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
-                ..Default::default()
-            },
-        )?;
+        let queued = events.iter().map(AdmittedRequest::queued).collect();
+        let options = BatchOptions {
+            coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
+            ..Default::default()
+        };
+        let report = match &mut self.image {
+            Some(image) => resources
+                .sequencer
+                .submit_with_image(queued, &mut run, options, image),
+            None => resources.sequencer.submit(queued, &mut run, options),
+        };
+        let report = match report {
+            Ok(report) => report,
+            Err(error) => {
+                *resources.worlds = Worlds::default();
+                return Err(error.into());
+            }
+        };
+        if let Some(observer) = &self.observer {
+            observer(events.len(), resources.sequencer.store().take_work());
+        }
+        resources.worlds.committed();
+        if let Some(image) = &self.image {
+            self.bindings.publish(image.sequenced());
+        }
         self.bindings.release(resources, events, report)
     }
 }

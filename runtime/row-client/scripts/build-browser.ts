@@ -1,6 +1,5 @@
 /** Builds a standalone browser directory and a private instance descriptor. */
 
-import { atomKinds } from "../../../base/pattern-compiler/src/plan/schema.ts";
 import { fromFileUrl, resolve } from "@std/path";
 import {
   decodeExecutablePlan,
@@ -21,6 +20,7 @@ export async function build(
   entry: string,
   directory: string,
   listen = "127.0.0.1:8090",
+  bootstrapPath?: string,
 ) {
   const output = resolve(directory);
   const assets = resolve(output, "public");
@@ -36,13 +36,15 @@ export async function build(
     resolve(entry),
     "--out-plan",
     path,
+    "--out-debug",
+    resolve(output, "instance.debug"),
     "--out-lock",
     lockPath,
   );
   const lock = parsePlanLock(await Deno.readTextFile(lockPath));
   const plan = decodeExecutablePlan(await Deno.readFile(path));
   const inputs: number[][] = [];
-  const identities = [];
+
   for (const [name, id] of Object.entries(lock.relations.active)) {
     const relation = plan.relations.get(id)!;
     const suffix = "/" + relation.scope.variant;
@@ -53,49 +55,15 @@ export async function build(
         const input = lock.exports.active[key];
         if (plan.inputs.has(input)) inputs.push([input, id, field]);
       }
-      const type = relation.fields.get(field)!.ty;
-      const ref = plan.types[type.ty];
-      if (
-        type.requiresIntegrity === undefined || ref.variant !== "Reference" ||
-        ref.kind.variant !== "RowRef"
-      ) continue;
-      const requirement = plan.policies.get(type.requiresIntegrity)?.integrity;
-      if (
-        relation.scope.variant !== "PerUser" ||
-        requirement?.variant !== "Atom" ||
-        requirement.atom.kind !== atomKinds.RepresentsPrincipal
-      ) continue;
-      const [subject] = requirement.atom.parameters;
-      if (
-        subject?.variant !== "Context" || subject.value.variant !== "Principal"
-      ) continue;
-      const target = ref.kind.rowType;
-      if (
-        [...plan.relations.values()].filter((def) => def.rowType === target)
-          .length !== 1
-      ) throw new Error("Ambiguous profile relation");
-      for (const [relation, def] of plan.relations) {
-        if (def.rowType !== target) continue;
-        const fields = [...def.fields];
-        const candidates = fields.filter(([, f]) =>
-          plan.types[f.ty.ty].variant === "Principal"
-        );
-        const principal = candidates.length === 1
-          ? candidates[0][0]
-          : undefined;
-        const display = fields.find(([, f]) =>
-          plan.types[f.ty.ty].variant === "String"
-        )?.[0];
-        if (principal !== undefined) {
-          identities.push({
-            selection: [id, field],
-            relation,
-            principal,
-            display,
-          });
-        }
-      }
     }
+  }
+  const descriptor: unknown = bootstrapPath
+    ? JSON.parse(await Deno.readTextFile(bootstrapPath))
+    : {};
+  if (
+    !descriptor || typeof descriptor !== "object" || Array.isArray(descriptor)
+  ) {
+    throw new Error("Expected a bootstrap object");
   }
   await run(
     core,
@@ -146,7 +114,7 @@ export async function build(
         plans: [path],
         database: resolve(output, "space.db"),
         static_dir: assets,
-        bootstrap: { inputs, identities },
+        bootstrap: { inputs, ...descriptor },
       },
       null,
       2,
@@ -161,9 +129,21 @@ export async function build(
 }
 
 if (import.meta.main) {
-  const [
-    entry = "base/pattern-language/survey/lunch-poll/main.tsx",
-    output = await Deno.makeTempDir(),
-  ] = Deno.args;
-  console.log((await build(entry, output)).join(" "));
+  const [entry, output, flag, descriptor] = Deno.args;
+  if (
+    !entry || Deno.args.length > 4 ||
+    (flag !== undefined && (flag !== "--bootstrap" || !descriptor))
+  ) {
+    throw new Error(
+      "Usage: build-browser.ts ENTRY [OUTPUT [--bootstrap FILE]]",
+    );
+  }
+  console.log(
+    (await build(
+      entry,
+      output ?? await Deno.makeTempDir(),
+      undefined,
+      descriptor,
+    )).join(" "),
+  );
 }

@@ -1,5 +1,10 @@
 /** Mounts one verified instance in a local authenticated development session. */
 
+import {
+  decodeExecutablePlan,
+  decodePlan,
+  encodeExecutablePlan,
+} from "../../../base/pattern-compiler/src/plan/codec.ts";
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import {
   bindWasmCore,
@@ -56,6 +61,15 @@ class TextControl extends HTMLElement {
 
 customElements.define("cf-input", TextControl);
 
+/** Returns the executable digest for either canonical file envelope. */
+function planHash(bytes: Uint8Array): string {
+  try {
+    return encodeExecutablePlan(decodePlan(bytes).executable).planHash.toHex();
+  } catch {
+    return encodeExecutablePlan(decodeExecutablePlan(bytes)).planHash.toHex();
+  }
+}
+
 /** Loads the development identity list and opens a challenge-bound socket. */
 async function mount() {
   const metadata = await (await fetch("/api/bootstrap")).json();
@@ -79,6 +93,9 @@ async function mount() {
     fetch("/plans/" + instance.planHash + ".plan").then((r) => r.bytes()),
     WebAssembly.instantiateStreaming(fetch("/commonfabric_core_wasm.wasm"), {}),
   ]);
+  if (planHash(plan) !== instance.planHash) {
+    throw new Error("Unexpected installed plan");
+  }
   const socket = new WebSocket(
     new URL("/ws", location.origin.replace(/^http/, "ws")),
     "cf-row-v1",
@@ -111,8 +128,7 @@ async function mount() {
         const hash = plans.bytes(32).toHex();
         const bytes = plans.blob();
         if (
-          hash === instance.planHash && plan.length === bytes.length &&
-          plan.every((b, i) => b === bytes[i])
+          hash === instance.planHash && planHash(bytes) === hash
         ) return;
       }
       throw new Error("Plan does not match the installed executable");

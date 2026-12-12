@@ -272,6 +272,8 @@ pub struct BatchReport {
     pub refused: usize,
     /// Upserts and deletes submitted by accepted handlers, before coalescing.
     pub handler_row_writes: usize,
+    /// Net row keys published by this turn.
+    pub changed: Vec<RowKey>,
     /// Durable relation writes attributable to accepted handlers.
     pub physical_row_writes: usize,
     /// Additional durable relation writes attributable only to derivation.
@@ -412,7 +414,7 @@ impl<'a> Sequencer<'a> {
         self.submit_batch(events, handler, options, BatchMode::Live, None)
     }
 
-    pub(crate) fn submit_with_image(
+    pub fn submit_with_image(
         &mut self,
         events: Vec<QueuedEvent>,
         handler: &mut (impl BatchHandler + ?Sized),
@@ -642,6 +644,7 @@ impl<'a> Sequencer<'a> {
         crate::log::sql_position(pending.positions.batch)?;
         for mut event in events {
             let mut view = OverlayView {
+                predecessors: &pending.events,
                 base: BatchView {
                     snapshot,
                     changes: &pending.rows.changes,

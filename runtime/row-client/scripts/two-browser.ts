@@ -91,6 +91,14 @@ try {
     "base/pattern-language/survey/lunch-poll/main.tsx",
     dir,
     "127.0.0.1:0",
+    "runtime/row-client/demo/lunch-poll.json",
+  );
+  // HTTP serves the original file with debug data. First deliveries contain
+  // only executable bytes, and both must identify the same installed plan.
+  await Deno.writeFile(
+    dir + "/instance.plan",
+    await Deno.readFile(dir + "/instance.debug"),
+    { append: true },
   );
   const server = new Deno.Command(cmd, { args, stderr: "piped" }).spawn();
   try {
