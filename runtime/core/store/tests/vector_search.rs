@@ -11,7 +11,7 @@ use commonfabric_core_oplib::{
     vector::{Metric, Vector, distance},
 };
 use commonfabric_core_store::{
-    binding::{Reader, Store},
+    binding::{Reader, Retention, Store},
     vectors::{
         Cursor, Data, Entry, Image, Index, Maintained, Query, Results, RowKey, RowMode,
         SearchError, Source,
@@ -619,10 +619,6 @@ fn overwrite_and_removal_leave_no_old_vector_in_database_or_wal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("erase.sqlite");
     let wal = path.with_extension("sqlite-wal");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM;")
-        .unwrap();
     let mut store = store(&path, FIRST);
     let db = Connection::open(&path).unwrap();
     let first = entry(0, &[14.234567, -391.523, 75.2546, 55.452342]);
@@ -635,24 +631,30 @@ fn overwrite_and_removal_leave_no_old_vector_in_database_or_wal() {
             .windows(bytes.len())
             .any(|v| v == bytes)
     };
-    let vacuum = || {
-        db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")
+    let vacuum = |store: &mut Store| {
+        store
+            .retain_and_reclaim(Retention {
+                keep_from: 0,
+                now_ms: 0,
+                retry_window_ms: 0,
+                vacuum_pages: 64,
+            })
             .unwrap();
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
     };
     seed(&mut store, FIRST, &[first.clone(), survivor.clone()]);
-    vacuum();
+    vacuum(&mut store);
     assert!(contains(&path, &first));
     store
         .write(|w| w.change_vector_index(FIRST, Some(&first), Some(&second)))
         .unwrap();
-    vacuum();
+    vacuum(&mut store);
     assert!(contains(&path, &second));
     assert!(!contains(&path, &first));
     store
         .write(|w| w.change_vector_index(FIRST, Some(&second), None))
         .unwrap();
-    vacuum();
+    vacuum(&mut store);
     for file in [&path, &wal] {
         for row in [&first, &second] {
             assert!(!contains(file, row));

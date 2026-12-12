@@ -136,6 +136,7 @@ impl Database {
     pub(super) fn configure(&self) -> Result<()> {
         self.run(|db| {
             db.pragma_update(None, "synchronous", "FULL")?;
+            db.pragma_update(None, "secure_delete", true)?;
             db.pragma_update(None, "wal_autocheckpoint", 0)?;
             db.pragma_update(None, "mmap_size", 0)?;
             #[cfg(target_os = "macos")]

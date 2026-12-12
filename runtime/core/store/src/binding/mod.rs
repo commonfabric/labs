@@ -6,6 +6,7 @@ mod checkpoint;
 mod connection;
 mod probe;
 mod read_gate;
+mod retention;
 mod rows;
 
 #[cfg(test)]
@@ -39,17 +40,19 @@ use self::{
 pub use backfill::Backfill;
 pub use connection::Work;
 pub(crate) use connection::{Database, DatabaseIdentity, ReadOnlyDb};
+pub(crate) use retention::retire_blob;
+pub use retention::{Retention, RetentionProgress};
 pub(crate) use rows::{
-    BLOB_THRESHOLD, BlobCache, column_key, external_hash, fetch_blob, load_column, release_blob,
-    retain_blob,
+    BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
+    release_blob, retain_blob,
 };
 pub use rows::{ReferenceLabels, Row, RowLabels, Window};
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
 const WAL_BATCH_FRAMES: i32 = 512;
-// This format keys exact deadlines by label position.
-const FORMAT: &[u8] = b"4";
+// Change entries own their blob hashes across index definition changes.
+const FORMAT: &[u8] = b"5";
 
 /// Maximum WAL pages for request-length readers and batches of up to 512 WAL
 /// frames. The writer applies backpressure before beginning at 512 frames.
@@ -86,6 +89,12 @@ pub enum Error {
         offset: u64,
     },
 
+    /// Catch-up requires a fresh snapshot of this partition.
+    BelowChangeFloor {
+        partition: u32,
+        floor: u64,
+    },
+
     CheckpointBusy,
     CheckpointClosed,
     ReadersOpen,
@@ -113,6 +122,10 @@ impl fmt::Display for Error {
             }
             Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
             Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
+            Self::BelowChangeFloor { partition, floor } => write!(
+                formatter,
+                "Partition {partition} requires a fresh snapshot below position {floor}"
+            ),
             Self::CheckpointBusy => {
                 formatter.write_str("A read snapshot is holding back the WAL checkpoint")
             }
@@ -225,6 +238,7 @@ pub struct Store {
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
+    pub(crate) retry_limits: crate::events::RetryLimits,
     _lock: lock::SpaceLock,
 }
 
@@ -326,6 +340,7 @@ impl Store {
             if managed {
                 db.keep_wal_on_close()?;
             }
+            retention::prepare(&db, generation)?;
             let (checkpointer, page_size) = Self::configure_writer(&db, &path, managed)?;
             let head = Self::prepare_metadata(
                 &db,
@@ -349,6 +364,7 @@ impl Store {
                 path,
                 page_size,
                 readers: Arc::default(),
+                retry_limits: Default::default(),
                 _lock: lock,
             },
             head,
@@ -382,6 +398,8 @@ impl Store {
             })?;
             if versions.as_slice() == [b"3"] {
                 migrate_deadline_positions(db)?;
+            }
+            if versions.as_slice() == [b"3"] || versions.as_slice() == [b"4"] {
                 db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
             } else if versions.as_slice() != [FORMAT] {
                 return Err(Error::Format("Unsupported store format"));
@@ -827,6 +845,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
         |row| row.get::<_, Vec<u8>>(0),
     )?;
     Ok(ready.as_slice() == [FORMAT]
+        && db.query("PRAGMA auto_vacuum", [], |row| row.get::<_, i32>(0))? == [2]
         && crate::log::meta(db, "batch")? == crate::log::meta(db, "complete_log_positions")?)
 }
 
@@ -1239,6 +1258,8 @@ mod tests {
                 assert_eq!(mode, ["wal"]);
                 for (pragma, expected) in [
                     ("synchronous", 2),
+                    ("secure_delete", 1),
+                    ("auto_vacuum", 2),
                     ("busy_timeout", 2_000),
                     ("wal_autocheckpoint", 0),
                     #[cfg(target_os = "macos")]

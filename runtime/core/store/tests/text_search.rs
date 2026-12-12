@@ -778,11 +778,6 @@ fn leaves_a_search_write_uncommitted() {
 fn removal_erases_old_tokens_from_database_and_wal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.sqlite");
-    let setup = Connection::open(&path).unwrap();
-    setup
-        .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
-        .unwrap();
-    drop(setup);
     let mut store = store(&path);
     create(&mut store, FIRST);
     const FIRST_TOKEN: &str = "orchidplainswoodpeckerjanuary";
@@ -818,7 +813,13 @@ fn removal_erases_old_tokens_from_database_and_wal() {
         .write(|writer| change(writer, FIRST, Some(&second), None))
         .unwrap();
 
-    db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")
+    store
+        .retain_and_reclaim(binding::Retention {
+            keep_from: 0,
+            now_ms: 0,
+            retry_window_ms: 0,
+            vacuum_pages: 64,
+        })
         .unwrap();
     assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
     for token in [FIRST_TOKEN, NEXT_TOKEN] {

@@ -1826,3 +1826,106 @@ fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
         }]
     );
 }
+
+#[test]
+fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership() {
+    use commonfabric_core_store::binding::Retention;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.sqlite");
+    let mut store = Store::open(&path).unwrap();
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    relation.fields.get_mut(&FieldId(2)).unwrap().storage = StorageClass::Column;
+    relation.indexes.insert(
+        SearchIndexId(17),
+        IndexDef::Ordered {
+            keys: vec![OrderKey {
+                column: OrderColumn::Field { field: FieldId(2) },
+                direction: Direction::Descending,
+            }],
+        },
+    );
+    store.install_plan(&plan).unwrap();
+    use commonfabric_core_ir::identity::{Cause, SiteId, mint};
+    let cause = Cause::Created {
+        ingress: 1,
+        site: SiteId([4; 32]),
+        ordinal: 1,
+    };
+    let identity = mint(&store.space_identity().unwrap(), &cause);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    for n in 1..=3 {
+        seq.submit(
+            vec![event(n)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = accepted();
+                match n {
+                    1 => {
+                        let mut item = row(1, 7, 9);
+                        item.fields.insert(2, Value::Bytes(vec![123; 8192]));
+                        overlay.upserts.push((RELATION, item));
+                    }
+                    2 => overlay.deletes.push((RELATION, id(1))),
+                    _ => {}
+                }
+                Ok(overlay)
+            },
+            BatchOptions::default(),
+        )
+        .unwrap();
+    }
+    store.park().unwrap();
+    // Reproduce a format-4 file larger than the entire recovery WAL allowance.
+    let legacy = Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(
+            "PRAGMA journal_mode = DELETE;
+        ALTER TABLE change_index DROP COLUMN hashes;
+        DROP TABLE change_cursor;
+        DROP TABLE change_floors;
+        DROP TABLE retry_limits;
+        DROP INDEX completed_batch;
+        UPDATE meta SET v = x'34' WHERE k = 'format';
+        INSERT INTO meta VALUES ('large', zeroblob(5242880));
+        PRAGMA auto_vacuum = NONE;
+        VACUUM;
+        PRAGMA journal_mode = WAL;",
+        )
+        .unwrap();
+    drop(legacy);
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.space_identity().unwrap().verifies(&cause, &identity));
+    assert_eq!(record(&store, 0, 2).header.partition_positions[&7], 2);
+    let inspect = Connection::open(&path).unwrap();
+    assert_eq!(
+        inspect
+            .query_row("PRAGMA auto_vacuum", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        inspect
+            .query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "wal"
+    );
+    assert_eq!(count(&inspect, "change_index_blobs"), 1);
+    for _ in 0..3 {
+        store
+            .retain_and_reclaim(Retention {
+                keep_from: 3,
+                now_ms: 100,
+                retry_window_ms: 10,
+                vacuum_pages: 1,
+            })
+            .unwrap();
+    }
+    assert_eq!(count(&inspect, "blobs"), 0);
+    assert_eq!(count(&inspect, "change_index_blobs"), 0);
+    assert_eq!(count(&inspect, "events"), 1);
+    assert_eq!(count(&inspect, "batch_log"), 1);
+    assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
+    drop(inspect);
+    drop(store);
+    assert_eq!(record(&Store::open(&path).unwrap(), 0, 3).header.batch, 3);
+}

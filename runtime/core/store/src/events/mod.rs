@@ -8,6 +8,7 @@ mod rows;
 use std::{
     collections::{HashMap, hash_map::Entry},
     num::NonZeroU64,
+    sync::{Arc, Mutex},
 };
 
 use rusqlite::types::ValueRef;
@@ -208,9 +209,9 @@ impl<'journal> EventAdmission<'journal> {
         let ingress =
             IngressReservations::open(&mut store, config.block_size, journal_bound, journal)?;
         Ok(Self {
+            retries: RetryCache::new(config, &store),
             store,
             ingress,
-            retries: RetryCache::new(config),
         })
     }
 
@@ -256,7 +257,7 @@ impl<'journal> EventAdmission<'journal> {
         let decision = self.retries.admit(
             (principal, target),
             retry_key,
-            i128::from(now_ms) - i128::from(client_created_at_ms),
+            (client_created_at_ms, now_ms),
             &mut (&mut self.store, &mut self.ingress),
             |(store, _), scope| find_retry(store.db(), scope.principal, scope.target, &scope.key),
             |(store, ingress)| ingress.allocate(store).map(Some),
@@ -309,13 +310,19 @@ impl<'journal> EventAdmission<'journal> {
         outcomes: &[EventOutcome<'_>],
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
+        let ids = || outcomes.iter().map(|item| item.event.ingress);
+        let through = self.retries.limits.latest(ids());
         let value = self.store.write(|writer| {
             let value = write(writer)?;
             for completed in outcomes {
                 record_committed(writer, completed.event, batch, completed.outcome)?;
             }
+            if let Some(through) = through {
+                record_limit(writer, batch, through)?;
+            }
             Ok(value)
         })?;
+        self.retries.limits.release(ids());
         for completed in outcomes {
             let event = completed.event;
             if let Some(key) = &event.retry_key {
@@ -351,7 +358,7 @@ impl ReadAdmission {
         Ok(Self {
             reader: store.reader()?,
             ingress,
-            retries: RetryCache::new(config),
+            retries: RetryCache::new(config, store),
         })
     }
 
@@ -368,7 +375,7 @@ impl ReadAdmission {
         self.retries.admit(
             (principal, target),
             retry_key,
-            i128::from(now_ms) - i128::from(client_created_at_ms),
+            (client_created_at_ms, now_ms),
             &mut (&self.reader, &mut self.ingress),
             |(reader, _), scope| {
                 reader
@@ -405,15 +412,45 @@ impl ReadAdmission {
     }
 }
 
+/// Carries the inclusive refusal boundary from either admission queue to
+/// the writer. A client clock can be ahead of the recorded admission time.
+#[derive(Clone, Default)]
+pub(crate) struct RetryLimits(Arc<Mutex<HashMap<IngressId, i64>>>);
+
+impl RetryLimits {
+    pub(crate) fn latest(&self, ids: impl Iterator<Item = IngressId>) -> Option<i64> {
+        let limits = self.0.lock().expect("retry limits");
+        ids.filter_map(|id| limits.get(&id).copied()).max()
+    }
+
+    pub(crate) fn release(&self, ids: impl Iterator<Item = IngressId>) {
+        let mut limits = self.0.lock().expect("retry limits");
+        for id in ids {
+            limits.remove(&id);
+        }
+    }
+}
+
+pub(crate) fn record_limit(writer: &Writer<'_>, batch: u64, through: i64) -> Result<()> {
+    writer.write_op(|db| {
+        db.execute("INSERT INTO retry_limits (batch, through_ms) VALUES (?, ?)
+                    ON CONFLICT(batch) DO UPDATE SET through_ms = max(through_ms, excluded.through_ms)",
+            rusqlite::params![i64::from_le_bytes(batch.to_le_bytes()), through])?;
+        Ok(())
+    })
+}
+
 /// Retry state shared by read-only admission and admission that owns the writer.
 struct RetryCache {
+    limits: RetryLimits,
     retry_window_ms: u64,
     entries: HashMap<RetryScope, RetryState>,
 }
 
 impl RetryCache {
-    fn new(config: AdmissionConfig) -> Self {
+    fn new(config: AdmissionConfig, store: &Store) -> Self {
         Self {
+            limits: store.retry_limits.clone(),
             retry_window_ms: config.retry_window_ms,
             entries: HashMap::new(),
         }
@@ -423,12 +460,12 @@ impl RetryCache {
         &mut self,
         (principal, target): (PrincipalId, EventTarget),
         retry_key: Option<Vec<u8>>,
-        age_ms: i128,
+        (created, now): (i64, i64),
         context: &mut C,
         find: impl FnOnce(&mut C, &RetryScope) -> Result<Option<(IngressId, Vec<u8>)>>,
         allocate: impl FnOnce(&mut C) -> Result<Option<IngressId>>,
     ) -> Result<Option<Admission>> {
-        if age_ms > i128::from(self.retry_window_ms) {
+        if i128::from(now) - i128::from(created) > i128::from(self.retry_window_ms) {
             return Ok(Some(Admission::Refused(
                 AdmissionRefusal::OutsideRetryWindow,
             )));
@@ -464,6 +501,10 @@ impl RetryCache {
                     let Some(ingress) = allocate(context)? else {
                         return Ok(None);
                     };
+                    self.limits.0.lock().expect("retry limits").insert(
+                        ingress,
+                        created.saturating_add_unsigned(self.retry_window_ms),
+                    );
                     *state = RetryState::InFlight(ingress);
                     ingress
                 }
@@ -492,6 +533,7 @@ impl RetryCache {
             if matches!(self.entries.get(&scope), Some(RetryState::InFlight(id)) if *id == event.ingress)
             {
                 self.entries.remove(&scope);
+                self.limits.release(std::iter::once(event.ingress));
             }
         }
     }

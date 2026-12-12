@@ -39,47 +39,142 @@ pub fn history_floor(snapshot: &Snapshot<'_>) -> Result<u64> {
 /// Returns the new floor for the caller to continue in a later transaction.
 pub fn trim_batch_log(store: &mut Store, keep_from: u64) -> Result<u64> {
     let floor = store.write(|writer| {
-        writer.write_op(|db| {
-            if keep_from > head_batch(db)? {
-                return Err(Error::Format("History floor cannot pass the head"));
-            }
-            let floor = meta(db, "history_floor")?;
-            if keep_from <= floor {
-                return Ok(floor);
-            }
-            let next = if floor == 0 {
-                1
-            } else {
-                let removed = read_batch_from(db, floor)?
-                    .ok_or(Error::Format("Batch log has a gap in retained history"))?;
-                for change in removed.prior_rows {
-                    if let PriorRowState::Existed(prior) = change.prior {
-                        for field in prior.changed_fields.into_values() {
-                            if let PriorFieldValue::BlobHash { hash, .. } = field {
-                                release_blob(db, &hash)?;
-                            }
-                        }
-                    }
-                }
-                db.execute(
-                    "DELETE FROM batch_log WHERE batch = ?",
-                    [sql_position(floor)?],
-                )?;
-                floor + 1
-            };
-            db.execute(
-                "INSERT INTO meta VALUES ('history_floor', ?)
-                 ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                [next.to_le_bytes()],
-            )?;
-            #[cfg(all(test, unix))]
-            crate::park::fault::crash("during history trim");
-            Ok(next)
-        })
+        writer.write_op(|db| trim_one(db, keep_from, None).map(|(floor, _)| floor))
     })?;
     #[cfg(all(test, unix))]
     crate::park::fault::crash("after history trim sync");
     Ok(floor)
+}
+
+/// A retry remains admissible at exactly the configured age. Keep its
+/// entire batch until both admission and the durable batch time have aged.
+pub(crate) fn trim_one(
+    db: &Database,
+    keep_from: u64,
+    expiry: Option<(i64, i128)>,
+) -> Result<(u64, bool)> {
+    if keep_from > head_batch(db)? {
+        return Err(Error::Format("History floor cannot pass the head"));
+    }
+    let floor = meta(db, "history_floor")?;
+    if keep_from <= floor {
+        return Ok((floor, false));
+    }
+    if floor != 0 {
+        let removed = read_batch_from(db, floor)?
+            .ok_or(Error::Format("Batch log has a gap in retained history"))?;
+        let latest = removed
+            .events
+            .iter()
+            .map(|event| event.admitted_at_ms)
+            .fold(removed.header.coarse_time_ms, i64::max);
+        if let Some((now, cutoff)) = expiry {
+            if i128::from(latest) >= cutoff
+                || !db
+                    .query(
+                        "SELECT 1 FROM retry_limits WHERE batch = ? AND through_ms >= ?",
+                        params![floor, now],
+                        |_| Ok(()),
+                    )?
+                    .is_empty()
+            {
+                return Ok((floor, true));
+            }
+            purge_batch(db, floor)?;
+        } else {
+            db.execute(
+                "INSERT INTO retry_limits (batch, retired_ms) VALUES (?, ?)
+                 ON CONFLICT(batch) DO UPDATE SET retired_ms = excluded.retired_ms",
+                params![floor, latest],
+            )?;
+        }
+        crate::sequencer::advance_floors(db, removed.header)?;
+        for change in removed.prior_rows {
+            if let PriorRowState::Existed(prior) = change.prior {
+                for field in prior.changed_fields.into_values() {
+                    if let PriorFieldValue::BlobHash { hash, .. } = field {
+                        if expiry.is_some() {
+                            crate::binding::retire_blob(db, &hash)?;
+                        } else {
+                            release_blob(db, &hash)?;
+                        }
+                    }
+                }
+            }
+        }
+        db.execute(
+            "DELETE FROM batch_log WHERE batch = ?",
+            [sql_position(floor)?],
+        )?;
+    }
+    let next = floor + 1;
+    db.execute(
+        "INSERT INTO meta VALUES ('history_floor', ?)
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        [next.to_le_bytes()],
+    )?;
+    #[cfg(all(test, unix))]
+    crate::park::fault::crash("during history trim");
+    Ok((next, false))
+}
+
+fn purge_batch(db: &Database, batch: u64) -> Result<()> {
+    use crate::two_commit::Ticket;
+    // Handoff retries carry the time of the new attempt. Only source
+    // acknowledgment can end their need for the destination receipt.
+    db.execute(
+        "DELETE FROM events WHERE batch = ? AND outcome IS NOT NULL
+         AND (retry_key IS NULL OR length(retry_key) <> ? OR substr(retry_key, 1, ?) <> ?)",
+        params![
+            batch,
+            Ticket::KEY_LENGTH,
+            Ticket::PREFIX.len(),
+            Ticket::PREFIX
+        ],
+    )?;
+    db.execute("DELETE FROM retry_limits WHERE batch = ?", [batch])?;
+    Ok(())
+}
+
+/// Drains one batch of receipts left by log-only trims.
+pub(crate) fn purge_deferred(
+    db: &Database,
+    floor: u64,
+    now: i64,
+    cutoff: i128,
+) -> Result<(bool, bool)> {
+    let Some((batch, through, retired)) = db
+        .query(
+            "SELECT batch, through_ms, retired_ms FROM retry_limits
+         WHERE batch > 0 AND batch < ? ORDER BY batch LIMIT 1",
+            [floor],
+            |row| {
+                Ok((
+                    row.get::<_, u64>(0)?,
+                    row.get::<_, Option<i64>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?
+        .pop()
+    else {
+        return Ok((false, false));
+    };
+    let retired = match retired {
+        Some(time) => time,
+        None => {
+            db.execute(
+                "INSERT OR IGNORE INTO meta VALUES ('legacy_retry_start', ?)",
+                [now.to_le_bytes()],
+            )?;
+            i64::from_le_bytes(meta(db, "legacy_retry_start")?.to_le_bytes())
+        }
+    };
+    if i128::from(retired) >= cutoff || through.is_some_and(|through| now <= through) {
+        return Ok((false, true));
+    }
+    purge_batch(db, batch)?;
+    Ok((true, false))
 }
 
 /// Reads the record at the specified primary key and checks its identity.

@@ -30,9 +30,12 @@ pub struct Ticket {
 }
 
 impl Ticket {
+    pub(crate) const PREFIX: &[u8] = b"rule\0";
+    pub(crate) const KEY_LENGTH: usize = Self::PREFIX.len() + 32 + 8 + 8 + 4;
+
     /// Separates the internal retry namespace from ordinary invocation keys.
     pub fn retry_key(&self) -> Vec<u8> {
-        let mut key = b"rule\0".to_vec();
+        let mut key = Self::PREFIX.to_vec();
         key.extend(self.source);
         key.extend(self.generation.to_be_bytes());
         key.extend(self.batch.to_be_bytes());
