@@ -58,16 +58,19 @@ interface Frame {
   readonly parameters: ReadonlyMap<ts.ParameterDeclaration, readonly Source[]>;
 }
 
-/** A field path being traced through assignments to a binding. */
+/** Assignments indexed by the path from their binding to the target. */
+interface RebindingTarget {
+  /** Assignments to this exact path. */
+  readonly sources: Rebinding[];
+
+  /** Assignments to fields below this path. */
+  readonly fields: Map<string, RebindingTarget>;
+}
+
+/** One binding and field path in a particular parameter frame. */
 interface FieldProjection {
-  /** Binding that owns the field assignments. */
-  readonly declaration: ts.Declaration;
-
-  /** Parameter origins in scope for this projection. */
-  readonly frame: Frame;
-
-  /** Full path from the binding to the value whose origin is needed. */
-  readonly projection: readonly string[];
+  /** Origins resolved without cutting off an active trace. */
+  origins?: Origin[];
 }
 
 /** Active syntax nodes and field projections in an origin trace. */
@@ -142,6 +145,55 @@ function arrayMethod(member: string | undefined): string | undefined {
   if (owner === "Array" || owner === "ReadonlyArray") return method;
 }
 
+/** Gets or creates an entry in the rebinding path index. */
+function rebindingTarget<Key>(
+  targets: Map<Key, RebindingTarget>,
+  key: Key,
+): RebindingTarget {
+  let target = targets.get(key);
+  if (!target) {
+    target = { sources: [], fields: new Map() };
+    targets.set(key, target);
+  }
+  return target;
+}
+
+/** Yields assignments to prefixes of the requested path, including wildcards. */
+function* matchingRebindings(
+  target: RebindingTarget,
+  path: readonly string[],
+  depth = 0,
+): IterableIterator<Rebinding> {
+  yield* target.sources;
+  if (depth === path.length) return;
+  const key = path[depth];
+  if (key === "[]") {
+    for (const field of target.fields.values()) {
+      yield* matchingRebindings(field, path, depth + 1);
+    }
+  } else {
+    const field = target.fields.get(key);
+    const wildcard = target.fields.get("[]");
+    if (field) yield* matchingRebindings(field, path, depth + 1);
+    if (wildcard) yield* matchingRebindings(wildcard, path, depth + 1);
+  }
+}
+
+/** Coalesces branches with the same origin, projection, and write permissions. */
+function distinctOrigins(origins: Origin[]): Origin[] {
+  if (origins.length < 2) return origins;
+  const seen = new Map<Origin["passed"] | Origin["declaration"], Set<string>>();
+  return origins.filter(({ kind, path, passed, declaration }) => {
+    const owner = passed ?? declaration;
+    const keys = seen.get(owner) ?? new Set<string>();
+    const key = JSON.stringify([kind, ...path]);
+    if (keys.has(key)) return false;
+    keys.add(key);
+    seen.set(owner, keys);
+    return true;
+  });
+}
+
 export class EffectChecks {
   readonly #symbols: Symbols;
   readonly #schema: SchemaChecks;
@@ -151,11 +203,17 @@ export class EffectChecks {
   readonly #calls: ts.CallExpression[] = [];
   readonly #assignments = new Map<ts.Symbol, ts.Expression[]>();
   readonly #rebindings = new Map<ts.Symbol, Rebinding[]>();
+  readonly #rebindingTargets = new Map<ts.Declaration, RebindingTarget>();
+  readonly #fieldProjections = new WeakMap<
+    Frame,
+    Map<ts.Declaration, Map<string, FieldProjection>>
+  >();
   readonly #writes: { target: ts.Expression; node: ts.Node }[] = [];
   readonly #kept: ts.VariableDeclaration[] = [];
   readonly #closures: Body[] = [];
   readonly #passed = new Map<Body, Set<string>>();
   #passedCount = 0;
+  #originCycles = 0;
 
   constructor(symbols: Symbols, schema: SchemaChecks, report: Report) {
     this.#symbols = symbols;
@@ -210,7 +268,7 @@ export class EffectChecks {
   }
 
   finish(): void {
-    this.#mergePropertyRebindings();
+    this.#indexRebindings();
     for (const { target, node } of this.#writes) {
       this.#write(
         target,
@@ -318,17 +376,21 @@ export class EffectChecks {
     }
   }
 
-  /** Shares field assignments through stable aliases of the same local object. */
-  #mergePropertyRebindings(): void {
+  /** Indexes assignments under the binding shared by stable local aliases. */
+  #indexRebindings(): void {
     for (const [symbol, sources] of this.#rebindings) {
-      const object = this.#localObjectBinding(symbol);
-      if (object === symbol) continue;
-      // Origin tracing follows the alias initializer back to this binding.
-      const existing = this.#rebindings.get(object) ?? [];
-      for (const source of sources) existing.push(source);
-      this.#rebindings.set(object, existing);
-      this.#rebindings.delete(symbol);
+      const declaration = this.#localObjectBinding(symbol).valueDeclaration;
+      if (!declaration) continue;
+      const root = rebindingTarget(this.#rebindingTargets, declaration);
+      for (const source of sources) {
+        let target = root;
+        for (const key of source.targetPath) {
+          target = rebindingTarget(target.fields, key);
+        }
+        target.sources.push(source);
+      }
     }
+    this.#rebindings.clear();
   }
 
   /** Follows local initializers while both bindings keep the same identity. */
@@ -387,44 +449,54 @@ export class EffectChecks {
     return "[]";
   }
 
+  /** Interns a field projection for active traces and completed results. */
+  #fieldProjection(
+    declaration: ts.Declaration,
+    frame: Frame,
+    path: readonly string[],
+  ): FieldProjection {
+    const bindings = this.#fieldProjections.get(frame) ??
+      new Map<ts.Declaration, Map<string, FieldProjection>>();
+    const fields = bindings.get(declaration) ??
+      new Map<string, FieldProjection>();
+    const key = JSON.stringify(path);
+    const projection = fields.get(key) ?? {};
+    fields.set(key, projection);
+    bindings.set(declaration, fields);
+    this.#fieldProjections.set(frame, bindings);
+    return projection;
+  }
+
+  /** Marks enclosing resolutions as dependent on the active trace. */
+  #stopOriginCycle(): Origin[] {
+    this.#originCycles++;
+    return [];
+  }
+
   #declarationOrigins(
     declaration: ts.Declaration | undefined,
     frame: Frame,
     seen: OriginTrace,
     suffix: readonly string[],
   ): Origin[] {
-    if (!declaration || seen.has(declaration)) return [];
+    if (!declaration) return [];
+    if (seen.has(declaration)) return this.#stopOriginCycle();
+    const target = this.#rebindingTargets.get(declaration);
+    const projection = target &&
+      this.#fieldProjection(declaration, frame, suffix);
+    if (projection && seen.has(projection)) return this.#stopOriginCycle();
+    if (projection?.origins) return projection.origins;
+    const cycles = this.#originCycles;
     const path = new Set(seen).add(declaration);
     const result: Origin[][] = [];
     if (
       ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) ||
       ts.isBindingElement(declaration)
     ) {
-      const symbol = ts.isIdentifier(declaration.name) &&
-        symbolAt(this.#checker, declaration.name);
-      const sources = (symbol && this.#rebindings.get(symbol)) || [];
-      let fieldPath = seen;
-      if (suffix.length && sources.length) {
-        for (const step of seen) {
-          if (
-            "projection" in step && step.declaration === declaration &&
-            step.frame === frame && step.projection.length === suffix.length &&
-            step.projection.every((key, index) => key === suffix[index])
-          ) return [];
-        }
-        fieldPath = new Set(seen).add({
-          declaration,
-          frame,
-          projection: suffix,
-        });
-      }
-      for (const source of sources) {
-        if (
-          !source.targetPath.every((key, index) =>
-            index < suffix.length &&
-            (key === suffix[index] || key === "[]" || suffix[index] === "[]")
-          )
-        ) continue;
+      const fieldPath = projection && suffix.length
+        ? new Set(seen).add(projection)
+        : seen;
+      for (const source of target ? matchingRebindings(target, suffix) : []) {
         // Track the projection so a field assignment can read a sibling field.
         const sourceSeen = source.targetPath.length ? fieldPath : path;
         result.push(
@@ -489,7 +561,11 @@ export class EffectChecks {
         }
       }
     }
-    return result.flat();
+    const origins = distinctOrigins(result.flat());
+    if (projection && cycles === this.#originCycles) {
+      projection.origins = origins;
+    }
+    return origins;
   }
 
   #origins(
@@ -499,7 +575,7 @@ export class EffectChecks {
     suffix: readonly string[] = [],
   ): Origin[] {
     const expression = unwrap(initial);
-    if (seen.has(expression)) return [];
+    if (seen.has(expression)) return this.#stopOriginCycle();
     const path = new Set(seen).add(expression);
     const trace = (value: ts.Expression, rest = suffix) =>
       this.#origins(value, frame, path, rest);
@@ -695,7 +771,7 @@ export class EffectChecks {
     seen: OriginTrace,
     suffix: readonly string[],
   ): Origin[] {
-    if (seen.has(body)) return [];
+    if (seen.has(body)) return this.#stopOriginCycle();
     const path = new Set(seen).add(body);
     const result: Origin[][] = [];
     forEachReturnExpression(body, (expression) => {

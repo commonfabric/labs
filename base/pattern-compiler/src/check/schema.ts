@@ -759,6 +759,12 @@ export class SchemaChecks {
     }
     const bindings = signatureTypeBindings(this.#checker, signature, concrete);
     const checkedTypes = new Set<ts.Type>();
+    const recordCheckedType = (type: ts.Type): void => {
+      const bound = boundType(type, bindings);
+      if (checkedTypes.has(bound)) return;
+      checkedTypes.add(bound);
+      if (bound.isUnion()) bound.types.forEach(recordCheckedType);
+    };
     // Inspect each branch because TypeScript can erase `never` from a union.
     const check = (expression: ts.Expression): void => {
       const value = unwrap(expression);
@@ -769,8 +775,7 @@ export class SchemaChecks {
       }
       const branchType = this.#checker.getTypeAtLocation(expression);
       this.#stored(branchType, expression, rule, seen, bindings);
-      const parts = branchType.isUnion() ? branchType.types : [branchType];
-      for (const type of parts) checkedTypes.add(type);
+      recordCheckedType(branchType);
     };
     forEachReturnExpression(body, check);
     // A returned closure's signature can carry bindings from its factory call.

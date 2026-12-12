@@ -900,6 +900,14 @@ describe("checkPattern()", () => {
       expect(check(source('"text"')).diagnostics).toEqual([]);
     });
 
+    it("reports an instantiated generic return once at its return expression", () => {
+      const source = imports + `
+        function load<T>(value: T) { return value; }
+        pattern<{}>(() => ({ load: load<null> }));
+      `;
+      expect(diagnosticSpans(source, "LANG-97")).toEqual(["value"]);
+    });
+
     it("reports a nullable return branch at the branch expression", () => {
       const source = imports + `
         pattern<{}>(() => ({ load: (present: boolean) => present ? "text" : null }));
@@ -1167,6 +1175,32 @@ describe("checkPattern()", () => {
       const elapsed = performance.now() - start;
       expect(spans).toEqual(["holder.row.count++"]);
       expect(elapsed).toBeLessThan(2_000);
+    });
+
+    it("reports a stored row write through sixteen pairs of field rebindings", () => {
+      const fields = Array.from(
+        { length: 17 },
+        (_, index) => `row${index}: { count: 0 }`,
+      );
+      const rebindings = Array.from({ length: 16 }, (_, index) => {
+        const assignment = `holder.row${index + 1} = holder.row${index};`;
+        return `${assignment}\n${assignment}`;
+      });
+      const source = imports + `
+        type Row = { count: number };
+        pattern<{ rows: Row[] }>(({ rows }) => {
+          const holder = { ${fields.join(", ")} };
+          holder.row0 = rows[0];
+          ${rebindings.join("\n")}
+          holder.row16.count++;
+          return {};
+        });
+      `;
+      const start = performance.now();
+      const spans = diagnosticSpans(source, "LANG-46");
+      const elapsed = performance.now() - start;
+      expect(spans).toEqual(["holder.row16.count++"]);
+      expect(elapsed).toBeLessThan(500);
     });
 
     it("tracks property rebindings shared by aliases of a local object", () => {
