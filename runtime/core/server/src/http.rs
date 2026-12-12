@@ -391,6 +391,12 @@ async fn listen(
     });
     let router = router
         .route("/auth/dev/{principal}", post(development))
+        .route(
+            "/dev/sign",
+            post(|state, peer, headers, challenge| {
+                development(state, peer, Path(0), headers, challenge)
+            }),
+        )
         .route("/plans/{file}", get(plan))
         .fallback(static_file)
         .with_state(state.clone());
@@ -608,22 +614,32 @@ async fn development(
     }
 }
 
+/// Checks the direct peer and binds the browser origin to the listener or
+/// the authority preserved by a loopback proxy.
 fn local_origin(state: &HttpState, peer: SocketAddr, headers: &HeaderMap) -> bool {
     if !peer.ip().is_loopback() {
         return false;
     }
-    let Some(host) = headers
-        .get(header::HOST)
-        .and_then(|host| host.to_str().ok())
-    else {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next().and_then(|value| value.to_str().ok()) else {
         return false;
     };
-    let port = state.address.port();
-    (host == state.address.to_string() || host == format!("localhost:{port}"))
-        && headers
-            .get(header::ORIGIN)
-            .and_then(|origin| origin.to_str().ok())
-            == Some(format!("http://{host}").as_str())
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host = hosts.next();
+    if origins.next().is_some() || hosts.next().is_some() {
+        return false;
+    }
+    let configured = state.auth.dev_origins.get(origin);
+    let Some(host) = host else {
+        return configured.is_some();
+    };
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    let local =
+        host == state.address.to_string() || host == format!("localhost:{}", state.address.port());
+    (local && origin.strip_prefix("http://") == Some(host))
+        || configured.is_some_and(|authority| local || host == authority.as_str())
 }
 
 async fn websocket(
@@ -634,7 +650,12 @@ async fn websocket(
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if state.auth.development_enabled() && !local_origin(&state, peer, &headers) {
-        return StatusCode::UNAUTHORIZED.into_response();
+        return if state.auth.dev_origins.is_empty() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        }
+        .into_response();
     }
     let has_protocol = headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)

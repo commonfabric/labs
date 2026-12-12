@@ -109,7 +109,32 @@ server generates that many ephemeral Ed25519 keypairs and requires a loopback
 listen address. After receiving the WebSocket challenge, each tab can send it as
 the JSON body of a same-origin `POST /auth/dev/{index}`, with an index starting
 at zero. Send the returned `proof` over the same WebSocket for signature
-verification.
+verification. `POST /dev/sign` uses the same challenge and signer as
+`POST /auth/dev/0`.
+
+### Development behind a loopback proxy
+
+For Tailscale Serve, keep the listener on `127.0.0.1:8090` and substitute the
+machine's full tailnet name for `example.ts.net`. Run the commands in separate
+terminals.
+
+```sh
+cargo run -p commonfabric-core-server -- --dev-principals 1 \
+  --dev-origin https://example.ts.net:8090 path/to/server.json
+tailscale serve --bg --https=8090 http://127.0.0.1:8090
+```
+
+Each `--dev-origin ORIGIN` adds to the optional `dev_origins` array in
+`server.json` (default `[]`). Both server modes require an exact HTTP or HTTPS
+origin with a host and optional port. Wildcards, credentials, paths (including a
+trailing slash), queries, and fragments fail startup.
+
+Development signing and WebSocket upgrades require a loopback peer. The usual
+local HTTP origin must match the listener or `localhost` and its port. For an
+added origin, `Origin` must match byte for byte. If present, `Host` must match
+that origin's authority or either local address. Limit proxy access to trusted
+users. Anyone who can reach the proxy can request development signatures by
+sending matching headers.
 
 ## Connecting an execution core
 
