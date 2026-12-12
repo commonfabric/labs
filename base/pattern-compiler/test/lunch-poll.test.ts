@@ -40,6 +40,7 @@ function render(
   plan: ExecutablePlan,
   run: Run,
   cast: number,
+  chooseRemoval: number,
   options: number,
   tallies: Fields[],
   joined: boolean,
@@ -91,7 +92,19 @@ function render(
           }
           const visitChildren = () => node.children.flatMap(visit);
           for (const [name, event] of node.events) {
-            expect(event.target.variant).toBe("Handler");
+            if (event.target.variant === "VerbRef") {
+              // Choosing a removal checks the host and the live options before
+              // updating the session's target.
+              expect(event.target.reference).toMatchObject({
+                variant: "Verb",
+                handler: chooseRemoval,
+              });
+              expect(event.prediction.variant).toBe("ConfirmedOnly");
+            } else if (event.target.variant === "Handler") {
+              expect(event.target.handler).not.toBe(chooseRemoval);
+            } else {
+              throw new Error("Unexpected ballot event target");
+            }
             if (
               event.target.variant === "Handler" &&
               event.target.handler === cast
@@ -466,6 +479,7 @@ describe("Lunch Poll", () => {
               plan,
               run,
               lock.handlers.active["entry#cast"],
+              lock.handlers.active["entry#chooseRemoval"],
               relationOptions,
               run.queries[exported.tallies],
               plain.joined === true,

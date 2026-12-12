@@ -415,8 +415,6 @@ export function handlerRoute(
   }
   const external = effects.sends.size || effects.effects.size ||
     effects.createsInstances.size;
-  const local = !external && !unknownWrite && writes.size > 0 &&
-    [...writes].every(session);
   const reason = () => {
     if (external) {
       return "the handler sends an event, schedules an effect, or creates an instance";
@@ -448,10 +446,11 @@ export function handlerRoute(
       return "the handler needs rows beyond its bound inputs and support lookups";
     }
   };
+  const confirmedReason = reason();
   return {
-    local,
+    local: !confirmedReason && writes.size > 0 && [...writes].every(session),
     sessionReads: new Set(sessionReads.values()),
     writtenInputs,
-    confirmedReason: local ? undefined : reason(),
+    confirmedReason,
   };
 }
