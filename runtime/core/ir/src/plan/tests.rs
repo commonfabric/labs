@@ -20,19 +20,19 @@ fn empty_plan() -> Plan {
                 lineage: LineageId([0; 32]),
             },
             types: Vec::new(),
-            relations: BTreeMap::new(),
-            inputs: BTreeMap::new(),
-            queries: BTreeMap::new(),
-            views: BTreeMap::new(),
+            relations: PlanTable::new(),
+            inputs: PlanTable::new(),
+            queries: PlanTable::new(),
+            views: PlanTable::new(),
             constants: Vec::new(),
             functions: Vec::new(),
-            handlers: BTreeMap::new(),
-            rules: BTreeMap::new(),
-            effects: BTreeMap::new(),
-            templates: BTreeMap::new(),
-            sub_plans: BTreeMap::new(),
-            policies: BTreeMap::new(),
-            labels: BTreeMap::new(),
+            handlers: PlanTable::new(),
+            rules: PlanTable::new(),
+            effects: PlanTable::new(),
+            templates: PlanTable::new(),
+            sub_plans: PlanTable::new(),
+            policies: PlanTable::new(),
+            labels: PlanTable::new(),
             interface: InterfaceDef::default(),
         },
         debug: None,
@@ -83,7 +83,7 @@ fn window() -> Window {
 fn export_name() -> ExportName {
     ExportName {
         current: "entry".into(),
-        former: BTreeSet::from(["item".into()]),
+        former: PlanKeys::from(["item".into()]),
     }
 }
 
@@ -133,23 +133,23 @@ fn generated_plan(seed: u32) -> Plan {
     };
     let effects = EffectSummary {
         reads: ReadSummary {
-            relations: BTreeSet::from([RELATION]),
-            fields: BTreeSet::from([use_field()]),
+            relations: PlanKeys::from([RELATION]),
+            fields: PlanKeys::from([use_field()]),
             ..ReadSummary::default()
         },
-        writes: BTreeSet::from([use_field()]),
-        writes_through_parameters: BTreeMap::from([(ParameterId(1), BTreeSet::from([FIELD]))]),
-        creates: BTreeSet::from([RELATION]),
-        creates_instances: BTreeSet::from([SubPlanUseId(0)]),
-        removes: BTreeSet::from([RELATION]),
-        effects: BTreeSet::from([EFFECT]),
-        sends: BTreeSet::from([EventTarget::Handler { handler: HANDLER }]),
-        context: BTreeSet::from([ContextValue::Time]),
+        writes: PlanKeys::from([use_field()]),
+        writes_through_parameters: PlanTable::from([(ParameterId(1), PlanKeys::from([FIELD]))]),
+        creates: PlanKeys::from([RELATION]),
+        creates_instances: PlanKeys::from([SubPlanUseId(0)]),
+        removes: PlanKeys::from([RELATION]),
+        effects: PlanKeys::from([EFFECT]),
+        sends: PlanKeys::from([EventTarget::Handler { handler: HANDLER }]),
+        context: PlanKeys::from([ContextValue::Time]),
     };
     let work = WorkCounts {
         rows_returned: true,
         changes_since_read: true,
-        relations_scanned: BTreeSet::new(),
+        relations_scanned: PlanKeys::new(),
         reference_hops: 1,
         other_spaces: 0,
         first_result_round_trips: 1,
@@ -162,13 +162,13 @@ fn generated_plan(seed: u32) -> Plan {
         TypeDef::String,
         TypeDef::Array { element: TypeId(3) },
         TypeDef::Union {
-            cases: BTreeMap::from([(0, TypeId(0)), (1, TypeId(4))]),
+            cases: PlanTable::from([(0, TypeId(0)), (1, TypeId(4))]),
         },
         TypeDef::Record {
-            fields: BTreeMap::from([(0, typed(5))]),
+            fields: PlanTable::from([(0, typed(5))]),
         },
         TypeDef::Row {
-            fields: BTreeMap::from([(FIELD, typed(6)), (FieldId(2), typed(5))]),
+            fields: PlanTable::from([(FIELD, typed(6)), (FieldId(2), typed(5))]),
         },
         TypeDef::Signature {
             parameters: vec![ROW],
@@ -232,7 +232,7 @@ fn generated_plan(seed: u32) -> Plan {
             1 => Scope::PerUser,
             _ => Scope::PerSession,
         },
-        fields: BTreeMap::from([
+        fields: PlanTable::from([
             (
                 FIELD,
                 FieldDef {
@@ -262,7 +262,7 @@ fn generated_plan(seed: u32) -> Plan {
         owner_column: None,
         policies: RelationPolicies::default(),
         allow_skip: seed.is_multiple_of(2),
-        indexes: BTreeMap::from([
+        indexes: PlanTable::from([
             (
                 SearchIndexId(0),
                 IndexDef::Text {
@@ -314,8 +314,8 @@ fn generated_plan(seed: u32) -> Plan {
         InputDef {
             ty: TypeId(10),
             kind: InputKind::Reference {
-                reads: BTreeSet::from([FIELD]),
-                writes: BTreeSet::new(),
+                reads: PlanKeys::from([FIELD]),
+                writes: PlanKeys::new(),
             },
             default: None,
             requires_integrity: Some(POLICY),
@@ -365,7 +365,7 @@ fn generated_plan(seed: u32) -> Plan {
             ],
             output: edge(2),
             viewer_dependent: true,
-            inputs: BTreeSet::from([
+            inputs: std::collections::BTreeSet::from([
                 ViewInput::Relation { relation: RELATION },
                 ViewInput::Viewer,
             ]),
@@ -457,7 +457,7 @@ fn generated_plan(seed: u32) -> Plan {
                 exit: Exit::Return { value: None },
             },
             effects: effects.clone(),
-            calls: BTreeSet::from([FunctionId(1)]),
+            calls: PlanKeys::from([FunctionId(1)]),
             result_label: label.clone(),
         },
         Function {
@@ -480,7 +480,7 @@ fn generated_plan(seed: u32) -> Plan {
                 reads: effects.reads.clone(),
                 ..EffectSummary::default()
             },
-            calls: BTreeSet::new(),
+            calls: PlanKeys::new(),
             result_label: label.clone(),
         },
     ];
@@ -490,7 +490,7 @@ fn generated_plan(seed: u32) -> Plan {
             function: FunctionId(0),
             argument_row_type: ROW,
             result: TypeId(0),
-            state: BTreeMap::from([(ParameterId(1), InputId(1))]),
+            state: PlanTable::from([(ParameterId(1), InputId(1))]),
             exported_verb: Some(VerbId(0)),
             effects: effects.clone(),
         },
@@ -527,26 +527,26 @@ fn generated_plan(seed: u32) -> Plan {
             view: VIEW,
             root: TemplateNode::Element {
                 tag: "button".into(),
-                attributes: BTreeMap::new(),
+                attributes: PlanTable::new(),
                 children: vec![TemplateNode::Hole { hole: HoleId(0) }],
-                events: BTreeMap::from([(
+                events: PlanTable::from([(
                     "click".into(),
                     EventBinding {
                         target: EventBindingTarget::Handler { handler: HANDLER },
                         argument_row_type: ROW,
-                        arguments: BTreeMap::from([(
+                        arguments: PlanTable::from([(
                             FIELD,
                             EventArgument::Column { field: FIELD },
                         )]),
                         lookups: vec![],
-                        session_reads: BTreeSet::from([use_field()]),
+                        session_reads: PlanKeys::from([use_field()]),
                         prediction: Prediction::Predict {
-                            holes: BTreeSet::from([HoleId(0)]),
+                            holes: std::collections::BTreeSet::from([HoleId(0)]),
                         },
                     },
                 )]),
             },
-            holes: BTreeMap::from([(
+            holes: PlanTable::from([(
                 HoleId(0),
                 Hole {
                     field: FIELD,
@@ -563,7 +563,7 @@ fn generated_plan(seed: u32) -> Plan {
             target: SubPlanTarget::Reference {
                 interface: InterfaceId(0),
             },
-            bindings: BTreeMap::from([(InputId(1), Binding::Column { field: FIELD })]),
+            bindings: PlanTable::from([(InputId(1), Binding::Column { field: FIELD })]),
             mode: SubPlanMode::PerRow { query: QUERY },
         },
     );
@@ -572,15 +572,15 @@ fn generated_plan(seed: u32) -> Plan {
         parameters: vec![AtomParameter::Principal {
             value: value.into(),
         }],
-        guards: BTreeMap::from([(0, AtomParameter::Field { field: use_field() })]),
-        evidence: BTreeMap::new(),
+        guards: PlanTable::from([(0, AtomParameter::Field { field: use_field() })]),
+        evidence: PlanTable::new(),
     };
     executable.policies.insert(
         POLICY,
         PolicyDef {
             confidentiality: Confidentiality {
-                clauses: BTreeSet::from([PolicyClause {
-                    alternatives: BTreeSet::from([atom(0, "first"), atom(0, "second")]),
+                clauses: PlanKeys::from([PolicyClause {
+                    alternatives: PlanKeys::from([atom(0, "first"), atom(0, "second")]),
                 }]),
             },
             integrity: IntegrityExpr::Atom {
@@ -603,7 +603,7 @@ fn generated_plan(seed: u32) -> Plan {
         ExportOutput {
             name: export_name(),
             row_type: ROW,
-            fields: BTreeMap::from([(
+            fields: PlanTable::from([(
                 ExportFieldId(0),
                 ExportField {
                     name: export_name(),
@@ -639,16 +639,16 @@ fn generated_plan(seed: u32) -> Plan {
     executable.interface.requires.insert(
         InterfaceId(0),
         MinimumInterface {
-            inputs: BTreeMap::new(),
-            outputs: BTreeMap::from([(
+            inputs: PlanTable::new(),
+            outputs: PlanTable::from([(
                 ExportFieldId(0),
                 ContractField {
                     name: export_name(),
                     ty: typed(11),
                 },
             )]),
-            queries: BTreeMap::new(),
-            verbs: BTreeMap::new(),
+            queries: PlanTable::new(),
+            verbs: PlanTable::new(),
             allow_skip: false,
         },
     );
@@ -698,7 +698,7 @@ fn derived_operators_and_output_traces_encode_permanent_sites() {
             Operator::Group {
                 from: edge(1),
                 key,
-                aggregates: BTreeMap::new(),
+                aggregates: std::collections::BTreeMap::new(),
                 site,
             },
             ElementIdentity::Group { key, site },
@@ -944,7 +944,7 @@ fn rejects_noncanonical_sets_maps_and_over_limit_counts() {
         WorkCounts {
             rows_returned: false,
             changes_since_read: false,
-            relations_scanned: BTreeSet::from([RelationId(255), RelationId(256)]),
+            relations_scanned: PlanKeys::from([RelationId(255), RelationId(256)]),
             reference_hops: 0,
             other_spaces: 0,
             first_result_round_trips: 1,
@@ -980,7 +980,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
         TypeDef::Bool,
         TypeDef::Optional { value: TypeId(0) },
         TypeDef::Row {
-            fields: BTreeMap::from([(FIELD, typed(1))]),
+            fields: PlanTable::from([(FIELD, typed(1))]),
         },
     ];
     plan.executable.relations.insert(
@@ -989,7 +989,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
             row_type: TypeId(2),
             kind: RowKind::Record,
             scope: Scope::PerSpace,
-            fields: BTreeMap::from([(
+            fields: PlanTable::from([(
                 FIELD,
                 FieldDef {
                     ty: typed(1),
@@ -1003,7 +1003,7 @@ fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
             owner_column: None,
             policies: RelationPolicies::default(),
             allow_skip: false,
-            indexes: BTreeMap::new(),
+            indexes: PlanTable::new(),
             source: RelationSource::Stored,
         },
     );
@@ -1117,7 +1117,7 @@ fn rejects_function_local_null_in_stored_schemas() {
         plan.executable.types.extend([
             TypeDef::Optional { value: union },
             TypeDef::Union {
-                cases: BTreeMap::from([(0, TypeId(3)), (1, leaf)]),
+                cases: PlanTable::from([(0, TypeId(3)), (1, leaf)]),
             },
         ]);
         declare_type(&mut plan.executable, optional);
@@ -1224,7 +1224,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
         TypeDef::String,
         TypeDef::Optional { value: string },
         TypeDef::Union {
-            cases: BTreeMap::from([(0, null), (1, string)]),
+            cases: PlanTable::from([(0, null), (1, string)]),
         },
         TypeDef::Signature {
             parameters: vec![nullable],
@@ -1253,7 +1253,7 @@ fn function_local_null_and_undefined_round_trip_as_distinct_values() {
             },
         },
         effects: EffectSummary::default(),
-        calls: BTreeSet::new(),
+        calls: PlanKeys::new(),
         result_label: LabelExpr::Join { terms: vec![] },
     });
 
@@ -1268,7 +1268,7 @@ fn record_literals_preserve_field_order_and_reject_duplicate_ids() {
     let record = |last_field| {
         literal_plan(
             TypeDef::Record {
-                fields: BTreeMap::from([(1, typed(1)), (2, typed(1)), (3, typed(1))]),
+                fields: PlanTable::from([(1, typed(1)), (2, typed(1)), (3, typed(1))]),
             },
             Literal::Record {
                 fields: vec![

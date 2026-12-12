@@ -8,23 +8,23 @@ record! {
     TemplateDef {
         view: ViewId,
         root: TemplateNode,
-        holes: BTreeMap<HoleId, Hole>,
+        holes: PlanTable<HoleId, Hole>,
     }
 }
 
 tagged! {
     TemplateNode {
-        0 => Element { tag: Text, attributes: BTreeMap<Text, Attribute>,
-                       children: Vec<TemplateNode>, events: BTreeMap<Text, EventBinding> },
+        0 => Element { tag: Text, attributes: PlanTable<Text, Attribute>,
+                       children: Vec<TemplateNode>, events: PlanTable<Text, EventBinding> },
         1 => Text { value: Text },
         2 => Hole { hole: HoleId },
         3 => Region { selector: HoleId, arms: PlanMap<u32, TemplateId>,
                       default: Option<TemplateId> },
         4 => List { view: ViewId, window: Window, item: TemplateId, key: ElementIdentity },
-        5 => Application { sub_plan: SubPlanUseId, bindings: BTreeMap<InputId, Binding> },
+        5 => Application { sub_plan: SubPlanUseId, bindings: PlanTable<InputId, Binding> },
         6 => Fragment { children: Vec<TemplateNode> },
-        7 => Component { component: Text, properties: BTreeMap<Text, Attribute>,
-                         events: BTreeMap<Text, EventBinding>, children: Vec<TemplateNode> },
+        7 => Component { component: Text, properties: PlanTable<Text, Attribute>,
+                         events: PlanTable<Text, EventBinding>, children: Vec<TemplateNode> },
         8 => MemberView { member: HoleId, interface: InterfaceId, view: ViewId },
     }
 }
@@ -70,9 +70,9 @@ record! {
     EventBinding {
         target: EventBindingTarget,
         argument_row_type: TypeId,
-        arguments: BTreeMap<FieldId, EventArgument>,
+        arguments: PlanTable<FieldId, EventArgument>,
         lookups: Vec<EventLookup>,
-        session_reads: BTreeSet<FieldUse>,
+        session_reads: PlanKeys<FieldUse>,
         prediction: Prediction,
     }
 }
@@ -99,14 +99,14 @@ tagged! {
 record! {
     EventLookup {
         query: QueryId,
-        parameters: BTreeMap<ParameterId, EventArgument>,
+        parameters: PlanTable<ParameterId, EventArgument>,
     }
 }
 
 tagged! {
     Prediction {
         0 => ConfirmedOnly,
-        1 => Predict { holes: BTreeSet<HoleId> },
+        1 => Predict { holes: std::collections::BTreeSet<HoleId> },
         2 => SessionLocal,
     }
 }

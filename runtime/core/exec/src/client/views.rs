@@ -17,9 +17,9 @@ pub struct Output {
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
 pub type Slot = (ViewId, u32);
-pub type Image = BTreeMap<Slot, Output>;
-pub type Changes = BTreeMap<Slot, Vec<Edit>>;
-pub type Delivered = BTreeMap<(QueryId, u32), QueryOutput>;
+pub type Image = PlanTable<Slot, Output>;
+pub type Changes = PlanTable<Slot, Vec<Edit>>;
+pub type Delivered = PlanTable<(QueryId, u32), QueryOutput>;
 
 pub fn window_id(plan: &ExecutablePlan, window: &Window) -> Result<u32, Refusal> {
     let mut index = 0;
@@ -42,7 +42,7 @@ pub fn window_id(plan: &ExecutablePlan, window: &Window) -> Result<u32, Refusal>
     }
     Err(Refusal::Missing)
 }
-pub type Frames = BTreeMap<u32, Changes>;
+pub type Frames = PlanTable<u32, Changes>;
 
 /// An invocation reserved for refreshing ephemeral view parameters.
 pub const REFRESH: VerbId = VerbId(u32::MAX);
@@ -51,7 +51,7 @@ pub const REFRESH: VerbId = VerbId(u32::MAX);
 pub struct Row {
     pub id: Id,
     pub label: Label,
-    pub fields: BTreeMap<u32, Field>,
+    pub fields: PlanTable<u32, Field>,
 }
 
 /// Nested values retain their own labels in pre-order. Reference targets
@@ -61,7 +61,7 @@ pub struct Field {
     pub wrapped: bool,
     pub value: Option<Stored>,
     pub labels: Vec<Label>,
-    pub references: BTreeMap<[u8; 32], RelationId>,
+    pub references: PlanTable<[u8; 32], RelationId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub enum Edit {
     Update {
         id: Id,
         label: Option<Label>,
-        fields: BTreeMap<u32, Option<Field>>,
+        fields: PlanTable<u32, Option<Field>>,
     },
 }
 
@@ -189,7 +189,7 @@ impl Field {
     }
 }
 
-fn columns(plan: &ExecutablePlan, id: ViewId) -> Result<&BTreeMap<FieldId, FieldType>, Refusal> {
+fn columns(plan: &ExecutablePlan, id: ViewId) -> Result<&PlanTable<FieldId, FieldType>, Refusal> {
     let view = plan.views.get(&id).ok_or(Refusal::Missing)?;
     let TypeDef::Row { fields } = &plan.types[view.row_type.0 as usize] else {
         return Err(Refusal::InvalidInput);
@@ -226,7 +226,7 @@ pub fn pack(
                     return Err(Refusal::Refused);
                 }
             }
-            let mut fields = BTreeMap::new();
+            let mut fields = PlanTable::new();
             for (&id, datum) in row.fields()? {
                 let ty = types.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?;
                 let field = Field::pack(plan, ty, datum, labels)?;
@@ -250,7 +250,7 @@ pub fn restore(
     image: &Image,
     labels: &mut LabelDictionary,
 ) -> Result<Delivered, Refusal> {
-    let mut outputs = BTreeMap::new();
+    let mut outputs = PlanTable::new();
     for (&(id, window), rows) in image {
         let types = columns(plan, id)?;
         let mut output = QueryOutput {
@@ -352,12 +352,12 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
         .keys()
         .chain(next.keys())
         .copied()
-        .collect::<BTreeSet<_>>()
+        .collect::<PlanSet<_>>()
     {
         let before = old.get(&id).map_or(&[][..], |o| o.rows.as_slice());
         let after = next.get(&id).map_or(&[][..], |o| o.rows.as_slice());
-        let previous = before.iter().map(|r| (r.id, r)).collect::<BTreeMap<_, _>>();
-        let remaining = after.iter().map(|r| r.id).collect::<BTreeSet<_>>();
+        let previous = before.iter().map(|r| (r.id, r)).collect::<PlanMap<_, _>>();
+        let remaining = after.iter().map(|r| r.id).collect::<PlanSet<_>>();
         let mut edits = vec![];
         let existence = next
             .get(&id)
@@ -389,7 +389,7 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
             let label = prior
                 .is_none_or(|p| p.label != row.label)
                 .then(|| row.label.clone());
-            let mut fields = BTreeMap::new();
+            let mut fields = PlanTable::new();
             for (&k, v) in &row.fields {
                 if prior.and_then(|p| p.fields.get(&k)) != Some(v) {
                     fields.insert(k, Some(v.clone()));
@@ -420,20 +420,28 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
         let output = image.entry(view).or_default();
         let rows = &mut output.rows;
         let mut order = rows.iter().map(|r| r.id).collect::<Vec<_>>();
-        let mut by_id = std::mem::take(rows)
-            .into_iter()
-            .map(|r| (r.id, r))
-            .collect::<BTreeMap<_, _>>();
+        // Reserve a slot for every updated ID before applying edits. Taking
+        // a row empties its slot without shifting all the remaining rows.
+        let updates = edits.iter().filter_map(|edit| match edit {
+            Edit::Update { id, .. } => Some((*id, None)),
+            _ => None,
+        });
+        let mut by_id: PlanMap<_, _> = updates
+            .chain(std::mem::take(rows).into_iter().map(|r| (r.id, Some(r))))
+            .collect();
         // The order is independent of the identity map.
         for edit in edits {
             match edit {
                 Edit::Existence(label) => output.existence = label.clone(),
                 Edit::Remove(id) => {
-                    by_id.remove(id).ok_or(Refusal::InvalidInput)?;
+                    by_id
+                        .get_mut(id)
+                        .and_then(Option::take)
+                        .ok_or(Refusal::InvalidInput)?;
                     order.retain(|x| x != id);
                 }
                 Edit::Place { id, at } => {
-                    if by_id.contains_key(id) {
+                    if by_id.get(id).is_some_and(Option::is_some) {
                         order.retain(|x| x != id);
                     }
                     if *at as usize > order.len() || order.len() >= MAX_ROWS {
@@ -442,13 +450,14 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     order.insert(*at as usize, *id);
                 }
                 Edit::Update { id, label, fields } => {
-                    let row = match by_id.entry(*id) {
-                        std::collections::btree_map::Entry::Vacant(e) => e.insert(Row {
+                    let slot = by_id.get_mut(id).ok_or(Refusal::InvalidInput)?;
+                    let row = match slot {
+                        Some(row) => row,
+                        None => slot.insert(Row {
                             id: *id,
                             label: label.clone().ok_or(Refusal::InvalidInput)?,
                             fields: Default::default(),
                         }),
-                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                     };
                     if let Some(label) = label {
                         row.label = label.clone();
@@ -464,9 +473,14 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
             }
         }
         for key in order {
-            rows.push(by_id.remove(&key).ok_or(Refusal::InvalidInput)?);
+            rows.push(
+                by_id
+                    .get_mut(&key)
+                    .and_then(Option::take)
+                    .ok_or(Refusal::InvalidInput)?,
+            );
         }
-        if !by_id.is_empty() {
+        if by_id.values().any(Option::is_some) {
             return Err(Refusal::InvalidInput);
         }
     }
@@ -479,8 +493,8 @@ pub fn controllers(
     plan: &ExecutablePlan,
     root: ViewId,
     remote: impl Iterator<Item = ViewId>,
-) -> BTreeSet<ViewId> {
-    let mut result = remote.collect::<BTreeSet<_>>();
+) -> PlanKeys<ViewId> {
+    let mut result = remote.collect::<PlanKeys<_>>();
     if result.is_empty() {
         return result;
     }
@@ -489,7 +503,7 @@ pub fn controllers(
         .into_iter()
         .map(|t| (root, t, false))
         .collect::<Vec<_>>();
-    let mut seen = BTreeSet::new();
+    let mut seen = PlanSet::new();
     while let Some((owner, id, conditional)) = templates.pop() {
         if !seen.insert((owner, id, conditional)) {
             continue;
@@ -520,10 +534,10 @@ pub fn session_fields(
     plan: &ExecutablePlan,
     policy: &BrowserPolicy,
     views: impl Iterator<Item = ViewId>,
-) -> BTreeSet<FieldUse> {
+) -> PlanKeys<FieldUse> {
     let mut pending = views.collect::<Vec<_>>();
-    let mut seen = BTreeSet::new();
-    let mut fields = BTreeSet::new();
+    let mut seen = PlanSet::new();
+    let mut fields = PlanKeys::new();
     while let Some(id) = pending.pop() {
         if !seen.insert(id) {
             continue;
@@ -555,7 +569,7 @@ pub(super) fn overlay(
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     let plan = evaluator.plan();
-    for ((id, _), output) in outputs {
+    for ((id, _), output) in outputs.iter_mut() {
         let query = &plan.queries[id];
         let Operator::Project {
             function,
@@ -571,7 +585,7 @@ pub(super) fn overlay(
         let Exit::Return { value: Some(root) } = body.exit else {
             continue;
         };
-        let mut copies = BTreeMap::new();
+        let mut copies = PlanMap::new();
         for (i, arg) in arguments.iter().enumerate() {
             if let QueryArgument::Parameter { id } = arg
                 && let Some(Parameter {
@@ -600,7 +614,7 @@ fn replace(
     body: &Block,
     slot: ValueId,
     datum: &mut Datum,
-    copies: &BTreeMap<ValueId, Datum>,
+    copies: &PlanMap<ValueId, Datum>,
     labels: &mut LabelDictionary,
 ) -> Result<(), Refusal> {
     if let Some(input) = copies.get(&slot) {
@@ -648,7 +662,7 @@ mod tests {
                 fields: Default::default(),
             })
             .collect();
-        BTreeMap::from([(
+        PlanTable::from([(
             (ViewId(1), 0),
             Output {
                 rows,

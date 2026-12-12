@@ -1,6 +1,6 @@
 //! CRAB v1 session messages and the browser export payloads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use commonfabric_core_exec::{
     Datum, Refusal, Value,
@@ -226,18 +226,16 @@ impl Core {
                 let plans = plans(blob(&mut read)?)?;
                 let table = blob(&mut read)?;
                 let mut identifiers = Reader::payload(table);
-                let mut policies = BTreeMap::new();
-                if !table.is_empty() {
-                    for (id, policy) in list(&mut identifiers, |r| Ok((r.u32()?, read_policy(r)?)))?
-                    {
-                        if policies.insert(id, policy).is_some() {
-                            return Err(Error::Encoding);
-                        }
-                    }
+                let mut policies = if table.is_empty() {
+                    PlanTable::new()
+                } else {
+                    let entries =
+                        list(&mut identifiers, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
                     identifiers.finish()?;
-                }
+                    unique(entries)?
+                };
                 let label_bytes = blob(&mut read)?;
-                let mut projected = BTreeMap::new();
+                let mut projected = Vec::new();
                 let deltas = list(&mut read, |read| {
                     let subscription = read.u32()?;
                     let request = read.u32()?;
@@ -253,10 +251,7 @@ impl Core {
                             let read = &mut data;
                             edits.push(match read.byte()? {
                                 3 => {
-                                    if projected.insert(subscription, views::read(read)?).is_some()
-                                    {
-                                        return Err(Error::Encoding);
-                                    }
+                                    projected.push((subscription, views::read(read)?));
                                     continue;
                                 }
                                 0 => RowEdit::Put(Box::new(row(read)?)),
@@ -289,7 +284,7 @@ impl Core {
                     };
                     Ok(ConfirmedDelta {
                         window,
-                        policy: policies.remove(&subscription),
+                        policy: policies.get_mut(&subscription).and_then(Option::take),
                         request_id: (request != 0).then_some(request),
                         subscription,
                         space_position,
@@ -298,10 +293,12 @@ impl Core {
                     })
                 })?;
                 // A recovery fragment carries the original frame's complete dictionaries.
-                let mut seen = BTreeSet::new();
-                if !deltas.iter().all(|delta| seen.insert(delta.subscription)) {
+                let subscriptions: PlanSet<_> =
+                    deltas.iter().map(|delta| delta.subscription).collect();
+                if subscriptions.len() != deltas.len() {
                     return Err(Error::Encoding);
                 }
+                let projected = unique(projected)?;
                 let settlements = list(&mut read, |read| {
                     let id = identifier(read)?.to_vec();
                     let mut allocations = Vec::new();
@@ -467,6 +464,26 @@ fn list<T>(
     (0..count).map(|_| f(read)).collect()
 }
 
+/// Checks for repeated keys after sorting once. Wire order can differ
+/// from key order, so inserting each decoded entry can shift a full frame.
+fn unique<K: Ord, V>(pairs: Vec<(K, V)>) -> Result<PlanTable<K, V>> {
+    let count = pairs.len();
+    let table: PlanTable<_, _> = pairs.into_iter().collect();
+    if table.len() != count {
+        return Err(Error::Encoding);
+    }
+    Ok(table)
+}
+
+fn table<K: Ord, V>(
+    read: &mut Reader<'_>,
+    min_bytes: usize,
+    mut entry: impl FnMut(&mut Reader<'_>) -> Result<(K, V)>,
+) -> Result<PlanTable<K, V>> {
+    let count = read.count(MAX_ITEMS, min_bytes)?;
+    unique((0..count).map(|_| entry(read)).collect::<Result<_>>()?)
+}
+
 fn blob<'a>(read: &mut Reader<'a>) -> Result<&'a [u8]> {
     let count = read.u32()?;
     read.take(count as usize)
@@ -492,8 +509,8 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
             bytes: blob(read)?.to_vec(),
         })
     })?;
-    let mut seen = BTreeSet::new();
-    if !result.iter().all(|entry| seen.insert(entry.hash)) {
+    let hashes: PlanSet<_> = result.iter().map(|entry| entry.hash).collect();
+    if hashes.len() != result.len() {
         return Err(Error::Encoding);
     }
     read.finish()?;
@@ -510,39 +527,17 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let time = read.u64()?;
     let partition = read.u32()?;
     let access = decode_binary(read)?;
-    let mut bindings = BTreeMap::new();
-    for _ in 0..read.count(MAX_ITEMS, 8)? {
-        if bindings
-            .insert(PolicyId(read.u32()?), read.u32()?)
-            .is_some()
-        {
-            return Err(Error::Encoding);
-        }
-    }
-    let mut floors = BTreeMap::new();
-    for _ in 0..read.count(MAX_ITEMS, 8)? {
-        if floors
-            .insert(PolicyId(read.u32()?), decode_binary(read)?)
-            .is_some()
-        {
-            return Err(Error::Encoding);
-        }
-    }
-    let mut inputs = BTreeMap::new();
-    for _ in 0..read.count(MAX_ITEMS, 12)? {
-        if inputs
-            .insert(
-                InputId(read.u32()?),
-                FieldUse {
-                    relation: RelationId(read.u32()?),
-                    field: FieldId(read.u32()?),
-                },
-            )
-            .is_some()
-        {
-            return Err(Error::Encoding);
-        }
-    }
+    let bindings = table(read, 8, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
+    let floors = table(read, 8, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
+    let inputs = table(read, 12, |r| {
+        Ok((
+            InputId(r.u32()?),
+            FieldUse {
+                relation: RelationId(r.u32()?),
+                field: FieldId(r.u32()?),
+            },
+        ))
+    })?;
     Ok(BrowserPolicy {
         inputs,
         position,
@@ -581,22 +576,14 @@ fn row(read: &mut Reader<'_>) -> Result<ConfirmedRow> {
     let existence = read.u32()?;
     let occurrence = optional(read, |read| read.u64())?.map(|value| value.to_be_bytes().to_vec());
     let expiry = optional(read, |r| Ok(i64::from_le_bytes(r.fixed()?)))?;
-    let mut fields = BTreeMap::new();
-    let mut field_labels = BTreeMap::new();
-    for (field, label, value) in list(read, |read| {
-        Ok((
-            read.u32()?,
-            read.u32()?,
-            optional(read, |read| stored(read, 0))?,
-        ))
-    })? {
-        if field_labels.insert(field, label).is_some() {
-            return Err(Error::Encoding);
-        }
-        if let Some(value) = value {
-            fields.insert(field, value);
-        }
-    }
+    let entries = list(read, |r| {
+        Ok((r.u32()?, r.u32()?, optional(r, |r| stored(r, 0))?))
+    })?;
+    let field_labels = unique(entries.iter().map(|&(id, label, _)| (id, label)).collect())?;
+    let fields = entries
+        .into_iter()
+        .filter_map(|(id, _, value)| Some((id, value?)))
+        .collect();
     Ok(ConfirmedRow {
         relation,
         row: image::Row {
@@ -655,15 +642,10 @@ fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
     })
 }
 
-fn handles(read: &mut Reader<'_>) -> Result<BTreeMap<Text, commonfabric_core_exec::Reference>> {
+fn handles(read: &mut Reader<'_>) -> Result<PlanTable<Text, commonfabric_core_exec::Reference>> {
     use commonfabric_core_exec::{Reference, RowKey};
-    let mut values = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    for _ in 0..read.count(MAX_ITEMS, 1)? {
+    let values = table(read, 1, |read| {
         let name = read_text(read)?;
-        if !seen.insert(name.clone()) {
-            return Err(Error::Encoding);
-        }
         let tag = read.byte()?;
         let handle = match tag {
             10 | 21 => {
@@ -687,22 +669,19 @@ fn handles(read: &mut Reader<'_>) -> Result<BTreeMap<Text, commonfabric_core_exe
             22 => Reference::Handle(id_from_bytes(&read.fixed()?)),
             _ => {
                 literal_tag(read, 0, tag)?;
-                continue;
+                return Ok((name, None));
             }
         };
-        values.insert(name, handle);
-    }
-    Ok(values)
+        Ok((name, Some(handle)))
+    })?;
+    Ok(values
+        .into_iter()
+        .filter_map(|(key, handle)| Some((key, handle?)))
+        .collect())
 }
 
-fn named_values(read: &mut Reader<'_>) -> Result<BTreeMap<Text, Literal>> {
-    let mut values = BTreeMap::new();
-    for (key, value) in list(read, |read| Ok((read_text(read)?, literal(read, 0)?)))? {
-        if values.insert(key, value).is_some() {
-            return Err(Error::Encoding);
-        }
-    }
-    Ok(values)
+fn named_values(read: &mut Reader<'_>) -> Result<PlanTable<Text, Literal>> {
+    table(read, 1, |r| Ok((read_text(r)?, literal(r, 0)?)))
 }
 
 fn literal(read: &mut Reader<'_>, depth: usize) -> Result<Literal> {
@@ -739,7 +718,7 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
 }
 
 type Causes =
-    BTreeMap<commonfabric_core_ir::identity::Id, commonfabric_core_exec::client::AllocationCause>;
+    PlanTable<commonfabric_core_ir::identity::Id, commonfabric_core_exec::client::AllocationCause>;
 
 fn cause(
     write: &mut Writer,
@@ -1195,7 +1174,7 @@ mod tests {
         ]);
         let fields = BTreeMap::from([(1, datum(Value::Array(vec![datum(Value::Record(inner))])))]);
         let mut write = Writer::payload();
-        output_record(&mut write, &fields, &BTreeMap::new()).unwrap();
+        output_record(&mut write, &fields, &Causes::new()).unwrap();
         let mut data = write.finish();
         assert_eq!(
             event_arguments(&data, &label),

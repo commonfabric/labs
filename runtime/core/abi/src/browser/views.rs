@@ -79,8 +79,7 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
         }
         classes.get(index).cloned().ok_or(Error::Encoding)
     };
-    let mut result = Changes::new();
-    for _ in 0..input.count(MAX_ITEMS, 12)? {
+    table(input, 12, |input| {
         let view = (ViewId(input.u32()?), input.u32()?);
         let edits = list(input, |r| {
             let tag = r.byte()?;
@@ -93,8 +92,7 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
                 1 => Edit::Place { id, at: r.u32()? },
                 2 => {
                     let row = optional(r, &mut label)?;
-                    let mut fields = BTreeMap::new();
-                    for _ in 0..r.count(MAX_ITEMS, 5)? {
+                    let fields = table(r, 5, |r| {
                         let key = r.u32()?;
                         let value = optional(r, |r| {
                             let wrapped = match r.byte()? {
@@ -114,10 +112,8 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
                                 references,
                             })
                         })?;
-                        if fields.insert(key, value).is_some() {
-                            return Err(Error::Encoding);
-                        }
-                    }
+                        Ok((key, value))
+                    })?;
                     Edit::Update {
                         id,
                         label: row,
@@ -127,9 +123,6 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
                 _ => return Err(Error::Encoding),
             })
         })?;
-        if result.insert(view, edits).is_some() {
-            return Err(Error::Encoding);
-        }
-    }
-    Ok(result)
+        Ok((view, edits))
+    })
 }

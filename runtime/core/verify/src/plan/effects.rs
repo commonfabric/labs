@@ -62,7 +62,13 @@ impl Schema<'_> {
             )?;
             if let Some(verb) = handler.exported_verb {
                 require(
-                    lookup(&self.plan.interface.verbs, verb, UnknownVerb(verb))?.handler == id,
+                    self.plan
+                        .interface
+                        .verbs
+                        .get(&verb)
+                        .ok_or(UnknownVerb(verb))?
+                        .handler
+                        == id,
                     FunctionSignature,
                 )?;
             }
@@ -219,7 +225,7 @@ impl Schema<'_> {
             Ok(binding)
         } else {
             self.charge(states.len())?;
-            let declared = |state: &BTreeMap<ParameterId, InputId>| {
+            let declared = |state: &PlanTable<ParameterId, InputId>| {
                 state
                     .get(&parameter)
                     .copied()
@@ -325,7 +331,7 @@ pub(super) fn origins(bits: u128) -> impl Iterator<Item = ParameterId> {
 }
 
 pub(super) fn covers_parameter(
-    fields: &BTreeMap<ParameterId, std::collections::BTreeSet<FieldId>>,
+    fields: &PlanTable<ParameterId, PlanKeys<FieldId>>,
     parameter: ParameterId,
     field: FieldId,
     rejection: PlanRejection,

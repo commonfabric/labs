@@ -24,13 +24,13 @@ fn t_store_18_and_21_walk_two_hops_and_reclaim_the_wasm_compatible_arena() {
     let arena = image.accounting();
     let baseline = arena.total_bytes();
     let spec = RelationColumnSpec {
-        fields: BTreeMap::from([(7, FieldKind::Ref(RELATION))]),
+        fields: PlanTable::from([(7, FieldKind::Ref(RELATION))]),
         ..RelationColumnSpec::default()
     };
     let rows = (0..2_000).map(|number| Row {
         id: id(number),
-        fields: BTreeMap::from([(7, Value::Ref(id((number + 1) % 2_000)))]),
-        field_labels: BTreeMap::from([(7, number)]),
+        fields: PlanTable::from([(7, Value::Ref(id((number + 1) % 2_000)))]),
+        field_labels: PlanTable::from([(7, number)]),
         ..Row::default()
     });
 
@@ -123,7 +123,7 @@ fn column_encodings_round_trip_present_values_and_independent_labels() {
     );
     let absent = Row {
         id: id(1),
-        field_labels: BTreeMap::from([(0, 0)]),
+        field_labels: PlanTable::from([(0, 0)]),
         ..Row::default()
     };
 
@@ -150,8 +150,8 @@ fn store_39_windows_apply_both_commits_after_a_paused_index_build() {
     let positions = Positions::default();
     let mut image = MemoryImage::new(positions.clone());
     let spec = RelationColumnSpec {
-        fields: BTreeMap::from([(SCORE, FieldKind::Value(Kind::Int))]),
-        indexes: BTreeMap::from([(
+        fields: PlanTable::from([(SCORE, FieldKind::Value(Kind::Int))]),
+        indexes: PlanTable::from([(
             ORDERED,
             vec![OrderKey {
                 column: OrderColumn::Field(SCORE),
@@ -161,8 +161,8 @@ fn store_39_windows_apply_both_commits_after_a_paused_index_build() {
     };
     let ordered_row = |number, score| Row {
         id: id(number),
-        fields: BTreeMap::from([(SCORE, Value::Int(score))]),
-        visibility: BTreeMap::from([(ORDERED, 0)]),
+        fields: PlanTable::from([(SCORE, Value::Int(score))]),
+        visibility: PlanTable::from([(ORDERED, 0)]),
         ..Row::default()
     };
     let loaded = image
@@ -258,4 +258,25 @@ fn path_copies_preserve_a_historical_map_through_mixed_insertions_and_removals()
     assert!(old.iter().eq(old_expected.iter()));
     drop((old, map));
     assert_eq!(arena.total_bytes(), 0);
+}
+
+#[test]
+fn a_reader_sees_only_committed_batches_and_abort_restores_the_root() {
+    let mut image = MemoryImage::new(Positions::default());
+    let reader = image.reader();
+    let batch = || DeltaBatch {
+        positions: PositionDelta {
+            batch: 1,
+            ..Default::default()
+        },
+        changes: Vec::new(),
+    };
+    image.sequence(batch()).unwrap();
+    assert_eq!(reader.durable().positions().batch, 0);
+    assert_eq!(image.sequenced().positions().batch, 1);
+    image.abort_sequenced();
+    assert_eq!(image.sequenced().positions().batch, 0);
+    image.sequence(batch()).unwrap();
+    image.publish_durable();
+    assert_eq!(reader.durable().positions().batch, 1);
 }

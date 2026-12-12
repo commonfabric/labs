@@ -1,6 +1,6 @@
 //! Confirmed rows in the portable memory image.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
@@ -127,7 +127,7 @@ pub enum RowEdit {
 pub(super) struct Confirmed {
     image: image::MemoryImage,
     relations: Vec<RelationId>,
-    principals: BTreeSet<(RelationId, u32)>,
+    principals: PlanSet<(RelationId, u32)>,
     lineage: LineageId,
 }
 
@@ -138,8 +138,8 @@ impl Confirmed {
     ) -> Result<Self, Refusal> {
         let positions = image::Positions::default();
         let mut image = image::MemoryImage::new(positions.clone());
-        let mut grouped = BTreeMap::<_, Vec<_>>::new();
-        let mut principals = BTreeSet::new();
+        let mut grouped = PlanMap::<_, Vec<_>>::new();
+        let mut principals = PlanSet::new();
         for ConfirmedRow { relation, row } in rows {
             if !plan.relations.contains_key(&relation) {
                 return Err(Refusal::InvalidInput);
@@ -213,7 +213,7 @@ impl Confirmed {
                     generation: positions.generation,
                     batch: positions.batch.checked_add(1).ok_or(Refusal::Limit)?,
                     space_position: positions.space_position,
-                    partitions: BTreeMap::new(),
+                    partitions: Default::default(),
                 },
                 changes,
             })
@@ -229,7 +229,7 @@ impl Confirmed {
     }
 
     pub fn rows(&self, edits: Vec<RowEdit>) -> Vec<ConfirmedRow> {
-        let mut rows = BTreeMap::new();
+        let mut rows = Vec::new();
         for &relation in &self.relations {
             let key = RelationKey {
                 relation,
@@ -238,7 +238,7 @@ impl Confirmed {
             if let Some(image) = self.image.sequenced().relation(key) {
                 for slot in image.slots() {
                     if let Some(row) = image.row(slot) {
-                        rows.insert((relation, row.id), ConfirmedRow { relation, row });
+                        rows.push(((relation, row.id), Some(ConfirmedRow { relation, row })));
                     }
                 }
             }
@@ -246,24 +246,30 @@ impl Confirmed {
         for edit in edits {
             match edit {
                 RowEdit::Put(row) | RowEdit::PutSupport(row) => {
-                    rows.insert((row.relation, row.row.id), *row);
+                    rows.push(((row.relation, row.row.id), Some(*row)));
                 }
                 RowEdit::Remove { relation, id } => {
-                    rows.remove(&(relation, id));
+                    rows.push(((relation, id), None));
                 }
             }
         }
-        rows.into_values().collect()
+        // Stable key ordering keeps the final edit for each row, including
+        // a removal, without shifting the entire window on each edit.
+        rows.into_iter()
+            .collect::<PlanMap<_, _>>()
+            .into_values()
+            .flatten()
+            .collect()
     }
 }
 
 // Older baselines represent principal columns with the text storage tag.
 fn pack_principals(
-    principals: &BTreeSet<(RelationId, u32)>,
+    principals: &PlanSet<(RelationId, u32)>,
     relation: RelationId,
     row: &mut image::Row,
 ) {
-    for (&field, value) in &mut row.fields {
+    for (&field, value) in row.fields.iter_mut() {
         if principals.contains(&(relation, field))
             && let schema::Value::Text(bytes) = value
         {
@@ -323,11 +329,9 @@ pub fn materialize(
     let public = dictionary.public();
     crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();
-    let mut references = BTreeMap::new();
-    for ConfirmedRow { relation, row } in &rows {
-        if references.insert(row.id, *relation).is_some() {
-            return Err(Refusal::InvalidInput);
-        }
+    let references: PlanTable<_, _> = rows.iter().map(|r| (r.row.id, r.relation)).collect();
+    if references.len() != rows.len() {
+        return Err(Refusal::InvalidInput);
     }
     update_rows(
         &mut world,
@@ -351,7 +355,7 @@ pub fn update_rows(
     rows: Vec<ConfirmedRow>,
     classes: &BTreeMap<u32, TimedLabel>,
     public: &TimedLabel,
-    references: &BTreeMap<[u8; 32], RelationId>,
+    references: &PlanTable<[u8; 32], RelationId>,
 ) -> Result<(), Refusal> {
     let label = |class: u32| {
         if class == 0 {
@@ -499,7 +503,7 @@ pub(super) fn decode(
     ty: TypeId,
     value: schema::Value,
     label: &TimedLabel,
-    references: &BTreeMap<[u8; 32], RelationId>,
+    references: &PlanTable<[u8; 32], RelationId>,
     depth: usize,
 ) -> Result<Datum, Refusal> {
     if depth >= 32 {

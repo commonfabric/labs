@@ -520,6 +520,7 @@ fn searches_by_code_unit_and_respects_boundaries_for_overlapping_matches() {
     assert_eq!(paired.ends_with(&unpaired, None, &mut fuel), Ok(true));
 }
 
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
     use crate::{search, tokenize, vector};
@@ -641,6 +642,7 @@ fn search_arithmetic_and_tokens_match_shared_reference_vectors() {
     }
 }
 
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn canonically_ordered_marks_cover_the_full_original_utf8_span() {
     let tokens = crate::tokenize::utf8("🧪ก\u{e49}\u{e38}ข", &mut Fuel::new(100)).unwrap();
@@ -651,6 +653,7 @@ fn canonically_ordered_marks_cover_the_full_original_utf8_span() {
     assert_eq!(tokens[1].start_byte, 13);
 }
 
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn search_reserves_fuel_for_the_count_matrix_before_scanning_fields() {
     use crate::search::{Options, search_text};
@@ -678,6 +681,7 @@ fn search_reserves_fuel_for_the_count_matrix_before_scanning_fields() {
     );
 }
 
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn search_utf8_token_offsets_and_vector_types_are_distinct() {
     use crate::{tokenize, vector};

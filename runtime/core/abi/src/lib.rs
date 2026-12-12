@@ -2,11 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
-use commonfabric_core_ir::plan::PlanHash;
 #[cfg(feature = "tooling")]
 use commonfabric_core_ir::plan::ProfileHash;
+use commonfabric_core_ir::plan::{PlanHash, PlanMap};
 #[cfg(feature = "tooling")]
 use commonfabric_core_verify::InstalledProgram;
 #[cfg(feature = "tooling")]
@@ -70,29 +68,31 @@ impl Error {
     fn reply(self) -> Vec<u8> {
         #[cfg(feature = "tooling")]
         use commonfabric_core_oplib::Fault;
-        let (code, detail) = match self {
-            Self::Version => ("unsupported_frame", String::new()),
-            Self::Encoding => ("invalid_encoding", String::new()),
-            Self::Limit => ("limit_exceeded", String::new()),
-            Self::Handle => ("unknown_handle", String::new()),
-            Self::Arguments => ("invalid_arguments", String::new()),
-            Self::Label => ("invalid_label", String::new()),
+        let code = match self {
+            Self::Version => "unsupported_frame",
+            Self::Encoding => "invalid_encoding",
+            Self::Limit => "limit_exceeded",
+            Self::Handle => "unknown_handle",
+            Self::Arguments => "invalid_arguments",
+            Self::Label => "invalid_label",
             #[cfg(not(feature = "tooling"))]
-            Self::Digest => ("digest_mismatch", String::new()),
+            Self::Digest => "digest_mismatch",
             #[cfg(not(feature = "tooling"))]
-            Self::Plan => ("invalid_plan", String::new()),
+            Self::Plan => "invalid_plan",
             #[cfg(feature = "tooling")]
-            Self::UnknownPolicy(id) => ("unknown_policy", id.to_string()),
+            Self::UnknownPolicy(id) => {
+                return wire::Writer::error("unknown_policy", &id.to_string());
+            }
             #[cfg(feature = "tooling")]
-            Self::UnknownOperation => ("unknown_operation", String::new()),
+            Self::UnknownOperation => "unknown_operation",
             #[cfg(feature = "tooling")]
-            Self::Operation(Fault::Fuel) => ("fuel_exhausted", String::new()),
+            Self::Operation(Fault::Fuel) => "fuel_exhausted",
             #[cfg(feature = "tooling")]
-            Self::Operation(Fault::Range) => ("range_error", String::new()),
+            Self::Operation(Fault::Range) => "range_error",
             #[cfg(feature = "tooling")]
-            Self::Operation(Fault::Syntax) => ("syntax_error", String::new()),
+            Self::Operation(Fault::Syntax) => "syntax_error",
         };
-        wire::Writer::error(code, &detail)
+        wire::Writer::error(code, "")
     }
 }
 
@@ -108,7 +108,7 @@ fn reply(result: Result<wire::Writer>) -> Vec<u8> {
 pub struct Core {
     #[cfg(feature = "tooling")]
     plans: Vec<InstalledProgram>,
-    handles: BTreeMap<PlanHash, u32>,
+    handles: PlanMap<PlanHash, u32>,
     installed_bytes: usize,
     last_handle: u32,
     browser: commonfabric_core_exec::client::BrowserCore,

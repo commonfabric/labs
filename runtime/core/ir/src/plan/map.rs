@@ -1,7 +1,80 @@
-use std::{borrow::Borrow, mem, ops::Index, slice};
+//! Ordered tables for verified plans and browser state.
+
+use std::{borrow::Borrow, cmp::Ordering, mem, ops::Index, slice};
+
+// Public constructors in tooling accept standard collections. The startup
+// module only exchanges bytes, so it can use flat tables throughout.
+commonfabric_core_oplib::select_build! {
+    browser {
+        pub use PlanMap as PlanTable;
+        pub use PlanSet as PlanKeys;
+    }
+    full {
+        pub use std::collections::{BTreeMap as PlanTable, BTreeSet as PlanKeys};
+    }
+}
+
+// The sort and search loops are shared across all key and payload layouts.
+// The typed operations on each slice stay in safe Rust.
+trait Entries {
+    fn compare(&self, a: usize, b: usize) -> Ordering;
+    fn swap(&mut self, a: usize, b: usize);
+}
+
+impl<K: Ord, V> Entries for &mut [(K, V)] {
+    fn compare(&self, a: usize, b: usize) -> Ordering {
+        self[a].0.cmp(&self[b].0)
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.as_mut().swap(a, b);
+    }
+}
+
+/// Orders entries by key, retaining the original order of equal keys.
+#[inline(never)]
+fn order_entries(len: usize, entries: &mut dyn Entries) {
+    if (1..len).all(|i| !entries.compare(i - 1, i).is_gt()) {
+        return;
+    }
+    let mut order: Vec<_> = (0..len).collect();
+    order.sort_unstable_by(|&a, &b| entries.compare(a, b).then(a.cmp(&b)));
+    // Each permutation cycle ends at its first displaced entry.
+    for start in 0..len {
+        let mut dest = start;
+        loop {
+            let src = mem::replace(&mut order[dest], dest);
+            if src == start {
+                break;
+            }
+            entries.swap(dest, src);
+            dest = src;
+        }
+    }
+}
+
+/// Sorts wire keys and decoded tables by their respective orderings.
+pub(super) fn sort_entries<K: Ord, V>(mut entries: &mut [(K, V)]) {
+    order_entries(entries.len(), &mut entries);
+}
+
+/// Finds a matching key or the insertion point in a sorted table.
+#[inline(never)]
+fn search(mut end: usize, compare: &dyn Fn(usize) -> Ordering) -> Result<usize, usize> {
+    let mut start = 0;
+    while start < end {
+        let mid = start + (end - start) / 2;
+        match compare(mid) {
+            Ordering::Less => start = mid + 1,
+            Ordering::Greater => end = mid,
+            Ordering::Equal => return Ok(mid),
+        }
+    }
+    Err(start)
+}
 
 /// A plan table stored contiguously in key order.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PlanMap<K, V>(Vec<(K, V)>);
 
 impl<K, V> PlanMap<K, V> {
@@ -25,6 +98,16 @@ impl<K, V> PlanMap<K, V> {
         self.into_iter()
     }
 
+    /// Visits mutable values with their immutable keys.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
+        self.0.iter_mut().map(|(key, value)| (&*key, value))
+    }
+
+    /// Visits mutable values in key order.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.0.iter_mut().map(|(_, value)| value)
+    }
+
     /// Iterates over keys in key order.
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> + ExactSizeIterator {
         self.iter().map(|(key, _)| key)
@@ -33,6 +116,16 @@ impl<K, V> PlanMap<K, V> {
     /// Iterates over values in key order.
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + ExactSizeIterator {
         self.iter().map(|(_, value)| value)
+    }
+
+    /// Consumes the values in key order.
+    pub fn into_values(self) -> impl Iterator<Item = V> {
+        self.0.into_iter().map(|(_, value)| value)
+    }
+
+    /// Consumes the keys in order.
+    pub fn into_keys(self) -> impl Iterator<Item = K> {
+        self.0.into_iter().map(|(key, _)| key)
     }
 
     /// Removes all entries.
@@ -51,13 +144,36 @@ impl<K, V> PlanMap<K, V> {
     }
 }
 
+/// Exclusive access to one key in a plan table.
+pub struct PlanEntry<'a, K, V>(&'a mut PlanMap<K, V>, K);
+
+impl<'a, K: Ord, V: Default> PlanEntry<'a, K, V> {
+    /// Returns the value, creating a default on the first lookup.
+    pub fn or_default(self) -> &'a mut V {
+        let Self(map, key) = self;
+        let index = map.position(&key).unwrap_or_else(|index| {
+            map.0.insert(index, (key, V::default()));
+            index
+        });
+        &mut map.0[index].1
+    }
+}
+
 impl<K: Ord, V> PlanMap<K, V> {
     fn position<Q: Ord + ?Sized>(&self, key: &Q) -> Result<usize, usize>
     where
         K: Borrow<Q>,
     {
-        self.0
-            .binary_search_by(|(found, _)| found.borrow().cmp(key))
+        search(self.len(), &|index| self.0[index].0.borrow().cmp(key))
+    }
+
+    /// Visits entries in an inclusive key range.
+    pub fn range(&self, range: std::ops::RangeInclusive<K>) -> impl Iterator<Item = (&K, &V)> {
+        let start = self.0.partition_point(|(key, _)| key < range.start());
+        self.0[start..]
+            .iter()
+            .take_while(move |(key, _)| key <= range.end())
+            .map(entry_ref)
     }
 
     /// Returns the value associated with a key.
@@ -66,6 +182,29 @@ impl<K: Ord, V> PlanMap<K, V> {
         K: Borrow<Q>,
     {
         self.position(key).ok().map(|index| &self.0[index].1)
+    }
+
+    /// Returns a mutable value without exposing its key for mutation.
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let index = self.position(key).ok()?;
+        Some(&mut self.0[index].1)
+    }
+
+    /// Removes the entry matching the borrowed key.
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let index = self.position(key).ok()?;
+        Some(self.0.remove(index).1)
+    }
+
+    /// Opens an entry for an in-place update.
+    pub fn entry(&mut self, key: K) -> PlanEntry<'_, K, V> {
+        PlanEntry(self, key)
     }
 
     /// Returns whether the table contains the key.
@@ -89,7 +228,7 @@ impl<K: Ord, V> PlanMap<K, V> {
 
     /// Sorts decoded entries by key and rejects duplicate keys.
     pub(super) fn from_unique(mut entries: Vec<(K, V)>) -> Option<Self> {
-        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        sort_entries(&mut entries);
         if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
             return None;
         }
@@ -112,7 +251,7 @@ impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for PlanMap<K, V> {
 impl<K: Ord, V> FromIterator<(K, V)> for PlanMap<K, V> {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(entries: T) -> Self {
         let mut entries: Vec<_> = entries.into_iter().collect();
-        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+        sort_entries(&mut entries);
         entries.dedup_by(|later, earlier| {
             if later.0 == earlier.0 {
                 mem::swap(&mut later.1, &mut earlier.1);
@@ -122,6 +261,14 @@ impl<K: Ord, V> FromIterator<(K, V)> for PlanMap<K, V> {
             }
         });
         Self(entries)
+    }
+}
+
+impl<K: Ord, V> Extend<(K, V)> for PlanMap<K, V> {
+    fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, pairs: T) {
+        for (key, value) in pairs {
+            self.insert(key, value);
+        }
     }
 }
 
@@ -159,4 +306,144 @@ impl<K: Ord + Borrow<Q>, Q: Ord + ?Sized, V> Index<&Q> for PlanMap<K, V> {
     fn index(&self, key: &Q) -> &Self::Output {
         self.get(key).expect("key exists in plan table")
     }
+}
+
+/// An ordered set with one copy of each key.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct PlanSet<K> {
+    entries: PlanMap<K, ()>,
+}
+
+impl<K> Default for PlanSet<K> {
+    fn default() -> Self {
+        Self {
+            entries: PlanMap::new(),
+        }
+    }
+}
+
+impl<K: Ord> PlanSet<K> {
+    /// Constructs an empty set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Admits a set only when every decoded key is distinct.
+    pub(super) fn from_unique(keys: Vec<(K, ())>) -> Option<Self> {
+        PlanMap::from_unique(keys).map(|entries| Self { entries })
+    }
+
+    /// Removes all keys.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Returns the number of distinct keys.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns whether the set has no keys.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Visits the keys in order.
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &K> + ExactSizeIterator {
+        self.entries.keys()
+    }
+
+    /// Returns the smallest key.
+    pub fn first(&self) -> Option<&K> {
+        self.iter().next()
+    }
+
+    /// Returns whether the key was absent.
+    pub fn insert(&mut self, key: K) -> bool {
+        self.entries.insert(key, ()).is_none()
+    }
+
+    /// Returns whether the set includes the key.
+    pub fn contains<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.entries.contains_key(key)
+    }
+
+    /// Removes a key and returns whether it was present.
+    pub fn remove(&mut self, key: &K) -> bool {
+        self.entries.remove(key).is_some()
+    }
+
+    /// Returns whether every key occurs in the other set.
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.len() <= other.len() && self.iter().all(|key| other.contains(key))
+    }
+
+    /// Retains the keys selected by the predicate.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.entries.0.retain(|(key, ())| keep(key));
+    }
+}
+
+impl<K: Ord> FromIterator<K> for PlanSet<K> {
+    fn from_iter<T: IntoIterator<Item = K>>(keys: T) -> Self {
+        Self {
+            entries: keys.into_iter().map(|key| (key, ())).collect(),
+        }
+    }
+}
+
+impl<K: Ord, const N: usize> From<[K; N]> for PlanSet<K> {
+    fn from(keys: [K; N]) -> Self {
+        keys.into_iter().collect()
+    }
+}
+
+impl<K: Ord> Extend<K> for PlanSet<K> {
+    fn extend<T: IntoIterator<Item = K>>(&mut self, keys: T) {
+        for key in keys {
+            self.insert(key);
+        }
+    }
+}
+
+impl<'a, K> IntoIterator for &'a PlanSet<K> {
+    type Item = &'a K;
+    type IntoIter = std::iter::Map<slice::Iter<'a, (K, ())>, fn(&'a (K, ())) -> &'a K>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.0.iter().map(|(key, ())| key)
+    }
+}
+
+impl<K> IntoIterator for PlanSet<K> {
+    type Item = K;
+    type IntoIter = std::iter::Map<std::vec::IntoIter<(K, ())>, fn((K, ())) -> K>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.0.into_iter().map(|(key, ())| key)
+    }
+}
+
+#[test]
+fn flat_tables_match_ordered_collections_for_repeated_and_sparse_keys() {
+    let pairs = (0..1024).map(|i| (i * 103 % 257, i));
+    let expected = pairs.clone().collect::<std::collections::BTreeMap<_, _>>();
+    let mut table: PlanMap<_, _> = pairs.collect();
+    assert!(table.iter().eq(expected.iter()));
+    assert!(table.range(128..=256).eq(expected.range(128..=256)));
+    assert_eq!(table.insert(1, 7), Some(expected[&1]));
+    assert_eq!(table.remove(&1), Some(7));
+    assert_eq!(table.get(&1), None);
+    assert_eq!(table.get(&257), None);
+    assert_eq!(table.insert(u32::MAX, 3), None);
+    assert_eq!(table[&u32::MAX], 3);
+    let mut keys = PlanSet::from([u32::MAX, 1, 128, 1]);
+    assert_eq!(keys.iter().copied().collect::<Vec<_>>(), [1, 128, u32::MAX]);
+    assert!(!keys.insert(1));
+    assert!(keys.remove(&128));
+    assert!(keys.is_subset(&PlanSet::from([1, 2, u32::MAX])));
+    assert!(!keys.is_subset(&PlanSet::from([1, 2])));
 }

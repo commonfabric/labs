@@ -32,13 +32,13 @@ pub use image::{
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
     /// Instance inputs bound to singleton state columns.
-    pub inputs: BTreeMap<InputId, FieldUse>,
+    pub inputs: PlanTable<InputId, FieldUse>,
     pub position: MemoPosition,
     pub time: u64,
     pub partition: u32,
     pub access: crate::cfc::Access,
-    pub bindings: BTreeMap<PolicyId, u32>,
-    pub floors: BTreeMap<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
+    pub bindings: PlanTable<PolicyId, u32>,
+    pub floors: PlanTable<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
 }
 
 const BUDGET: u64 = 1_048_576;
@@ -138,8 +138,8 @@ pub struct Gesture {
     pub instance: InstanceRef,
     pub binding: u32,
     pub event_type: Text,
-    pub handles: BTreeMap<Text, crate::Reference>,
-    pub payload: BTreeMap<Text, Literal>,
+    pub handles: PlanTable<Text, crate::Reference>,
+    pub payload: PlanTable<Text, Literal>,
 }
 
 /// A durable event to be sent by the host under the authenticated session.
@@ -150,8 +150,8 @@ pub struct Event {
     pub instance: Vec<u8>,
     pub verb: VerbId,
     pub target: Option<Target>,
-    pub causes: BTreeMap<Id, AllocationCause>,
-    pub session_values: BTreeMap<(crate::RowKey, FieldId), Datum>,
+    pub causes: PlanTable<Id, AllocationCause>,
+    pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: BTreeMap<u32, Datum>,
@@ -179,7 +179,7 @@ struct Snapshot {
     request_id: u32,
     request: BrowserSubscription,
     confirmed: image::Confirmed,
-    support: BTreeSet<Id>,
+    support: PlanSet<Id>,
     deadlines: Vec<(Id, i64)>,
     space_position: u64,
     user_position: Option<u64>,
@@ -200,7 +200,7 @@ struct Pending {
     holes: BTreeSet<HoleId>,
     edits: Vec<Staged>,
     allocations: BTreeMap<Id, (SiteId, u64)>,
-    causes: BTreeMap<Id, AllocationCause>,
+    causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
 }
 
@@ -209,9 +209,9 @@ struct Pending {
 pub struct BrowserCore {
     labels: LabelDictionary,
     classes: BTreeMap<u32, TimedLabel>,
-    plans: BTreeMap<PlanHash, Rc<InstalledPlan>>,
-    snapshots: BTreeMap<u32, Snapshot>,
-    watermarks: BTreeMap<Vec<u8>, MemoPosition>,
+    plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
+    snapshots: PlanMap<u32, Snapshot>,
+    watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: SubscriptionManager,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
@@ -426,10 +426,10 @@ impl BrowserCore {
 
     fn advance_frame(&mut self, frame: Frame, mut changes: views::Frames) -> Result<(), Refusal> {
         self.require_sequence(frame.sequence)?;
-        let mut projected = BTreeMap::new();
+        let mut projected = PlanMap::new();
         let mut plans = self.plans.clone();
         install_plans(&mut plans, frame.plans)?;
-        let mut replacement = BTreeMap::new();
+        let mut replacement = PlanMap::new();
         for delta in frame.deltas {
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
@@ -486,11 +486,11 @@ impl BrowserCore {
         if !changes.is_empty() {
             return Err(Refusal::InvalidInput);
         }
-        let mut rejected = BTreeSet::new();
-        let mut completed = BTreeSet::new();
-        let mut rekeys = BTreeMap::new();
+        let mut rejected = PlanSet::new();
+        let mut completed = PlanSet::new();
+        let mut rekeys = PlanMap::new();
         let mut finalized = Vec::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = PlanSet::new();
         for settlement in frame.settlements {
             if !seen.insert(settlement.id.clone()) {
                 return Err(Refusal::InvalidInput);
@@ -504,8 +504,8 @@ impl BrowserCore {
             };
             match settlement.outcome {
                 Outcome::Committed => {
-                    let mut mapped = BTreeMap::new();
-                    let mut confirmed = BTreeSet::new();
+                    let mut mapped = PlanMap::new();
+                    let mut confirmed = PlanSet::new();
                     for allocation in settlement.allocations {
                         let key = (allocation.site, allocation.ordinal);
                         if mapped
@@ -775,7 +775,7 @@ impl BrowserCore {
         let mut world = self.world(&request, &policy)?;
         let authority = BTreeMap::new();
         let bindings = BTreeMap::new();
-        let mut failed = BTreeSet::new();
+        let mut failed = PlanSet::new();
         for event in candidates
             .iter_mut()
             .filter(|event| same_target(&request, event))
@@ -938,7 +938,7 @@ impl BrowserCore {
                 edits = run.changes;
             }
         }
-        let mut session_values = BTreeMap::new();
+        let mut session_values = PlanTable::new();
         for ((row, field), value) in &observed.fields {
             if session_fields.contains(&FieldUse {
                 relation: row.relation,
@@ -981,7 +981,7 @@ impl BrowserCore {
                         )
                     }),
             );
-            let mut values = BTreeMap::new();
+            let mut values = PlanTable::new();
             for entry in &edits {
                 if let RowChange::Set(key, field, value) = &entry.change
                     && inputs.contains(&FieldUse {
@@ -1135,7 +1135,7 @@ impl BrowserCore {
 
     fn remove_subscription(&mut self, id: u32) -> RenderBatch {
         self.snapshots.remove(&id);
-        let mut retired = BTreeSet::new();
+        let mut retired = PlanSet::new();
         self.pending.retain(|event| {
             if event.subscription == id || event.dependencies.iter().any(|id| retired.contains(id))
             {
@@ -1265,7 +1265,7 @@ impl BrowserCore {
         };
         let identity = prediction_identity(&browser);
         let mut pending = std::mem::take(&mut self.pending);
-        let mut owners = BTreeSet::new();
+        let mut owners = PlanSet::new();
         for event in &pending {
             owners.insert(event.subscription);
         }
@@ -1278,7 +1278,7 @@ impl BrowserCore {
                 Ok((session, world))
             });
             if let Ok((session, mut world)) = state {
-                let mut failed = BTreeSet::new();
+                let mut failed = PlanSet::new();
                 for event in pending
                     .iter_mut()
                     .filter(|event| same_target(&request, event))
@@ -1388,7 +1388,7 @@ impl BrowserCore {
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             let mut scene = compose(&world, &mut self.labels, &mut self.counters);
-            let mut failed = BTreeSet::new();
+            let mut failed = PlanSet::new();
             for event in self.pending.iter().filter(|p| same_target(&request, p)) {
                 if event
                     .replay(
@@ -1418,7 +1418,7 @@ impl BrowserCore {
     }
 }
 
-fn advance(marks: &mut BTreeMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
+fn advance(marks: &mut PlanMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
     let mark = marks.entry(snapshot.request.space.clone()).or_default();
     let position = snapshot.policy.position;
     mark.policy = mark.policy.max(position.policy);
@@ -1426,10 +1426,10 @@ fn advance(marks: &mut BTreeMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
 }
 
 fn install_plans(
-    plans: &mut BTreeMap<PlanHash, Rc<InstalledPlan>>,
+    plans: &mut PlanMap<PlanHash, Rc<InstalledPlan>>,
     incoming: Vec<PlanBytes>,
 ) -> Result<(), Refusal> {
-    let mut missing = BTreeMap::new();
+    let mut missing = PlanMap::new();
     for entry in incoming {
         if !plans.contains_key(&entry.hash) && missing.insert(entry.hash, entry.bytes).is_some() {
             return Err(Refusal::InvalidInput);
@@ -1470,7 +1470,7 @@ pub fn session_reads(
     plan: &ExecutablePlan,
     handler: &HandlerDef,
     policy: &BrowserPolicy,
-) -> BTreeSet<FieldUse> {
+) -> PlanKeys<FieldUse> {
     let reads = &handler.effects.reads;
     let mut fields = reads.fields.clone();
     for (param, input) in &handler.state {

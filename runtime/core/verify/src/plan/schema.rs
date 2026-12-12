@@ -1,71 +1,82 @@
 //! Type graph, row layout, and constant checks.
 
-use std::{
-    cell::Cell,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::cell::Cell;
 
 use super::{PlanRejection::*, *};
 
-pub(super) type Fields = BTreeMap<FieldId, FieldType>;
+pub(super) type Fields = PlanTable<FieldId, FieldType>;
 
 pub(super) struct Schema<'a> {
     work_left: Cell<usize>,
-    pub imports: BTreeMap<PlanHash, &'a ExecutablePlan>,
+    pub imports: PlanMap<PlanHash, &'a ExecutablePlan>,
     pub plan: &'a ExecutablePlan,
-    relations_by_row: BTreeMap<TypeId, Vec<RelationId>>,
+    relations_by_row: Vec<Vec<RelationId>>,
     unstorable_types: Vec<Option<TypeId>>,
     reference_types: Vec<bool>,
     library_types: Vec<bool>,
-    nested_fields: BTreeMap<(TypeId, FieldId), &'a FieldType>,
-    grouped: BTreeSet<QueryId>,
-    states: BTreeMap<FunctionId, Vec<&'a BTreeMap<ParameterId, InputId>>>,
+    nested_fields: PlanMap<(TypeId, FieldId), &'a FieldType>,
+    grouped: PlanSet<QueryId>,
+    states: Vec<Vec<&'a PlanTable<ParameterId, InputId>>>,
 }
 
 impl<'a> Schema<'a> {
     pub fn new(plan: &'a ExecutablePlan, imports: &[&'a InstalledPlan]) -> Check<Self> {
+        // Relation order says nothing about row type order. Build the index
+        // in bulk, then check every declaration against its selected type.
+        let nested_fields = plan.relations.values().flat_map(|relation| {
+            relation.fields.iter().filter_map(move |(&field, slot)| {
+                slot.nested_path
+                    .as_ref()
+                    .map(|_| ((relation.row_type, field), &slot.ty))
+            })
+        });
         let mut schema = Self {
             work_left: Cell::new(1_048_576),
             imports: imports.iter().map(|plan| (plan.hash, &plan.plan)).collect(),
             plan,
-            relations_by_row: BTreeMap::new(),
+            relations_by_row: vec![Vec::new(); plan.types.len()],
             unstorable_types: vec![None; plan.types.len()],
             reference_types: vec![false; plan.types.len()],
             library_types: vec![false; plan.types.len()],
-            nested_fields: BTreeMap::new(),
-            grouped: BTreeSet::new(),
-            states: BTreeMap::new(),
+            nested_fields: nested_fields.collect(),
+            grouped: PlanSet::new(),
+            states: vec![Vec::new(); plan.functions.len()],
         };
+        let mut grouped = Vec::new();
         for (&id, relation) in &plan.relations {
-            schema
+            // Out-of-range declarations fail at their normal validation step.
+            if let Some(rows) = schema
                 .relations_by_row
-                .entry(relation.row_type)
-                .or_default()
-                .push(id);
+                .get_mut(relation.row_type.0 as usize)
+            {
+                rows.push(id);
+            }
             if let RelationSource::Derived {
                 query,
                 kind: DerivedKind::Grouped,
                 ..
             } = relation.source
             {
-                schema.grouped.insert(query);
+                grouped.push(query);
             }
             for (&field, slot) in &relation.fields {
-                if slot.nested_path.is_some()
-                    && let Some(previous) = schema
-                        .nested_fields
-                        .insert((relation.row_type, field), &slot.ty)
-                {
-                    require(*previous == slot.ty, InvalidFieldLayout)?;
+                if slot.nested_path.is_some() {
+                    require(
+                        schema
+                            .nested_fields
+                            .get(&(relation.row_type, field))
+                            .copied()
+                            == Some(&slot.ty),
+                        InvalidFieldLayout,
+                    )?;
                 }
             }
         }
+        schema.grouped = grouped.into_iter().collect();
         for handler in plan.handlers.values() {
-            schema
-                .states
-                .entry(handler.function)
-                .or_default()
-                .push(&handler.state);
+            if let Some(states) = schema.states.get_mut(handler.function.0 as usize) {
+                states.push(&handler.state);
+            }
         }
         let mut heights = vec![None; plan.types.len()];
         let mut ordered = Vec::with_capacity(plan.types.len());
@@ -185,8 +196,10 @@ impl<'a> Schema<'a> {
         self.grouped.contains(&query)
     }
 
-    pub fn states_for(&self, function: FunctionId) -> &[&'a BTreeMap<ParameterId, InputId>] {
-        self.states.get(&function).map_or(&[], Vec::as_slice)
+    pub fn states_for(&self, function: FunctionId) -> &[&'a PlanTable<ParameterId, InputId>] {
+        self.states
+            .get(function.0 as usize)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn contains_reference(&self, ty: TypeId) -> Check<bool> {
@@ -255,32 +268,34 @@ impl<'a> Schema<'a> {
     }
 
     pub fn relation(&self, id: RelationId) -> Check<&'a RelationDef> {
-        lookup(&self.plan.relations, id, UnknownRelation(id))
+        self.plan.relations.get(&id).ok_or(UnknownRelation(id))
     }
 
     pub fn relations_for(&self, row: TypeId) -> &[RelationId] {
-        self.relations_by_row.get(&row).map_or(&[], Vec::as_slice)
+        self.relations_by_row
+            .get(row.0 as usize)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn field_use(&self, field: &FieldUse) -> Check<&'a FieldType> {
-        let slot = lookup(
-            &self.relation(field.relation)?.fields,
-            field.field,
-            UnknownField(field.field),
-        )?;
+        let slot = self
+            .relation(field.relation)?
+            .fields
+            .get(&field.field)
+            .ok_or(UnknownField(field.field))?;
         Ok(&slot.ty)
     }
 
     pub fn input(&self, id: InputId) -> Check<&'a InputDef> {
-        lookup(&self.plan.inputs, id, UnknownInput(id))
+        self.plan.inputs.get(&id).ok_or(UnknownInput(id))
     }
 
     pub fn query(&self, id: QueryId) -> Check<&'a QueryDef> {
-        lookup(&self.plan.queries, id, UnknownQuery(id))
+        self.plan.queries.get(&id).ok_or(UnknownQuery(id))
     }
 
     pub fn view(&self, id: ViewId) -> Check<&'a ViewDef> {
-        lookup(&self.plan.views, id, UnknownView(id))
+        self.plan.views.get(&id).ok_or(UnknownView(id))
     }
 
     pub fn function(&self, id: FunctionId) -> Check<&'a Function> {
@@ -291,19 +306,19 @@ impl<'a> Schema<'a> {
     }
 
     pub fn handler(&self, id: HandlerId) -> Check<&'a HandlerDef> {
-        lookup(&self.plan.handlers, id, UnknownHandler(id))
+        self.plan.handlers.get(&id).ok_or(UnknownHandler(id))
     }
 
     pub fn effect(&self, id: EffectId) -> Check<&'a EffectDef> {
-        lookup(&self.plan.effects, id, UnknownEffect(id))
+        self.plan.effects.get(&id).ok_or(UnknownEffect(id))
     }
 
     pub fn template(&self, id: TemplateId) -> Check<&'a TemplateDef> {
-        lookup(&self.plan.templates, id, UnknownTemplate(id))
+        self.plan.templates.get(&id).ok_or(UnknownTemplate(id))
     }
 
     pub fn sub_plan(&self, id: SubPlanUseId) -> Check<&'a SubPlanUse> {
-        lookup(&self.plan.sub_plans, id, UnknownSubPlan(id))
+        self.plan.sub_plans.get(&id).ok_or(UnknownSubPlan(id))
     }
 
     pub fn interface(&self, id: InterfaceId) -> Check<&'a MinimumInterface> {
@@ -316,7 +331,10 @@ impl<'a> Schema<'a> {
     }
 
     pub fn verb(&self, interface: InterfaceId, verb: VerbId) -> Check<&'a ContractVerb> {
-        lookup(&self.interface(interface)?.verbs, verb, UnknownVerb(verb))
+        self.interface(interface)?
+            .verbs
+            .get(&verb)
+            .ok_or(UnknownVerb(verb))
     }
 
     pub fn policy(&self, id: PolicyId) -> Check {
@@ -498,7 +516,7 @@ impl<'a> Schema<'a> {
         required: impl Iterator<Item = u32>,
     ) -> Check {
         require(entries.len() <= count, InvalidConstant)?;
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for entry in entries {
             let field = field(entry.field).ok_or(UnknownField(FieldId(entry.field)))?;
             seen.insert(entry.field);
@@ -581,10 +599,10 @@ impl<'a> Schema<'a> {
     fn layout(&self, relation: &RelationDef) -> Check {
         let row = self.row(relation.row_type)?;
         for (&id, ty) in row {
-            let slot = lookup(&relation.fields, id, InvalidFieldLayout)?;
+            let slot = relation.fields.get(&id).ok_or(InvalidFieldLayout)?;
             require(slot.ty == *ty, InvalidFieldLayout)?;
         }
-        let mut paths = BTreeSet::new();
+        let mut paths = std::collections::BTreeSet::new();
         for (&id, slot) in &relation.fields {
             self.storable(slot.ty.ty)?;
             self.field_type(&slot.ty)?;
@@ -598,7 +616,10 @@ impl<'a> Schema<'a> {
                     id != path.root && !path.members.is_empty(),
                     InvalidNestedPath,
                 )?;
-                let root = lookup(&relation.fields, path.root, UnknownField(path.root))?;
+                let root = relation
+                    .fields
+                    .get(&path.root)
+                    .ok_or(UnknownField(path.root))?;
                 require(root.nested_path.is_none(), InvalidNestedPath)?;
                 let mut ty = root.ty.ty;
                 let mut optional = root.ty.optional;
@@ -815,11 +836,11 @@ impl<'a> Schema<'a> {
     }
 
     pub fn parameters(&self, parameters: &[Parameter]) -> Check {
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for parameter in parameters {
             self.storable(parameter.ty)?;
             let ty = self.ty(parameter.ty)?;
-            require(seen.insert(parameter.id), InvalidParameter)?;
+            require(seen.insert(parameter.id.0), InvalidParameter)?;
             let valid = match parameter.source {
                 ParameterSource::Caller => !matches!(ty, TypeDef::Signature { .. }),
                 ParameterSource::Input { input } => self.input(input)?.ty == parameter.ty,

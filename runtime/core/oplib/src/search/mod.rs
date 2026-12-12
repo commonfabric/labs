@@ -4,25 +4,7 @@ mod log;
 
 use crate::{Fault, Fuel, text::Text, tokenize};
 
-#[derive(Default)]
-pub struct Options {
-    pub weights: Option<Vec<f64>>,
-    pub any: bool,
-    pub prefix: bool,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct Span {
-    pub field: usize,
-    pub start: usize,
-    pub end: usize,
-}
-
-pub struct Hit {
-    pub position: usize,
-    pub score: f64,
-    pub spans: Vec<Span>,
-}
+pub use super::search_types::*;
 
 /// Compute normalized-query IDF from viewer-readable document counts.
 pub fn inverse_frequencies(rows: usize, documents: &[usize]) -> Result<Vec<f64>, Fault> {

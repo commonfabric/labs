@@ -1,7 +1,5 @@
 //! Portable typed plans and their canonical executable identity.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use codec::{Reader, Wire, Writer};
 
 pub use commonfabric_core_oplib::text::Text;
@@ -109,7 +107,7 @@ mod query;
 mod template;
 
 pub use function::*;
-pub use map::PlanMap;
+pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable};
 pub use policy::*;
 pub use query::*;
 pub use template::*;
@@ -147,19 +145,19 @@ record! {
     ExecutablePlan {
         header: Header,
         types: Vec<TypeDef>,
-        relations: BTreeMap<RelationId, RelationDef>,
-        inputs: BTreeMap<InputId, InputDef>,
-        queries: BTreeMap<QueryId, QueryDef>,
-        views: BTreeMap<ViewId, ViewDef>,
+        relations: PlanTable<RelationId, RelationDef>,
+        inputs: PlanTable<InputId, InputDef>,
+        queries: PlanTable<QueryId, QueryDef>,
+        views: PlanTable<ViewId, ViewDef>,
         constants: Vec<Constant>,
         functions: Vec<Function>,
-        handlers: BTreeMap<HandlerId, HandlerDef>,
-        rules: BTreeMap<RuleId, RuleDef>,
-        effects: BTreeMap<EffectId, EffectDef>,
-        templates: BTreeMap<TemplateId, TemplateDef>,
-        sub_plans: BTreeMap<SubPlanUseId, SubPlanUse>,
-        policies: BTreeMap<PolicyId, PolicyDef>,
-        labels: BTreeMap<LabelTarget, LabelExpr>,
+        handlers: PlanTable<HandlerId, HandlerDef>,
+        rules: PlanTable<RuleId, RuleDef>,
+        effects: PlanTable<EffectId, EffectDef>,
+        templates: PlanTable<TemplateId, TemplateDef>,
+        sub_plans: PlanTable<SubPlanUseId, SubPlanUse>,
+        policies: PlanTable<PolicyId, PolicyDef>,
+        labels: PlanTable<LabelTarget, LabelExpr>,
         interface: InterfaceDef,
     }
 }
@@ -186,12 +184,12 @@ tagged! {
         8 => Time,
         9 => Date,
         10 => Opaque,
-        11 => Enum { cases: BTreeMap<u32, Text> },
-        12 => Record { fields: BTreeMap<u32, FieldType> },
-        13 => Union { cases: BTreeMap<u32, TypeId> },
+        11 => Enum { cases: PlanTable<u32, Text> },
+        12 => Record { fields: PlanTable<u32, FieldType> },
+        13 => Union { cases: PlanTable<u32, TypeId> },
         14 => Array { element: TypeId },
         15 => Optional { value: TypeId },
-        16 => Row { fields: BTreeMap<FieldId, FieldType> },
+        16 => Row { fields: PlanTable<FieldId, FieldType> },
         17 => Reference { kind: RefKind },
         18 => Signature { parameters: Vec<TypeId>, result: TypeId },
         19 => Map { key: TypeId, value: TypeId },
@@ -302,11 +300,11 @@ record! {
         row_type: TypeId,
         kind: RowKind,
         scope: Scope,
-        fields: BTreeMap<FieldId, FieldDef>,
+        fields: PlanTable<FieldId, FieldDef>,
         owner_column: Option<FieldId>,
         policies: RelationPolicies,
         allow_skip: bool,
-        indexes: BTreeMap<SearchIndexId, IndexDef>,
+        indexes: PlanTable<SearchIndexId, IndexDef>,
         source: RelationSource,
     }
 }
@@ -367,7 +365,7 @@ record! {
 tagged! {
     InputKind {
         0 => Value,
-        1 => Reference { reads: BTreeSet<FieldId>, writes: BTreeSet<FieldId> },
+        1 => Reference { reads: PlanKeys<FieldId>, writes: PlanKeys<FieldId> },
         2 => Query { parameters: Vec<Parameter> },
     }
 }
@@ -407,7 +405,7 @@ tagged! {
 impl Literal {
     fn validate_record_fields(&self) -> Result<(), CodecError> {
         if let Self::Record { fields } = self {
-            let mut seen = BTreeSet::new();
+            let mut seen = std::collections::BTreeSet::new();
             for field in fields {
                 if !seen.insert(field.field) {
                     return Err(CodecError::DuplicateField(field.field));
@@ -437,7 +435,7 @@ record! {
         function: FunctionId,
         argument_row_type: TypeId,
         result: TypeId,
-        state: BTreeMap<ParameterId, InputId>,
+        state: PlanTable<ParameterId, InputId>,
         exported_verb: Option<VerbId>,
         effects: EffectSummary,
     }
@@ -458,7 +456,7 @@ record! {
     SubPlanUse {
         site: SiteId,
         target: SubPlanTarget,
-        bindings: BTreeMap<InputId, Binding>,
+        bindings: PlanTable<InputId, Binding>,
         mode: SubPlanMode,
     }
 }
@@ -494,11 +492,11 @@ tagged! {
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
-    pub outputs: BTreeMap<ViewId, ExportOutput>,
+    pub outputs: PlanTable<ViewId, ExportOutput>,
     pub queries: PlanMap<ExportQueryId, ExportQuery>,
-    pub verbs: BTreeMap<VerbId, ExportVerb>,
-    pub provides: BTreeMap<InterfaceId, MinimumInterface>,
-    pub requires: BTreeMap<InterfaceId, MinimumInterface>,
+    pub verbs: PlanTable<VerbId, ExportVerb>,
+    pub provides: PlanTable<InterfaceId, MinimumInterface>,
+    pub requires: PlanTable<InterfaceId, MinimumInterface>,
     pub relation_work: PlanMap<RelationId, WorkCounts>,
     pub collection_reads: PlanMap<HandlerId, PlanMap<InputId, CollectionRead>>,
     pub collection_read_sites: PlanMap<SiteId, CollectionRead>,
@@ -556,7 +554,7 @@ record! {
     ExportOutput {
         name: ExportName,
         row_type: TypeId,
-        fields: BTreeMap<ExportFieldId, ExportField>,
+        fields: PlanTable<ExportFieldId, ExportField>,
         label: LabelExpr,
     }
 }
@@ -572,7 +570,7 @@ record! {
 record! {
     ExportName {
         current: Text,
-        former: BTreeSet<Text>,
+        former: PlanKeys<Text>,
     }
 }
 
@@ -600,10 +598,10 @@ record! {
 
 record! {
     MinimumInterface {
-        inputs: BTreeMap<ExportFieldId, ContractField>,
-        outputs: BTreeMap<ExportFieldId, ContractField>,
-        queries: BTreeMap<ExportQueryId, ContractQuery>,
-        verbs: BTreeMap<VerbId, ContractVerb>,
+        inputs: PlanTable<ExportFieldId, ContractField>,
+        outputs: PlanTable<ExportFieldId, ContractField>,
+        queries: PlanTable<ExportQueryId, ContractQuery>,
+        verbs: PlanTable<VerbId, ContractVerb>,
         allow_skip: bool,
     }
 }
@@ -636,7 +634,7 @@ record! {
     WorkCounts {
         rows_returned: bool,
         changes_since_read: bool,
-        relations_scanned: BTreeSet<RelationId>,
+        relations_scanned: PlanKeys<RelationId>,
         reference_hops: u32,
         other_spaces: u32,
         first_result_round_trips: u32,
@@ -648,8 +646,8 @@ tagged! {
         0 => None,
         1 => Point,
         2 => Set,
-        3 => TextSearch { relations: BTreeSet<RelationId>, indexed: bool },
-        4 => VectorSearch { relations: BTreeSet<RelationId>, indexed: bool },
+        3 => TextSearch { relations: PlanKeys<RelationId>, indexed: bool },
+        4 => VectorSearch { relations: PlanKeys<RelationId>, indexed: bool },
     }
 }
 

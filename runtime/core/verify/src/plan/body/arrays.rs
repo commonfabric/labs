@@ -1,7 +1,5 @@
 //! Array identities and interprocedural invalidation of reference origins.
 
-use std::collections::BTreeSet;
-
 use super::{super::schema::visit_types, *};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -13,8 +11,8 @@ pub(super) enum ArrayIdentity {
 #[derive(Default)]
 pub(super) struct ArrayWrites {
     inserted: Vec<u128>,
-    changed_elements: BTreeSet<TypeId>,
-    allocations: BTreeMap<TypeId, Vec<usize>>,
+    changed_elements: PlanSet<TypeId>,
+    allocations: PlanMap<TypeId, Vec<usize>>,
 }
 
 impl ArrayWrites {
@@ -44,7 +42,7 @@ impl ArrayWrites {
 }
 
 /// Written array element types by formal parameter position.
-type ArrayEffects = BTreeSet<(usize, TypeId)>;
+type ArrayEffects = PlanSet<(usize, TypeId)>;
 
 #[derive(Clone, Copy)]
 pub(super) enum ArrayAnalysis<'a> {
@@ -73,7 +71,7 @@ impl ArrayMutations {
     /// Propagates each mutation through the arguments at actual invocations.
     pub(super) fn resolve(self, schema: &Schema<'_>) -> Check<Vec<ArrayEffects>> {
         let mut summaries = ArraySummaries {
-            effects: vec![BTreeSet::new(); self.callers.len()],
+            effects: vec![PlanSet::new(); self.callers.len()],
             pending: Vec::new(),
             reachable: BTreeMap::new(),
         };
@@ -97,6 +95,8 @@ impl ArrayMutations {
 struct ArraySummaries {
     effects: Vec<ArrayEffects>,
     pending: Vec<(FunctionId, usize, TypeId)>,
+    // Recursive walks discover pairs in arbitrary order. Inserting into
+    // a flat table here would allow quadratic work under a linear charge.
     reachable: BTreeMap<(TypeId, TypeId), bool>,
 }
 

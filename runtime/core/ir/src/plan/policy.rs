@@ -29,14 +29,14 @@ record! {
 record! {
     /// A conjunction of clauses, each containing alternative atoms.
     Confidentiality {
-        clauses: BTreeSet<PolicyClause>,
+        clauses: PlanKeys<PolicyClause>,
     }
 }
 
 record! {
     #[derive(Ord, PartialOrd)]
     PolicyClause {
-        alternatives: BTreeSet<PolicyAtom>,
+        alternatives: PlanKeys<PolicyAtom>,
     }
 }
 
@@ -46,8 +46,8 @@ record! {
     PolicyAtom {
         kind: u32,
         parameters: Vec<AtomParameter>,
-        guards: BTreeMap<u32, AtomParameter>,
-        evidence: BTreeMap<u32, EvidenceBinding>,
+        guards: PlanTable<u32, AtomParameter>,
+        evidence: PlanTable<u32, EvidenceBinding>,
     }
 }
 
@@ -74,7 +74,7 @@ record! {
     #[derive(Ord, PartialOrd)]
     EvidenceBinding {
         evidence_kind: u32,
-        bindings: BTreeMap<u32, AtomParameter>,
+        bindings: PlanTable<u32, AtomParameter>,
     }
 }
 
@@ -114,7 +114,7 @@ tagged! {
 record! {
     /// The canonical policies section followed by the pairs to check under CORE-99.
     FlowCheck {
-        policies: BTreeMap<PolicyId, PolicyDef> => flow_policies,
+        policies: std::collections::BTreeMap<PolicyId, PolicyDef> => flow_policies,
         pairs: Vec<FlowPair> => flow_pairs,
     }
 }

@@ -1,8 +1,6 @@
 //! Lowers portable plan declarations for the kernel's static flow check.
 
-use std::collections::BTreeMap;
-
-use commonfabric_core_ir::plan::{self as ir, PolicyId};
+use commonfabric_core_ir::plan::{self as ir, PlanMap, PolicyId};
 use commonfabric_core_kernel::{
     Atom, DeclaredPolicy, FactoredLabel, FlowVerdict, Label, LabelExpr, check_flows as decide,
 };
@@ -38,7 +36,7 @@ fn check(bytes: &[u8]) -> Result<Writer> {
         })?;
 
     let mut labels = Vec::with_capacity(policies.len());
-    let mut indices = BTreeMap::new();
+    let mut indices = PlanMap::new();
     for (id, policy) in policies {
         let (label, cost) = lower_policy(policy)?;
         indices.insert(id, (labels.len() as u32, cost));
@@ -128,7 +126,7 @@ fn lower_policy(policy: ir::PolicyDef) -> Result<(Option<FactoredLabel>, usize)>
 }
 
 struct Expressions<'a> {
-    indices: &'a BTreeMap<PolicyId, (u32, usize)>,
+    indices: &'a PlanMap<PolicyId, (u32, usize)>,
     policy_budget: usize,
 }
 

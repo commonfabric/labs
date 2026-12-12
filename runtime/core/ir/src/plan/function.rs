@@ -25,7 +25,7 @@ record! {
         locals: Vec<TypeId>,
         body: Block,
         effects: EffectSummary,
-        calls: BTreeSet<FunctionId>,
+        calls: PlanKeys<FunctionId>,
         result_label: LabelExpr,
     }
 }
@@ -147,11 +147,11 @@ tagged! {
         55 => CollectionInsert { collection: ValueId, value: ValueId, before: ValueId },
         56 => CollectionMove { collection: ValueId, occurrence: ValueId, before: Option<ValueId> },
         57 => CollectionRemove { collection: ValueId, occurrence: ValueId },
-        58 => InstanceCreate { sub_plan: SubPlanUseId, bindings: BTreeMap<InputId, ValueId> },
+        58 => InstanceCreate { sub_plan: SubPlanUseId, bindings: std::collections::BTreeMap<InputId, ValueId> },
         59 => PatternRef { sub_plan: SubPlanUseId },
-        60 => PatternBind { reference: ValueId, bindings: BTreeMap<InputId, ValueId> },
+        60 => PatternBind { reference: ValueId, bindings: std::collections::BTreeMap<InputId, ValueId> },
         61 => InstanceCreateRef { sub_plan: SubPlanUseId, reference: ValueId,
-                                  bindings: BTreeMap<InputId, ValueId> },
+                                  bindings: std::collections::BTreeMap<InputId, ValueId> },
         62 => LabelMeets { value: ValueId, requirement: PolicyId },
         63 => ReasonOf { input: ParameterId },
         64 => Send { handler: HandlerId, event: ValueId },
@@ -163,7 +163,7 @@ tagged! {
         70 => LocalSet { local: LocalId, value: ValueId },
         71 => Block { arm: Box<Arm> },
         72 => If { condition: ValueId, yes: Box<Arm>, no: Box<Arm> },
-        73 => Switch { value: ValueId, arms: BTreeMap<u32, Arm>, default: Option<Box<Arm>> },
+        73 => Switch { value: ValueId, arms: PlanTable<u32, Arm>, default: Option<Box<Arm>> },
         74 => Loop { initial: Vec<ValueId>, body: Box<Block> },
         75 => Call { function: FunctionId, arguments: Vec<ValueId> },
         76 => ToVector { numbers: ValueId },
@@ -275,11 +275,11 @@ tagged! {
 record! {
     #[derive(Default)]
     ReadSummary {
-        relations: BTreeSet<RelationId>,
-        fields: BTreeSet<FieldUse>,
-        through_parameters: BTreeMap<ParameterId, BTreeSet<FieldId>>,
-        queries: BTreeSet<QueryId>,
-        inputs: BTreeSet<InputId>,
+        relations: PlanKeys<RelationId>,
+        fields: PlanKeys<FieldUse>,
+        through_parameters: PlanTable<ParameterId, PlanKeys<FieldId>>,
+        queries: PlanKeys<QueryId>,
+        inputs: PlanKeys<InputId>,
     }
 }
 
@@ -287,14 +287,14 @@ record! {
     #[derive(Default)]
     EffectSummary {
         reads: ReadSummary,
-        writes: BTreeSet<FieldUse>,
-        writes_through_parameters: BTreeMap<ParameterId, BTreeSet<FieldId>>,
-        creates: BTreeSet<RelationId>,
-        creates_instances: BTreeSet<SubPlanUseId>,
-        removes: BTreeSet<RelationId>,
-        sends: BTreeSet<EventTarget>,
-        effects: BTreeSet<EffectId>,
-        context: BTreeSet<ContextValue>,
+        writes: PlanKeys<FieldUse>,
+        writes_through_parameters: PlanTable<ParameterId, PlanKeys<FieldId>>,
+        creates: PlanKeys<RelationId>,
+        creates_instances: PlanKeys<SubPlanUseId>,
+        removes: PlanKeys<RelationId>,
+        sends: PlanKeys<EventTarget>,
+        effects: PlanKeys<EffectId>,
+        context: PlanKeys<ContextValue>,
     }
 }
 

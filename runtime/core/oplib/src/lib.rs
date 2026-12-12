@@ -2,11 +2,47 @@
 
 #![forbid(unsafe_code)]
 
+/// Selects the startup representation only for a browser-only build.
+/// Cargo unifies the features of every consumer of the operation library.
+#[cfg(all(feature = "browser", not(feature = "server")))]
+#[macro_export]
+macro_rules! select_build {
+    (browser { $($browser:item)* } full { $($full:item)* }) => { $($browser)* };
+}
+
+/// Selects the full representation for tooling and shared builds.
+#[cfg(any(not(feature = "browser"), feature = "server"))]
+#[macro_export]
+macro_rules! select_build {
+    (browser { $($browser:item)* } full { $($full:item)* }) => { $($full)* };
+}
+
 pub mod collections;
 pub mod numeric;
 pub mod profile;
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 pub mod search;
+#[path = "search/types.rs"]
+mod search_types;
+
+#[cfg(not(all(feature = "search", any(not(feature = "browser"), feature = "server"))))]
+pub mod search {
+    pub use super::search_types::*;
+    use super::{Fault, Fuel, text::Text};
+
+    /// Refuses a local scan. Confirmed windows supply the results (SEARCH-35).
+    pub fn search_text(
+        _rows: &[Vec<Text>],
+        _query: &Text,
+        _options: &Options,
+        _fuel: &mut Fuel,
+    ) -> Result<Vec<Hit>, Fault> {
+        Err(Fault::Range)
+    }
+}
+
 pub mod text;
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 pub mod tokenize;
 pub mod value;
 pub mod vector;
