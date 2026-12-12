@@ -198,28 +198,51 @@ impl SubscriptionManager {
         Ok(())
     }
 
+    /// Changes the output window for the next frame.
+    pub fn window(&mut self, id: u32, window: ViewWindow) -> Result<(), Refusal> {
+        self.entries
+            .get_mut(&id)
+            .ok_or(Refusal::Missing)?
+            .request
+            .window = window;
+        Ok(())
+    }
+
+    /// Ends the subscription and unmounts its view.
+    pub fn unsubscribe(&mut self, id: u32) -> RenderBatch {
+        unmount(self.entries.remove(&id).and_then(|entry| entry.mounted))
+    }
+}
+
+fn unmount(mut mounted: Option<Mounted>) -> RenderBatch {
+    let mut batch = RenderBatch::default();
+    Renderer::remove(&mut mounted, &mut batch);
+    batch
+}
+
+/// The browser keeps requests in its confirmed snapshots. A provisional
+/// paint only needs the mount tree and whether a refusal was already sent.
+#[derive(Clone, Default)]
+pub(crate) struct BrowserMounts {
+    entries: PlanTable<u32, MountState>,
+    renderer: Renderer,
+}
+
+#[derive(Clone, Default)]
+struct MountState {
+    mounted: Option<Mounted>,
+    refused: bool,
+}
+
+impl BrowserMounts {
     /// Builds and publishes one composed browser scene with stable mount IDs.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(crate) fn browser_scene(
         &mut self,
         id: u32,
-        request: Subscription,
         scene: Option<render::Scene>,
     ) -> Result<RenderBatch, Refusal> {
-        let entry = if let Some(entry) = self.entries.get_mut(&id) {
-            entry.request = request;
-            entry
-        } else {
-            self.entries.insert(
-                id,
-                Entry {
-                    request,
-                    rows: vec![],
-                    mounted: None,
-                    refused: false,
-                },
-            );
-            self.entries.get_mut(&id).ok_or(Refusal::Missing)?
-        };
+        let entry = self.entries.entry(id).or_default();
         let mut batch = RenderBatch::default();
         if let Some(scene) = scene {
             self.renderer.diff(&mut entry.mounted, scene, &mut batch)?;
@@ -234,23 +257,8 @@ impl SubscriptionManager {
         Ok(batch)
     }
 
-    /// Changes the output window for the next frame.
-    pub fn window(&mut self, id: u32, window: ViewWindow) -> Result<(), Refusal> {
-        self.entries
-            .get_mut(&id)
-            .ok_or(Refusal::Missing)?
-            .request
-            .window = window;
-        Ok(())
-    }
-
-    /// Ends the subscription and unmounts its view.
-    pub fn unsubscribe(&mut self, id: u32) -> RenderBatch {
-        let mut batch = RenderBatch::default();
-        if let Some(mut entry) = self.entries.remove(&id) {
-            Renderer::remove(&mut entry.mounted, &mut batch);
-        }
-        batch
+    pub(crate) fn unsubscribe(&mut self, id: u32) -> RenderBatch {
+        unmount(self.entries.remove(&id).and_then(|entry| entry.mounted))
     }
 
     pub(crate) fn rekey(&mut self, id: u32, from: Id, to: Id) -> RenderBatch {

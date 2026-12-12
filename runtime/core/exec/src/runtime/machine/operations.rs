@@ -4,18 +4,19 @@ use crate::try_map;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_oplib::{search, vector};
 
-use super::{Datum, Frame, Machine, RunFault, Slot, Step, Value};
+use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
 impl Machine<'_, '_, '_> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
         let Some(Constant::Value { value, .. }) = self.plan.constants.get(id.0 as usize) else {
-            return Err(RunFault::InvalidPlan.into());
+            return Err(Failure::invalid_plan());
         };
         let mut stack = vec![(value, 0)];
         while let Some((value, depth)) = stack.pop() {
             if depth > commonfabric_core_oplib::collections::MAX_DEPTH {
-                return Err(RunFault::ResourceLimit.into());
+                return Err(Failure::limit());
             }
             let size = match value {
                 Literal::String { value } => value.index_key().len(),
@@ -48,17 +49,18 @@ impl Machine<'_, '_, '_> {
 
     // Projection keeps the selected component's label. A row reference
     // additionally observes authenticated membership and the field policy.
-    fn project(&mut self, source: Datum, field: FieldId) -> Step<Option<Slot>> {
+    fn project(&mut self, frame: &Frame<'_>, id: ValueId, field: FieldId) -> Step<Option<Slot>> {
+        let source = self.arg(frame, id)?;
         match source.value.as_ref() {
             Value::Record(data) => match data.get(&field.0) {
-                None => self.result(Value::Undefined, false).map(Some),
+                None => self.immutable_result(Value::Undefined),
                 Some(item) => self.select(item.clone()),
             },
             Value::Reference(Reference::Row(key)) => self
                 .read_field(key, field, &source)
                 .map(Slot::immutable)
                 .map(Some),
-            _ => Err(RunFault::InvalidValue.into()),
+            _ => Err(Failure::invalid_value()),
         }
     }
 
@@ -75,7 +77,7 @@ impl Machine<'_, '_, '_> {
             Some(id) => {
                 let source = self.branch_arg(frame, id)?;
                 let Value::Record(data) = source.value.as_ref() else {
-                    return Err(RunFault::InvalidValue.into());
+                    return Err(Failure::invalid_value());
                 };
                 self.charge(data.len() as u64)?;
                 crate::map_vec(data, |(&key, value)| (key, value.clone()))
@@ -96,6 +98,7 @@ impl Machine<'_, '_, '_> {
         Ok(data)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn publish_message(&mut self, frame: &Frame<'_>, op: &Operation) -> Step<Option<Slot>> {
         use Operation::*;
         let (destination, change) = match *op {
@@ -127,25 +130,113 @@ impl Machine<'_, '_, '_> {
                     Change::SendVerb(receiver, data),
                 )
             }
-            _ => return Err(RunFault::InvalidPlan.into()),
+            _ => return Err(Failure::invalid_plan()),
         };
         self.stage(frame, destination, change)?;
         Ok(None)
     }
 
-    fn inspected_pair(
-        &mut self,
-        frame: &Frame<'_>,
-        left: ValueId,
-        right: ValueId,
-    ) -> Step<(Datum, Datum)> {
-        let (left, right) = self.pair(frame, left, right)?;
-        self.inspect(&left, true)?;
-        self.inspect(&right, true)?;
-        Ok((left, right))
+    /// Uses the verified instruction as the operand descriptor. Only
+    /// operations whose control flow depends on the input join the branch.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn unary(&mut self, frame: &Frame<'_>, op: &Operation, id: ValueId) -> Step<Option<Slot>> {
+        use Operation::*;
+        let value = self.arg(frame, id)?;
+        if matches!(
+            op,
+            IntNegate { .. }
+                | DecimalNegate { .. }
+                | Convert { .. }
+                | OptionalIsSome { .. }
+                | OptionalGet { .. }
+                | UnionGet { .. }
+        ) {
+            self.branch_on()?;
+        }
+        let result = match op {
+            Not { .. } => {
+                let Value::Bool(value) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                Value::Bool(!value)
+            }
+            NumberNegate { .. } | IntNegate { .. } | DecimalNegate { .. } => {
+                numeric::negate(&value.value, &mut self.fuel)?
+            }
+            Convert { from, to, loss, .. } => {
+                numeric::convert(from, to, &value.value, loss, &mut self.fuel)?
+            }
+            OptionalIsSome { .. } => Value::Bool(*value.value != Value::Undefined),
+            OptionalGet { .. } => match &*value.value {
+                Value::Undefined => return Err(RunFault::Range.into()),
+                Value::Some(value) => {
+                    return self.select(value.clone());
+                }
+                value => value.clone(),
+            },
+            UnionTag { .. } => {
+                let Value::Union { tag, .. } = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                Value::Int(i64::from(*tag))
+            }
+            UnionGet { tag, .. } => {
+                let Value::Union {
+                    tag: actual,
+                    payload,
+                } = &*value.value
+                else {
+                    return Err(Failure::invalid_value());
+                };
+                if tag != actual {
+                    return Err(RunFault::Range.into());
+                }
+                return self.select(payload.clone());
+            }
+            LabelMeets { requirement, .. } => {
+                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
+            }
+            ContextNumber { .. } => match *value.value {
+                Value::Time(ticks) | Value::Date(ticks) => numeric::number(ticks as f64),
+                _ => return Err(Failure::invalid_value()),
+            },
+            ReasonIs { reason, .. } => {
+                let value = if let Value::Some(child) = &*value.value {
+                    self.operand(&child.label)?;
+                    &child.value
+                } else {
+                    &value.value
+                };
+                Value::Bool(**value == Value::Reason(*reason))
+            }
+            ToVector { .. } => {
+                self.inspect(&value, true)?;
+                let Value::Array(values) = &*value.value else {
+                    return Err(Failure::invalid_value());
+                };
+                let numbers = try_map(values, |v| numeric::as_number(&v.value))?;
+                let vector = vector::Vector::new("numbers", &numbers, &mut self.fuel)
+                    .map_err(numeric::fault)?;
+                let components = try_map(vector.components(), |&n| {
+                    Component::new(n).map_err(|_| RunFault::Range)
+                })?;
+                Value::Vector {
+                    origin: VectorOrigin::Numbers,
+                    components,
+                }
+            }
+            RowExists { .. } => {
+                Value::Bool(matches!(&*value.value, Value::Record(_)) || self.exists(&value)?)
+            }
+            _ => return Err(Failure::invalid_plan()),
+        };
+        self.immutable_result(result)
     }
 
-    fn calculate(
+    /// Reads both inputs before inspecting either one. Deep comparisons
+    /// observe children left to right, including their work and labels.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn binary(
         &mut self,
         frame: &Frame<'_>,
         op: &Operation,
@@ -153,7 +244,34 @@ impl Machine<'_, '_, '_> {
         right: ValueId,
     ) -> Step<Value> {
         use Operation::*;
-        let (lhs, rhs) = self.pair(frame, left, right)?;
+        let (left, right) = self.pair(frame, left, right)?;
+        if matches!(op, BoolEq { .. } | EnumEq { .. }) {
+            return Ok(Value::Bool(left.value == right.value));
+        }
+        if matches!(op, RefEq { .. } | Distance { .. }) {
+            self.inspect(&left, true)?;
+            self.inspect(&right, true)?;
+            if let Distance { metric, .. } = op {
+                let left = self.vector(&left.value)?;
+                let right = self.vector(&right.value)?;
+                let distance =
+                    vector::distance(&left, &right, numeric::metric(metric), &mut self.fuel)
+                        .map_err(numeric::fault)?;
+                return Ok(distance.map_or(Value::Undefined, numeric::number));
+            }
+            let (left, right) = (Self::reference(&left)?, Self::reference(&right)?);
+            return Ok(Value::Bool(match (left, right) {
+                (
+                    Reference::Field {
+                        row: a, field: fa, ..
+                    },
+                    Reference::Field {
+                        row: b, field: fb, ..
+                    },
+                ) => a == b && fa == fb,
+                _ => left == right,
+            }));
+        }
         // Faulting arithmetic changes the control path as well as the result.
         if !matches!(
             op,
@@ -169,8 +287,8 @@ impl Machine<'_, '_, '_> {
         ) {
             self.branch_on()?;
         }
-        let (a, b, fuel) = (lhs.value.as_ref(), rhs.value.as_ref(), &mut self.fuel);
-        let result = match op {
+        let (a, b, fuel) = (left.value.as_ref(), right.value.as_ref(), &mut self.fuel);
+        match op {
             IntArithmetic { op, .. } | NumberArithmetic { op, .. } => {
                 numeric::arithmetic(op, a, b, fuel)
             }
@@ -183,9 +301,9 @@ impl Machine<'_, '_, '_> {
             IntCompare { op, .. } | NumberCompare { op, .. } | DecimalCompare { op, .. } => {
                 numeric::comparison(op, a, b, fuel)
             }
-            _ => Err(RunFault::InvalidPlan),
-        };
-        Ok(result?)
+            _ => return Err(Failure::invalid_plan()),
+        }
+        .map_err(Into::into)
     }
 
     pub(super) fn operation(
@@ -198,55 +316,31 @@ impl Machine<'_, '_, '_> {
         let value = match &instruction.operation {
             Constant { constant } => return Ok(Some(Slot::immutable(self.constant(*constant)?))),
             Null => Value::Null,
-            Not { value } => {
-                let value = self.arg(frame, *value)?;
-                let Value::Bool(value) = &*value.value else {
-                    return Err(RunFault::InvalidValue.into());
-                };
-                Value::Bool(!value)
-            }
-            BoolEq { left, right } | EnumEq { left, right } => {
-                let (left, right) = self.pair(frame, *left, *right)?;
-                Value::Bool(left.value == right.value)
-            }
-            RefEq { left, right } => {
-                let (left, right) = self.inspected_pair(frame, *left, *right)?;
-                let (left, right) = (Self::reference(&left)?, Self::reference(&right)?);
-                Value::Bool(match (left, right) {
-                    (
-                        Reference::Field {
-                            row: a, field: fa, ..
-                        },
-                        Reference::Field {
-                            row: b, field: fb, ..
-                        },
-                    ) => a == b && fa == fb,
-                    _ => left == right,
-                })
-            }
-            NumberArithmetic { left, right, .. }
+            Not { value }
+            | NumberNegate { value }
+            | IntNegate { value }
+            | DecimalNegate { value }
+            | Convert { value, .. }
+            | OptionalIsSome { value }
+            | OptionalGet { value }
+            | UnionTag { value }
+            | UnionGet { union: value, .. }
+            | LabelMeets { value, .. }
+            | ContextNumber { value }
+            | ReasonIs { value, .. }
+            | ToVector { numbers: value }
+            | RowExists { row: value } => return self.unary(frame, &instruction.operation, *value),
+            BoolEq { left, right }
+            | EnumEq { left, right }
+            | RefEq { left, right }
+            | Distance { left, right, .. }
+            | NumberArithmetic { left, right, .. }
             | IntArithmetic { left, right, .. }
             | DecimalArithmetic { left, right, .. }
             | NumberCompare { left, right, .. }
             | IntCompare { left, right, .. }
             | DecimalCompare { left, right, .. } => {
-                self.calculate(frame, &instruction.operation, *left, *right)?
-            }
-            NumberNegate { value } | IntNegate { value } | DecimalNegate { value } => {
-                let value = self.arg(frame, *value)?;
-                if !matches!(&instruction.operation, NumberNegate { .. }) {
-                    self.branch_on()?;
-                }
-                numeric::negate(&value.value, &mut self.fuel)?
-            }
-            Convert {
-                from,
-                to,
-                value,
-                loss,
-            } => {
-                let value = self.branch_arg(frame, *value)?;
-                numeric::convert(from, to, &value.value, loss, &mut self.fuel)?
+                self.binary(frame, &instruction.operation, *left, *right)?
             }
             Library {
                 op,
@@ -275,8 +369,7 @@ impl Machine<'_, '_, '_> {
                 )?
             }
             RecordGet { record, field } => {
-                let source = self.arg(frame, *record)?;
-                return self.project(source, FieldId(*field));
+                return self.project(frame, *record, FieldId(*field));
             }
             RowScan { relation } => self.scan_references(*relation)?,
             RowResolve { relation, row } => {
@@ -299,7 +392,7 @@ impl Machine<'_, '_, '_> {
                     }
                 } else {
                     if key.relation != *relation {
-                        return Err(RunFault::InvalidValue.into());
+                        return Err(Failure::invalid_value());
                     }
                     self.existence(key, &link)?;
                     Value::Reference(Reference::Row(key.clone()))
@@ -310,7 +403,7 @@ impl Machine<'_, '_, '_> {
                 let key = Self::row_key(&link)?;
                 let before = Self::row_key(&anchor)?;
                 if key.relation != before.relation {
-                    return Err(RunFault::InvalidValue.into());
+                    return Err(Failure::invalid_value());
                 }
                 self.existence(key, &link)?;
                 self.existence(before, &anchor)?;
@@ -324,8 +417,7 @@ impl Machine<'_, '_, '_> {
                 return Ok(None);
             }
             RowGet { row, field } => {
-                let source = self.arg(frame, *row)?;
-                return self.project(source, *field);
+                return self.project(frame, *row, *field);
             }
             RecordNew { fields } => self.literal_fields(frame, fields, None)?,
             RecordWith { record, fields } => self.literal_fields(frame, fields, Some(*record))?,
@@ -338,41 +430,6 @@ impl Machine<'_, '_, '_> {
                     UnionNew { tag, .. } => Value::Union { tag, payload },
                     _ => Value::Some(payload),
                 }
-            }
-            OptionalIsSome { value } => {
-                let value = self.branch_arg(frame, *value)?;
-                Value::Bool(*value.value != Value::Undefined)
-            }
-            OptionalGet { value } => {
-                let value = self.branch_arg(frame, *value)?;
-                match &*value.value {
-                    Value::Undefined => return Err(RunFault::Range.into()),
-                    Value::Some(value) => {
-                        return self.select(value.clone());
-                    }
-                    value => value.clone(),
-                }
-            }
-            UnionTag { value } => {
-                let value = self.arg(frame, *value)?;
-                let Value::Union { tag, .. } = &*value.value else {
-                    return Err(RunFault::InvalidValue.into());
-                };
-                Value::Int(i64::from(*tag))
-            }
-            UnionGet { union, tag } => {
-                let value = self.branch_arg(frame, *union)?;
-                let Value::Union {
-                    tag: actual,
-                    payload,
-                } = &*value.value
-                else {
-                    return Err(RunFault::InvalidValue.into());
-                };
-                if tag != actual {
-                    return Err(RunFault::Range.into());
-                }
-                return self.select(payload.clone());
             }
             ArrayNew { .. }
             | ArrayLen { .. }
@@ -402,14 +459,10 @@ impl Machine<'_, '_, '_> {
             | SetSize { .. }
             | SetValues { .. }
             | SetClear { .. } => return self.keyed(frame, instruction),
-            RowExists { row } => {
-                let link = self.arg(frame, *row)?;
-                Value::Bool(matches!(&*link.value, Value::Record(_)) || self.exists(&link)?)
-            }
             FieldGet { reference } => {
                 let link = self.arg(frame, *reference)?;
                 let Reference::Field { row, field, .. } = Self::reference(&link)? else {
-                    return Err(RunFault::InvalidValue.into());
+                    return Err(Failure::invalid_value());
                 };
                 return Ok(Some(Slot::immutable(self.read_field(row, *field, &link)?)));
             }
@@ -440,7 +493,7 @@ impl Machine<'_, '_, '_> {
                     ) => (row, *field),
                     _ => {
                         self.branch_on()?;
-                        return Err(RunFault::InvalidValue.into());
+                        return Err(Failure::invalid_value());
                     }
                 };
                 self.write_field(frame, key, field, &destination, payload)?;
@@ -473,13 +526,13 @@ impl Machine<'_, '_, '_> {
                 let arguments = self.frozen_args(frame, arguments)?;
                 return self.relational(Read::QueryRef(reference, arguments, cardinality.clone()));
             }
-            TextSearch { query, arguments } => {
+            TextSearch { query, arguments } | Nearest { query, arguments } => {
                 let arguments = self.frozen_args(frame, arguments)?;
-                return self.relational(Read::TextSearch(*query, arguments));
-            }
-            Nearest { query, arguments } => {
-                let arguments = self.frozen_args(frame, arguments)?;
-                return self.relational(Read::Nearest(*query, arguments));
+                return self.relational(if matches!(instruction.operation, TextSearch { .. }) {
+                    Read::TextSearch(*query, arguments)
+                } else {
+                    Read::Nearest(*query, arguments)
+                });
             }
             CollectionRead { collection } => {
                 let collection = self.arg(frame, *collection)?;
@@ -575,7 +628,7 @@ impl Machine<'_, '_, '_> {
                 self.plan
                     .sub_plans
                     .get(sub_plan)
-                    .ok_or(RunFault::InvalidPlan)?;
+                    .ok_or_else(Failure::invalid_plan)?;
                 Value::Reference(Reference::Pattern {
                     use_id: *sub_plan,
                     bindings: PlanTable::new(),
@@ -606,17 +659,6 @@ impl Machine<'_, '_, '_> {
                 let reference = self.arg(frame, *reference)?;
                 return self.create_instance(frame, *sub_plan, &reference, bindings);
             }
-            LabelMeets { value, requirement } => {
-                let value = self.arg(frame, *value)?;
-                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
-            }
-            ContextNumber { value } => {
-                let value = self.arg(frame, *value)?;
-                match *value.value {
-                    Value::Time(ticks) | Value::Date(ticks) => numeric::number(ticks as f64),
-                    _ => return Err(RunFault::InvalidValue.into()),
-                }
-            }
             RequireIntegrity { value, meets } => {
                 let meets = self.branch_arg(frame, *meets)?;
                 if *meets.value != Value::Bool(true) {
@@ -629,23 +671,13 @@ impl Machine<'_, '_, '_> {
                 let (keys, target) = self.pair(frame, *keys, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
-            ReasonOf { .. } => return Err(RunFault::InvalidPlan.into()),
-            ReasonIs { value, reason } => {
-                let value = self.arg(frame, *value)?;
-                let value = if let Value::Some(child) = &*value.value {
-                    self.operand(&child.label)?;
-                    &child.value
-                } else {
-                    &value.value
-                };
-                Value::Bool(**value == Value::Reason(*reason))
-            }
+            ReasonOf { .. } => return Err(Failure::invalid_plan()),
             Send { .. } | SendVerb { .. } | SendMember { .. } | Enqueue { .. } => {
                 return self.publish_message(frame, &instruction.operation);
             }
             Context { value } => {
                 if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
-                    return Err(RunFault::InvalidPlan.into());
+                    return Err(Failure::invalid_plan());
                 }
                 let datum = self
                     .environment
@@ -661,7 +693,7 @@ impl Machine<'_, '_, '_> {
                 let locals = frame.locals.borrow();
                 let source = locals[local.0 as usize]
                     .clone()
-                    .ok_or(RunFault::InvalidPlan)?;
+                    .ok_or_else(Failure::invalid_plan)?;
                 return self.transfer(source).map(Some);
             }
             LocalSet { local, value } => {
@@ -709,43 +741,10 @@ impl Machine<'_, '_, '_> {
                         fields.insert(2, response);
                         false
                     }
-                    _ => return Err(RunFault::InvalidValue.into()),
+                    _ => return Err(Failure::invalid_value()),
                 };
                 fields.insert(1, Datum::new(Value::Bool(pending), label));
                 Value::Record(fields)
-            }
-            ToVector { numbers } => {
-                let value = self.arg(frame, *numbers)?;
-                self.inspect(&value, true)?;
-                let Value::Array(values) = &*value.value else {
-                    return Err(RunFault::InvalidValue.into());
-                };
-                let numbers = try_map(values, |v| numeric::as_number(&v.value))?;
-                let vector = vector::Vector::new("numbers", &numbers, &mut self.fuel)
-                    .map_err(numeric::fault)?;
-                let components = try_map(vector.components(), |&n| {
-                    Component::new(n).map_err(|_| RunFault::Range)
-                })?;
-                Value::Vector {
-                    origin: VectorOrigin::Numbers,
-                    components,
-                }
-            }
-            Distance {
-                left,
-                right,
-                metric,
-            } => {
-                let (left, right) = self.inspected_pair(frame, *left, *right)?;
-                let left = self.vector(&left.value)?;
-                let right = self.vector(&right.value)?;
-                let metric = numeric::metric(metric);
-                match vector::distance(&left, &right, metric, &mut self.fuel)
-                    .map_err(numeric::fault)?
-                {
-                    Some(value) => numeric::number(value),
-                    None => Value::Undefined,
-                }
             }
             Copy { value } => {
                 let datum = self.branch_arg(frame, *value)?;
@@ -763,10 +762,10 @@ impl Machine<'_, '_, '_> {
                 return self.new_slot(copy, mutable).map(Some);
             }
             Block { .. } | If { .. } | Switch { .. } | Loop { .. } | Call { .. } => {
-                return Err(RunFault::InvalidPlan.into());
+                return Err(Failure::invalid_plan());
             }
         };
-        self.result(value, false).map(Some)
+        self.immutable_result(value)
     }
 
     /// Reads the reason carried by the root argument or its authenticated host guard.
@@ -806,7 +805,7 @@ impl Machine<'_, '_, '_> {
         additions: &PlanTable<InputId, ValueId>,
     ) -> Step<Value> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
-            return Err(RunFault::InvalidValue.into());
+            return Err(Failure::invalid_value());
         };
         self.inspect(reference, true)?;
         let mut bindings = bindings.clone();
@@ -814,7 +813,7 @@ impl Machine<'_, '_, '_> {
             let value = self.arg(frame, *value)?;
             self.inspect(&value, true)?;
             if bindings.insert(*input, value).is_some() {
-                return Err(RunFault::InvalidValue.into());
+                return Err(Failure::invalid_value());
             }
         }
         Ok(Value::Reference(Reference::Pattern {
@@ -834,7 +833,7 @@ impl Machine<'_, '_, '_> {
             .plan
             .sub_plans
             .get(&use_id)
-            .ok_or(RunFault::InvalidPlan)?
+            .ok_or_else(Failure::invalid_plan)?
             .site;
         let target = self.pattern_bind(frame, reference, bindings)?;
         let label = self.operation_label()?;
@@ -860,7 +859,7 @@ impl Machine<'_, '_, '_> {
         self.inspect(target, true)?;
         self.branch_on()?;
         let Value::Array(keys) = &*keys.value else {
-            return Err(RunFault::InvalidValue.into());
+            return Err(Failure::invalid_value());
         };
         let label = self.operation_label()?;
         let record = |position: usize, rank, spans| {
@@ -884,18 +883,18 @@ impl Machine<'_, '_, '_> {
                 prefix,
             } => {
                 let Value::Text(query) = &*target.value else {
-                    return Err(RunFault::InvalidValue.into());
+                    return Err(Failure::invalid_value());
                 };
                 self.allocate(keys.len().saturating_mul(32))?;
                 let documents = try_map(keys, |key| -> Step<Vec<Text>> {
                     let Value::Array(fields) = &*key.value else {
-                        return Err(RunFault::InvalidValue.into());
+                        return Err(Failure::invalid_value());
                     };
                     self.charge(fields.len() as u64)?;
                     self.allocate(fields.len().saturating_mul(32))?;
                     try_map(fields, |field| match &*field.value {
                         Value::Text(text) => Ok(text.clone()),
-                        _ => Err(RunFault::InvalidValue.into()),
+                        _ => Err(Failure::invalid_value()),
                     })
                 })?;
                 let options = search::Options {
@@ -965,7 +964,7 @@ impl Machine<'_, '_, '_> {
 
     fn vector(&mut self, value: &Value) -> Step<vector::Vector> {
         let Value::Vector { origin, components } = value else {
-            return Err(RunFault::InvalidValue.into());
+            return Err(Failure::invalid_value());
         };
         Ok(numeric::vector(origin, components, &mut self.fuel).map_err(numeric::fault)?)
     }

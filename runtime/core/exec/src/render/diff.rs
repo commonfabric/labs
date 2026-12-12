@@ -235,7 +235,7 @@ impl Renderer {
         plan: PlanHash,
         list: &ListRef,
         current: Vec<(Id, Mounted)>,
-        desired: Vec<(Id, Node)>,
+        mut desired: Vec<(Id, Node)>,
         batch: &mut RenderBatch,
     ) -> Result<Vec<(Id, Mounted)>, Refusal> {
         // Index the desired keys once. Keep the mounts in desired
@@ -259,7 +259,9 @@ impl Renderer {
         let keep = increasing(&retained);
         let mut before = None;
         let mut result = Vec::with_capacity(desired.len());
-        for (i, ((key, node), old)) in desired.into_iter().zip(retained).enumerate().rev() {
+        while let Some((key, node)) = desired.pop() {
+            let old = retained.pop().expect("One position per desired mount");
+            let i = desired.len();
             let (mounted, insert) = if let Some((_, mounted)) = old {
                 if !keep[i] {
                     batch.changes.push(Change::ListMove {
@@ -310,6 +312,7 @@ impl Mounted {
 }
 
 /// Retains a longest subsequence already in order, minimizing list moves.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn increasing(items: &[Option<(usize, Mounted)>]) -> Vec<bool> {
     let mut ends = Vec::<(usize, usize)>::new();
     let mut parents = vec![None; items.len()];

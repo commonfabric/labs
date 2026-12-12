@@ -42,11 +42,45 @@ pub(crate) fn metric(metric: &Metric) -> vector::Metric {
     }
 }
 
+/// Arithmetic faults carry no site or assertion payload. Convert them
+/// only when they leave the numeric evaluator.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NumericFault {
+    FuelExhausted,
+    Range,
+    Syntax,
+    InvalidValue,
+    InvalidPlan,
+    IntegerOverflow,
+    DivisionByZero,
+}
+
+impl NumericFault {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(super) fn run_fault(self) -> RunFault {
+        match self {
+            NumericFault::FuelExhausted => RunFault::FuelExhausted,
+            NumericFault::Range => RunFault::Range,
+            NumericFault::Syntax => RunFault::Syntax,
+            NumericFault::InvalidValue => RunFault::InvalidValue,
+            NumericFault::InvalidPlan => RunFault::InvalidPlan,
+            NumericFault::IntegerOverflow => RunFault::IntegerOverflow,
+            NumericFault::DivisionByZero => RunFault::DivisionByZero,
+        }
+    }
+}
+
 pub(crate) fn fault(error: Fault) -> RunFault {
-    match error {
-        Fault::Fuel => RunFault::FuelExhausted,
-        Fault::Range => RunFault::Range,
-        Fault::Syntax => RunFault::Syntax,
+    NumericFault::from(error).run_fault()
+}
+
+impl From<Fault> for NumericFault {
+    fn from(error: Fault) -> Self {
+        match error {
+            Fault::Fuel => NumericFault::FuelExhausted,
+            Fault::Range => NumericFault::Range,
+            Fault::Syntax => NumericFault::Syntax,
+        }
     }
 }
 
@@ -54,14 +88,14 @@ pub(crate) fn number(value: f64) -> Value {
     Value::Number(Number::new(value))
 }
 
-pub(crate) fn as_number(value: &Value) -> Result<f64, RunFault> {
+pub(crate) fn as_number(value: &Value) -> Result<f64, NumericFault> {
     match value {
         Value::Number(value) => Ok(f64::from_bits(value.bits())),
-        _ => Err(RunFault::InvalidValue),
+        _ => Err(NumericFault::InvalidValue),
     }
 }
 
-pub(crate) fn index(value: &Value) -> Result<f64, RunFault> {
+pub(crate) fn index(value: &Value) -> Result<f64, NumericFault> {
     match value {
         Value::Int(value) => Ok(*value as f64),
         _ => as_number(value),
@@ -73,7 +107,7 @@ pub(crate) fn arithmetic(
     left: &Value,
     right: &Value,
     fuel: &mut Fuel,
-) -> Result<Value, RunFault> {
+) -> Result<Value, NumericFault> {
     let basic = match op {
         Arithmetic::Add => Some(ops::Arithmetic::Add),
         Arithmetic::Subtract => Some(ops::Arithmetic::Subtract),
@@ -90,7 +124,7 @@ pub(crate) fn arithmetic(
                 None => ops::power(left, right, fuel),
             }
             .map(number)
-            .map_err(fault)
+            .map_err(Into::into)
         }
         (Value::Int(left), Value::Int(right)) => {
             let result = match basic {
@@ -101,13 +135,13 @@ pub(crate) fn arithmetic(
                 Fault::Range
                     if *right == 0 && matches!(op, Arithmetic::Divide | Arithmetic::Remainder) =>
                 {
-                    RunFault::DivisionByZero
+                    NumericFault::DivisionByZero
                 }
-                Fault::Range => RunFault::IntegerOverflow,
-                error => fault(error),
+                Fault::Range => NumericFault::IntegerOverflow,
+                error => error.into(),
             })
         }
-        _ => Err(RunFault::InvalidValue),
+        _ => Err(NumericFault::InvalidValue),
     }
 }
 
@@ -116,7 +150,7 @@ pub(crate) fn comparison(
     left: &Value,
     right: &Value,
     fuel: &mut Fuel,
-) -> Result<Value, RunFault> {
+) -> Result<Value, NumericFault> {
     let relation = match op {
         Comparison::Equal => ops::Relation::Equal,
         Comparison::NotEqual => ops::Relation::NotEqual,
@@ -126,14 +160,12 @@ pub(crate) fn comparison(
         Comparison::GreaterEqual => ops::Relation::GreaterEqual,
     };
     let value = match (left, right) {
-        (Value::Int(left), Value::Int(right)) => {
-            relation.integer(*left, *right, fuel).map_err(fault)?
+        (Value::Int(left), Value::Int(right)) => relation.integer(*left, *right, fuel)?,
+        (Value::Number(_), Value::Number(_)) => {
+            relation.number(as_number(left)?, as_number(right)?, fuel)?
         }
-        (Value::Number(_), Value::Number(_)) => relation
-            .number(as_number(left)?, as_number(right)?, fuel)
-            .map_err(fault)?,
         (Value::Decimal { .. }, Value::Decimal { .. }) => {
-            fuel.charge(16).map_err(fault)?;
+            fuel.charge(16)?;
             let (l, r, _) = align(left, right)?;
             let order = l.cmp(&r);
             match op {
@@ -145,44 +177,44 @@ pub(crate) fn comparison(
                 Comparison::GreaterEqual => order != Ordering::Less,
             }
         }
-        _ => return Err(RunFault::InvalidValue),
+        _ => return Err(NumericFault::InvalidValue),
     };
     Ok(Value::Bool(value))
 }
 
-pub(crate) fn negate(value: &Value, fuel: &mut Fuel) -> Result<Value, RunFault> {
-    fuel.charge(8).map_err(fault)?;
+pub(crate) fn negate(value: &Value, fuel: &mut Fuel) -> Result<Value, NumericFault> {
+    fuel.charge(8)?;
     match value {
         Value::Number(_) => Ok(number(-as_number(value)?)),
         Value::Int(n) => n
             .checked_neg()
             .map(Value::Int)
-            .ok_or(RunFault::IntegerOverflow),
+            .ok_or(NumericFault::IntegerOverflow),
         Value::Decimal { coefficient, scale } => decimal(-i128::from(*coefficient), *scale),
-        _ => Err(RunFault::InvalidValue),
+        _ => Err(NumericFault::InvalidValue),
     }
 }
 
-fn pow10(scale: u32) -> Result<i128, RunFault> {
-    10_i128.checked_pow(scale).ok_or(RunFault::Range)
+fn pow10(scale: u32) -> Result<i128, NumericFault> {
+    10_i128.checked_pow(scale).ok_or(NumericFault::Range)
 }
 
-fn coefficient(value: &Value) -> Result<(i128, u32), RunFault> {
+fn coefficient(value: &Value) -> Result<(i128, u32), NumericFault> {
     match value {
         Value::Decimal { coefficient, scale } => Ok((i128::from(*coefficient), *scale)),
         Value::Int(n) => Ok((i128::from(*n), 0)),
-        _ => Err(RunFault::InvalidValue),
+        _ => Err(NumericFault::InvalidValue),
     }
 }
 
-fn decimal(coefficient: i128, scale: u32) -> Result<Value, RunFault> {
+fn decimal(coefficient: i128, scale: u32) -> Result<Value, NumericFault> {
     Ok(Value::Decimal {
-        coefficient: i64::try_from(coefficient).map_err(|_| RunFault::IntegerOverflow)?,
+        coefficient: i64::try_from(coefficient).map_err(|_| NumericFault::IntegerOverflow)?,
         scale,
     })
 }
 
-pub(crate) fn align(left: &Value, right: &Value) -> Result<(i128, i128, u32), RunFault> {
+pub(crate) fn align(left: &Value, right: &Value) -> Result<(i128, i128, u32), NumericFault> {
     let (left, l) = coefficient(left)?;
     let (right, r) = coefficient(right)?;
     let scale = l.max(r);
@@ -193,19 +225,23 @@ pub(crate) fn align(left: &Value, right: &Value) -> Result<(i128, i128, u32), Ru
     ))
 }
 
-pub(crate) fn round_ratio(n: i128, d: i128, rounding: Option<&Rounding>) -> Result<i128, RunFault> {
+pub(crate) fn round_ratio(
+    n: i128,
+    d: i128,
+    rounding: Option<&Rounding>,
+) -> Result<i128, NumericFault> {
     if d == 0 {
-        return Err(RunFault::DivisionByZero);
+        return Err(NumericFault::DivisionByZero);
     }
-    let q = n.checked_div(d).ok_or(RunFault::IntegerOverflow)?;
-    let r = n.checked_rem(d).ok_or(RunFault::IntegerOverflow)?;
+    let q = n.checked_div(d).ok_or(NumericFault::IntegerOverflow)?;
+    let r = n.checked_rem(d).ok_or(NumericFault::IntegerOverflow)?;
     if r == 0 {
         return Ok(q);
     }
     let positive = (n > 0) == (d > 0);
     let magnitude = r.unsigned_abs();
     let half = magnitude.cmp(&(d.unsigned_abs() - magnitude));
-    let away = match rounding.ok_or(RunFault::Range)? {
+    let away = match rounding.ok_or(NumericFault::Range)? {
         Rounding::TowardZero => false,
         Rounding::Floor => !positive,
         Rounding::Ceiling => positive,
@@ -217,13 +253,14 @@ pub(crate) fn round_ratio(n: i128, d: i128, rounding: Option<&Rounding>) -> Resu
     } else {
         0
     })
-    .ok_or(RunFault::IntegerOverflow)
+    .ok_or(NumericFault::IntegerOverflow)
 }
 
-fn rescale(n: i128, from: u32, to: u32, rounding: Option<&Rounding>) -> Result<i128, RunFault> {
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn rescale(n: i128, from: u32, to: u32, rounding: Option<&Rounding>) -> Result<i128, NumericFault> {
     if from <= to {
         n.checked_mul(pow10(to - from)?)
-            .ok_or(RunFault::IntegerOverflow)
+            .ok_or(NumericFault::IntegerOverflow)
     } else {
         round_ratio(n, pow10(from - to)?, rounding)
     }
@@ -236,16 +273,16 @@ pub(crate) fn decimal_arithmetic(
     scale: u32,
     rounding: Option<&Rounding>,
     fuel: &mut Fuel,
-) -> Result<Value, RunFault> {
-    fuel.charge(16).map_err(fault)?;
+) -> Result<Value, NumericFault> {
+    fuel.charge(16)?;
     let (a, l) = coefficient(left)?;
     let (b, r) = coefficient(right)?;
-    let overflow = RunFault::IntegerOverflow;
+    let overflow = NumericFault::IntegerOverflow;
     let n = match op {
         Arithmetic::Add | Arithmetic::Subtract | Arithmetic::Remainder => {
             let (a, b, current) = align(left, right)?;
             if b == 0 && matches!(op, Arithmetic::Remainder) {
-                return Err(RunFault::DivisionByZero);
+                return Err(NumericFault::DivisionByZero);
             }
             let value = match op {
                 Arithmetic::Add => a.checked_add(b),
@@ -256,14 +293,14 @@ pub(crate) fn decimal_arithmetic(
             rescale(value, current, scale, rounding)?
         }
         Arithmetic::Multiply => {
-            let current = l.checked_add(r).ok_or(RunFault::Range)?;
+            let current = l.checked_add(r).ok_or(NumericFault::Range)?;
             rescale(a.checked_mul(b).ok_or(overflow)?, current, scale, rounding)?
         }
         Arithmetic::Divide => {
             if b == 0 {
-                return Err(RunFault::DivisionByZero);
+                return Err(NumericFault::DivisionByZero);
             }
-            let target = scale.checked_add(r).ok_or(RunFault::Range)?;
+            let target = scale.checked_add(r).ok_or(NumericFault::Range)?;
             let (n, d) = if target >= l {
                 (rescale(a, l, target, None)?, b)
             } else {
@@ -272,10 +309,10 @@ pub(crate) fn decimal_arithmetic(
             round_ratio(n, d, rounding)?
         }
         Arithmetic::Power => {
-            let exponent = u32::try_from(rescale(b, r, 0, None)?).map_err(|_| RunFault::Range)?;
-            fuel.charge(u64::from(exponent.checked_ilog2().unwrap_or(0)))
-                .map_err(fault)?;
-            let current = l.checked_mul(exponent).ok_or(RunFault::Range)?;
+            let exponent =
+                u32::try_from(rescale(b, r, 0, None)?).map_err(|_| NumericFault::Range)?;
+            fuel.charge(u64::from(exponent.checked_ilog2().unwrap_or(0)))?;
+            let current = l.checked_mul(exponent).ok_or(NumericFault::Range)?;
             rescale(
                 a.checked_pow(exponent).ok_or(overflow)?,
                 current,
@@ -293,21 +330,21 @@ fn binary_coefficient(
     value: Number,
     scale: u32,
     rounding: Option<&Rounding>,
-) -> Result<i128, RunFault> {
+) -> Result<i128, NumericFault> {
     let bits = value.bits();
     let exponent = ((bits >> 52) & 0x7ff) as i32;
     let fraction = bits & ((1_u64 << 52) - 1);
     if exponent == 0x7ff {
         return Err(if fraction == 0 {
-            RunFault::IntegerOverflow
+            NumericFault::IntegerOverflow
         } else {
-            RunFault::Range
+            NumericFault::Range
         });
     }
     if fraction == 0 && exponent == 0 {
         return Ok(0);
     }
-    let scale = i32::try_from(scale).map_err(|_| RunFault::Range)?;
+    let scale = i32::try_from(scale).map_err(|_| NumericFault::Range)?;
     let mantissa = if exponent == 0 {
         fraction
     } else {
@@ -316,15 +353,15 @@ fn binary_coefficient(
     let scaled = 5_u128
         .checked_pow(scale as u32)
         .and_then(|factor| u128::from(mantissa).checked_mul(factor))
-        .ok_or(RunFault::Range)?;
+        .ok_or(NumericFault::Range)?;
     let shift = (exponent.max(1) - 1075)
         .checked_add(scale)
-        .ok_or(RunFault::Range)?;
+        .ok_or(NumericFault::Range)?;
     let negative = bits >> 63 != 0;
     let magnitude = if shift >= 0 {
         let shift = shift as u32;
         if shift >= scaled.leading_zeros() {
-            return Err(RunFault::IntegerOverflow);
+            return Err(NumericFault::IntegerOverflow);
         }
         scaled << shift
     } else {
@@ -336,7 +373,7 @@ fn binary_coefficient(
         } else {
             let half = 1_u128.checked_shl(shift - 1);
             let order = half.map_or(Ordering::Less, |half| remainder.cmp(&half));
-            let up = match rounding.ok_or(RunFault::Range)? {
+            let up = match rounding.ok_or(NumericFault::Range)? {
                 Rounding::TowardZero => false,
                 Rounding::Ceiling => !negative,
                 Rounding::Floor => negative,
@@ -346,7 +383,7 @@ fn binary_coefficient(
             quotient + u128::from(up)
         }
     };
-    let magnitude = i128::try_from(magnitude).map_err(|_| RunFault::IntegerOverflow)?;
+    let magnitude = i128::try_from(magnitude).map_err(|_| NumericFault::IntegerOverflow)?;
     Ok(if negative { -magnitude } else { magnitude })
 }
 
@@ -356,13 +393,13 @@ pub(crate) fn convert(
     value: &Value,
     loss: &ConversionLoss,
     fuel: &mut Fuel,
-) -> Result<Value, RunFault> {
-    fuel.charge(8).map_err(fault)?;
+) -> Result<Value, NumericFault> {
+    fuel.charge(8)?;
     match (from, value) {
         (NumericType::Int, Value::Int(_)) | (NumericType::Number, Value::Number(_)) => {}
         (NumericType::Decimal { scale }, Value::Decimal { scale: actual, .. })
             if scale == actual => {}
-        _ => return Err(RunFault::InvalidValue),
+        _ => return Err(NumericFault::InvalidValue),
     }
     if from == to {
         return Ok(value.clone());
@@ -378,7 +415,7 @@ pub(crate) fn convert(
     };
     let coefficient = if let Value::Number(n) = value {
         match binary_coefficient(*n, target_scale, rounding) {
-            Err(RunFault::IntegerOverflow) if matches!(loss, ConversionLoss::Saturate) => {
+            Err(NumericFault::IntegerOverflow) if matches!(loss, ConversionLoss::Saturate) => {
                 if n.bits() >> 63 == 0 {
                     i128::from(i64::MAX)
                 } else {
@@ -392,12 +429,12 @@ pub(crate) fn convert(
         if matches!(to, NumericType::Number) {
             let converted = n as f64 / pow10(scale)? as f64;
             if rounding.is_none() && !exact_binary(n, scale) {
-                return Err(RunFault::Range);
+                return Err(NumericFault::Range);
             }
             return Ok(number(converted));
         }
         match rescale(n, scale, target_scale, rounding) {
-            Err(RunFault::IntegerOverflow) if matches!(loss, ConversionLoss::Saturate) => {
+            Err(NumericFault::IntegerOverflow) if matches!(loss, ConversionLoss::Saturate) => {
                 if n < 0 {
                     i128::from(i64::MIN)
                 } else {
@@ -414,10 +451,10 @@ pub(crate) fn convert(
     };
     match to {
         NumericType::Int => Ok(Value::Int(
-            i64::try_from(coefficient).map_err(|_| RunFault::Range)?,
+            i64::try_from(coefficient).map_err(|_| NumericFault::Range)?,
         )),
         NumericType::Decimal { scale } => decimal(coefficient, *scale),
-        NumericType::Number => Err(RunFault::InvalidPlan),
+        NumericType::Number => Err(NumericFault::InvalidPlan),
     }
 }
 

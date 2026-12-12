@@ -36,9 +36,33 @@ impl From<RunFault> for Failure {
     }
 }
 
+impl From<super::numeric::NumericFault> for Failure {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn from(value: super::numeric::NumericFault) -> Self {
+        value.run_fault().into()
+    }
+}
+
 impl From<PolicyError> for Failure {
     fn from(value: PolicyError) -> Self {
         Self(Box::new(FailureKind::Policy(value)))
+    }
+}
+
+impl Failure {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn invalid_value() -> Self {
+        RunFault::InvalidValue.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn invalid_plan() -> Self {
+        RunFault::InvalidPlan.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn limit() -> Self {
+        RunFault::ResourceLimit.into()
     }
 }
 
@@ -98,7 +122,7 @@ impl<'a> Frame<'a> {
         arguments: Vec<Slot>,
     ) -> Step<Self> {
         if arguments.len() != block.parameters.len() {
-            return Err(RunFault::InvalidPlan.into());
+            return Err(Failure::invalid_plan());
         }
         Ok(Self {
             function,
@@ -113,7 +137,7 @@ impl<'a> Frame<'a> {
     fn slot(&self, value: ValueId) -> Step<&Slot> {
         self.slots
             .get(value.0 as usize)
-            .ok_or_else(|| RunFault::InvalidPlan.into())
+            .ok_or_else(Failure::invalid_plan)
     }
 }
 
@@ -239,33 +263,41 @@ pub(crate) fn execute(
 }
 
 impl<'p> Machine<'p, '_, '_> {
-    fn joined(
-        &mut self,
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn join_label(
+        labels: &mut LabelDictionary,
         left: Option<&TimedLabel>,
         right: &TimedLabel,
     ) -> Result<TimedLabel, PolicyError> {
         Ok(match left {
-            Some(left) => self.labels.join_ids(left, right)?,
+            Some(left) => labels.join_ids(left, right)?,
             None => {
-                self.labels.resolve(right)?;
+                labels.resolve(right)?;
                 right.clone()
             }
         })
     }
 
     fn observe(&mut self, label: &TimedLabel) -> Result<(), PolicyError> {
-        let previous = self.fuel_label.clone();
-        self.fuel_label = Some(self.joined(previous.as_ref(), label)?);
+        self.fuel_label = Some(Self::join_label(
+            self.labels,
+            self.fuel_label.as_ref(),
+            label,
+        )?);
         Ok(())
     }
 
     fn operand(&mut self, label: &TimedLabel) -> Step<()> {
         self.observe(label)?;
-        let previous = self.operands.clone();
-        self.operands = Some(self.joined(previous.as_ref(), label)?);
+        self.operands = Some(Self::join_label(
+            self.labels,
+            self.operands.as_ref(),
+            label,
+        )?);
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn operation_label(&mut self) -> Result<TimedLabel, PolicyError> {
         match (&self.branch, &self.operands) {
             (Some(a), Some(b)) => self.labels.join_ids(a, b),
@@ -274,6 +306,7 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn branch_on(&mut self) -> Step<()> {
         if let Some(label) = &self.operands {
             self.branch = Some(match &self.branch {
@@ -285,8 +318,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
-        let branch = self.branch.clone();
-        value.label = self.joined(branch.as_ref(), &value.label)?;
+        value.label = Self::join_label(self.labels, self.branch.as_ref(), &value.label)?;
         Ok(value)
     }
 
@@ -302,6 +334,7 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(datum)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
         self.datum(frame.slot(id)?)
     }
@@ -343,18 +376,20 @@ impl<'p> Machine<'p, '_, '_> {
         try_map(ids, |&id| self.transfer(frame.slot(id)?.clone()))
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn charge(&mut self, units: u64) -> Step<()> {
         self.fuel.charge(units).map_err(super::numeric::fault)?;
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn allocate(&mut self, bytes: usize) -> Step<()> {
         self.allocated = self
             .allocated
             .checked_add(bytes)
-            .ok_or(RunFault::ResourceLimit)?;
+            .ok_or_else(Failure::limit)?;
         if self.allocated > MAX_VALUE_BYTES {
-            return Err(RunFault::ResourceLimit.into());
+            return Err(Failure::limit());
         }
         Ok(())
     }
@@ -376,7 +411,7 @@ impl<'p> Machine<'p, '_, '_> {
             };
             self.charge(1 + bytes as u64)?;
             if depth > MAX_DEPTH || stack.len() > MAX_ELEMENTS * MAX_DEPTH {
-                return Err(RunFault::ResourceLimit.into());
+                return Err(Failure::limit());
             }
             for child in value.children() {
                 stack.push((child, depth + 1));
@@ -388,17 +423,25 @@ impl<'p> Machine<'p, '_, '_> {
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
         if value.exceeds_depth() {
             self.branch_on()?;
-            return Err(RunFault::ResourceLimit.into());
+            return Err(Failure::limit());
         }
         self.allocate(value.allocation_bytes())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn result(&mut self, value: Value, mutable: bool) -> Step<Slot> {
         self.allocate_value(&value)?;
         let label = self.operation_label()?;
         self.new_slot(Datum::new(value, label), mutable)
     }
 
+    /// Publishes a computed value after the common depth and allocation checks.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn immutable_result(&mut self, value: Value) -> Step<Option<Slot>> {
+        self.result(value, false).map(Some)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn new_slot(&mut self, datum: Datum, mutable: bool) -> Step<Slot> {
         if !mutable {
             return Ok(Slot::immutable(datum));
@@ -426,7 +469,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.branch_on()?;
         self.charge(1)?;
         if depth >= MAX_DEPTH {
-            return Err(RunFault::ResourceLimit.into());
+            return Err(Failure::limit());
         }
         self.charge(value.children().count() as u64)?;
         let mut data = (*value.value).clone();
@@ -464,7 +507,7 @@ impl<'p> Machine<'p, '_, '_> {
                     freeze(child)?;
                 }
             }
-            _ => return Err(RunFault::InvalidValue.into()),
+            _ => return Err(Failure::invalid_value()),
         }
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
@@ -476,7 +519,7 @@ impl<'p> Machine<'p, '_, '_> {
         let value = self.branch_arg(frame, id)?;
         match &*value.value {
             Value::Bool(value) => Ok(*value),
-            _ => Err(RunFault::InvalidValue.into()),
+            _ => Err(Failure::invalid_value()),
         }
     }
 
@@ -511,7 +554,7 @@ impl<'p> Machine<'p, '_, '_> {
             .plan
             .functions
             .get(function.0 as usize)
-            .ok_or(RunFault::InvalidPlan)?;
+            .ok_or_else(Failure::invalid_plan)?;
         self.allocate(def.locals.len().saturating_mul(32))?;
         self.charge(2)?;
         let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
@@ -520,7 +563,7 @@ impl<'p> Machine<'p, '_, '_> {
         loop {
             self.operands = None;
             self.charge(1)?;
-            let top = stack.last_mut().ok_or(RunFault::InvalidPlan)?;
+            let top = stack.last_mut().ok_or_else(Failure::invalid_plan)?;
             if let Some(instruction) = top.block.instructions.get(top.next) {
                 let pc = top.next as u32;
                 top.next += 1;
@@ -536,10 +579,9 @@ impl<'p> Machine<'p, '_, '_> {
                         arms,
                         default,
                     } => {
-                        let data = self.arg(top, *value)?;
-                        self.branch_on()?;
+                        let data = self.branch_arg(top, *value)?;
                         let (Value::Enum(tag) | Value::Union { tag, .. }) = &*data.value else {
-                            return Err(RunFault::InvalidValue.into());
+                            return Err(Failure::invalid_value());
                         };
                         let index = arms
                             .iter()
@@ -548,7 +590,7 @@ impl<'p> Machine<'p, '_, '_> {
                         let arm = arms
                             .get(tag)
                             .or(default.as_deref())
-                            .ok_or(RunFault::InvalidPlan)?;
+                            .ok_or_else(Failure::invalid_plan)?;
                         Some((index as u32, &arm.body, &arm.arguments))
                     }
                     Operation::Loop { initial, body } => Some((0, body.as_ref(), initial)),
@@ -563,7 +605,7 @@ impl<'p> Machine<'p, '_, '_> {
                     path.extend([pc, arm]);
                     let child = Frame::new(function, body, top.locals.clone(), path, args)?;
                     if stack.len() + calls >= MAX_FRAMES {
-                        return Err(RunFault::ResourceLimit.into());
+                        return Err(Failure::limit());
                     }
                     self.charge(1)?;
                     stack.push(child);
@@ -579,9 +621,12 @@ impl<'p> Machine<'p, '_, '_> {
                         self.nested_call(*callee, inputs, calls + 1, self.operands.clone())?;
                     Some(Slot::selected(result))
                 } else if let Operation::ReasonOf { input } = instruction.operation {
-                    let root = stack.first().ok_or(RunFault::InvalidPlan)?;
+                    let root = stack.first().ok_or_else(Failure::invalid_plan)?;
                     let output = self.reason_of(root, input, calls)?;
-                    self.publish(stack.last_mut().ok_or(RunFault::InvalidPlan)?, Some(output))?;
+                    self.publish(
+                        stack.last_mut().ok_or_else(Failure::invalid_plan)?,
+                        Some(output),
+                    )?;
                     continue;
                 } else {
                     self.operation(top, instruction, calls + 1)?
@@ -606,7 +651,7 @@ impl<'p> Machine<'p, '_, '_> {
                 let at = stack
                     .len()
                     .checked_sub(target.depth as usize + 1)
-                    .ok_or(RunFault::InvalidPlan)?;
+                    .ok_or_else(Failure::invalid_plan)?;
                 if target.kind == BranchKind::Continue {
                     self.charge(2)?;
                     stack.truncate(at + 1);
@@ -618,10 +663,9 @@ impl<'p> Machine<'p, '_, '_> {
             } else {
                 match exit {
                     Exit::Fault { reason } => {
-                        let data = self.arg(top, *reason)?;
-                        self.branch_on()?;
+                        let data = self.branch_arg(top, *reason)?;
                         let Value::Text(message) = &*data.value else {
-                            return Err(RunFault::InvalidValue.into());
+                            return Err(Failure::invalid_value());
                         };
                         return Err(RunFault::FailedAssertion(message.clone()).into());
                     }
@@ -636,7 +680,7 @@ impl<'p> Machine<'p, '_, '_> {
                             args.pop(),
                         )
                     }
-                    _ => return Err(RunFault::InvalidPlan.into()),
+                    _ => return Err(Failure::invalid_plan()),
                 }
             };
             stack.truncate(leave);
@@ -662,6 +706,7 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn query(
         &mut self,
         id: QueryId,
@@ -719,7 +764,7 @@ impl<'p> Machine<'p, '_, '_> {
             Cardinality::OptionalRow if records.len() <= 1 => {
                 records.pop().map(Value::Some).unwrap_or(Value::Undefined)
             }
-            _ => return Err(RunFault::InvalidValue.into()),
+            _ => return Err(Failure::invalid_value()),
         };
         Ok(Datum::new(value, label))
     }

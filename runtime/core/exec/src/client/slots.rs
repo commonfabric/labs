@@ -73,31 +73,29 @@ pub(super) struct EventSource {
     pub binding: EventBinding,
 }
 
-impl EventSource {
-    /// Keeps predicted handlers local when every write belongs to the session.
-    pub(super) fn session_only(&self, plan: &ExecutablePlan) -> bool {
-        let EventBindingTarget::Handler { handler } = self.binding.target else {
-            return false;
-        };
-        if !matches!(self.binding.prediction, Prediction::Predict { .. }) {
-            return false;
-        }
-        let handler = &plan.handlers[&handler];
-        let effects = &handler.effects;
-        let session = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
-        (!effects.creates.is_empty()
-            || !effects.removes.is_empty()
-            || !effects.writes.is_empty()
-            || !effects.writes_through_parameters.is_empty())
-            && !super::writes_to(effects, |id| !session(id))
-            && effects.writes_through_parameters.keys().all(|param| {
-                handler
-                    .state
-                    .get(param)
-                    .and_then(|id| self.world.inputs.get(id))
-                    .is_some_and(|(key, _)| session(&key.relation))
-            })
+/// Keeps predicted handlers local when every write belongs to the session.
+pub(super) fn session_only(binding: &EventBinding, world: &World, plan: &ExecutablePlan) -> bool {
+    let EventBindingTarget::Handler { handler } = binding.target else {
+        return false;
+    };
+    if !matches!(binding.prediction, Prediction::Predict { .. }) {
+        return false;
     }
+    let handler = &plan.handlers[&handler];
+    let effects = &handler.effects;
+    let session = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
+    (!effects.creates.is_empty()
+        || !effects.removes.is_empty()
+        || !effects.writes.is_empty()
+        || !effects.writes_through_parameters.is_empty())
+        && !super::writes_to(effects, |id| !session(id))
+        && effects.writes_through_parameters.keys().all(|param| {
+            handler
+                .state
+                .get(param)
+                .and_then(|id| world.inputs.get(id))
+                .is_some_and(|(key, _)| session(&key.relation))
+        })
 }
 
 /// Child singleton rows are synthesized per mount. Retain only the bound
@@ -136,6 +134,7 @@ impl Trees {
         self.trees.remove(&id);
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn event(
         &self,
         gesture: &mut Gesture,
@@ -174,6 +173,7 @@ impl Trees {
         Err(Refusal::Refused)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn refresh(
         &mut self,
         source: Paint<'_>,
@@ -189,47 +189,42 @@ impl Trees {
             counters,
         } = source;
         let tree = self.trees.entry(id).or_default();
-        let mut batch = tree
+        let batch = tree
             .composition
             .refresh(evaluator, sub, &library, labels, counters, BUDGET)?;
         tree.active = library.into_contexts();
         // Composition paints the subscription first. The subscription manager
         // owns its root mounts, predictions, streams and provisional rekeys.
-        let mut root_ids = roots.changes.iter().filter_map(|change| match change {
-            Change::Mount { instance, .. } => Some(*instance),
-            _ => None,
-        });
         if batch.commands.len() < roots.changes.len() {
             return Err(Refusal::InvalidInput);
         }
-        for (cmd, expected) in batch
-            .commands
-            .drain(..roots.changes.len())
-            .zip(&roots.changes)
-        {
-            let Command::Render(ref actual) = cmd else {
+        let mut commands = batch.commands.into_iter();
+        for (expected, command) in roots.changes.iter().zip(commands.by_ref()) {
+            let Command::Render(actual) = command else {
                 return Err(Refusal::InvalidInput);
             };
-            if std::mem::discriminant(actual) != std::mem::discriminant(expected) {
+            if std::mem::discriminant(&actual) != std::mem::discriminant(expected) {
                 return Err(Refusal::InvalidInput);
             }
-            if let Command::Render(Change::Mount { instance, .. }) = cmd {
-                let global = root_ids.next().ok_or(Refusal::Missing)?;
-                if global >= CHILD {
+            if let (
+                Change::Mount { instance, .. },
+                Change::Mount {
+                    instance: global, ..
+                },
+            ) = (actual, expected)
+            {
+                if *global >= CHILD {
                     return Err(Refusal::Limit);
                 }
-                tree.ids.insert(instance, global);
+                tree.ids.insert(instance, *global);
             }
-        }
-        if root_ids.next().is_some() {
-            return Err(Refusal::Missing);
         }
         for template in batch.templates {
             if template.plan != sub.plan {
                 roots.templates.push(template);
             }
         }
-        for mut command in batch.commands {
+        for mut command in commands {
             let mount = match &command {
                 Command::MountSlot { instance, .. }
                 | Command::Render(Change::Mount { instance, .. }) => Some(*instance),
@@ -313,6 +308,7 @@ type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
 
 // A minimum value is a field of the reader's row. Keep the membership
 // and handle labels even when the field itself has a public label.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
 fn member_text(
     plan: &ExecutablePlan,
     labels: &mut LabelDictionary,
@@ -320,7 +316,7 @@ fn member_text(
     existence: &TimedLabel,
     ty: TypeId,
     value: &Datum,
-    field: impl Fn(FieldId) -> Option<Datum>,
+    field: &dyn Fn(FieldId) -> Option<Datum>,
 ) -> Result<(), Refusal> {
     let (
         TypeDef::Reference {
@@ -356,6 +352,7 @@ fn member_text(
 }
 
 impl<'a> Library<'a> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn new(
         core: &'a BrowserCore,
         labels: &mut LabelDictionary,
@@ -436,7 +433,7 @@ impl<'a> Library<'a> {
             }
             for (field, value) in &fields {
                 let ty = parent.relations[&key.relation].fields[field].ty.ty;
-                member_text(parent, labels, &mut minimum, &existence, ty, value, |id| {
+                member_text(parent, labels, &mut minimum, &existence, ty, value, &|id| {
                     fields.get(&id).cloned()
                 })?;
             }
@@ -456,7 +453,7 @@ impl<'a> Library<'a> {
                         .map_err(|_| Refusal::Refused)?;
                     for (&id, value) in row.fields()? {
                         let ty = fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty;
-                        member_text(parent, labels, &mut minimum, &label, ty, value, |id| {
+                        member_text(parent, labels, &mut minimum, &label, ty, value, &|id| {
                             row.field(id).ok().cloned()
                         })?;
                     }

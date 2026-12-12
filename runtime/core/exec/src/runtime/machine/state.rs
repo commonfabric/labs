@@ -8,28 +8,28 @@ use commonfabric_core_kernel::{
     FactoredLabel, IntegrityAtom, IntegrityPattern, Label, TimedLabel, integrity_satisfies_floor,
 };
 
-use super::{Datum, Frame, Machine, RunFault, Step, Value};
+use super::{Datum, Failure, Frame, Machine, RunFault, Step, Value};
 use crate::runtime::{Change, Destination, Read, Reference, Row, RowKey, Staged, World};
 
 impl Machine<'_, '_, '_> {
     pub(super) fn reference(value: &Datum) -> Step<&Reference> {
         match &*value.value {
             Value::Reference(reference) => Ok(reference),
-            _ => Err(RunFault::InvalidValue.into()),
+            _ => Err(Failure::invalid_value()),
         }
     }
 
     pub(super) fn row_key(value: &Datum) -> Step<&RowKey> {
         match Self::reference(value)? {
             Reference::Row(row) => Ok(row),
-            _ => Err(RunFault::InvalidValue.into()),
+            _ => Err(Failure::invalid_value()),
         }
     }
 
     pub(super) fn handle(value: &Datum) -> Step<Id> {
         match Self::reference(value)? {
             Reference::Handle(id) => Ok(*id),
-            _ => Err(RunFault::InvalidValue.into()),
+            _ => Err(Failure::invalid_value()),
         }
     }
 
@@ -93,6 +93,7 @@ impl Machine<'_, '_, '_> {
         Ok(self.row(key).ok_or(RunFault::MissingRow)?)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Value> {
         self.overlay.reads.scans.insert(relation);
         let label = self.relation_existence(relation)?;
@@ -135,7 +136,7 @@ impl Machine<'_, '_, '_> {
             }
         }
         if records.len() > super::MAX_ELEMENTS {
-            return Err(RunFault::ResourceLimit.into());
+            return Err(Failure::limit());
         }
         let sort_cost =
             |n: usize| (n as u64).saturating_mul(u64::from(usize::BITS - n.leading_zeros()));
@@ -228,7 +229,7 @@ impl Machine<'_, '_, '_> {
             .relations
             .get(&key.relation)
             .and_then(|relation| relation.fields.get(&field))
-            .ok_or(RunFault::InvalidPlan)?;
+            .ok_or_else(Failure::invalid_plan)?;
         self.use_read_label(&value.label)?;
         self.overlay
             .reads
@@ -242,6 +243,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks the event before any user code can ignore or project away a requirement.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn check_event(&mut self, handler: &HandlerDef, event: Option<&Datum>) -> Step<()> {
         let requirement = handler
             .exported_verb
@@ -255,7 +257,7 @@ impl Machine<'_, '_, '_> {
             .transpose()?
             .and_then(|verb| verb.caller_requirements);
         if let Some(id) = requirement {
-            self.check_integrity(Some(id), &event.ok_or(RunFault::InvalidValue)?.label)?;
+            self.check_integrity(Some(id), &event.ok_or_else(Failure::invalid_value)?.label)?;
         }
         let Some(TypeDef::Row { fields }) =
             self.plan.types.get(handler.argument_row_type.0 as usize)
@@ -263,7 +265,7 @@ impl Machine<'_, '_, '_> {
             return Ok(());
         };
         let Some(Value::Record(values)) = event.map(|v| &*v.value) else {
-            return Err(RunFault::InvalidValue.into());
+            return Err(Failure::invalid_value());
         };
         for (id, field) in fields {
             self.check_event_field(field, values.get(&id.0))?;
@@ -276,7 +278,7 @@ impl Machine<'_, '_, '_> {
             return if field.optional {
                 Ok(())
             } else {
-                Err(RunFault::InvalidValue.into())
+                Err(Failure::invalid_value())
             };
         };
         if field.optional && matches!(*value.value, Value::Undefined) {
@@ -292,7 +294,7 @@ impl Machine<'_, '_, '_> {
                 value => value,
             };
             let Value::Record(values) = inner else {
-                return Err(RunFault::InvalidValue.into());
+                return Err(Failure::invalid_value());
             };
             self.charge(1)?;
             for (id, field) in fields {
@@ -355,7 +357,7 @@ impl Machine<'_, '_, '_> {
         self.use_read_label(&value.label)?;
         match &*value.value {
             Value::Principal(principal) => Ok(principal.clone()),
-            _ => Err(RunFault::InvalidValue.into()),
+            _ => Err(Failure::invalid_value()),
         }
     }
 
@@ -367,9 +369,9 @@ impl Machine<'_, '_, '_> {
                     value: ContextValue::Principal,
                 },
             ] => self.principal()?,
-            _ => return Err(RunFault::InvalidPlan.into()),
+            _ => return Err(Failure::invalid_plan()),
         };
-        String::from_utf16(&text.to_utf16()).map_err(|_| RunFault::InvalidValue.into())
+        String::from_utf16(&text.to_utf16()).map_err(|_| Failure::invalid_value())
     }
 
     /// Checks subject-bearing claims against the stored value before any computation.
@@ -458,7 +460,7 @@ impl Machine<'_, '_, '_> {
                     }]
                 )
             {
-                return Err(RunFault::InvalidPlan.into());
+                return Err(Failure::invalid_plan());
             }
             let subject = self.subject(atom)?;
             let handler = self
@@ -579,7 +581,7 @@ impl Machine<'_, '_, '_> {
         change: Change,
     ) -> Step<()> {
         if self.plan.functions[frame.function.0 as usize].kind != FunctionKind::Handler {
-            return Err(RunFault::InvalidPlan.into());
+            return Err(Failure::invalid_plan());
         }
         if let Change::MoveAfter(key, _) = &change {
             // A moved interval depends on the snapshot order, including its hidden contributors.
@@ -605,7 +607,7 @@ impl Machine<'_, '_, '_> {
         {
             let relation = &self.plan.relations[&key.relation];
             if let RowKind::Statement { .. } = relation.kind {
-                let owner = relation.owner_column.ok_or(RunFault::InvalidPlan)?;
+                let owner = relation.owner_column.ok_or_else(Failure::invalid_plan)?;
                 let row = match &change {
                     Change::Create(_, row) => row,
                     _ => self.row(key).ok_or(RunFault::MissingRow)?,
@@ -614,7 +616,7 @@ impl Machine<'_, '_, '_> {
                     .fields
                     .get(&owner)
                     .cloned()
-                    .ok_or(RunFault::InvalidValue)?;
+                    .ok_or_else(Failure::invalid_value)?;
                 self.use_read_label(&issuer.label)?;
                 if matches!(&change, Change::Set(_, field, _) if *field == owner)
                     || *issuer.value != Value::Principal(self.principal()?)
@@ -669,6 +671,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Checks the whole batch under the dependencies of atomic admission.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn commit(&mut self) -> Step<()> {
         self.operands = None;
         let mut changes = std::mem::take(&mut self.overlay.staged);
@@ -697,10 +700,10 @@ impl Machine<'_, '_, '_> {
             .map(|label| self.overwrite_label(label, &attempted))
             .transpose()?;
         for entry in &mut changes {
-            entry.label = self.joined(admission.as_ref(), &entry.label)?;
+            entry.label = Self::join_label(self.labels, admission.as_ref(), &entry.label)?;
             self.charge(1)?;
             if let Change::Set(key, field, value) = &mut entry.change {
-                let label = self.joined(overwrite.as_ref(), &value.label)?;
+                let label = Self::join_label(self.labels, overwrite.as_ref(), &value.label)?;
                 let label = self.attest(key, *field, &value.value, label, false)?;
                 let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
@@ -723,7 +726,7 @@ impl Machine<'_, '_, '_> {
                 self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &mut entry.change {
-                row.existence = self.joined(admission.as_ref(), &row.existence)?;
+                row.existence = Self::join_label(self.labels, admission.as_ref(), &row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
                     *value = self.with_branch(value.clone())?;
                     value.label =
@@ -795,7 +798,7 @@ impl Machine<'_, '_, '_> {
             match &*value.value {
                 Value::Null => return Err(RunFault::NullInStoredValue.into()),
                 Value::Map(_) | Value::Set(_) | Value::Reason(_) => {
-                    return Err(RunFault::InvalidValue.into());
+                    return Err(Failure::invalid_value());
                 }
                 _ => stack.extend(value.children()),
             }
@@ -803,6 +806,7 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn write_field(
         &mut self,
         frame: &Frame<'_>,
@@ -821,9 +825,9 @@ impl Machine<'_, '_, '_> {
             .relations
             .get(&key.relation)
             .and_then(|r| r.fields.get(&field))
-            .ok_or(RunFault::InvalidPlan)?;
+            .ok_or_else(Failure::invalid_plan)?;
         if *value.value == Value::Undefined && !field_info.ty.optional {
-            return Err(RunFault::InvalidValue.into());
+            return Err(Failure::invalid_value());
         }
         let attempted = self.operation_label()?;
         value.label = self.attest(key, field, &value.value, attempted, false)?;
@@ -837,6 +841,7 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn create_row(
         &mut self,
         frame: &Frame<'_>,
@@ -849,19 +854,19 @@ impl Machine<'_, '_, '_> {
         self.branch_on()?;
         Self::storable(&record)?;
         let Value::Record(fields) = &*record.value else {
-            return Err(RunFault::InvalidValue.into());
+            return Err(Failure::invalid_value());
         };
         let definition = self
             .plan
             .relations
             .get(&relation)
-            .ok_or(RunFault::InvalidPlan)?;
+            .ok_or_else(Failure::invalid_plan)?;
         if !matches!(definition.source, RelationSource::Stored)
             || fields
                 .keys()
                 .any(|field| !definition.fields.contains_key(&FieldId(*field)))
         {
-            return Err(RunFault::InvalidPlan.into());
+            return Err(Failure::invalid_plan());
         }
         let key = RowKey {
             relation,
@@ -886,7 +891,7 @@ impl Machine<'_, '_, '_> {
                 (None, None) => Datum::new(Value::Undefined, existence.clone()),
             };
             if *value.value == Value::Undefined && !definition.ty.optional {
-                return Err(RunFault::InvalidValue.into());
+                return Err(Failure::invalid_value());
             }
             Self::storable(&value)?;
             let attempted = self.labels.join_ids(&existence, &value.label)?;
@@ -894,7 +899,7 @@ impl Machine<'_, '_, '_> {
             values.insert(*field, value);
         }
         if self.row(&key).is_some() {
-            return Err(RunFault::InvalidValue.into());
+            return Err(Failure::invalid_value());
         }
         let row = Row {
             existence,
@@ -909,6 +914,7 @@ impl Machine<'_, '_, '_> {
         Ok(Value::Reference(Reference::Row(key)))
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn remove_row(&mut self, frame: &Frame<'_>, link: &Datum) -> Step<()> {
         let row = Self::row_key(link)?;
         self.existence(row, link)?;
@@ -932,13 +938,13 @@ impl Machine<'_, '_, '_> {
             },
         );
         self.overlay.reads.allocations.insert(id, (site, *ordinal));
-        *ordinal = ordinal.checked_add(1).ok_or(RunFault::ResourceLimit)?;
+        *ordinal = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
         Ok(id)
     }
 
     pub(super) fn occurrence(&mut self, collection: Id) -> Step<Datum> {
         let ordinal = self.occurrence_ordinal;
-        self.occurrence_ordinal = ordinal.checked_add(1).ok_or(RunFault::ResourceLimit)?;
+        self.occurrence_ordinal = ordinal.checked_add(1).ok_or_else(Failure::limit)?;
         let id = mint(
             self.environment.identity,
             &Cause::Occurrence {
