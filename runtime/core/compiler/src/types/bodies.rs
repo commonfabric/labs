@@ -54,6 +54,7 @@ impl<'a> Checker<'a, '_> {
             match p {
                 BindingPattern::BindingIdentifier(id) => {
                     c.save(id.span, &ty)?;
+                    c.facts.bindings.insert(c.key(id)?, ty.clone());
                     c.values.insert(c.key(id)?, ty);
                 }
                 BindingPattern::ObjectPattern(o) => {

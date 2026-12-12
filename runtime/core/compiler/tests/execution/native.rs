@@ -218,3 +218,589 @@ fn counter_writes_render_and_confidential_events_cannot_write_public_state() {
         render::Change::SetHole{value,..} if *value.value==Value::Number(Number::new(3.))
     )));
 }
+
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::{Reference, runtime::apply_rows};
+use commonfabric_core_kernel::{IntegrityAtom, TimedLabel};
+
+/// Owns only authenticated inputs and the admitted snapshot. All mutations and
+/// projections run through the executable decoded from the compiler response.
+struct Survey {
+    plan: ExecutablePlan,
+    lock: PlanLock,
+    world: World,
+    labels: LabelDictionary,
+    root: String,
+    ingress: u64,
+}
+
+fn text(s: &str) -> Value {
+    Value::Text(s.into())
+}
+fn number(n: f64) -> Value {
+    Value::Number(Number::new(n))
+}
+
+impl Survey {
+    fn new(dir: &str, entry: &str) -> Self {
+        let root = std::path::Path::new("..")
+            .join("../base/pattern-language/survey")
+            .join(dir);
+        let modules = std::fs::read_dir(root)
+            .unwrap()
+            .map(|file| file.unwrap().path())
+            .filter(|path| {
+                matches!(
+                    path.extension().and_then(|s| s.to_str()),
+                    Some("ts" | "tsx")
+                )
+            })
+            .map(|p| {
+                (
+                    p.file_name().unwrap().to_str().unwrap().to_owned(),
+                    std::fs::read_to_string(p).unwrap(),
+                )
+            })
+            .collect();
+        let req = CompileRequest {
+            entry: entry.into(),
+            modules,
+            lock: None,
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&req)
+        else {
+            panic!("failed to compile {dir}/{entry}")
+        };
+        let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+        assert_eq!(verify_plan(&plan).unwrap().hash(), hash);
+        let lock = compiled.updated_lock;
+        let root = lock
+            .relations
+            .active
+            .keys()
+            .next()
+            .unwrap()
+            .split(['.', '/'])
+            .next()
+            .unwrap()
+            .to_string();
+        let mut world = World::default();
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let private = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("alice".into())]],
+                integrity: vec![],
+            })
+            .unwrap();
+        for (&id, policy) in &plan.policies {
+            let label = if policy.confidentiality.clauses.is_empty() {
+                &public
+            } else {
+                &private
+            };
+            world.policies.insert(id, label.clone());
+            if policy.integrity != IntegrityExpr::None {
+                world.integrity.insert(
+                    id,
+                    Clearance::new(
+                        &make_principal(0, &[Atom::User("alice".into())]),
+                        &[
+                            commonfabric_core_kernel::IntegrityPattern::RepresentsPrincipal {
+                                subject: "alice".into(),
+                            },
+                        ],
+                        MemoPosition::default(),
+                    ),
+                );
+            }
+        }
+        for (path, &id) in &lock.relations.active {
+            let relation = RelationId(id);
+            let def = &plan.relations[&relation];
+            world.existence.insert(relation, public.clone());
+            world.destinations.insert(
+                Destination::Membership(relation),
+                WritePolicy {
+                    ceiling: def
+                        .policies
+                        .write_ceiling
+                        .map(|id| world.policies[&id].clone())
+                        .unwrap_or_else(|| public.clone()),
+                    integrity: None,
+                },
+            );
+            let key = RowKey {
+                relation,
+                id: Id::from_bytes([1; 32]),
+            };
+            let mut row = Row {
+                existence: public.clone(),
+                fields: Default::default(),
+            };
+            for (name, &col) in &lock.fields[&id].active {
+                let field = FieldId(col);
+                let column = &def.fields[&field];
+                let label = column.floor.map(|p| &world.policies[&p]).unwrap_or(&public);
+                world.field_labels.insert((relation, field), label.clone());
+                world.destinations.insert(
+                    Destination::Field(relation, field),
+                    WritePolicy {
+                        ceiling: column
+                            .write_ceiling
+                            .or(def.policies.write_ceiling)
+                            .map(|id| world.policies[&id].clone())
+                            .unwrap_or_else(|| label.clone()),
+                        integrity: column
+                            .ty
+                            .requires_integrity
+                            .map(|id| world.integrity[&id].clone()),
+                    },
+                );
+                if !path.starts_with(&format!("{root}/")) {
+                    continue;
+                }
+                if let Some(default) = column.default {
+                    let Constant::Value { value, .. } = &plan.constants[default.0 as usize] else {
+                        panic!()
+                    };
+                    row.fields.insert(
+                        field,
+                        commonfabric_core_exec::eval::constant_datum(value, label),
+                    );
+                }
+                for prefix in ["state", "input"] {
+                    let input = InputId(lock.exports.active[&format!("{prefix}:{root}.{name}")]);
+                    world.inputs.insert(input, (key.clone(), field));
+                }
+            }
+            if path.starts_with(&format!("{root}/")) {
+                world.partitions.insert(key.clone(), vec![1]);
+                world.rows.insert(key, row);
+            }
+        }
+        Self {
+            plan,
+            lock,
+            world,
+            labels,
+            root,
+            ingress: 0,
+        }
+    }
+
+    fn session(&self) -> Session {
+        Session::authenticated(
+            "alice".into(),
+            self.labels.public(),
+            Clearance::new(
+                &make_principal(0, &[Atom::User("alice".into())]),
+                &[],
+                MemoPosition::default(),
+            ),
+            vec![1],
+            vec![],
+            172800,
+        )
+    }
+
+    fn relation(&self, name: &str) -> RelationId {
+        RelationId(self.lock.relations.active[&format!("{}.{name}", self.root)])
+    }
+
+    fn field(&self, rel: RelationId, name: &str) -> FieldId {
+        FieldId(self.lock.fields[&rel.0].active[name])
+    }
+
+    fn input(&self, name: &str) -> (RowKey, FieldId) {
+        self.world.inputs
+            [&InputId(self.lock.exports.active[&format!("input:{}.{name}", self.root)])]
+            .clone()
+    }
+
+    fn value(&self, v: Value) -> Datum {
+        Datum::new(v, self.labels.public())
+    }
+
+    // Structural records use lexicographic field order. Stored rows instead
+    // use the field IDs from the reconciled lock.
+    fn record(&self, values: Vec<Value>) -> Value {
+        Value::Record(
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32, self.value(v)))
+                .collect(),
+        )
+    }
+
+    fn invoke(&mut self, name: &str, event: Value, label: TimedLabel) -> Result<(), RunFault> {
+        self.ingress += 1;
+        let handler = HandlerId(self.lock.handlers.active[&format!("entry#{name}")]);
+        let verified = verify_plan(&self.plan).unwrap();
+        let session = self.session();
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &self.world,
+            &session,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        let mut args = vec![Datum::new(event, label)];
+        for input in self.plan.handlers[&handler].state.values() {
+            args.push(eval.input(*input, &mut self.labels).unwrap());
+        }
+        let changes = match eval.handler(
+            handler,
+            args.clone(),
+            self.ingress,
+            &mut self.labels,
+            1_000_000,
+        ) {
+            Ok(changes) => changes,
+            Err(Refusal::Refused) => {
+                let trace = eval
+                    .trace_handler(handler, args, self.ingress, &mut self.labels, 1_000_000)
+                    .unwrap();
+                return Err(trace.result.unwrap_err().fault);
+            }
+            Err(e) => panic!("{name} refused before execution: {e:?}"),
+        };
+        apply_rows(&mut self.world, &changes, &[1]);
+        Ok(())
+    }
+
+    fn send(&mut self, name: &str, values: Vec<Value>) {
+        self.invoke(name, self.record(values), self.labels.public())
+            .unwrap()
+    }
+
+    fn query(&mut self, id: QueryId) -> Vec<Datum> {
+        let verified = verify_plan(&self.plan).unwrap();
+        let session = self.session();
+        let identity = SpaceIdentity::new(&[8; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let eval = Evaluator::new(
+            &verified,
+            &self.world,
+            &session,
+            &identity,
+            &bindings,
+            &authority,
+        );
+        eval.query(
+            id,
+            &[],
+            &mut self.labels,
+            1_000_000,
+            &mut EvalCounters::default(),
+        )
+        .unwrap_or_else(|e| panic!("{id:?} {e:?}"))
+        .rows
+        .iter()
+        .map(|row| row.record.clone())
+        .collect()
+    }
+
+    fn output(&mut self, name: &str) -> Value {
+        let (id, out) = self
+            .plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, v)| v.name.current == Text::from(name))
+            .unwrap();
+        let field = out.fields.values().next().unwrap().field.0;
+        let rows = self.query(self.plan.views[id].query);
+        let Value::Record(record) = &*rows[0].value else {
+            panic!()
+        };
+        (*record[&field].value).clone()
+    }
+
+    fn projected_text(&mut self) -> Vec<Text> {
+        let mut values = vec![];
+        for id in self.plan.queries.keys().copied().collect::<Vec<_>>() {
+            for row in self.query(id) {
+                let Value::Record(record) = &*row.value else {
+                    panic!()
+                };
+                for v in record.values() {
+                    if let Value::Text(t) = &*v.value {
+                        values.push(t.clone())
+                    }
+                }
+            }
+        }
+        values
+    }
+
+    fn bind_profile(&mut self, name_field: &str, verified: bool) {
+        let public = self.labels.public();
+        let (binding, field) = self.input("profile");
+        let ty = self.plan.relations[&binding.relation].fields[&field].ty.ty;
+        let TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        } = self.plan.types[ty.0 as usize]
+        else {
+            panic!()
+        };
+        let relation = *self
+            .plan
+            .relations
+            .iter()
+            .find(|(_, def)| def.row_type == row_type)
+            .unwrap()
+            .0;
+        let key = RowKey {
+            relation,
+            id: Id::from_bytes([2; 32]),
+        };
+        self.world.rows.insert(
+            key.clone(),
+            Row {
+                existence: public.clone(),
+                fields: [
+                    (
+                        self.field(relation, "principal"),
+                        self.value(Value::Principal("alice".into())),
+                    ),
+                    (self.field(relation, name_field), self.value(text("Alice"))),
+                ]
+                .into(),
+            },
+        );
+        self.world.partitions.insert(key.clone(), vec![1]);
+        let profile = Value::Reference(Reference::Row(key));
+        self.world
+            .rows
+            .get_mut(&binding)
+            .unwrap()
+            .fields
+            .insert(field, Datum::new(profile.clone(), public.clone()));
+        if !verified {
+            return;
+        }
+        let proof = self
+            .labels
+            .intern(Label {
+                confidentiality: vec![],
+                integrity: vec![IntegrityAtom::RepresentsPrincipal {
+                    subject: "alice".into(),
+                }],
+            })
+            .unwrap();
+        self.world
+            .rows
+            .get_mut(&binding)
+            .unwrap()
+            .fields
+            .insert(field, Datum::new(profile, proof));
+    }
+
+    fn only_row(&self, collection: &str) -> RowKey {
+        let rows = self
+            .world
+            .rows
+            .keys()
+            .filter(|k| k.relation == self.relation(collection))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        rows[0].clone()
+    }
+}
+
+#[test]
+fn lunch_poll_requires_a_verified_profile_and_admits_only_public_host_edits() {
+    let mut app = Survey::new("lunch-poll", "main.tsx");
+    let public = app.labels.public();
+    app.bind_profile("name", false);
+    assert_eq!(
+        app.invoke("join", app.record(vec![]), public.clone()),
+        Err(RunFault::ReadRefused)
+    );
+    app.bind_profile("name", true);
+    let event = app.record(vec![app.record(vec![text("Noodles")])]);
+    assert_eq!(
+        app.invoke("addOption", event.clone(), public.clone()),
+        Err(RunFault::FailedAssertion(
+            "Only the host can change the poll.".into()
+        ))
+    );
+    app.send("join", vec![]);
+    assert_eq!(app.output("joined"), Value::Bool(true));
+    let private = app
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    assert!(matches!(
+        app.invoke("addOption", event.clone(), private),
+        Err(RunFault::WriteRefused(_))
+    ));
+    app.invoke("addOption", event, public).unwrap();
+    let option = app.only_row("options");
+    let ballot = vec![Value::Enum(0), Value::Reference(Reference::Row(option))];
+    app.send("cast", ballot.clone());
+    let vote = app.only_row("votes");
+    let mark = &app.world.rows[&vote].fields[&app.field(vote.relation, "mark")];
+    assert!(
+        app.labels
+            .resolve(&mark.label)
+            .unwrap()
+            .integrity()
+            .iter()
+            .any(|atom| matches!(atom,IntegrityAtom::AuthoredBy{sender,..} if sender=="alice"))
+    );
+    assert!(matches!(app.output("winner"), Value::Record(_)));
+    let Value::Array(tallies) = app.output("tallies") else {
+        panic!()
+    };
+    let Value::Record(result) = &*tallies[0].value else {
+        panic!()
+    };
+    assert_eq!(*result[&0].value, number(1.));
+    assert!(app.projected_text().contains(&"Noodles".into()));
+    app.send("logVisit", vec![ballot[1].clone(), Value::Undefined]);
+    let visit = app.only_row("visits");
+    assert_eq!(
+        *app.world.rows[&visit].fields[&app.field(visit.relation, "title")].value,
+        text("Noodles")
+    );
+    app.send("cast", ballot.clone());
+    assert_eq!(app.output("winner"), Value::Undefined);
+    app.send("cast", ballot);
+    app.send("reset", vec![]);
+    assert_eq!(app.output("winner"), Value::Undefined);
+}
+
+#[test]
+fn topics_files_selects_and_posts_through_the_compiled_ui() {
+    let mut app = Survey::new("topics", "ui.tsx");
+    let filing = app.record(vec![
+        text("Alice"),
+        text("Details"),
+        Value::Array(vec![]),
+        text("Agenda"),
+    ]);
+    let other = app.record(vec![
+        text("Alice"),
+        text("Later"),
+        Value::Array(vec![]),
+        text("Minutes"),
+    ]);
+    app.send(
+        "file",
+        vec![Value::Array(vec![app.value(filing), app.value(other)])],
+    );
+    let relation = app.relation("topics");
+    let field = app.field(relation, "number");
+    let topics = app
+        .world
+        .rows
+        .iter()
+        .filter(|(k, _)| k.relation == relation)
+        .map(|(k, r)| {
+            let Value::Number(n) = &*r.fields[&field].value else {
+                panic!()
+            };
+            (*n, k.clone())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(topics.len(), 2);
+    let topic = topics
+        .iter()
+        .find(|(n, _)| *n == Number::new(1.))
+        .unwrap()
+        .1
+        .clone();
+    assert!(topics.iter().any(|(n, _)| *n == Number::new(2.)));
+    app.send("selectTopic", vec![number(1.)]);
+    assert!(app.projected_text().contains(&"Details".into()));
+    let reply = app.record(vec![
+        text("Alice"),
+        Value::Array(vec![]),
+        Value::Bool(false),
+        text("First reply"),
+        Value::Reference(Reference::Row(topic.clone())),
+    ]);
+    app.send("comment", vec![Value::Array(vec![app.value(reply)])]);
+    assert_eq!(
+        *app.world.rows[&topic].fields[&app.field(topic.relation, "commentCount")].value,
+        number(1.)
+    );
+    assert!(app.projected_text().contains(&"First reply".into()));
+    app.send("setQuery", vec![app.record(vec![text("agen")])]);
+    app.send("setMode", vec![Value::Enum(1)]);
+    let results = app.projected_text();
+    assert!(results.contains(&"Agenda".into()));
+    assert!(!results.contains(&"Minutes".into()));
+}
+
+#[test]
+fn topics_dispatches_tagged_actions_and_projects_activity() {
+    let mut app = Survey::new("topics", "main.ts");
+    app.bind_profile("displayName", true);
+    let signature = Value::Union {
+        tag: 0,
+        payload: app.value(app.record(vec![text("agent"), text("Alice")])),
+    };
+    app.send(
+        "file",
+        vec![text("Details"), signature.clone(), text("Agenda")],
+    );
+    assert_eq!(app.output("filedCount"), number(1.));
+    let topic = Value::Reference(Reference::Row(app.only_row("topics")));
+    app.send("selectTopic", vec![number(1.)]);
+    let action = Value::Union {
+        tag: 0,
+        payload: app.value(app.record(vec![text("add"), text("First reply")])),
+    };
+    app.send("comment", vec![action, signature, topic]);
+    let Value::Array(comments) = app.output("comments") else {
+        panic!()
+    };
+    assert_eq!(comments.len(), 1);
+    let Value::Array(cards) = app.output("activity") else {
+        panic!()
+    };
+    let Value::Record(card) = &*cards[0].value else {
+        panic!()
+    };
+    assert_eq!(*card[&0].value, number(1.));
+    // Atomic admission joins the previous private query label into the
+    // public mode write. Exercise search on a preexisting words-mode snapshot.
+    let search = app.record(vec![Value::Enum(2), text("agen")]);
+    assert!(matches!(
+        app.invoke("setSearch", search, app.labels.public()),
+        Err(RunFault::WriteRefused(_))
+    ));
+    for (name, value) in [("mode", Value::Enum(2)), ("query", text("agen"))] {
+        let (key, id) = app.input(name);
+        let field = app
+            .world
+            .rows
+            .get_mut(&key)
+            .unwrap()
+            .fields
+            .get_mut(&id)
+            .unwrap();
+        *field = Datum::new(value, field.label.clone());
+    }
+    let Value::Array(hits) = app.output("textHits") else {
+        panic!()
+    };
+    assert_eq!(hits.len(), 1);
+}

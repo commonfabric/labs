@@ -14,7 +14,9 @@ use crate::{
 use commonfabric_core_ir::plan::*;
 use std::collections::{BTreeMap as Map, BTreeSet as Set};
 
+mod data;
 mod function;
+mod iteration;
 mod query;
 mod schema;
 mod view;
@@ -25,6 +27,8 @@ struct Lower<'a, 'b> {
     plan: ExecutablePlan,
     lock: PlanLock,
     state: Map<String, Slot>,
+    names: Map<TypeId, Vec<String>>,
+    variants: Map<TypeId, Vec<Ty>>,
     row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
     events: Map<HandlerId, Map<String, FieldId>>,
@@ -32,6 +36,8 @@ struct Lower<'a, 'b> {
     notices: Vec<Error>,
     active: Set<Key>,
     sites: Map<(String, u32), String>,
+    lists: Map<(String, u32), String>,
+    projection: Option<(Frame, Vec<Parameter>)>,
     regions: Map<(String, u32), [String; 2]>,
 }
 
@@ -145,6 +151,7 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     };
     let mut outputs = Map::new();
     let mut regions = Map::new();
+    let mut lists = Map::new();
     for prop in &record.properties {
         let ObjectPropertyKind::ObjectProperty(p) = prop else {
             return Err(graph.error(&body_file, prop.span(), "PLAN-61", "name each output"));
@@ -177,6 +184,20 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         if name == "[UI]" {
             decl.templates.push(path.clone());
             let span = p.value.span();
+            for ((module, start, end), (call, method, _)) in graph
+                .facts
+                .calls
+                .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
+            {
+                if matches!(method,Ty::Method(_,name) if name=="map")
+                    && matches!(graph.facts.expressions.get(&(module.clone(),*start,*end)),Some(Ty::Array(t,_)) if **t==Ty::View)
+                {
+                    let list = format!("{path}/list/{}", lists.len());
+                    decl.views.push(list.clone());
+                    decl.templates.push(list.clone());
+                    lists.insert((module.clone(), call.span.start), list);
+                }
+            }
             let children = graph
                 .facts
                 .regions
@@ -292,6 +313,8 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         plan: emit::new_plan(LineageId(bytes)),
         lock,
         state: Map::new(),
+        names: Map::new(),
+        variants: Map::new(),
         row_types: Map::new(),
         handlers: Map::new(),
         events: Map::new(),
@@ -300,6 +323,8 @@ fn build(graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
         active: Set::new(),
         sites,
         regions,
+        lists,
+        projection: None,
     };
     for (key, name, _, _) in &handlers {
         l.handlers
@@ -352,3 +377,4 @@ impl Lower<'_, '_> {
         self.notices.push(d);
     }
 }
+mod search;

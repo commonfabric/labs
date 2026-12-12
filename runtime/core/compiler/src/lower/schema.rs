@@ -129,6 +129,23 @@ pub(super) fn inventory(
             return Err("ambiguous collection for a row type".into());
         }
     }
+    // A named record used only inside another row (for example an audit
+    // payload) is inline. Collections and standalone bindings establish
+    // identity. References to them share a single durable type.
+    let standalone = state
+        .values()
+        .filter_map(|field| {
+            let ty = match &field.ty {
+                Ty::Optional(t) => t.as_ref(),
+                t => t,
+            };
+            if let Ty::Row(key, _) = ty {
+                Some(key.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Set<_>>();
     let mut pending = rows
         .keys()
         .cloned()
@@ -142,7 +159,7 @@ pub(super) fn inventory(
                 t => t,
             };
             let Ty::Row(key, fields) = ty else { continue };
-            if !known.insert(key.clone()) {
+            if !standalone.contains(key) || !known.insert(key.clone()) {
                 continue;
             }
             let parent = if row.key.is_some() || row.collection.is_some() {
@@ -431,7 +448,19 @@ impl Lower<'_, '_> {
                 for (i, item) in items.iter().enumerate() {
                     cases.insert(i as u32, self.scalar(item)?);
                 }
-                TypeDef::Union { cases }
+                let definition = TypeDef::Union { cases };
+                for (id, variants) in &self.variants {
+                    if variants == items.as_ref() {
+                        return Ok(*id);
+                    }
+                }
+                let id = TypeId(self.plan.types.len() as u32);
+                self.plan.types.push(definition);
+                self.variants.insert(id, items.as_ref().clone());
+                return Ok(id);
+            }
+            Ty::Row(key, fields) if !self.row_types.contains_key(key) => {
+                return self.scalar(&Ty::Record(fields.clone()));
             }
             Ty::Row(key, _) | Ty::Ref(key) => {
                 let (file, id) = key;
@@ -460,11 +489,9 @@ impl Lower<'_, '_> {
                     },
                 }
             }
-            Ty::Array(element, _) if !matches!(&**element, Ty::Row(..) | Ty::Ref(_)) => {
-                TypeDef::Array {
-                    element: self.scalar(element)?,
-                }
-            }
+            Ty::Array(element, _) => TypeDef::Array {
+                element: self.scalar(element)?,
+            },
             Ty::Record(fields) => {
                 let mut slots = Map::new();
                 for (i, field) in fields.values().enumerate() {
@@ -486,7 +513,25 @@ impl Lower<'_, '_> {
                         },
                     );
                 }
-                TypeDef::Record { fields: slots }
+                return Ok(self.record_type(fields.keys().cloned().collect(), slots));
+            }
+            Ty::Set(t) => TypeDef::Set {
+                element: self.scalar(t)?,
+            },
+            Ty::Map(k, v) => TypeDef::Map {
+                key: self.scalar(k)?,
+                value: self.scalar(v)?,
+            },
+            Ty::Vector(s) => {
+                let Ty::Literal(sink) = s.as_ref() else {
+                    return Err(policy_error("expected a literal vector sink"));
+                };
+                TypeDef::Vector {
+                    source: VectorSource::Embedding {
+                        sink: sink.clone(),
+                        repeatable: true,
+                    },
+                }
             }
             Ty::Number | Ty::Numeric(_) => TypeDef::Number,
             Ty::Bool | Ty::Boolean(_) => TypeDef::Bool,
@@ -497,7 +542,7 @@ impl Lower<'_, '_> {
                 return Err(Error::error(
                     &self.graph.request.entry,
                     "PLAN-14",
-                    "use a scalar field or a collection of named rows",
+                    format!("unsupported value type {t:?}"),
                 ));
             }
         };
@@ -697,14 +742,39 @@ impl Lower<'_, '_> {
                     );
                 }
             }
+            let owner_column = row
+                .fields
+                .iter()
+                .find(|(_, f)| f.default && f.ty == Ty::Principal)
+                .map(|(name, _)| FieldId(self.lock.fields[&relation.0].active[name]));
+            let kind = if owner_column.is_some() {
+                let mut subjects = fields.iter().filter(|(_, f)| {
+                    !f.ty.optional
+                        && matches!(
+                            self.plan.types[f.ty.ty.0 as usize],
+                            TypeDef::Reference {
+                                kind: RefKind::RowRef { .. }
+                            }
+                        )
+                });
+                let Some((&subject, _)) = subjects.next() else {
+                    return Err(policy_error("a statement requires a subject reference"));
+                };
+                if subjects.next().is_some() {
+                    return Err(policy_error("ambiguous statement subject"));
+                }
+                RowKind::Statement { subject }
+            } else {
+                RowKind::Record
+            };
             self.plan.relations.insert(
                 relation,
                 RelationDef {
                     row_type,
-                    kind: RowKind::Record,
+                    kind,
                     scope: row.scope,
                     fields,
-                    owner_column: None,
+                    owner_column,
                     policies,
                     allow_skip: false,
                     indexes: Map::new(),

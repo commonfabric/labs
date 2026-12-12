@@ -1,0 +1,509 @@
+//! Iterates snapshots with a block-local index. The loop's leave edge carries
+//! the accumulated result, including the empty input case.
+use super::*;
+use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+
+impl<'a> Lower<'a, '_> {
+    pub(super) fn iterate(
+        &mut self,
+        f: &mut Frame,
+        array: Value,
+        initial: Option<Value>,
+        mut step: impl FnMut(&mut Self, &mut Frame, Value) -> Result<Trace>,
+    ) -> Result<Option<Value>> {
+        let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
+            return Err(f.fail("expected an array"));
+        };
+        let int = self.ty(TypeDef::Int);
+        let bool_ty = self.ty(TypeDef::Bool);
+        let len = f.push(
+            int,
+            Operation::ArrayLen { array: array.id },
+            array.trace.clone(),
+        );
+        let zero = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
+        let mut inner = self.branch_frame(f, 0)?;
+        inner.branch.extend(array.trace.clone());
+        inner.block.result = initial.as_ref().map(|v| v.ty);
+        let done = inner.push(
+            bool_ty,
+            Operation::IntCompare {
+                op: Comparison::GreaterEqual,
+                left: zero.id,
+                right: len.id,
+            },
+            array.trace.clone(),
+        );
+        let mut leave = self.branch_frame(&inner, 0)?;
+        leave.block.exit = Exit::Branch {
+            target: Branch {
+                kind: BranchKind::Leave,
+                depth: 1,
+                arguments: initial.iter().map(|v| v.id).collect(),
+            },
+        };
+        let skip = self.branch_frame(&inner, 1)?;
+        inner.effect(Operation::If {
+            condition: done.id,
+            yes: Box::new(leave.into_arm()),
+            no: Box::new(skip.into_arm()),
+        });
+        let item = inner.push(
+            element,
+            Operation::ArrayGet {
+                array: array.id,
+                index: zero.id,
+                out_of_range: OutOfRange::Fault,
+            },
+            array.trace.clone(),
+        );
+        let mut trace = array.trace;
+        trace.extend(step(self, &mut inner, item)?);
+        f.merge_bindings(&inner);
+        if !f.pure {
+            f.branch.extend(inner.branch.clone());
+            f.branch.extend(trace.clone())
+        }
+        let one = self.literal(&mut inner, TypeDef::Int, Literal::Int { value: 1 });
+        let next = inner.push(
+            int,
+            Operation::IntArithmetic {
+                op: Arithmetic::Add,
+                left: zero.id,
+                right: one.id,
+            },
+            Trace::new(),
+        );
+        let args = (0..f.types.len() as u32).map(ValueId).collect::<Vec<_>>();
+        let mut back = args.clone();
+        back[zero.id.0 as usize] = next.id;
+        inner.block.exit = Exit::Branch {
+            target: Branch {
+                depth: 0,
+                kind: BranchKind::Continue,
+                arguments: back,
+            },
+        };
+        let op = Operation::Loop {
+            initial: args,
+            body: Box::new(inner.block),
+        };
+        if let Some(v) = initial {
+            Ok(Some(f.push(v.ty, op, trace)))
+        } else {
+            f.effect(op);
+            Ok(None)
+        }
+    }
+
+    pub(super) fn for_of(&mut self, f: &mut Frame, st: &'a ForOfStatement<'a>) -> Result<()> {
+        let ForStatementLeft::VariableDeclaration(decl) = &st.left else {
+            return Err(f.fail("use a loop binding"));
+        };
+        let rows = self.expr(f, &st.right)?;
+        self.iterate(f, rows, None, |this, inner, v| {
+            this.bind_value(inner, &decl.declarations[0].id, v)?;
+            this.statement(inner, &st.body)?;
+            Ok(inner.branch.clone())
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn construct(&mut self, f: &mut Frame, n: &'a NewExpression<'a>) -> Result<Value> {
+        let ty = self.scalar(&self.graph.checked(&f.file, n.span)?.clone())?;
+        match (&self.plan.types[ty.0 as usize], n.arguments.as_slice()) {
+            (TypeDef::Map { .. }, []) => {
+                Ok(f.push(ty, Operation::MapNew { entries: vec![] }, Trace::new()))
+            }
+            (TypeDef::Set { .. }, args) => {
+                let set = f.push(ty, Operation::SetNew { values: vec![] }, Trace::new());
+                let Some(arg) = args.first() else {
+                    return Ok(set);
+                };
+                let rows = self.expr(
+                    f,
+                    arg.as_expression()
+                        .ok_or_else(|| f.fail("expected set elements"))?,
+                )?;
+                Ok(self
+                    .iterate(f, rows, Some(set.clone()), |_, inner, v| {
+                        inner.push(
+                            ty,
+                            Operation::SetAdd {
+                                set: set.id,
+                                value: v.id,
+                            },
+                            v.trace.clone(),
+                        );
+                        Ok(v.trace)
+                    })?
+                    .unwrap())
+            }
+            _ => Err(f.fail("unsupported constructor")),
+        }
+    }
+
+    pub(super) fn callback_value(
+        &mut self,
+        f: &mut Frame,
+        cb: &'a Expression<'a>,
+        item: Value,
+    ) -> Result<Value> {
+        let Expression::ArrowFunctionExpression(a) = cb.get_inner_expression() else {
+            return Err(f.fail("expected an inline callback"));
+        };
+        let body = Body::arrow(a);
+        let [param] = body.params.items.as_slice() else {
+            return Err(f.fail("expected one callback parameter"));
+        };
+        self.bind_value(f, &param.pattern, item)?;
+        let result = body
+            .returned()
+            .ok_or_else(|| f.fail("return a callback value"))?;
+        for st in &body.body.statements[..body.body.statements.len() - 1] {
+            self.statement(f, st)?
+        }
+        self.expr(f, result)
+    }
+
+    pub(super) fn comparator(
+        &mut self,
+        file: &str,
+        cb: &'a Expression<'a>,
+        ty: TypeId,
+        wrapped: Option<TypeId>,
+    ) -> Result<(FunctionId, Trace)> {
+        let (module, body) = match cb.get_inner_expression() {
+            Expression::ArrowFunctionExpression(a) => (file.to_owned(), Body::arrow(a)),
+            Expression::Identifier(id) => {
+                let key = self
+                    .graph
+                    .target(file, id)
+                    .ok_or_else(|| Error::error(file, "PLAN-4", "unknown comparator"))?;
+                let body = self
+                    .graph
+                    .helper(&key)
+                    .ok_or_else(|| Error::error(file, "PLAN-4", "expected comparator"))?;
+                (key.0, body)
+            }
+            _ => return Err(Error::error(file, "PLAN-4", "expected a comparator")),
+        };
+        let mut f = self.frame(&module, true);
+        let number = self.ty(TypeDef::Number);
+        f.returns = Some(number);
+        let params = body
+            .params
+            .items
+            .iter()
+            .map(|_| f.param(ty))
+            .collect::<Vec<_>>();
+        for (p, v) in body.params.items.iter().zip(params) {
+            let v = if let Some(element) = wrapped {
+                f.column(&v, 0, element)
+            } else {
+                v
+            };
+            self.bind_value(&mut f, &p.pattern, v)?;
+        }
+        let value = self
+            .body(&mut f, body)?
+            .ok_or_else(|| f.fail("return a comparison"))?;
+        let mut trace = value.trace;
+        trace.extend(f.branch.iter().cloned());
+        Ok((self.finish(f, number, false)?, trace))
+    }
+
+    pub(super) fn intrinsic(&mut self, f: &mut Frame, c: &'a CallExpression<'a>) -> Result<Value> {
+        let args = c
+            .arguments
+            .iter()
+            .map(|a| {
+                a.as_expression()
+                    .ok_or_else(|| f.fail("expected a positional argument"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let target = self.graph.operation(&f.file, c)?.clone();
+        if let Ty::Author(n) = &target {
+            return self.search(f, c, &args, n);
+        }
+        let Ty::Method(receiver, name) = target else {
+            return Err(f.fail("unexpected call"));
+        };
+        let m = c
+            .callee
+            .as_member_expression()
+            .ok_or_else(|| f.fail("expected a method"))?;
+        let bool_ty = self.ty(TypeDef::Bool);
+        let int = self.ty(TypeDef::Int);
+        match (receiver.as_ref(), name.as_str()) {
+            (Ty::Builtin(_), "max" | "isSafeInteger") => {
+                let values = args
+                    .iter()
+                    .map(|e| self.expr(f, e))
+                    .collect::<Result<_>>()?;
+                return Ok(if name == "max" {
+                    self.library(f, Op::MathMax, TypeDef::Number, values)
+                } else {
+                    self.library(f, Op::NumberIsSafeInteger, TypeDef::Bool, values)
+                });
+            }
+            (Ty::Builtin(_), "from") => {
+                let set = self.expr(f, args[0])?;
+                let TypeDef::Set { element } = self.plan.types[set.ty.0 as usize] else {
+                    return Err(f.fail("expected set"));
+                };
+                return Ok(f.push(
+                    self.ty(TypeDef::Array { element }),
+                    Operation::SetValues { set: set.id },
+                    set.trace,
+                ));
+            }
+            (Ty::Regex, "test") => {
+                let Expression::RegExpLiteral(r) = m.object() else {
+                    return Err(f.fail("expected a regular expression literal"));
+                };
+                let flags = r.regex.flags;
+                if flags.intersects(RegExpFlags::D | RegExpFlags::V | RegExpFlags::Y) {
+                    return Err(f.fail("unsupported regex flags"));
+                }
+                let id = ConstantId(self.plan.constants.len() as u32);
+                self.plan.constants.push(Constant::Regex {
+                    source: r.regex.pattern.text.as_str().into(),
+                    global: flags.contains(RegExpFlags::G),
+                    ignore_case: flags.contains(RegExpFlags::I),
+                    multiline: flags.contains(RegExpFlags::M),
+                    dot_all: flags.contains(RegExpFlags::S),
+                    unicode: flags.contains(RegExpFlags::U),
+                });
+                let v = self.expr(f, args[0])?;
+                return Ok(f.push(
+                    bool_ty,
+                    Operation::Library {
+                        op: LibraryOpId(Op::RegExpTest as u32),
+                        arguments: vec![v.id],
+                        regex: Some(id),
+                    },
+                    v.trace,
+                ));
+            }
+            _ => {}
+        }
+        let mut array = self.expr(f, m.object())?;
+        if name == "has" || name == "get" || name == "set" {
+            let key = self.expr(f, args[0])?;
+            array.trace.extend(key.trace);
+            let map = array.id;
+            let (ty, op) = match self.plan.types[array.ty.0 as usize] {
+                TypeDef::Set { .. } if name == "has" => (
+                    bool_ty,
+                    Operation::SetHas {
+                        set: map,
+                        value: key.id,
+                    },
+                ),
+                TypeDef::Map { value, .. } if name == "get" => {
+                    (self.optional(value), Operation::MapGet { map, key: key.id })
+                }
+                TypeDef::Map { .. } if name == "set" => {
+                    let v = self.expr(f, args[1])?;
+                    array.trace.extend(v.trace);
+                    array.trace.extend(f.branch.iter().cloned());
+                    for binding in f.env.values_mut() {
+                        if let Binding::Local(value) = binding
+                            && value.id == map
+                        {
+                            value.trace.extend(array.trace.iter().cloned());
+                        }
+                    }
+                    (
+                        array.ty,
+                        Operation::MapSet {
+                            map,
+                            key: key.id,
+                            value: v.id,
+                        },
+                    )
+                }
+                _ => return Err(f.fail("unsupported collection operation")),
+            };
+            return Ok(f.push(ty, op, array.trace));
+        }
+        let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
+            return Err(f.fail(&format!("unsupported method {name} on {receiver:?}")));
+        };
+        if name == "join" {
+            let mut values = vec![array];
+            for e in args {
+                values.push(self.expr(f, e)?)
+            }
+            return Ok(self.library(f, Op::ArrayJoin, TypeDef::String, values));
+        }
+        if name == "at" {
+            let index = self.expr(f, args[0])?;
+            array.trace.extend(index.trace);
+            return Ok(f.push(
+                self.optional(element),
+                Operation::ArrayGet {
+                    array: array.id,
+                    index: index.id,
+                    out_of_range: OutOfRange::Absent,
+                },
+                array.trace,
+            ));
+        }
+        if matches!(name.as_str(), "slice" | "toSorted" | "findLast") {
+            let mut bounds = vec![];
+            if name == "slice" {
+                for e in &args {
+                    let v = self.expr(f, e)?;
+                    array.trace.extend(v.trace);
+                    bounds.push(v.id);
+                }
+            }
+            let start = bounds
+                .first()
+                .copied()
+                .unwrap_or_else(|| self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id);
+            array = f.push(
+                array.ty,
+                Operation::ArraySlice {
+                    array: array.id,
+                    start,
+                    end: bounds.get(1).copied(),
+                },
+                array.trace,
+            );
+            if name == "slice" {
+                return Ok(array);
+            }
+            if name == "toSorted" {
+                let [comparator] = args.as_slice() else {
+                    return Err(f.fail("provide a sorting comparator"));
+                };
+                if matches!(
+                    self.plan.types[element.0 as usize],
+                    TypeDef::Reference { .. }
+                ) {
+                    // A comparator receives values from an array with no binding
+                    // provenance. Resolve row handles inside the comparator.
+                    let wrapper = self.layout(&[element]);
+                    let mut wrapped = self.map_values(f, array, wrapper, |this, inner, v| {
+                        Ok(this.value_record(inner, wrapper, &[v]))
+                    })?;
+                    let (compare, trace) =
+                        self.comparator(&f.file, comparator, wrapper, Some(element))?;
+                    wrapped.trace.extend(trace);
+                    let sorted = f.push(
+                        wrapped.ty,
+                        Operation::ArraySort {
+                            array: wrapped.id,
+                            compare,
+                            captures: vec![],
+                        },
+                        wrapped.trace,
+                    );
+                    return self.map_values(f, sorted, element, |_, inner, v| {
+                        Ok(inner.column(&v, 0, element))
+                    });
+                }
+                let (compare, trace) = self.comparator(&f.file, comparator, element, None)?;
+                array.trace.extend(trace);
+                return Ok(f.push(
+                    array.ty,
+                    Operation::ArraySort {
+                        array: array.id,
+                        compare,
+                        captures: vec![],
+                    },
+                    array.trace,
+                ));
+            }
+            array = f.push(
+                array.ty,
+                Operation::ArrayReverse { array: array.id },
+                array.trace,
+            );
+        }
+        let arg = args.first().ok_or_else(|| f.fail("missing callback"))?;
+        let probe = if name == "includes" {
+            Some(self.expr(f, arg)?)
+        } else {
+            None
+        };
+        let init = match name.as_str() {
+            "map" | "filter" => {
+                let ty = if name == "map" {
+                    self.scalar(&self.graph.checked(&f.file, c.span)?.clone())?
+                } else {
+                    array.ty
+                };
+                f.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new())
+            }
+            "find" | "findLast" => f.push(
+                self.optional(element),
+                Operation::OptionalNone,
+                Trace::new(),
+            ),
+            "some" | "includes" | "every" => self.literal(
+                f,
+                TypeDef::Bool,
+                Literal::Bool {
+                    value: name == "every",
+                },
+            ),
+            _ => return Err(f.fail(&format!("unsupported array method {name}"))),
+        };
+        Ok(self
+            .iterate(f, array, Some(init.clone()), |this, inner, item| {
+                let test = if let Some(probe) = &probe {
+                    this.binary(inner, item.clone(), "===", probe.clone())?
+                } else {
+                    this.callback_value(inner, arg, item.clone())?
+                };
+                if name == "map" {
+                    inner.push(
+                        int,
+                        Operation::ArrayPush {
+                            array: init.id,
+                            value: test.id,
+                        },
+                        test.trace.clone(),
+                    );
+                } else {
+                    let mut yes = this.branch_frame(inner, 0)?;
+                    let mut no = this.branch_frame(inner, 1)?;
+                    if name == "filter" {
+                        yes.push(
+                            int,
+                            Operation::ArrayPush {
+                                array: init.id,
+                                value: item.id,
+                            },
+                            item.trace,
+                        );
+                    } else {
+                        let arm = if name == "every" { &mut no } else { &mut yes };
+                        let matched = if name.starts_with("find") {
+                            this.cast_value(arm, item, init.ty)?
+                        } else {
+                            test.clone()
+                        };
+                        arm.block.exit = Exit::Branch {
+                            target: Branch {
+                                kind: BranchKind::Leave,
+                                depth: 1,
+                                arguments: vec![matched.id],
+                            },
+                        };
+                    }
+                    inner.effect(Operation::If {
+                        condition: test.id,
+                        yes: Box::new(yes.into_arm()),
+                        no: Box::new(no.into_arm()),
+                    });
+                }
+                Ok(test.trace)
+            })?
+            .unwrap())
+    }
+}

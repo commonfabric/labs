@@ -405,9 +405,26 @@ fn unsupported_syntax_cannot_publish_partial_handlers() {
         &request(&COUNTER.replace("s.count=0;", "if(s.seen){return;s.count=42;}")),
         "PLAN-61",
     );
+}
+
+#[test]
+fn mutable_locals_keep_their_control_dependencies() {
+    let (_, plan) = accepted(&request(
+        &COUNTER.replace("s.count=0;", "let x=0;x+=1;s.count=x;"),
+    ));
+    assert!(plan.functions.iter().any(|f| {
+        f.locals.len() == 1
+            && f.body
+                .instructions
+                .iter()
+                .any(|i| matches!(i.operation, Operation::LocalGet { .. }))
+    }));
     refused(
-        &request(&COUNTER.replace("s.count=0;", "let x=0;s.count=x;")),
-        "PLAN-61",
+        &request(&SECRET.replace(
+            "if(read(s)>0){s.visible=1;}",
+            "let x=0;if(read(s)>0){x=1;}s.visible=x;",
+        )),
+        "D18",
     );
 }
 
@@ -779,4 +796,33 @@ fn a_reference_and_its_collection_share_one_row_type() {
         commonfabric_core_ir::plan::RelationId(a.updated_lock.relations.active["entry#List.items"]);
     assert_eq!(p.relations.len(), 2);
     assert!(p.types.iter().any(|ty|matches!(ty,TypeDef::Reference{kind:RefKind::RowRef{row_type}} if *row_type==p.relations[&items].row_type)));
+}
+
+#[test]
+fn private_map_aggregation_only_affects_its_consumers() {
+    let source = r#"
+        import {pattern,type PatternState,type Confidential} from '@commonfabric/pattern-language';
+        type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+        interface Row {name:string; amount:Confidential<number,Team>}
+        export const App=pattern((s:PatternState<{rows:Row[];visible:number}>)=>{
+            const totals=new Map<string,number>();
+            for(const row of s.rows){totals.set(row.name,row.amount);}
+            return {total:s.visible};
+        });
+    "#;
+    let (_, plan) = accepted(&request(source));
+    assert!(
+        !plan
+            .views
+            .values()
+            .next()
+            .unwrap()
+            .inputs
+            .iter()
+            .any(|v| matches!(v, commonfabric_core_ir::plan::ViewInput::Relation { .. }))
+    );
+    refused(
+        &request(&source.replace("total:s.visible", "total:totals.get('subtotal') ?? 0")),
+        "D18",
+    );
 }

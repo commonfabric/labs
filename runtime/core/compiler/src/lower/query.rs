@@ -285,6 +285,7 @@ impl<'a> Lower<'a, '_> {
             fields: [(field, field_type(value.ty))].into(),
         });
         self.sinks.push(Sink {
+            destination: Trace::new(),
             site: frame.site(),
             name: format!("output {name}"),
             at: self.graph.error(&file, call.span, "D18", "query output"),

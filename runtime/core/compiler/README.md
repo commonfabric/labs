@@ -13,41 +13,40 @@ Run `cargo test --offline -p commonfabric-core-compiler --test survey` from
 `base/pattern-language/survey`. Topics has two entry points. Each run checks
 both files and lowers the selected entry's reachable modules.
 
-All six workloads parse and resolve. The following table lists the first
-blocking diagnostic for each entry with a fresh lock. Both compiler hosts must
-return the same encoded result at typing and compilation. A rejection produces
-no executable, plan hash, updated lock, or flow report.
+Lunch Poll (`main.tsx`), Topics (`main.ts`), and Topics UI (`ui.tsx`) produce
+verified executables. The tests compare the canonical bytes, plan hash, lock,
+and D18 flow report from both compiler hosts. They decode the executable and its
+debug frame, run `verify_plan`, and replay the generated Rust lock in check
+mode. The checked-in Lunch Poll and Topics fixtures have different derived site
+declarations. Check mode rejects them with PLAN-11. Migrating those declarations
+requires explicit decisions about identity and retirement.
 
-| Workload    | Source            | Stage    | First blocker                                                                         |
-| ----------- | ----------------- | -------- | ------------------------------------------------------------------------------------- |
-| Lunch Poll  | `main.tsx:92:35`  | Lowering | PLAN-61 for the nested read `profile.principal` after the optional guard              |
-| Topics      | `main.ts:104:3`   | Lowering | PLAN-61 for the switch on `signature.kind` in `authorOf`                              |
-| Topics UI   | `ui.tsx:124:5`    | Lowering | PLAN-61 for the mutable local `number` in the filing loop                             |
-| Home        | `main.tsx:261:77` | Typing   | The two return records lack a shared literal discriminant under LANG-100 and LANG-103 |
-| FabriChat   | `main.tsx:65:5`   | Typing   | LANG-101 excludes the union operand in the intersection defining `Message`            |
-| Mixed List  | `main.tsx:196:36` | Typing   | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100                 |
-| Mixed Board | `main.tsx:399:32` | Typing   | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100                 |
+Run `compiler/tests/execution/run.sh` from `runtime/core` to execute the plans
+in the native evaluator. The tests supply an authenticated in-memory snapshot,
+apply admitted changes, and read back projections. Lunch Poll exercises profile
+integrity, host authorization, public write ceilings, vote authorship, tallies,
+and vote removal. Topics exercises tagged actions, comment counts, and text
+search. Topics UI files a batch, selects a topic, posts a reply, and filters the
+displayed topics.
 
-The tests also supply the four checked-in locks in check mode. Lunch Poll and
-Topics report PLAN-11 before function emission. The compiler's view, template,
-and derived site declarations still differ from the fixtures. Home and FabriChat
-stop during typing. A separate regression in `tests/lowering.rs` updates a
-subset of the Lunch Poll declarations and replays the resulting lock in check
-mode. That test checks preservation of matching IDs and retirement of removed
-declarations.
+The Topics `setSearch` handler changes a private query and a public mode
+atomically. The prior query label affects admission of the mode write, so the
+native test checks that the executor refuses this batch. It checks the search
+projection separately with a saved query and mode. The UI entry changes these
+inputs in separate handlers.
 
-## Remaining work
+## Entries blocked during type checking
 
-Resolve the four language mismatches against the survey sources or the language
-specification before accepting those types. Each entry can expose further
-diagnostics once its first blocker is resolved.
+Both compiler hosts return the same diagnostic for each entry. Rejections
+produce no executable, plan hash, updated lock, or flow report.
 
-The lowering tests exercise individual verified plans, including sorted and
-sliced collection projections, filtered counts, boolean reductions, scoped
-state, writer policies, conditional JSX children, and event bindings. The native
-test in `tests/execution` executes a guarded render and a write with policy
-admission. Full survey execution still needs nested reference reads and joins,
-mutable loops and tagged dispatch, grouped queries, child plans and slots, keyed
-lists, and the remaining policy operations including attestation and redaction.
-Conditional template arms currently accept projected fields and literals so an
-inactive arm cannot run a fallible computation.
+| Workload    | Source            | Stage  | First blocker                                                                         |
+| ----------- | ----------------- | ------ | ------------------------------------------------------------------------------------- |
+| Home        | `main.tsx:261:77` | Typing | The two return records lack a shared literal discriminant under LANG-100 and LANG-103 |
+| FabriChat   | `main.tsx:65:5`   | Typing | LANG-101 excludes the union operand in the intersection defining `Message`            |
+| Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100                 |
+| Mixed Board | `main.tsx:399:32` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100                 |
+
+Home and FabriChat also stop during typing when supplied with their fixture
+locks. Resolve these type mismatches against the language specification before
+evaluating lowering coverage for these entries.
