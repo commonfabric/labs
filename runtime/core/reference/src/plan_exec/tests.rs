@@ -1512,6 +1512,79 @@ fn uncertified_batch_admission_preserves_a_certified_field_for_later_reads() {
     assert_eq!(views[0], views[1]);
 }
 
+#[test]
+fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
+    let mut fixture = Fixture::new();
+    fixture.reader = fixture.viewer.clone();
+    fixture
+        .world
+        .field_labels
+        .insert((RELATION, FIELD), fixture.secret.clone());
+    fixture
+        .world
+        .destinations
+        .get_mut(&Destination::Field(RELATION, FIELD))
+        .unwrap()
+        .ceiling = fixture.secret.clone();
+    let certified = fixture
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            integrity: vec![IntegrityAtom::PolicyCertified {
+                policy_id: "field".into(),
+                enforcer: None,
+            }],
+        })
+        .unwrap();
+
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER, INT]);
+    body.add(
+        Operation::Enqueue {
+            effect: EffectId(0),
+            request: v(1),
+        },
+        None,
+    );
+    body.add(
+        Operation::RowSet {
+            row: v(0),
+            field: FIELD,
+            value: v(1),
+        },
+        None,
+    );
+    let write = handler(&mut plan, body.finish(ret(1)), &[]);
+    let inputs = vec![fixture.link(), fixture.public(Value::Int(17))];
+
+    let mut views = Vec::new();
+    for (previous, admitted) in [(fixture.secret.clone(), true), (certified, false)] {
+        let mut world = fixture.world.clone();
+        world
+            .rows
+            .get_mut(&fixture.row)
+            .unwrap()
+            .fields
+            .get_mut(&FIELD)
+            .unwrap()
+            .label = previous;
+        let run = fixture.run_in(&plan, write, inputs.clone(), 128, &world, false);
+        if admitted {
+            assert_eq!(*run.result.as_ref().unwrap().value, Value::Int(17));
+            assert_eq!(run.changes.len(), 2);
+        } else {
+            let fault = run.result.as_ref().unwrap_err();
+            assert!(matches!(fault.fault, RunFault::WriteRefused(_)));
+            assert!(run.changes.is_empty());
+        }
+        views.push(fixture.view(&run));
+    }
+    assert_eq!(views[0], views[1]);
+    assert_eq!(views[0].outcome, Visible::Refused);
+    assert!(views[0].changes.is_empty());
+    assert_eq!(views[0].fuel, Visible::Refused);
+}
+
 /// Creates a witness and the clearance that requires it.
 fn policy_certificate(fixture: &mut Fixture, policy: &str) -> (TimedLabel, Clearance) {
     let label = fixture
@@ -1622,10 +1695,40 @@ fn copy_charges_a_portable_allocation_for_each_array_slot() {
 }
 
 #[test]
-fn a_one_field_record_accounts_for_the_native_btree_leaf() {
-    let fixture = Fixture::new();
+fn copying_a_one_field_record_requires_the_portable_btree_charge() {
+    use commonfabric_core_oplib::collections::MAX_VALUE_BYTES;
+
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let bytes = add_type(&mut plan, TypeDef::Bytes);
+    let mut body = Body::new(&[ROW, bytes]);
+    body.add(Operation::Copy { value: v(1) }, Some(bytes));
+    body.add(Operation::Copy { value: v(0) }, Some(ROW));
+    let write = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+
     let one_field = Value::Record(BTreeMap::from([(FIELD.0, fixture.public(Value::Int(1)))]));
-    assert!(one_field.allocation_bytes() >= 672);
+    assert_eq!(one_field.allocation_bytes(), 1_048);
+    let one_field = fixture.public(one_field);
+    let bytes_overhead = Value::Bytes(Bytes(Vec::new())).allocation_bytes();
+    for (remaining, expected) in [(672, Err(RunFault::ResourceLimit)), (1_048, Ok(()))] {
+        // The first copy leaves exactly this budget for the record copy.
+        let padding = fixture.public(Value::Bytes(Bytes(vec![
+            0;
+            MAX_VALUE_BYTES
+                - remaining
+                - bytes_overhead
+        ])));
+        let run = fixture.run(
+            &plan,
+            write,
+            vec![one_field.clone(), padding],
+            2 * MAX_VALUE_BYTES as u64,
+        );
+        assert_eq!(
+            run.result.map(|_| ()).map_err(|error| error.fault),
+            expected
+        );
+    }
 }
 
 #[test]

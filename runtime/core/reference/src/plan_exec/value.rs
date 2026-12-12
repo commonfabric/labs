@@ -10,6 +10,8 @@ use std::{
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
 
+use super::QueryCursor;
+
 /// A row's stable identity and its owning relation.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RowKey {
@@ -38,6 +40,7 @@ pub enum Reference {
 pub struct Datum {
     pub value: Rc<Value>,
     pub label: TimedLabel,
+    pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
     nested_aliases: bool,
     pub(super) alias: Option<Weak<RefCell<Datum>>>,
@@ -86,10 +89,17 @@ impl Datum {
         Self {
             value: Rc::new(value),
             label,
+            query_cursor: None,
             height,
             nested_aliases,
             alias: None,
         }
+    }
+
+    /// Returns the saved order position of a row returned by a window query.
+    /// The host labels an opaque cursor token with this datum's label.
+    pub fn query_cursor(&self) -> Option<&QueryCursor> {
+        self.query_cursor.as_deref()
     }
 
     pub(super) fn replace_data(&mut self, other: &Self) {
@@ -158,7 +168,7 @@ impl Value {
 /// Bounds a cloned B-tree with 11 slots per node and at least five occupied
 /// slots per non-root node. The root can retain a node even when empty. The
 /// per-node charge includes the child pointers, metadata, and alignment.
-fn btree_allocation_bytes(entries: usize) -> usize {
+pub(super) fn btree_allocation_bytes(entries: usize) -> usize {
     (1 + entries.saturating_sub(1) / 5).saturating_mul(BTREE_NODE_ACCOUNTED_BYTES)
 }
 

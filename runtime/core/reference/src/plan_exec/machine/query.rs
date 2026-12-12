@@ -11,7 +11,9 @@ use commonfabric_core_ir::{
 };
 
 use super::{Datum, MAX_ELEMENTS, Machine, RunFault, Slot, Step, Value};
-use crate::plan_exec::{QueryCursor, QueryOrder, Row, RowKey, numeric};
+use crate::plan_exec::{
+    QueryCursor, QueryOrder, Row, RowKey, numeric, value::btree_allocation_bytes,
+};
 
 /// A query element keeps its identity separate from its record and field labels.
 #[derive(Clone)]
@@ -107,6 +109,9 @@ impl<'p> Machine<'p, '_, '_> {
         self.use_read_label(&label)?;
         for row in &mut rows {
             row.record.label = self.labels.join_ids(&label, &row.record.label)?;
+            if let Operator::Window { spec, .. } = &query.nodes[end].operator {
+                row.record.query_cursor = Some(self.capture_window_cursor(row, spec)?);
+            }
         }
         let value = match cardinality {
             Cardinality::Many => {
@@ -120,6 +125,41 @@ impl<'p> Machine<'p, '_, '_> {
             },
         };
         Ok(Datum::new(value, label))
+    }
+
+    fn capture_window_cursor(&mut self, row: &QueryRow, spec: &Window) -> Step<Rc<QueryCursor>> {
+        let QueryOrder::Tuple { keys, .. } = &*row.order else {
+            return Err(RunFault::InvalidPlan.into());
+        };
+        // The total order ends with the input's position and the row identifier.
+        let [keys @ .., input_order, _] = keys.as_slice() else {
+            return Err(RunFault::InvalidPlan.into());
+        };
+        let fields =
+            spec.order
+                .iter()
+                .zip(keys)
+                .filter_map(|(key, part)| match (&key.column, &**part) {
+                    (OrderColumn::Field { field }, QueryOrder::Field { value, .. }) => {
+                        Some((*field, value))
+                    }
+                    _ => None,
+                });
+        const CURSOR_ACCOUNTED_BYTES: usize = 128;
+        const _: () = assert!(
+            CURSOR_ACCOUNTED_BYTES
+                >= core::mem::size_of::<QueryCursor>() + 2 * core::mem::size_of::<usize>()
+        );
+        let field_count = fields.clone().count();
+        self.charge(field_count as u64)?;
+        self.allocate(CURSOR_ACCOUNTED_BYTES.saturating_add(btree_allocation_bytes(field_count)))?;
+        Ok(Rc::new(QueryCursor {
+            fields: fields
+                .map(|(field, value)| (field, value.clone()))
+                .collect(),
+            input_order: Rc::clone(input_order),
+            id: row.id,
+        }))
     }
 
     fn query_node(

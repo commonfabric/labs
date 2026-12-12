@@ -402,7 +402,9 @@ impl<'p> Machine<'p, '_, '_> {
             _ => return Err(RunFault::InvalidValue.into()),
         };
         self.allocate_value(&data)?;
-        Ok(Datum::new(data, value.label))
+        let mut snapshot = Datum::new(data, value.label);
+        snapshot.query_cursor = value.query_cursor;
+        Ok(snapshot)
     }
 
     fn control_bool(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<bool> {

@@ -7,7 +7,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::TimedLabel;
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
-use crate::plan_exec::{Change, Destination, Read, Reference, Row, RowKey};
+use crate::plan_exec::{Change, Destination, Read, Reference, Row, RowKey, World};
 
 impl Machine<'_, '_, '_> {
     pub(super) fn reference(value: &Datum) -> Step<&Reference> {
@@ -239,13 +239,22 @@ impl Machine<'_, '_, '_> {
     pub(super) fn commit(&mut self) -> Step<()> {
         self.operands = None;
         let mut changes = std::mem::take(&mut self.changes);
-        // Every staged source can decide whether any part of the batch publishes.
+        let world = self.environment.world;
+        // Staged sources and prior field evidence can decide whether the batch publishes.
         for entry in &changes {
             self.operand(&entry.label)?;
-            if let Change::Create(_, row) = &entry.change {
-                for value in row.fields.values() {
-                    self.operand(&value.label)?;
+            match &entry.change {
+                Change::Create(_, row) => {
+                    for value in row.fields.values() {
+                        self.operand(&value.label)?;
+                    }
                 }
+                Change::Set(key, field, _) => {
+                    if let Some(previous) = previous_field_label(world, key, *field) {
+                        self.operand(previous)?;
+                    }
+                }
+                _ => {}
             }
         }
         self.branch_on()?;
@@ -257,7 +266,6 @@ impl Machine<'_, '_, '_> {
             if let Change::Set(key, field, _) = &entry.change {
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
-                let world = self.environment.world;
                 let declared = world
                     .field_labels
                     .get(&(key.relation, *field))
@@ -265,7 +273,7 @@ impl Machine<'_, '_, '_> {
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = self.labels.join_ids(declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)?
-                    || !self.preserves_field_integrity(key, *field, declared, &entry.label)?
+                    || !self.preserves_field_integrity(key, *field, &entry.label)?
                 {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
@@ -306,16 +314,11 @@ impl Machine<'_, '_, '_> {
         &self,
         key: &RowKey,
         field: FieldId,
-        declared: &TimedLabel,
         replacement: &TimedLabel,
     ) -> Step<bool> {
-        let Some(row) = self.environment.world.rows.get(key) else {
+        let Some(previous) = previous_field_label(self.environment.world, key, field) else {
             return Ok(true);
         };
-        let previous = row
-            .fields
-            .get(&field)
-            .map_or(declared, |value| &value.label);
         let previous = self.labels.resolve(previous)?.integrity();
         let replacement = self.labels.resolve(replacement)?.integrity();
         Ok(previous
@@ -474,4 +477,17 @@ impl Machine<'_, '_, '_> {
             self.operation_label()?,
         ))
     }
+}
+
+/// Returns the label of a field in the snapshot before any staged changes.
+fn previous_field_label<'a>(
+    world: &'a World,
+    key: &RowKey,
+    field: FieldId,
+) -> Option<&'a TimedLabel> {
+    let row = world.rows.get(key)?;
+    row.fields
+        .get(&field)
+        .map(|value| &value.label)
+        .or_else(|| world.field_labels.get(&(key.relation, field)))
 }

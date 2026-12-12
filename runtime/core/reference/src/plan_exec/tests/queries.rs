@@ -710,7 +710,7 @@ fn a_window_preserves_equal_key_input_order_when_its_high_id_anchor_is_deleted()
         fixture.world = before.clone();
         let mut plan = plan.clone();
         let query = plan.queries.get_mut(&QueryId(9)).unwrap();
-        let input_order = if input_is_sorted_window {
+        if input_is_sorted_window {
             // The upstream window produces [b, a] even though the scan is [a, b].
             fixture.world.row_order.get_mut(a).unwrap().0 = 9;
             fixture.world.row_order.get_mut(b).unwrap().0 = 10;
@@ -731,41 +731,20 @@ fn a_window_preserves_equal_key_input_order_when_its_high_id_anchor_is_deleted()
                 unreachable!()
             };
             *from = edge(8, ROW);
-            QueryOrder::Tuple {
-                keys: vec![
-                    QueryOrder::Field {
-                        value: fixture.public(Value::Int(2)),
-                        direction: Direction::Descending,
-                    }
-                    .into(),
-                    QueryOrder::Scan {
-                        occurrence: Some(10),
-                        id: b.id,
-                    }
-                    .into(),
-                    QueryOrder::Identity(b.id).into(),
-                ],
-                direction: Direction::Ascending,
-            }
-        } else {
-            QueryOrder::Scan {
-                occurrence: Some(9),
-                id: b.id,
-            }
+        }
+        let first = read(&mut fixture, &plan, handlers[9]);
+        assert_eq!(integers(&first, AMOUNT), [2, 1]);
+        let Value::Array(rows) = &*first.result.as_ref().unwrap().value else {
+            panic!("expected a window result")
         };
-        assert_eq!(
-            integers(&read(&mut fixture, &plan, handlers[9]), AMOUNT),
-            [2, 1]
-        );
+        let captured = rows[0].query_cursor().expect("a cursor for the first row");
+        assert_eq!(captured.id, b.id);
+        assert_eq!(rows[0].label, fixture.public);
 
-        fixture.world.cursors.insert(
-            cursor.clone(),
-            QueryCursor {
-                fields: BTreeMap::from([(FIELD, fixture.public(Value::Int(2)))]),
-                input_order: input_order.into(),
-                id: b.id,
-            },
-        );
+        fixture
+            .world
+            .cursors
+            .insert(cursor.clone(), captured.clone());
         let Operator::Window { spec, .. } =
             &mut plan.queries.get_mut(&QueryId(9)).unwrap().nodes[9].operator
         else {
