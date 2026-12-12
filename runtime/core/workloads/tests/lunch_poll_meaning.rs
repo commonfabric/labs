@@ -7,6 +7,7 @@ mod plan;
 #[path = "../lunch_poll/tests/reference.rs"]
 mod reference;
 
+use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_workloads::lunch_poll::{meaning::*, *};
 
 use reference::ReferenceSubject;
@@ -18,8 +19,16 @@ impl LunchPollSubject for EmptyStubSubject {
         Ok(())
     }
 
-    fn submit_batch(&mut self, _: &[Request]) -> Result<Commit, SubjectError> {
-        Err(SubjectError::NotImplemented)
+    fn submit_batch(&mut self, requests: &[Request]) -> Result<Commit, SubjectError> {
+        let mut commit = Commit::default();
+        if let [_] = requests {
+            commit.receipts.push(Receipt {
+                outcome: Outcome::Accepted,
+                visible_fuel: None,
+                reported_timing: None,
+            });
+        }
+        Ok(commit)
     }
 
     fn subscribe_tally(&mut self, _: Viewer) -> Result<(), SubjectError> {
@@ -27,6 +36,10 @@ impl LunchPollSubject for EmptyStubSubject {
     }
 
     fn subscribe_own_mark(&mut self, _: Viewer) -> Result<(), SubjectError> {
+        Ok(())
+    }
+
+    fn unsubscribe(&mut self, _: Viewer) -> Result<(), SubjectError> {
         Ok(())
     }
 
@@ -41,12 +54,23 @@ impl LunchPollSubject for EmptyStubSubject {
     fn durable_votes(&mut self) -> Result<Vec<StoredVote>, SubjectError> {
         Ok(vec![])
     }
+
+    fn durable_label_classes(&mut self) -> Result<Vec<FactoredLabel>, SubjectError> {
+        Ok(vec![])
+    }
+
+    fn tally_eval_count(&mut self) -> Result<u64, SubjectError> {
+        Ok(0)
+    }
 }
 
 #[derive(Clone, Copy)]
 enum Mutation {
     WrongCount,
     OtherTiedWinner,
+    SkipProbe,
+    SplitReconnect,
+    PrivateReconnectMark,
 }
 
 struct MutantSubject {
@@ -60,6 +84,19 @@ impl LunchPollSubject for MutantSubject {
     }
 
     fn submit_batch(&mut self, requests: &[Request]) -> Result<Commit, SubjectError> {
+        if let [request] = requests
+            && matches!(self.mutation, Mutation::SkipProbe)
+            && matches!(request.action, Action::PairedCast(..))
+        {
+            return Ok(Commit {
+                receipts: vec![Receipt {
+                    outcome: Outcome::Refused(Refusal::Withheld),
+                    visible_fuel: None,
+                    reported_timing: None,
+                }],
+                ..Default::default()
+            });
+        }
         self.inner.submit_batch(requests)
     }
 
@@ -69,6 +106,10 @@ impl LunchPollSubject for MutantSubject {
 
     fn subscribe_own_mark(&mut self, viewer: Viewer) -> Result<(), SubjectError> {
         self.inner.subscribe_own_mark(viewer)
+    }
+
+    fn unsubscribe(&mut self, viewer: Viewer) -> Result<(), SubjectError> {
+        self.inner.unsubscribe(viewer)
     }
 
     fn reopen_from_disk(&mut self) -> Result<(), SubjectError> {
@@ -94,6 +135,26 @@ impl LunchPollSubject for MutantSubject {
         }
 
         let mut observed = self.inner.read_observations(viewer)?;
+        if !observed.deliveries.is_empty()
+            && matches!(
+                self.mutation,
+                Mutation::SplitReconnect | Mutation::PrivateReconnectMark
+            )
+        {
+            let mut intermediate = observed.view.clone();
+            intermediate.own_marks.clear();
+            if matches!(self.mutation, Mutation::PrivateReconnectMark)
+                && viewer == Viewer(2)
+                && let Some(other) = self
+                    .inner
+                    .durable_votes()?
+                    .into_iter()
+                    .find(|vote| vote.voter == Viewer(1))
+            {
+                intermediate.own_marks.push(other.mark);
+            }
+            observed.deliveries.insert(0, intermediate);
+        }
         mutate(&mut observed.view, self.mutation);
         for delivery in &mut observed.deliveries {
             mutate(delivery, self.mutation);
@@ -103,6 +164,14 @@ impl LunchPollSubject for MutantSubject {
 
     fn durable_votes(&mut self) -> Result<Vec<StoredVote>, SubjectError> {
         self.inner.durable_votes()
+    }
+
+    fn durable_label_classes(&mut self) -> Result<Vec<FactoredLabel>, SubjectError> {
+        self.inner.durable_label_classes()
+    }
+
+    fn tally_eval_count(&mut self) -> Result<u64, SubjectError> {
+        self.inner.tally_eval_count()
     }
 }
 
@@ -137,66 +206,18 @@ fn paired_worlds_keep_all_four_caller_traces_identical() {
 }
 
 #[test]
-fn each_paired_handler_takes_distinct_paths_when_the_field_is_readable() {
-    let run = |probe, hidden_field| {
-        let mut subject = reference();
-        let viewer = Viewer(1);
-        let option = OptionId(1);
-        subject
-            .seed_profiles(Seed {
-                profiles: &[ProfileSeed {
-                    viewer,
-                    joined: true,
-                    restricted_grant: true,
-                    hidden_field,
-                }],
-                options: &[OptionSeed {
-                    id: option,
-                    title: "Soup",
-                    restricted: true,
-                }],
-                host: viewer,
-            })
-            .unwrap();
-        let output = subject
-            .cast_vote(Request::new(
-                viewer,
-                10,
-                Action::PairedCast(probe, option, Color::Green),
-            ))
-            .unwrap();
-        let marks = subject
-            .durable_votes()
-            .unwrap()
-            .into_iter()
-            .map(|vote| vote.mark.value.1.color)
-            .collect::<Vec<_>>();
-        (output.receipts.into_iter().next().unwrap(), marks)
-    };
-
-    let (early, votes) = run(Probe::EarlyReturn, 0);
-    assert_eq!(early.outcome, Outcome::Accepted);
-    assert!(votes.is_empty());
-    assert_eq!(run(Probe::EarlyReturn, 1).1, vec![Color::Green]);
-
-    assert_eq!(run(Probe::OneArmAssignment, 0).1, vec![Color::Red]);
-    assert_eq!(run(Probe::OneArmAssignment, 1).1, vec![Color::Green]);
-
-    let (assertion, votes) = run(Probe::Assertion, 0);
-    assert!(matches!(
-        assertion.outcome,
-        Outcome::Refused(Refusal::Fault(_))
-    ));
-    assert!(votes.is_empty());
-    assert_eq!(run(Probe::Assertion, 1).1, vec![Color::Green]);
-
-    let (expensive, expensive_votes) = run(Probe::Fuel, 0);
-    let (cheap, cheap_votes) = run(Probe::Fuel, 1);
-    assert_eq!(expensive.outcome, Outcome::Accepted);
-    assert_eq!(cheap.outcome, Outcome::Accepted);
-    assert_eq!(expensive_votes, vec![Color::Green]);
-    assert_eq!(expensive_votes, cheap_votes);
-    assert!(expensive.visible_fuel.unwrap() > cheap.visible_fuel.unwrap());
+fn readable_controls_reject_a_backend_that_skips_each_probe() {
+    for probe in PROBES {
+        let skip = || MutantSubject {
+            inner: reference(),
+            mutation: Mutation::SkipProbe,
+        };
+        let failure = paired_worlds(&mut skip(), &mut skip(), probe).unwrap_err();
+        assert_eq!(
+            failure.reason, "the readable control must execute the probe's selected branch",
+            "{probe:?}: {failure:?}"
+        );
+    }
 }
 
 #[test]
@@ -252,7 +273,7 @@ fn every_check_rejects_an_empty_subject_for_its_stated_reason() {
         verify(
             paired_worlds(&mut EmptyStubSubject, &mut EmptyStubSubject, probe),
             PAIRED_WORLDS,
-            "NotImplemented",
+            "expected [Refused(Withheld)], got [Accepted]",
         );
     }
     verify(
@@ -263,27 +284,27 @@ fn every_check_rejects_an_empty_subject_for_its_stated_reason() {
     verify(
         batch_equivalence(&mut EmptyStubSubject, &mut EmptyStubSubject),
         BATCH,
-        "NotImplemented",
+        "expected 100, got 0",
     );
     verify(
         restart_and_retry(&mut EmptyStubSubject),
         RESTART,
-        "NotImplemented",
+        "expected 1, got 0",
     );
     verify(
         authorization(&mut EmptyStubSubject),
         AUTHORIZATION,
-        "NotImplemented",
+        "expected Refused(JoinBeforeVoting), got Accepted",
     );
     verify(
         acting_principal(&mut EmptyStubSubject),
         ACTING_PRINCIPAL,
-        "NotImplemented",
+        "expected Refused(JoinBeforeVoting), got Accepted",
     );
     verify(
         convergence(&mut EmptyStubSubject),
         CONVERGENCE,
-        "NotImplemented",
+        "expected false, got true",
     );
 }
 
@@ -307,4 +328,26 @@ fn recomputation_rejects_the_other_winner_at_the_first_tie() {
     let failure = recomputation(&mut mutant, &mut reference()).unwrap_err();
     assert_eq!(failure.reason, RANK, "{failure:?}");
     assert!(failure.detail.contains("step 3:"), "{failure:?}");
+}
+
+#[test]
+fn recomputation_accepts_split_frames_at_the_same_completed_projection() {
+    let mut subject = MutantSubject {
+        inner: reference(),
+        mutation: Mutation::SplitReconnect,
+    };
+    assert_eq!(recomputation(&mut subject, &mut reference()), Ok(()));
+}
+
+#[test]
+fn recomputation_rejects_a_private_mark_in_an_intermediate_frame() {
+    let mut subject = MutantSubject {
+        inner: reference(),
+        mutation: Mutation::PrivateReconnectMark,
+    };
+    let failure = recomputation(&mut subject, &mut reference()).unwrap_err();
+    assert_eq!(
+        failure.reason, "every frame exposes only the viewer's readable own marks",
+        "{failure:?}"
+    );
 }

@@ -24,6 +24,7 @@ pub const RED: FieldId = FieldId(10);
 pub const GREEN: FieldId = FieldId(11);
 pub const YELLOW: FieldId = FieldId(12);
 pub const AVAILABLE: FieldId = FieldId(13);
+pub const NAMED_PRINCIPAL: FieldId = FieldId(15);
 
 pub const TALLY: HandlerId = HandlerId(0);
 pub const OWN: HandlerId = HandlerId(1);
@@ -170,7 +171,7 @@ struct Types {
 struct Constants {
     zero: ConstantId,
     colors: [ConstantId; 3],
-    max_options: ConstantId,
+    tally_window: ConstantId,
     join: ConstantId,
     unavailable: ConstantId,
     assertion: ConstantId,
@@ -462,7 +463,7 @@ impl FixturePlan {
                             direction: Direction::Ascending,
                             offset: None,
                             count: QueryArgument::Constant {
-                                id: self.constants.max_options,
+                                id: self.constants.tally_window,
                             },
                         },
                     },
@@ -708,6 +709,7 @@ impl FixturePlan {
                     (DAY, int),
                     (JOINED, boolean),
                     (AVAILABLE, boolean),
+                    (NAMED_PRINCIPAL, int),
                 ] {
                     fields.push((field, continuation.read(ty, 0, field)));
                 }
@@ -772,7 +774,7 @@ fn node(row_type: TypeId, operator: Operator) -> QueryNode {
     QueryNode { row_type, operator }
 }
 
-pub fn executable() -> ExecutablePlan {
+pub fn executable(tally_window: u32) -> ExecutablePlan {
     let mut builder = PlanBuilder::new(LineageId([31; 32]));
     let int = builder.ty(TypeDef::Int);
     let boolean = builder.ty(TypeDef::Bool);
@@ -805,9 +807,11 @@ pub fn executable() -> ExecutablePlan {
         contribution: builder.ty(row([(OPTION, int), (COLOR, int)])),
         option: builder.ty(row([(OPTION, int), (TITLE, text)])),
         control: builder.ty(row([(HOST, int), (DAY, int)])),
-        cast: builder.ty(row(vote_fields
-            .into_iter()
-            .chain([(JOINED, boolean), (AVAILABLE, boolean)]))),
+        cast: builder.ty(row(vote_fields.into_iter().chain([
+            (JOINED, boolean),
+            (AVAILABLE, boolean),
+            (NAMED_PRINCIPAL, int),
+        ]))),
         counts: builder.ty(row([
             (OPTION, int),
             (GREEN, int),
@@ -820,7 +824,7 @@ pub fn executable() -> ExecutablePlan {
     let constants = Constants {
         zero: builder.constant(Scalar::Int(0)),
         colors: [1, 2, 3].map(|color| builder.constant(Scalar::Int(color))),
-        max_options: builder.constant(Scalar::Int(256)),
+        tally_window: builder.constant(Scalar::Int(tally_window.into())),
         join: builder.constant(Scalar::String(
             "Join the poll before voting.".encode_utf16().collect(),
         )),

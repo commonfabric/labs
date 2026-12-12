@@ -1,6 +1,11 @@
 //! M3.1 meaning checks used by native, executor, and transport subjects.
 
-use std::{collections::BTreeMap, fmt::Debug};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Debug,
+};
+
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, join_labels, make_principal};
 
 use super::*;
 
@@ -11,8 +16,30 @@ const GUEST: Viewer = Viewer(4);
 const SOUP: OptionId = OptionId(1);
 const TACOS: OptionId = OptionId(2);
 const NOODLES: OptionId = OptionId(3);
+const SALAD: OptionId = OptionId(4);
+const RICE: OptionId = OptionId(5);
 const MISSING: OptionId = OptionId(99);
 const SEED: u64 = 0x4c55_4e43_4850_4f4c;
+const DEFAULT_WINDOW: u32 = 256;
+const SMALL_WINDOW: u32 = 2;
+const EXTRA_VOTERS: std::ops::Range<u8> = 10..110;
+const PUBLIC_OPTIONS: [OptionSeed; 2] = [
+    OptionSeed {
+        id: SOUP,
+        title: "Soup",
+        restricted: false,
+    },
+    OptionSeed {
+        id: TACOS,
+        title: "Tacos",
+        restricted: false,
+    },
+];
+const RESTRICTED_OPTION: OptionSeed = OptionSeed {
+    id: NOODLES,
+    title: "Noodles",
+    restricted: true,
+};
 
 /// The invariant that a subject failed to demonstrate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,35 +79,42 @@ fn fixture(
     grant: bool,
     reason: &'static str,
 ) -> Check {
+    let mut options = PUBLIC_OPTIONS.to_vec();
+    options.extend(restricted.then_some(RESTRICTED_OPTION));
+    seed(
+        subject,
+        hidden,
+        grant,
+        &options,
+        DEFAULT_WINDOW,
+        &[],
+        reason,
+    )
+}
+
+fn seed(
+    subject: &mut dyn LunchPollSubject,
+    hidden: i64,
+    grant: bool,
+    options: &[OptionSeed],
+    tally_window: u32,
+    extra_viewers: &[ProfileSeed],
+    reason: &'static str,
+) -> Check {
     let profiles = [ALEX, BLAIR, CASEY, GUEST].map(|viewer| ProfileSeed {
         viewer,
         joined: viewer != GUEST,
         restricted_grant: viewer == CASEY && grant,
         hidden_field: if viewer == ALEX { hidden } else { 0 },
     });
-    let options = [
-        OptionSeed {
-            id: SOUP,
-            title: "Soup",
-            restricted: false,
-        },
-        OptionSeed {
-            id: TACOS,
-            title: "Tacos",
-            restricted: false,
-        },
-        OptionSeed {
-            id: NOODLES,
-            title: "Noodles",
-            restricted: true,
-        },
-    ];
+    let profiles = [profiles.as_slice(), extra_viewers].concat();
     observe(
         reason,
         subject.seed_profiles(Seed {
             profiles: &profiles,
-            options: &options[..if restricted { 3 } else { 2 }],
+            options,
             host: ALEX,
+            tally_window,
         }),
     )
 }
@@ -111,7 +145,7 @@ fn cast(viewer: Viewer, at: i64, option: OptionId, color: Color) -> Request {
 }
 
 /// The suite's required observations, also used to check the empty subject.
-pub const PAIRED_WORLDS: &str = "the vote handler must produce a caller observation in both worlds";
+pub const PAIRED_WORLDS: &str = "both worlds must return the uniform withheld result";
 /// The tally, order, labels and private marks must match after each event.
 pub const RECOMPUTATION: &str = "the generated sequence must produce a tally to recompute";
 /// One durable turn must contain all 100 ordered outcomes.
@@ -119,10 +153,9 @@ pub const BATCH: &str = "one durable batch must return 100 ordered vote outcomes
 /// The first mark must survive so its identity can be checked after reopen.
 pub const RESTART: &str = "the first vote must be durable before reopening";
 /// The same authorization decision must reach the handler and the controls.
-pub const AUTHORIZATION: &str = "the poll must expose handler and view authorization";
+pub const AUTHORIZATION: &str = "the handler must refuse a guest vote";
 /// An authenticated cast must preserve the session principal.
-pub const ACTING_PRINCIPAL: &str =
-    "the poll must expose the authenticated principal's vote outcome";
+pub const ACTING_PRINCIPAL: &str = "the handler must refuse a guest naming a joined principal";
 /// All attached subscribers must receive the shared update.
 pub const CONVERGENCE: &str = "three attached viewers must receive a vote without refresh";
 /// The rank, including the tied winner, must match the recomputation.
@@ -134,40 +167,127 @@ pub fn paired_worlds(
     right: &mut dyn LunchPollSubject,
     probe: Probe,
 ) -> Check {
-    fn trace(
-        subject: &mut dyn LunchPollSubject,
-        hidden: i64,
-        probe: Probe,
-    ) -> Check<(Observations, Receipt, Observations, Receipt, Observations)> {
-        fixture(subject, hidden, false, false, PAIRED_WORLDS)?;
+    #[derive(Debug, PartialEq)]
+    struct Trace {
+        before: Observations,
+        trial: Commit,
+        after_trial: Observations,
+        later: Commit,
+        after_later: Observations,
+    }
+
+    fn trace(subject: &mut dyn LunchPollSubject, hidden: i64, probe: Probe) -> Check<Trace> {
+        fixture(subject, hidden, true, false, PAIRED_WORLDS)?;
         subscribe(subject, ALEX, PAIRED_WORLDS)?;
         let before = observe(PAIRED_WORLDS, subject.read_observations(ALEX))?;
-        let event = Request::new(ALEX, 10, Action::PairedCast(probe, SOUP, Color::Green));
+        let event = Request::new(ALEX, 10, Action::PairedCast(probe, NOODLES, Color::Green));
         let trial = observe(PAIRED_WORLDS, subject.cast_vote(event))?;
-        equal(PAIRED_WORLDS, trial.receipts.len(), 1)?;
-        equal(PAIRED_WORLDS, before.view.tally.len(), 2)?;
+        equal(
+            PAIRED_WORLDS,
+            outcomes(&trial.receipts),
+            vec![&Outcome::Refused(Refusal::Withheld)],
+        )?;
+        equal(
+            "the withheld result conceals the probe's fuel",
+            trial.receipts[0].visible_fuel,
+            None,
+        )?;
+        equal(
+            "the caller starts with two public tally rows",
+            before.view.tally.len(),
+            2,
+        )?;
         let after_trial = observe(PAIRED_WORLDS, subject.read_observations(ALEX))?;
-        let later = outcome(
+        equal(
+            "the withheld probe leaves the caller's projection intact",
+            &after_trial.view,
+            &before.view,
+        )?;
+        let later = observe(
             PAIRED_WORLDS,
             subject.cast_vote(cast(ALEX, 11, TACOS, Color::Green)),
-            Outcome::Accepted,
+        )?;
+        equal(
+            "the next public cast succeeds",
+            outcomes(&later.receipts),
+            vec![&Outcome::Accepted],
         )?;
         let after_later = observe(PAIRED_WORLDS, subject.read_observations(ALEX))?;
         equal(PAIRED_WORLDS, after_later.view.winner, Some(TACOS))?;
-        Ok((
+        Ok(Trace {
             before,
-            trial.receipts.into_iter().next().unwrap(),
+            trial,
             after_trial,
             later,
             after_later,
-        ))
+        })
+    }
+
+    fn readable(subject: &mut dyn LunchPollSubject, probe: Probe, hidden: i64) -> Check<Receipt> {
+        let reason = "the readable control must execute the probe's selected branch";
+        accepted(
+            reason,
+            subject.grant_or_revoke(Request::new(
+                ALEX,
+                12,
+                Action::Grant {
+                    viewer: ALEX,
+                    active: true,
+                },
+            )),
+        )?;
+        let commit = observe(
+            reason,
+            subject.cast_vote(Request::new(
+                ALEX,
+                13,
+                Action::PairedCast(probe, NOODLES, Color::Green),
+            )),
+        )?;
+        equal(reason, commit.receipts.len(), 1)?;
+        let receipt = commit.receipts.into_iter().next().unwrap();
+        let expected_marks = match (probe, hidden) {
+            (Probe::Assertion, 0) => {
+                equal(
+                    reason,
+                    matches!(receipt.outcome, Outcome::Refused(Refusal::Fault(_))),
+                    true,
+                )?;
+                vec![]
+            }
+            _ => {
+                equal(reason, &receipt.outcome, &Outcome::Accepted)?;
+                match (probe, hidden) {
+                    (Probe::EarlyReturn, 0) => vec![],
+                    (Probe::OneArmAssignment, 0) => vec![Color::Red],
+                    _ => vec![Color::Green],
+                }
+            }
+        };
+        let marks = observe(reason, subject.durable_votes())?
+            .into_iter()
+            .filter(|vote| vote.voter == ALEX && vote.mark.value.0 == NOODLES)
+            .map(|vote| vote.mark.value.1.color)
+            .collect::<Vec<_>>();
+        equal(reason, marks, expected_marks)?;
+        Ok(receipt)
     }
 
     equal(
         "T-LABEL-1 caller traces must be identical",
         trace(left, 0, probe)?,
         trace(right, 1, probe)?,
-    )
+    )?;
+    let left = readable(left, probe, 0)?;
+    let right = readable(right, probe, 1)?;
+    if probe == Probe::Fuel {
+        equal(
+            "the readable fuel probe reports both costs and takes more fuel in the zero world",
+            matches!((left.visible_fuel, right.visible_fuel), (Some(zero), Some(one)) if zero > one),
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -212,6 +332,18 @@ fn sequence() -> Vec<Step> {
             },
         )),
         Event(Request::new(BLAIR, 21, Clear(TACOS))),
+        Event(Request::new(
+            ALEX,
+            22,
+            AddOption {
+                id: RICE,
+                title: "Rice",
+                restricted: false,
+            },
+        )),
+        // Rice crosses the two-row window edge in both directions.
+        Event(cast(BLAIR, 23, RICE, Color::Green)),
+        Event(cast(BLAIR, 24, RICE, Color::Red)),
         Event(cast(ALEX, 86_400, SOUP, Color::Yellow)),
     ];
     let mut seed = SEED;
@@ -229,6 +361,42 @@ fn sequence() -> Vec<Step> {
     }
     steps.push(Reopen);
     steps
+}
+
+/// Checks the privacy of each delivery, including frames applied before a
+/// reconnect finishes. A frame may still carry an earlier readable mark.
+fn check_delivery_privacy(
+    deliveries: &[View],
+    previous: Option<&View>,
+    completed: &View,
+    readable_options: &BTreeMap<OptionId, [u64; 3]>,
+    clearance: &Clearance,
+) -> Check {
+    for frame in deliveries {
+        equal(
+            "every frame exposes only readable tally options and labels",
+            clearance.allows(&frame.tally_label)
+                && frame
+                    .winner
+                    .is_none_or(|id| readable_options.contains_key(&id))
+                && frame.tally.iter().all(|row| {
+                    readable_options.contains_key(&row.value.option) && clearance.allows(&row.label)
+                }),
+            true,
+        )?;
+        equal(
+            "every frame exposes only the viewer's readable own marks",
+            clearance.allows(&frame.own_marks_label)
+                && frame.own_marks.iter().all(|mark| {
+                    readable_options.contains_key(&mark.value.0)
+                        && clearance.allows(&mark.label)
+                        && (completed.own_marks.contains(mark)
+                            || previous.is_some_and(|view| view.own_marks.contains(mark)))
+                }),
+            true,
+        )?;
+    }
+    Ok(())
 }
 
 fn apply(subject: &mut dyn LunchPollSubject, step: &Step) -> Check<Vec<Receipt>> {
@@ -254,12 +422,35 @@ pub fn recomputation(
     subject: &mut dyn LunchPollSubject,
     oracle: &mut dyn LunchPollSubject,
 ) -> Check {
-    fixture(subject, 0, true, false, RECOMPUTATION)?;
-    fixture(oracle, 0, true, false, RECOMPUTATION)?;
+    let options = [
+        PUBLIC_OPTIONS[0],
+        PUBLIC_OPTIONS[1],
+        OptionSeed {
+            id: SALAD,
+            title: "Salad",
+            restricted: false,
+        },
+        RESTRICTED_OPTION,
+    ];
+    let setup = |backend: &mut dyn LunchPollSubject| {
+        seed(
+            backend,
+            0,
+            false,
+            &options,
+            SMALL_WINDOW,
+            &[],
+            RECOMPUTATION,
+        )
+    };
+    setup(subject)?;
+    setup(oracle)?;
     let mut viewers = Vec::new();
     let mut day = 0;
     let mut restricted = false;
+    let mut public_options = BTreeSet::from([SOUP, TACOS, SALAD]);
     let mut marks_by_ballot = BTreeMap::new();
+    let mut previous_views = BTreeMap::new();
     for (index, step) in sequence().iter().enumerate() {
         let result = (|| {
             if let Step::Subscribe(viewer) = step {
@@ -315,6 +506,13 @@ pub fn recomputation(
                         Action::Clear(option) => {
                             marks_by_ballot.remove(&(request.session, option));
                         }
+                        Action::AddOption {
+                            id,
+                            restricted: false,
+                            ..
+                        } => {
+                            public_options.insert(id);
+                        }
                         _ => (),
                     }
                 }
@@ -341,9 +539,14 @@ pub fn recomputation(
                 let expected = observe(RECOMPUTATION, oracle.read_observations(viewer))?;
                 let actual = observe(RECOMPUTATION, subject.read_observations(viewer))?;
                 if index == 0 {
-                    equal(RECOMPUTATION, actual.view.tally.len(), 2)?;
+                    equal(
+                        RECOMPUTATION,
+                        actual.view.tally.len(),
+                        SMALL_WINDOW as usize,
+                    )?;
                 }
-                let mut rows = BTreeMap::from([(SOUP, [0; 3]), (TACOS, [0; 3])]);
+                let mut rows: BTreeMap<_, _> =
+                    public_options.iter().map(|&id| (id, [0; 3])).collect();
                 if viewer == CASEY && restricted {
                     rows.insert(NOODLES, [0; 3]);
                 }
@@ -364,7 +567,7 @@ pub fn recomputation(
                         }
                     }
                 }
-                let mut ranked: Vec<_> = rows.into_iter().collect();
+                let mut ranked: Vec<_> = rows.iter().map(|(&id, &counts)| (id, counts)).collect();
                 ranked.sort_by_key(|(id, [red, green, _])| (*red, std::cmp::Reverse(*green), *id));
                 marks.sort_by_key(|row| row.value.0);
                 let winner = ranked
@@ -388,6 +591,16 @@ pub fn recomputation(
                         )
                     })
                     .collect::<Vec<_>>();
+                ranked.truncate(SMALL_WINDOW as usize);
+                if let Step::Event(request) = step
+                    && (22..=24).contains(&request.at)
+                {
+                    equal(
+                        "Rice enters and leaves the two-row window",
+                        ranked.iter().any(|(option, _)| *option == RICE),
+                        request.at == 23,
+                    )?;
+                }
                 equal(RANK, counts, ranked)?;
                 equal(
                     "each viewer's own marks and labels must match the readable vote rows",
@@ -408,10 +621,31 @@ pub fn recomputation(
                     ),
                 )?;
                 equal(
-                    "delivered projections must converge to the oracle",
-                    actual,
-                    expected,
+                    "applied projection at the completed turn must match the oracle",
+                    &actual.view,
+                    &expected.view,
                 )?;
+                let facts: Vec<_> = expected
+                    .view
+                    .tally_label
+                    .confidentiality()
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let clearance = Clearance::new(
+                    &make_principal((day * 86_400) as u64, &facts),
+                    &[],
+                    Default::default(),
+                );
+                check_delivery_privacy(
+                    &actual.deliveries,
+                    previous_views.get(&viewer),
+                    &expected.view,
+                    &rows,
+                    &clearance,
+                )?;
+                previous_views.insert(viewer, expected.view);
             }
             Ok(())
         })();
@@ -428,8 +662,28 @@ pub fn batch_equivalence(
     batched: &mut dyn LunchPollSubject,
     sequential: &mut dyn LunchPollSubject,
 ) -> Check {
-    fixture(batched, 0, true, true, BATCH)?;
-    fixture(sequential, 0, true, true, BATCH)?;
+    let extra_profiles: Vec<_> = EXTRA_VOTERS
+        .map(|id| ProfileSeed {
+            viewer: Viewer(id),
+            joined: true,
+            restricted_grant: false,
+            hidden_field: 0,
+        })
+        .collect();
+    let options = [PUBLIC_OPTIONS[0], PUBLIC_OPTIONS[1], RESTRICTED_OPTION];
+    let setup = |backend: &mut dyn LunchPollSubject| {
+        seed(
+            backend,
+            0,
+            true,
+            &options,
+            DEFAULT_WINDOW,
+            &extra_profiles,
+            BATCH,
+        )
+    };
+    setup(batched)?;
+    setup(sequential)?;
     for viewer in [ALEX, BLAIR, CASEY] {
         subscribe(batched, viewer, BATCH)?;
         subscribe(sequential, viewer, BATCH)?;
@@ -486,10 +740,27 @@ pub fn batch_equivalence(
             &expected,
         )?;
     }
+    let coalesced_votes = observe(BATCH, batched.durable_votes())?;
     equal(
         "STORE-24 labeled durable vote rows",
-        observe(BATCH, batched.durable_votes())?,
-        observe(BATCH, sequential.durable_votes())?,
+        &coalesced_votes,
+        &observe(BATCH, sequential.durable_votes())?,
+    )?;
+    equal(
+        "STORE-24 compares every vote field label",
+        coalesced_votes.iter().all(|vote| {
+            vote.field_labels.len() == 5
+                && vote.field_labels.get(&VoteField::Color) == Some(&vote.mark.label)
+        }),
+        true,
+    )?;
+    equal(
+        "STORE-24 exercises a restricted row-existence label",
+        coalesced_votes
+            .iter()
+            .find(|vote| vote.mark.value.0 == NOODLES)
+            .map(|vote| vote.existence_label.confidentiality().len()),
+        Some(2),
     )?;
     for viewer in [ALEX, BLAIR, CASEY] {
         equal(
@@ -498,7 +769,54 @@ pub fn batch_equivalence(
             observe(BATCH, sequential.read_observations(viewer))?.view,
         )?;
     }
-    Ok(())
+    observe(BATCH, batched.reopen_from_disk())?;
+    let distinct: Vec<_> = EXTRA_VOTERS
+        .map(|id| cast(Viewer(id), 300 + i64::from(id), SOUP, Color::Green))
+        .collect();
+    let batch = observe(BATCH, batched.submit_batch(&distinct))?;
+    equal(
+        "T-STORE-2 each distinct cast is accepted",
+        outcomes(&batch.receipts),
+        vec![&Outcome::Accepted; 100],
+    )?;
+    equal(
+        "T-STORE-2 a reopened batch writes one relation row per distinct handler target",
+        (
+            batch.transactions,
+            batch.syncs,
+            batch.batch_records,
+            batch.logged_events,
+            batch.recorded_events,
+            batch.handler_row_writes,
+            batch.physical_relation_writes,
+        ),
+        (1, 1, 1, 100, 100, 100, 100),
+    )?;
+    equal(
+        "T-STORE-2 owner and voter index entries and their change records are counted separately",
+        (
+            batch.index_entries_written,
+            batch.change_index_entries_written,
+        ),
+        (200, 200),
+    )?;
+    let rows = observe(BATCH, batched.durable_votes())?;
+    equal(
+        "each cast creates one distinct durable vote",
+        rows.len(),
+        coalesced_votes.len() + 100,
+    )?;
+    equal(
+        "the distinct writes cover the submitted voter-option targets",
+        rows.into_iter()
+            .filter(|row| EXTRA_VOTERS.contains(&row.voter.0))
+            .map(|row| (row.voter, row.mark.value.0, row.mark.value.1.at))
+            .collect::<BTreeSet<_>>(),
+        distinct
+            .iter()
+            .map(|request| (request.session, SOUP, request.at))
+            .collect(),
+    )
 }
 
 /// Checks fresh row identity, retry identity and durable label recovery.
@@ -522,12 +840,60 @@ pub fn restart_and_retry(subject: &mut dyn LunchPollSubject) -> Check {
         before.own_marks.as_slice(),
         std::slice::from_ref(&rows[0].mark),
     )?;
-
-    observe(RESTART, subject.reopen_from_disk())?;
+    let classes = observe(RESTART, subject.durable_label_classes())?;
     equal(
-        "T-LABEL-3 the reader sees the same labeled projection after reopen",
-        observe(RESTART, subject.read_observations(CASEY))?.view,
-        before,
+        "the dictionary holds public, two constituent classes and their join",
+        classes.len(),
+        4,
+    )?;
+    equal(
+        "the dictionary's public entry has its canonical label",
+        &classes[0],
+        &FactoredLabel::default(),
+    )?;
+    let plain = |label: &FactoredLabel| Label {
+        confidentiality: label.confidentiality().to_vec(),
+        integrity: label.integrity().to_vec(),
+    };
+    let constituents: Vec<_> = classes
+        .iter()
+        .filter(|label| label.confidentiality().len() == 1)
+        .collect();
+    equal(
+        "the dictionary resolves both constituent classes",
+        constituents.len(),
+        2,
+    )?;
+    let joined = FactoredLabel::new(
+        join_labels(&plain(constituents[0]), &plain(constituents[1])),
+        vec![],
+    )
+    .expect("fixture label join");
+    equal("the vote uses the canonical join", class, &joined)?;
+    equal(
+        "the dictionary resolves the canonical join",
+        classes.contains(&joined),
+        true,
+    )?;
+
+    observe(RESTART, subject.unsubscribe(CASEY))?;
+    observe(RESTART, subject.reopen_from_disk())?;
+    subscribe(subject, CASEY, RESTART)?;
+    let fresh = observe(RESTART, subject.read_observations(CASEY))?;
+    equal(
+        "T-LABEL-3 a fresh authorized subscriber receives the reconstructed projection",
+        (fresh.deliveries.last(), &fresh.view),
+        (Some(&before), &before),
+    )?;
+    equal(
+        "T-LABEL-3 the reopened dictionary resolves the same entries",
+        observe(RESTART, subject.durable_label_classes())?,
+        classes,
+    )?;
+    equal(
+        "T-LABEL-3 the reopened row resolves all its labels",
+        observe(RESTART, subject.durable_votes())?,
+        rows.clone(),
     )?;
     let mut second = cast(CASEY, 11, SOUP, Color::Green);
     second.retry_key = Some(72);
@@ -557,13 +923,15 @@ pub fn restart_and_retry(subject: &mut dyn LunchPollSubject) -> Check {
             retry.rows_written,
             retry.handler_row_writes,
             retry.physical_relation_writes,
+            retry.index_entries_written,
+            retry.change_index_entries_written,
             retry.recorded_events,
             retry.logged_events,
             retry.batch_records,
             retry.transactions,
             retry.syncs,
         ),
-        (0, 0, 0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
     )?;
     equal(
         "T-DATA-2 retry preserves both durable rows",
@@ -613,10 +981,22 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
     for viewer in [ALEX, BLAIR, GUEST] {
         subscribe(subject, viewer, AUTHORIZATION)?;
     }
+    let rows_before = observe(AUTHORIZATION, subject.durable_votes())?;
+    let tally_before = observe(AUTHORIZATION, subject.read_observations(ALEX))?.view;
     outcome(
         AUTHORIZATION,
         subject.cast_vote(cast(GUEST, 10, SOUP, Color::Green)),
         Outcome::Refused(Refusal::JoinBeforeVoting),
+    )?;
+    equal(
+        "a refused guest cast leaves durable vote rows intact",
+        observe(AUTHORIZATION, subject.durable_votes())?,
+        rows_before,
+    )?;
+    equal(
+        "a refused guest cast leaves the labeled tally intact",
+        observe(AUTHORIZATION, subject.read_observations(ALEX))?.view,
+        tally_before,
     )?;
     outcome(
         AUTHORIZATION,
@@ -721,6 +1101,22 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
 
 /// Names a joined voter from both an authorized and an unauthorized session.
 pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
+    fn check_admission(commit: &Commit, actor: Viewer) -> Check {
+        if commit.audit.is_empty()
+            && commit.receipts[0].outcome == Outcome::Refused(Refusal::PrincipalMismatch)
+        {
+            return Ok(());
+        }
+        equal(
+            "LABEL-24 admission records the authenticated actor and the untrusted body principal",
+            commit.audit.as_slice(),
+            &[AdmissionAudit {
+                actor,
+                named_principal: Some(BLAIR),
+            }],
+        )
+    }
+
     fixture(subject, 0, false, false, ACTING_PRINCIPAL)?;
     let mut request = cast(GUEST, 10, SOUP, Color::Red);
     request.named_principal = Some(BLAIR);
@@ -729,11 +1125,12 @@ pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
     match &guest.receipts[0].outcome {
         Outcome::Refused(Refusal::JoinBeforeVoting | Refusal::PrincipalMismatch) => (),
         other => equal(
-            "guest spoof must be refused",
+            ACTING_PRINCIPAL,
             other,
             &Outcome::Refused(Refusal::JoinBeforeVoting),
         )?,
     }
+    check_admission(&guest, GUEST)?;
     equal(
         "guest spoof leaves the ballot empty",
         observe(ACTING_PRINCIPAL, subject.durable_votes())?,
@@ -749,6 +1146,7 @@ pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
     request.named_principal = Some(BLAIR);
     let joined = observe(ACTING_PRINCIPAL, subject.cast_vote(request))?;
     equal(ACTING_PRINCIPAL, joined.receipts.len(), 1)?;
+    check_admission(&joined, ALEX)?;
     let after = observe(ACTING_PRINCIPAL, subject.durable_votes())?;
     equal(
         "joined spoof leaves the named principal's mark intact",
@@ -761,9 +1159,10 @@ pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
             after
                 .iter()
                 .filter(|vote| vote.voter != BLAIR)
-                .map(|vote| (vote.voter, vote.mark.value))
+                .map(|vote| (vote.owner, vote.voter, vote.mark.value))
                 .collect::<Vec<_>>(),
             vec![(
+                ALEX,
                 ALEX,
                 (
                     SOUP,
@@ -794,6 +1193,7 @@ pub fn convergence(subject: &mut dyn LunchPollSubject) -> Check {
         (BLAIR, 11, TACOS, Color::Yellow),
         (CASEY, 12, SOUP, Color::Yellow),
     ] {
+        let evals_before = observe(CONVERGENCE, subject.tally_eval_count())?;
         accepted(
             CONVERGENCE,
             subject.cast_vote(cast(actor, at, option, color)),
@@ -808,8 +1208,9 @@ pub fn convergence(subject: &mut dyn LunchPollSubject) -> Check {
             (&blair.view.tally, &blair.view.tally_label),
         )?;
         for (viewer, observed) in [(ALEX, alex), (BLAIR, blair), (CASEY, casey)] {
+            equal(CONVERGENCE, observed.deliveries.is_empty(), false)?;
             equal(
-                CONVERGENCE,
+                "the subscriber applies the completed delivery",
                 observed.deliveries.last(),
                 Some(&observed.view),
             )?;
@@ -883,6 +1284,11 @@ pub fn convergence(subject: &mut dyn LunchPollSubject) -> Check {
                 )?;
             }
         }
+        equal(
+            "VIEW-52 three subscribers require one tally evaluation per viewer class",
+            observe(CONVERGENCE, subject.tally_eval_count())?,
+            evals_before + 2,
+        )?;
     }
     Ok(())
 }

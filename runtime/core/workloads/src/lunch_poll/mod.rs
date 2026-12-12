@@ -2,6 +2,8 @@
 
 pub mod meaning;
 
+use std::collections::BTreeMap;
+
 use commonfabric_core_kernel::FactoredLabel;
 
 /// An authenticated session's viewer within the poll fixture.
@@ -145,7 +147,8 @@ pub struct View {
     pub host_controls: bool,
 }
 
-/// A subscriber's applied projection and the deliveries since its prior read.
+/// A subscriber's projection at the completed turn and each applied frame
+/// since its prior read, in delivery order.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Observations {
     pub view: View,
@@ -156,8 +159,28 @@ pub struct Observations {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredVote {
     pub id: [u8; 32],
+    pub owner: Viewer,
     pub voter: Viewer,
     pub mark: Labeled<(OptionId, Mark)>,
+    pub existence_label: FactoredLabel,
+    pub field_labels: BTreeMap<VoteField, FactoredLabel>,
+}
+
+/// Semantic names for the durable vote columns.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum VoteField {
+    Voter,
+    Option,
+    Color,
+    Time,
+    Day,
+}
+
+/// The two identities recorded at admission, after crossing the request boundary.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdmissionAudit {
+    pub actor: Viewer,
+    pub named_principal: Option<Viewer>,
 }
 
 /// Commit evidence from the durable boundary of a submitted turn.
@@ -166,11 +189,18 @@ pub struct StoredVote {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Commit {
     pub receipts: Vec<Receipt>,
+    /// The backend's exposed per-run observations, including visible changes.
+    pub visible_runs: Vec<Vec<u8>>,
+    /// The durable admission records in execution order.
+    pub audit: Vec<AdmissionAudit>,
     pub transactions: u64,
     pub syncs: u64,
     pub rows_written: u64,
     pub handler_row_writes: usize,
     pub physical_relation_writes: usize,
+    /// Logical live index entries installed or replaced by the row writes.
+    pub index_entries_written: usize,
+    pub change_index_entries_written: usize,
     pub logged_events: usize,
     pub recorded_events: usize,
     pub batch_records: usize,
@@ -206,6 +236,7 @@ pub struct Seed<'a> {
     pub profiles: &'a [ProfileSeed],
     pub options: &'a [OptionSeed],
     pub host: Viewer,
+    pub tally_window: u32,
 }
 
 /// The Lunch Poll surface driven by the same meaning checks on each backend.
@@ -254,6 +285,9 @@ pub trait LunchPollSubject {
     /// Attaches the viewer's subscriber to their own parameterized projection.
     fn subscribe_own_mark(&mut self, viewer: Viewer) -> Result<(), SubjectError>;
 
+    /// Detaches the viewer and discards their applied projection.
+    fn unsubscribe(&mut self, viewer: Viewer) -> Result<(), SubjectError>;
+
     /// Closes all durable state, opens it again, and resumes existing subscribers.
     fn reopen_from_disk(&mut self) -> Result<(), SubjectError>;
 
@@ -262,4 +296,10 @@ pub trait LunchPollSubject {
 
     /// Inspects the durable vote relation through the trusted test interface.
     fn durable_votes(&mut self) -> Result<Vec<StoredVote>, SubjectError>;
+
+    /// Reads the persisted dictionary in class ID order, resolving each entry.
+    fn durable_label_classes(&mut self) -> Result<Vec<FactoredLabel>, SubjectError>;
+
+    /// Counts executions of the shared tally since seeding, including delivery.
+    fn tally_eval_count(&mut self) -> Result<u64, SubjectError>;
 }

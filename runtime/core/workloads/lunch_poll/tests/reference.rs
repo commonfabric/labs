@@ -1,7 +1,7 @@
 //! File-backed adapter for the M1 reference interpreter.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt::{Debug, Write as _},
     fs::{self, File},
     io::Write as _,
@@ -13,18 +13,18 @@ use commonfabric_core_ir::{
     plan::{FieldId, HandlerId, RelationId, SiteId, Text, encode_executable, executable_hash},
 };
 use commonfabric_core_kernel::{
-    Atom, Clearance, Label, LabelDictionary, TimedLabel, join_labels, make_principal,
+    Atom, Clearance, FactoredLabel, Label, LabelDictionary, TimedLabel, join_labels, make_principal,
 };
 use commonfabric_core_reference::plan_exec::{
     Change, Datum, Destination, Environment, Reference, Row as ReferenceRow, RowKey, Run, RunFault,
-    Value, Visible, World, WritePolicy, interpret_handler,
+    Value, Visible, VisibleRun, World, WritePolicy, interpret_handler,
 };
 use commonfabric_core_store::{
     LabelClassId,
-    binding::{Error as StoreError, Row, RowLabels, Store},
+    binding::{Error as StoreError, Row, RowLabels, Store, Window as IndexWindow},
     events::{Admission, AdmissionConfig, EventAdmission, EventTarget, PrincipalId},
     labels::{Grant, LabelStore},
-    log::{EventOutcome, RefusalReason, read_batch},
+    log::{EventOutcome, LoggedArgument, RefusalReason, read_batch},
     schema::{Index, RelationKey, Value as Stored},
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowWrites, Sequencer},
 };
@@ -209,24 +209,18 @@ struct Subscriber {
 pub struct ReferenceSubject {
     dir: tempfile::TempDir,
     store: Option<Store>,
-    plan: InstalledPlan,
+    plan: Option<InstalledPlan>,
     subscribers: BTreeMap<Viewer, Subscriber>,
     restricted_class: LabelClassId,
     journal_bound: u64,
     reopen_after_seed: bool,
+    tally_evals: u64,
 }
 
 impl ReferenceSubject {
     pub fn new() -> Result<Self, SubjectError> {
-        let plan = executable();
-        let hash = executable_hash(&plan).map_err(backend)?;
-        let plan = InstalledPlan::install(&encode_executable(&plan).map_err(backend)?, hash)
-            .map_err(backend)?;
         let dir = tempfile::tempdir().map_err(backend)?;
         let mut store = Store::open(dir.path().join("lunch.sqlite")).map_err(backend)?;
-        store
-            .install_plan(plan.verified().executable())
-            .map_err(backend)?;
         let mut labels = LabelStore::open(&store).map_err(backend)?;
         let [first, second] = facts().map(|atom| Label {
             confidentiality: vec![vec![atom]],
@@ -243,11 +237,12 @@ impl ReferenceSubject {
         Ok(Self {
             dir,
             store: Some(store),
-            plan,
+            plan: None,
             subscribers: BTreeMap::new(),
             restricted_class,
             journal_bound: 0,
             reopen_after_seed: false,
+            tally_evals: 0,
         })
     }
 
@@ -261,8 +256,9 @@ impl ReferenceSubject {
     }
 
     fn key(&self, relation: RelationId) -> RelationKey {
+        let plan = self.plan.as_ref().expect("seeded plan").verified();
         RelationKey {
-            lineage: self.plan.verified().executable().header.lineage,
+            lineage: plan.executable().header.lineage,
             relation,
         }
     }
@@ -360,7 +356,8 @@ impl ReferenceSubject {
         })
         .map_err(backend)?;
 
-        let hash = self.plan.verified().hash().0;
+        let plan = self.plan.as_ref().expect("seeded plan").verified();
+        let hash = plan.hash().0;
         let mut queued = Vec::new();
         let mut by_ingress = BTreeMap::new();
         let mut input_order = Vec::new();
@@ -396,7 +393,14 @@ impl ReferenceSubject {
                         target: wire_target,
                         retry_key,
                         plan_hash: hash,
-                        arguments: vec![],
+                        arguments: request
+                            .named_principal
+                            .map(|viewer| LoggedArgument {
+                                value: profile_id(viewer).as_bytes().to_vec(),
+                                label: 0,
+                            })
+                            .into_iter()
+                            .collect(),
                         evidence: None,
                         admitted_at_ms: request.at * 1000,
                         random_seed: [0; 32],
@@ -413,9 +417,8 @@ impl ReferenceSubject {
         let mut store = admission.into_store();
         let mut result = Commit::default();
         if !queued.is_empty() {
-            let plan = self.plan.verified();
             let lineage = plan.executable().header.lineage;
-            let mut candidates: BTreeSet<_> = snapshot.rows.into_keys().collect();
+            let mut candidates: BTreeSet<_> = snapshot.rows.keys().copied().collect();
             let mut run = |event: &QueuedEvent, overlay: &mut OverlayView<'_>| {
                 let mut rows = BTreeMap::new();
                 for &(relation, id) in &candidates {
@@ -425,14 +428,22 @@ impl ReferenceSubject {
                     }
                 }
                 let snapshot = Snapshot { rows };
-                let request = by_ingress[&event.ingress];
+                let admission = snapshot
+                    .admission(&event.principal, &event.arguments)
+                    .map_err(|_| StoreError::Format("Invalid Lunch Poll admission"))?;
+                let request = Request {
+                    session: admission.actor,
+                    named_principal: admission.named_principal,
+                    ..by_ingress[&event.ingress].clone()
+                };
                 let (reply, edits) = execute(
                     plan.executable(),
                     &labels,
                     self.restricted_class,
                     &snapshot,
-                    request,
+                    &request,
                     event.ingress,
+                    &mut result.visible_runs,
                 )
                 .map_err(|error| {
                     eprintln!("Reference Lunch Poll event {request:?}: {error:?}");
@@ -457,19 +468,61 @@ impl ReferenceSubject {
                 .map_err(backend)?;
             let work = sequencer.store().take_work();
             let durable = sequencer.durable();
-            let log = sequencer
+            let (log, index_entries) = sequencer
                 .store()
                 .reader()
                 .map_err(backend)?
-                .read(|snapshot| read_batch(snapshot, durable.generation, durable.batch))
+                .read(|snapshot| {
+                    let log = read_batch(snapshot, durable.generation, durable.batch)?;
+                    let mut index_entries = 0;
+                    if let Some(record) = &log {
+                        for change in &record.prior_rows {
+                            if let Some(row) = snapshot.get(change.relation, &change.id)? {
+                                for (&index, &class) in &row.visibility {
+                                    let key = match index {
+                                        Index::Owner => Stored::Ref(row.owner),
+                                        Index::Inverse(field) => row.fields[&field].clone(),
+                                        Index::Declared(_) => {
+                                            return Err(StoreError::Format(
+                                                "Unexpected fixture index",
+                                            ));
+                                        }
+                                    };
+                                    let indexed = snapshot.window(
+                                        change.relation,
+                                        IndexWindow {
+                                            index,
+                                            class,
+                                            prefix: &[Some(key)],
+                                            reverse: false,
+                                            limit: u32::MAX,
+                                        },
+                                    )?;
+                                    index_entries +=
+                                        usize::from(indexed.iter().any(|entry| entry.id == row.id));
+                                }
+                            }
+                        }
+                    }
+                    Ok((log, index_entries))
+                })
                 .map_err(backend)?;
             result.transactions = work.transactions;
             result.syncs = work.syncs;
             result.rows_written = work.rows_written;
             result.handler_row_writes = batch.handler_row_writes;
             result.physical_relation_writes = batch.physical_row_writes;
+            result.index_entries_written = index_entries;
+            result.change_index_entries_written = batch.change_index_writes;
             result.batch_records = usize::from(log.is_some());
-            result.logged_events = log.map_or(0, |record| record.events.len());
+            if let Some(record) = log {
+                result.logged_events = record.events.len();
+                result.audit = record
+                    .events
+                    .iter()
+                    .map(|event| snapshot.admission(&event.principal, &event.arguments))
+                    .collect::<Result<_, _>>()?;
+            }
             let database = Connection::open_with_flags(
                 self.dir.path().join("lunch.sqlite"),
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -506,18 +559,42 @@ impl ReferenceSubject {
         }
         let snapshot = self.snapshot()?;
         let labels = LabelStore::open(self.store()).map_err(backend)?;
+        let restricted = labels
+            .class_shape(self.restricted_class)
+            .ok_or_else(|| backend("restricted class missing"))?;
+        let plan = self
+            .plan
+            .as_ref()
+            .expect("seeded plan")
+            .verified()
+            .executable();
+        let day = int(snapshot.control(), DAY);
+        let mut tallies = BTreeMap::new();
         for (&viewer, subscriber) in &mut self.subscribers {
-            let mut next = evaluate_view(
-                self.plan.verified().executable(),
-                &snapshot,
-                &labels,
-                viewer,
-                subscriber.marks,
-            )?;
-            if !subscriber.tally {
-                next.tally.clear();
-                next.tally_label = Default::default();
-                next.winner = None;
+            let clearance = snapshot.clearance(&labels, viewer, day * 86_400);
+            // The fixture has one partition and trust context, with public and
+            // restricted input classes.
+            let mut next = if subscriber.tally {
+                let class = clearance.allows(restricted);
+                let tally = match tallies.entry(class) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let tally =
+                            evaluate_tally(plan, &snapshot, &labels, clearance.clone(), day)?;
+                        self.tally_evals += 1;
+                        entry.insert(tally)
+                    }
+                };
+                tally.clone()
+            } else {
+                View::default()
+            };
+            next.voting_enabled = snapshot
+                .profile(viewer)
+                .is_some_and(|row| boolean(row, JOINED));
+            next.host_controls = snapshot.host() == viewer;
+            if subscriber.marks {
+                evaluate_own_marks(plan, &snapshot, &labels, clearance, day, viewer, &mut next)?;
             }
             if next != subscriber.view {
                 subscriber.deliveries.push(next.clone());
@@ -530,6 +607,17 @@ impl ReferenceSubject {
 
 impl LunchPollSubject for ReferenceSubject {
     fn seed_profiles(&mut self, seed: Seed<'_>) -> Result<(), SubjectError> {
+        let executable = executable(seed.tally_window);
+        let hash = executable_hash(&executable).map_err(backend)?;
+        let plan = InstalledPlan::install(&encode_executable(&executable).map_err(backend)?, hash)
+            .map_err(backend)?;
+        self.store
+            .as_mut()
+            .unwrap()
+            .install_plan(plan.verified().executable())
+            .map_err(backend)?;
+        self.plan = Some(plan);
+        self.tally_evals = 0;
         let class = self.restricted_class;
         let profiles = self.key(PROFILES);
         let control = self.key(CONTROL);
@@ -605,6 +693,11 @@ impl LunchPollSubject for ReferenceSubject {
         self.publish()
     }
 
+    fn unsubscribe(&mut self, viewer: Viewer) -> Result<(), SubjectError> {
+        self.subscribers.remove(&viewer);
+        Ok(())
+    }
+
     fn reopen_from_disk(&mut self) -> Result<(), SubjectError> {
         drop(self.store.take());
         self.journal_bound = match fs::read(self.dir.path().join("ingress.journal")) {
@@ -639,10 +732,27 @@ impl LunchPollSubject for ReferenceSubject {
                 let Stored::Ref(voter) = row.fields[&VOTER.0] else {
                     unreachable!()
                 };
-                let voter = Viewer(int(&snapshot.rows[&(PROFILES, voter)], VOTER) as u8);
+                let field_labels = [
+                    (VoteField::Voter, VOTER),
+                    (VoteField::Option, OPTION),
+                    (VoteField::Color, COLOR),
+                    (VoteField::Time, AT),
+                    (VoteField::Day, DAY),
+                ]
+                .into_iter()
+                .map(|(name, field)| {
+                    let class = row
+                        .field_labels
+                        .get(&field.0)
+                        .copied()
+                        .ok_or_else(|| backend(("vote field label missing", field)))?;
+                    Ok((name, resolve_class(&labels, class)?))
+                })
+                .collect::<Result<BTreeMap<_, _>, SubjectError>>()?;
                 Ok(StoredVote {
                     id: row.id,
-                    voter,
+                    owner: snapshot.viewer(&row.owner)?,
+                    voter: snapshot.viewer(&voter)?,
                     mark: Labeled {
                         value: (
                             OptionId(int(row, OPTION) as u8),
@@ -652,15 +762,32 @@ impl LunchPollSubject for ReferenceSubject {
                                 day: int(row, DAY),
                             },
                         ),
-                        label: labels
-                            .class_shape(row.field_labels[&COLOR.0])
-                            .ok_or_else(|| backend("vote label missing"))?
-                            .clone(),
+                        label: field_labels[&VoteField::Color].clone(),
                     },
+                    existence_label: resolve_class(&labels, row.labels.existence)?,
+                    field_labels,
                 })
             })
             .collect()
     }
+
+    fn durable_label_classes(&mut self) -> Result<Vec<FactoredLabel>, SubjectError> {
+        let labels = LabelStore::open(self.store()).map_err(backend)?;
+        Ok((0..)
+            .map_while(|id| labels.class_shape(id).cloned())
+            .collect())
+    }
+
+    fn tally_eval_count(&mut self) -> Result<u64, SubjectError> {
+        Ok(self.tally_evals)
+    }
+}
+
+fn resolve_class(labels: &LabelStore, class: LabelClassId) -> Result<FactoredLabel, SubjectError> {
+    labels
+        .class_shape(class)
+        .cloned()
+        .ok_or_else(|| backend(("label missing", class)))
 }
 
 struct Snapshot {
@@ -668,6 +795,31 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    fn viewer(&self, principal: &[u8; 32]) -> Result<Viewer, SubjectError> {
+        self.rows
+            .get(&(PROFILES, *principal))
+            .map(|row| Viewer(int(row, VOTER) as u8))
+            .ok_or_else(|| backend("principal has no fixture profile"))
+    }
+
+    fn admission(
+        &self,
+        principal: &[u8; 32],
+        arguments: &[LoggedArgument],
+    ) -> Result<AdmissionAudit, SubjectError> {
+        let named_principal = match arguments {
+            [] => None,
+            [argument] => {
+                Some(self.viewer(argument.value.as_slice().try_into().map_err(backend)?)?)
+            }
+            _ => return Err(backend("unexpected Lunch Poll arguments")),
+        };
+        Ok(AdmissionAudit {
+            actor: self.viewer(principal)?,
+            named_principal,
+        })
+    }
+
     fn relation(&self, relation: RelationId) -> impl Iterator<Item = &Row> {
         self.rows
             .range((relation, [0; 32])..=(relation, [255; 32]))
@@ -825,16 +977,22 @@ impl<'a> Interpreter<'a> {
     }
 
     fn visible(&mut self, run: &Run) -> Result<Receipt, SubjectError> {
-        let visible = run
-            .visible_to(&self.clearance, &mut self.labels)
-            .map_err(backend)?;
-        let outcome = match visible.outcome {
+        Ok(Self::receipt(&self.visible_run(run)?))
+    }
+
+    fn visible_run(&mut self, run: &Run) -> Result<VisibleRun, SubjectError> {
+        run.visible_to(&self.clearance, &mut self.labels)
+            .map_err(backend)
+    }
+
+    fn receipt(visible: &VisibleRun) -> Receipt {
+        let outcome = match &visible.outcome {
             Visible::Readable(Ok(_)) => Outcome::Accepted,
             Visible::Readable(Err(RunFault::FailedAssertion(reason))) => {
-                Outcome::Refused(match text(&reason).as_str() {
+                Outcome::Refused(match text(reason).as_str() {
                     "Join the poll before voting." => Refusal::JoinBeforeVoting,
                     "Option unavailable." => Refusal::OptionUnavailable,
-                    _ => Refusal::Fault(text(&reason)),
+                    _ => Refusal::Fault(text(reason)),
                 })
             }
             Visible::Readable(Err(other)) => Outcome::Refused(Refusal::Fault(format!("{other:?}"))),
@@ -844,7 +1002,7 @@ impl<'a> Interpreter<'a> {
             Visible::Readable(fuel) => Some(fuel),
             Visible::Refused => None,
         };
-        Ok(receipt(outcome, fuel))
+        receipt(outcome, fuel)
     }
 
     fn datum(&self, value: Value) -> Datum {
@@ -870,6 +1028,7 @@ fn execute(
     snapshot: &Snapshot,
     request: &Request,
     ingress: u64,
+    visible_runs: &mut Vec<Vec<u8>>,
 ) -> Result<(Receipt, RowWrites), SubjectError> {
     use Action::*;
     let actor = request.session;
@@ -940,7 +1099,11 @@ fn execute(
             .deletes
             .extend(snapshot.relation(VOTES).map(|row| (key(VOTES), row.id))),
         Cast(option, color) | PairedCast(_, option, color) => {
-            (reply, edits) = run_cast(plan, labels, snapshot, request, option, color, ingress)?;
+            let (visible, writes) =
+                run_cast(plan, labels, snapshot, request, option, color, ingress)?;
+            reply = Interpreter::receipt(&visible);
+            edits = writes;
+            visible_runs.push(visible.comparison_bytes());
         }
         Clear(option) => {
             if profile.is_none() {
@@ -960,7 +1123,9 @@ fn execute(
                     vec![machine.datum(Value::Record(BTreeMap::new())), link],
                     ingress,
                 )?;
-                reply = machine.visible(&run)?;
+                let visible = machine.visible_run(&run)?;
+                reply = Interpreter::receipt(&visible);
+                visible_runs.push(visible.comparison_bytes());
                 edits = vote_edits(&machine, run, Some(prior), actor)?;
             }
         }
@@ -990,7 +1155,7 @@ fn run_cast(
     option: OptionId,
     vote_color: Color,
     ingress: u64,
-) -> Result<(Receipt, RowWrites), SubjectError> {
+) -> Result<(VisibleRun, RowWrites), SubjectError> {
     let viewer = request.session;
     let mut machine =
         Interpreter::new(plan, labels, snapshot.clearance(labels, viewer, request.at));
@@ -1020,6 +1185,12 @@ fn run_cast(
     fields.insert(VOTER.0, machine.link(PROFILES, profile_id(viewer)));
     fields.insert(JOINED.0, machine.datum(Value::Bool(joined)));
     fields.insert(AVAILABLE.0, machine.datum(Value::Bool(available)));
+    fields.insert(
+        NAMED_PRINCIPAL.0,
+        machine.datum(Value::Int(
+            request.named_principal.map_or(-1, |viewer| viewer.0.into()),
+        )),
+    );
     let mut arguments = vec![machine.datum(Value::Record(fields))];
     let handler = if let Action::PairedCast(probe, _, _) = request.action {
         let profile = snapshot
@@ -1035,9 +1206,9 @@ fn run_cast(
         CAST_NEW
     };
     let run = machine.run(handler, arguments, ingress)?;
-    let reply = machine.visible(&run)?;
+    let visible = machine.visible_run(&run)?;
     let edits = vote_edits(&machine, run, prior, viewer)?;
-    Ok((reply, edits))
+    Ok((visible, edits))
 }
 
 fn durable_class(
@@ -1105,15 +1276,13 @@ fn encode_value(datum: &Datum) -> Result<Stored, SubjectError> {
     }
 }
 
-fn evaluate_view(
+fn evaluate_tally(
     plan: &commonfabric_core_ir::plan::ExecutablePlan,
     snapshot: &Snapshot,
     labels: &LabelStore,
-    viewer: Viewer,
-    marks: bool,
+    clearance: Clearance,
+    day: i64,
 ) -> Result<View, SubjectError> {
-    let day = int(snapshot.control(), DAY);
-    let clearance = snapshot.clearance(labels, viewer, day * 86_400);
     let mut machine = Interpreter::new(plan, labels, clearance.clone());
     let mut titles = BTreeMap::new();
     // The snapshot adapter supplies each query's readable row set. The
@@ -1131,15 +1300,11 @@ fn evaluate_view(
         );
         machine.insert(OPTIONS, row);
     }
-    let mut own = Vec::new();
     let mut has_votes = false;
     for row in snapshot.relation(VOTES) {
         if int(row, DAY) == day && titles.contains_key(&OptionId(int(row, OPTION) as u8)) {
             has_votes = true;
             machine.insert(VOTES, row);
-            if row.fields[&VOTER.0] == Stored::Ref(*profile_id(viewer).as_bytes()) {
-                own.push(row);
-            }
         }
     }
     let run = machine.run(
@@ -1175,7 +1340,7 @@ fn evaluate_view(
             },
         });
     }
-    let mut view = View {
+    Ok(View {
         winner: if has_votes {
             tally.first().map(|row| row.value.option)
         } else {
@@ -1183,49 +1348,59 @@ fn evaluate_view(
         },
         tally,
         tally_label,
-        voting_enabled: snapshot
-            .profile(viewer)
-            .is_some_and(|row| boolean(row, JOINED)),
-        host_controls: snapshot.host() == viewer,
         ..View::default()
-    };
+    })
+}
 
-    if marks {
-        let mut machine = Interpreter::new(plan, labels, clearance);
-        for row in own {
+fn evaluate_own_marks(
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    snapshot: &Snapshot,
+    labels: &LabelStore,
+    clearance: Clearance,
+    day: i64,
+    viewer: Viewer,
+    view: &mut View,
+) -> Result<(), SubjectError> {
+    let owner = Stored::Ref(*profile_id(viewer).as_bytes());
+    let mut machine = Interpreter::new(plan, labels, clearance);
+    for row in snapshot
+        .relation(VOTES)
+        .filter(|row| int(row, DAY) == day && row.fields[&VOTER.0] == owner)
+    {
+        if machine.can_read(row.labels.existence) {
             machine.insert(VOTES, row);
         }
-        let run = machine.run(OWN, vec![machine.datum(Value::Record(BTreeMap::new()))], 0)?;
-        let result = projected_array(&mut machine, run)?;
-        view.own_marks_label = machine
-            .labels
-            .resolve(&result.label)
-            .map_err(backend)?
-            .clone();
-        let Value::Array(values) = &*result.value else {
-            unreachable!()
-        };
-        for datum in values {
-            let fields = record(datum);
-            view.own_marks.push(Labeled {
-                label: machine
-                    .labels
-                    .resolve(&fields[&COLOR.0].label)
-                    .map_err(backend)?
-                    .clone(),
-                value: (
-                    OptionId(number(fields, OPTION) as u8),
-                    Mark {
-                        color: color(number(fields, COLOR)),
-                        at: number(fields, AT),
-                        day: number(fields, DAY),
-                    },
-                ),
-            });
-        }
-        view.own_marks.sort_by_key(|mark| mark.value.0);
     }
-    Ok(view)
+    let run = machine.run(OWN, vec![machine.datum(Value::Record(BTreeMap::new()))], 0)?;
+    let result = projected_array(&mut machine, run)?;
+    view.own_marks_label = machine
+        .labels
+        .resolve(&result.label)
+        .map_err(backend)?
+        .clone();
+    let Value::Array(values) = &*result.value else {
+        unreachable!()
+    };
+    for datum in values {
+        let fields = record(datum);
+        view.own_marks.push(Labeled {
+            label: machine
+                .labels
+                .resolve(&fields[&COLOR.0].label)
+                .map_err(backend)?
+                .clone(),
+            value: (
+                OptionId(number(fields, OPTION) as u8),
+                Mark {
+                    color: color(number(fields, COLOR)),
+                    at: number(fields, AT),
+                    day: number(fields, DAY),
+                },
+            ),
+        });
+    }
+    view.own_marks.sort_by_key(|mark| mark.value.0);
+    Ok(())
 }
 
 fn projected_array(machine: &mut Interpreter<'_>, run: Run) -> Result<Datum, SubjectError> {
