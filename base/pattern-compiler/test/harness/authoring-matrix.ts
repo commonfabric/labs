@@ -239,24 +239,24 @@ export const authoringMatrix: readonly AuthoringCase[] = [
   },
   {
     exports:
-      "Available Unavailable UnavailableReason unavailable isUnavailable isPending isSyncing isRefused hasError isObsolete",
+      "Available Unavailable UnavailableReason unavailable isUnavailable isReady isPending isSyncing isRefused hasError isObsolete",
     test: admitted(
       `
-      import { unavailable, isUnavailable, isPending, isSyncing, isRefused, hasError, isObsolete,
+      import { unavailable, isUnavailable, isReady, isPending, isSyncing, isRefused, hasError, isObsolete,
         type Available, type Unavailable, type UnavailableReason } from "@commonfabric/pattern-language";
       export function probe() {
         const reason: UnavailableReason = { reason: "pending" };
         const pending: Unavailable<"pending"> = unavailable(reason);
         const visible: Available<number> = 3;
         return [
-          isUnavailable(visible), isPending(pending),
+          isUnavailable(visible), isReady(visible), isPending(pending),
           isSyncing(unavailable({ reason: "syncing" })), isRefused(unavailable({ reason: "refused" })),
           hasError(unavailable({ reason: "error", kind: "unreadable", message: "unreadable" })),
           isObsolete(unavailable({ reason: "obsolete" })),
         ];
       }
     `,
-      [false, true, true, true, true, true],
+      [false, true, true, true, true, true, true],
     ),
   },
   {
