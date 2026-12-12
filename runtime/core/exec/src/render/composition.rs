@@ -89,7 +89,7 @@ pub struct ComposedBatch {
 #[derive(Clone)]
 struct Child {
     key: ChildKey,
-    root: Option<Mounted>,
+    root: Option<Rc<Mounted>>,
     minimum: Option<Datum>,
 }
 
@@ -97,7 +97,7 @@ struct Child {
 #[derive(Clone, Default)]
 pub struct Composition {
     renderer: Renderer,
-    root: Option<Mounted>,
+    root: Option<Rc<Mounted>>,
     children: PlanTable<SlotRef, Child>,
 }
 
@@ -123,14 +123,13 @@ impl Composition {
             children: Default::default(),
             output: ComposedBatch::default(),
         };
-        let mut root = self.root.clone();
-        frame.paint(
+        let root = frame.paint(
             Source {
                 evaluator,
                 request,
                 inputs: &PlanTable::new(),
             },
-            &mut root,
+            self.root.as_deref(),
             None,
             0,
         )?;
@@ -195,10 +194,10 @@ impl Frame<'_> {
     fn paint(
         &mut self,
         source: Source<'_>,
-        root: &mut Option<Mounted>,
+        previous: Option<&Mounted>,
         parent: Option<(&SlotRef, &ChildKey)>,
         depth: usize,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Option<Rc<Mounted>>, Refusal> {
         let Source {
             evaluator, request, ..
         } = source;
@@ -212,7 +211,7 @@ impl Frame<'_> {
             .checked_sub(self.counters.fuel_used - start)
             .ok_or(Refusal::Limit)?;
         let mut batch = RenderBatch::default();
-        self.renderer.diff(root, scene, &mut batch)?;
+        let root = self.renderer.render(previous, scene, &mut batch)?;
         self.output.templates.extend(batch.templates);
         for change in batch.changes {
             if let Change::SetRegion {
@@ -242,7 +241,7 @@ impl Frame<'_> {
             };
             self.output.commands.push(command);
         }
-        if let Some(root) = root {
+        if let Some(root) = &root {
             root.visit_slots(&mut |owner, slot, node| {
                 let address = SlotRef {
                     instance: owner.instance.clone(),
@@ -251,7 +250,7 @@ impl Frame<'_> {
                 self.slot(source, address, node, owner.row.as_ref(), depth + 1)
             })?;
         }
-        Ok(())
+        Ok(root.map(Rc::new))
     }
 
     fn slot(
@@ -430,9 +429,8 @@ impl Frame<'_> {
             }
             current.minimum = Some(text);
         } else {
-            if let Some(previous) = same.filter(|old| old.minimum.is_none()) {
-                current.root = previous.root.clone();
-            } else {
+            let previous = same.filter(|old| old.minimum.is_none());
+            if previous.is_none() {
                 self.clear(&address, old);
             }
             let sub = Subscription {
@@ -478,13 +476,13 @@ impl Frame<'_> {
                 &authority,
             );
             eval.query_bindings = child.provider;
-            self.paint(
+            current.root = self.paint(
                 Source {
                     evaluator: &eval,
                     request: &sub,
                     inputs: &inputs,
                 },
-                &mut current.root,
+                previous.and_then(|old| old.root.as_deref()),
                 Some((&address, &current.key)),
                 depth,
             )?;

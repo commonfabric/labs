@@ -62,7 +62,7 @@ impl Read<'_, '_> {
             if matches!(spec, SearchSpec::Text { .. }) {
                 direction = Direction::Descending;
             }
-            let branch = Rc::new(QueryOrder::Ordinal(branch as u64));
+            let branch = ordinal(branch);
             self.charge(parts.len())?;
             let parts = try_map(parts.iter().zip(&source.parts), |(&key, argument)| {
                 self.argument(argument, params).map(|value| (key, value))
@@ -80,10 +80,7 @@ impl Read<'_, '_> {
                 if origins.len() == MAX_ELEMENTS {
                     return Err(Refusal::Limit);
                 }
-                let order = tuple(
-                    vec![branch.clone(), row.order.clone()],
-                    Direction::Ascending,
-                );
+                let order = ascending(branch.clone(), row.order.clone());
                 origins.push((row.id, order));
                 keys.push(self.unary(*key, &row.record)?);
                 selected.push(match source.project {
@@ -153,11 +150,7 @@ impl Read<'_, '_> {
         origins: &[(Id, Rc<QueryOrder>)],
         direction: &Direction,
     ) -> Result<Rows, Refusal> {
-        self.observe(&result.label)?;
-        let Value::Array(hits) = &*result.value else {
-            return Err(Refusal::InvalidInput);
-        };
-        self.charge(hits.len())?;
+        let hits = self.array_items(result)?;
         let mut seen = vec![false; origins.len()];
         let mut output = Vec::with_capacity(hits.len());
         for hit in hits {
@@ -305,10 +298,7 @@ impl Read<'_, '_> {
                     )
                     .map_err(fault)?
             {
-                let label = self
-                    .labels
-                    .join_ids(&value.label, &target.label)
-                    .map_err(|_| Refusal::Refused)?;
+                let label = cfc::join(self.labels, &value.label, &target.label)?;
                 matches.push((distance, ordinal, row, label));
             }
         }

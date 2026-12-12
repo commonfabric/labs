@@ -178,6 +178,16 @@ pub(crate) fn query_fault(fault: RunFault) -> Refusal {
     }
 }
 
+/// Joins two observed labels, refusing evaluation on any kernel error.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+pub(crate) fn join(
+    labels: &mut LabelDictionary,
+    left: &TimedLabel,
+    right: &TimedLabel,
+) -> Result<TimedLabel, Refusal> {
+    labels.join_ids(left, right).map_err(|_| Refusal::Refused)
+}
+
 /// Reads of present and absent rows use the same authenticated bound.
 pub(crate) fn membership(
     world: &World,
@@ -193,9 +203,7 @@ pub(crate) fn membership(
             .map(|policy| &policy.ceiling)
     });
     match bound {
-        Some(bound) => labels
-            .join_ids(declared, bound)
-            .map_err(|_| Refusal::Refused),
+        Some(bound) => join(labels, declared, bound),
         None => Ok(declared.clone()),
     }
 }
@@ -222,9 +230,7 @@ pub(crate) fn project_field(
     {
         return Err(Refusal::Refused);
     }
-    value.label = labels
-        .join_ids(declared, &value.label)
-        .map_err(|_| Refusal::Refused)?;
+    value.label = join(labels, declared, &value.label)?;
     Ok(value)
 }
 
@@ -421,9 +427,7 @@ pub(crate) fn resolve(
         };
         if let Some(class) = policy.bindings.get(&id) {
             if *class != 0 {
-                label = labels
-                    .join_ids(&label, classes.get(class).ok_or(Refusal::Refused)?)
-                    .map_err(|_| Refusal::Refused)?;
+                label = join(labels, &label, classes.get(class).ok_or(Refusal::Refused)?)?;
             }
         } else if def.authorship.is_some()
             || def.represented_principal.is_some()
@@ -465,9 +469,7 @@ pub(crate) fn resolve(
         world.existence.insert(relation, existence);
         memberships.push((Destination::Membership(relation), write(p.write_ceiling)?));
         for (&field, definition) in &def.fields {
-            let declared = labels
-                .join_ids(&floor, &get(definition.floor)?)
-                .map_err(|_| Refusal::Refused)?;
+            let declared = join(labels, &floor, &get(definition.floor)?)?;
             world.field_labels.insert((relation, field), declared);
             let mut destination = write(
                 definition

@@ -18,9 +18,14 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Reserves the input-dependent work of a collection instruction.
-    fn collection(&mut self, frame: &Frame<'_>, id: ValueId, scan: bool) -> Step<(Slot, Datum)> {
-        let slot = frame.slot(id)?.clone();
-        let datum = self.datum(&slot)?;
+    fn collection<'a>(
+        &mut self,
+        frame: &'a Frame<'_>,
+        id: ValueId,
+        scan: bool,
+    ) -> Step<(&'a Slot, Datum)> {
+        let slot = frame.slot(id)?;
+        let datum = self.datum(slot)?;
         self.branch_on()?;
         let len = match &*datum.value {
             Value::Array(values) | Value::Set(values) => values.len(),
@@ -146,7 +151,7 @@ impl Machine<'_, '_, '_> {
                         let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
                         items[position] = value.clone();
-                        self.replace_array(&slot, items)?;
+                        self.replace_array(slot, items)?;
                         (*value.value).clone()
                     }
                     ArraySlice { start, end, .. } => {
@@ -162,7 +167,7 @@ impl Machine<'_, '_, '_> {
                         } else {
                             Some(items.remove(0))
                         };
-                        self.replace_array(&slot, items)?;
+                        self.replace_array(slot, items)?;
                         if let Some(removed) = removed {
                             return self.select(removed);
                         } else {
@@ -188,14 +193,14 @@ impl Machine<'_, '_, '_> {
                         updated.extend(insert);
                         updated.extend_from_slice(&items[end..]);
                         let removed = items[start..end].to_vec();
-                        self.replace_array(&slot, updated)?;
+                        self.replace_array(slot, updated)?;
                         return self.array_result(removed);
                     }
                     ArrayReverse { .. } => {
                         let mut reversed = items.clone();
                         reversed.reverse();
-                        self.replace_array(&slot, reversed)?;
-                        return Ok(Some(slot));
+                        self.replace_array(slot, reversed)?;
+                        return Ok(Some(slot.clone()));
                     }
                     ArrayFill {
                         value, start, end, ..
@@ -204,16 +209,16 @@ impl Machine<'_, '_, '_> {
                         let value = self.arg(frame, *value)?;
                         let mut items = items.clone();
                         items[limits].fill(value);
-                        self.replace_array(&slot, items)?;
-                        return Ok(Some(slot));
+                        self.replace_array(slot, items)?;
+                        return Ok(Some(slot.clone()));
                     }
                     ArraySort {
                         compare, captures, ..
                     } => {
                         let captures = self.branch_arguments(frame, captures)?;
                         let items = self.sort(items, *compare, &captures, calls)?;
-                        self.replace_array(&slot, items)?;
-                        return Ok(Some(slot));
+                        self.replace_array(slot, items)?;
+                        return Ok(Some(slot.clone()));
                     }
                     _ => return Err(Failure::invalid_plan()),
                 }
@@ -349,8 +354,8 @@ impl Machine<'_, '_, '_> {
                 MapSet { value, .. } => Some(self.arg(frame, *value)?),
                 _ => None,
             };
-            self.put(&slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
-            return Ok(Some(slot));
+            self.put(slot, probe.ok_or_else(Failure::invalid_plan)?, value)?;
+            return Ok(Some(slot.clone()));
         }
         let data = current.value.as_ref();
         let len = match data {
@@ -359,7 +364,7 @@ impl Machine<'_, '_, '_> {
             _ => return Err(Failure::invalid_value()),
         };
         let index = match &probe {
-            Some(key) => self.position(&slot, data, key, len)?,
+            Some(key) => self.position(slot, data, key, len)?,
             None => None,
         };
         let result = match (op, data) {
@@ -385,7 +390,7 @@ impl Machine<'_, '_, '_> {
                 } else {
                     Value::Set(vec![])
                 };
-                self.mutate(&slot, empty)?;
+                self.mutate(slot, empty)?;
                 Value::Undefined
             }
             (MapDelete { .. } | SetDelete { .. }, _) => {
@@ -400,7 +405,7 @@ impl Machine<'_, '_, '_> {
                         }
                         _ => return Err(Failure::invalid_plan()),
                     }
-                    self.mutate(&slot, modified)?;
+                    self.mutate(slot, modified)?;
                 }
                 Value::Bool(index.is_some())
             }

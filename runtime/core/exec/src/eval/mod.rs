@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 
 use crate::runtime::{ExecutionOrigin, Run, SnapshotReader, Staged, execute};
-use crate::{Datum, Refusal, RowKey, Value, VerifiedPlan, World, cfc::Session};
+use crate::{
+    Datum, Refusal, RowKey, Value, VerifiedPlan, World,
+    cfc::{self, Session},
+};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
@@ -94,6 +97,7 @@ pub struct Evaluator<'a> {
     /// Optional measurements for trusted execution and replay.
     pub derivations: Option<&'a DerivationCounters>,
     pub audit: Option<&'a Audit<'a>>,
+    #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub reader: Option<&'a dyn SnapshotReader>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
@@ -106,6 +110,19 @@ pub struct Evaluator<'a> {
 }
 
 impl<'a> Evaluator<'a> {
+    /// Returns the optional host read capability. Browser execution has
+    /// only the rows and views supplied by delivery.
+    pub(crate) fn snapshot_reader(&self) -> Option<&'a dyn SnapshotReader> {
+        #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+        {
+            self.reader
+        }
+        #[cfg(all(not(feature = "server"), target_arch = "wasm32"))]
+        {
+            None
+        }
+    }
+
     /// Starts an evaluator from a verifier-issued handle.
     pub fn new(
         plan: &'a VerifiedPlan<'a>,
@@ -123,6 +140,7 @@ impl<'a> Evaluator<'a> {
             bindings,
             policies: Some(&world.policies),
             writer_authority,
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
             reader: None,
             derivations: None,
             audit: None,
@@ -268,17 +286,7 @@ impl<'a> Evaluator<'a> {
                 let definition = self.plan().queries.get(&query).ok_or(Refusal::Refused)?;
                 let mut caller = args.iter();
                 for param in &definition.parameters {
-                    let value = match param.source {
-                        ParameterSource::Caller => caller.next().cloned(),
-                        ParameterSource::Input { input }
-                            if self.world.inputs.contains_key(&input) =>
-                        {
-                            Some(self.input(input, labels)?)
-                        }
-                        _ => self.session.parameter(&param.source, labels).or_else(|| {
-                            self.world.query_parameters.get(&(query, param.id)).cloned()
-                        }),
-                    };
+                    let value = self.parameter_value(query, param, &mut caller, labels)?;
                     if param.id == *parameter {
                         return value.map(|value| value.label).ok_or(Refusal::Refused);
                     }
@@ -290,9 +298,7 @@ impl<'a> Evaluator<'a> {
                 for term in terms {
                     let operand = self.expression_label(term, query, args, labels)?;
                     result = Some(match result {
-                        Some(previous) => labels
-                            .join_ids(&previous, &operand)
-                            .map_err(|_| Refusal::Refused)?,
+                        Some(previous) => cfc::join(labels, &previous, &operand)?,
                         None => operand,
                     });
                 }
@@ -422,7 +428,6 @@ impl<'a> Evaluator<'a> {
             labels,
             budget,
         )
-        .map_err(|_| Refusal::Refused)
     }
 
     /// Preserves observations of unavailable support without publishing partial writes.
@@ -520,7 +525,7 @@ impl<'a> Evaluator<'a> {
             &contextual
         };
         self.check_arguments_except(function, &args, guarded)?;
-        execute(self, world, function, args, origin, labels, budget).map_err(|_| Refusal::Refused)
+        execute(self, world, function, args, origin, labels, budget)
     }
 
     pub(crate) fn check_arguments(
@@ -594,9 +599,7 @@ impl<'a> Evaluator<'a> {
         let declared = &self.world.field_labels[&(row.relation, *field)];
         for label in [&data.existence, declared] {
             if label != &labels.public() {
-                value.label = labels
-                    .join_ids(&value.label, label)
-                    .map_err(|_| Refusal::Refused)?;
+                value.label = cfc::join(labels, &value.label, label)?;
             }
         }
         if let TypeDef::Optional { .. } = self.plan.types[def.ty.0 as usize]

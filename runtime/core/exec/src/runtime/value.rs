@@ -140,12 +140,15 @@ impl ScalarKey {
 
 /// A value with its own label. Nested data retains labels on its components.
 #[derive(Clone)]
+#[cfg_attr(target_arch = "wasm32", repr(C))]
 pub struct Datum {
+    // Put the discriminant niche first on Wasm so Option and Result
+    // can copy the remaining fields together.
+    nested_aliases: bool,
     pub value: Rc<Value>,
-    pub label: TimedLabel,
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
-    nested_aliases: bool,
+    pub label: TimedLabel,
     pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
 }
 
@@ -183,12 +186,7 @@ const _: () = assert!(
 impl Datum {
     /// Labels a scalar or the shape of a compound value.
     pub fn new(value: Value, label: TimedLabel) -> Self {
-        let height = value
-            .children()
-            .map(|child| child.height.saturating_add(1))
-            .max()
-            .unwrap_or(0);
-        let nested_aliases = value.children().any(Datum::has_aliases);
+        let (height, nested_aliases) = value.shape();
         Self {
             value: Rc::new(value),
             label,
@@ -216,13 +214,7 @@ impl Datum {
     }
 
     pub(super) fn refresh_shape(&mut self) {
-        self.height = self
-            .value
-            .children()
-            .map(|v| v.height + 1)
-            .max()
-            .unwrap_or(0);
-        self.nested_aliases = self.value.children().any(Datum::has_aliases);
+        (self.height, self.nested_aliases) = self.value.shape();
     }
 
     pub(super) fn append_child(&mut self, child: &Datum) {
@@ -241,6 +233,17 @@ impl Datum {
 }
 
 impl Value {
+    /// Collects both shape properties in one traversal of the immediate children.
+    fn shape(&self) -> (usize, bool) {
+        let mut height = 0;
+        let mut aliases = false;
+        for child in self.children() {
+            height = height.max(child.height.saturating_add(1));
+            aliases |= child.has_aliases();
+        }
+        (height, aliases)
+    }
+
     /// Estimates the allocation of this value's own data and shared child slots.
     pub(crate) fn allocation_bytes(&self) -> usize {
         let payload = match self {

@@ -525,33 +525,36 @@ impl Machine<'_, '_, '_> {
             } => {
                 let reference = self.arg(frame, *reference)?;
                 let arguments = self.frozen_args(frame, arguments)?;
-                return self.relational(Read::QueryRef(reference, arguments, cardinality.clone()));
+                return self
+                    .relational(|| Read::QueryRef(reference, arguments, cardinality.clone()));
             }
             TextSearch { query, arguments } | Nearest { query, arguments } => {
                 let arguments = self.frozen_args(frame, arguments)?;
-                return self.relational(if matches!(instruction.operation, TextSearch { .. }) {
-                    Read::TextSearch(*query, arguments)
-                } else {
-                    Read::Nearest(*query, arguments)
+                return self.relational(|| {
+                    if matches!(instruction.operation, TextSearch { .. }) {
+                        Read::TextSearch(*query, arguments)
+                    } else {
+                        Read::Nearest(*query, arguments)
+                    }
                 });
             }
             CollectionRead { collection } => {
                 let collection = self.arg(frame, *collection)?;
-                return self.relational(Read::Collection(collection));
+                return self.relational(|| Read::Collection(collection));
             }
             CollectionPointRead {
                 collection,
                 reference,
             } => {
                 let (collection, reference) = self.pair(frame, *collection, *reference)?;
-                return self.relational(Read::CollectionPoint(collection, reference));
+                return self.relational(|| Read::CollectionPoint(collection, reference));
             }
             OutputRead {
                 output,
                 cardinality,
             } => {
                 let output = self.arg(frame, *output)?;
-                return self.relational(Read::Output(output, cardinality.clone()));
+                return self.relational(|| Read::Output(output, cardinality.clone()));
             }
             CollectionAppend { collection, value }
             | CollectionInsert {
@@ -706,13 +709,12 @@ impl Machine<'_, '_, '_> {
                 let binding = self
                     .environment
                     .world
-                    .embeddings
-                    .get(sink)
+                    .embedding(sink)
                     .filter(|binding| binding.dimension > 0)
                     .ok_or_else(Failure::policy_unavailable)?;
                 input.label = self.operation_label()?;
                 let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
-                    let mut response = self.read(Read::Embedding {
+                    let mut response = self.read(|| Read::Embedding {
                         sink: sink.clone(),
                         model: binding.model,
                         dimension: binding.dimension,
@@ -794,7 +796,7 @@ impl Machine<'_, '_, '_> {
         self.result(value, false)
     }
 
-    fn relational(&mut self, request: Read) -> Step<Option<Slot>> {
+    fn relational(&mut self, request: impl FnOnce() -> Read) -> Step<Option<Slot>> {
         Ok(Some(Slot::immutable(self.read(request)?)))
     }
 
