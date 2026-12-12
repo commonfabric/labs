@@ -116,6 +116,9 @@ async function rebuildFixture(dir: string) {
   expect(decoder.decode(result.stdout).trimEnd().split("\n").at(-1)).toBe(
     command.join(" "),
   );
+  expect(await Deno.readTextFile(dir + "/public/index.html")).toContain(
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+  );
   const descriptor = JSON.parse(await Deno.readTextFile(config));
   descriptor.listen = "127.0.0.1:0";
   await Deno.writeTextFile(config, JSON.stringify(descriptor));
@@ -320,6 +323,12 @@ describe("serve", () => {
         chrome(async (page) => {
           const response = await page.goto("http://" + local);
           const main = (await response!.text()).split("</main>")[0];
+          expect(
+            await page.locator('head meta[name="viewport"]').getAttribute(
+              "content",
+            ),
+          )
+            .toBe("width=device-width,initial-scale=1");
           expect(main).toContain("Garden club");
           expect(main.match(/<article\b/g)).toHaveLength(30);
           expect(main).toContain("When do we plant?");

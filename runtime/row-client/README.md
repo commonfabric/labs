@@ -137,6 +137,14 @@ contract. The [browser adapter](../core/abi/browser-codec.ts) translates between
 the host and the four Wasm exports. The host integration test builds release
 Wasm and replays messages from the Rust server encoder.
 
+The worker bridge offers `deliverAndTick` for an isolated live frame. When the
+host is idle, it gives queued messages one event loop turn to join the batch. If
+the frame is still alone, the worker returns both replies in one message and the
+host applies the changes immediately. The entry counter still records one
+`deliver` and one `tick`. A burst shares an animation frame tick. Messages
+arriving after a tick has started collect for the next frame. Initial views,
+subscription replies, and recovery use the animation frame scheduler.
+
 After a sequence gap, the host delivers a space's frame deltas and outcomes
 together once all its recovering subscriptions install replacement baselines.
 Each baseline covers earlier deltas for its view. Frames for spaces with

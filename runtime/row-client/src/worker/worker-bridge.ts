@@ -2,10 +2,15 @@
 
 import type { Bytes } from "../protocol/mod.ts";
 import type { CoreBridge } from "./core-bridge.ts";
-import type { WorkerCall, WorkerReply, WorkerRequest } from "./messages.ts";
+import type {
+  WorkerCall,
+  WorkerReply,
+  WorkerRequest,
+  WorkerResult,
+} from "./messages.ts";
 
 interface PendingCall {
-  readonly resolve: (reply: Bytes) => void;
+  readonly resolve: (reply: WorkerResult) => void;
   readonly reject: (error: Error) => void;
 }
 
@@ -57,14 +62,14 @@ export function openWorkerCore(
       onReady?.();
       return;
     }
-    transferred += data.bytes.byteLength;
+    transferred += data.bytes.byteLength + (data.tick?.byteLength ?? 0);
     const call = calls.get(data.id);
     if (!call) {
       stop(new Error("Unexpected browser core reply"));
       return;
     }
     calls.delete(data.id);
-    call.resolve(data.bytes);
+    call.resolve(data);
   };
   worker.onmessageerror = () => stop(new Error("Invalid browser core reply"));
   worker.onerror = (error) => {
@@ -90,7 +95,11 @@ export function openWorkerCore(
     throw failure;
   }
 
-  function call(request: WorkerCall): Promise<Bytes> {
+  async function call(request: WorkerCall): Promise<Bytes> {
+    return (await exchange(request)).bytes;
+  }
+
+  function exchange(request: WorkerCall): Promise<WorkerResult> {
     if (failure) return Promise.reject(failure);
     return new Promise((resolve, reject) => {
       calls.set(request.id, { resolve, reject });
@@ -112,6 +121,16 @@ export function openWorkerCore(
     core: {
       deliver: (bytes) =>
         call({ id: ++nextId, entry: "deliver", bytes: bytes.slice() }),
+      async deliverAndTick(bytes, nowMs) {
+        const result = await exchange({
+          id: ++nextId,
+          entry: "deliver",
+          bytes: bytes.slice(),
+          nowMs,
+        });
+        if (!result.tick) throw new Error("Missing worker tick");
+        return [result.bytes, result.tick];
+      },
       submit: (bytes, nowMs) =>
         call({ id: ++nextId, entry: "submit", bytes: bytes.slice(), nowMs }),
       tick: (nowMs) => call({ id: ++nextId, entry: "tick", nowMs }),

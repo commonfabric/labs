@@ -1,5 +1,6 @@
 /** Dedicated worker entry that owns one browser core instance. */
 
+import { readCoreReply } from "../protocol/binary.ts";
 import type { CoreBridge } from "./core-bridge.ts";
 import type { WorkerCall, WorkerReply, WorkerRequest } from "./messages.ts";
 import { bindWasmCore } from "./wasm.ts";
@@ -49,14 +50,20 @@ async function load(
   return bindWasmCore(instance.exports);
 }
 
-function run(core: CoreBridge, call: WorkerCall): Promise<void> | void {
+/** Keeps the two ABI buffers separate even when they share one reply. */
+async function run(core: CoreBridge, call: WorkerCall): Promise<void> {
   if (failed) return;
-  const result = execute(core, call);
-  const reply = (bytes: Uint8Array<ArrayBuffer>) => {
+  const bytes = await execute(core, call);
+  if (call.entry === "deliver" && call.nowMs !== undefined) {
+    readCoreReply(bytes);
+    const tick = await core.tick(call.nowMs);
+    scope.postMessage({ id: call.id, bytes, tick }, [
+      bytes.buffer,
+      tick.buffer,
+    ]);
+  } else {
     scope.postMessage({ id: call.id, bytes }, [bytes.buffer]);
-  };
-  if (result instanceof Promise) return result.then(reply);
-  reply(result);
+  }
 }
 
 function execute(core: CoreBridge, call: WorkerCall) {

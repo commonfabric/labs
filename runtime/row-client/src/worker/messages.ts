@@ -4,7 +4,11 @@ import type { Bytes } from "../protocol/mod.ts";
 import type { UnsubscribeTarget } from "./core-bridge.ts";
 
 type Call =
-  | { readonly entry: "deliver"; readonly bytes: Bytes }
+  | {
+    readonly entry: "deliver";
+    readonly bytes: Bytes;
+    readonly nowMs?: number;
+  }
   | { readonly entry: "submit"; readonly bytes: Bytes; readonly nowMs: number }
   | { readonly entry: "tick"; readonly nowMs: number }
   | { readonly entry: "unsubscribe"; readonly target: UnsubscribeTarget };
@@ -17,8 +21,15 @@ export type WorkerRequest =
   | { readonly source: string | WebAssembly.Module | Bytes }
   | WorkerCall;
 
+/** A delivery may carry the following tick in a second owned buffer. */
+export interface WorkerResult {
+  readonly id: number;
+  readonly bytes: Bytes;
+  readonly tick?: Bytes;
+}
+
 /** A transferred reply or a fatal worker failure. */
 export type WorkerReply =
   | { readonly ready: true }
-  | { readonly id: number; readonly bytes: Bytes }
+  | WorkerResult
   | { readonly failed: true };
