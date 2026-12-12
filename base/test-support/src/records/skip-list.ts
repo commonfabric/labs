@@ -66,12 +66,12 @@ export function skipListOf(
   units: readonly { unit: string; skip: readonly string[] }[],
   results?: Pick<ResultsDeclaration, "qualifiedByFile">,
 ): SkipList {
-  const skips: SkipList = {};
-  for (const { unit, skip } of units) {
-    if (skip.length === 0) continue;
-    skips[unit] = results?.qualifiedByFile
-      ? skip.map((name) => unqualifiedName(unit, name))
-      : [...skip];
-  }
-  return skips;
+  return Object.fromEntries(
+    units.filter(({ skip }) => skip.length > 0).map(({ unit, skip }) => [
+      unit,
+      results?.qualifiedByFile
+        ? skip.map((name) => unqualifiedName(unit, name))
+        : [...skip],
+    ]),
+  );
 }

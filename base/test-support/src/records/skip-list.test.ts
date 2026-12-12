@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
-import { parseSkipList, serializeSkipList } from "./skip-list.ts";
+import { parseSkipList, serializeSkipList, skipListOf } from "./skip-list.ts";
 
 describe("skip-list", () => {
   it("parses what it serializes", () => {
@@ -30,5 +30,25 @@ describe("skip-list", () => {
       ["a.test.ts", []],
     ]);
     expect(Object.getPrototypeOf(skips)).toBe(Object.prototype);
+  });
+
+  describe("skipListOf()", () => {
+    it("names only the units that have something to skip", () => {
+      expect(skipListOf([
+        { unit: "a.test.ts", skip: ["outer > leaf"] },
+        { unit: "b.test.ts", skip: [] },
+        { unit: "__proto__", skip: ["leaf"] },
+      ])).toEqual(Object.fromEntries([
+        ["a.test.ts", ["outer > leaf"]],
+        ["__proto__", ["leaf"]],
+      ]));
+    });
+
+    it("gives a name qualified by its file back as the runner knows it", () => {
+      const units = [{ unit: "a.test.ts", skip: ["a.test.ts::outer > leaf"] }];
+      expect(skipListOf(units, { qualifiedByFile: true }))
+        .toEqual({ "a.test.ts": ["outer > leaf"] });
+      expect(skipListOf(units)).toEqual({ "a.test.ts": units[0]!.skip });
+    });
   });
 });
