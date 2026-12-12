@@ -726,7 +726,7 @@ mod tests {
         );
         let work = store.take_work();
         assert_eq!(work.syncs, 1, "{work:?}");
-        assert_eq!(work.full_syncs, 0, "{work:?}");
+        assert_eq!(work.full_syncs, 1, "{work:?}");
         assert_eq!(work.transactions, 0, "{work:?}");
         assert_eq!(read(&store.db), ["before"]);
 

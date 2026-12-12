@@ -172,6 +172,7 @@ static int discard_unsynced_wal(ObservedFile *file, int fd) {
         fcntl(fd, F_FULLFSYNC, 0) != 0) {
         return SQLITE_IOERR_FSYNC;
     }
+    full_syncs++;
     return SQLITE_OK;
 }
 #endif
