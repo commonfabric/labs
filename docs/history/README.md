@@ -88,6 +88,8 @@ add these keys at the top of that block instead of adding a second block.
 
 ## Index
 
+- [Compiled row Gate A record](compiled-row-gate-a-record.md) — 2026-12-12
+
 [`INDEX.md`](INDEX.md) lists every archived document, one line each, grouped by
 what kind of record it is. When you archive a document, or create one here,
 add its line there.
