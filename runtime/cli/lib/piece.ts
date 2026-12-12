@@ -2960,7 +2960,8 @@ export async function setPiecePattern(
  * already holds that id, before either pin, as the update would; the update
  * checks all three again when it commits. On a serving deployment that takes
  * neither revision option, either refuses as the update would, before the
- * piece is read.
+ * piece is read, and so does `options.origin` on one whose verbs take no
+ * origin (`origin-unsupported`).
  *
  * @throws Error when the address redirects to a piece in another space, as
  * the update would; PieceSourceChangedError when the piece is off
@@ -2974,7 +2975,7 @@ export async function checkPiecePattern(
   entry: EntryConfig,
   options: Pick<
     SetPiecePatternOptions,
-    "expectedPattern" | "expectedRevision" | "revisionId"
+    "expectedPattern" | "expectedRevision" | "revisionId" | "origin"
   > = {},
   deps: PieceOperationDependencies = {},
 ): Promise<PatternCompatibilityReport> {
@@ -2999,7 +3000,7 @@ export async function checkPiecePattern(
       revisions: options.expectedRevision !== undefined ||
         options.revisionId !== undefined,
       scope: servedScope(target.scope) !== undefined,
-      origin: false,
+      origin: options.origin !== undefined,
     }, "so the update would not be sent.");
   }
   // Served, the piece whose scope was checked above is the piece reviewed:

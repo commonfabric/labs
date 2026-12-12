@@ -6086,7 +6086,10 @@ export async function checkPieceSourceFromCommand(
     report = await (deps.checkPiecePattern ?? checkPiecePattern)(
       config,
       localPatternEntry(mainPath, options),
-      setsrcPins(options),
+      {
+        ...setsrcPins(options),
+        ...(options.origin === undefined ? {} : { origin: options.origin }),
+      },
     );
   } catch (error) {
     const refusal = setsrcRefusal(error);

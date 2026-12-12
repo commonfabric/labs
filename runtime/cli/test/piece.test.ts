@@ -6425,6 +6425,10 @@ describe("cli piece parsing", () => {
     expect(await row(unserved, { expectedRevision: "revision-1" }))
       .toEqual(both("revision-unsupported"));
     expect(await row(unserved, {})).toEqual(both("lifecycle-unsupported"));
+    // An origin on a deployment whose verbs take none (#10535 round 5,
+    // finding 3).
+    expect(await row(revisions, { origin: "system:entered.tsx" }))
+      .toEqual(both("origin-unsupported"));
   });
 
   it("checks one served target: the piece whose scope it checked is the piece whose compatibility it reviews (#10535 round 5, finding 2)", async () => {
@@ -6465,6 +6469,35 @@ describe("cli piece parsing", () => {
       },
     );
     expect(report.compatible).toBe(false);
+  });
+
+  it("gives `setsrc --check` the `--origin` the update would carry (#10535 round 5, finding 3)", async () => {
+    let checked: unknown;
+    await checkPieceSourceFromCommand(
+      {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: ID,
+        cell: PIECE,
+        origin: "system:entered.tsx",
+        revisionId: "cfs-1",
+      },
+      "/repo/pattern.tsx",
+      {
+        checkPiecePattern: (_config, _entry, options) => {
+          checked = options;
+          return Promise.resolve({
+            compatible: true,
+            issues: {},
+            candidate: { identity: "C".repeat(43), symbol: "default" },
+          });
+        },
+      },
+    );
+    expect(checked).toEqual({
+      revisionId: "cfs-1",
+      origin: "system:entered.tsx",
+    });
   });
 
   it("ends a `setsrc --check` refused `revision-unsupported` with the update's exit status for it", async () => {
