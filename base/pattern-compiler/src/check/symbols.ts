@@ -115,6 +115,26 @@ export function containingBody(node: ts.Node): Body | undefined {
   }
 }
 
+/** Visits the callable's own return expressions, including an arrow body. */
+export function forEachReturnExpression(
+  body: Body,
+  visit: (expression: ts.Expression) => void,
+): void {
+  if (!ts.isBlock(body.body)) {
+    visit(body.body);
+    return;
+  }
+  const visitStatement = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isReturnStatement(node) && node.expression) {
+      visit(node.expression);
+      return;
+    }
+    ts.forEachChild(node, visitStatement);
+  };
+  visitStatement(body.body);
+}
+
 export function walk(node: ts.Node, visit: (node: ts.Node) => void): void {
   visit(node);
   ts.forEachChild(node, (child) => walk(child, visit));

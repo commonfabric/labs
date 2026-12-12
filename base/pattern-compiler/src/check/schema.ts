@@ -9,6 +9,7 @@ import {
   boundType,
   constInitializer,
   containingBody,
+  forEachReturnExpression,
   isBody,
   resolveValue,
   signatureTypeBindings,
@@ -743,7 +744,7 @@ export class SchemaChecks {
     }
   }
 
-  /** Checks concrete return expressions when an inferred return erases to `never`. */
+  /** Checks inferred returns individually because a union can erase `never`. */
   #storedReturn(
     signature: ts.Signature,
     body: Body,
@@ -751,21 +752,33 @@ export class SchemaChecks {
     seen: Set<ts.Type>,
     concrete: CheckedBindings,
   ): void {
-    const type = this.#checker.getReturnTypeOfSignature(signature);
-    if (
-      body.type || !ts.isBlock(body.body) || !(type.flags & ts.TypeFlags.Never)
-    ) {
-      this.#stored(type, body.type ?? body.body, rule, seen, concrete);
+    if (body.type) {
+      this.#stored(
+        this.#checker.getReturnTypeOfSignature(signature),
+        body.type,
+        rule,
+        seen,
+        concrete,
+      );
       return;
     }
-    const visit = (node: ts.Node): void => {
-      if (isBody(node)) return;
-      if (ts.isReturnStatement(node) && node.expression) {
-        this.#stored(type, node.expression, rule, seen, concrete);
+    const bindings = signatureTypeBindings(this.#checker, signature, concrete);
+    const check = (expression: ts.Expression): void => {
+      const value = unwrap(expression);
+      if (ts.isConditionalExpression(value)) {
+        check(value.whenTrue);
+        check(value.whenFalse);
+        return;
       }
-      ts.forEachChild(node, visit);
+      this.#stored(
+        this.#checker.getTypeAtLocation(expression),
+        expression,
+        rule,
+        seen,
+        bindings,
+      );
     };
-    visit(body.body);
+    forEachReturnExpression(body, check);
   }
 
   // A wrapper can erase its argument before TypeScript exposes the stored type.
@@ -894,28 +907,37 @@ export class SchemaChecks {
     });
   }
 
-  /** Reads a generic indexed access once its object and keys are bound. */
+  /** Resolves each step of an indexed access under the concrete bindings. */
   #indexedTypes(
-    indexed: ts.IndexedAccessType,
+    type: ts.Type,
     concrete: CheckedBindings,
+    seen = new Set<ts.Type>(),
   ): ts.Type[] {
-    const object = boundType(indexed.objectType, concrete);
-    const key = boundType(indexed.indexType, concrete);
-    return (key.isUnion() ? key.types : [key]).flatMap((part) => {
-      if (part.isStringLiteral() || part.isNumberLiteral()) {
-        const property = object.getProperty(String(part.value));
-        if (property) return [this.#checker.getTypeOfSymbol(property)];
-      }
-      const kind = part.flags & ts.TypeFlags.NumberLike
-        ? ts.IndexKind.Number
-        : part.flags & ts.TypeFlags.StringLike
-        ? ts.IndexKind.String
-        : undefined;
-      const type = kind === undefined
-        ? undefined
-        : this.#checker.getIndexTypeOfType(object, kind);
-      return type ? [type] : [];
-    });
+    type = boundType(type, concrete);
+    if (!(type.flags & ts.TypeFlags.IndexedAccess)) return [type];
+    if (seen.has(type)) return [];
+    const path = new Set(seen).add(type);
+    const { objectType, indexType } = type as ts.IndexedAccessType;
+    const keys = this.#indexedTypes(indexType, concrete, path).flatMap((key) =>
+      key.isUnion() ? key.types : [key]
+    );
+    return this.#indexedTypes(objectType, concrete, path).flatMap((object) =>
+      keys.flatMap((key) => {
+        if (key.isStringLiteral() || key.isNumberLiteral()) {
+          const property = object.getProperty(String(key.value));
+          if (property) return [this.#checker.getTypeOfSymbol(property)];
+        }
+        const kind = key.flags & ts.TypeFlags.NumberLike
+          ? ts.IndexKind.Number
+          : key.flags & ts.TypeFlags.StringLike
+          ? ts.IndexKind.String
+          : undefined;
+        const field = kind === undefined
+          ? undefined
+          : this.#checker.getIndexTypeOfType(object, kind);
+        return field ? [field] : [];
+      })
+    );
   }
 
   #stored(
@@ -943,9 +965,7 @@ export class SchemaChecks {
     if (seen.has(type)) return;
     seen = new Set(seen).add(type);
     if (type.flags & ts.TypeFlags.IndexedAccess && concrete.size) {
-      for (
-        const part of this.#indexedTypes(type as ts.IndexedAccessType, concrete)
-      ) {
+      for (const part of this.#indexedTypes(type, concrete)) {
         this.#stored(part, node, rule, seen, concrete);
       }
       return;

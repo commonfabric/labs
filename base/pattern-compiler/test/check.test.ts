@@ -854,6 +854,18 @@ describe("checkPattern()", () => {
       expect(check(source("string")).diagnostics).toEqual([]);
     });
 
+    it("checks chained indexed access against the concrete wrapper argument", () => {
+      const source = (value: string) =>
+        imports + `
+        type Box<T extends { inner: { value: unknown } }> = Collection<{ value: T["inner"]["value"] }>;
+        pattern<{ rows: Box<{ inner: { value: ${value}; unrelated: null } }> }>(() => ({}));
+      `;
+      expect(diagnosticSpans(source("string | null"), "LANG-96")).toEqual([
+        'T["inner"]["value"]',
+      ]);
+      expect(check(source("string")).diagnostics).toEqual([]);
+    });
+
     it("checks erased generic helper returns inside an inferred callable output", () => {
       const source = (value: string, load: string) =>
         imports + `
@@ -877,6 +889,31 @@ describe("checkPattern()", () => {
         expect(check(source("string", load)).diagnostics).toEqual([]);
       }
     });
+
+    for (
+      const [form, load] of [
+        ["conditional", '(cond: boolean) => cond ? rows<Nullable>() : "ok"'],
+        [
+          "block",
+          '(cond: boolean) => { if (cond) return rows<Nullable>(); return "ok"; }',
+        ],
+      ]
+    ) {
+      it(`checks erased returns in a ${form} with a string branch`, () => {
+        const source = (value: string) =>
+          imports + `
+          type Nullable = { value: ${value} };
+          function rows<T extends object>(): Collection<T> {
+            throw new Error("unavailable");
+          }
+          pattern<{}>(() => ({ load: ${load} }));
+        `;
+        expect(diagnosticSpans(source("string | null"), "LANG-97")).toEqual([
+          "string | null",
+        ]);
+        expect(check(source("string")).diagnostics).toEqual([]);
+      });
+    }
 
     const wrappers = {
       Collection: "Collection<Row>",
@@ -1095,6 +1132,42 @@ describe("checkPattern()", () => {
         });
       `;
       expect(diagnosticSpans(source, "LANG-46")).toEqual(["alias.row.count++"]);
+    });
+
+    it("tracks property rebindings shared by aliases of a local object", () => {
+      const source = imports + `
+        type Row = { count: number };
+        pattern<{ rows: Row[] }>(({ rows }) => {
+          const holder = { row: { count: 0 } };
+          const alias = holder;
+          alias.row = rows[0];
+          holder.row.count++;
+          const another = { row: { count: 0 } };
+          another.row.count++;
+          return {};
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-46")).toEqual([
+        "holder.row.count++",
+      ]);
+    });
+
+    it("tracks a stored row moved between fields of an aliased object", () => {
+      const source = imports + `
+        type Row = { count: number };
+        pattern<{ rows: Row[] }>(({ rows }) => {
+          const holder = { row: { count: 0 }, saved: rows[0] };
+          const alias = holder;
+          alias.row = holder.saved;
+          alias.row.count++;
+          holder.row.count++;
+          return {};
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-46")).toEqual([
+        "alias.row.count++",
+        "holder.row.count++",
+      ]);
     });
 
     it("requires a writable reference for inputs passed through a pattern bind", () => {

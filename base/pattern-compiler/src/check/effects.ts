@@ -9,6 +9,7 @@ import {
   bodyOf,
   constInitializer,
   containingBody,
+  forEachReturnExpression,
   isAssignment,
   isBody,
   memberKey,
@@ -194,6 +195,7 @@ export class EffectChecks {
   }
 
   finish(): void {
+    this.#mergePropertyRebindings();
     for (const { target, node } of this.#writes) {
       this.#write(
         target,
@@ -301,6 +303,43 @@ export class EffectChecks {
     }
   }
 
+  /** Shares field assignments through stable aliases of the same local object. */
+  #mergePropertyRebindings(): void {
+    for (const [symbol, sources] of this.#rebindings) {
+      const object = this.#localObjectBinding(symbol);
+      if (object === symbol) continue;
+      // Origin tracing follows the alias initializer back to this binding.
+      const existing = this.#rebindings.get(object) ?? [];
+      for (const source of sources) existing.push(source);
+      this.#rebindings.set(object, existing);
+      this.#rebindings.delete(symbol);
+    }
+  }
+
+  /** Follows local initializers while both bindings keep the same identity. */
+  #localObjectBinding(symbol: ts.Symbol): ts.Symbol {
+    const seen = new Set<ts.Symbol>();
+    let current = symbol;
+    while (!seen.has(current) && !this.#assignments.has(current)) {
+      const declaration = current.valueDeclaration;
+      if (
+        !declaration || !ts.isVariableDeclaration(declaration) ||
+        !declaration.initializer || !containingBody(declaration)
+      ) break;
+      const source = unwrap(declaration.initializer);
+      if (!ts.isIdentifier(source)) break;
+      const binding = symbolAt(this.#checker, source);
+      if (
+        !binding?.valueDeclaration ||
+        !containingBody(binding.valueDeclaration) ||
+        this.#assignments.has(binding)
+      ) break;
+      seen.add(current);
+      current = binding;
+    }
+    return seen.has(current) ? symbol : current;
+  }
+
   #rootFrame(root: Root): Frame {
     const parameters = new Map<ts.ParameterDeclaration, readonly Origin[]>();
     const kinds = root.kind === "pattern"
@@ -355,8 +394,10 @@ export class EffectChecks {
             (key === suffix[index] || key === "[]" || suffix[index] === "[]")
           )
         ) continue;
+        // A field assignment can read a sibling field on the same object.
+        const sourceSeen = source.targetPath.length ? seen : path;
         result.push(
-          this.#origins(source.value, frame, path, [
+          this.#origins(source.value, frame, sourceSeen, [
             ...source.sourcePath,
             ...suffix.slice(source.targetPath.length),
           ]),
@@ -625,18 +666,10 @@ export class EffectChecks {
   ): Origin[] {
     if (seen.has(body)) return [];
     const path = new Set(seen).add(body);
-    if (!ts.isBlock(body.body)) {
-      return this.#origins(body.body, frame, path, suffix);
-    }
     const result: Origin[][] = [];
-    const visit = (node: ts.Node): void => {
-      if (isBody(node)) return;
-      if (ts.isReturnStatement(node) && node.expression) {
-        result.push(this.#origins(node.expression, frame, path, suffix));
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(body.body);
+    forEachReturnExpression(body, (expression) => {
+      result.push(this.#origins(expression, frame, path, suffix));
+    });
     return result.flat();
   }
 
