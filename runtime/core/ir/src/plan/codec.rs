@@ -696,8 +696,18 @@ impl<'a> Reader<'a> {
     fn key<K: Wire>(&mut self, previous: &mut Option<&'a [u8]>) -> Result<K> {
         let start = self.position();
         let key = K::read(self)?;
-        check_key(previous, &self.bytes[start..self.position()])?;
+        self.check_key(previous, start)?;
         Ok(key)
+    }
+
+    /// Compares the original byte ranges in one place for every key type.
+    #[inline(never)]
+    fn check_key(&self, previous: &mut Option<&'a [u8]>, start: usize) -> Result<()> {
+        let key = &self.bytes[start..self.position()];
+        if previous.replace(key).is_some_and(|prior| prior >= key) {
+            return Err(CodecError::UnorderedKey);
+        }
+        Ok(())
     }
 
     fn position(&self) -> usize {
@@ -711,13 +721,6 @@ impl<'a> Reader<'a> {
             Err(CodecError::TrailingBytes)
         }
     }
-}
-
-fn check_key<'a>(previous: &mut Option<&'a [u8]>, key: &'a [u8]) -> Result<()> {
-    if previous.replace(key).is_some_and(|prior| prior >= key) {
-        return Err(CodecError::UnorderedKey);
-    }
-    Ok(())
 }
 
 pub(super) trait Wire: Sized {

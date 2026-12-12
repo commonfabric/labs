@@ -26,15 +26,11 @@ fn mapping(table: &'static [(u32, &str)], point: u32) -> Option<&'static str> {
 }
 
 fn decompose(point: char, emit: &mut impl FnMut(char) -> Result<(), Fault>) -> Result<(), Fault> {
-    let code = u32::from(point);
-    if let Some(syllable) = code.checked_sub(0xac00).filter(|value| *value < 11_172) {
-        emit(char::from_u32(0x1100 + syllable / 588).unwrap())?;
-        emit(char::from_u32(0x1161 + syllable % 588 / 28).unwrap())?;
-        let trailing = syllable % 28;
-        if trailing != 0 {
-            emit(char::from_u32(0x11a7 + trailing).unwrap())?;
+    if let Some(jamo) = crate::text::hangul(point) {
+        for part in jamo {
+            emit(part)?;
         }
-    } else if let Some(decomposition) = mapping(NFD, code) {
+    } else if let Some(decomposition) = mapping(NFD, u32::from(point)) {
         for child in decomposition.chars() {
             decompose(child, emit)?;
         }

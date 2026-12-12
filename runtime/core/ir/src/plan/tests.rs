@@ -365,7 +365,7 @@ fn generated_plan(seed: u32) -> Plan {
             ],
             output: edge(2),
             viewer_dependent: true,
-            inputs: std::collections::BTreeSet::from([
+            inputs: PlanKeys::from([
                 ViewInput::Relation { relation: RELATION },
                 ViewInput::Viewer,
             ]),
@@ -541,7 +541,7 @@ fn generated_plan(seed: u32) -> Plan {
                         lookups: vec![],
                         session_reads: PlanKeys::from([use_field()]),
                         prediction: Prediction::Predict {
-                            holes: std::collections::BTreeSet::from([HoleId(0)]),
+                            holes: PlanKeys::from([HoleId(0)]),
                         },
                     },
                 )]),
@@ -698,7 +698,7 @@ fn derived_operators_and_output_traces_encode_permanent_sites() {
             Operator::Group {
                 from: edge(1),
                 key,
-                aggregates: std::collections::BTreeMap::new(),
+                aggregates: PlanTable::new(),
                 site,
             },
             ElementIdentity::Group { key, site },

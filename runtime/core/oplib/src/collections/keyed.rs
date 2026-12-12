@@ -131,8 +131,8 @@ fn execute(op: &str, arguments: Vec<Data>, map: bool, fuel: &mut Fuel) -> Result
                 _ => {
                     let removed = entries
                         .index
-                        .remove(&name)
-                        .is_some_and(|position| entries.ordered[position].take().is_some());
+                        .get(&name)
+                        .is_some_and(|&position| entries.ordered[position].take().is_some());
                     let part = if map { "entries" } else { "values" };
                     array_with_part(entries.values(map), boolean(removed), part)
                 }

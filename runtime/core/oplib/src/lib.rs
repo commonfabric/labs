@@ -18,6 +18,8 @@ macro_rules! select_build {
 }
 
 pub mod collections;
+#[cfg(all(feature = "browser", feature = "text", not(feature = "server")))]
+mod compact;
 pub mod numeric;
 pub mod profile;
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
