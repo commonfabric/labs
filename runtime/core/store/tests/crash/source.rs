@@ -555,3 +555,77 @@ fn a_kill_during_save_recovers_all_plans_and_links_together() {
         );
     }
 }
+
+#[test]
+fn succession_is_ordered_by_install_and_adds_no_cold_wake_reads() {
+    use commonfabric_core_ir::plan::Succession;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let lineage = plan().header.lineage;
+    let mut store = Store::open(&path).unwrap();
+    assert!(store.successions(lineage).unwrap().is_empty());
+    let versions = [1, 2, 3].map(|version| {
+        let mut next = plan();
+        next.header.language_version = version;
+        let source = bundle(vec![if version == 3 { 2 } else { 1 }]);
+        store
+            .install_plan_with_source(&next, Some(&source))
+            .unwrap();
+        (hash(&next), source.bundle_hash)
+    });
+    assert_eq!(store.succession_history(lineage).unwrap(), versions);
+    let statement = |from: usize, to: usize| {
+        Succession {
+            lineage,
+            predecessor_plan_hash: versions[from].0,
+            successor_plan_hash: versions[to].0,
+            bundle_hash: (versions[from].1 == versions[to].1).then_some(versions[from].1),
+            signer: [7; 32],
+        }
+        .sign(|_| [to as u8; 64])
+        .unwrap()
+    };
+    let links = [statement(0, 1), statement(1, 2)];
+    assert!(store.record_succession(&statement(0, 2)).is_err());
+    let mut wrong = links[1].clone();
+    wrong.claim.bundle_hash = Some(versions[1].1);
+    assert!(store.record_succession(&wrong).is_err());
+    store.park().unwrap();
+
+    let cold = || {
+        let mut space = lifecycle(&path, 16);
+        let work = reads(wake_writer(&mut space, &path).unwrap().take_work());
+        space.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
+        work
+    };
+    // Initialize the writer epoch before measuring either reopen.
+    cold();
+    Store::open(&path).unwrap().park().unwrap();
+    let baseline = cold();
+    let mut store = Store::open(&path).unwrap();
+    for link in links.iter().rev() {
+        store.record_succession(link).unwrap();
+        store.record_succession(link).unwrap();
+    }
+    store.park().unwrap();
+    eprintln!("Cold wake without signatures {baseline:?}");
+    assert_eq!(cold(), baseline);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.successions(lineage).unwrap(), links);
+    assert!(
+        store
+            .successions(child().header.lineage)
+            .unwrap()
+            .is_empty()
+    );
+    let bytes = store
+        .db()
+        .query(
+            "SELECT statement FROM plan_history WHERE position = 1",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .unwrap();
+    assert_eq!(bytes, [links[0].encode().unwrap()]);
+}

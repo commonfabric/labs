@@ -53,6 +53,7 @@ impl Challenge {
 pub struct Auth {
     server: String,
     allowed: HashSet<PrincipalId>,
+    pattern_owners: BTreeMap<[u8; 32], PrincipalId>,
     dev: Vec<SigningKey>,
     pub(crate) dev_origins: BTreeMap<String, Authority>,
     pending: Semaphore,
@@ -77,11 +78,34 @@ impl Auth {
         Ok(Self {
             server: did(&server),
             allowed,
+            pattern_owners: BTreeMap::new(),
             dev,
             dev_origins: BTreeMap::new(),
             pending: Semaphore::new(max_challenges),
             lifetime,
         })
+    }
+
+    /// Binds space IDs to operator-provisioned owner DIDs. Spaces without
+    /// a binding accept no saves, even with only one authorized viewer.
+    pub fn with_pattern_owners(
+        mut self,
+        owners: BTreeMap<String, String>,
+    ) -> crate::HostResult<Self> {
+        for (space, did) in owners {
+            let id = decode_hex(&space).ok_or("Invalid pattern owner space ID")?;
+            let owner = principal(parse_did(&did).ok_or("Invalid pattern owner DID")?);
+            if !self.allowed.contains(&owner) {
+                return Err("Pattern owner must be an authorized principal".into());
+            }
+            self.pattern_owners.insert(id, owner);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn pattern_space(&self, space: &[u8]) -> Option<crate::exec_core::PatternSpace> {
+        let (&id, &owner) = self.pattern_owners.get_key_value(space)?;
+        Some(crate::exec_core::PatternSpace { id, owner })
     }
 
     /// Adds exact browser origins for loopback-proxied development sessions.

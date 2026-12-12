@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::bundle::{BundleError, SourceManifest, content_hash, valid_path};
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash};
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, LineageId, PlanHash, SuccessionStatement, decode_executable,
+};
 use rusqlite::params;
 
 use super::{Database, Error, Result, Snapshot, Store, fetch_blob, release_blob, retain_blob};
@@ -179,6 +181,74 @@ impl Store {
         self.install(plans, Some((record, files)), existing_visibility)
     }
 
+    /// Attaches one principal's canonical statement to an installed LIFE-62 hop.
+    /// The caller authenticates the signature. Replaying identical bytes is safe.
+    pub fn record_succession(&mut self, statement: &SuccessionStatement) -> Result<()> {
+        let claim = &statement.claim;
+        let bytes = statement.encode()?;
+        self.transact(|db, _| {
+            let changed = db.execute(
+                "UPDATE plan_history AS successor SET statement = ?1
+                 WHERE lineage = ?2 AND plan = ?3 AND (statement IS NULL OR statement = ?1)
+                   AND EXISTS (SELECT 1 FROM plan_history AS prior
+                       WHERE prior.lineage = ?2 AND prior.position = successor.position - 1
+                         AND prior.plan = ?4
+                         AND (?5 IS NULL OR (prior.bundle = ?5 AND successor.bundle = ?5)))",
+                params![
+                    bytes,
+                    claim.lineage.0,
+                    claim.successor_plan_hash.0,
+                    claim.predecessor_plan_hash.0,
+                    claim.bundle_hash
+                ],
+            )?;
+            if changed != 1 {
+                return Err(Error::Format("Expected one matching succession hop"));
+            }
+            // Park must leave only the metadata frame for WAL validation.
+            db.execute(
+                "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Reads signed statements in installation order, independently of signing order.
+    pub fn successions(&self, lineage: LineageId) -> Result<Vec<SuccessionStatement>> {
+        if !has_history(&self.db)? {
+            return Ok(Vec::new());
+        }
+        self.db
+            .query(
+                "SELECT statement FROM plan_history WHERE lineage = ? AND statement IS NOT NULL
+             ORDER BY position",
+                [lineage.0],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?
+            .into_iter()
+            .map(|bytes| {
+                let statement = SuccessionStatement::decode(&bytes)?;
+                if statement.claim.lineage != lineage {
+                    return Err(Error::Format("Mismatched succession lineage"));
+                }
+                Ok(statement)
+            })
+            .collect()
+    }
+
+    /// Returns the ordered plan and bundle identities written by source installs.
+    pub fn succession_history(&self, lineage: LineageId) -> Result<Vec<(PlanHash, Hash)>> {
+        if !has_history(&self.db)? {
+            return Ok(Vec::new());
+        }
+        self.db.query(
+            "SELECT plan, bundle FROM plan_history WHERE lineage = ? ORDER BY position",
+            [lineage.0],
+            |row| Ok((PlanHash(row.get(0)?), row.get(1)?)),
+        )
+    }
+
     /// Reads source on demand. The caller checks plan delivery permission
     /// before looking up the hash (LABEL-96).
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {
@@ -292,6 +362,87 @@ fn held(db: &Database, hash: &Hash) -> Result<bool> {
         .is_empty())
 }
 
+fn has_history(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='plan_history'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
+/// Migrates on the first source write so opening a space never reads history.
+/// Only a unique retained version identifies a legacy predecessor unambiguously.
+fn prepare_history(db: &Database) -> Result<()> {
+    if has_history(db)? {
+        return Ok(());
+    }
+    db.batch(
+        "CREATE TABLE plan_history (
+        lineage BLOB NOT NULL, position INTEGER NOT NULL, plan BLOB NOT NULL,
+        bundle BLOB NOT NULL, statement BLOB, PRIMARY KEY(lineage, position)
+    ) WITHOUT ROWID",
+    )?;
+    let mut prior = BTreeMap::new();
+    for (plan, hash, bundle) in db.query(
+        "SELECT executable, hash, bundle_hash FROM plans WHERE bundle_hash IS NOT NULL",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                row.get::<_, Hash>(1)?,
+                row.get::<_, Hash>(2)?,
+            ))
+        },
+    )? {
+        let lineage = decode_executable(&plan)?.header.lineage;
+        prior
+            .entry(lineage)
+            .and_modify(|version| *version = None)
+            .or_insert(Some((hash, bundle)));
+    }
+    for (lineage, version) in prior {
+        if let Some((hash, bundle)) = version {
+            db.execute(
+                "INSERT INTO plan_history VALUES (?, 0, ?, ?, NULL)",
+                params![lineage.0, hash, bundle],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Records the writer's order independently of any signer or trust decision.
+fn record_install(db: &Database, lineage: LineageId, hash: PlanHash, bundle: Hash) -> Result<()> {
+    prepare_history(db)?;
+    let last = db.query(
+        "SELECT position, plan, bundle FROM plan_history WHERE lineage = ? ORDER BY position DESC LIMIT 1",
+        [lineage.0], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Hash>(1)?, row.get::<_, Hash>(2)?)),
+    )?.pop();
+    if let Some((position, plan, old)) = last
+        && plan == hash.0
+    {
+        if old != bundle {
+            db.execute(
+                "UPDATE plan_history SET bundle = ? WHERE lineage = ? AND position = ?",
+                params![bundle, lineage.0, position],
+            )?;
+        }
+        return Ok(());
+    }
+    db.execute(
+        "INSERT INTO plan_history VALUES (?, ?, ?, ?, NULL)",
+        params![
+            lineage.0,
+            last.map_or(0, |(position, _, _)| position + 1),
+            hash.0,
+            bundle
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn link(
     db: &Database,
     hash: PlanHash,
@@ -299,6 +450,7 @@ pub(super) fn link(
     checked: &CheckedBundle<'_>,
 ) -> Result<()> {
     let record = checked.record;
+    record_install(db, item.plan.header.lineage, hash, record.bundle_hash)?;
     let has_files = !checked.files.is_empty();
     let (previous, previous_debug, had_files) = db
         .query(

@@ -23,6 +23,7 @@ use axum::{
     routing::{get, post},
     serve::Listener,
 };
+use commonfabric_core_abi::source::{SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_ir::plan::{
     PlanHash, SubPlanTarget, decode_executable, decode_plan, encode_executable, executable_hash,
 };
@@ -56,7 +57,7 @@ use crate::{
         browser::{Browser, Catalog, Endpoint, Root},
     },
     session::{Outbound, Session},
-    source::{PatternCommand, SaveError, decode_bundle},
+    source::{Lowerer, PatternCommand, PatternService, SaveError, decode_bundle, wire},
 };
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
@@ -326,6 +327,7 @@ struct HttpState {
     // Bound the number of transport lookups queued on the reader pool.
     lookups: Arc<Semaphore>,
     compiler: Arc<CompilePool>,
+    lowerer: Arc<Lowerer>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
     routes: Routes,
@@ -443,6 +445,7 @@ async fn listen(
     compile: CompileConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> HostResult<()> {
+    let lowerer = Arc::new(Lowerer::new(&compile));
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -472,6 +475,7 @@ async fn listen(
         sources: Mutex::default(),
         source_reads: Semaphore::new(8),
         compiler,
+        lowerer,
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
         lookups: Arc::new(Semaphore::new(8)),
@@ -557,6 +561,32 @@ async fn serve_connection(stream: TcpStream, router: Router, stopping: Cancellat
 type Route = Path<BTreeMap<String, String>>;
 
 impl HttpState {
+    fn notify_queue(&self, queue: &Queue) {
+        if let Routes::Multi { pool, .. } = &self.routes {
+            pool.notify(queue.id.as_slice().try_into().expect("registered space"));
+        }
+    }
+
+    /// Both source transports check live delivery permission on the space worker.
+    async fn fetch(
+        &self,
+        queue: &Queue,
+        session: Arc<Session>,
+        hash: PlanHash,
+    ) -> Result<commonfabric_core_store::binding::StoredSourceBundle, SaveError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        queue.pattern(
+            PatternCommand::Fetch {
+                session,
+                hash,
+                reply,
+            },
+            32,
+        )?;
+        self.notify_queue(queue);
+        result.await.map_err(|_| SaveError::Busy)?
+    }
+
     async fn lookup<T: Send + 'static>(
         &self,
         run: impl FnOnce() -> T + Send + 'static,
@@ -927,9 +957,7 @@ impl Drop for Connection {
 
 impl Connection {
     fn notify(&self) {
-        if let (Routes::Multi { pool, .. }, Some((id, _))) = (&self.state.routes, &self.target) {
-            pool.notify(*id);
-        }
+        self.state.notify_queue(&self.queue);
     }
 
     /// Issues a bearer only on explicit request over the signed connection.
@@ -950,7 +978,101 @@ impl Connection {
         self.source_token.map(|token| hex(&token))
     }
 
+    /// Enqueues reads in socket order. A save waits for compilation in its own
+    /// task so the same connection can keep processing views and events.
+    async fn source_request(&self, message: SourceMessage, saves: &mut JoinSet<()>) -> bool {
+        let session = self.session.clone();
+        match message {
+            SourceMessage::FetchSource {
+                request_id,
+                space,
+                plan_hash,
+            } => {
+                let Ok(_permit) = self.state.source_reads.try_acquire() else {
+                    return false;
+                };
+                let result = if space != self.queue.id {
+                    SourceResult::Refused
+                } else {
+                    let record = self
+                        .state
+                        .fetch(&self.queue, session.clone(), PlanHash(plan_hash))
+                        .await;
+                    match record {
+                        Ok(record) => {
+                            let Ok(Ok(result)) =
+                                self.state.lookup(move || wire::fetched(record)).await
+                            else {
+                                return false;
+                            };
+                            result
+                        }
+                        Err(SaveError::NoSource) => SourceResult::NoSource,
+                        Err(SaveError::Refused) => SourceResult::Refused,
+                        Err(_) => return false,
+                    }
+                };
+                session.send_source(SourceMessage::SourceReply {
+                    seq: 0,
+                    request_id,
+                    plan_hash,
+                    result,
+                });
+            }
+            SourceMessage::SavePattern {
+                request_id,
+                space,
+                bundle,
+                lock_mode,
+                expected_plan_hash,
+            } => {
+                let reply = move |result| {
+                    session.send_source(SourceMessage::SavePatternResult {
+                        seq: 0,
+                        request_id,
+                        result,
+                    })
+                };
+                let actor = self.session.acting.principal;
+                let queue = self.queue.clone();
+                let state = self.state.clone();
+                let Some(binding) = state
+                    .auth
+                    .pattern_space(&queue.id)
+                    .filter(|binding| space == queue.id && binding.authorize(actor, None).is_ok())
+                else {
+                    reply(SaveResult::Refused);
+                    return true;
+                };
+                let Ok(slot) = state.compile_slots.clone().try_acquire_owned() else {
+                    reply(SaveResult::Busy {
+                        retry_after_ms: 100,
+                    });
+                    return true;
+                };
+                saves.spawn(async move {
+                    let _slot = slot;
+                    let notify = || state.notify_queue(&queue);
+                    let service = PatternService::from_queue(
+                        queue.clone(),
+                        binding,
+                        &state.compiler,
+                        state.lowerer.clone(),
+                    );
+                    reply(
+                        service
+                            .save_request(actor, bundle, lock_mode, expected_plan_hash, &notify)
+                            .await,
+                    );
+                });
+            }
+            _ => return false,
+        }
+        true
+    }
+
     async fn run(&mut self, mut socket: WebSocket, mut output: mpsc::Receiver<Outbound>) {
+        let mut saves = JoinSet::new();
         loop {
             tokio::select! {
                 biased;
@@ -966,6 +1088,7 @@ impl Connection {
                     }).await;
                     break;
                 }
+                Some(result) = saves.join_next() => { if result.is_err() { break; } }
                 Some(outbound) = output.recv() => {
                     let send = socket.send(Message::Binary(outbound.bytes.into()));
                     if !matches!(timeout(WRITE_DEADLINE, send).await, Ok(Ok(()))) {
@@ -976,7 +1099,9 @@ impl Connection {
                     match message {
                         Some(Ok(Message::Binary(bytes))) => {
                             let Ok(message) = ClientMessage::decode(&bytes) else {
-                                break;
+                                let Some(message) = SourceMessage::decode(&bytes) else { break };
+                                if !self.source_request(message, &mut saves).await { break; }
+                                continue;
                             };
                             if let ClientMessage::Subscribe(request) = &message
                                 && request.space != self.queue.id
@@ -1074,30 +1199,13 @@ async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: Heade
     let Ok(_permit) = state.source_reads.try_acquire() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let (reply, result) = tokio::sync::oneshot::channel();
-    if queue
-        .pattern(
-            PatternCommand::Fetch {
-                session,
-                hash,
-                reply,
-            },
-            32,
-        )
-        .is_err()
-    {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    if let (Routes::Multi { pool, .. }, Some(id)) = (&state.routes, target) {
-        pool.notify(id);
-    }
-    let response = match result.await {
-        Ok(Ok(record)) => state
+    let response = match state.fetch(&queue, session, hash).await {
+        Ok(record) => state
             .lookup(move || source_response(hash, record))
             .await
             .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response()),
-        Ok(Err(SaveError::Refused)) => refused(),
-        Ok(Err(SaveError::NoSource)) => (
+        Err(SaveError::Refused) => refused(),
+        Err(SaveError::NoSource) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({"status":"no_source"})),
         )

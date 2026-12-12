@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use commonfabric_core_abi::source::SourceMessage;
 use commonfabric_core_store::events::PrincipalId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -85,6 +86,25 @@ impl Session {
     }
 
     pub fn send(&self, mut message: ServerMessage) {
+        self.deliver(|seq| {
+            message.set_sequence(seq);
+            message.encode().ok()
+        });
+    }
+
+    /// Source replies share the transport sequence and outbound limits with views.
+    pub fn send_source(&self, mut message: SourceMessage) {
+        self.deliver(|seq| {
+            match &mut message {
+                SourceMessage::SourceReply { seq: n, .. }
+                | SourceMessage::SavePatternResult { seq: n, .. } => *n = seq,
+                _ => return None,
+            }
+            message.encode()
+        });
+    }
+
+    fn deliver(&self, encode: impl FnOnce(u64) -> Option<Vec<u8>>) {
         let mut output = self.output.lock().expect("session output lock");
         if self.closed.is_cancelled() {
             return;
@@ -93,8 +113,7 @@ impl Session {
             self.closed.cancel();
             return;
         };
-        message.set_sequence(seq);
-        let Ok(bytes) = message.encode() else {
+        let Some(bytes) = encode(seq) else {
             eprintln!(
                 "Invalid delivery from the space core for session {}",
                 self.acting.id.0
