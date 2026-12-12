@@ -1602,11 +1602,11 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
     fields.insert(FieldId(81), field(3, StorageClass::Column));
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan).unwrap();
-    let rows = (0..520)
+    let rows = (0..2100)
         .map(|n| {
             let mut row = row(n, GRANTED);
             let mut bytes = vec![5; 600];
-            bytes[590..598].copy_from_slice(&n.to_le_bytes());
+            bytes[590..598].copy_from_slice(&(n % 2000).to_le_bytes());
             row.fields.insert(80, Value::Bytes(bytes.clone()));
             row.fields.insert(81, Value::Bytes(bytes));
             row
@@ -1636,12 +1636,55 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
         .unwrap();
     // One schema version, one row per ID, and one lookup per distinct blob.
     let work = reader.take_work();
-    assert_eq!(work.rows_read, 1 + 2 * rows.len() as u64);
+    assert_eq!(work.rows_read, 1 + rows.len() as u64 + 2000);
     assert_eq!(work.rows_decoded, rows.len() as u64);
     assert!(work.bytes_read > 0);
     assert_eq!(
         reader.read(|s| s.scan_relation(RELATION)).unwrap(),
         rows[1..]
+    );
+    use commonfabric_core_store::{
+        binding::ScanBatch,
+        image::{self, FieldKind},
+        schema::key::Kind,
+    };
+    let columns = image::RelationColumnSpec {
+        fields: [
+            (2, FieldKind::Value(Kind::Number)),
+            (25, FieldKind::Ref(RELATION)),
+            (80, FieldKind::Value(Kind::Bytes)),
+            (81, FieldKind::Value(Kind::Bytes)),
+        ]
+        .into(),
+        indexes: store.image_indexes(RELATION).unwrap(),
+    };
+    let arena = image::MemoryImage::new(Default::default()).accounting();
+    let headers = std::sync::OnceLock::new();
+    let batches = std::sync::Mutex::new(Vec::new());
+    let (_, loaded) = reader
+        .load_relation(&arena, RELATION, &columns, |batch| match batch {
+            ScanBatch::Headers(ids) => headers.set(ids.collect::<Vec<_>>()).unwrap(),
+            ScanBatch::Rows(rows) => {
+                assert!(headers.get().is_some());
+                batches.lock().unwrap().extend_from_slice(rows);
+            }
+        })
+        .unwrap();
+    assert!(
+        headers
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .eq(rows[1..].iter().map(|r| (r.id, r.partition, r.owner)))
+    );
+    let mut observed = batches.into_inner().unwrap();
+    observed.sort_unstable_by_key(|r| r.id);
+    assert_eq!(observed, rows[1..]);
+    assert!(
+        loaded
+            .slots()
+            .map(|slot| loaded.row(slot).unwrap())
+            .eq(observed.into_iter().map(image::Row::from))
     );
     drop(reader);
     store.park().unwrap();
@@ -1656,6 +1699,13 @@ fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
         .unwrap();
     drop(inspect);
     let store = Store::open(&path).unwrap();
+    assert!(
+        store
+            .relation_reader()
+            .unwrap()
+            .load_relation(&arena, RELATION, &columns, |_| {})
+            .is_err()
+    );
     assert!(
         store
             .relation_reader()

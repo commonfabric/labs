@@ -312,6 +312,10 @@ fn start(root: &Path) -> Space {
 }
 
 fn start_with_assets(root: &Path, space: u8, assets: PlanAssets) -> Space {
+    start_with_bootstrap(root, space, assets, Bootstrap::default())
+}
+
+fn start_with_bootstrap(root: &Path, space: u8, assets: PlanAssets, bootstrap: Bootstrap) -> Space {
     Space::start(
         SpaceConfig {
             id: vec![space; 32],
@@ -321,7 +325,7 @@ fn start_with_assets(root: &Path, space: u8, assets: PlanAssets) -> Space {
         ExecSpaceCore::new(
             Arc::new(assets),
             vec![principal(1), principal(2)],
-            Bootstrap::default(),
+            bootstrap,
         ),
     )
     .unwrap()
@@ -766,6 +770,170 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         PlanLock::parse(std::str::from_utf8(&files.lock).unwrap()).unwrap(),
         saved.lock
     );
+}
+
+#[tokio::test]
+async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("space.sqlite");
+    let owner = principal(1);
+    let pool = pool(CompileMode::Isolated);
+    let space = start(&root);
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let request = CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [(
+            "main.tsx".into(),
+            include_str!("../../../../base/pattern-language/survey/lunch-poll/main.tsx").into(),
+        )]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    };
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    let hash = saved.source.plan_hash;
+    space.shutdown().await.unwrap();
+
+    let store = Store::open(&path).unwrap();
+    let stored = store.source_bundle(hash).unwrap().unwrap();
+    let files = SourceFiles {
+        entry: request.entry.clone(),
+        modules: request
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
+            .collect(),
+        lock: saved.lock.to_json().unwrap().into_bytes(),
+    };
+    let manifest = files.record(NativeEmitter.version()).unwrap();
+    assert_eq!(stored.files.as_ref(), Some(&files));
+    assert_eq!(stored.bytes, manifest.bytes);
+    assert_eq!(stored.bundle_hash, manifest.bundle_hash);
+    assert_eq!(saved.source.bundle_hash, manifest.bundle_hash);
+    let plans = store.retained_plans().unwrap();
+    let [plan] = plans.as_slice() else {
+        panic!("Expected one Lunch Poll plan")
+    };
+    assert_eq!(
+        commonfabric_core_verify::verify_plan(plan).unwrap().hash(),
+        hash
+    );
+    store.park().unwrap();
+
+    // Bind both the value and state inputs of each singleton from the
+    // compiler's lock. The collection relations have their own row keys.
+    let mut inputs = Vec::new();
+    for (name, &relation) in &saved.lock.relations.active {
+        if let Some((pattern, _)) = name.split_once('/')
+            && !pattern.contains('.')
+        {
+            for (name, &field) in &saved.lock.fields[&relation].active {
+                for kind in ["input", "state"] {
+                    let input = saved.lock.exports.active[&format!("{kind}:{pattern}.{name}")];
+                    inputs.push([input, relation, field]);
+                }
+            }
+        }
+    }
+    let (&view, _) = plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, output)| {
+            output.name.current == commonfabric_core_ir::plan::Text::from("options")
+        })
+        .unwrap();
+    let asset = root.join(format!("{}.plan", hex(&hash.0)));
+    fs::write(&asset, encode_executable(plan).unwrap()).unwrap();
+    let public = root.join("public");
+    fs::create_dir(&public).unwrap();
+    let config = serde_json::from_value(json!({
+        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}],
+        "plans_dir":root,"workers":1,"readers":1,"idle_ms":0,
+        "bootstrap":{"inputs":inputs}
+    }))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel();
+    let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
+        let _ = done.await;
+    }));
+    let (mut viewer, first) = connect_view(addr, 7, hash, 1, false, view.0).await;
+    let bearer = token(&mut viewer).await;
+    let url = format!("/spaces/{}/api/source/{}", hex(&[7; 32]), hex(&hash.0));
+    assert_eq!(get(addr, &url).await.0, 401);
+    let (status, body) = get_with_bearer(addr, &url, Some(&bearer)).await;
+    assert_eq!(status, 200);
+    let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["modules"], json!(request.modules));
+    assert_eq!(response["entry"], request.entry);
+    assert_eq!(response["lock"], json!(saved.lock));
+    assert_eq!(response["bundle_hash"], hex(&manifest.bundle_hash));
+    assert_eq!(response["compiler_version"], manifest.compiler_version);
+    let fetch = SourceMessage::FetchSource {
+        request_id: 27,
+        space: vec![7; 32],
+        plan_hash: hash.0,
+    };
+    let mut unsubscribed = authenticate(addr, 7, 2).await;
+    assert_eq!(
+        exchange(&mut unsubscribed, fetch.clone()).await,
+        SourceMessage::SourceReply {
+            seq: 1,
+            request_id: 27,
+            plan_hash: hash.0,
+            result: SourceResult::Refused,
+        }
+    );
+    assert_eq!(
+        exchange(&mut viewer, fetch).await,
+        SourceMessage::SourceReply {
+            seq: first.seq + 1,
+            request_id: 27,
+            plan_hash: hash.0,
+            result: SourceResult::Found {
+                bundle_hash: manifest.bundle_hash,
+                bundle: crab::SourceBundle {
+                    entry: request.entry,
+                    modules: request.modules,
+                    lock: Some(files.lock),
+                },
+                compiler_version: manifest.compiler_version,
+                declaration: Some(crab::Declaration {
+                    module: stored.entry.clone(),
+                    export: stored.export.clone()
+                }),
+                debug: None,
+            }
+        }
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+
+    let space = start_with_bootstrap(
+        &root,
+        7,
+        PlanAssets::load(&[asset]).unwrap(),
+        Bootstrap {
+            inputs,
+            ..Default::default()
+        },
+    );
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let again = service.recompile_plan(owner, hash).await.unwrap();
+    assert_eq!(again.recompiled_from, Some(hash));
+    assert_eq!(again.source, saved.source);
+    assert_eq!(again.lock, saved.lock);
+    space.shutdown().await.unwrap();
+    let store = Store::open(path).unwrap();
+    assert_eq!(store.source_bundle(hash).unwrap(), Some(stored));
+    assert_eq!(store.retained_plans().unwrap(), plans);
 }
 
 async fn exchange(socket: &mut Socket, request: SourceMessage) -> SourceMessage {

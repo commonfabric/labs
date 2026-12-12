@@ -5,6 +5,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
+    sync::Arc,
 };
 
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
@@ -74,6 +75,41 @@ pub struct Window<'a> {
     pub limit: u32,
 }
 
+/// Input for a second representation of a relation. Headers precede all
+/// decoded batches so references can resolve across batches. Each row
+/// belongs to one batch and batches may arrive out of order.
+pub enum ScanBatch<'a> {
+    Headers(&'a mut dyn Iterator<Item = ScanHeader>),
+    Rows(&'a [Row]),
+}
+
+/// Row identity, partition, and owner, before decoding field values.
+pub type ScanHeader = ([u8; 32], u32, [u8; 32]);
+
+impl super::Reader {
+    /// Builds an image and exposes the scan to a concurrent consumer.
+    /// Observations are provisional until the load and installation succeed.
+    pub fn load_relation(
+        &mut self,
+        arena: &crate::image::MemoryAccounting,
+        relation: RelationKey,
+        columns: &crate::image::RelationColumnSpec,
+        observe: impl Fn(ScanBatch<'_>) + Sync,
+    ) -> Result<(
+        crate::image::Positions,
+        std::sync::Arc<crate::image::RelationImage>,
+    )> {
+        self.read(|s| {
+            let snapshot = Snapshot {
+                db: s.db,
+                catalog: s.catalog,
+                observe: Some(&observe),
+            };
+            arena.load_relation_from_snapshot(&snapshot, relation, columns)
+        })
+    }
+}
+
 impl Snapshot<'_> {
     /// Returns one row by primary identifier if present.
     pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
@@ -93,18 +129,70 @@ impl Snapshot<'_> {
             schema.value_columns().join(", ")
         );
         let raw = select_rows(self.db, &select, [], schema)?;
-        // Seek in primary key order so adjacent values share hot B-tree pages.
-        // Only row references may select a blob. The table also holds source.
-        let mut keys = Vec::new();
-        for row in &raw {
-            row.visit_blobs(self.catalog, &table, schema, |hash| keys.push(hash))?;
+        if let Some(observe) = self.observe {
+            observe(ScanBatch::Headers(
+                &mut raw.iter().map(|r| (r.row.id, r.row.partition, r.row.owner)),
+            ));
         }
-        keys.sort_unstable();
-        keys.dedup();
-        let mut blobs = BlobCache::load(self.db, keys)?;
-        raw.into_iter()
-            .map(|raw| raw.decode_with_blobs(self.db, self.catalog, &table, schema, &mut blobs))
-            .collect()
+        // Keep all SQL on this snapshot. While the reader fetches the next
+        // set of blobs, workers verify and decode the previous ranges.
+        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let size = raw.len().div_ceil(width).max(1024);
+        let count = raw.len();
+        let catalog = self.catalog;
+        let table = table.as_str();
+        let observe = self.observe;
+        let mut input = raw.into_iter();
+        let mut fetched = HashMap::new();
+        let mut rows = Vec::with_capacity(count);
+        let mut attempts = vec![0; count.div_ceil(size)];
+        let result = std::thread::scope(|scope| -> Result<()> {
+            let mut tasks: Vec<std::thread::ScopedJoinHandle<'_, Result<Vec<Row>>>> = Vec::new();
+            for attempted in &mut attempts {
+                let part = input.by_ref().take(size).collect::<Vec<_>>();
+                let mut keys = Vec::new();
+                for row in &part {
+                    row.visit_blobs(catalog, table, schema, |hash| keys.push(hash))?;
+                }
+                // Only row references may select a blob. The table also holds source.
+                keys.sort_unstable();
+                keys.dedup();
+                let values = BlobCache::fetch(self.db, keys, &mut fetched)?;
+                let decode = move || -> Result<Vec<Row>> {
+                    let mut blobs = BlobCache::verify(values);
+                    let decoded = part
+                        .into_iter()
+                        .map(|row| {
+                            *attempted += 1;
+                            row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    if let Some(observe) = observe {
+                        observe(ScanBatch::Rows(&decoded));
+                    }
+                    Ok(decoded)
+                };
+                if input.len() == 0 {
+                    let last = decode();
+                    for task in tasks {
+                        rows.extend(
+                            task.join()
+                                .map_err(|_| Error::Format("Row decoder failed"))??,
+                        );
+                    }
+                    rows.extend(last?);
+                    break;
+                }
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, decode)?);
+            }
+            Ok(())
+        });
+        self.db.include_work(super::Work {
+            rows_decoded: attempts.into_iter().sum(),
+            ..Default::default()
+        });
+        result?;
+        Ok(rows)
     }
 
     /// Returns up to the requested number of rows in one class and key range.
@@ -131,7 +219,7 @@ impl Snapshot<'_> {
         read.rows
             .into_iter()
             .map(|raw| {
-                raw.decode_with_blobs(self.db, self.catalog, &table, schema, &mut read.blobs)
+                raw.decode_with_blobs(Some(self.db), self.catalog, &table, schema, &mut read.blobs)
             })
             .collect()
     }
@@ -538,19 +626,21 @@ impl RawRow {
         table: &str,
         schema: &Schema,
     ) -> Result<Row> {
-        self.decode_with_blobs(db, catalog, table, schema, &mut BlobCache::default())
+        self.decode_with_blobs(Some(db), catalog, table, schema, &mut BlobCache::default())
     }
 
     fn decode_with_blobs(
         self,
-        db: &Database,
+        db: Option<&Database>,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
         blobs: &mut BlobCache,
     ) -> Result<Row> {
         let mut row = self.row;
-        db.record_decode();
+        if let Some(db) = db {
+            db.record_decode();
+        }
         let layout = catalog.layout(table, Layout::payload_layout(&self.payload)?)?;
         let mut query_error = None;
         let unpacked = layout.decode(&self.payload, |hash| match blobs.get(db, hash) {
@@ -567,7 +657,7 @@ impl RawRow {
         for (&field, value) in &self.columns {
             let kind = schema.fields[&field].kind;
             let stored = if kind.external_column() {
-                load_column(db, blobs, value)?
+                column_bytes(db, blobs, value)?
             } else {
                 value.as_slice()
             };
@@ -896,84 +986,89 @@ fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
     }
 }
 
+type BlobBytes = Option<Arc<Vec<u8>>>;
+type BlobEntry = ([u8; 32], BlobBytes);
+
 #[derive(Default)]
 pub(crate) struct BlobCache {
-    bytes: HashMap<[u8; 32], Option<Vec<u8>>>,
+    bytes: HashMap<[u8; 32], BlobBytes>,
 }
-
-type BlobEntry = ([u8; 32], Option<Vec<u8>>);
 
 const FETCH_BLOB: &str = "SELECT bytes FROM blobs WHERE hash = ?";
 
 impl BlobCache {
-    /// Shares a prepared seek across the scan and checks each distinct
-    /// content address before any of its bytes enter a row.
-    fn load(db: &Database, keys: Vec<[u8; 32]>) -> Result<Self> {
+    /// Keep a single seek per address, even across decode ranges. The
+    /// reader retains the bytes and each worker verifies its own input.
+    fn fetch(
+        db: &Database,
+        keys: Vec<[u8; 32]>,
+        fetched: &mut HashMap<[u8; 32], BlobBytes>,
+    ) -> Result<Vec<BlobEntry>> {
         if keys.is_empty() {
-            return Ok(Self::default());
+            return Ok(Vec::new());
         }
         let mut values = Vec::with_capacity(keys.len());
         db.run(|conn| {
             let mut statement = conn.prepare_cached(FETCH_BLOB)?;
             for hash in keys {
-                let mut bytes = None;
-                db.visit_rows(&mut statement, [&hash], |row| {
-                    bytes = Some(row.get::<_, Vec<u8>>(0)?);
-                    Ok(false)
-                })?;
-                values.push((hash, bytes));
+                let value = match fetched.entry(hash) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let mut bytes = None;
+                        db.visit_rows(&mut statement, [&hash], |row| {
+                            bytes = Some(Arc::new(row.get::<_, Vec<u8>>(0)?));
+                            Ok(false)
+                        })?;
+                        entry.insert(bytes)
+                    }
+                };
+                values.push((hash, value.clone()));
             }
             Ok(())
         })?;
-        // Keep small loads local. Split only CPU work, never the transaction.
-        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-        let size = values.len().div_ceil(width).max(512);
-        let mut parts = values.chunks_mut(size);
-        // A bad digest behaves like a missing blob. The row decoder reports
-        // the affected field in scan order, just as it does for a point read.
-        let check = |part: &mut [BlobEntry]| {
-            for (hash, value) in part {
-                if let Some(bytes) = value
-                    && Sha256::digest(bytes).as_slice() != hash
-                {
-                    *value = None;
-                }
-            }
-        };
-        std::thread::scope(|scope| -> Result<()> {
-            let local = parts.next().unwrap_or_default();
-            let mut tasks = Vec::new();
-            for part in parts {
-                tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || check(part))?);
-            }
-            check(local);
-            for task in tasks {
-                task.join()
-                    .map_err(|_| Error::Format("Blob verification failed"))?;
-            }
-            Ok(())
-        })?;
-        Ok(Self {
-            bytes: values.into_iter().collect(),
-        })
+        Ok(values)
     }
 
-    fn get(&mut self, db: &Database, hash: &[u8; 32]) -> Result<Option<&[u8]>> {
+    fn verify(values: Vec<BlobEntry>) -> Self {
+        Self {
+            bytes: values
+                .into_iter()
+                .map(|(hash, bytes)| {
+                    (
+                        hash,
+                        bytes.filter(|v| Sha256::digest(v.as_slice()).as_slice() == hash),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn get(&mut self, db: Option<&Database>, hash: &[u8; 32]) -> Result<Option<&[u8]>> {
         let bytes = match self.bytes.entry(*hash) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let Some(bytes) = fetch_blob(db, hash)? else {
+                let Some(bytes) =
+                    fetch_blob(db.ok_or(Error::Format("Missing scanned blob"))?, hash)?
+                else {
                     return Ok(None);
                 };
-                entry.insert(Some(bytes))
+                entry.insert(Some(Arc::new(bytes)))
             }
         };
-        Ok(bytes.as_deref())
+        Ok(bytes.as_deref().map(Vec::as_slice))
     }
 }
 
 pub(crate) fn load_column<'a>(
     db: &Database,
+    blobs: &'a mut BlobCache,
+    value: &'a [u8],
+) -> Result<&'a [u8]> {
+    column_bytes(Some(db), blobs, value)
+}
+
+fn column_bytes<'a>(
+    db: Option<&Database>,
     blobs: &'a mut BlobCache,
     value: &'a [u8],
 ) -> Result<&'a [u8]> {
@@ -1140,8 +1235,13 @@ impl Snapshot<'_> {
         let table = table(relation);
         let mut result = Vec::new();
         for raw in read.rows {
-            let row =
-                raw.decode_with_blobs(self.db, self.catalog, &table, schema, &mut read.blobs)?;
+            let row = raw.decode_with_blobs(
+                Some(self.db),
+                self.catalog,
+                &table,
+                schema,
+                &mut read.blobs,
+            )?;
             let values = access
                 .keys
                 .iter()

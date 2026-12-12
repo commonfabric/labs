@@ -47,7 +47,7 @@ pub(crate) use rows::{
     BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
     release_blob, retain_blob,
 };
-pub use rows::{ReferenceLabels, Row, RowLabels, Window};
+pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
 
 const WAL_HEADER: u64 = 32;
@@ -818,6 +818,7 @@ impl Store {
         self.db.request_work(|| {
             let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
             let result = query(&Snapshot {
+                observe: None,
                 db: &self.db,
                 catalog: &self.catalog,
             });
@@ -1017,6 +1018,7 @@ impl Reader {
         }
         let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
         let result = f(&Snapshot {
+            observe: None,
             db: &self.db,
             catalog,
         });
@@ -1041,6 +1043,7 @@ impl Reader {
 
 /// The catalog and rows visible inside one read transaction.
 pub struct Snapshot<'a> {
+    observe: Option<&'a (dyn Fn(ScanBatch<'_>) + Sync)>,
     db: &'a Database,
     catalog: &'a Catalog,
 }

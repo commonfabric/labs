@@ -110,11 +110,6 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
-        if demand.position != self.policy.position {
-            demand.cache.park();
-            demand.position = self.policy.position;
-        }
-        let plan = verified.executable();
         let projection = worlds.project(
             verified,
             self.actor.principal,
@@ -123,6 +118,20 @@ impl Read<'_> {
             self.root,
             None,
         )?;
+        self.evaluate(verified, demand, projection)
+    }
+
+    pub(super) fn evaluate(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        projection: &mut world::Projection,
+    ) -> HostResult<(views::Image, BTreeSet<PlanHash>)> {
+        if demand.position != self.policy.position {
+            demand.cache.park();
+            demand.position = self.policy.position;
+        }
+        let plan = verified.executable();
         projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
