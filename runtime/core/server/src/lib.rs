@@ -1,0 +1,18 @@
+//! Authenticated transport and a single-space scheduler for a compiled-row core.
+
+#![forbid(unsafe_code)]
+
+pub mod protocol;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod auth;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod http;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod queue;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod session;
+
+/// A failure reported to the host operator.
+#[cfg(not(target_arch = "wasm32"))]
+pub type HostResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

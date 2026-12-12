@@ -1,0 +1,29 @@
+[package]
+name = "commonfabric-core-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "commonfabric-row-server"
+path = "src/main.rs"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "ws"] }
+bs58 = "0.5"
+commonfabric-core-ir = { path = "../ir" }
+commonfabric-core-store = { path = "../store" }
+commonfabric-core-verify = { path = "../verify" }
+ed25519-dalek = "2.2"
+getrandom = "0.4"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tower-http = { version = "0.6", features = ["fs"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
