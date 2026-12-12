@@ -1,9 +1,24 @@
 /** Derives value, destination and control influences from resolved authoring symbols. */
 import ts from "typescript";
 import { type CheckDiagnostic, diagnostic } from "../check/diagnostic.ts";
-import { type Body, bodyOf, symbolAt, unwrap, walk } from "../check/symbols.ts";
+import {
+  type Body,
+  bodyOf,
+  forEachReturnExpression,
+  resolveValue,
+  symbolAt,
+  unwrap,
+  walk,
+} from "../check/symbols.ts";
 import { parameterPath } from "../lower/bindings.ts";
-import type { LoweredDeclarations } from "../lower/declarations/mod.ts";
+import {
+  lowerDeclarations,
+  type LoweredDeclarations,
+} from "../lower/declarations/mod.ts";
+import { specialize } from "../lower/composition/mod.ts";
+import { LoweringError } from "../lower/expressions/context.ts";
+import { nameOf } from "../lower/expressions/syntax.ts";
+import { brand } from "../lower/declarations/source.ts";
 import { childPath } from "../lower/declarations/types.ts";
 import { atomKinds } from "../plan/schema.ts";
 import type {
@@ -43,7 +58,7 @@ export interface FlowSite {
 /** Data supplied by expression lowering for correlating a refusal with its source. */
 export interface FlowInput {
   readonly modules: readonly ts.SourceFile[];
-  readonly plan: ExecutablePlan;
+  readonly plan?: ExecutablePlan;
   readonly origins: ReadonlyMap<Operation, ts.Node>;
   readonly pattern: { path: string };
   readonly body: Body;
@@ -56,7 +71,7 @@ export interface Projection {
   readonly node: ts.Expression;
   readonly values: readonly ts.Expression[];
   readonly controls?: readonly ts.Expression[];
-  readonly query: number;
+  readonly query?: number;
   readonly output?: number;
 }
 
@@ -97,7 +112,10 @@ function constant(parameter: AtomParameter): boolean {
       return true;
   }
 }
-function declared(plan: ExecutablePlan, term: LabelExpr): boolean {
+function declared(
+  plan: Pick<ExecutablePlan, "policies">,
+  term: LabelExpr,
+): boolean {
   if (term.variant === "Join") {
     return term.terms.every((part) => declared(plan, part));
   }
@@ -120,7 +138,10 @@ function declared(plan: ExecutablePlan, term: LabelExpr): boolean {
   }
   return true;
 }
-function readers(plan: ExecutablePlan, term: LabelExpr): string {
+function readers(
+  plan: Pick<ExecutablePlan, "policies">,
+  term: LabelExpr,
+): string {
   if (term.variant === "Join") {
     return term.terms.map((part) => readers(plan, part)).filter((name) =>
       name !== "everyone"
@@ -159,12 +180,141 @@ const writes = new Set([
   "InstanceCreateRef",
 ]);
 
+/** Enumerates writes before instruction selection, retaining source locations. */
+function sourceWrites(owner: Body, selected: LoweredDeclarations) {
+  const { authoring } = selected.symbols;
+  const { checker } = authoring;
+  const result: ts.Node[] = [];
+  walk(owner.body, (node) => {
+    if (
+      (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+      (node.operator === ts.SyntaxKind.PlusPlusToken ||
+        node.operator === ts.SyntaxKind.MinusMinusToken) &&
+      parameterPath(checker, node.operand, owner.parameters[1])
+    ) {
+      result.push(node);
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+      node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+    ) {
+      if (
+        ts.isPropertyAccessExpression(node.left) ||
+        ts.isElementAccessExpression(node.left)
+      ) result.push(node);
+    } else if (ts.isCallExpression(node)) {
+      const callee = node.expression;
+      if (brand(checker.getTypeAtLocation(callee), "verb", authoring)) {
+        result.push(node);
+      } else if (
+        ts.isPropertyAccessExpression(callee) &&
+        [
+          "push",
+          "set",
+          "remove",
+          "insert",
+          "move",
+          "moveAfter",
+          "send",
+          "enqueue",
+        ].includes(callee.name.text)
+      ) {
+        if (parameterPath(checker, callee.expression, owner.parameters[1])) {
+          result.push(node);
+        }
+      }
+    }
+  });
+  return result;
+}
+
+/** Derives sink terms using declaration labels even when a sibling cannot emit. */
+export function checkFlows(
+  program: ts.Program,
+  modules: readonly ts.SourceFile[],
+  decide: FlowDecider,
+  lineage: Uint8Array,
+) {
+  const declarations = lowerDeclarations(program, {
+    modules,
+    lineage,
+    updateLock: true,
+    handlerState: true,
+    linkReferences: true,
+  });
+  const flows: FlowSite[] = [];
+  const diagnostics: ReturnType<typeof analyzeFlows>["diagnostics"] = [];
+  const checker = program.getTypeChecker();
+  for (const pattern of declarations.symbols.patterns.values()) {
+    const body = bodyOf(checker, pattern.call.arguments[0]);
+    if (!body) continue;
+    let selected;
+    try {
+      selected = specialize(declarations, pattern.path);
+    } catch (error) {
+      if (!(error instanceof LoweringError)) throw error;
+      continue;
+    }
+    const projections: Projection[] = [];
+    const controls: ts.Expression[] = [];
+    forEachReturnExpression(body, (value) => {
+      const branches = [...controls];
+      for (
+        let part: ts.Node = value;
+        part !== body.body && part.parent;
+        part = part.parent
+      ) {
+        if (ts.isIfStatement(part.parent)) {
+          branches.push(part.parent.expression);
+          controls.push(part.parent.expression);
+        }
+      }
+      const record = resolveValue(checker, value);
+      if (!ts.isObjectLiteralExpression(record)) return;
+      for (const property of record.properties) {
+        if (
+          !ts.isPropertyAssignment(property) &&
+          !ts.isShorthandPropertyAssignment(property)
+        ) continue;
+        const node = ts.isPropertyAssignment(property)
+          ? property.initializer
+          : property.name;
+        const key = nameOf(property.name);
+        const path = key === undefined
+          ? undefined
+          : childPath(pattern.path, key);
+        if (path && selected.symbols.verbByPath.has(path)) continue;
+        const output = path === undefined
+          ? undefined
+          : selected.symbols.exportFieldByPath.get(path) ??
+            selected.symbols.exportQueryByPath.get(path);
+        projections.push({ node, values: [node], controls: branches, output });
+      }
+    });
+    const report = analyzeFlows({
+      modules,
+      body,
+      pattern,
+      selected,
+      projections,
+      origins: new Map(),
+    }, decide);
+    for (const flow of report.flows) flows.push(flow);
+    for (const diagnostic of report.diagnostics) diagnostics.push(diagnostic);
+  }
+  return { flows, diagnostics };
+}
+
 /** Computes verdicts without modifying executable tables or their label derivations. */
 export function analyzeFlows(input: FlowInput, decide: FlowDecider) {
-  const { plan, origins, body, pattern, selected, projections } = input;
+  const { plan: executable, origins, body, pattern, selected, projections } =
+    input;
+  const plan = executable ?? selected;
   const { symbols } = selected;
   const { checker } = symbols.authoring;
-  const sites = instructionSites(plan, origins);
+  const sites = executable
+    ? instructionSites(executable, origins)
+    : new Map<InstructionSite, { operation: Operation; node: ts.Node }>();
   const graph = new Map<
     InstructionSite,
     { location: Location; reads: FlowRead[] }
@@ -448,19 +598,31 @@ export function analyzeFlows(input: FlowInput, decide: FlowDecider) {
         "Choose a destination with the source's readers or decide from a value the destination's readers may read.",
     });
   };
-  for (const [handler, entry] of plan.handlers) {
-    const factory = symbols.handlerCalls.get(handler)!;
-    const owner = bodyOf(checker, factory.arguments[0])!;
-    for (const [site, { node, operation }] of sites) {
-      if (site.function !== entry.function || !writes.has(operation.variant)) {
-        continue;
-      }
-      const target = ts.isBinaryExpression(node)
-        ? node.left
-        : ts.isCallExpression(node) &&
-            ts.isPropertyAccessExpression(node.expression)
-        ? node.expression.expression
-        : undefined;
+  for (const [handler, factory] of symbols.handlerCalls) {
+    const owner = bodyOf(checker, factory.arguments[0]);
+    if (!owner) continue;
+    const entry = executable?.handlers.get(handler);
+    const sinks: {
+      site?: InstructionSite;
+      node: ts.Node;
+      operation?: Operation;
+    }[] = entry
+      ? [...sites].flatMap(([site, { node, operation }]) =>
+        site.function === entry.function && writes.has(operation.variant)
+          ? [{ site, node, operation }]
+          : []
+      )
+      : sourceWrites(owner, selected).map((node) => ({ node }));
+    for (const { site, node, operation } of sinks) {
+      const target =
+        ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)
+          ? node.operand
+          : ts.isBinaryExpression(node)
+          ? node.left
+          : ts.isCallExpression(node) &&
+              ts.isPropertyAccessExpression(node.expression)
+          ? node.expression.expression
+          : undefined;
       const path = target &&
         parameterPath(checker, target, owner.parameters[1]);
       const field = path?.[0];
@@ -526,7 +688,7 @@ export function analyzeFlows(input: FlowInput, decide: FlowDecider) {
       }
       if (target && input === undefined) {
         include(target, "Destination");
-        if (operation.variant === "RowSet") {
+        if (operation?.variant === "RowSet" && entry) {
           const use = [...entry.effects.writes].find((w) =>
             w.field === operation.field
           );
@@ -547,14 +709,17 @@ export function analyzeFlows(input: FlowInput, decide: FlowDecider) {
         ts.isBinaryExpression(node) &&
         node.operatorToken.kind !== ts.SyntaxKind.EqualsToken
       ) include(node.left, "Value");
+      if (
+        ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)
+      ) include(node.operand, "Value");
       const value = ts.isBinaryExpression(node) ? node.right : undefined;
       const values = ts.isCallExpression(node) ? node.arguments : [];
       const read = (v: ts.Node) => trace(v, "Value", owner, handler);
       if (
-        operation.variant === "RowRemove" ||
-        operation.variant === "CollectionMove" ||
-        operation.variant === "CollectionRemove" ||
-        operation.variant === "RowMoveAfter"
+        operation?.variant === "RowRemove" ||
+        operation?.variant === "CollectionMove" ||
+        operation?.variant === "CollectionRemove" ||
+        operation?.variant === "RowMoveAfter"
       ) { for (const arg of values) include(arg, "Destination"); }
       const alternatives = (
         expr: ts.Expression,
@@ -579,9 +744,11 @@ export function analyzeFlows(input: FlowInput, decide: FlowDecider) {
     }
   }
   for (const projection of projections) {
-    const query = plan.queries.get(projection.query)!;
+    const query = projection.query === undefined
+      ? undefined
+      : executable?.queries.get(projection.query);
     let site: InstructionSite | undefined;
-    for (const { operator: op } of query.nodes.toReversed()) {
+    for (const { operator: op } of query?.nodes.toReversed() ?? []) {
       const id = "function" in op
         ? op.function
         : op.variant === "Filter"

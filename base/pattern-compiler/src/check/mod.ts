@@ -3,6 +3,8 @@
 import ts from "typescript";
 
 import { type CheckDiagnostic, diagnostic, type Report } from "./diagnostic.ts";
+import type { FlowDecider } from "../flow/abi.ts";
+import { checkFlows, type FlowSite } from "../flow/mod.ts";
 import { EffectChecks } from "./effects.ts";
 import { LanguageChecks } from "./language.ts";
 import { SchemaChecks } from "./schema.ts";
@@ -13,8 +15,15 @@ export type { CheckDiagnostic, CheckPosition } from "./diagnostic.ts";
 /** The verdict and executable body count for a pattern's authored modules. */
 export interface PatternCheckResult {
   readonly accepted: boolean;
-  readonly diagnostics: readonly CheckDiagnostic[];
+  readonly diagnostics:
+    readonly (CheckDiagnostic & { readonly severity?: "notice" | "error" })[];
   readonly bodyCount: number;
+
+  /** Source verdicts, including those in modules with other diagnostics. */
+  readonly flows: readonly FlowSite[];
+
+  /** Whether a decision function was supplied for this check. */
+  readonly flowAnalysis: "enabled" | "disabled";
 }
 
 /**
@@ -25,6 +34,8 @@ export interface PatternCheckResult {
 export function checkPattern(
   program: ts.Program,
   modules?: readonly ts.SourceFile[],
+  flowDecider?: FlowDecider,
+  lineage: Uint8Array = new Uint8Array(32),
 ): PatternCheckResult {
   const options = program.getCompilerOptions();
   if (!(options.strictNullChecks ?? options.strict)) {
@@ -37,8 +48,8 @@ export function checkPattern(
   const authored = modules
     ? new Set(modules)
     : authoredModules(program, symbols.checker);
-  const reports = new Map<string, CheckDiagnostic>();
-  const add = (value: CheckDiagnostic): void => {
+  const reports = new Map<string, PatternCheckResult["diagnostics"][number]>();
+  const add = (value: PatternCheckResult["diagnostics"][number]): void => {
     reports.set(JSON.stringify(value), value);
   };
   const report: Report = (node, rule, message, rewrite) => {
@@ -104,12 +115,21 @@ export function checkPattern(
   }
   effects.finish();
 
+  const analysis = flowDecider &&
+    checkFlows(program, [...authored], flowDecider, lineage);
+  for (const diagnostic of analysis?.diagnostics ?? []) add(diagnostic);
   const diagnostics = [...reports.values()].sort((left, right) =>
     compare(left.file, right.file) || left.start.offset - right.start.offset ||
     left.end.offset - right.end.offset || compare(left.rule, right.rule) ||
     compare(left.message, right.message)
   );
-  return { accepted: diagnostics.length === 0, diagnostics, bodyCount };
+  return {
+    accepted: !diagnostics.some((d) => d.severity !== "notice"),
+    diagnostics,
+    bodyCount,
+    flowAnalysis: flowDecider ? "enabled" : "disabled",
+    flows: analysis?.flows ?? [],
+  };
 }
 
 function compare(left: string, right: string): number {

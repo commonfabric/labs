@@ -276,6 +276,34 @@ class QueryBuilder {
         : this.#lower(base);
     }
     if (kept) {
+      const layout = this.#context.keptLayout;
+      if (
+        layout && result.incremental && result.edge.rowType !== layout.rowType
+      ) {
+        const from = result;
+        const fn = this.#dependency(
+          buildExpression(
+            this.#context,
+            node,
+            [from.edge.rowType],
+            layout.rowType,
+            (scope, [item]) =>
+              scope.emit({
+                variant: "RecordNew",
+                fields: [...layout.fields].map(([name, field]) => ({
+                  field,
+                  value: scope.slot(scope.member(item, name, node)),
+                })),
+              }, layout.rowType),
+          ),
+        );
+        result = this.#add(layout.rowType, {
+          variant: "Map",
+          from: from.edge,
+          function: fn,
+          subKey: undefined,
+        }, from);
+      }
       const reason = occurrence === undefined
         ? "Kept requires a collection."
         : relationAt(this.#context, base) ||
@@ -694,6 +722,9 @@ class QueryBuilder {
         element !== undefined &&
         this.#subKeyKind(callback, element) === undefined
       ) {
+        if (this.#context.keptLayout) {
+          return this.#indexedFlatMap(node, receiver, callback, element);
+        }
         return this.#apply(
           node,
           element,
@@ -804,6 +835,71 @@ class QueryBuilder {
       pattern: field.fieldId,
       subPlan: instance.subPlan,
     }, { bound: from.bound, order: from.order, incremental: from.incremental });
+  }
+
+  /** Gives each occurrence in a row-local array its own key, including duplicates. */
+  #indexedFlatMap(
+    node: ts.CallExpression,
+    receiver: ts.Expression,
+    callback: Body,
+    element: TypeId,
+  ) {
+    const from = this.#lower(receiver);
+    const index = this.#int();
+    const tagged = this.#context.internTypeDef({
+      variant: "Row",
+      fields: new Map(
+        [index, element].map((
+          ty,
+          id,
+        ) => [id, { ty, optional: false, requiresIntegrity: undefined }]),
+      ),
+    });
+    const array = this.#array(tagged);
+    const fn = this.#dependency(
+      buildExpression(
+        this.#context,
+        node,
+        [from.edge.rowType],
+        array,
+        (scope, [row]) => {
+          const values = scope.callBody(callback, [row], this.#array(element));
+          return scope.mapValues(values, array, (item, position) =>
+            scope.emit({
+              variant: "RecordNew",
+              fields: [
+                { field: 0, value: scope.slot(position) },
+                { field: 1, value: scope.slot(item) },
+              ],
+            }, tagged));
+        },
+      ),
+    );
+    const get = (field: number, ty: number) =>
+      this.#dependency(
+        buildExpression(this.#context, node, [tagged], ty, (scope, [row]) =>
+          scope.emit({ variant: "RowGet", row: scope.slot(row), field }, ty)),
+      );
+    const key = get(0, index);
+    const site = this.#site(node, "flatMap");
+    this.#record(node, "flatMap", "Set", true);
+    const mapped = this.#add(tagged, {
+      variant: "Map",
+      from: from.edge,
+      function: fn,
+      subKey: { key, site },
+    }, {
+      incremental: from.incremental,
+      identity: from.identity.variant === "Untraced"
+        ? from.identity
+        : { variant: "SubKey", from: from.edge.node, key, site },
+    });
+    return this.#add(element, {
+      variant: "Map",
+      from: mapped.edge,
+      function: get(1, element),
+      subKey: undefined,
+    }, mapped);
   }
 
   #subKeyKind(
@@ -1071,6 +1167,86 @@ class QueryBuilder {
       !this.#equalityKey(a.typeId) &&
       !(type.variant === "Reference" && type.kind.variant === "RowRef")
     ) return;
+    if (this.#context.keptLayout) {
+      // The verifier follows an ordered index through a scan or filter.
+      // Project the joined right row only after matching the stored columns.
+      const scan = (expr: ts.Expression, field: number) => {
+        const binding = relationAt(this.#context, expr);
+        const def = binding && this.#context.relationDef?.(binding.relation);
+        if (!binding || !def) {
+          refuse(expr, "A kept join needs two stored relations.");
+        }
+        const row = this.#context.typeDef(def.rowType);
+        if (row.variant !== "Row") {
+          refuse(expr, "A kept join needs stored row layouts.");
+        }
+        this.#context.addSearchIndex(binding.relation, {
+          variant: "Ordered",
+          keys: [
+            { column: { variant: "Field", field }, direction: ascending },
+            rowIdentity,
+          ],
+        });
+        return {
+          row,
+          source: this.#scan({ ...binding, rowType: def.rowType }, expr),
+          type: def.rowType,
+        };
+      };
+      const l = scan(receiver, a.fieldId);
+      const r = scan(innerSource, b.fieldId);
+      const fields = new Map([...l.row.fields, ...r.row.fields]);
+      if (fields.size !== l.row.fields.size + r.row.fields.size) {
+        refuse(call, "The kept join needs distinct left and right column IDs.");
+      }
+      const row = this.#context.internTypeDef({ variant: "Row", fields });
+      const site = this.#site(call, "join");
+      const left = l.source.edge, right = r.source.edge;
+      const joined = this.#add(row, {
+        variant: "Join",
+        left,
+        right,
+        on: [{ left: a.fieldId, right: b.fieldId }],
+        kind: { variant: "Inner" },
+        site,
+      }, {
+        incremental: true,
+        identity: { variant: "Join", left: left.node, right: right.node, site },
+      });
+      const fn = this.#dependency(
+        buildExpression(
+          this.#context,
+          call,
+          [row],
+          r.type,
+          (scope, [item]) =>
+            scope.emit({
+              variant: "RecordNew",
+              fields: [...r.row.fields].map(([field, def]) => ({
+                field,
+                value: scope.slot(
+                  scope.emit(
+                    { variant: "RowGet", row: scope.slot(item), field },
+                    def.optional
+                      ? this.#context.internTypeDef({
+                        variant: "Optional",
+                        value: def.ty,
+                      })
+                      : def.ty,
+                  ),
+                ),
+              })),
+            }, r.type),
+        ),
+      );
+      this.#record(call, "join", "Set", true);
+      return this.#add(r.type, {
+        variant: "Map",
+        from: joined.edge,
+        function: fn,
+        subKey: undefined,
+      }, joined);
+    }
     const left = this.#lower(receiver);
     const right = this.#lower(innerSource);
     const field = (ty: TypeId) => ({

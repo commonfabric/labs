@@ -53,10 +53,11 @@ import {
 import { authoredModules, bindingName } from "./declarations/source.ts";
 import { childPath } from "./declarations/types.ts";
 import { LoweringError, refuse } from "./expressions/context.ts";
-import { lowerQuery } from "./expressions/mod.ts";
+import { type LoweredQuery, lowerQuery } from "./expressions/mod.ts";
 import { buildProjection } from "./expressions/query.ts";
-import { nameOf, singleResult } from "./expressions/syntax.ts";
+import { singleResult } from "./expressions/syntax.ts";
 import { lowerHandlers } from "./handlers/mod.ts";
+import { patternReturns } from "./returns.ts";
 import { CompileSites } from "./sites.ts";
 import { createPatternProgram } from "./source.ts";
 import { assembleViews } from "./views/assemble.ts";
@@ -79,8 +80,13 @@ export interface CompileWork {
 /** An accepted compile includes independently verifiable frames and a stable lock. */
 export interface CompiledPattern {
   readonly accepted: true;
+  readonly flowAnalysis: "enabled" | "disabled";
   readonly flows: readonly FlowSite[];
   readonly name: string;
+
+  /** Module-qualified declaration identity used by the bundle. */
+  readonly path: string;
+
   readonly children: ReadonlyMap<string, CompiledPattern>;
   readonly links: ReadonlyMap<number, string>;
   readonly plan: ExecutablePlan;
@@ -100,6 +106,8 @@ export interface CompiledPattern {
 /** A source-located refusal carries no executable artifact. */
 export interface RejectedPattern {
   readonly accepted: false;
+  readonly flowAnalysis: "enabled" | "disabled";
+  readonly flows: readonly FlowSite[];
   readonly diagnostics:
     readonly (CheckDiagnostic & { readonly severity: "error" | "notice" })[];
 }
@@ -123,8 +131,7 @@ export function compilePattern(
 ): CompilePatternResult {
   const modules = options.modules ??
     authoredModules(program, program.getTypeChecker());
-  const checked = checkPattern(program, modules);
-  if (!checked.accepted) return rejected(checked.diagnostics);
+
   const entry = modules[0] ?? program.getSourceFiles()[0];
   if (!entry) {
     throw new TypeError("A pattern program needs an authored entry module.");
@@ -133,6 +140,22 @@ export function compilePattern(
     (options.lock
       ? Uint8Array.fromHex(options.lock.lineage)
       : defaultLineage(program, modules));
+  const checked = checkPattern(program, modules, options.flowDecider, lineage);
+  const { flows, flowAnalysis } = checked;
+  const rejected = (
+    diagnostics: readonly CheckDiagnostic[],
+  ): RejectedPattern => ({
+    accepted: false,
+    flowAnalysis,
+    flows,
+    diagnostics: diagnostics.map((entry) => ({
+      ...entry,
+      severity: "severity" in entry && entry.severity === "notice"
+        ? "notice"
+        : "error",
+    })),
+  });
+  if (!checked.accepted) return rejected(checked.diagnostics);
   const declarationOptions = {
     ...options,
     modules,
@@ -148,7 +171,7 @@ export function compilePattern(
   });
   if (initial.diagnostics.length) return rejected(initial.diagnostics);
 
-  const first = new CompileSites(initial.lock, entry);
+  const first = new CompileSites(initial.lock, entry, program.getTypeChecker());
   let active = initial;
   try {
     const batch = (decl: typeof initial, sites: CompileSites) => {
@@ -156,7 +179,7 @@ export function compilePattern(
       addPresenceInputs(decl);
       const installed = new Map<
         ts.Expression,
-        { hash: Uint8Array; id: number }
+        { hash: Uint8Array; id: number; path: string }
       >();
       const results: ReturnType<typeof lower>[] = [];
       const patterns = [...decl.symbols.patterns.values()];
@@ -173,7 +196,7 @@ export function compilePattern(
           const value = resolveValue(program.getTypeChecker(), part);
           const child = patterns.find((p) => p.call === value);
           if (child) {
-            dependencies.add(child.name);
+            dependencies.add(child.path);
             compile(child);
           }
         });
@@ -188,15 +211,18 @@ export function compilePattern(
         results.push(result);
         installed.set(target.call, {
           id: result.contract,
+          path: target.path,
           hash: encodeExecutablePlan(result.plan).planHash,
         });
         active.delete(target.call);
       };
       patterns.forEach(compile);
-      const roots = results.filter((result) => !dependencies.has(result.name));
+      const roots = results.filter((result) =>
+        !dependencies.has(result.pattern.path)
+      );
       return {
         results,
-        entryName: roots.length === 1 ? roots[0].name : undefined,
+        entryName: roots.length === 1 ? roots[0].pattern.path : undefined,
       };
     };
     const discovery = batch(initial, first);
@@ -209,7 +235,11 @@ export function compilePattern(
       return rejected(declarations.diagnostics);
     }
     active = declarations;
-    const sites = new CompileSites(declarations.lock, entry);
+    const sites = new CompileSites(
+      declarations.lock,
+      entry,
+      program.getTypeChecker(),
+    );
     const { results, entryName } =
       serializePlanLock(declarations.lock) === serializePlanLock(initial.lock)
         ? discovery
@@ -220,7 +250,12 @@ export function compilePattern(
       const analysis = options.flowDecider &&
         analyzeFlows({ ...result, modules }, options.flowDecider);
       if (analysis?.diagnostics.some((d) => d.severity === "error")) {
-        return { accepted: false, diagnostics: analysis.diagnostics };
+        return {
+          accepted: false,
+          flowAnalysis,
+          flows: analysis.flows,
+          diagnostics: analysis.diagnostics,
+        };
       }
       for (const d of analysis?.diagnostics ?? []) {
         diagnostics.push({ ...d, severity: "notice" });
@@ -231,12 +266,14 @@ export function compilePattern(
         : frame;
       const encoded = encodeExecutablePlan(plan);
       const encodedDebug = encodeDebugFrame(debug, encoded.planHash);
-      children.set(name, {
+      children.set(result.pattern.path, {
+        path: result.pattern.path,
         name,
         children: new Map(),
         links,
         flows: analysis?.flows ?? [],
         accepted: true,
+        flowAnalysis,
         plan,
         debug,
         bytes: encodePlan({ executable: plan, debug }).bytes,
@@ -250,13 +287,19 @@ export function compilePattern(
         diagnostics,
       });
     }
-    const root = options.pattern ?? entryName ??
+    const matching = [...children.values()].filter((p) =>
+      p.name === options.pattern
+    );
+    if (matching.length > 1) {
+      refuse(entry, "Select the entry by its module-qualified path.");
+    }
+    const root = matching[0]?.path ?? options.pattern ?? entryName ??
       [...declarations.symbols.patterns.values()].find((p) =>
         p.call === declarations.symbols.patternCall
-      )?.name;
+      )?.path;
     const compiled = root && children.get(root);
     if (!compiled) refuse(entry, "No matching pattern entry.");
-    children.delete(compiled.name);
+    children.delete(compiled.path);
     return { ...compiled, children };
   } catch (error) {
     if (error instanceof LoweringError) return rejected([error.diagnostic]);
@@ -270,13 +313,14 @@ function lower(
   declarations: ReturnType<typeof lowerDeclarations>,
   sites: CompileSites,
   entry: ts.SourceFile,
-  name: string,
-  installed: ReadonlyMap<ts.Expression, { id: number; hash: Uint8Array }>,
+  path: string,
+  installed: ReadonlyMap<
+    ts.Expression,
+    { id: number; hash: Uint8Array; path: string }
+  >,
 ) {
   const checker = program.getTypeChecker();
-  const pattern = [...declarations.symbols.patterns.values()].find((p) =>
-    name ? p.path === name : p.call === declarations.symbols.patternCall
-  );
+  const pattern = declarations.symbols.patterns.get(path);
   if (!pattern) {
     refuse(entry, "The entry contains no matching pattern declaration.");
   }
@@ -285,113 +329,8 @@ function lower(
   if (!body) {
     refuse(pattern.call, "Expected a statically resolved pattern function.");
   }
-  const last = ts.isBlock(body.body) ? body.body.statements.at(-1) : undefined;
-  const expression = singleResult(body.body) ??
-    (last && ts.isReturnStatement(last) ? last.expression : undefined);
-  if (!expression) refuse(body.body, "A pattern body must return a record.");
-  let gate: { condition: ts.Expression; fallback: ts.Expression } | undefined;
-  if (ts.isBlock(body.body)) {
-    checkInitializers(checker, body.body, expression);
-    for (const statement of body.body.statements.slice(0, -1)) {
-      if (
-        ts.isIfStatement(statement) && !statement.elseStatement &&
-        ts.isReturnStatement(statement.thenStatement) &&
-        statement.thenStatement.expression
-      ) {
-        const fallback = unwrap(statement.thenStatement.expression);
-        const test = statement.expression;
-        if (
-          ts.isObjectLiteralExpression(fallback) &&
-          ts.isBinaryExpression(test) &&
-          test.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
-          test.right.getText() === "undefined"
-        ) {
-          const actions = resolveValue(checker, test.left);
-          const ui = fallback.properties.find((p) =>
-            ts.isPropertyAssignment(p) && ts.isComputedPropertyName(p.name) &&
-            declarations.symbols.authoring.isNamed(
-              symbolAt(checker, p.name.expression),
-              "UI",
-            )
-          );
-          if (
-            ui && ts.isPropertyAssignment(ui) &&
-            ts.isConditionalExpression(actions) &&
-            actions.whenFalse.getText() === "undefined" &&
-            ts.isObjectLiteralExpression(actions.whenTrue)
-          ) {
-            gate = { condition: actions.condition, fallback: ui.initializer };
-            continue;
-          }
-        }
-      }
-      if (
-        !ts.isVariableStatement(statement) &&
-        !ts.isFunctionDeclaration(statement) &&
-        !ts.isEmptyStatement(statement) && !ts.isForOfStatement(statement)
-      ) {
-        refuse(
-          statement,
-          "Use declarations followed by a single pattern result.",
-        );
-      }
-      if (
-        ts.isVariableStatement(statement) &&
-        !(statement.declarationList.flags & ts.NodeFlags.Const)
-      ) {
-        refuse(statement, "Use immutable bindings in a pattern body.");
-      }
-    }
-  }
-  const record = resolveValue(checker, expression);
-  if (!ts.isObjectLiteralExpression(record)) {
-    refuse(record, "A pattern result must resolve to a record literal.");
-  }
-  const exports = new Map<string, ts.Expression>();
-  let ui: ts.Expression | undefined;
-  for (const property of record.properties) {
-    if (
-      !ts.isPropertyAssignment(property) &&
-      !ts.isShorthandPropertyAssignment(property)
-    ) {
-      refuse(property, "Pattern exports require statically named properties.");
-    }
-    const value = ts.isPropertyAssignment(property)
-      ? property.initializer
-      : property.name;
-    const key = property.name;
-    if (
-      ts.isComputedPropertyName(key) &&
-      declarations.symbols.authoring.isNamed(
-        symbolAt(checker, key.expression),
-        "UI",
-      )
-    ) {
-      if (ui) refuse(key, "The pattern declares more than one UI export.");
-      ui = value;
-      continue;
-    }
-    const name = nameOf(key);
-    if (name === undefined || exports.has(name)) {
-      refuse(key, "A pattern export needs a unique static name.");
-    }
-    const resolved = resolveValue(checker, value);
-    if (
-      gate && ts.isConditionalExpression(resolved) &&
-      resolved.condition === gate.condition
-    ) continue;
-    exports.set(name, value);
-  }
-
-  const kept = declarations.symbols.keptByPath.values().next().value;
-  if (kept) {
-    refuse(
-      kept.declaration,
-      "Kept requires an executable projection with a verified relation key.",
-      "Kept",
-    );
-  }
-
+  const { record, arms, ui, condition, gate, exports, members } =
+    patternReturns(declarations, pattern.path, body);
   const state = assembly(
     program,
     declarations,
@@ -404,6 +343,40 @@ function lower(
   const projections: Projection[] = [];
   const notices: CompiledPattern["diagnostics"][number][] = [];
   const collect: Parameters<typeof buildProjection>[3] = [];
+  const maintenance = new Map<ts.Expression, LoweredQuery>();
+  for (const [path, kept] of declarations.symbols.keptByPath) {
+    if (!path.startsWith(pattern.path + "/kept:")) continue;
+    const { row, relation, declaration } = kept;
+    const lowered = lowerQuery({
+      ...context,
+      keptLayout: {
+        rowType: row.rowType,
+        fields: declarations.symbols.rowFieldNames.get(relation)!,
+      },
+      addKeptRelation(query) {
+        // The query trace supplies the key, including both parents of a join.
+        declarations.relations.set(relation, {
+          ...row,
+          source: {
+            variant: "Derived",
+            query,
+            key: [],
+            kind: { variant: "Kept" },
+          },
+        });
+        return relation;
+      },
+    }, declaration);
+    for (const diagnostic of lowered.diagnostics) collect.push(diagnostic);
+    if (!lowered.value) throw new LoweringError(lowered.diagnostics[0]);
+    if (lowered.value.kept !== relation) {
+      refuse(declaration, "Expected a kept relation for the derived query.");
+    }
+    maintenance.set(
+      resolveValue(checker, declaration.initializer!),
+      lowered.value,
+    );
+  }
   const loweredHandlers = lowerHandlers({
     expressions: context,
     declarations,
@@ -449,10 +422,12 @@ function lower(
   }
 
   for (
-    const [name, value] of [...exports].sort(([a], [b]) => utf8Compare(a, b))
+    const name of [...arms.keys()].sort(utf8Compare)
   ) {
     const path = childPath(pattern.path, name);
     if (declarations.symbols.verbByPath.has(path)) continue;
+    const { yes, no } = arms.get(name)!;
+    const value = (yes ?? no)!;
     const field = declarations.symbols.exportFieldByPath.get(path);
     const queryId = declarations.symbols.exportQueryByPath.get(path) ?? field;
     if (queryId === undefined) {
@@ -472,13 +447,41 @@ function lower(
       );
     }
     const source = unwrap(target);
-    const authoredType = declarations.internType(
-      checker.getTypeAtLocation(source),
-      source,
-    );
+    // The plan has no verb-construction instruction. A callable record
+    // carries the locked IDs of its statically bound interface verbs.
+    const handles = members.get(name);
+    const integer = handles && context.internTypeDef({ variant: "Int" });
+    const authoredType = handles
+      ? context.internTypeDef({
+        variant: "Record",
+        fields: new Map(
+          [...handles.keys()].map(
+            (id) => [id, {
+              ty: integer!,
+              optional: false,
+              requiresIntegrity: undefined,
+            }],
+          ),
+        ),
+      })
+      : declarations.internType(
+        checker.getTypeAtLocation(source),
+        source,
+      );
     const def = context.typeDef(authoredType);
     if (def.variant === "Array" || explicit) {
-      const lowered = lowerQuery(
+      if (
+        condition &&
+        (!yes || !no ||
+          resolveValue(checker, yes) !== resolveValue(checker, no))
+      ) {
+        refuse(
+          value,
+          "A conditional query needs the same collection on both branches.",
+        );
+      }
+      const kept = maintenance.get(resolveValue(checker, source));
+      const lowered = kept ? { value: kept, diagnostics: [] } : lowerQuery(
         callable
           ? {
             ...context,
@@ -525,11 +528,15 @@ function lower(
       });
       continue;
     }
-    const shape: FieldType = declarations.outputFields.get(queryId) ?? {
-      ty: def.variant === "Optional" ? def.value : authoredType,
-      optional: def.variant === "Optional",
-      requiresIntegrity: undefined,
-    };
+    const declared = declarations.outputFields.get(queryId);
+    const absent = !!condition && (!yes || !no);
+    const shape: FieldType = declared
+      ? { ...declared, optional: declared.optional || absent }
+      : {
+        ty: def.variant === "Optional" ? def.value : authoredType,
+        optional: absent || def.variant === "Optional",
+        requiresIntegrity: undefined,
+      };
     const rowType = context.internTypeDef({
       variant: "Row",
       fields: new Map([[0, shape]]),
@@ -537,18 +544,38 @@ function lower(
     const expected = shape.optional
       ? context.internTypeDef({ variant: "Optional", value: shape.ty })
       : shape.ty;
+    const values = handles ? [] : [yes, no].filter((v) => v !== undefined);
     const definition = buildProjection(context, source, {
-      sources: gate ? [source, gate.condition] : [source],
+      sources: condition ? [...values, condition] : values,
       type: rowType,
       emit(scope) {
-        const value = gate && shape.optional
+        const arm = (expr: ts.Expression | undefined) => {
+          if (!expr) return scope.emit({ variant: "OptionalNone" }, expected);
+          if (!handles) return scope.expression(expr, expected);
+          const record = scope.emit({
+            variant: "RecordNew",
+            fields: [...handles].map((field) => ({
+              field,
+              value: scope.slot(
+                scope.literal({ variant: "Int", value: BigInt(field) }),
+              ),
+            })),
+          }, authoredType);
+          return shape.optional
+            ? scope.emit(
+              { variant: "OptionalSome", value: scope.slot(record) },
+              expected,
+            )
+            : record;
+        };
+        const value = condition
           ? scope.when(
-            scope.condition(gate.condition),
+            scope.condition(condition),
             expected,
-            () => scope.expression(source, expected),
-            () => scope.emit({ variant: "OptionalNone" }, expected),
+            () => arm(yes),
+            () => arm(no),
           )
-          : scope.expression(source, expected);
+          : arm(yes);
         return scope.emit({
           variant: "RecordNew",
           fields: [{ field: 0, value: scope.slot(value) }],
@@ -569,8 +596,8 @@ function lower(
       : terms[0] ?? { variant: "Dynamic" };
     projections.push({
       node: value,
-      values: [source],
-      controls: gate ? [gate.condition] : [],
+      values,
+      controls: condition ? [condition] : [],
       query,
       output: queryId,
     });
@@ -670,6 +697,11 @@ function lower(
       contract,
     );
   }
+  for (const [path, id] of declarations.symbols.verbByPath) {
+    if (path.startsWith(pattern.path + ".") && !verbs.has(id)) {
+      refuse(record, "Unresolved exported verb " + path + ".");
+    }
+  }
   const plan: ExecutablePlan = {
     ...state.plan,
     handlers,
@@ -684,6 +716,11 @@ function lower(
       verbs,
       collectionReadSites: new Map(
         [...state.reads.values()].map(({ site, read }) => [site, read]),
+      ),
+      relationWork: new Map(
+        [...maintenance.values()].map((
+          { kept, definition },
+        ) => [kept!, queryWork(definition, state.plan)]),
       ),
       relationWorkSites: new Map(
         [...state.work.values()].map(({ site, work }) => [site, work]),
@@ -709,13 +746,6 @@ function lower(
   };
 }
 
-function rejected(diagnostics: readonly CheckDiagnostic[]): RejectedPattern {
-  return {
-    accepted: false,
-    diagnostics: diagnostics.map((entry) => ({ ...entry, severity: "error" })),
-  };
-}
-
 /** Seeds a new lock from the declared pattern, independent of its location. */
 function defaultLineage(
   program: ts.Program,
@@ -733,71 +763,6 @@ function defaultLineage(
   return sha256(
     new TextEncoder().encode(JSON.stringify(names.sort(utf8Compare))),
   );
-}
-
-/** Refuses dead initializers whose evaluation the demand-driven plan would omit. */
-function checkInitializers(
-  checker: ts.TypeChecker,
-  body: ts.Block,
-  result: ts.Expression,
-) {
-  const bindings = new Map<
-    ts.Symbol,
-    ts.VariableDeclaration | ts.FunctionDeclaration
-  >();
-  const declarations: ts.VariableDeclaration[] = [];
-  const collect = (
-    name: ts.BindingName,
-    declaration: ts.VariableDeclaration | ts.FunctionDeclaration,
-  ) => {
-    if (ts.isIdentifier(name)) {
-      const symbol = symbolAt(checker, name);
-      if (symbol) bindings.set(symbol, declaration);
-    } else {
-      for (const part of name.elements) {
-        if (ts.isBindingElement(part)) collect(part.name, declaration);
-      }
-    }
-  };
-  for (const statement of body.statements) {
-    if (ts.isVariableStatement(statement)) {
-      for (const declaration of statement.declarationList.declarations) {
-        declarations.push(declaration);
-        collect(declaration.name, declaration);
-      }
-    } else if (ts.isFunctionDeclaration(statement) && statement.name) {
-      collect(statement.name, statement);
-    }
-  }
-  const used = new Set<ts.Node>();
-  const trace = (root: ts.Node) =>
-    walk(root, (node) => {
-      if (!ts.isIdentifier(node)) return;
-      const symbol = symbolAt(checker, node);
-      const declaration = symbol && bindings.get(symbol);
-      if (declaration && !used.has(declaration)) {
-        used.add(declaration);
-        trace(declaration);
-      }
-    });
-  trace(result);
-  for (const statement of body.statements) {
-    if (ts.isForOfStatement(statement)) trace(statement);
-  }
-  for (const declaration of declarations) {
-    if (used.has(declaration) || !declaration.initializer) continue;
-    const value = unwrap(declaration.initializer);
-    if (
-      ts.isLiteralExpression(value) || ts.isArrowFunction(value) ||
-      ts.isFunctionExpression(value) ||
-      value.kind === ts.SyntaxKind.TrueKeyword ||
-      value.kind === ts.SyntaxKind.FalseKeyword
-    ) continue;
-    refuse(
-      value,
-      "An unused pattern initializer may fault. Remove it or use its result.",
-    );
-  }
 }
 
 function debugFrame(

@@ -7,7 +7,7 @@ import {
   encodeExecutablePlan,
 } from "../src/mod.ts";
 import { createPatternProgram } from "../src/lower/source.ts";
-import { runNativePlan } from "./harness/native.ts";
+import { installBundle, runNativePlan } from "./harness/native.ts";
 import { fixtureView, runPlainProbe } from "./harness/plain-module.ts";
 
 function compile(source: string, entry = "/main.tsx") {
@@ -76,7 +76,23 @@ async function engines(
   rows: object[],
   handlerRuns: object[],
 ) {
-  const request = { plan: result.planBytes.toHex(), rows, handlerRuns };
+  // Both execution fixtures take one plan. Verify all imports first, then
+  // isolate the handler and query tables from the child mount templates.
+  let bytes = result.planBytes;
+  if (result.children.size) {
+    await installBundle([...result.children.values(), result]);
+    bytes = encodeExecutablePlan({
+      ...result.plan,
+      templates: new Map(),
+      subPlans: new Map(),
+      views: new Map(
+        [...result.plan.views].map((
+          [id, v],
+        ) => [id, { ...v, template: undefined }]),
+      ),
+    }).bytes;
+  }
+  const request = { plan: bytes.toHex(), rows, handlerRuns };
   const reference = await runNativePlan<Run[]>(request);
   expect(await runNativePlan(request, "exec")).toEqual(reference);
   return reference;
@@ -94,8 +110,13 @@ describe("Composition", () => {
         " declaration, including the child applications",
       async () => {
         const { result } = survey(name);
-        expect([...result.children.keys()].sort()).toEqual(children);
-        expect([...new Set(result.links.values())].sort()).toEqual(children);
+        const paths = children.map((n) => "entry#" + n);
+        expect([...result.children.keys()].sort()).toEqual(paths);
+        const bundle = [...result.children.values(), result];
+        expect(new Set(bundle.map((p) => p.plan.header.lineage.toHex())).size)
+          .toBe(3);
+        expect(await installBundle(bundle)).toBe(3);
+        expect([...new Set(result.links.values())].sort()).toEqual(paths);
         for (const artifact of [result, ...result.children.values()]) {
           const plan = decodeExecutablePlan(artifact.planBytes);
           expect(plan.views.get(0)?.template).toBeDefined();
@@ -105,24 +126,16 @@ describe("Composition", () => {
               ...plan.interface.verbs.values(),
             ]
           ) expect(entry.work.firstResultRoundTrips).toBe(1);
-          await runNativePlan({ plan: artifact.planBytes.toHex(), runs: [] });
+          if (artifact !== result) {
+            await runNativePlan({ plan: artifact.planBytes.toHex(), runs: [] });
+          }
         }
         for (const [id, use] of result.plan.subPlans) {
           expect(use.mode.variant).toBe(name === "home" ? "Once" : "PerRow");
           const child = result.children.get(result.links.get(id)!)!;
-          expect(
-            use.target.variant === "Reference" &&
-              child.plan.interface.provides.has(use.target.interface),
-          ).toBe(true);
-          if (use.target.variant !== "Reference") {
-            throw new Error("Expected an application interface.");
-          }
-          const contract = child.plan.interface.provides.get(
-            use.target.interface,
-          )!;
-          const required = result.plan.interface.requires.get(
-            use.target.interface,
-          )!;
+          expect(use.target).toEqual({ variant: "Plan", hash: child.planHash });
+          const [[contractId, contract]] = child.plan.interface.provides;
+          const required = result.plan.interface.requires.get(contractId)!;
           for (const [id, input] of required.inputs) {
             expect(input.ty.ty).toBe(contract.inputs.get(id)?.ty.ty);
           }
@@ -246,6 +259,7 @@ describe("Composition", () => {
           if (typeof Home !== "function") throw new Error();
           const output = Home(...args);
           return {
+            actions: output.actions ? Object.keys(output.actions).sort() : null,
             available: !!output.actions,
             url: output.defaultAppUrl ?? null,
           };
@@ -254,7 +268,22 @@ describe("Composition", () => {
       const run = runs[i];
       const view = result.plan.views.get(0)!;
       const id = result.lock.exports.active["output:entry#Home.defaultAppUrl"];
+      const actions = result.lock.exports.active["output:entry#Home.actions"];
+      const handles = run.queries[result.plan.views.get(actions)!.query][0][0];
+      expect(result.plan.interface.outputs.size).toBe(2);
+      expect(result.plan.interface.verbs.size).toBe(9);
       expect({
+        actions: handles
+          ? Object.entries(handles).map(([key, value]) => {
+            expect(value).toBe(key);
+            const verb = result.plan.interface.verbs.get(Number(key))!;
+            const name = verb.name.current.replace(/^actions\./, "");
+            expect(verb.handler).toBe(
+              result.lock.handlers.active["entry#" + name],
+            );
+            return name;
+          }).sort()
+          : null,
         available: run.queries[view.query][0][0],
         url: run.queries[result.plan.views.get(id)!.query][0][0] ?? null,
       }).toEqual(expected);
@@ -263,7 +292,7 @@ describe("Composition", () => {
   });
   it("writes through a supplied shelf setting and omits the toggle for an absent setting", async () => {
     const { program, entry, result } = survey("home");
-    const shelf = result.children.get("HomeItemShelf")!;
+    const shelf = result.children.get("entry#HomeItemShelf")!;
     const [handler] = shelf.plan.handlers.keys();
     const relation =
       shelf.lock.relations.active["entry#HomeItemShelf.showSummaries/target"];
@@ -343,14 +372,12 @@ export const Child=pattern(({setting}:PatternState<{setting?:Writable<boolean>}>
 export const Parent=pattern((s:PatternState<{setting:Writable<boolean>}>)=>({[UI]:<Child setting={s.setting}/>}));`,
     );
     expect(result.name).toBe("Parent");
-    const child = result.children.get("Child")!;
+    const child = result.children.get("entry#Child")!;
     const [contract] = child.plan.interface.provides.values();
     expect(
       [...contract.inputs.values()].map((field) => field.name.current).sort(),
     ).toEqual(["setting", "setting.present"]);
-    for (const artifact of [result, child]) {
-      await runNativePlan({ plan: artifact.planBytes.toHex(), runs: [] });
-    }
+    expect(await installBundle([child, result])).toBe(2);
   });
   it("separates binding a pattern from instance creation", async () => {
     const result = compile(
@@ -423,7 +450,7 @@ export const Child=pattern((state:PatternState<{title:string}>)=>({title:state.t
     const { plan } = result;
     expect(plan.subPlans.get(0)?.target).toEqual({
       variant: "Plan",
-      hash: result.children.get("Child")!.planHash,
+      hash: result.children.get("entry#Child")!.planHash,
     });
     expect(
       plan.functions.some((fn) =>
@@ -431,10 +458,137 @@ export const Child=pattern((state:PatternState<{title:string}>)=>({title:state.t
       ),
     ).toBe(true);
     await runNativePlan({
-      plan: result.children.get("Child")!.planBytes.toHex(),
+      plan: result.children.get("entry#Child")!.planBytes.toHex(),
       runs: [],
     });
   });
+  it("merges the entire early return with the final record", async () => {
+    const source =
+      `import {pattern,handler,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+      interface State {expanded:Default<boolean,false>}
+      const set=handler<{expanded:boolean},State>((e,s)=>{s.expanded=e.expanded;});
+      export const App=pattern((s:PatternState<State>)=>{
+        const details=s.expanded?{caption:"hello"}:undefined;
+        const change=set(s);
+        if(details===undefined)return {[UI]:<p>closed</p>,details,status:"closed",change,closed:true};
+        return {[UI]:<p>open</p>,details,status:"open",change};
+      });`;
+    const result = compile(source);
+    const program = createPatternProgram({ "/main.tsx": source }, "/main.tsx");
+    const { rows, step } = scenario(result, { expanded: false });
+    const runs = await engines(
+      result,
+      rows,
+      [true, false].map((expanded, i) =>
+        step("set", "owner", i + 1, { 0: expanded })
+      ),
+    );
+    for (const [i, run] of runs.entries()) {
+      expect(run.fault).toBeNull();
+      const expected = runPlainProbe(program, "/main.tsx", {
+        name: "App",
+        inputs: () => ({ args: [{ expanded: i === 0 }] }),
+        observe: ({ App }, ...args) => {
+          if (typeof App !== "function") throw new Error();
+          const out = App(...args);
+          return {
+            status: out.status,
+            closed: out.closed ?? null,
+            details: out.details?.caption ?? null,
+          };
+        },
+      });
+      expect(
+        Object.fromEntries(
+          [...result.plan.interface.outputs].map(([id, { name }]) => {
+            const v = run.queries[result.plan.views.get(id)!.query][0][0];
+            return [
+              name.current,
+              v && typeof v === "object" ? Object.values(v)[0] : v ?? null,
+            ];
+          }),
+        ),
+      ).toEqual(expected);
+      expect(result.plan.interface.verbs.size).toBe(1);
+    }
+  });
+  it("requires a member's event and query signatures beside its data", async () => {
+    const result = compile(
+      `import {pattern,type PatternState,type Members,type Verb as Save} from "@commonfabric/pattern-language";
+      interface Fields {title:string;save:Save<{s:string}>; search:(s:string)=>string[]}
+      export const App=pattern((s:PatternState<{members:Members<Fields>}>)=>({listing:s.members}));`,
+    );
+    const { plan } = result;
+    const [contract] = plan.interface.requires.values();
+    expect(contract.outputs.size).toBe(1);
+    const [save] = contract.verbs.values();
+    expect(save.name.current).toBe("save");
+    const row = plan.types[save.argumentRowType];
+    if (row.variant !== "Row") throw new Error();
+    expect([...row.fields.values()].map((f) => plan.types[f.ty].variant))
+      .toEqual(["String"]);
+    expect(plan.types[save.result].variant).toBe("Unit");
+    const [query] = contract.queries.values();
+    expect(query.name.current).toBe("search");
+    expect(plan.types[query.parameters[0].ty].variant).toBe("String");
+    expect(plan.types[query.rowType].variant).toBe("String");
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+  it("rejects a title-only provider at a Members contract that requires save", async () => {
+    for (const withSave of [true, false]) {
+      const result = compile(
+        `import {pattern,handler,type PatternState,type Members,type Verb} from "@commonfabric/pattern-language";
+        interface Fields {title:string;save:Verb<{s:string}>}
+        const save=handler<{s:string},{}>(()=>{});
+        export const Card=pattern((s:PatternState<{}>)=>({title:"test"${
+          withSave ? ",save:save(s)" : ""
+        }}));
+        export const App=pattern((s:PatternState<{members:Members<Fields>}>)=>({listing:s.members,kind:Card}));`,
+      );
+      const child = result.children.get("entry#Card")!;
+      const [[contract, provided]] = child.plan.interface.provides;
+      const required = [...result.plan.interface.requires].find(([id]) =>
+        id !== contract
+      )![1];
+      // Install under the consumer's member slots. The verifier compares
+      // signatures across separate type tables at the PatternRef instruction.
+      const provider = encodeExecutablePlan({
+        ...child.plan,
+        interface: {
+          ...child.plan.interface,
+          provides: new Map([[contract, {
+            ...provided,
+            outputs: new Map([[0, [...provided.outputs.values()][0]]]),
+            verbs: new Map([...provided.verbs.values()].map((v, i) => [i, v])),
+          }]]),
+        },
+      });
+      const [[id, sub]] = result.plan.subPlans;
+      const consumer = encodeExecutablePlan({
+        ...result.plan,
+        subPlans: new Map([[id, {
+          ...sub,
+          target: { variant: "Plan", hash: provider.planHash },
+        }]]),
+        interface: {
+          ...result.plan.interface,
+          requires: new Map([...result.plan.interface.requires, [
+            contract,
+            required,
+          ]]),
+        },
+      });
+      const installed = installBundle(
+        [provider, consumer].map(({ bytes, planHash }) => ({
+          planHash,
+          planBytes: bytes,
+        })),
+      );
+      if (withSave) expect(await installed).toBe(2);
+      else await expect(installed).rejects.toThrow("UnknownVerb");
+    }
+  });
+
   it("declares the member collection interface", async () => {
     const result = compile(
       `import {pattern,handler,UI,hasIntegrity,type PatternRef,type PatternState,type Members,type Default} from "@commonfabric/pattern-language";

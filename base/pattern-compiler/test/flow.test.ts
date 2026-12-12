@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
+  checkPattern,
   compilePatternSource,
   decodeDebugFrame,
   explainRefusal,
@@ -8,7 +9,8 @@ import {
   loadFlowDecider,
   type PolicyDef,
 } from "../src/mod.ts";
-import { runNativePlan } from "./harness/native.ts";
+import { createPatternProgram } from "../src/lower/source.ts";
+import { installBundle, runNativePlan } from "./harness/native.ts";
 
 async function kernel() {
   const result = await new Deno.Command("cargo", {
@@ -94,6 +96,36 @@ function forViewer(policies: ReadonlyMap<number, PolicyDef>, viewer: string) {
 }
 
 describe("Kernel flow verdicts", () => {
+  it("reports flows in accepted bodies alongside an unsupported sibling", async () => {
+    const text = source + "\nexport const unsupported=()=>Date.now();";
+    const program = createPatternProgram({ "/main.tsx": text }, "/main.tsx");
+    const check = await decide();
+    for (
+      const result of [
+        checkPattern(program, undefined, check),
+        compile(text, check),
+      ]
+    ) {
+      expect(result.accepted).toBe(false);
+      expect(result.flowAnalysis).toBe("enabled");
+      expect(result.diagnostics.some((d) => d.rule === "PLAN-80")).toBe(true);
+      expect(result.diagnostics.some((d) => d.rule !== "PLAN-80")).toBe(true);
+      expect(result.flows.some((site) => site.verdict === "Refused")).toBe(
+        true,
+      );
+    }
+    expect(checkPattern(program).flowAnalysis).toBe("disabled");
+    expect(compile(source).flowAnalysis).toBe("disabled");
+    const empty = accepted(
+      compile(
+        source.split("interface Row")[0] +
+          "export const App=pattern((s:PatternState<{}>)=>({}));",
+        check,
+      ),
+    );
+    expect(empty.flowAnalysis).toBe("enabled");
+    expect(empty.flows).toEqual([]);
+  });
   it("T-PLAN-19 names the lookup and the write and accepts the same read at a matching destination", async () => {
     const check = await decide();
     const refused = compile(source, check);
@@ -315,10 +347,12 @@ describe("Kernel flow verdicts", () => {
         );
         const before = accepted(compile(text, undefined, entry));
         const after = accepted(compile(text, await decide(), entry));
+        const bundle = [...after.children.values(), after];
+        expect(await installBundle(bundle)).toBe(bundle.length);
         for (const artifact of [after, ...after.children.values()]) {
           const original = artifact === after
             ? before
-            : before.children.get(artifact.name)!;
+            : before.children.get(artifact.path)!;
           expect(artifact.planBytes.toHex()).toBe(original.planBytes.toHex());
           expect(artifact.planHash).toEqual(original.planHash);
           expect(artifact.debugHash).not.toEqual(original.debugHash);

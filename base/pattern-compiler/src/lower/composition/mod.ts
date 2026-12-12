@@ -227,7 +227,11 @@ export function bindApplication(
   tag: Application[0],
   attributes: Application[1],
   scope: Application[2],
-  column: (value: ts.Expression, type: number) => number,
+  column: (
+    value: ts.Expression,
+    type: number,
+    bind: (binding: Binding) => void,
+  ) => void,
 ): LoweredSubPatternBinding | undefined {
   const { context, subPlans, requires, links } = state;
   const patterns = [...declarations.symbols.patterns.values()];
@@ -357,12 +361,8 @@ export function bindApplication(
         }),
       });
     }
-    bindings.set(
-      id,
-      input
-        ? { variant: "Input", input: input.input }
-        : { variant: "Column", field: column(value, ty) },
-    );
+    if (input) bindings.set(id, { variant: "Input", input: input.input });
+    else column(value, ty, (binding) => bindings.set(id, binding));
   }
   const subPlan = subPlans.size;
   const contract = state.installed.get(child.call)!.id;
@@ -394,11 +394,11 @@ export function bindApplication(
     ? { variant: "PerRow" as const, query: scope.item.query }
     : { variant: "Once" as const };
   subPlans.set(subPlan, {
-    target: { variant: "Reference", interface: contract },
+    target: { variant: "Plan", hash: state.installed.get(child.call)!.hash },
     mode,
     site: context.resolveSiteId(tag.parent, "application"),
     bindings: scope.item ? bindings : new Map(),
   });
-  links.set(subPlan, child.name);
+  links.set(subPlan, child.path);
   return { variant: mode.variant, subPlan, bindings };
 }
