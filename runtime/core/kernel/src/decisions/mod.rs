@@ -109,3 +109,12 @@ pub fn verify_required_integrity_coherent(
         })
     })
 }
+
+/// Requires the exact implementation identity in the field's writer set.
+/// @spec 08-15-write-authority.md §8.15.6 authorizeWrite sha256:bee59e86a2b81149ea1344cf023ec9d31895d5071e7956d99affb130799c2781
+pub fn authorize_write(
+    handler: &super::ref_writes::Writer,
+    write_authorized_by: &[super::ref_writes::Writer],
+) -> bool {
+    write_authorized_by.contains(handler)
+}

@@ -10,6 +10,7 @@ pub mod dictionary;
 mod factored;
 pub mod flows;
 mod integrity;
+pub mod ref_writes;
 
 pub use clearance::Clearance;
 pub use decisions::{

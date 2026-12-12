@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod plan;
+pub mod ref_writes;
 
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, InstalledPlan, PlanRejection, VerifiedPlan,
