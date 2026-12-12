@@ -1,0 +1,536 @@
+//! Stores each column in independently shared chunks of 256 slots.
+
+use std::sync::Arc;
+
+use crate::{
+    LabelClassId,
+    schema::{RelationKey, Value, key::Kind},
+};
+
+use super::{
+    CHUNK_ROWS, Error, FieldKind, ReferenceLabels, Result, Row, RowId, RowLabels, Slot,
+    storage::{Allocation, Directory, Map, MemoryAccounting},
+};
+
+type Chunks<T> = Directory<T, 6>;
+
+impl Slot {
+    fn chunk(self) -> u32 {
+        self.0 / CHUNK_ROWS as u32
+    }
+
+    fn offset(self) -> usize {
+        self.0 as usize % CHUNK_ROWS
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Bitmap([u64; CHUNK_ROWS / 64]);
+
+impl Bitmap {
+    fn get(&self, offset: usize) -> bool {
+        self.0[offset / 64] & (1 << (offset % 64)) != 0
+    }
+
+    fn set(&mut self, offset: usize, present: bool) {
+        let bit = 1 << (offset % 64);
+        if present {
+            self.0[offset / 64] |= bit;
+        } else {
+            self.0[offset / 64] &= !bit;
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Dense<T>(Chunks<[T; CHUNK_ROWS]>);
+
+impl<T> Default for Dense<T> {
+    fn default() -> Self {
+        Self(Chunks::default())
+    }
+}
+
+impl<T: Copy + Default + Eq> Dense<T> {
+    fn get(&self, slot: Slot) -> T {
+        self.0
+            .get(slot.chunk())
+            .map_or_else(T::default, |chunk| chunk[slot.offset()])
+    }
+
+    fn set(&mut self, arena: &MemoryAccounting, slot: Slot, value: T) {
+        if self.get(slot) != value {
+            self.0
+                .edit(slot.chunk(), arena, || ([T::default(); CHUNK_ROWS], 0))[slot.offset()] =
+                value;
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.bytes(|_| 0)
+    }
+}
+
+#[derive(Clone)]
+struct SparseChunk<T> {
+    present: Bitmap,
+    values: [T; CHUNK_ROWS],
+}
+
+#[derive(Clone)]
+pub(super) struct Sparse<T>(Chunks<SparseChunk<T>>);
+
+impl<T> Default for Sparse<T> {
+    fn default() -> Self {
+        Self(Chunks::default())
+    }
+}
+
+impl<T: Copy + Default + Eq> Sparse<T> {
+    pub(super) fn get(&self, slot: Slot) -> Option<T> {
+        let chunk = self.0.get(slot.chunk())?;
+        let offset = slot.offset();
+        chunk.present.get(offset).then(|| chunk.values[offset])
+    }
+
+    pub(super) fn set(&mut self, arena: &MemoryAccounting, slot: Slot, value: Option<T>) {
+        if self.get(slot) == value {
+            return;
+        }
+        let chunk = self.0.edit(slot.chunk(), arena, || {
+            (
+                SparseChunk {
+                    present: Bitmap::default(),
+                    values: [T::default(); CHUNK_ROWS],
+                },
+                0,
+            )
+        });
+        let offset = slot.offset();
+        chunk.present.set(offset, value.is_some());
+        chunk.values[offset] = value.unwrap_or_default();
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.0.bytes(|_| 0)
+    }
+}
+
+/// A chunk of fixed-width values and their presence bits.
+#[derive(Clone)]
+pub struct FixedChunk {
+    present: Bitmap,
+    bytes: Box<[u8]>,
+}
+
+#[derive(Clone)]
+pub(super) struct FixedColumn {
+    kind: Kind,
+    width: usize,
+    chunks: Chunks<FixedChunk>,
+}
+
+impl FixedColumn {
+    fn get(&self, slot: Slot) -> Option<&[u8]> {
+        let chunk = self.chunks.get(slot.chunk())?;
+        let offset = slot.offset();
+        chunk
+            .present
+            .get(offset)
+            .then(|| &chunk.bytes[offset * self.width..(offset + 1) * self.width])
+    }
+
+    fn set(&mut self, arena: &MemoryAccounting, slot: Slot, bytes: Option<&[u8]>) {
+        if self.get(slot) == bytes {
+            return;
+        }
+        let chunk = self.chunks.edit(slot.chunk(), arena, || {
+            let size = CHUNK_ROWS * self.width;
+            (
+                FixedChunk {
+                    present: Bitmap::default(),
+                    bytes: vec![0; size].into_boxed_slice(),
+                },
+                size,
+            )
+        });
+        let offset = slot.offset();
+        chunk.present.set(offset, bytes.is_some());
+        if let Some(bytes) = bytes {
+            let start = offset * self.width;
+            chunk.bytes[start..start + bytes.len()].copy_from_slice(bytes);
+            chunk.bytes[start + bytes.len()..start + self.width].fill(0);
+        }
+    }
+
+    fn value(&self, slot: Slot) -> Option<Value> {
+        let bytes = self.get(slot)?;
+        let bytes = if self.kind == Kind::Number && bytes[8] == 0 {
+            &bytes[..8]
+        } else {
+            bytes
+        };
+        Some(self.kind.load(bytes).expect("Validated fixed column bytes"))
+    }
+}
+
+struct VarChunk {
+    present: Bitmap,
+    ends: [usize; CHUNK_ROWS],
+    bytes: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct VarColumn(Chunks<VarChunk>);
+
+impl VarColumn {
+    fn get(&self, slot: Slot) -> Option<&[u8]> {
+        let chunk = self.0.get(slot.chunk())?;
+        let offset = slot.offset();
+        chunk
+            .present
+            .get(offset)
+            .then(|| &chunk.bytes[chunk.start(offset)..chunk.ends[offset]])
+    }
+
+    fn set(&mut self, arena: &MemoryAccounting, slot: Slot, bytes: Option<&[u8]>) {
+        if self.get(slot) == bytes {
+            return;
+        }
+        let chunk = self.0.edit(slot.chunk(), arena, || {
+            (
+                VarChunk {
+                    present: Bitmap::default(),
+                    ends: [0; CHUNK_ROWS],
+                    bytes: Vec::new(),
+                },
+                0,
+            )
+        });
+        let offset = slot.offset();
+        let start = chunk.start(offset);
+        let end = chunk.ends[offset];
+        let replacement = bytes.unwrap_or_default();
+        chunk.bytes.splice(start..end, replacement.iter().copied());
+        for end_offset in &mut chunk.ends[offset..] {
+            *end_offset = *end_offset - (end - start) + replacement.len();
+        }
+        chunk.present.set(offset, bytes.is_some());
+        if replacement.len() < end - start
+            && chunk.bytes.capacity() > chunk.bytes.len().saturating_mul(2)
+        {
+            chunk.bytes.shrink_to_fit();
+        }
+        let capacity = chunk.bytes.capacity();
+        chunk.resize(capacity);
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.bytes(|_| 0)
+    }
+}
+
+impl Clone for VarChunk {
+    fn clone(&self) -> Self {
+        let mut bytes = Vec::with_capacity(self.bytes.capacity());
+        bytes.extend_from_slice(&self.bytes);
+        Self {
+            present: self.present,
+            ends: self.ends,
+            bytes,
+        }
+    }
+}
+
+impl VarChunk {
+    fn start(&self, offset: usize) -> usize {
+        if offset == 0 {
+            0
+        } else {
+            self.ends[offset - 1]
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) struct Reference {
+    pub(super) id: RowId,
+    pub(super) slot: Option<Slot>,
+}
+
+#[derive(Clone)]
+pub(super) struct RefColumn {
+    pub(super) target: RelationKey,
+    values: Sparse<Reference>,
+    by_target: Map<(RowId, Slot), ()>,
+}
+
+impl RefColumn {
+    pub(super) fn get(&self, slot: Slot) -> Option<Reference> {
+        self.values.get(slot)
+    }
+
+    fn set(&mut self, arena: &MemoryAccounting, slot: Slot, id: Option<RowId>, was_live: bool) {
+        let previous = was_live.then(|| self.get(slot)).flatten();
+        if previous.map(|reference| reference.id) == id {
+            return;
+        }
+        if let Some(previous) = previous {
+            self.by_target.remove(&(previous.id, slot));
+        }
+        if let Some(id) = id {
+            self.by_target.insert(arena, (id, slot), ());
+        }
+        self.values
+            .set(arena, slot, id.map(|id| Reference { id, slot: None }));
+    }
+
+    pub(super) fn unlist(&mut self, slot: Slot) {
+        if let Some(reference) = self.get(slot) {
+            self.by_target.remove(&(reference.id, slot));
+        }
+    }
+
+    pub(super) fn resolve(&mut self, arena: &MemoryAccounting, source: Slot, target: Option<Slot>) {
+        if let Some(reference) = self.get(source) {
+            self.values.set(
+                arena,
+                source,
+                Some(Reference {
+                    slot: target,
+                    ..reference
+                }),
+            );
+        }
+    }
+
+    pub(super) fn pointing_to(
+        &self,
+        id: Option<RowId>,
+    ) -> impl Iterator<Item = (RowId, Slot)> + '_ {
+        let entries = match id {
+            Some(id) => self.by_target.range_from(&(id, Slot(0))),
+            None => self.by_target.iter(),
+        };
+        entries
+            .map(|(key, ())| *key)
+            .take_while(move |(target, _)| id.is_none_or(|id| *target == id))
+    }
+
+    fn bytes(&self) -> usize {
+        self.values.bytes() + self.by_target.iter().count() * Map::<(RowId, Slot), ()>::node_bytes()
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Column {
+    Fixed(FixedColumn),
+    Var(Kind, VarColumn),
+    Ref(RefColumn),
+}
+
+impl Column {
+    pub(super) fn new(kind: FieldKind) -> Self {
+        match kind {
+            FieldKind::Ref(target) => Self::Ref(RefColumn {
+                target,
+                values: Sparse::default(),
+                by_target: Map::default(),
+            }),
+            FieldKind::Value(kind) => {
+                let width = match kind {
+                    Kind::Number => Some(9),
+                    _ => kind.fixed_width(),
+                };
+                match width {
+                    Some(width) => Self::Fixed(FixedColumn {
+                        kind,
+                        width,
+                        chunks: Chunks::default(),
+                    }),
+                    None => Self::Var(kind, VarColumn::default()),
+                }
+            }
+        }
+    }
+
+    pub(super) fn set(
+        &mut self,
+        arena: &MemoryAccounting,
+        slot: Slot,
+        value: Option<&Value>,
+        was_live: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Fixed(column) => {
+                let bytes = value.map(|value| column.kind.store(value)).transpose()?;
+                column.set(arena, slot, bytes.as_deref());
+            }
+            Self::Var(kind, column) => {
+                let bytes = value.map(|value| kind.store(value)).transpose()?;
+                column.set(arena, slot, bytes.as_deref());
+            }
+            Self::Ref(column) => {
+                let id = match value {
+                    Some(Value::Ref(id)) => Some(*id),
+                    None => None,
+                    _ => return Err(Error::InvalidValue),
+                };
+                column.set(arena, slot, id, was_live);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn value(&self, slot: Slot) -> Option<Value> {
+        match self {
+            Self::Fixed(column) => column.value(slot),
+            Self::Var(kind, column) => column
+                .get(slot)
+                .map(|bytes| kind.load(bytes).expect("Validated variable column bytes")),
+            Self::Ref(column) => column.get(slot).map(|reference| Value::Ref(reference.id)),
+        }
+    }
+
+    pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) {
+        match self {
+            Self::Var(_, column) => column.set(arena, slot, None),
+            Self::Ref(column) => column.unlist(slot),
+            Self::Fixed(_) => {}
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        match self {
+            Self::Fixed(column) => column.chunks.bytes(|_| 0),
+            Self::Var(_, column) => column.bytes(),
+            Self::Ref(column) => column.bytes(),
+        }
+    }
+
+    pub(super) fn fixed_chunk(&self, chunk: u32) -> Option<&Arc<Allocation<FixedChunk>>> {
+        match self {
+            Self::Fixed(column) => column.chunks.get(chunk),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct FieldColumns {
+    pub(super) value: Column,
+    pub(super) label: Sparse<LabelClassId>,
+    pub(super) reference_labels: Sparse<ReferenceLabels>,
+}
+
+impl FieldColumns {
+    pub(super) fn new(kind: FieldKind) -> Self {
+        Self {
+            value: Column::new(kind),
+            label: Sparse::default(),
+            reference_labels: Sparse::default(),
+        }
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.value.bytes() + self.label.bytes() + self.reference_labels.bytes()
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct HeaderColumns {
+    live: Chunks<Bitmap>,
+    id: Dense<RowId>,
+    partition: Dense<u32>,
+    owner: Dense<RowId>,
+    issuer: Sparse<RowId>,
+    declared: Dense<LabelClassId>,
+    derived: Dense<LabelClassId>,
+    integrity: Dense<LabelClassId>,
+    existence: Dense<LabelClassId>,
+    link: Dense<LabelClassId>,
+    expiry: Sparse<i64>,
+    version: Dense<i64>,
+    occurrence: VarColumn,
+}
+
+impl HeaderColumns {
+    pub(super) fn live(&self, slot: Slot) -> bool {
+        self.live
+            .get(slot.chunk())
+            .is_some_and(|bitmap| bitmap.get(slot.offset()))
+    }
+
+    pub(super) fn set_live(&mut self, arena: &MemoryAccounting, slot: Slot, live: bool) {
+        if self.live(slot) != live {
+            self.live
+                .edit(slot.chunk(), arena, || (Bitmap::default(), 0))
+                .set(slot.offset(), live);
+        }
+    }
+
+    pub(super) fn id(&self, slot: Slot) -> RowId {
+        self.id.get(slot)
+    }
+
+    pub(super) fn labels(&self, slot: Slot) -> RowLabels {
+        RowLabels {
+            declared: self.declared.get(slot),
+            derived: self.derived.get(slot),
+            integrity: self.integrity.get(slot),
+            existence: self.existence.get(slot),
+            link: self.link.get(slot),
+        }
+    }
+
+    pub(super) fn set(&mut self, arena: &MemoryAccounting, slot: Slot, row: &Row) {
+        self.set_live(arena, slot, true);
+        self.id.set(arena, slot, row.id);
+        self.partition.set(arena, slot, row.partition);
+        self.owner.set(arena, slot, row.owner);
+        self.issuer.set(arena, slot, row.issuer);
+        self.declared.set(arena, slot, row.labels.declared);
+        self.derived.set(arena, slot, row.labels.derived);
+        self.integrity.set(arena, slot, row.labels.integrity);
+        self.existence.set(arena, slot, row.labels.existence);
+        self.link.set(arena, slot, row.labels.link);
+        self.expiry.set(arena, slot, row.expiry);
+        self.version.set(arena, slot, row.version);
+        self.occurrence.set(arena, slot, row.occurrence.as_deref());
+    }
+
+    pub(super) fn row(&self, slot: Slot) -> Row {
+        Row {
+            id: self.id(slot),
+            partition: self.partition.get(slot),
+            owner: self.owner.get(slot),
+            issuer: self.issuer.get(slot),
+            labels: self.labels(slot),
+            expiry: self.expiry.get(slot),
+            version: self.version.get(slot),
+            occurrence: self.occurrence.get(slot).map(<[u8]>::to_vec),
+            ..Row::default()
+        }
+    }
+
+    pub(super) fn delete(&mut self, arena: &MemoryAccounting, slot: Slot) {
+        self.set_live(arena, slot, false);
+        self.occurrence.set(arena, slot, None);
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.live.bytes(|_| 0)
+            + self.id.bytes()
+            + self.partition.bytes()
+            + self.owner.bytes()
+            + self.issuer.bytes()
+            + self.declared.bytes()
+            + self.derived.bytes()
+            + self.integrity.bytes()
+            + self.existence.bytes()
+            + self.link.bytes()
+            + self.expiry.bytes()
+            + self.version.bytes()
+            + self.occurrence.bytes()
+    }
+}
