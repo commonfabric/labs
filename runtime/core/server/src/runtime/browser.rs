@@ -170,6 +170,7 @@ pub(crate) struct Writer {
     endpoint: Endpoint,
     core: ExecSpaceCore,
     running: Option<Running>,
+    step: Option<crate::queue::Step>,
 }
 
 impl Drop for Writer {
@@ -182,7 +183,17 @@ impl Backend for Browser {
     type Writer = Live;
     type Root = Root;
 
-    const AFFINITY: bool = true;
+    fn take_service(&self, live: &mut Live) -> bool {
+        let Live::Sessions(writer) = live else {
+            unreachable!()
+        };
+        writer.step = writer.endpoint.queue.take_step();
+        writer
+            .step
+            .as_ref()
+            .is_some_and(crate::queue::Step::needs_sync)
+    }
+
     fn open(&self, record: &crate::directory::Record, limits: &Limits) -> HostResult<Live> {
         let id = record.space_id;
         let path = record.path.clone();
@@ -230,6 +241,7 @@ impl Backend for Browser {
             endpoint: Endpoint { queue, plans },
             core,
             running: Some(running),
+            step: None,
         })))
     }
 
@@ -276,11 +288,14 @@ impl Backend for Browser {
                 *work.more = true;
             }
             Turn::Service => {
-                *work.more = live.running.as_mut().unwrap().step(
-                    &live.endpoint.queue,
-                    &mut live.core,
-                    work.worlds,
-                )?;
+                if let Some(step) = live.step.take() {
+                    *work.more = live.running.as_mut().unwrap().step(
+                        &live.endpoint.queue,
+                        &mut live.core,
+                        work.worlds,
+                        step,
+                    )?;
+                }
             }
             _ => return Err("Unexpected browser turn".into()),
         }

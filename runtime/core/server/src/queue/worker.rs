@@ -237,16 +237,15 @@ impl Running {
         &self.store
     }
 
-    /// Runs a bounded turn on the worker that owns this space's projections.
+    /// Runs the queue prefix selected by the space worker.
     pub(crate) fn step(
         &mut self,
         queue: &Queue,
         core: &mut impl SpaceCore,
         worlds: &mut crate::exec_core::Worlds,
+        super::Step(turn, reserve): super::Step,
     ) -> HostResult<bool> {
-        let turn = queue.take(&mut queue.state.lock().unwrap());
-        let Some(turn) = turn else { return Ok(false) };
-        if !self.process(queue, core, worlds, turn)? {
+        if !self.process(queue, core, worlds, (turn, reserve))? {
             return Err("Space stopped".into());
         }
         let state = queue.state.lock().unwrap();

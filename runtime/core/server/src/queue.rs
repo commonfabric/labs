@@ -246,6 +246,15 @@ enum Turn {
     Stop,
 }
 
+/// A fixed prefix of a browser queue, including any ingress reservation.
+pub(crate) struct Step(Turn, bool);
+
+impl Step {
+    pub(crate) fn needs_sync(&self) -> bool {
+        self.1 || matches!(self.0, Turn::Events(..) | Turn::Rule(_))
+    }
+}
+
 struct CloseOnExit<'a>(&'a Queue);
 
 impl Drop for CloseOnExit<'_> {
@@ -582,6 +591,11 @@ impl Queue {
         state.queued_bytes += request.byte_len();
         state.pending.push_back(Pending::Rule(Box::new(request)));
         Ok(true)
+    }
+
+    pub(crate) fn take_step(&self) -> Option<Step> {
+        self.take(&mut self.state.lock().unwrap())
+            .map(|(turn, reserve)| Step(turn, reserve))
     }
 
     fn next(&self) -> (Turn, bool) {

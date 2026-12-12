@@ -36,7 +36,7 @@ use hyper_util::{
 use serde::Serialize;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     task::JoinSet,
     time::{timeout, timeout_at},
 };
@@ -286,6 +286,8 @@ enum Routes {
 }
 
 struct HttpState {
+    // Bound the number of transport lookups queued on the reader pool.
+    lookups: Arc<Semaphore>,
     routes: Routes,
     address: SocketAddr,
     static_dir: PathBuf,
@@ -379,6 +381,7 @@ async fn listen(
         Routes::Multi { .. } => Router::new().nest("/spaces/{space}", scoped),
     };
     let state = Arc::new(HttpState {
+        lookups: Arc::new(Semaphore::new(8)),
         routes,
         address: listener.local_addr()?,
         static_dir,
@@ -454,6 +457,23 @@ async fn serve_connection(stream: TcpStream, router: Router, stopping: Cancellat
 type Route = Path<BTreeMap<String, String>>;
 
 impl HttpState {
+    async fn lookup<T: Send + 'static>(
+        &self,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> HostResult<T> {
+        match &self.routes {
+            Routes::Single(_) => Ok(tokio::task::spawn_blocking(run).await?),
+            Routes::Multi { pool, .. } => {
+                let permit = self.lookups.clone().acquire_owned().await?;
+                pool.lookup(move || {
+                    let _permit = permit;
+                    run()
+                })
+                .await
+            }
+        }
+    }
+
     fn target(&self, path: &Route) -> Result<Option<SpaceId>, StatusCode> {
         match &self.routes {
             Routes::Single(_) => Ok(None),
@@ -756,7 +776,7 @@ impl Connection {
                             let queue = self.queue.clone();
                             let session = self.session.clone();
                             let size = bytes.len();
-                            let result = tokio::task::spawn_blocking(move || queue.request(session, message, size)).await;
+                            let result = self.state.lookup(move || queue.request(session, message, size)).await;
                             self.notify();
                             match result {
                                 Ok(Ok(())) => {}
@@ -806,8 +826,7 @@ async fn plan(State(state): State<Arc<HttpState>>, Path(file): Path<String>) -> 
                 return StatusCode::NOT_FOUND.into_response();
             }
             let plans = plans.clone();
-            let Ok(Ok(assets)) = tokio::task::spawn_blocking(move || plans.for_asset(hash)).await
-            else {
+            let Ok(Ok(assets)) = state.lookup(move || plans.for_asset(hash)).await else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
             assets

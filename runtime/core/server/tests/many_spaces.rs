@@ -617,7 +617,8 @@ fn blocked(
         }),
         ..Fixture::default()
     };
-    let runtime = SpaceRuntime::start(
+    // The FIFO ordering case needs a single executor of durable jobs.
+    let runtime = SpaceRuntime::start_with_sync_workers(
         directory(dir.path(), 2),
         core,
         Limits {
@@ -627,6 +628,7 @@ fn blocked(
         },
         workers,
         2,
+        workers,
     )
     .unwrap();
     for n in 0..2 {
