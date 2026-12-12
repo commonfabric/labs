@@ -44,6 +44,8 @@ fn plan() -> ExecutablePlan {
         (3, 2, StorageClass::Column),
         (4, 3, StorageClass::Packed),
         (5, 1, StorageClass::Packed),
+        (6, 6, StorageClass::Packed),
+        (7, 7, StorageClass::Packed),
     ]
     .into_iter()
     .map(|(id, ty, storage)| {
@@ -105,6 +107,18 @@ fn plan() -> ExecutablePlan {
                     .map(|(&id, field)| (id, field.ty.clone()))
                     .collect(),
             },
+            TypeDef::Array { element: TypeId(1) },
+            TypeDef::Record {
+                fields: BTreeMap::from([(
+                    1,
+                    FieldType {
+                        ty: TypeId(5),
+                        optional: false,
+                        requires_integrity: None,
+                    },
+                )]),
+            },
+            TypeDef::Opaque,
         ],
         relations: BTreeMap::from([
             (RELATION.relation, relation.clone()),
@@ -209,11 +223,11 @@ fn rows(store: &Store) -> RebuiltState {
         .unwrap()
 }
 
-fn record(store: &Store, batch: u64) -> BatchRecord {
+fn record(store: &Store, generation: u64, batch: u64) -> BatchRecord {
     store
         .reader()
         .unwrap()
-        .read(|snapshot| read_batch(snapshot, batch))
+        .read(|snapshot| read_batch(snapshot, generation, batch))
         .unwrap()
         .unwrap()
 }
@@ -355,9 +369,12 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
     };
 
     let mut batched = Sequencer::open(&mut batched_store, BatchLimits::default()).unwrap();
+    let seed = batched
+        .submit(vec![event(1)], &mut mixed, BatchOptions::default())
+        .unwrap();
     let report = batched
         .submit(
-            (1..=25).rev().map(event).collect(),
+            (2..=25).rev().map(event).collect(),
             &mut mixed,
             BatchOptions {
                 check: Some(&mut check),
@@ -366,13 +383,18 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
         )
         .unwrap();
     assert_eq!(
-        (report.accepted, report.refused, report.relation_writes),
-        (21, 4, 18)
+        (
+            report.accepted,
+            report.refused,
+            report.handler_row_writes,
+            report.physical_row_writes
+        ),
+        (20, 4, 20, 18)
     );
-    assert_eq!(report.durable.space_position, 1);
-    assert_eq!(report.durable.partition_positions, BTreeMap::from([(7, 1)]));
+    assert_eq!(report.durable.space_position, 2);
+    assert_eq!(report.durable.partition_positions, BTreeMap::from([(7, 2)]));
     assert_eq!(
-        &report.outcomes[3..7],
+        &report.outcomes[2..6],
         &[
             (4, EventOutcome::Refused(RefusalReason::VersionGuard)),
             (
@@ -388,7 +410,7 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
     );
     assert!(report.outbox.is_empty());
     assert!(report.rule_firings.is_empty());
-    let logged = record(batched.store(), 1);
+    let logged = record(batched.store(), 0, 2);
     assert!(logged.plane_records.is_empty());
     assert_eq!(logged.prior_rows.len(), 18);
 
@@ -409,7 +431,7 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
                 .outcomes,
         );
     }
-    assert_eq!(outcomes, report.outcomes);
+    assert_eq!(outcomes, [seed.outcomes, report.outcomes].concat());
     assert_eq!(sequential.durable().space_position, 12);
     assert_eq!(
         sequential.durable().partition_positions,
@@ -437,13 +459,87 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
                 n => 2 + (n as i64 - 9) / 2,
             };
             assert_eq!(expected.version, version, "row {n}");
-            assert_eq!(batched.version, 1, "row {n}");
-            expected.version = 1;
+            assert_eq!(batched.version, 2, "row {n}");
+            expected.version = 2;
             assert_eq!(*batched, expected, "row {n}");
         }
     }
-    assert_eq!(stored_outcomes(&batched_path), report.outcomes);
-    assert_eq!(stored_outcomes(&sequential_path), report.outcomes);
+    assert_eq!(stored_outcomes(&batched_path), outcomes);
+    assert_eq!(stored_outcomes(&sequential_path), outcomes);
+}
+
+#[test]
+fn version_guards_match_sequential_results_after_two_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    for (case, delete, expected) in [
+        (0, false, Some(1)),
+        (1, false, Some(2)),
+        (2, true, Some(1)),
+        (3, true, None),
+    ] {
+        let mut results = Vec::new();
+        for batched in [false, true] {
+            let mut store = installed(&dir.path().join(format!("guard-{case}-{batched}")));
+            let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+            seq.submit(
+                vec![event(1)],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 10))),
+                BatchOptions::default(),
+            )
+            .unwrap();
+            let mut handler = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = match event.ingress {
+                    3 if delete => {
+                        let mut overlay = accepted();
+                        overlay.deletes.push((RELATION, id(1)));
+                        overlay
+                    }
+                    ingress => put(row(1, 0, ingress as i64 * 10)),
+                };
+                if event.ingress == 4 {
+                    overlay.version_guards.push((RELATION, id(1), expected));
+                }
+                Ok(overlay)
+            };
+            let batches = if batched {
+                vec![vec![2, 3, 4]]
+            } else {
+                vec![vec![2], vec![3], vec![4]]
+            };
+            let mut outcomes = Vec::new();
+            for batch in batches {
+                let report = seq
+                    .submit(
+                        batch.into_iter().map(event).collect(),
+                        &mut handler,
+                        BatchOptions::default(),
+                    )
+                    .unwrap();
+                if batched {
+                    assert_eq!(
+                        (report.handler_row_writes, report.physical_row_writes),
+                        (if expected.is_none() { 3 } else { 2 }, 1)
+                    );
+                }
+                outcomes.extend(report.outcomes);
+            }
+            let current = rows(seq.store());
+            let current = current[&RELATION].get(&id(1)).map(|row| {
+                assert_eq!(row.version as u64, seq.durable().space_position);
+                row.fields[&1].clone()
+            });
+            results.push((outcomes, current));
+        }
+        assert_eq!(results[0], results[1], "case {case}");
+        assert_eq!(
+            results[0].0[2].1,
+            if expected.is_none() {
+                EventOutcome::Accepted(vec![1])
+            } else {
+                EventOutcome::Refused(RefusalReason::VersionGuard)
+            }
+        );
+    }
 }
 
 #[test]
@@ -474,10 +570,11 @@ fn one_hundred_events_commit_with_one_sync_before_and_after_park() {
             assert_eq!(
                 (
                     report.events_processed,
-                    report.relation_writes,
+                    report.handler_row_writes,
+                    report.physical_row_writes,
                     report.change_index_writes
                 ),
-                (100, 100, 300)
+                (100, 100, 100, 300)
             );
             let db = Connection::open(&path).unwrap();
             assert_eq!(count(&db, &relation_table(&db)), batch as usize * 100);
@@ -509,10 +606,11 @@ fn one_hundred_events_commit_with_one_sync_before_and_after_park() {
     assert_eq!(
         (
             report.refused,
-            report.relation_writes,
+            report.handler_row_writes,
+            report.physical_row_writes,
             report.change_index_writes
         ),
-        (1, 0, 0)
+        (1, 0, 0, 0)
     );
     assert_eq!(report.outcomes, [(201, refused.clone())]);
     assert_eq!(report.durable.space_position, 2);
@@ -593,7 +691,7 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
             .unwrap();
         saved.push(rows(sequencer.store()));
     }
-    let second = record(sequencer.store(), 2);
+    let second = record(sequencer.store(), 0, 2);
     assert_eq!(second.prior_rows.len(), 1);
     let PriorRowState::Existed(prior) = &second.prior_rows[0].prior else {
         panic!("expected an existing row")
@@ -627,12 +725,12 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
         .read(|snapshot| {
             for (batch, expected) in saved.iter().enumerate() {
                 assert_eq!(
-                    &rebuild_at_batch(snapshot, batch as u64, &[RELATION])?,
+                    &rebuild_at_batch(snapshot, 0, batch as u64, &[RELATION])?,
                     expected,
                     "batch {batch}"
                 );
             }
-            assert!(rebuild_at_batch(snapshot, 6, &[RELATION]).is_err());
+            assert!(rebuild_at_batch(snapshot, 0, 6, &[RELATION]).is_err());
             Ok(())
         })
         .unwrap();
@@ -665,9 +763,133 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
         .unwrap()
         .read(|snapshot| {
             assert!(matches!(
-                rebuild_at_batch(snapshot, 1, &[RELATION]),
+                rebuild_at_batch(snapshot, 0, 1, &[RELATION]),
                 Err(Error::Format("Batch log has a gap in retained history"))
             ));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("compound-history");
+    let compound = |byte| {
+        Value::Record(BTreeMap::from([(
+            1,
+            Value::Array(vec![Some(Value::Bytes(vec![byte; 20 * 1024]))]),
+        )]))
+    };
+    let opaque = vec![3; 17 * 1024];
+    let mut store = installed(&path);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let mut handler = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+        if event.ingress == 3 {
+            let mut overlay = accepted();
+            overlay.deletes.push((RELATION, id(1)));
+            return Ok(overlay);
+        }
+        let mut changed = row(1, 0, 0);
+        changed.fields.insert(6, compound(event.ingress as u8));
+        changed.fields.insert(7, Value::Opaque(opaque.clone()));
+        Ok(put(changed))
+    };
+    let mut saved = Vec::new();
+    for batch in 1..=3 {
+        let report = seq
+            .submit(vec![event(batch)], &mut handler, BatchOptions::default())
+            .unwrap();
+        assert!(report.log_record_bytes < 1024, "{report:?}");
+        saved.push(rows(seq.store()));
+    }
+    drop(store);
+
+    let db = Connection::open(&path).unwrap();
+    let opaque_hash: [u8; 32] = Sha256::digest(&opaque).into();
+    let store = Store::open(&path).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            for batch in 1..=2 {
+                assert_eq!(
+                    rebuild_at_batch(snapshot, 0, batch, &[RELATION])?,
+                    saved[batch as usize - 1]
+                );
+                let bytes = rmp_serde::to_vec(&compound(batch as u8)).unwrap();
+                let hash: [u8; 32] = Sha256::digest(&bytes).into();
+                let next = read_batch(snapshot, 0, batch + 1)?.unwrap();
+                let PriorRowState::Existed(prior) = &next.prior_rows[0].prior else {
+                    panic!("expected an existing row");
+                };
+                assert_eq!(
+                    prior.changed_fields[&6],
+                    PriorFieldValue::BlobHash {
+                        kind: BlobKind::Compound,
+                        hash
+                    }
+                );
+                if batch == 2 {
+                    assert_eq!(
+                        prior.changed_fields[&7],
+                        PriorFieldValue::BlobHash {
+                            kind: BlobKind::Opaque,
+                            hash: opaque_hash,
+                        }
+                    );
+                }
+                let retained: (u64, Vec<u8>) = db.query_row(
+                    "SELECT refs, bytes FROM blobs WHERE hash = ?",
+                    [hash],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(retained, (1, bytes));
+            }
+            assert!(rebuild_at_batch(snapshot, 0, 3, &[RELATION])?[&RELATION].is_empty());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(count(&db, "blobs"), 3);
+}
+
+#[test]
+fn position_reads_reject_a_stale_generation_after_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restored-history");
+    let mut store = installed(&path);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    seq.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 1))),
+        BatchOptions::default(),
+    )
+    .unwrap();
+    let saved = rows(seq.store());
+    drop(store);
+
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE meta SET v = ? WHERE k = 'generation'",
+            [1_u64.to_le_bytes()],
+        )
+        .unwrap();
+    let store = Store::open(&path).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let stale = |error: Error| {
+                assert_eq!(
+                    error.to_string(),
+                    "Requested generation differs from the store generation"
+                )
+            };
+            stale(rebuild_at_batch(snapshot, 0, 1, &[RELATION]).unwrap_err());
+            stale(read_batch(snapshot, 0, 1).unwrap_err());
+            assert_eq!(rebuild_at_batch(snapshot, 1, 1, &[RELATION])?, saved);
+            assert!(read_batch(snapshot, 1, 1)?.is_some());
             Ok(())
         })
         .unwrap();
@@ -679,33 +901,31 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     let path = dir.path().join("original");
     let replay_path = dir.path().join("replay");
     let mut store = installed(&path);
-    let old_plan = executable_hash(&plan()).unwrap().0;
-    let mut updated = plan();
+    let original = plan();
+    let old_plan = executable_hash(&original).unwrap().0;
+    let mut updated = original.clone();
     updated.header.language_version += 1;
     let new_plan = executable_hash(&updated).unwrap().0;
     assert_ne!(old_plan, new_plan);
     let content = b"approved content";
     let proof: [u8; 32] = Sha256::digest(content).into();
     let consumed = Cell::new(0);
-    let mut handler = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+    let execute = |plan: &ExecutablePlan, event: &QueuedEvent| {
         assert_eq!(event.evidence.as_deref(), Some(proof.as_slice()));
         assert_eq!(event.arguments[0].value, content);
-        let plan_value = match event.plan_hash {
-            hash if hash == old_plan => 13,
-            hash if hash == new_plan => 29,
-            hash => panic!("unexpected replay plan hash {hash:?}"),
-        };
+        assert_eq!(executable_hash(plan).unwrap().0, event.plan_hash);
+        let plan_value = i64::from(plan.header.language_version) * 13;
         let mut written = row(
             event.ingress,
             0,
             event.admitted_at_ms + i64::from(event.random_seed[0]) + plan_value,
         );
         written.labels.derived = event.arguments[0].label;
-        let mut overlay = put(written);
-        overlay.plane_records.push(PlaneRecord::ConsumedClaim {
-            claim: id(event.ingress),
-        });
-        Ok(overlay)
+        put(written)
+    };
+    let policy = PlaneRecord::Policy {
+        id: 17,
+        record: vec![19],
     };
     for (ingress, hash) in [(1, old_plan), (2, new_plan)] {
         if ingress == 2 {
@@ -721,11 +941,35 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
             value: content.to_vec(),
             label: 34,
         }];
+        let mut events = vec![queued];
+        if ingress == 2 {
+            events.push(event(3));
+        }
+        let mut check = |event: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
+            if event.ingress == 3 {
+                Err(RefusalReason::CommitCheck("approval refused".into()))
+            } else {
+                Ok(())
+            }
+        };
         seq.submit(
-            vec![queued],
-            &mut handler,
+            events,
+            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+                if event.ingress == 3 {
+                    return Ok(dirty_refusal(3, EventOutcome::Accepted(vec![])));
+                }
+                let mut overlay = execute(if ingress == 1 { &original } else { &updated }, event);
+                overlay
+                    .plane_records
+                    .push(PlaneRecord::ConsumedClaim { claim: id(ingress) });
+                if ingress == 2 {
+                    overlay.plane_records.push(policy.clone());
+                }
+                Ok(overlay)
+            },
             BatchOptions {
                 coarse_time_ms: 172,
+                check: Some(&mut check),
                 remote_basis: vec![
                     RemoteBasisEntry {
                         space_id: id(3),
@@ -739,9 +983,13 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
                     },
                 ],
                 write_plane: Some(Box::new(|writer, records| {
-                    assert_eq!(records, [PlaneRecord::ConsumedClaim { claim: id(ingress) }]);
+                    assert_eq!(
+                        records[0],
+                        PlaneRecord::ConsumedClaim { claim: id(ingress) }
+                    );
+                    assert_eq!(records.get(1), (ingress == 2).then_some(&policy));
                     assert!(writer.get(RELATION, &id(ingress))?.is_some());
-                    consumed.set(consumed.get() + records.len());
+                    consumed.set(consumed.get() + 1);
                     Ok(())
                 })),
                 ..BatchOptions::default()
@@ -754,16 +1002,17 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     let store = Store::open(&path).unwrap();
     let mut replay = installed(&replay_path);
     let mut replay = Sequencer::open(&mut replay, BatchLimits::default()).unwrap();
+    let replay_plane_calls = Cell::new(0);
     for batch in 1..=2 {
-        let record = record(&store, batch);
-        assert_eq!(record.header.coarse_time_ms, 172);
-        assert_eq!(record.remote_basis[0].space_id, id(2));
-        assert_eq!(record.remote_basis[1].position, 9);
+        let logged = record(&store, 0, batch);
+        assert_eq!(logged.header.coarse_time_ms, 172);
+        assert_eq!(logged.remote_basis[0].space_id, id(2));
+        assert_eq!(logged.remote_basis[1].position, 9);
         assert_eq!(
-            record.events[0].plan_hash,
+            logged.events[0].plan_hash,
             if batch == 1 { old_plan } else { new_plan }
         );
-        let encoded = record.encode().unwrap();
+        let encoded = logged.encode().unwrap();
         assert_eq!(
             BatchRecord::decode(&encoded).unwrap().encode().unwrap(),
             encoded
@@ -788,18 +1037,150 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
         assert!(error.check.contains("unknown variant"), "{error}");
         assert!(error.offset >= tag);
 
-        let event = &record.events[0];
-        let report = replay
-            .submit(
-                vec![QueuedEvent::from_logged(event)],
-                &mut handler,
-                BatchOptions::default(),
-            )
+        let event = &logged.events[0];
+        let mut live_check = |_: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
+            panic!("replay should use the recorded verdict");
+        };
+        let report = store
+            .reader()
+            .unwrap()
+            .read(|source| {
+                replay.replay_batch(
+                    source,
+                    0,
+                    batch,
+                    &mut |plan, input, _| {
+                        assert_eq!(input.ingress, event.ingress);
+                        assert_eq!(input.admitted_at_ms, event.admitted_at_ms);
+                        assert_eq!(input.random_seed, event.random_seed);
+                        Ok(execute(plan, input))
+                    },
+                    BatchOptions {
+                        check: Some(&mut live_check),
+                        write_plane: Some(Box::new(|_, records| {
+                            assert_eq!(batch, 2);
+                            assert_eq!(records, std::slice::from_ref(&policy));
+                            replay_plane_calls.set(replay_plane_calls.get() + 1);
+                            Ok(())
+                        })),
+                        ..BatchOptions::default()
+                    },
+                )
+            })
             .unwrap();
-        assert_eq!(report.outcomes, [(event.ingress, event.outcome.clone())]);
+        assert_eq!(
+            report.outcomes,
+            logged
+                .events
+                .iter()
+                .map(|event| { (event.ingress, event.outcome.clone()) })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(record(replay.store(), 0, batch), logged);
     }
     assert_eq!(consumed.get(), 2);
+    assert_eq!(replay_plane_calls.get(), 1);
     assert_eq!(rows(&store), rows(replay.store()));
+}
+
+#[test]
+fn semantic_codec_errors_point_to_the_offending_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("codec"));
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    seq.submit(
+        vec![event(1), event(2)],
+        &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(event.ingress, 0, 1))),
+        BatchOptions::default(),
+    )
+    .unwrap();
+    let mut logged = record(seq.store(), 0, 1);
+    logged.events[1].ingress = logged.events[0].ingress;
+    logged.events[1].target = b"second event for byte offset".to_vec();
+    let second = rmp_serde::to_vec(&logged.events[1]).unwrap();
+    let unchecked = [b"CFBL\x01".as_slice(), &rmp_serde::to_vec(&logged).unwrap()].concat();
+    let offset = unchecked
+        .windows(second.len())
+        .position(|bytes| bytes == second)
+        .unwrap();
+    for error in [
+        logged.encode().unwrap_err(),
+        BatchRecord::decode(&unchecked).unwrap_err(),
+    ] {
+        assert_eq!(error.offset, offset);
+        assert!(error.check.contains("strictly increasing ingress"));
+    }
+
+    seq.submit(
+        vec![event(3)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 2))),
+        BatchOptions::default(),
+    )
+    .unwrap();
+    let mut logged = record(seq.store(), 0, 2);
+    let PriorRowState::Existed(prior) = &mut logged.prior_rows[0].prior else {
+        panic!("expected an existing row");
+    };
+    let oversized = PriorFieldValue::Inline(Value::Bytes(vec![42; 513]));
+    let field_bytes = rmp_serde::to_vec(&oversized).unwrap();
+    prior.changed_fields.insert(2, oversized);
+    let unchecked = [b"CFBL\x01".as_slice(), &rmp_serde::to_vec(&logged).unwrap()].concat();
+    let offset = unchecked
+        .windows(field_bytes.len())
+        .position(|bytes| bytes == field_bytes)
+        .unwrap();
+    for error in [
+        logged.encode().unwrap_err(),
+        BatchRecord::decode(&unchecked).unwrap_err(),
+    ] {
+        assert_eq!(error.offset, offset);
+        assert!(error.check.contains("large prior values"));
+    }
+}
+
+#[test]
+fn live_plane_changes_require_an_atomic_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plane-writer");
+    let mut store = installed(&path);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    seq.store().take_work();
+    for plane in [
+        PlaneRecord::Policy {
+            id: 1,
+            record: vec![1],
+        },
+        PlaneRecord::Grant {
+            id: id(2),
+            record: vec![2],
+        },
+        PlaneRecord::Revocation {
+            grant: id(2),
+            record: vec![3],
+        },
+        PlaneRecord::ConsumedClaim { claim: id(3) },
+    ] {
+        let mut handler = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = put(row(1, 0, 1));
+            overlay.plane_records.push(plane.clone());
+            Ok(overlay)
+        };
+        let error = seq
+            .submit(vec![event(1)], &mut handler, BatchOptions::default())
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Batch plane records require an atomic plane writer"
+        );
+    }
+    assert_eq!(seq.durable().batch, 0);
+    assert_eq!(seq.sequenced().batch, 0);
+    assert!(rows(seq.store())[&RELATION].is_empty());
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "events"), 0);
+    assert_eq!(count(&db, "batch_log"), 0);
+    let work = seq.store().take_work();
+    assert_eq!((work.transactions, work.syncs), (0, 0));
 }
 
 #[test]
@@ -895,7 +1276,7 @@ fn a_failed_batch_releases_nothing_and_reopens_at_the_durable_position() {
                         Value::Int(1)
                     );
                     assert!(snapshot.get(RELATION, &id(2))?.is_none());
-                    assert!(read_batch(snapshot, 2)?.is_none());
+                    assert!(read_batch(snapshot, 0, 2)?.is_none());
                     Ok(())
                 })?;
                 saw_provisional.set(true);
@@ -933,7 +1314,17 @@ fn a_failed_batch_releases_nothing_and_reopens_at_the_durable_position() {
     assert_eq!(sequencer.durable(), &first.durable);
     assert_eq!(rows(sequencer.store()), before);
     let report = sequencer
-        .submit(vec![event(2)], &mut handler, BatchOptions::default())
+        .submit(
+            vec![event(2)],
+            &mut handler,
+            BatchOptions {
+                write_plane: Some(Box::new(|_, records| {
+                    assert_eq!(records, [PlaneRecord::ConsumedClaim { claim: id(2) }]);
+                    Ok(())
+                })),
+                ..BatchOptions::default()
+            },
+        )
         .unwrap();
     assert_eq!(report.outcomes, [(2, EventOutcome::Accepted(vec![1]))]);
     assert_eq!(report.outbox, [outbox(9)]);
@@ -997,7 +1388,7 @@ fn reopening_recovers_generation_and_positions_even_for_partitions_untouched_at_
     let mut store = Store::open(&path).unwrap();
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     assert_eq!(
-        record(sequencer.store(), 2).header.partition_positions,
+        record(sequencer.store(), 11, 2).header.partition_positions,
         BTreeMap::from([(0, 2), (7, 1)])
     );
     assert_eq!(sequencer.durable(), &expected);
@@ -1110,7 +1501,15 @@ fn derived_reads_flush_predecessors_and_only_final_derivation_is_durable() {
         )
         .unwrap();
     assert_eq!((derive.previews, derive.passes), (2, 1));
-    assert_eq!((report.accepted, report.relation_writes), (2, 2));
+    assert_eq!(
+        (
+            report.accepted,
+            report.handler_row_writes,
+            report.physical_row_writes,
+            report.derived_row_writes
+        ),
+        (2, 2, 1, 1)
+    );
     assert_eq!(
         report.rule_firings,
         [firing(1, 10, 101), firing(1, 20, 102), firing(2, 15, 103)]
@@ -1126,7 +1525,7 @@ fn derived_reads_flush_predecessors_and_only_final_derivation_is_durable() {
                 snapshot.get(DERIVED, &id(5))?.unwrap().fields[&1],
                 Value::Int(20)
             );
-            assert!(rebuild_at_batch(snapshot, 0, &[RELATION, DERIVED])?[&DERIVED].is_empty());
+            assert!(rebuild_at_batch(snapshot, 0, 0, &[RELATION, DERIVED])?[&DERIVED].is_empty());
             Ok(())
         })
         .unwrap();
@@ -1201,16 +1600,23 @@ fn bounds_and_duplicate_ingress_reject_the_whole_submission_before_running() {
     );
     drop(store);
     let store = Store::open(&path).unwrap();
-    assert_eq!(record(&store, 1).events[1].ingress, u64::MAX);
+    assert_eq!(record(&store, 0, 1).events[1].ingress, u64::MAX);
 }
 
 #[test]
-fn change_index_orders_large_keys_past_the_external_column_prefix() {
+fn change_index_bounds_large_keys_when_a_small_field_changes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long keys");
+    let db = Connection::open(&path).unwrap();
+    // Small pages keep WAL framing overhead below the value-size budget.
+    db.pragma_update(None, "page_size", 512).unwrap();
+    db.execute_batch("VACUUM").unwrap();
+    drop(db);
     let mut plan = plan();
     let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
     relation.fields.get_mut(&FieldId(2)).unwrap().storage = StorageClass::Column;
+    relation.fields.get_mut(&FieldId(3)).unwrap().storage = StorageClass::Packed;
+    relation.indexes.clear();
     relation.indexes.insert(
         SearchIndexId(24),
         IndexDef::Ordered {
@@ -1222,9 +1628,9 @@ fn change_index_orders_large_keys_past_the_external_column_prefix() {
     );
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan).unwrap();
-    let large_key = |tail| {
-        let mut key = vec![b'X'; 1024];
-        key.push(tail);
+    let large_key = |size: usize| {
+        let mut key = vec![b'X'; size - 1];
+        key.push(b'Y');
         Value::Bytes(key)
     };
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
@@ -1233,34 +1639,70 @@ fn change_index_orders_large_keys_past_the_external_column_prefix() {
             vec![event(1), event(2)],
             &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
                 let mut written = row(event.ingress, 0, 0);
-                written.fields.insert(2, large_key(event.ingress as u8));
+                let size = if event.ingress == 1 { 16 } else { 64 } * 1024;
+                written.fields.insert(2, large_key(size));
+                written.reference_labels.clear();
+                written.visibility.remove(&ORDERED);
+                written.visibility.remove(&INVERSE);
                 written.visibility.insert(Index::Declared(24), 3);
                 Ok(put(written))
             },
             BatchOptions::default(),
         )
         .unwrap();
+    for number in 1..=2 {
+        sequencer.store().take_work();
+        let report = sequencer
+            .submit(
+                vec![event(number + 2)],
+                &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
+                    let mut changed = view.get(RELATION, &id(number))?.unwrap();
+                    changed.fields.insert(5, Value::Bytes(vec![1]));
+                    Ok(put(changed))
+                },
+                BatchOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(report.change_index_writes, 2);
+        assert!(report.log_record_bytes < 1024);
+        let work = sequencer.store().take_work();
+        assert!(work.bytes_written < 12 * 1024, "row {number}: {work:?}");
+    }
     drop(store);
 
     let db = Connection::open(&path).unwrap();
-    let actual: Vec<([u8; 32], Vec<u8>)> = db
-        .prepare("SELECT id, key FROM change_index WHERE idx = 24 AND vis = 3 ORDER BY key")
+    let table = relation_table(&db);
+    let actual: Vec<([u8; 32], u64, Vec<u8>)> = db
+        .prepare("SELECT id, position, key FROM change_index WHERE idx = 24 AND vis = 3 ORDER BY id, position")
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let expected: Vec<_> = [2, 1]
+    let expected: Vec<_> = [(1, 1), (1, 2), (2, 1), (2, 3)]
         .into_iter()
-        .map(|n| {
+        .map(|(n, position)| {
+            let column_key: Vec<u8> = db
+                .query_row(
+                    &format!("SELECT f_2 FROM {table} WHERE id = ?"),
+                    [id(n)],
+                    |row| row.get(0),
+                )
+                .unwrap();
             let key = commonfabric_core_store::schema::key::encode(
                 commonfabric_core_store::schema::key::Kind::Bytes,
-                Some(&large_key(n)),
+                Some(&Value::Bytes(column_key[1..].to_vec())),
                 true,
             )
             .unwrap();
-            (id(u64::from(n)), [LINEAGE.0.as_slice(), &key].concat())
+            (id(n), position, [LINEAGE.0.as_slice(), &key].concat())
         })
         .collect();
+    assert!(actual.iter().all(|(_, _, key)| key.len() < 1200));
     assert_eq!(actual, expected);
+    assert_ne!(actual[0].2, actual[2].2);
+    let blob_refs: u64 = db
+        .query_row("SELECT sum(refs) FROM blobs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(blob_refs, 2);
 }

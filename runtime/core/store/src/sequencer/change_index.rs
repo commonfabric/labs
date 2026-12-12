@@ -6,9 +6,9 @@ use rusqlite::params;
 
 use crate::{
     LabelClassId,
-    binding::{Error, Result, Row, Writer},
+    binding::{Error, Result, Row, Writer, column_key, external_hash},
     log::{encode_index, sql_position},
-    schema::{Column, RelationKey, Schema, Value, index_id, key},
+    schema::{Column, RelationKey, Schema, index_id, key},
 };
 
 use super::{RowId, SpacePositions};
@@ -21,8 +21,8 @@ pub(super) struct Entry {
     key: Vec<u8>,
 }
 
-/// Builds range keys in the language's full value order. A lineage prefix
-/// distinguishes independently allocated relation IDs in the same space.
+/// Builds bounded keys for change tracking. A lineage prefix distinguishes
+/// independently allocated relation IDs in the same space.
 pub(super) fn keys(
     relation: RelationKey,
     schema: &Schema,
@@ -41,26 +41,35 @@ pub(super) fn keys(
                 .get(&index)
                 .copied()
                 .ok_or(Error::Format("A row is missing an index visibility class"))?;
-            let mut key = relation.lineage.0.to_vec();
+            let mut encoded = relation.lineage.0.to_vec();
             for &(column, descending) in &access.keys {
                 let (_, _, kind) = schema.column(column);
-                let encoded = match column {
-                    Column::Field(field) => key::encode(kind, row.fields.get(&field), descending)?,
-                    Column::Owner => key::encode(kind, Some(&Value::Ref(row.owner)), descending)?,
-                    Column::Id => key::encode(kind, Some(&Value::Ref(row.id)), descending)?,
-                    Column::Occurrence => key::encode(
-                        kind,
-                        row.occurrence.clone().map(Value::Bytes).as_ref(),
-                        descending,
-                    )?,
+                let stored = match column {
+                    Column::Field(field) => row
+                        .fields
+                        .get(&field)
+                        .map(|value| kind.store(value))
+                        .transpose()?,
+                    Column::Owner => Some(row.owner.to_vec()),
+                    Column::Id => Some(row.id.to_vec()),
+                    Column::Occurrence => row.occurrence.clone(),
                 };
-                key.extend(encoded);
+                let ordered = stored.as_deref().map(|bytes| kind.order_bytes(bytes));
+                if let Some(bytes) = ordered
+                    && let Some(hash) = external_hash(bytes)
+                {
+                    let bounded = column_key(bytes, Some(hash));
+                    // Component framing supplies the column's presence tag.
+                    key::append_ordered(&mut encoded, Some(&bounded[1..]), descending);
+                } else {
+                    key::append_ordered(&mut encoded, ordered, descending);
+                }
             }
             Ok(Entry {
                 index: encode_index(index) as i64,
                 partition: row.partition,
                 visibility,
-                key,
+                key: encoded,
             })
         })
         .collect()

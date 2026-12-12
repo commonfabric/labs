@@ -6,14 +6,17 @@ mod change_index;
 mod commit;
 mod overlay;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+use commonfabric_core_ir::plan::ExecutablePlan;
 
 use crate::binding::Row;
 use crate::{
     LabelClassId,
     binding::{Error, Result, Snapshot, Store, Writer},
     log::{
-        EventOutcome, LoggedArgument, LoggedEvent, PlaneRecord, RefusalReason, RemoteBasisEntry,
+        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, PlaneRecord, RefusalReason,
+        RemoteBasisEntry, read_batch,
     },
     schema::RelationKey,
 };
@@ -44,7 +47,7 @@ pub struct QueuedEvent {
 
 impl QueuedEvent {
     /// Restores execution inputs from the log. A retry key belongs to admission.
-    pub fn from_logged(event: &LoggedEvent) -> Self {
+    fn from_logged(event: &LoggedEvent) -> Self {
         Self {
             ingress: event.ingress,
             principal: event.principal,
@@ -222,6 +225,7 @@ pub struct BatchOptions<'a> {
     pub remote_basis: Vec<RemoteBasisEntry>,
     /// Owners of new user partitions when the acting principal is different.
     pub partition_principals: BTreeMap<u32, [u8; 32]>,
+    /// Commit policy check for live submissions.
     pub check: Option<&'a mut dyn CommitChecker>,
     pub derive: Option<&'a mut dyn DeriveHook>,
     pub write_plane: Option<PlaneWriter<'a>>,
@@ -259,13 +263,24 @@ pub struct BatchReport {
     pub events_processed: usize,
     pub accepted: usize,
     pub refused: usize,
-    pub relation_writes: usize,
+    /// Upserts and deletes submitted by accepted handlers, before coalescing.
+    pub handler_row_writes: usize,
+    /// Durable relation writes attributable to accepted handlers.
+    pub physical_row_writes: usize,
+    /// Additional durable relation writes attributable only to derivation.
+    pub derived_row_writes: usize,
     pub change_index_writes: usize,
     pub log_record_bytes: usize,
     pub outcomes: Vec<(u64, EventOutcome)>,
     pub durable: SpacePositions,
     pub outbox: Vec<OutboxEntry>,
     pub rule_firings: Vec<RuleFiring>,
+}
+
+#[derive(Clone, Copy)]
+enum BatchMode<'a> {
+    Live,
+    Replay(&'a BatchRecord),
 }
 
 /// Owns the writer epoch and both positions for a store's sequencing turns.
@@ -311,9 +326,73 @@ impl<'a> Sequencer<'a> {
     /// success. A write failure requires reopening the store before retrying.
     pub fn submit(
         &mut self,
+        events: Vec<QueuedEvent>,
+        handler: &mut (impl BatchHandler + ?Sized),
+        options: BatchOptions<'_>,
+    ) -> Result<BatchReport> {
+        self.submit_batch(events, handler, options, BatchMode::Live)
+    }
+
+    /// Replays a retained batch into a destination at the preceding state.
+    /// The caller supplies the destination schema for the batch. The handler
+    /// reruns accepted events with the persisted executable and evidence.
+    /// Recorded refusals and plane changes are authoritative, and consumed
+    /// claims are retained in the log without another application.
+    pub fn replay_batch(
+        &mut self,
+        source: &Snapshot<'_>,
+        generation: u64,
+        batch: u64,
+        handler: &mut impl FnMut(
+            &ExecutablePlan,
+            &QueuedEvent,
+            &mut OverlayView<'_>,
+        ) -> Result<EventOverlay>,
+        mut options: BatchOptions<'_>,
+    ) -> Result<BatchReport> {
+        let record = read_batch(source, generation, batch)?
+            .ok_or(Error::Format("Replay batch is missing from the source log"))?;
+        if record.events.is_empty() {
+            return Err(Error::Format("Replay batch has no logged events"));
+        }
+        if self.durable.batch.checked_add(1) != Some(batch) {
+            return Err(Error::Format(
+                "Replay destination is not at the preceding batch",
+            ));
+        }
+        options.coarse_time_ms = record.header.coarse_time_ms;
+        options.remote_basis.clone_from(&record.remote_basis);
+        options.check = None;
+        let mut plans = BTreeMap::new();
+        let mut logged_events = record.events.iter();
+        self.submit_batch(
+            record.events.iter().map(QueuedEvent::from_logged).collect(),
+            &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let logged = logged_events
+                    .next()
+                    .expect("one log entry per replay event");
+                if matches!(logged.outcome, EventOutcome::Refused(_)) {
+                    return Ok(EventOverlay::new(logged.outcome.clone()));
+                }
+                let plan = match plans.entry(event.plan_hash) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        entry.insert(commit::load_plan(source.db(), &event.plan_hash)?)
+                    }
+                };
+                handler(plan, event, view)
+            },
+            options,
+            BatchMode::Replay(&record),
+        )
+    }
+
+    fn submit_batch(
+        &mut self,
         mut events: Vec<QueuedEvent>,
         handler: &mut (impl BatchHandler + ?Sized),
         mut options: BatchOptions<'_>,
+        mode: BatchMode<'_>,
     ) -> Result<BatchReport> {
         if self.needs_reopen {
             return Err(Error::Format("Reopen the store after a failed batch write"));
@@ -326,14 +405,33 @@ impl<'a> Sequencer<'a> {
             });
         }
 
-        let prepared = self.store.reader()?.read(|snapshot| {
+        let mut prepared = self.store.reader()?.read(|snapshot| {
             verify_head(snapshot.db(), self.epoch, &self.durable)?;
             self.prepare(snapshot, events, handler, &mut options)
         })?;
+        if let BatchMode::Replay(record) = mode {
+            if !prepared
+                .events
+                .iter()
+                .map(|(event, _)| event)
+                .eq(&record.events)
+            {
+                return Err(Error::Format(
+                    "Replay event outcomes differ from the batch log",
+                ));
+            }
+            if !prepared.plane_records.is_empty() {
+                return Err(Error::Format(
+                    "Replay handlers cannot submit new plane records",
+                ));
+            }
+            prepared.plane_records.clone_from(&record.plane_records);
+        }
+        let plane = prepared.plane_application(mode, options.write_plane)?;
         self.sequenced = prepared.positions.clone();
         let outcome = self.store.write(|writer| {
             verify_head(writer.db(), self.epoch, &self.durable)?;
-            prepared.commit(writer, self.epoch, options.write_plane)
+            prepared.commit(writer, self.epoch, plane)
         });
         match outcome {
             Ok(report) => {
@@ -414,6 +512,7 @@ impl<'a> Sequencer<'a> {
             if let Some(reason) = verdict {
                 overlay.commit_decision = EventOutcome::Refused(reason);
             } else if matches!(overlay.commit_decision, EventOutcome::Accepted(_)) {
+                pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(
                     snapshot,
                     &self.durable,
@@ -447,9 +546,16 @@ impl<'a> Sequencer<'a> {
                 snapshot,
                 changes: &pending.rows.changes,
             })?;
+            let handler_rows: BTreeSet<_> = pending.rows.changes.keys().copied().collect();
             pending
                 .rows
                 .merge(snapshot, &self.durable, None, derived.rows)?;
+            pending.derived_row_writes = pending
+                .rows
+                .changes
+                .keys()
+                .filter(|key| !handler_rows.contains(key))
+                .count();
             for firing in &derived.rule_firings {
                 let source = pending
                     .events
@@ -507,8 +613,7 @@ fn decide(
         return Ok(None);
     }
     for &(relation, id, expected) in &overlay.version_guards {
-        let actual = view.get(relation, &id)?.map(|row| row.version);
-        if actual != expected {
+        if !view.matches_guard(relation, &id, expected)? {
             return Ok(Some(RefusalReason::VersionGuard));
         }
     }

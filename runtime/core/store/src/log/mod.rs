@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     LabelClassId,
     binding::{ReferenceLabels, Row, RowLabels},
-    schema::{Index, RelationKey, Value},
+    schema::{Index, RelationKey, Value, key::Kind},
 };
 
 pub use codec::CodecError;
@@ -104,6 +104,31 @@ pub struct RowHeader {
 pub enum BlobKind {
     Text,
     Bytes,
+    Compound,
+    Opaque,
+}
+
+impl BlobKind {
+    fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::Text(_) => Some(Self::Text),
+            Value::Bytes(_) => Some(Self::Bytes),
+            Value::Record(_) | Value::Union(..) | Value::Array(_) | Value::Vector(_) => {
+                Some(Self::Compound)
+            }
+            Value::Opaque(_) => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+
+    fn encoding(self) -> Kind {
+        match self {
+            Self::Text => Kind::Text,
+            Self::Bytes => Kind::Bytes,
+            Self::Compound => Kind::Compound,
+            Self::Opaque => Kind::Opaque,
+        }
+    }
 }
 
 /// The state of one field slot before the batch.

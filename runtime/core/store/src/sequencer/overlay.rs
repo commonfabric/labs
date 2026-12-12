@@ -70,6 +70,30 @@ pub struct OverlayView<'a> {
 }
 
 impl OverlayView<'_> {
+    /// Checks an observed version against durable state and preceding writes.
+    pub(super) fn matches_guard(
+        &self,
+        relation: RelationKey,
+        id: &RowId,
+        expected: Option<i64>,
+    ) -> Result<bool> {
+        let pending = self
+            .derived
+            .get(&relation)
+            .and_then(|rows| rows.get(id))
+            .or_else(|| {
+                self.base
+                    .changes
+                    .get(&(relation, *id))
+                    .map(|change| &change.after)
+            });
+        if let Some(pending) = pending {
+            // A provisional version has never been visible to a client.
+            return Ok(pending.is_none() && expected.is_none());
+        }
+        Ok(self.base.snapshot.get(relation, id)?.map(|row| row.version) == expected)
+    }
+
     /// Reads through any derived updates flushed for this event.
     pub fn get(&self, relation: RelationKey, id: &RowId) -> Result<Option<Row>> {
         if let Some(row) = self.derived.get(&relation).and_then(|rows| rows.get(id)) {

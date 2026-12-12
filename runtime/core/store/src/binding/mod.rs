@@ -30,6 +30,7 @@ use self::{
 
 pub(crate) use connection::Database;
 pub use connection::Work;
+pub(crate) use rows::{BLOB_THRESHOLD, column_key, external_hash, fetch_blob, retain_blob};
 pub use rows::{ReferenceLabels, Row, RowLabels, Window};
 
 const WAL_HEADER: u64 = 32;

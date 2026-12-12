@@ -2,26 +2,30 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::params;
-use sha2::{Digest, Sha256};
-
 use crate::{
-    binding::{Database, Error, Result, Row, Snapshot, Writer},
-    schema::{RelationKey, Value, key::Kind},
+    binding::{
+        BLOB_THRESHOLD, Database, Error, Result, Row, Snapshot, Writer, external_hash, fetch_blob,
+        retain_blob,
+    },
+    schema::{RelationKey, Value},
 };
+use rusqlite::params;
 
 use super::{
     BatchRecord, BlobKind, PriorFieldValue, PriorRow, PriorRowChange, PriorRowState, RowHeader,
     restore_row,
 };
 
-pub(super) const BLOB_THRESHOLD: usize = 512;
-
 /// A materialized historical snapshot of the requested relations.
 pub type RebuiltState = BTreeMap<RelationKey, BTreeMap<[u8; 32], Row>>;
 
 /// Reads and checks the retained record for one batch in the snapshot.
-pub fn read_batch(snapshot: &Snapshot<'_>, batch: u64) -> Result<Option<BatchRecord>> {
+pub fn read_batch(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    batch: u64,
+) -> Result<Option<BatchRecord>> {
+    check_generation(snapshot.db(), generation)?;
     read_batch_from(snapshot.db(), batch)
 }
 
@@ -42,10 +46,12 @@ pub(crate) fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchR
 /// Rewinds the named relations from the snapshot's head to a retained batch.
 pub fn rebuild_at_batch(
     snapshot: &Snapshot<'_>,
+    generation: u64,
     target_batch: u64,
     relations: &[RelationKey],
 ) -> Result<RebuiltState> {
     let db = snapshot.db();
+    check_generation(db, generation)?;
     let head = head_batch(db)?;
     let floor = meta(db, "history_floor")?;
     if !(floor..=head).contains(&target_batch) {
@@ -138,28 +144,14 @@ pub(crate) fn capture(
 }
 
 fn retain(writer: &Writer<'_>, value: Value) -> Result<PriorFieldValue> {
-    let (kind, bytes) = match value {
-        Value::Text(bytes) if bytes.len() > BLOB_THRESHOLD => (BlobKind::Text, bytes),
-        Value::Bytes(bytes) if bytes.len() > BLOB_THRESHOLD => (BlobKind::Bytes, bytes),
-        value => return Ok(PriorFieldValue::Inline(value)),
+    let Some(kind) = BlobKind::of(&value) else {
+        return Ok(PriorFieldValue::Inline(value));
     };
-    let hash: [u8; 32] = Sha256::digest(&bytes).into();
-    writer.write_op(|db| {
-        // Ordinarily the current row already retains this hash. An inline
-        // value from an older layout can supply the blob here as well.
-        if db.execute(
-            "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 1, ?)
-             ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
-             WHERE bytes = excluded.bytes AND refs < 9223372036854775807",
-            params![hash, bytes],
-        )? != 1
-        {
-            return Err(Error::Format(
-                "Prior blob hash collision or reference count overflow",
-            ));
-        }
-        Ok(())
-    })?;
+    let bytes = kind.encoding().store(&value)?;
+    let Some(hash) = external_hash(&bytes) else {
+        return Ok(PriorFieldValue::Inline(value));
+    };
+    writer.write_op(|db| retain_blob(db, &hash, &bytes))?;
     Ok(PriorFieldValue::BlobHash { kind, hash })
 }
 
@@ -184,19 +176,19 @@ fn apply(db: &Database, rows: &mut BTreeMap<[u8; 32], Row>, change: PriorRowChan
 }
 
 fn fetch(db: &Database, kind: BlobKind, hash: &[u8; 32]) -> Result<Value> {
-    let mut blobs = db.query("SELECT bytes FROM blobs WHERE hash = ?", [hash], |row| {
-        row.get::<_, Vec<u8>>(0)
-    })?;
-    let bytes = blobs
-        .pop()
-        .ok_or(Error::Format("Missing prior value blob"))?;
-    if bytes.len() <= BLOB_THRESHOLD || Sha256::digest(&bytes).as_slice() != hash {
-        return Err(Error::Format("Invalid prior value blob length or hash"));
+    let bytes = fetch_blob(db, hash)?
+        .filter(|bytes| bytes.len() > BLOB_THRESHOLD)
+        .ok_or(Error::Format("Missing or invalid prior value blob"))?;
+    Ok(kind.encoding().load(&bytes)?)
+}
+
+fn check_generation(db: &Database, expected: u64) -> Result<()> {
+    if meta(db, "generation")? != expected {
+        return Err(Error::Format(
+            "Requested generation differs from the store generation",
+        ));
     }
-    match kind {
-        BlobKind::Text => Ok(Kind::Text.load(&bytes)?),
-        BlobKind::Bytes => Ok(Value::Bytes(bytes)),
-    }
+    Ok(())
 }
 
 fn decode_at(batch: u64, bytes: &[u8]) -> Result<BatchRecord> {

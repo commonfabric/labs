@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, btree_map::Entry};
 
+use commonfabric_core_ir::plan::{ExecutablePlan, decode_executable};
 use rusqlite::params;
 use sha2::{Digest, Sha256};
 
@@ -15,13 +16,15 @@ use crate::{
 };
 
 use super::{
-    BatchReport, OutboxEntry, PlaneWriter, RuleFiring, SpacePositions, change_index,
+    BatchMode, BatchReport, OutboxEntry, PlaneWriter, RuleFiring, SpacePositions, change_index,
     overlay::{BatchRows, RowChange},
 };
 
 #[derive(Default)]
 pub(super) struct PreparedBatch {
     pub(super) rows: BatchRows,
+    pub(super) handler_row_writes: usize,
+    pub(super) derived_row_writes: usize,
     pub(super) positions: SpacePositions,
     pub(super) events: Vec<(LoggedEvent, Option<Vec<u8>>)>,
     pub(super) coarse_time_ms: i64,
@@ -32,18 +35,59 @@ pub(super) struct PreparedBatch {
     pub(super) rule_firings: Vec<RuleFiring>,
 }
 
+pub(super) enum PlaneApplication<'a> {
+    None,
+    All(PlaneWriter<'a>),
+    Replay(PlaneWriter<'a>, Vec<PlaneRecord>),
+}
+
 impl PreparedBatch {
+    /// Requires a transactional writer for authority changes that must apply.
+    pub(super) fn plane_application<'a>(
+        &self,
+        mode: BatchMode<'_>,
+        writer: Option<PlaneWriter<'a>>,
+    ) -> Result<PlaneApplication<'a>> {
+        let missing_writer = Error::Format("Batch plane records require an atomic plane writer");
+        match mode {
+            BatchMode::Live => match writer {
+                Some(writer) => Ok(PlaneApplication::All(writer)),
+                None if self.plane_records.is_empty() => Ok(PlaneApplication::None),
+                None => Err(missing_writer),
+            },
+            BatchMode::Replay(_) => {
+                let records: Vec<_> = self
+                    .plane_records
+                    .iter()
+                    .filter(|record| !matches!(record, PlaneRecord::ConsumedClaim { .. }))
+                    .cloned()
+                    .collect();
+                if records.is_empty() {
+                    Ok(PlaneApplication::None)
+                } else {
+                    Ok(PlaneApplication::Replay(
+                        writer.ok_or(missing_writer)?,
+                        records,
+                    ))
+                }
+            }
+        }
+    }
+
     /// Writes the data, history, and release records together (STORE-26).
     pub(super) fn commit(
         mut self,
         writer: &Writer<'_>,
         epoch: u64,
-        write_plane: Option<PlaneWriter<'_>>,
+        plane: PlaneApplication<'_>,
     ) -> Result<BatchReport> {
         let batch = sql_position(self.positions.batch)?;
         let partition_positions = self.write_partitions(writer)?;
         let mut report = BatchReport {
             events_processed: self.events.len(),
+            handler_row_writes: self.handler_row_writes,
+            physical_row_writes: self.rows.changes.len() - self.derived_row_writes,
+            derived_row_writes: self.derived_row_writes,
             ..BatchReport::default()
         };
         let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
@@ -64,7 +108,6 @@ impl PreparedBatch {
             } else {
                 writer.delete(relation, &id)?;
             }
-            report.relation_writes += 1;
             report.change_index_writes +=
                 change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
         }
@@ -81,8 +124,10 @@ impl PreparedBatch {
         write_firings(writer, &self.rule_firings)?;
         write_outbox(writer, batch, &self.outbox)?;
 
-        if let Some(write) = write_plane {
-            write(writer, &self.plane_records)?;
+        match plane {
+            PlaneApplication::None => {}
+            PlaneApplication::All(write) => write(writer, &self.plane_records)?,
+            PlaneApplication::Replay(write, records) => write(writer, &records)?,
         }
 
         let record = BatchRecord {
@@ -159,6 +204,24 @@ impl PreparedBatch {
             Ok(touched)
         })
     }
+}
+
+/// Loads the canonical executable identified by a logged plan hash.
+pub(super) fn load_plan(db: &Database, hash: &[u8; 32]) -> Result<ExecutablePlan> {
+    let mut plans = db.query(
+        "SELECT executable FROM plans WHERE hash = ?",
+        [hash],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let bytes = plans.pop().ok_or(Error::Format(
+        "Logged plan is missing from the source store",
+    ))?;
+    if Sha256::digest(&bytes).as_slice() != hash {
+        return Err(Error::Format(
+            "Logged plan hash differs from its stored executable",
+        ));
+    }
+    Ok(decode_executable(&bytes)?)
 }
 
 /// Claims an epoch atomically with the head it authorizes (STORE-27, STORE-49).

@@ -2,7 +2,10 @@
 
 use std::{collections::BTreeMap, fmt, io::Cursor};
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, IgnoredAny},
+};
 
 use crate::{LabelClassId, binding::ReferenceLabels, schema::Index};
 
@@ -35,47 +38,117 @@ impl From<CodecError> for crate::binding::Error {
 impl BatchRecord {
     /// Writes a version byte followed by deterministic MessagePack.
     pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
-        self.validate()?;
-        encode(BATCH_PREFIX, self)
+        let bytes = encode(BATCH_PREFIX, self)?;
+        self.validate(&bytes)?;
+        Ok(bytes)
     }
 
     /// Reads a complete canonical record, reporting the failed check and offset.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let record: Self = decode(BATCH_PREFIX, bytes)?;
-        record.validate()?;
+        record.validate(bytes)?;
         Ok(record)
     }
 
-    fn validate(&self) -> Result<(), CodecError> {
-        let check = if !self.events.windows(2).all(|w| w[0].ingress < w[1].ingress) {
-            "batch events must have strictly increasing ingress"
-        } else if !self
+    fn validate(&self, bytes: &[u8]) -> Result<(), CodecError> {
+        if let Some(index) = self
+            .events
+            .windows(2)
+            .position(|w| w[0].ingress >= w[1].ingress)
+        {
+            return Err(entry_error(
+                bytes,
+                2,
+                index + 1,
+                None,
+                "batch events must have strictly increasing ingress",
+            ));
+        }
+        if let Some(index) = self
             .remote_basis
             .windows(2)
-            .all(|w| w[0].space_id < w[1].space_id)
+            .position(|w| w[0].space_id >= w[1].space_id)
         {
-            "remote basis must have strictly increasing space identifiers"
-        } else if !self
+            return Err(entry_error(
+                bytes,
+                1,
+                index + 1,
+                None,
+                "remote basis must have strictly increasing space identifiers",
+            ));
+        }
+        if let Some(index) = self
             .prior_rows
             .windows(2)
-            .all(|w| (w[0].relation, w[0].id) < (w[1].relation, w[1].id))
+            .position(|w| (w[0].relation, w[0].id) >= (w[1].relation, w[1].id))
         {
-            "prior rows must have strictly increasing relation and row identifiers"
-        } else if self.prior_rows.iter().any(|row| {
+            return Err(entry_error(
+                bytes,
+                3,
+                index + 1,
+                None,
+                "prior rows must have strictly increasing relation and row identifiers",
+            ));
+        }
+        for (index, row) in self.prior_rows.iter().enumerate() {
             let PriorRowState::Existed(prior) = &row.prior else {
-                return false;
+                continue;
             };
-            prior.changed_fields.values().any(|field| {
+            if let Some(field) = prior.changed_fields.values().position(|field| {
                 matches!(field, PriorFieldValue::Inline(Value::Text(bytes) | Value::Bytes(bytes))
-                    if bytes.len() > super::history::BLOB_THRESHOLD)
-            })
-        }) {
-            "large prior values must use a blob hash"
-        } else {
-            return Ok(());
-        };
-        Err(invalid(BATCH_PREFIX.len(), check))
+                    if bytes.len() > crate::binding::BLOB_THRESHOLD)
+            }) {
+                return Err(entry_error(
+                    bytes,
+                    3,
+                    index,
+                    Some(field),
+                    "large prior values must use a blob hash",
+                ));
+            }
+        }
+        Ok(())
     }
+}
+
+/// Locates a semantic error in the canonical MessagePack frame. The second
+/// entry of an out-of-order pair is the first entry that breaks the order.
+fn entry_error(
+    bytes: &[u8],
+    section: usize,
+    index: usize,
+    field: Option<usize>,
+    check: &'static str,
+) -> CodecError {
+    let mut cursor = Cursor::new(bytes);
+    cursor.set_position(BATCH_PREFIX.len() as u64);
+    let offset = (|| {
+        rmp::decode::read_array_len(&mut cursor).ok()?;
+        skip_values(&mut cursor, section)?;
+        rmp::decode::read_array_len(&mut cursor).ok()?;
+        skip_values(&mut cursor, index)?;
+        if let Some(field) = field {
+            rmp::decode::read_array_len(&mut cursor).ok()?;
+            skip_values(&mut cursor, 2)?; // Relation and row ID.
+            rmp::decode::read_map_len(&mut cursor).ok()?;
+            skip_values(&mut cursor, 1)?; // Prior state tag.
+            rmp::decode::read_array_len(&mut cursor).ok()?;
+            skip_values(&mut cursor, 1)?; // Prior header.
+            rmp::decode::read_map_len(&mut cursor).ok()?;
+            skip_values(&mut cursor, 2 * field + 1)?; // Earlier fields and this field's ID.
+        }
+        Some(cursor.position())
+    })();
+    invalid(offset.unwrap_or_else(|| cursor.position()) as usize, check)
+}
+
+fn skip_values(cursor: &mut Cursor<&[u8]>, count: usize) -> Option<()> {
+    let mut decoder = rmp_serde::Deserializer::new(cursor);
+    decoder.set_max_depth(128);
+    for _ in 0..count {
+        IgnoredAny::deserialize(&mut decoder).ok()?;
+    }
+    Some(())
 }
 
 impl EventOutcome {
