@@ -35,6 +35,8 @@ use super::{
 pub struct CoreRead<'a, 'store> {
     pub sequencer: &'a Sequencer<'store>,
     pub labels: &'a mut LabelStore,
+    /// Worker-local projections shared with subsequent turns of this space.
+    pub worlds: &'a mut crate::exec_core::Worlds,
 }
 
 impl CoreRead<'_, '_> {
@@ -370,6 +372,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
         }
         let acting = session.acting;
         let read = CoreRead {
+            worlds: self.worlds,
             sequencer: self.sequencer,
             labels: self.labels,
         };
@@ -410,6 +413,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
                     refusal(sub_id, request_id, Refusal::Refused)
                 } else {
                     let read = CoreRead {
+                        worlds: self.worlds,
                         sequencer: self.sequencer,
                         labels: self.labels,
                     };
@@ -457,6 +461,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
             for sub_id in active {
                 self.core.unsubscribe(
                     CoreRead {
+                        worlds: self.worlds,
                         sequencer: self.sequencer,
                         labels: self.labels,
                     },

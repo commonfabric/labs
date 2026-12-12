@@ -283,7 +283,7 @@ impl Database {
         })
     }
 
-    fn visit_rows(
+    pub(super) fn visit_rows(
         &self,
         statement: &mut Statement<'_>,
         params: impl Params,

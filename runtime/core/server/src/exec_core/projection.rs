@@ -116,7 +116,7 @@ impl Read<'_> {
         }
         let plan = verified.executable();
         let projection = worlds.project(
-            plan,
+            verified,
             self.actor.principal,
             self.policy,
             self.labels,
@@ -348,7 +348,7 @@ pub(super) fn indexed(
 ) -> HostResult<bool> {
     let plan = verified.executable();
     let mut worlds = Worlds::default();
-    let projection = worlds.project(plan, actor.principal, policy, labels, root, None)?;
+    let projection = worlds.project(verified, actor.principal, policy, labels, root, None)?;
     projection.classes.insert(0, projection.dictionary.public());
     let (reader, _) = checked(policy.session(session, 0, &projection.dictionary))?;
     let bindings = BTreeMap::new();

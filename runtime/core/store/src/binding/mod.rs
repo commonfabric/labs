@@ -719,6 +719,16 @@ impl Store {
         Reader::open(&self.path, self.readers.clone())
     }
 
+    /// Opens a read-only connection for a bulk load at a durable position.
+    pub fn relation_reader(&self) -> Result<Reader> {
+        let reader = self.reader()?;
+        reader.db.run(|db| {
+            db.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
+            Ok(())
+        })?;
+        Ok(reader)
+    }
+
     /// Returns work observed on the writer connection and resets its counters.
     pub fn take_work(&self) -> Work {
         self.db.take_work()
@@ -1164,6 +1174,7 @@ fn migrate(
         previous.value_columns().join(", ")
     );
     for raw in rows::select_rows(db, &select, [], previous)? {
+        let hashes = raw.blob_hashes(catalog, table, previous)?;
         let mut row = raw.decode(db, catalog, table, previous)?;
         row.fields
             .retain(|field, _| schema.fields.contains_key(field));
@@ -1188,7 +1199,9 @@ fn migrate(
                 .contains_key(&crate::schema::index_name(*index))
         });
         rows::upsert(db, catalog, table, &staged, schema, &row)?;
-        raw.release_blobs(db, catalog, table, previous)?;
+        for hash in hashes {
+            release_blob(db, &hash)?;
+        }
     }
     db.batch(&format!(
         "DROP TABLE {table}; ALTER TABLE {staged} RENAME TO {table}"

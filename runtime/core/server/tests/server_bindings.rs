@@ -71,6 +71,7 @@ fn first(
         .unwrap();
     let sequencer = Sequencer::open(store, Default::default()).unwrap();
     let read = CoreRead {
+        worlds: &mut Default::default(),
         sequencer: &sequencer,
         labels: &mut labels,
     };

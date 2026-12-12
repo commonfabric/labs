@@ -102,6 +102,7 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
     unloaded(&core);
     let sequencer = Sequencer::open(&mut store, Default::default()).unwrap();
     let read = CoreRead {
+        worlds: &mut Default::default(),
         sequencer: &sequencer,
         labels: &mut labels,
     };
