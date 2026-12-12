@@ -890,6 +890,23 @@ describe("checkPattern()", () => {
       }
     });
 
+    it("checks the instantiated return type of a closure from a generic helper", () => {
+      const source = (value: string) =>
+        imports + `
+        function make<T>(value: T) { return () => value; }
+        pattern<{}>(() => ({ load: make({ value: ${value} }) }));
+      `;
+      expect(diagnosticSpans(source("null"), "LANG-97")).toEqual(["null"]);
+      expect(check(source('"text"')).diagnostics).toEqual([]);
+    });
+
+    it("reports a nullable return branch at the branch expression", () => {
+      const source = imports + `
+        pattern<{}>(() => ({ load: (present: boolean) => present ? "text" : null }));
+      `;
+      expect(diagnosticSpans(source, "LANG-97")).toEqual(["null"]);
+    });
+
     for (
       const [form, load] of [
         ["conditional", '(cond: boolean) => cond ? rows<Nullable>() : "ok"'],
@@ -1132,6 +1149,24 @@ describe("checkPattern()", () => {
         });
       `;
       expect(diagnosticSpans(source, "LANG-46")).toEqual(["alias.row.count++"]);
+    });
+
+    it("reports a stored row write after repeated field self-assignments", () => {
+      const source = imports + `
+        type Row = { count: number };
+        pattern<{ rows: Row[] }>(({ rows }) => {
+          const holder = { row: { count: 0 } };
+          holder.row = rows[0];
+          ${"holder.row = holder.row;\n".repeat(16)}
+          holder.row.count++;
+          return {};
+        });
+      `;
+      const start = performance.now();
+      const spans = diagnosticSpans(source, "LANG-46");
+      const elapsed = performance.now() - start;
+      expect(spans).toEqual(["holder.row.count++"]);
+      expect(elapsed).toBeLessThan(2_000);
     });
 
     it("tracks property rebindings shared by aliases of a local object", () => {

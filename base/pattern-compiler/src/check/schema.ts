@@ -744,7 +744,7 @@ export class SchemaChecks {
     }
   }
 
-  /** Checks inferred returns individually because a union can erase `never`. */
+  /** Checks the signature's return type and any inferred return branches. */
   #storedReturn(
     signature: ts.Signature,
     body: Body,
@@ -752,17 +752,14 @@ export class SchemaChecks {
     seen: Set<ts.Type>,
     concrete: CheckedBindings,
   ): void {
+    const returnType = this.#checker.getReturnTypeOfSignature(signature);
     if (body.type) {
-      this.#stored(
-        this.#checker.getReturnTypeOfSignature(signature),
-        body.type,
-        rule,
-        seen,
-        concrete,
-      );
+      this.#stored(returnType, body.type, rule, seen, concrete);
       return;
     }
     const bindings = signatureTypeBindings(this.#checker, signature, concrete);
+    const checkedTypes = new Set<ts.Type>();
+    // Inspect each branch because TypeScript can erase `never` from a union.
     const check = (expression: ts.Expression): void => {
       const value = unwrap(expression);
       if (ts.isConditionalExpression(value)) {
@@ -770,15 +767,18 @@ export class SchemaChecks {
         check(value.whenFalse);
         return;
       }
-      this.#stored(
-        this.#checker.getTypeAtLocation(expression),
-        expression,
-        rule,
-        seen,
-        bindings,
-      );
+      const branchType = this.#checker.getTypeAtLocation(expression);
+      this.#stored(branchType, expression, rule, seen, bindings);
+      const parts = branchType.isUnion() ? branchType.types : [branchType];
+      for (const type of parts) checkedTypes.add(type);
     };
     forEachReturnExpression(body, check);
+    // A returned closure's signature can carry bindings from its factory call.
+    for (const type of returnType.isUnion() ? returnType.types : [returnType]) {
+      if (!checkedTypes.has(type)) {
+        this.#stored(type, body.body, rule, seen, bindings);
+      }
+    }
   }
 
   // A wrapper can erase its argument before TypeScript exposes the stored type.

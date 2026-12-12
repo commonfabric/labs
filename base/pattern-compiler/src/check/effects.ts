@@ -58,6 +58,21 @@ interface Frame {
   readonly parameters: ReadonlyMap<ts.ParameterDeclaration, readonly Source[]>;
 }
 
+/** A field path being traced through assignments to a binding. */
+interface FieldProjection {
+  /** Binding that owns the field assignments. */
+  readonly declaration: ts.Declaration;
+
+  /** Parameter origins in scope for this projection. */
+  readonly frame: Frame;
+
+  /** Full path from the binding to the value whose origin is needed. */
+  readonly projection: readonly string[];
+}
+
+/** Active syntax nodes and field projections in an origin trace. */
+type OriginTrace = ReadonlySet<ts.Node | FieldProjection>;
+
 interface Root {
   readonly kind: "pattern" | "handler";
   readonly call: ts.CallExpression;
@@ -375,7 +390,7 @@ export class EffectChecks {
   #declarationOrigins(
     declaration: ts.Declaration | undefined,
     frame: Frame,
-    seen: Set<ts.Node>,
+    seen: OriginTrace,
     suffix: readonly string[],
   ): Origin[] {
     if (!declaration || seen.has(declaration)) return [];
@@ -387,15 +402,31 @@ export class EffectChecks {
     ) {
       const symbol = ts.isIdentifier(declaration.name) &&
         symbolAt(this.#checker, declaration.name);
-      for (const source of (symbol && this.#rebindings.get(symbol)) || []) {
+      const sources = (symbol && this.#rebindings.get(symbol)) || [];
+      let fieldPath = seen;
+      if (suffix.length && sources.length) {
+        for (const step of seen) {
+          if (
+            "projection" in step && step.declaration === declaration &&
+            step.frame === frame && step.projection.length === suffix.length &&
+            step.projection.every((key, index) => key === suffix[index])
+          ) return [];
+        }
+        fieldPath = new Set(seen).add({
+          declaration,
+          frame,
+          projection: suffix,
+        });
+      }
+      for (const source of sources) {
         if (
           !source.targetPath.every((key, index) =>
             index < suffix.length &&
             (key === suffix[index] || key === "[]" || suffix[index] === "[]")
           )
         ) continue;
-        // A field assignment can read a sibling field on the same object.
-        const sourceSeen = source.targetPath.length ? seen : path;
+        // Track the projection so a field assignment can read a sibling field.
+        const sourceSeen = source.targetPath.length ? fieldPath : path;
         result.push(
           this.#origins(source.value, frame, sourceSeen, [
             ...source.sourcePath,
@@ -464,7 +495,7 @@ export class EffectChecks {
   #origins(
     initial: ts.Expression,
     frame: Frame,
-    seen = new Set<ts.Node>(),
+    seen: OriginTrace = new Set(),
     suffix: readonly string[] = [],
   ): Origin[] {
     const expression = unwrap(initial);
@@ -661,7 +692,7 @@ export class EffectChecks {
   #returnOrigins(
     body: Body,
     frame: Frame,
-    seen: Set<ts.Node>,
+    seen: OriginTrace,
     suffix: readonly string[],
   ): Origin[] {
     if (seen.has(body)) return [];
