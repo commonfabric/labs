@@ -249,14 +249,21 @@ pub(super) fn inventory(
                 t => t,
             };
             let Ty::Row(key, fields) = ty else { continue };
-            if !standalone.contains(key) || !known.insert(key.clone()) {
+            // References inside a borrowed row keep the supplying relation's
+            // identity even when the child receives only the outer row.
+            if known.contains(key) || !(standalone.contains(key) || borrowed.contains(&path)) {
                 continue;
             }
             if let Some(owner) = owners.provider(key)? {
+                known.insert(key.clone());
                 borrowed.insert(owner.path.clone());
                 nested.push(owner);
                 continue;
             }
+            if !standalone.contains(key) {
+                continue;
+            }
+            known.insert(key.clone());
             let parent = if row.key.is_some() || row.collection.is_some() {
                 &path
             } else {
@@ -483,6 +490,24 @@ impl Lower<'_, '_> {
         let mut terms = vec![];
         for item in items.iter() {
             let fs = item.fields().ok_or_else(fail)?;
+            if fs.len() == 2
+                && let Some(Ty::Literal(uri)) = fs.get("type").map(|f| &f.ty)
+                && uri == "https://commonfabric.org/cfc/atom/PolicyCertified"
+                && let Some(Ty::Literal(policy)) = fs.get("policy").map(|f| &f.ty)
+                && !policy.is_empty()
+            {
+                terms.push(IntegrityExpr::Atom {
+                    atom: PolicyAtom {
+                        kind: crate::POLICY_CERTIFIED,
+                        parameters: vec![AtomParameter::Text {
+                            value: policy.as_str().into(),
+                        }],
+                        guards: Map::new(),
+                        evidence: Map::new(),
+                    },
+                });
+                continue;
+            }
             if fs.len() != 2
                 || !matches!(fs.get("subject").map(|f| &f.ty), Some(Ty::CurrentPrincipal))
             {

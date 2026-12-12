@@ -108,3 +108,92 @@ export const Bubble=pattern((s:PatternState<{message:Message}>)=>({
 "#,
     )
 }
+
+pub fn mixed_list() -> CompileRequest {
+    bundle(
+        r#"
+import {handler, pattern, type PatternState, type Default, UI} from '@commonfabric/pattern-language';
+import {type Item, NoteRow, TaskRow} from './index';
+interface List { items: Default<Item[], []> }
+const mark = handler<{item:Item; seen:boolean},List>(({item,seen},s) => {
+    const target = s.items.find(row => row === item);
+    if (target === undefined) throw new Error("Item unavailable");
+    target.seen.set(seen);
+});
+export const MixedList = pattern((s:PatternState<List>) => ({
+    mark:mark(s),
+    unread:s.items.filter(row => !row.seen.get()).toSorted((a,b) => a.order-b.order).map(row => row.title),
+    [UI]:<ul>{s.items.filter(row => !row.seen.get()).toSorted((a,b) => a.order-b.order).map(item =>
+        <li>{item.body.kind === "note" ? <NoteRow item={item}/> : <TaskRow item={item}/>}</li>
+    )}</ul>
+}));
+"#,
+        r#"
+import {pattern, type PatternState, type RequiresIntegrity, type Writable, UI} from '@commonfabric/pattern-language';
+type Reviewed = readonly [{type:"https://commonfabric.org/cfc/atom/PolicyCertified";policy:"title-review"}];
+type Body = {kind:"note"; text:string} | {kind:"task"; points:number};
+export interface Item {
+    title: RequiresIntegrity<string,Reviewed>;
+    body: Body;
+    order: number;
+    seen: Writable<boolean>;
+}
+export const NoteRow = pattern((s:PatternState<{item:Item}>) => ({
+    [UI]:<p>{s.item.title} {s.item.body.kind === "note" ? s.item.body.text : ""}</p>
+}));
+export const TaskRow = pattern((s:PatternState<{item:Item}>) => ({
+    [UI]:<strong>{s.item.title} {s.item.body.kind === "task" ? s.item.body.points : 0}</strong>
+}));
+"#,
+    )
+}
+
+pub fn mixed_board() -> CompileRequest {
+    bundle(
+        r#"
+import {handler, pattern, type PatternState, type Default, UI} from '@commonfabric/pattern-language';
+import {type Card, type Provider, type Status, CardRow} from './index';
+interface Board {
+    providers: Default<Provider[], []>;
+    cards: Default<Card[], []>;
+}
+const create = handler<{provider:Provider; title:string; order:number},Board>(({provider,title,order},s) => {
+    const source = s.providers.find(row => row === provider);
+    if (source === undefined) throw new Error("Provider unavailable");
+    if (s.cards.some(row => row.provider === source)) return;
+    s.cards.push({provider:source,title,order});
+});
+const move = handler<{card:Card; status:Status; order:number},Board>(({card,status,order},s) => {
+    const target = s.cards.find(row => row === card);
+    if (target === undefined) throw new Error("Card unavailable");
+    target.provider.status.set(status);
+    target.order = order;
+});
+export const MixedBoard = pattern((s:PatternState<Board>) => {
+    const open = s.cards.filter(c => c.provider.status.get() === "open").toSorted((a,b) => a.order-b.order);
+    const doing = s.cards.filter(c => c.provider.status.get() === "doing").toSorted((a,b) => a.order-b.order);
+    const done = s.cards.filter(c => c.provider.status.get() === "done").toSorted((a,b) => a.order-b.order);
+    return {
+        create:create(s), move:move(s),
+        openCount:open.length, doingCount:doing.length, doneCount:done.length,
+        [UI]:<section>
+            <section><h2>Open {open.length}</h2>{open.map(card => <CardRow card={card}/>)}</section>
+            <section><h2>Doing {doing.length}</h2>{doing.map(card => <CardRow card={card}/>)}</section>
+            <section><h2>Done {done.length}</h2>{done.map(card => <CardRow card={card}/>)}</section>
+        </section>
+    };
+});
+"#,
+        r#"
+import {pattern, type PatternState, type Writable, UI} from '@commonfabric/pattern-language';
+export type Status = "open" | "doing" | "done";
+export interface Provider { status:Writable<Status> }
+export interface Card { title:string; provider:Provider; order:number }
+export const CardRow = pattern((s:PatternState<{card:Card}>) => ({
+    [UI]:<article>{s.card.title}
+        <span>{s.card.provider.status.get() === "done" ? "Completed" : "Active"}</span>
+    </article>
+}));
+"#,
+    )
+}

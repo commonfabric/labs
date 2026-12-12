@@ -359,16 +359,69 @@ fn parse<'a>(
     Ok((module, source))
 }
 
+/// Collects the reachable sources with the compiler's default limits and
+/// resolution order. The reader returns `None` for absent candidates.
+pub fn collect_modules(
+    entry: &str,
+    mut read: impl FnMut(&str) -> std::io::Result<Option<String>> + Send,
+) -> Result<BTreeMap<String, String>, Diagnostic> {
+    use crate::limits::{self, Limits};
+    crate::parser_stack(entry, || {
+        let limits = Limits::default();
+        let mut remaining = limits.max_total_bytes;
+        let mut budget = Budget(limits.work_budget);
+        let mut modules = BTreeMap::new();
+        let mut pending = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut load = |name: &str, pending: &mut Vec<(String, String)>| {
+            if seen.contains(name) {
+                return Ok(true);
+            }
+            let Some(source) =
+                read(name).map_err(|e| Diagnostic::error(name, "PLAN-3", e.to_string()))?
+            else {
+                return Ok(false);
+            };
+            if seen.len() >= limits.max_modules {
+                return Err(Diagnostic::error(name, "D16", "too many modules"));
+            }
+            limits::validate_module(name, &source, limits, &mut remaining)?;
+            seen.insert(name.to_owned());
+            pending.push((name.to_owned(), source));
+            Ok(true)
+        };
+        if !limits::valid_path(entry) || !load(entry, &mut pending)? {
+            return Err(Diagnostic::error(
+                entry,
+                "PLAN-3",
+                "invalid or missing entry",
+            ));
+        }
+        while let Some((file, text)) = pending.pop() {
+            budget.charge(&file, text.len())?;
+            let arena = Allocator::default();
+            let (module, _) = parse(&file, &text, &mut budget, &arena)?;
+            for (spec, start) in module.requests {
+                let path = resolve(&file, &text, &spec, start, |name| load(name, &mut pending))?;
+                budget.charge(&file, path.len())?;
+            }
+            modules.insert(file, text);
+        }
+        Ok(modules)
+    })?
+}
+
 fn resolve(
-    request: &CompileRequest,
     file: &str,
+    text: &str,
     spec: &str,
     start: u32,
+    mut exists: impl FnMut(&str) -> Result<bool, Diagnostic>,
 ) -> Result<String, Diagnostic> {
     let error = |message| {
         Diagnostic::at(
             file,
-            &request.modules[file],
+            text,
             start as usize,
             "PLAN-3",
             format!("{message} `{spec}`"),
@@ -395,7 +448,7 @@ fn resolve(
     let base = parts.join("/");
     for suffix in ["", ".ts", ".tsx", "/index.ts", "/index.tsx"] {
         let candidate = format!("{base}{suffix}");
-        if request.modules.contains_key(&candidate) {
+        if crate::limits::valid_path(&candidate) && exists(&candidate)? {
             return Ok(candidate);
         }
     }
@@ -588,7 +641,9 @@ pub(crate) fn analyze(
         sources.insert(file.as_str(), source);
         let mut paths = BTreeMap::new();
         for (spec, start) in &module.requests {
-            let path = resolve(request, file, spec, *start)?;
+            let path = resolve(file, text, spec, *start, |path| {
+                Ok(request.modules.contains_key(path))
+            })?;
             budget.charge(file, path.len())?;
             paths.insert(spec.clone(), path);
         }

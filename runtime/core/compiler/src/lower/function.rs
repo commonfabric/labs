@@ -769,12 +769,15 @@ impl<'a> Lower<'a, '_> {
                 self.library_call(f, c)
             }
             Expression::CallExpression(c) => {
-                if let Ty::Method(_, n) = self.graph.operation(&f.file, c)?
+                if let Ty::Method(receiver, n) = self.graph.operation(&f.file, c)?
+                    && matches!(receiver.as_ref(), Ty::Writable(_))
                     && n == "get"
                     && let Some(m) = c.callee.as_member_expression()
-                    && let Some(Binding::Field(name)) = self.binding(f, m.object())
                 {
-                    return self.read(f, &name, s);
+                    if let Some(Binding::Field(name)) = self.binding(f, m.object()) {
+                        return self.read(f, &name, s);
+                    }
+                    return self.expr(f, m.object());
                 }
                 if let Ty::Method(receiver, method) = self.graph.operation(&f.file, c)?
                     && matches!(&**receiver, Ty::String | Ty::Literal(_))
@@ -1406,6 +1409,57 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Resolves the owner once so assignments and writable setters check
+    /// the same column policy and record the same destination influences.
+    fn write_column(
+        &mut self,
+        f: &mut Frame,
+        owner: &'a Expression<'a>,
+        name: &str,
+        span: Span,
+        operator: &str,
+        rhs: &'a Expression<'a>,
+    ) -> Result<()> {
+        if f.pure {
+            return Err(self
+                .graph
+                .error(&f.file, span, "PLAN-37", "write outside handler"));
+        }
+        let row = self.expr(f, owner)?;
+        let row = self.present(f, row)?;
+        let (relation, row) = self.resolve_row(f, row)?;
+        let field = FieldId(
+            *self.lock.fields[&relation.0]
+                .active
+                .get(name)
+                .ok_or_else(|| f.fail("unknown row field"))?,
+        );
+        let def = self.plan.relations[&relation].fields[&field].clone();
+        let value = if operator == "=" {
+            let ty = self.read_type(&def.ty);
+            self.expected(f, rhs, ty)?
+        } else {
+            let old = self.member(f, row.clone(), name, span)?;
+            let rhs = self.expr(f, rhs)?;
+            self.binary(f, old, operator.trim_end_matches('='), rhs)?
+        };
+        self.sink(
+            f,
+            span,
+            name,
+            value.trace,
+            &self.plan.relations[&relation].policies.clone(),
+            Some(&def),
+        )
+        .destination = row.trace;
+        f.effect(Operation::RowSet {
+            row: row.id,
+            field,
+            value: value.id,
+        });
+        Ok(())
+    }
+
     fn action(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<()> {
         match e.get_inner_expression() {
             Expression::AssignmentExpression(a) => {
@@ -1437,39 +1491,14 @@ impl<'a> Lower<'a, '_> {
                     .static_property_info()
                     .ok_or_else(|| f.fail("dynamic assignment"))?;
                 if !matches!(self.binding(f, m.object()), Some(Binding::State)) {
-                    let row = self.expr(f, m.object())?;
-                    let row = self.present(f, row)?;
-                    let (relation, row) = self.resolve_row(f, row)?;
-                    let field = FieldId(
-                        *self.lock.fields[&relation.0]
-                            .active
-                            .get(name)
-                            .ok_or_else(|| f.fail("unknown row field"))?,
-                    );
-                    let def = self.plan.relations[&relation].fields[&field].clone();
-                    let value = if a.operator.as_str() == "=" {
-                        let ty = self.read_type(&def.ty);
-                        self.expected(f, &a.right, ty)?
-                    } else {
-                        let old = self.member(f, row.clone(), name, a.span)?;
-                        let rhs = self.expr(f, &a.right)?;
-                        self.binary(f, old, a.operator.as_str().trim_end_matches('='), rhs)?
-                    };
-                    self.sink(
+                    return self.write_column(
                         f,
-                        a.span,
+                        m.object(),
                         name,
-                        value.trace,
-                        &self.plan.relations[&relation].policies.clone(),
-                        Some(&def),
-                    )
-                    .destination = row.trace;
-                    f.effect(Operation::RowSet {
-                        row: row.id,
-                        field,
-                        value: value.id,
-                    });
-                    return Ok(());
+                        a.span,
+                        a.operator.as_str(),
+                        &a.right,
+                    );
                 }
                 let v = if a.operator.as_str() == "=" {
                     self.expr(f, &a.right)?
@@ -1516,6 +1545,23 @@ impl<'a> Lower<'a, '_> {
                     return Err(f.fail("use a bound write operation"));
                 };
                 let Some(Binding::Field(name)) = self.binding(f, m.object()) else {
+                    if let Ty::Method(receiver, method) = self.graph.operation(&f.file, c)?
+                        && matches!(receiver.as_ref(), Ty::Writable(_))
+                        && method == "set"
+                        && let Expression::StaticMemberExpression(column) =
+                            m.object().get_inner_expression()
+                        && let [arg] = c.arguments.as_slice()
+                        && let Some(rhs) = arg.as_expression()
+                    {
+                        return self.write_column(
+                            f,
+                            &column.object,
+                            column.property.name.as_str(),
+                            c.span,
+                            "=",
+                            rhs,
+                        );
+                    }
                     return Err(f.fail("write a state field"));
                 };
                 if let Ty::Method(_, method) = self.graph.operation(&f.file, c)?
