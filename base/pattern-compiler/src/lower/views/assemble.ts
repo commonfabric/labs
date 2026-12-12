@@ -26,7 +26,8 @@ import {
   type QueryProjection,
 } from "../expressions/query.ts";
 import { nameOf, singleResult } from "../expressions/syntax.ts";
-import { handlerEventSource, resolveBoundHandler } from "../handlers/mod.ts";
+import { handlerEventSource } from "../declarations/source.ts";
+import { resolveBoundHandler } from "../handlers/mod.ts";
 import {
   lowerView,
   type ViewGuard,
@@ -255,7 +256,7 @@ export function assembleViews(
       const eventSource = handlerEventSource(checker, bound.call);
       const authored = eventSource?.type;
       const typeId = row.fields.size && eventSource
-        ? declarations.internType(eventSource.type, eventSource.node)
+        ? declarations.eventType(bound.call, eventSource)
         : undefined;
       const arguments_ = new Map<number, EventArgument>();
       if (invocation && row.fields.size) {

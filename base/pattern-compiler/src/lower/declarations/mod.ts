@@ -77,6 +77,8 @@ import {
   bindingDeclaration,
   bindingName,
   brand,
+  handlerEventSource,
+  moduleIdentity,
   outputPolicyNode,
   properties,
   type Property,
@@ -226,6 +228,12 @@ export interface LoweredDeclarations {
   recordField(type: TypeId, name: string): number | undefined;
   /** Gives an event record a row layout distinct from stored and projected rows. */
   eventRow(record: TypeId): TypeId;
+
+  /** Interns the event with the requirements at its declared paths. */
+  eventType(call: ts.CallExpression, event: SourceType): TypeId;
+
+  /** Whole-event requirements indexed by handler. */
+  readonly callerRequirements: ReadonlyMap<VerbId, PolicyId>;
 }
 
 /** Lowers the authored pattern declarations against one lineage's lock. */
@@ -349,6 +357,8 @@ export function lowerDeclarations(
   const patternOrder = () =>
     [...patterns.values()].sort((a, b) => utf8Compare(a.path, b.path));
 
+  const eventPaths = new Map<ts.CallExpression, string>();
+  const callerRequirements = new Map<VerbId, PolicyId>();
   const eventRows = new Map<TypeId, TypeId>();
   const embeddings = new Set<string>();
   const findRequests = (node: ts.Node): void => {
@@ -482,6 +492,10 @@ export function lowerDeclarations(
     },
     internTypeDef: tables.addType,
     recordField: (type, name) => tables.recordFields.get(type)?.get(name),
+    callerRequirements,
+    eventType(call, event) {
+      return lowerType(event, eventPaths.get(call)!);
+    },
     eventRow(record) {
       const prior = eventRows.get(record);
       if (prior !== undefined) return prior;
@@ -538,6 +552,7 @@ export function lowerDeclarations(
         if (symbol) {
           const key = modulePath(file) + "#" + name;
           handlers.set(key, symbol);
+          eventPaths.set(node, key + "/event");
           nodeByPath.set(key, node);
         }
       });
@@ -567,6 +582,14 @@ export function lowerDeclarations(
     }
     for (const row of sortedRows()) {
       discoverRowFields(row);
+    }
+    for (const [call, path] of eventPaths) {
+      const event = handlerEventSource(checker, call);
+      if (
+        !event ||
+        event.type.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)
+      ) continue;
+      at(event.node, () => discoverEvent(event, path), "LANG-27");
     }
     for (const output of outputShapes) {
       at(output.node, () => checkOutputArrays(output, output.path));
@@ -900,21 +923,8 @@ export function lowerDeclarations(
     return pathOfBinding(declaration);
   }
 
-  /** Gives module paths a common relative root, independent of checkout path. */
   function modulePath(file: ts.SourceFile): string {
-    const root = primaryFile.fileName.replaceAll("\\", "/").split("/").slice(
-      0,
-      -1,
-    );
-    for (const module of modules) {
-      const parent = module.fileName.replaceAll("\\", "/").split("/").slice(
-        0,
-        -1,
-      );
-      while (root.some((part, index) => parent[index] !== part)) root.pop();
-    }
-    return file.fileName.replaceAll("\\", "/").split("/").slice(root.length)
-      .join("/");
+    return moduleIdentity(primaryFile, file);
   }
 
   function scopeOf(source: SourceType): Scope {
@@ -1183,6 +1193,36 @@ export function lowerDeclarations(
         `Nested field \`${path}\` crosses an array boundary that the plan cannot represent.`,
         source.node,
       );
+    }
+  }
+
+  /** Keeps integrity requirements on event records and refuses unsupported roles. */
+  function discoverEvent(
+    source: SourceType,
+    path: string,
+    active = new Set<ts.Type>(),
+  ): void {
+    const type = checker.getNonNullableType(source.type);
+    if (active.has(type)) return;
+    if (
+      policySources(source.type, authoring).some(({ role }) =>
+        role !== "requirement"
+      )
+    ) {
+      throw new PolicyError(
+        "Only integrity requirements are portable on a handler event.",
+        source.node,
+      );
+    }
+    collectPolicy(source, path);
+    if (terminal(type) || rowPath(type, path)) return;
+    const seen = new Set(active).add(type);
+    if (type.isUnion() || arrayElement(type, checker)) {
+      checkOutputArrays(source, path, true);
+      return;
+    }
+    for (const field of properties({ ...source, type }, authoring)) {
+      discoverEvent(field, childPath(path, field.name), seen);
     }
   }
 
@@ -1685,6 +1725,8 @@ export function lowerDeclarations(
       const call = nodeByPath.get(key) as ts.CallExpression;
       handlerIds.set(call, id);
       handlerCalls.set(id, call);
+      const requirement = policyAt(eventPaths.get(call)!, "requirement");
+      if (requirement !== undefined) callerRequirements.set(id, requirement);
     }
     /** Resolves a handler factory or a verb bound to that factory. */
     const resolveHandler = (query: ts.TypeQueryNode): VerbId | undefined => {

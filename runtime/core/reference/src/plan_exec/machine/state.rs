@@ -132,9 +132,90 @@ impl Machine<'_, '_, '_> {
             .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
         self.use_read_label(&value.label)?;
         self.check_field_integrity(&definition.ty, &value.label)?;
+        self.remember_representation(&value)?;
         let observed = self.operation_label()?;
         value.label = self.overwrite_label(&observed, &value.label)?;
         Ok(value)
+    }
+
+    /// Checks the event before any user code can ignore or project away a requirement.
+    pub(super) fn check_event(&mut self, handler: &HandlerDef, event: Option<&Datum>) -> Step<()> {
+        let requirement = handler
+            .exported_verb
+            .map(|id| {
+                self.plan
+                    .interface
+                    .verbs
+                    .get(&id)
+                    .ok_or(RunFault::InvalidPlan)
+            })
+            .transpose()?
+            .and_then(|verb| verb.caller_requirements);
+        if let Some(id) = requirement {
+            self.check_integrity(Some(id), &event.ok_or(RunFault::InvalidValue)?.label)?;
+        }
+        let Some(TypeDef::Row { fields }) =
+            self.plan.types.get(handler.argument_row_type.0 as usize)
+        else {
+            return Ok(());
+        };
+        let Some(Value::Record(values)) = event.map(|v| &*v.value) else {
+            return Err(RunFault::InvalidValue.into());
+        };
+        for (id, field) in fields {
+            self.check_event_field(field, values.get(&id.0))?;
+        }
+        Ok(())
+    }
+
+    fn check_event_field(&mut self, field: &FieldType, value: Option<&Datum>) -> Step<()> {
+        let Some(value) = value else {
+            return if field.optional {
+                Ok(())
+            } else {
+                Err(RunFault::InvalidValue.into())
+            };
+        };
+        if field.optional && matches!(*value.value, Value::Undefined) {
+            return Ok(());
+        }
+        self.check_field_integrity(field, &value.label)?;
+        if field.requires_integrity.is_some() {
+            self.remember_representation(value)?;
+        }
+        if let Some(TypeDef::Record { fields }) = self.plan.types.get(field.ty.0 as usize) {
+            let inner = match &*value.value {
+                Value::Some(child) => &*child.value,
+                value => value,
+            };
+            let Value::Record(values) = inner else {
+                return Err(RunFault::InvalidValue.into());
+            };
+            self.charge(1)?;
+            for (id, field) in fields {
+                self.check_event_field(field, values.get(id))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Retains evidence only for the exact reference witnessed in this run.
+    fn remember_representation(&mut self, value: &Datum) -> Step<()> {
+        let inner = match &*value.value {
+            Value::Some(child) => &*child.value,
+            value => value,
+        };
+        if let Value::Reference(Reference::Row(key)) = inner {
+            for atom in self.labels.resolve(&value.label)?.integrity() {
+                if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
+                    let prior = self.represented_rows.insert(key.clone(), subject.clone());
+                    if prior.is_some_and(|other| other != *subject) {
+                        return Err(RunFault::ReadRefused.into());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Applies the field's integrity requirement to its stored evidence.
@@ -241,37 +322,86 @@ impl Machine<'_, '_, '_> {
         }
     }
 
-    /// Attests the exact value approved for storage, independently of writer authority.
+    /// Resolves declared current-principal claims for this exact write.
     fn attest(
         &mut self,
-        relation: RelationId,
+        key: &RowKey,
         field: FieldId,
+        value: &Value,
         label: TimedLabel,
+        creating: bool,
     ) -> Step<TimedLabel> {
-        let Some(policy) = self.plan.relations[&relation].fields[&field]
-            .floor
-            .map(|id| &self.plan.policies[&id])
-        else {
+        let column = &self.plan.relations[&key.relation].fields[&field];
+        let Some(policy) = column.floor.map(|id| &self.plan.policies[&id]) else {
             return Ok(label);
         };
         let mut evidence = Vec::new();
-        for atom in policy
+        // SPEC-PENDING https://github.com/commonfabric/specs/pull/50
+        for (atom, kind) in policy
             .authorship
             .iter()
-            .chain(&policy.represented_principal)
+            .map(|a| (a, atom_kind::AUTHORED_BY))
+            .chain(
+                policy
+                    .represented_principal
+                    .iter()
+                    .map(|a| (a, atom_kind::REPRESENTS_PRINCIPAL)),
+            )
         {
+            if atom.kind != kind
+                || !matches!(
+                    atom.parameters.as_slice(),
+                    [AtomParameter::Context {
+                        value: ContextValue::Principal
+                    }]
+                )
+            {
+                return Err(RunFault::InvalidPlan.into());
+            }
             let subject = self.subject(atom)?;
-            if self.principal()? != Text::from(subject.as_str()) {
+            let handler = self
+                .handler
+                .and_then(|id| self.plan.handlers.get(&id))
+                .ok_or(RunFault::PolicyUnavailable)?;
+            let declared = if creating {
+                handler.effects.creates.contains(&key.relation)
+            } else {
+                handler.effects.writes.contains(&FieldUse {
+                    relation: key.relation,
+                    field,
+                }) || handler
+                    .effects
+                    .writes_through_parameters
+                    .values()
+                    .any(|fields| fields.contains(&field))
+            };
+            if !declared || !self.writer_allowed(&Destination::Field(key.relation, field)) {
                 return Err(RunFault::PolicyUnavailable.into());
             }
-            evidence.push(match atom.kind {
-                atom_kind::AUTHORED_BY => IntegrityAtom::AuthoredBy {
+            let claim = if kind == atom_kind::AUTHORED_BY {
+                IntegrityAtom::AuthoredBy {
                     sender: subject,
                     message_id: None,
-                },
-                atom_kind::REPRESENTS_PRINCIPAL => IntegrityAtom::RepresentsPrincipal { subject },
-                _ => return Err(RunFault::InvalidPlan.into()),
-            });
+                }
+            } else {
+                // SPEC-PENDING https://github.com/commonfabric/specs/pull/75
+                match value {
+                    Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
+                    Value::Reference(Reference::Row(row))
+                        if self.represented_rows.get(row) == Some(&subject) => {}
+                    _ => return Err(RunFault::PolicyUnavailable.into()),
+                }
+                IntegrityAtom::RepresentsPrincipal { subject }
+            };
+            if !creating
+                && column
+                    .write_ceiling
+                    .and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
+                    .is_none()
+            {
+                return Err(RunFault::PolicyUnavailable.into());
+            }
+            evidence.push(claim);
         }
         if evidence.is_empty() {
             return Ok(label);
@@ -388,9 +518,8 @@ impl Machine<'_, '_, '_> {
         | Change::MoveAfter(key, ..) = &change
         {
             let relation = &self.plan.relations[&key.relation];
-            if let RowKind::Statement { .. } = relation.kind
-                && let Some(owner) = relation.owner_column
-            {
+            if let RowKind::Statement { .. } = relation.kind {
+                let owner = relation.owner_column.ok_or(RunFault::InvalidPlan)?;
                 let row = match &change {
                     Change::Create(_, row) => row,
                     _ => self.row(key).ok_or(RunFault::MissingRow)?,
@@ -486,7 +615,7 @@ impl Machine<'_, '_, '_> {
             self.charge(1)?;
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
-                let label = self.attest(key.relation, *field, label)?;
+                let label = self.attest(key, *field, &value.value, label, false)?;
                 let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
@@ -511,7 +640,8 @@ impl Machine<'_, '_, '_> {
                 row.existence = self.joined(admission.as_ref(), &row.existence)?;
                 for (field, value) in &mut row.fields {
                     *value = self.with_branch(value.clone())?;
-                    value.label = self.attest(key.relation, *field, value.label.clone())?;
+                    value.label =
+                        self.attest(key, *field, &value.value, value.label.clone(), true)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -610,7 +740,7 @@ impl Machine<'_, '_, '_> {
             return Err(RunFault::InvalidValue.into());
         }
         let attempted = self.operation_label()?;
-        value.label = self.attest(key.relation, field, attempted)?;
+        value.label = self.attest(key, field, &value.value, attempted, false)?;
         row.fields.insert(field, value.clone());
         self.stage(
             frame,
@@ -647,11 +777,22 @@ impl Machine<'_, '_, '_> {
         {
             return Err(RunFault::InvalidPlan.into());
         }
+        let key = RowKey {
+            relation,
+            id: self.created_id(site)?,
+        };
         let mut values = std::collections::BTreeMap::new();
         let existence = self.operation_label()?;
         for (field, definition) in &definition.fields {
             self.charge(1)?;
             let mut value = match (fields.get(&field.0), definition.default) {
+                _ if matches!(
+                    self.plan.relations[&relation].kind,
+                    RowKind::Statement { .. }
+                ) && self.plan.relations[&relation].owner_column == Some(*field) =>
+                {
+                    Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
+                }
                 (Some(value), _) => value.clone(),
                 (None, Some(constant)) => self.constant(constant)?,
                 // An omitted optional field has no writer until its first assignment.
@@ -663,13 +804,9 @@ impl Machine<'_, '_, '_> {
             }
             Self::storable(&value)?;
             let attempted = self.labels.join_ids(&existence, &value.label)?;
-            value.label = self.attest(relation, *field, attempted)?;
+            value.label = self.attest(&key, *field, &value.value, attempted, true)?;
             values.insert(*field, value);
         }
-        let key = RowKey {
-            relation,
-            id: self.created_id(site)?,
-        };
         if self.row(&key).is_some() {
             return Err(RunFault::InvalidValue.into());
         }

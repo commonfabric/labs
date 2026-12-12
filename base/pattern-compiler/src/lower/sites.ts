@@ -4,7 +4,7 @@ import ts from "typescript";
 
 import { sha256 } from "@commonfabric/content-hash";
 
-import { bindingName } from "./declarations/source.ts";
+import { bindingName, moduleIdentity } from "./declarations/source.ts";
 import { deriveSiteId, type PlanLock } from "../plan/lock.ts";
 import type { SiteId } from "../plan/schema.ts";
 import { refuse } from "./expressions/context.ts";
@@ -13,11 +13,11 @@ export class CompileSites {
   readonly #nodes = new Map<string, ts.Node>();
   readonly #ids = new Map<string, SiteId>();
   readonly #lock: PlanLock;
-  readonly #root: string;
+  readonly #entry: ts.SourceFile;
 
-  constructor(lock: PlanLock, root: string) {
+  constructor(lock: PlanLock, entry: ts.SourceFile) {
     this.#lock = lock;
-    this.#root = root;
+    this.#entry = entry;
   }
 
   /** Returns the authored sites for the lock reconciliation pass. */
@@ -41,9 +41,7 @@ export class CompileSites {
       if (name && name !== names.at(-1)) names.push(name);
       owner = owner.parent;
     }
-    const file = source.fileName.startsWith(this.#root)
-      ? source.fileName.slice(this.#root.length)
-      : source.fileName;
+    const file = moduleIdentity(this.#entry, source);
     const tokens: string[] = [];
     const read = (part: ts.Node) => {
       const children = part.getChildren(source);

@@ -647,8 +647,33 @@ impl Machine<'_, '_, '_> {
                 return Ok(None);
             }
             Embedding { sink, text } => {
-                let input = self.arg(frame, *text)?;
-                let response = self.read(Read::Embedding(sink.clone(), input))?;
+                let mut input = self.arg(frame, *text)?;
+                let binding = self
+                    .environment
+                    .world
+                    .embeddings
+                    .get(sink)
+                    .filter(|binding| binding.dimension > 0)
+                    .ok_or(RunFault::PolicyUnavailable)?;
+                input.label = self.operation_label()?;
+                let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
+                    let mut response = self.read(Read::Embedding {
+                        sink: sink.clone(),
+                        model: binding.model,
+                        dimension: binding.dimension,
+                        text: input,
+                    })?;
+                    self.use_read_label(&binding.response)?;
+                    response.label = self.operation_label()?;
+                    response
+                } else {
+                    // SEARCH-32 exposes a labeled error without contacting the sink.
+                    self.branch_on()?;
+                    Datum::new(
+                        Value::Text(Text::from("Embedding request exceeds sink ceiling")),
+                        input.label,
+                    )
+                };
                 let label = response.label.clone();
                 let mut fields = BTreeMap::new();
                 let pending = match &*response.value {
@@ -657,10 +682,7 @@ impl Machine<'_, '_, '_> {
                         fields.insert(0, response);
                         false
                     }
-                    Value::Vector {
-                        origin: VectorOrigin::Model { .. },
-                        ..
-                    } => {
+                    Value::Vector { origin, components } if binding.accepts(origin, components) => {
                         fields.insert(2, response);
                         false
                     }

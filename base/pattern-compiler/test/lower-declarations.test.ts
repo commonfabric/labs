@@ -693,7 +693,7 @@ describe("lowerDeclarations", () => {
       result.symbols.relationByName.get("items")!,
     )!;
     const note = result.symbols.fieldByPath.get(
-      "fixture.tsx#Shelf.items.note",
+      "entry#Shelf.items.note",
     )!;
     const scoped = result.relations.get(note.relation)!;
     expect(scoped.scope).toEqual({ variant: "PerUser" });
@@ -712,7 +712,7 @@ describe("lowerDeclarations", () => {
   it("keeps externally assigned site IDs when declarations are verified", () => {
     const source = renamedFixture("title");
     const first = lower(source);
-    const path = "fixture.tsx#Shelf/application:RowCard";
+    const path = "entry#Shelf/application:RowCard";
     const { lock } = reconcilePlanLock(first.lock, {
       relations: Object.entries(first.lock.relations.active).map((
         [name, id],
@@ -846,7 +846,7 @@ describe("lowerDeclarations", () => {
     `);
     expect(result.diagnostics).toEqual([]);
     const id = (name: string) =>
-      result.lock.exports.active[`output:fixture.tsx#App.${name}`];
+      result.lock.exports.active[`output:entry#App.${name}`];
     const policies = Object.fromEntries(
       [...result.labels].flatMap(([target, label]) =>
         target.variant === "Output" && label.variant === "Declared"
@@ -969,8 +969,8 @@ describe("lowerDeclarations", () => {
       export const App = pattern<{}, Output>(() => ({ fromHandler: "", fromVerb: "" }));
     `);
     expect(result.diagnostics).toEqual([]);
-    const id = result.lock.handlers.active["fixture.tsx#write"];
-    expect(id).not.toBe(result.lock.handlers.active["fixture.tsx#another"]);
+    const id = result.lock.handlers.active["entry#write"];
+    expect(id).not.toBe(result.lock.handlers.active["entry#another"]);
     expect(result.policies.size).toBe(2);
     for (const policy of result.policies.values()) {
       expect(policy.authorizedWriters?.clauses).toEqual(
@@ -1066,7 +1066,9 @@ describe("lowerDeclarations", () => {
           atom: { parameters: [{ variant: "Principal", value }] },
         })),
       });
-    const [floor] = result.policies.values();
+    const floor = result.policies.get(
+      result.lock.policies.active["entry#App/output.text:floor"],
+    )!;
     const subjects = [...floor.confidentiality.clauses].flatMap(
       ({ alternatives }) =>
         [...alternatives].flatMap((atom) => atom.parameters),

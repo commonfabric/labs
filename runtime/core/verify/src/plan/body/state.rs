@@ -95,7 +95,10 @@ impl InstructionCheck<'_, '_, '_> {
                     TypeDef::String,
                     TypeDef::Bool,
                     TypeDef::Vector {
-                        source: VectorSource::Embedding { sink: sink.clone() },
+                        source: VectorSource::Embedding {
+                            sink: sink.clone(),
+                            repeatable: true,
+                        },
                     },
                 ]
                 .iter()
@@ -126,6 +129,25 @@ impl InstructionCheck<'_, '_, '_> {
                 if let Operation::RowResolve { row, .. } = operation {
                     self.operand(*row, &reference)?;
                     self.result(&reference)?;
+                    // A membership check establishes a local origin for an unbound
+                    // handle. Every input contract on the same value still applies.
+                    let sources = self.value(*row)?.provenance.origins;
+                    let mut resolved = sources & LOCAL;
+                    for parameter in origins(sources) {
+                        // Loop joins conservatively include unrelated reference kinds.
+                        if s.ty(parameter_type(
+                            &self.body.function.body.parameters,
+                            parameter,
+                        )?)? == &reference
+                        {
+                            resolved |= 1 << parameter.0;
+                        }
+                    }
+                    return Ok(if sources & UNBOUND != 0 || resolved == 0 {
+                        resolved | LOCAL
+                    } else {
+                        resolved
+                    });
                 } else {
                     self.handler_only()?;
                     require(

@@ -18,6 +18,7 @@ import type {
 } from "../../plan/schema.ts";
 import { parameterPath } from "../bindings.ts";
 import type { LoweredDeclarations } from "../declarations/mod.ts";
+import { handlerEventSource } from "../declarations/source.ts";
 import { childPath } from "../declarations/types.ts";
 import type { HandlerParameter } from "../expressions/body.ts";
 import {
@@ -108,6 +109,12 @@ export function lowerHandlers(
     const layouts = new Map<TypeId, HandlerEntry["fields"]>();
     for (const [id, call] of declarations.symbols.handlerCalls) {
       const entry = handlerEntry(context, call);
+      if (declarations.callerRequirements.has(id) && !exports.has(id)) {
+        refuse(
+          call,
+          "A whole-event integrity requirement needs an exported verb.",
+        );
+      }
       entries.set(id, entry);
       layouts.set(entry.type, entry.fields);
     }
@@ -162,20 +169,6 @@ export function lowerHandlers(
   }
 }
 
-/** Resolves the factory's event contract even when the body ignores its event. */
-export function handlerEventSource(
-  checker: ts.TypeChecker,
-  call: ts.CallExpression,
-) {
-  const annotated = call.typeArguments?.[0];
-  if (annotated) {
-    return { node: annotated, type: checker.getTypeFromTypeNode(annotated) };
-  }
-  const body = call.arguments[0] && bodyOf(checker, call.arguments[0]);
-  const event = body?.parameters[0];
-  return event && { node: event, type: checker.getTypeAtLocation(event) };
-}
-
 interface HandlerEntry {
   readonly body: Body;
   readonly type: TypeId;
@@ -208,7 +201,7 @@ function handlerEntry(
       fields,
     };
   }
-  const record = declarations.internType(eventType, event.node);
+  const record = declarations.eventType(call, event);
   const def = expressions.typeDef(record);
   if (def.variant !== "Record") {
     refuse(event.node, "A handler event needs a record of named event fields.");

@@ -362,6 +362,40 @@ impl QueryCheck<'_, '_> {
         )
     }
 
+    fn consumer_argument(
+        &self,
+        function: FunctionId,
+        parameter: TypeId,
+        argument: &QueryArgument,
+    ) -> Check {
+        let ty = match argument {
+            QueryArgument::GuardedParameter {
+                id,
+                path,
+                available,
+            } => {
+                require(
+                    self.query.guards.iter().any(|guard| {
+                        guard.consumer == function && guard.parameter == *id && guard.path == *path
+                    }),
+                    InvalidAvailability,
+                )?;
+                let ty = self.parameter_path(*id, path)?;
+                if *available {
+                    require(
+                        matches!(self.schema.ty(parameter)?, TypeDef::Available { value } if *value == ty),
+                        InvalidAvailability,
+                    )?;
+                    parameter
+                } else {
+                    ty
+                }
+            }
+            _ => self.argument(argument, None)?,
+        };
+        require(parameter == ty, FunctionSignature)
+    }
+
     pub fn argument(&self, argument: &QueryArgument, row: Option<TypeId>) -> Check<TypeId> {
         match argument {
             QueryArgument::Parameter { id } => self.parameter_path(*id, &[]),
@@ -874,8 +908,9 @@ impl QueryCheck<'_, '_> {
                     )?;
                     params.push(ty);
                 }
-                for arg in arguments {
-                    params.push(self.argument(arg, None)?);
+                for (&parameter, argument) in actual[sources.len()..].iter().zip(arguments) {
+                    self.consumer_argument(*function, parameter, argument)?;
+                    params.push(parameter);
                 }
                 params.push(edge(from)?);
                 self.function(*function, &params)?;
@@ -900,34 +935,7 @@ impl QueryCheck<'_, '_> {
                     FunctionSignature,
                 )?;
                 for (&parameter, argument) in params[sources.len()..].iter().zip(arguments) {
-                    let ty = match argument {
-                        QueryArgument::GuardedParameter {
-                            id,
-                            path,
-                            available,
-                        } => {
-                            require(
-                                self.query.guards.iter().any(|guard| {
-                                    guard.consumer == *function
-                                        && guard.parameter == *id
-                                        && guard.path == *path
-                                }),
-                                InvalidAvailability,
-                            )?;
-                            let ty = self.parameter_path(*id, path)?;
-                            if *available {
-                                require(
-                                    matches!(s.ty(parameter)?, TypeDef::Available { value } if *value == ty),
-                                    InvalidAvailability,
-                                )?;
-                                parameter
-                            } else {
-                                ty
-                            }
-                        }
-                        _ => self.argument(argument, None)?,
-                    };
-                    require(parameter == ty, FunctionSignature)?;
+                    self.consumer_argument(*function, parameter, argument)?;
                 }
                 for (&parameter, source) in params.iter().zip(sources) {
                     require(

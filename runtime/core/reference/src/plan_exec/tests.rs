@@ -456,7 +456,26 @@ impl SnapshotReader for TestReader {
             label: label.clone(),
         })?;
         let value = match request {
-            Read::Embedding(_, _)
+            Read::Embedding {
+                sink,
+                model,
+                dimension,
+                text,
+            } if sink == "embedder" => {
+                assert!(matches!(*text.value, Value::Text(_)));
+                assert_eq!(
+                    (model, dimension),
+                    (
+                        world.embeddings[&sink].model,
+                        world.embeddings[&sink].dimension
+                    )
+                );
+                Value::Vector {
+                    origin: VectorOrigin::Model { digest: [1; 32] },
+                    components: vec![Component::new(1.0).unwrap(); 2],
+                }
+            }
+            Read::Embedding { .. }
             | Read::QueryRef(_, _, Cardinality::OptionalRow)
             | Read::Output(_, Cardinality::OptionalRow)
             | Read::CollectionPoint(_, _) => Value::Undefined,
@@ -2205,4 +2224,108 @@ fn moving_then_removing_the_anchor_keeps_the_staged_and_committed_order_identica
     let failed = fixture.run(&plan, main, args, 2048);
     assert_eq!(failed.result.unwrap_err().fault, RunFault::MissingRow);
     assert!(failed.changes.is_empty());
+}
+
+#[test]
+fn embeddings_check_the_bound_model_dimension_and_request_label() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[TEXT]);
+    let response = body.add(
+        Operation::Embedding {
+            sink: "embedder".into(),
+            text: v(0),
+        },
+        Some(ROW),
+    );
+    let main = handler(&mut plan, body.finish(ret(response.0)), &[]);
+    let input = fixture.public(Value::Text(text("query")));
+    let run = fixture.run(&plan, main, vec![input.clone()], 256);
+    assert_eq!(run.result.unwrap_err().fault, RunFault::PolicyUnavailable);
+    for (model, dimension) in [([2; 32], 2), ([1; 32], 1), ([1; 32], 2)] {
+        fixture.world.embeddings.insert(
+            "embedder".into(),
+            EmbeddingBinding {
+                model,
+                dimension,
+                ceiling: fixture.public.clone(),
+                response: fixture.secret.clone(),
+            },
+        );
+        let run = fixture.run(&plan, main, vec![input.clone()], 256);
+        if model == [1; 32] && dimension == 2 {
+            let result = run.result.unwrap();
+            let Value::Record(fields) = &*result.value else {
+                panic!()
+            };
+            assert_eq!(fields[&2].label, fixture.secret);
+        } else {
+            assert_eq!(run.result.unwrap_err().fault, RunFault::InvalidValue);
+        }
+    }
+    let hidden = fixture.hidden(Value::Text(text("private")));
+    let run = fixture.run(&plan, main, vec![hidden], 256);
+    let result = run.result.unwrap();
+    assert_eq!(result.label, fixture.secret);
+    let Value::Record(fields) = &*result.value else {
+        panic!()
+    };
+    assert_eq!(
+        *fields[&0].value,
+        Value::Text(text("Embedding request exceeds sink ceiling"))
+    );
+    assert_eq!(*fields[&1].value, Value::Bool(false));
+    assert!(!fields.contains_key(&2));
+}
+
+#[test]
+fn a_statement_overrides_a_supplied_issuer_and_keeps_it_immutable() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.kind = RowKind::Statement {
+        subject: FieldId(1),
+    };
+    relation.owner_column = Some(FIELD);
+    let mut body = Body::new(&[ROW]);
+    let reference = body.add(
+        Operation::RowCreate {
+            relation: RELATION,
+            site: SiteId([2; 32]),
+            record: v(0),
+        },
+        Some(OTHER),
+    );
+    let create = handler(&mut plan, body.finish(ret(reference.0)), &[]);
+    let mut body = Body::new(&[OTHER, TEXT]);
+    body.add(
+        Operation::RowSet {
+            row: v(0),
+            field: FIELD,
+            value: v(1),
+        },
+        None,
+    );
+    let edit = handler(&mut plan, body.finish(Exit::Return { value: None }), &[]);
+    let supplied = fixture.public(Value::Principal(text("bob")));
+    let record = fixture.public(Value::Record(BTreeMap::from([(FIELD.0, supplied.clone())])));
+    let run = fixture.run(&plan, create, vec![record.clone()], 256);
+    assert_eq!(run.result.unwrap_err().fault, RunFault::PolicyUnavailable);
+    let actor = fixture.public(Value::Principal(text("alice")));
+    fixture
+        .world
+        .context
+        .insert(ContextValue::Principal, actor.clone());
+    let run = fixture.run(&plan, create, vec![record], 256);
+    let Change::Create(_, row) = &run.changes[0].change else {
+        panic!()
+    };
+    assert_eq!(row.fields[&FIELD], actor);
+    run.apply_rows(&mut fixture.world);
+    let denied = fixture.run(&plan, edit, vec![run.result.unwrap(), supplied], 256);
+    assert!(matches!(
+        denied.result.unwrap_err().fault,
+        RunFault::WriteRefused(_)
+    ));
+    assert!(denied.changes.is_empty());
 }

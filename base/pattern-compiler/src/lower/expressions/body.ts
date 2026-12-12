@@ -316,6 +316,7 @@ class Builder implements BodyScope {
     if (handler) {
       const event = body.parameters[0];
       if (event) this.#bindName(event.name, args[0], true);
+      if (handler.state) this.#bindState(handler.state);
     } else this.#bindParameters(body, args);
     if (ts.isBlock(body.body)) {
       this.#statements(body.body.statements);
@@ -514,7 +515,14 @@ class Builder implements BodyScope {
       (this.#kind.variant === "Pure" &&
         this.#context.relationsForType?.(row).length === 1)
     ) {
-      if (base.variant !== "Row") value = this.#pointRead(value, row, node);
+      if (base.variant !== "Row") {
+        if (
+          value.frame === this.#root && value.id < this.#root.parameters.length
+        ) {
+          this.#referenceEffect(this.#through, value.id, field.fieldId);
+        }
+        value = this.#pointRead(value, row, node);
+      }
       for (const { relation } of this.#context.relationsForType?.(row) ?? []) {
         this.#relations.add(relation);
         this.#fields.set(`${relation}:${field.fieldId}`, {
@@ -597,7 +605,23 @@ class Builder implements BodyScope {
     );
     const id = this.#context.addFunction(functionBody);
     const values = [...args, ...captures.map(({ value }) => value)];
-    this.#cover(id, functionBody.effects, values);
+    const effects = functionBody.effects;
+    for (
+      const parameter of new Set([
+        ...effects.reads.throughParameters.keys(),
+        ...effects.writesThroughParameters.keys(),
+      ])
+    ) {
+      const value = values[parameter];
+      if (
+        value.frame === this.#root && value.id < this.#root.parameters.length
+      ) continue;
+      const type = this.#def(value.type);
+      if (type.variant === "Reference" && type.kind.variant === "RowRef") {
+        values[parameter] = this.#pointRead(value, type.kind.rowType, body);
+      }
+    }
+    this.#cover(id, effects, values);
     return this.emit({
       variant: "Call",
       function: id,
@@ -2307,7 +2331,7 @@ class Builder implements BodyScope {
           this.#cover(id, fn.effects, [
             ...Array<Value | undefined>(2),
             ...captures.map(({ value }) => value),
-          ]);
+          ], element);
           const copy = name === "sort" ? array : this.emit({
             variant: "ArraySlice",
             array: this.slot(array),
@@ -2575,9 +2599,33 @@ class Builder implements BodyScope {
     }, this.#int());
   }
 
+  /** Captures scalar state at parameter binding time. Collections remain live. */
+  #bindState(parameter: ts.ParameterDeclaration): void {
+    if (ts.isIdentifier(parameter.name)) return;
+    if (!ts.isObjectBindingPattern(parameter.name)) {
+      refuse(parameter, "Expected named state members.");
+    }
+    for (const element of parameter.name.elements) {
+      const key = element.propertyName ?? element.name;
+      const name = ts.isIdentifier(key) || ts.isStringLiteralLike(key)
+        ? key.text
+        : undefined;
+      const field = name && this.#handler!.fields.get(name);
+      if (!field || element.dotDotDotToken || element.initializer) {
+        refuse(element, "Expected a fixed state member without a default.");
+      }
+      if (field.collection === undefined) {
+        this.#bindName(element.name, this.#readState(field, element), true);
+      }
+    }
+  }
+
   #bindParameters(body: Body, args: readonly (Value | undefined)[]): void {
     body.parameters.forEach((parameter, index) => {
-      if (this.#stateAliases.has(parameter)) return;
+      if (this.#stateAliases.has(parameter)) {
+        this.#bindState(parameter);
+        return;
+      }
       const value = args[index];
       if (parameter.initializer || parameter.dotDotDotToken || !value) {
         refuse(parameter, "Expected a fixed parameter without a default.");
@@ -3026,6 +3074,7 @@ class Builder implements BodyScope {
     id: FunctionId,
     effects: EffectSummary,
     args?: readonly (Value | undefined)[],
+    element?: TypeId,
   ): void {
     this.#calls.add(id);
     effects.reads.queries.forEach((query) => this.#queries.add(query));
@@ -3051,10 +3100,28 @@ class Builder implements BodyScope {
             this.#referenceEffect(declared, arg.id, field);
           }
         } else if (fields.size) {
-          refuse(
-            this.#node,
-            "A helper's reference effects need authenticated entry provenance.",
-          );
+          const targetType = arg?.type ?? element;
+          const type = targetType === undefined
+            ? undefined
+            : this.#def(targetType);
+          const targets =
+            type?.variant === "Reference" && type.kind.variant === "RowRef"
+              ? this.#context.relationsForType?.(type.kind.rowType)
+              : undefined;
+          if (targets?.length !== 1) {
+            refuse(
+              this.#node,
+              "A computed helper argument needs one stored relation.",
+            );
+          }
+          const { relation } = targets[0];
+          const uses = declared === this.#through
+            ? this.#fields
+            : this.#writtenFields;
+          if (declared === this.#through) this.#relations.add(relation);
+          for (const field of fields) {
+            uses.set(`${relation}:${field}`, { relation, field });
+          }
         }
       }
     }

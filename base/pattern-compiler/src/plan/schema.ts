@@ -157,7 +157,7 @@ export type RefKind = Value<typeof refKind>;
 const vectorSource = tagged({
   Numbers: [0],
   Effect: [1, { sink: u32 }],
-  Embedding: [2, { sink: utf8 }],
+  Embedding: [2, { sink: utf8, repeatable: bool }],
 });
 
 /** Vector source. */

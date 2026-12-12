@@ -293,6 +293,12 @@ fn query_fixture(fixture: &mut Fixture) -> (ExecutablePlan, Vec<HandlerId>) {
         nodes.push(QueryNode { row_type, operator });
     }
     let mut handlers = Vec::new();
+    let event = add_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: BTreeMap::new(),
+        },
+    );
     for index in 0..nodes.len() {
         let query = QueryId(index as u32);
         let row_type = nodes[index].row_type;
@@ -316,7 +322,7 @@ fn query_fixture(fixture: &mut Fixture) -> (ExecutablePlan, Vec<HandlerId>) {
             },
         );
         let result_type = add_type(&mut plan, TypeDef::Array { element: row_type });
-        let mut body = Body::new(&[ROW]);
+        let mut body = Body::new(&[event]);
         let result = body.add(
             Operation::Query {
                 query,
@@ -996,7 +1002,13 @@ fn scalar_distinct_projects_the_canonical_key_after_witnesses_reorder() {
         },
     );
     let result = add_type(&mut plan, TypeDef::Array { element: INT });
-    let mut body = Body::new(&[ROW]);
+    let event = add_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: BTreeMap::new(),
+        },
+    );
+    let mut body = Body::new(&[event]);
     let rows = body.add(
         Operation::Query {
             query,

@@ -328,7 +328,11 @@ export function typeTables(context: TypeContext) {
         if (context.embeddings?.has(origin.value)) {
           return addType({
             variant: "Vector",
-            source: { variant: "Embedding", sink: origin.value },
+            source: {
+              variant: "Embedding",
+              sink: origin.value,
+              repeatable: true,
+            },
           });
         }
         return invalid(type, "Unresolved vector effect source in");

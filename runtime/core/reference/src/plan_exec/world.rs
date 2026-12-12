@@ -15,9 +15,27 @@ pub struct Row {
     pub fields: BTreeMap<FieldId, Datum>,
 }
 
+/// Installed repeatable sink and the labels governing each derived request.
+#[derive(Clone)]
+pub struct EmbeddingBinding {
+    pub model: [u8; 32],
+    pub dimension: usize,
+    pub ceiling: TimedLabel,
+    pub response: TimedLabel,
+}
+
+impl EmbeddingBinding {
+    /// Checks the response against the binding that identified the request.
+    pub(super) fn accepts(&self, origin: &VectorOrigin, components: &[Component]) -> bool {
+        matches!(origin, VectorOrigin::Model { digest } if *digest == self.model)
+            && components.len() == self.dimension
+    }
+}
+
 /// Authenticated inputs shared by function calls in one event.
 #[derive(Clone, Default)]
 pub struct World {
+    pub embeddings: BTreeMap<String, EmbeddingBinding>,
     pub rows: BTreeMap<RowKey, Row>,
     /// Authenticated value bindings, including arrays supplied to query inputs.
     pub inputs: BTreeMap<InputId, Datum>,
@@ -189,7 +207,12 @@ pub enum CollectionEdit {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Read {
     /// Returns Undefined while pending, Text on failure or a model vector on success.
-    Embedding(String, Datum),
+    Embedding {
+        sink: String,
+        model: [u8; 32],
+        dimension: usize,
+        text: Datum,
+    },
     QueryRef(Datum, Vec<Datum>, Cardinality),
     TextSearch(QueryId, Vec<Datum>),
     Nearest(QueryId, Vec<Datum>),

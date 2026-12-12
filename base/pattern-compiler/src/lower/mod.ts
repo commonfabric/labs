@@ -7,7 +7,14 @@ import { utf8Compare } from "@commonfabric/text/utf8";
 
 import type { CheckDiagnostic } from "../check/diagnostic.ts";
 import { checkPattern } from "../check/mod.ts";
-import { bodyOf, resolveValue, symbolAt, unwrap } from "../check/symbols.ts";
+import {
+  bodyOf,
+  resolveValue,
+  symbolAt,
+  Symbols,
+  unwrap,
+  walk,
+} from "../check/symbols.ts";
 import {
   encodeDebugFrame,
   encodeExecutablePlan,
@@ -23,16 +30,17 @@ import type {
   ExportQuery,
   ExportVerb,
   FieldType,
+  LabelExpr,
   SiteId,
   ViewDef,
   WorkCounts,
 } from "../plan/schema.ts";
-import { assembly, queryWork } from "./assembly.ts";
+import { assembly, queryWork, verbWork } from "./assembly.ts";
 import {
   lowerDeclarations,
   type LowerDeclarationsOptions,
 } from "./declarations/mod.ts";
-import { authoredModules } from "./declarations/source.ts";
+import { authoredModules, bindingName } from "./declarations/source.ts";
 import { childPath } from "./declarations/types.ts";
 import { LoweringError, refuse } from "./expressions/context.ts";
 import { lowerQuery } from "./expressions/mod.ts";
@@ -105,11 +113,10 @@ export function compilePattern(
   if (!entry) {
     throw new TypeError("A pattern program needs an authored entry module.");
   }
-  const root = sharedRoot(modules);
   const lineage = options.lineage ??
     (options.lock
       ? Uint8Array.fromHex(options.lock.lineage)
-      : sha256(new TextEncoder().encode(entry.fileName.slice(root.length))));
+      : defaultLineage(program, modules));
   const declarationOptions = {
     ...options,
     modules,
@@ -124,7 +131,7 @@ export function compilePattern(
   });
   if (initial.diagnostics.length) return rejected(initial.diagnostics);
 
-  const first = new CompileSites(initial.lock, root);
+  const first = new CompileSites(initial.lock, entry);
   let active = initial;
   try {
     const discovery = lower(program, initial, first, entry);
@@ -137,7 +144,7 @@ export function compilePattern(
       return rejected(declarations.diagnostics);
     }
     active = declarations;
-    const sites = new CompileSites(declarations.lock, root);
+    const sites = new CompileSites(declarations.lock, entry);
     const { plan, diagnostics, work } =
       serializePlanLock(declarations.lock) === serializePlanLock(initial.lock)
         ? discovery
@@ -190,6 +197,7 @@ function lower(
     (last && ts.isReturnStatement(last) ? last.expression : undefined);
   if (!expression) refuse(body.body, "A pattern body must return a record.");
   if (ts.isBlock(body.body)) {
+    checkInitializers(checker, body.body, expression);
     for (const statement of body.body.statements.slice(0, -1)) {
       if (
         !ts.isVariableStatement(statement) &&
@@ -296,26 +304,14 @@ function lower(
     const name = [...exports.keys()].find((key) =>
       childPath(pattern.path, key) === path
     )!;
-    const work = [...handler.effects.reads.queries].map((id) =>
-      queryWork(state.queries.get(id)!)
-    );
     verbs.set(id, {
       name: exportName(name),
       handler: handlerId,
       argumentRowType: handler.argumentRowType,
       result: handler.result,
       effects: handler.effects,
-      callerRequirements: undefined,
-      work: {
-        rowsReturned: false,
-        relationsScanned: new Set(
-          work.flatMap((item) => [...item.relationsScanned]),
-        ),
-        referenceHops: work.reduce((sum, item) => sum + item.referenceHops, 0),
-        changesSinceRead: false,
-        otherSpaces: 0,
-        firstResultRoundTrips: 0,
-      },
+      callerRequirements: declarations.callerRequirements.get(handlerId),
+      work: verbWork(state.plan, handler.function),
     });
   }
 
@@ -394,7 +390,12 @@ function lower(
       refuse(value, "A scalar output has unbound caller arguments.");
     }
     const query = context.addQuery(definition);
-    const label = { variant: "Dynamic" } as const;
+    const terms = [...declarations.labels].flatMap(([target, label]) =>
+      target.variant === "Output" && target.field === queryId ? [label] : []
+    );
+    const label: LabelExpr = terms.length > 1
+      ? { variant: "Join", terms }
+      : terms[0] ?? { variant: "Dynamic" };
     views.set(queryId, {
       query,
       rowType,
@@ -479,13 +480,88 @@ function rejected(diagnostics: readonly CheckDiagnostic[]): RejectedPattern {
   };
 }
 
-function sharedRoot(files: readonly ts.SourceFile[]): string {
-  const common = files[0]?.fileName.split("/").slice(0, -1) ?? [];
-  for (const file of files) {
-    const parts = file.fileName.split("/").slice(0, -1);
-    while (common.some((part, index) => parts[index] !== part)) common.pop();
+/** Seeds a new lock from the declared pattern, independent of its location. */
+function defaultLineage(
+  program: ts.Program,
+  modules: readonly ts.SourceFile[],
+) {
+  const symbols = new Symbols(program);
+  const names: string[] = [];
+  for (const file of modules) {
+    walk(file, (node) => {
+      if (ts.isCallExpression(node) && symbols.callName(node) === "pattern") {
+        names.push(bindingName(node) ?? "default");
+      }
+    });
   }
-  return common.length ? common.join("/") + "/" : "";
+  return sha256(
+    new TextEncoder().encode(JSON.stringify(names.sort(utf8Compare))),
+  );
+}
+
+/** Refuses dead initializers whose evaluation the demand-driven plan would omit. */
+function checkInitializers(
+  checker: ts.TypeChecker,
+  body: ts.Block,
+  result: ts.Expression,
+) {
+  const bindings = new Map<
+    ts.Symbol,
+    ts.VariableDeclaration | ts.FunctionDeclaration
+  >();
+  const declarations: ts.VariableDeclaration[] = [];
+  const collect = (
+    name: ts.BindingName,
+    declaration: ts.VariableDeclaration | ts.FunctionDeclaration,
+  ) => {
+    if (ts.isIdentifier(name)) {
+      const symbol = symbolAt(checker, name);
+      if (symbol) bindings.set(symbol, declaration);
+    } else {
+      for (const part of name.elements) {
+        if (ts.isBindingElement(part)) collect(part.name, declaration);
+      }
+    }
+  };
+  for (const statement of body.statements) {
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        declarations.push(declaration);
+        collect(declaration.name, declaration);
+      }
+    } else if (ts.isFunctionDeclaration(statement) && statement.name) {
+      collect(statement.name, statement);
+    }
+  }
+  const used = new Set<ts.Node>();
+  const trace = (root: ts.Node) =>
+    walk(root, (node) => {
+      if (!ts.isIdentifier(node)) return;
+      const symbol = symbolAt(checker, node);
+      const declaration = symbol && bindings.get(symbol);
+      if (declaration && !used.has(declaration)) {
+        used.add(declaration);
+        trace(declaration);
+      }
+    });
+  trace(result);
+  for (const statement of body.statements) {
+    if (ts.isForOfStatement(statement)) trace(statement);
+  }
+  for (const declaration of declarations) {
+    if (used.has(declaration) || !declaration.initializer) continue;
+    const value = unwrap(declaration.initializer);
+    if (
+      ts.isLiteralExpression(value) || ts.isArrowFunction(value) ||
+      ts.isFunctionExpression(value) ||
+      value.kind === ts.SyntaxKind.TrueKeyword ||
+      value.kind === ts.SyntaxKind.FalseKeyword
+    ) continue;
+    refuse(
+      value,
+      "An unused pattern initializer may fault. Remove it or use its result.",
+    );
+  }
 }
 
 function debugFrame(

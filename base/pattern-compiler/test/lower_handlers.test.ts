@@ -106,6 +106,7 @@ interface NativeRun {
     relation: number;
     fields: Record<string, unknown>;
   }[];
+  readonly queries: Record<number, { id: number; relation: number }[]>;
   readonly changes: readonly Record<string, unknown>[];
 }
 
@@ -504,7 +505,7 @@ describe("lowerHandlers", () => {
       const reorder = handler<void, State>((_, state) => {
         state.items.moveAfter(state.first, state.second);
       });
-      export const App = pattern((state: PatternState<State>) => ({ reorder: reorder(state) }));
+      export const App = pattern((state: PatternState<State>) => ({ items: state.items, reorder: reorder(state) }));
     `;
     const result = compile(text);
     const { id } = handlerFor(result, "reorder");
@@ -512,7 +513,7 @@ describe("lowerHandlers", () => {
       Object.entries(result.lock.relations.active).find(([key]) =>
         key.endsWith(".items")
       )![1];
-    const rows = [1, 2].map((id) => ({
+    const rows = [1, 2, 3].map((id) => ({
       relation,
       id,
       fields: { [result.lock.fields[relation].active.title]: String(id) },
@@ -520,10 +521,17 @@ describe("lowerHandlers", () => {
     const [run] = await runNativePlan<NativeRun[]>({
       plan: result.planBytes.toHex(),
       rows,
-      handlerRuns: [{ handler: id, args: [{}, ...rows], ingress: 1 }],
+      handlerRuns: [{
+        handler: id,
+        args: [{}, rows[0], rows[1]],
+        ingress: 1,
+        bindings: {},
+      }],
     });
     expect(run.fault).toBe(null);
     expect(run.changes[0]).toHaveProperty("move");
+    const [items] = result.plan.interface.queries.values();
+    expect(run.queries[items.query].map(({ id }) => id)).toEqual([2, 1, 3]);
   });
 
   it("retains the locked handler ID in a declared writer policy", async () => {
@@ -562,6 +570,239 @@ describe("lowerHandlers", () => {
     expect(denied.changes).toEqual([]);
     expect(accepted.fault).toBeNull();
     expect(accepted.rows[0].fields[field]).toBe("new");
+  });
+
+  it("keeps the same lock and hash after a rename or an unused parent import", () => {
+    const first = compile(source, "/nested/app.tsx");
+    const renamed = compile(source, "/other/renamed.tsx");
+    expect(renamed.planHash).toEqual(first.planHash);
+    expect(renamed.lock).toEqual(first.lock);
+    expect(renamed.debugHash).not.toEqual(first.debugHash);
+    const plain = imports +
+      "export const App = pattern<{}>(() => ({ok: true}));";
+    expect(compile(plain, "a.ts").planHash).toEqual(
+      compile(plain, "b.tsx").planHash,
+    );
+    const imported = compilePatternSource(
+      {
+        "/nested/app.tsx": 'import type { Extra } from "../other.ts";' + source,
+        "/other.ts": "export type Extra = string;",
+      },
+      "/nested/app.tsx",
+      { lock: first.lock },
+    );
+    if (!imported.accepted) {
+      throw new Error(JSON.stringify(imported.diagnostics));
+    }
+    expect(imported.lockChanged).toBe(false);
+    expect(imported.planHash).toEqual(first.planHash);
+    expect(imported.lock).toEqual(first.lock);
+  });
+
+  it("refuses a discarded fault even through an unused alias", () => {
+    const value = "fail()";
+    const text = imports + `
+      function fail(): string { throw new Error("boom"); }
+      export const App = pattern<{}>(() => {
+        const lost = ${value};
+        const alias = lost;
+        return { ok: true };
+      });`;
+    const result = compilePatternSource({ [entry]: text }, entry);
+    expect(result.accepted).toBe(false);
+    const [problem] = result.diagnostics;
+    expect(problem.message).toContain("unused pattern initializer");
+    expect(text.slice(problem.start.offset, problem.end.offset)).toBe(value);
+  });
+
+  it("captures destructured helper scalars before writing through another alias", async () => {
+    const result = compile(
+      imports + `
+      interface State { count: number; seen: number }
+      function bump({count: old}: PatternState<State>, state: PatternState<State>): void {
+        state.count = 9;
+        state.seen = old;
+      }
+      const update = handler<void, State>((_, state) => { bump(state, state); });
+      export const App = pattern((state: PatternState<State>) => ({update: update(state)}));`,
+    );
+    const [relation] = result.plan.relations.keys();
+    const { count, seen } = result.lock.fields[relation].active;
+    const ref = { relation, id: 1 };
+    const [run] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      rows: [{ ...ref, fields: { [count]: 3, [seen]: 0 } }],
+      handlerRuns: [{
+        handler: handlerFor(result, "update").id,
+        args: [{}, ref, ref],
+        ingress: 1,
+      }],
+    });
+    expect(run.fault).toBeNull();
+    expect(run.rows[0].fields).toEqual({ [count]: 9, [seen]: 3 });
+  });
+
+  it("accounts for a direct scan and transitive point reads and writes on iterated rows", async () => {
+    const result = compile(
+      imports + `
+      interface Thing { count: number }
+      interface State { things: PerSpace<Default<Thing[], []>> }
+      function edit(thing: Thing): void { thing.count = thing.count + 1; }
+      function apply(thing: Thing): void { edit(thing); }
+      const count = handler<void, State>((_, state) => {
+        if (state.things.length === 0) throw new Error("empty");
+      });
+      const update = handler<void, State>((_, state) => {
+        for (const thing of state.things) apply(thing);
+      });
+      function drop(state: PatternState<State>, thing: Thing): void {
+        state.things.remove(thing);
+      }
+      const clear = handler<void, State>((_, state) => {
+        for (const thing of state.things.slice()) drop(state, thing);
+      });
+      export const App = pattern((state: PatternState<State>) => ({
+        update: update(state), count: count(state), clear: clear(state)
+      }));`,
+    );
+    const [relation] = result.plan.relations.keys();
+    const field = result.lock.fields[relation].active.count;
+    for (const verb of result.plan.interface.verbs.values()) {
+      expect([...verb.work.relationsScanned]).toEqual([relation]);
+      if (verb.name.current === "update") {
+        expect(verb.work.referenceHops).toBeGreaterThan(0);
+        expect([...verb.effects.writes]).toEqual([{ relation, field }]);
+        expect([...verb.effects.reads.fields]).toEqual([{ relation, field }]);
+      } else if (verb.name.current === "clear") {
+        expect([...verb.effects.removes]).toEqual([relation]);
+      } else expect(verb.work.referenceHops).toBe(0);
+    }
+    const [run, cleared] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      rows: [1, 2].map((id) => ({ relation, id, fields: { [field]: id } })),
+      handlerRuns: [{
+        handler: handlerFor(result, "update").id,
+        args: [{}],
+        ingress: 1,
+      }, {
+        handler: handlerFor(result, "clear").id,
+        args: [{}],
+        ingress: 2,
+      }],
+    });
+    expect(run.fault).toBeNull();
+    expect(run.rows.map((row) => row.fields[field])).toEqual([2, 3]);
+    expect(cleared.fault).toBeNull();
+    expect(cleared.rows).toEqual([]);
+  });
+
+  it("verifies per-row availability guards only for their declared consumer and path", async () => {
+    const result = compile(
+      imports + `
+      import { isPending } from "@commonfabric/pattern-language";
+      interface Thing { count: number }
+      interface State { things: PerSpace<Default<Thing[], []>>; status: string }
+      export const App = pattern((state: PatternState<State>) => ({
+        flags: state.things.filter(thing => isPending(state.status) || thing.count > 0)
+      }));`,
+    );
+    const [query] = result.plan.queries.values();
+    expect(query.nodes.some(({ operator }) => operator.variant === "Project"))
+      .toBe(true);
+    expect(query.guards.length).toBe(1);
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+    const plan = {
+      ...result.plan,
+      queries: new Map(
+        [...result.plan.queries].map(([id, q]) => [id, { ...q, guards: [] }]),
+      ),
+    };
+    await expect(
+      runNativePlan({
+        plan: encodeExecutablePlan(plan).bytes.toHex(),
+        runs: [],
+      }),
+    ).rejects.toThrow("InvalidAvailability");
+  });
+
+  it("preserves event and output policies and checks ignored fields on entry", async () => {
+    const result = compile(
+      imports + `
+      import type { Confidential, CurrentPrincipal, RequiresIntegrity } from "@commonfabric/pattern-language";
+      type Proof<T> = RequiresIntegrity<T,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>;
+      type Secret = Confidential<string, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+      const field = handler<{text:Proof<string>},{}>(()=>{});
+      const whole = handler<Proof<{text:string}>,{}>(()=>{});
+      export const App = pattern((state:PatternState<{}>)=>({
+        field:field(state),whole:whole(state),secret:"hidden" as Secret
+      }));`,
+    );
+    const [output] = result.plan.interface.outputs.values();
+    expect(output.label.variant).toBe("Declared");
+    expect([...result.plan.views.values()][0].label).toEqual(output.label);
+    const { definition } = handlerFor(result, "field");
+    const event = result.plan.types[definition.argumentRowType];
+    if (event.variant !== "Row") throw new Error("Expected an event row");
+    expect(event.fields.get(0)?.requiresIntegrity).toBeDefined();
+    expect(
+      result.plan.interface.verbs.get(
+        handlerFor(result, "whole").definition.exportedVerb!,
+      )?.callerRequirements,
+    ).toBeDefined();
+    const runs = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      handlerRuns: ["field", "whole"].flatMap((name, index) =>
+        [
+          [],
+          [{ authored_by: { sender: "bob" } }],
+          [{ represents_principal: { subject: "alice" } }],
+          [{ authored_by: { sender: "alice" } }],
+        ].map((eventIntegrity, offset) => ({
+          handler: handlerFor(result, name).id,
+          args: [{ 0: "hello" }],
+          issuer: "alice",
+          eventIntegrity,
+          ingress: index * 4 + offset + 1,
+        }))
+      ),
+    });
+    const expected = ["ReadRefused", "ReadRefused", "ReadRefused", null];
+    expect(runs.map((run) => run.fault)).toEqual([...expected, ...expected]);
+  });
+
+  it("diagnoses unsupported event policies at their declaration", () => {
+    const text = imports + `
+      import type { Confidential, CurrentPrincipal } from "@commonfabric/pattern-language";
+      type Secret = Confidential<string, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+      const submit = handler<{text:Secret},{}>(()=>{});
+      export const App = pattern((state:PatternState<{}>)=>({submit:submit(state)}));`;
+    const result = compilePatternSource({ [entry]: text }, entry);
+    expect(result.accepted).toBe(false);
+    expect(result.diagnostics[0].message).toContain(
+      "Only integrity requirements",
+    );
+  });
+
+  it("does not attest arbitrary computed text as a principal representation", async () => {
+    const result = compile(
+      imports + `
+      import type { RepresentsCurrentUser } from "@commonfabric/pattern-language";
+      interface Item { text: RepresentsCurrentUser<string> }
+      interface State { things: PerSpace<Default<Item[], []>> }
+      const append = handler<{text:string},State>(({text},state)=>{ state.things.push({text:text.trim()}); });
+      export const App = pattern((state:PatternState<State>)=>({append:append(state)}));`,
+    );
+    const [run] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      handlerRuns: [{
+        handler: handlerFor(result, "append").id,
+        args: [{ 0: " alice " }],
+        issuer: "alice",
+        ingress: 1,
+      }],
+    });
+    expect(run.fault).toBe("PolicyUnavailable");
+    expect(run.changes).toEqual([]);
   });
 
   it("reports a destructured write at the exact assignment target", () => {

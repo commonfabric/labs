@@ -4,6 +4,7 @@ import ts from "typescript";
 
 import { type Body, symbolAt } from "../check/symbols.ts";
 import type {
+  Block,
   CollectionRead,
   ExecutablePlan,
   FieldType,
@@ -267,6 +268,76 @@ export function queryWork(definition: QueryDef): WorkCounts {
   }
   return {
     rowsReturned: true,
+    relationsScanned,
+    referenceHops,
+    changesSinceRead: false,
+    otherSpaces: 0,
+    firstResultRoundTrips: 0,
+  };
+}
+
+/** Counts handler work at each call site, including reads in nested control flow. */
+export function verbWork(plan: ExecutablePlan, entry: number): WorkCounts {
+  const relationsScanned = new Set<RelationId>();
+  let referenceHops = 0;
+  const visit = (block: Block) => {
+    const resolved = new Set<number>();
+    let next = block.parameters.length;
+    for (const { operation, result } of block.instructions) {
+      switch (operation.variant) {
+        case "RowScan":
+          relationsScanned.add(operation.relation);
+          break;
+        case "RowResolve":
+          resolved.add(next);
+          referenceHops++;
+          break;
+        case "RowGet":
+          if (
+            !resolved.has(operation.row) &&
+            (operation.row >= block.parameters.length ||
+              plan.types[block.parameters[operation.row]].variant ===
+                "Reference")
+          ) referenceHops++;
+          break;
+        case "FieldGet":
+          referenceHops++;
+          break;
+        case "Loop":
+          visit(operation.body);
+          break;
+        case "Block":
+          visit(operation.arm.body);
+          break;
+        case "If":
+          visit(operation.yes.body);
+          visit(operation.no.body);
+          break;
+        case "Switch":
+          for (const arm of operation.arms.values()) visit(arm.body);
+          if (operation.default) visit(operation.default.body);
+          break;
+        case "Call":
+          visit(plan.functions[operation.function].body);
+          break;
+        case "ArraySort":
+          visit(plan.functions[operation.compare].body);
+          break;
+      }
+      if (result !== undefined) next++;
+    }
+  };
+  const fn = plan.functions[entry];
+  visit(fn.body);
+  for (const id of fn.effects.reads.queries) {
+    const work = queryWork(plan.queries.get(id)!);
+    for (const relation of work.relationsScanned) {
+      relationsScanned.add(relation);
+    }
+    referenceHops += work.referenceHops;
+  }
+  return {
+    rowsReturned: false,
     relationsScanned,
     referenceHops,
     changesSinceRead: false,

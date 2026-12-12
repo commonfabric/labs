@@ -122,6 +122,7 @@ struct Machine<'p, 'e, 'k> {
     operands: Option<TimedLabel>,
     changes: Vec<Staged>,
     rows: BTreeMap<super::RowKey, Option<super::Row>>,
+    represented_rows: BTreeMap<super::RowKey, String>,
     ordinals: BTreeMap<SiteId, u64>,
     occurrence_ordinal: u64,
     handler: Option<HandlerId>,
@@ -166,6 +167,7 @@ pub(super) fn execute(
         operands: None,
         changes: Vec::new(),
         rows: BTreeMap::new(),
+        represented_rows: BTreeMap::new(),
         ordinals: BTreeMap::new(),
         occurrence_ordinal: 0,
         allocated: 0,
@@ -175,11 +177,15 @@ pub(super) fn execute(
     };
     let result = match entry {
         Entry::Handler(id) => match plan.handlers.get(&id) {
-            Some(handler) => machine.evaluate(
-                handler.function,
-                arguments.into_iter().map(Slot::immutable).collect(),
-                0,
-            ),
+            Some(handler) => machine
+                .check_event(handler, arguments.first())
+                .and_then(|()| {
+                    machine.evaluate(
+                        handler.function,
+                        arguments.into_iter().map(Slot::immutable).collect(),
+                        0,
+                    )
+                }),
             None => Err(RunFault::InvalidPlan.into()),
         },
         Entry::Function(id) => {

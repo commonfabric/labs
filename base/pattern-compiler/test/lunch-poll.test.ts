@@ -32,7 +32,16 @@ type Run = {
 };
 
 /** Renders all active template arms from the reference interpreter's view rows. */
-function render(plan: ExecutablePlan, run: Run, cast: number, options: number) {
+function render(
+  plan: ExecutablePlan,
+  run: Run,
+  cast: number,
+  options: number,
+  tallies: Fields[],
+  joined: boolean,
+) {
+  let article = -1;
+  const buttons = tallies.map(() => 0);
   const rows = (view: number) => run.queries[plan.views.get(view)!.query];
   function template(id: number, row: Fields): unknown[] {
     const { holes, root } = plan.templates.get(id)!;
@@ -60,6 +69,7 @@ function render(plan: ExecutablePlan, run: Run, cast: number, options: number) {
           return [hole(node.hole)];
         case "Element":
         case "Component": {
+          if (node.variant === "Element" && node.tag === "article") article++;
           const attrs = node.variant === "Element"
             ? node.attributes
             : node.properties;
@@ -91,6 +101,8 @@ function render(plan: ExecutablePlan, run: Run, cast: number, options: number) {
               const [color, option] = captured as [number, Ref];
               expect(visitChildren()).toEqual([colors[color]]);
               expect(option.relation).toBe(options);
+              expect(option).toEqual(tallies[article][2]);
+              buttons[article]++;
               expect(
                 run.rows.some((item) =>
                   item.relation === options && item.id === rowId(option.id)
@@ -111,7 +123,10 @@ function render(plan: ExecutablePlan, run: Run, cast: number, options: number) {
     }
     return visit(root);
   }
-  return template(plan.views.get(0)!.template!, rows(0)[0]);
+  const rendered = template(plan.views.get(0)!.template!, rows(0)[0]);
+  expect(article + 1).toBe(tallies.length);
+  expect(buttons).toEqual(tallies.map(() => joined ? colors.length : 0));
+  return rendered;
 }
 
 /** Flattens JSX fragments and normalizes browser event names. */
@@ -239,7 +254,7 @@ function survey() {
     event: unknown = {},
     save?: string,
   ) {
-    const handler = lock.handlers.active["main.tsx#" + name];
+    const handler = lock.handlers.active["entry#" + name];
     const def = plan.handlers.get(handler)!;
     const bindings: Record<number, Ref & { field: number }> = {};
     for (const relation of [user, session, space]) {
@@ -251,7 +266,7 @@ function survey() {
         };
         for (const prefix of ["input", "state"]) {
           bindings[
-            lock.exports.active[prefix + ":main.tsx#LunchPoll." + name]
+            lock.exports.active[prefix + ":entry#LunchPoll." + name]
           ] = target;
         }
       }
@@ -322,7 +337,7 @@ describe("Lunch Poll", () => {
         "removeVisit",
         "clearVisits",
         "confirmReset",
-      ].map((name) => "main.tsx#" + name).sort(),
+      ].map((name) => "entry#" + name).sort(),
     );
     expect(plan.handlers.size).toBe(14);
     const policies = [...plan.policies.values()];
@@ -340,9 +355,9 @@ describe("Lunch Poll", () => {
         )
       ),
     ).toBe(true);
-    const join = plan.handlers.get(lock.handlers.active["main.tsx#join"])!;
+    const join = plan.handlers.get(lock.handlers.active["entry#join"])!;
     const site = Object.keys(lock.derivedSites.active).find((path) =>
-      path.startsWith("main.tsx#join/row-create:")
+      path.startsWith("entry#join/row-create:")
     )!;
     const create =
       plan.functions[join.function].body.instructions.find((i) =>
@@ -553,8 +568,10 @@ describe("Lunch Poll", () => {
             render(
               plan,
               run,
-              lock.handlers.active["main.tsx#cast"],
+              lock.handlers.active["entry#cast"],
               relationOptions,
+              run.queries[exported.tallies],
+              plain.joined === true,
             ),
           ).toEqual(jsx(fixtureView(plain)));
         }
@@ -583,6 +600,95 @@ describe("Lunch Poll", () => {
       expect(run.fault).toBe("ReadRefused");
     }
   });
+  it("matches the draft, submit, removal and reset controls in the plain view", async () => {
+    const { planBytes, step, rows, fields, session, options } = survey();
+    const detail = { detail: { value: "Soup" } };
+    const runs = await runNativePlan<Run[]>({
+      plan: planBytes.toHex(),
+      rows,
+      handlerRuns: [
+        step("join", "alice", 0),
+        step("setOptionDraft", "alice", 1, { 0: { 0: "Soup" } }),
+        step("addOption", "alice", 2, { 0: { 0: "Soup" } }, "Soup"),
+        step("chooseRemoval", "alice", 3, { 0: { created: "Soup" } }),
+        step("confirmReset", "alice", 4),
+        step("confirmReset", "alice", 5),
+      ],
+    });
+    runPlainProbe(createPatternProgram(files, entry), entry, {
+      name: "LunchPoll",
+      inputs: () => ({ args: [], eventContext: { issuer: "alice" } }),
+      observe(exports) {
+        type Item = { title: string };
+        const state = {
+          question: "Where should we eat?",
+          profile: { name: "alice", principal: "alice" },
+          people: collection<object>(),
+          options: collection<Item>(),
+          votes: collection<object>(),
+          visits: collection<Item>(),
+          optionDraft: "",
+          confirmReset: false,
+          removeTarget: undefined as Item | undefined,
+        };
+        const poll = exports.LunchPoll as (
+          s: typeof state,
+          ctx: { viewer: string; utcDay: number },
+        ) => Record<string, unknown>;
+        const view = () => poll(state, { viewer: "alice", utcDay: 1 });
+        const find = (
+          node: unknown,
+          label: string,
+        ): Record<string, unknown> | undefined => {
+          if (Array.isArray(node)) {
+            for (const child of node) {
+              const found = find(child, label);
+              if (found) return found;
+            }
+          } else if (node && typeof node === "object" && "props" in node) {
+            const props = node.props as Record<string, unknown>;
+            if (props["aria-label"] === label || props.children === label) {
+              return props;
+            }
+            return find(props.children, label);
+          }
+        };
+        const controls = [
+          ["Join poll", "onClick"],
+          ["Option title", "oncf-input"],
+          ["Option title", "oncf-submit"],
+          ["Remove option", "onClick"],
+          ["Reset votes", "onClick"],
+          ["Cancel reset", "onClick"],
+        ] as const;
+        for (const [index, [label, event]] of controls.entries()) {
+          const invoke = find(fixtureView(view()), label)?.[event];
+          if (typeof invoke !== "function") {
+            throw new Error("Missing control " + label);
+          }
+          invoke(detail);
+          const run = runs[index];
+          expect(run.fault).toBeNull();
+          const own = run.rows.find((r) =>
+            r.relation === session && r.id === rowId(1)
+          )!.fields;
+          expect(own[fields(session).optionDraft]).toBe(state.optionDraft);
+          expect(own[fields(session).confirmReset]).toBe(state.confirmReset);
+          expect(own[fields(session).removeTarget] ?? undefined).toEqual(
+            state.removeTarget
+              ? { relation: options, id: runs[2].changes[0].create }
+              : undefined,
+          );
+          expect(
+            run.rows.filter((r) => r.relation === options).map((r) =>
+              r.fields[fields(options).title]
+            ),
+          ).toEqual(state.options.map((o) => o.title));
+        }
+      },
+    });
+  });
+
   it("updates only the acting session's draft, removal target and confirmation", async () => {
     const { planBytes, step, rows, fields, session, options } = survey();
     const actual = await runNativePlan<Run[]>({

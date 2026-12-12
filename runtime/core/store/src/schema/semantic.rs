@@ -135,7 +135,7 @@ impl SemanticType {
             TypeDef::Vector { source } => Self::Vector(match source {
                 VectorSource::Numbers => VectorKind::Numbers,
                 VectorSource::Effect { sink } => VectorKind::Effect(sink.0),
-                VectorSource::Embedding { sink } => VectorKind::Embedding(sink.clone()),
+                VectorSource::Embedding { sink, .. } => VectorKind::Embedding(sink.clone()),
             }),
             TypeDef::Record { fields } => Self::Record(
                 fields

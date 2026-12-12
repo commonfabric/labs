@@ -143,7 +143,10 @@ impl SnapshotReader for Embeddings<'_> {
         _staged: &[Staged],
         fuel: &mut commonfabric_core_oplib::Fuel,
     ) -> Result<ReadValue, ReadFault> {
-        let Read::Embedding(sink, input) = request else {
+        let Read::Embedding {
+            sink, text: input, ..
+        } = request
+        else {
             panic!("unexpected fixture read")
         };
         let label = input.label.clone();
@@ -272,9 +275,22 @@ fn handler_runs(
         confidentiality: vec![vec![owner.clone()]],
         integrity: Vec::new(),
     })?;
-    let actor = Clearance::new(&make_principal(0, &[owner]), &[], MemoPosition::default());
+    let actor = Clearance::new(
+        &make_principal(0, std::slice::from_ref(&owner)),
+        &[],
+        MemoPosition::default(),
+    );
     let observer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
     let mut results = Vec::new();
+    world.embeddings.insert(
+        "embedder".into(),
+        EmbeddingBinding {
+            model: [1; 32],
+            dimension: 2,
+            ceiling: secret.clone(),
+            response: public.clone(),
+        },
+    );
     let mut created = BTreeMap::new();
     for step in runs {
         let mut step = step.clone();
@@ -284,6 +300,18 @@ fn handler_runs(
         let function = &plan.functions[definition.function.0 as usize];
         let input = step["args"].as_array().unwrap();
         assert_eq!(function.body.parameters.len(), input.len());
+        let event_label = labels.intern(Label {
+            confidentiality: if step["secretEvent"] == true {
+                vec![vec![owner.clone()]]
+            } else {
+                Vec::new()
+            },
+            integrity: step
+                .get("eventIntegrity")
+                .map(|claims| serde_json::from_value::<Vec<IntegrityAtom>>(claims.clone()))
+                .transpose()?
+                .unwrap_or_default(),
+        })?;
         let arguments = function
             .body
             .parameters
@@ -291,12 +319,12 @@ fn handler_runs(
             .zip(input)
             .enumerate()
             .map(|(index, (&ty, value))| {
-                let label = if index == 0 && step["secretEvent"] == true {
-                    &secret
-                } else {
-                    &public
-                };
-                datum(plan, ty, value, label)
+                datum(
+                    plan,
+                    ty,
+                    value,
+                    if index == 0 { &event_label } else { &public },
+                )
             })
             .collect();
         let issuer = Text::from(step["issuer"].as_str().unwrap_or("fixture-owner"));
@@ -338,7 +366,7 @@ fn handler_runs(
         };
         let changes = run.changes.iter().map(|entry| match &entry.change {
             Change::Create(key, row) => json!({"create": key.id.to_string(), "relation": key.relation.0, "fields": row_fields(row)}),
-            Change::Set(key, field, value) => json!({"set": key.id.to_string(), "field": field.0, "value": output(value)}),
+            Change::Set(key, field, value) => json!({"set": key.id.to_string(), "relation":key.relation.0, "field": field.0, "value": output(value)}),
             Change::Remove(key) => json!({"remove": key.id.to_string()}),
             Change::MoveAfter(key,anchor)=>json!({"move":key.id.to_string(),"after":anchor.id.to_string()}),
             Change::Send(id, event) => json!({"send": id.0, "event": output(event)}),

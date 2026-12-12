@@ -756,6 +756,7 @@ fn inventory_types(plan: &mut ExecutablePlan) {
             MODEL,
             TypeDef::Vector {
                 source: VectorSource::Embedding {
+                    repeatable: true,
                     sink: "test".into(),
                 },
             },
@@ -1292,6 +1293,15 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
 #[test]
 fn t_verify_3_generator_covers_the_full_ir_instruction_and_exit_inventory() {
     let mut fixture = Fixture::new();
+    fixture.world.embeddings.insert(
+        "test".into(),
+        EmbeddingBinding {
+            model: [1; 32],
+            dimension: 2,
+            ceiling: fixture.secret.clone(),
+            response: fixture.public.clone(),
+        },
+    );
     let (plan, handler, args, imported) = install(&mut fixture);
     let mut operations = BTreeSet::new();
     let mut exits = BTreeSet::new();
