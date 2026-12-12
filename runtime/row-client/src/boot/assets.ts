@@ -45,9 +45,9 @@ async function bundle(entry: string): Promise<Bytes> {
 }
 
 /** Builds the page and worker as independent module graphs. */
-export async function buildShell() {
+export async function buildShell(entry = "demo/main.ts") {
   const [js, worker] = await Promise.all([
-    bundle("demo/main.ts"),
+    bundle(entry),
     bundle("src/worker/core-worker.ts"),
   ]);
   return { js, worker };

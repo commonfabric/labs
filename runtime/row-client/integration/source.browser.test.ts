@@ -1,0 +1,316 @@
+/** Checks source delivery and native compilation through the filled shell. */
+
+import { expect } from "@std/expect";
+import { fromFileUrl, join, toFileUrl } from "@std/path";
+
+import type { Page } from "playwright-core";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { buildFixture } from "../scripts/native-fixture.ts";
+import { buildShell } from "../src/boot/assets.ts";
+import {
+  decodeClientMessage,
+  decodeServerMessage,
+} from "../src/protocol/mod.ts";
+import { chrome, root, run, unitOnly, withShell } from "./browser.ts";
+import type {} from "./source-page.ts";
+import { type Wire, withProxy } from "./wire.ts";
+
+const origin = "http://demo.localhost:8092";
+const entry = "main.tsx";
+const marker = "source-only-π";
+const source =
+  `import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+export const App = pattern((s: PatternState<{ title: string }>) => ({ [UI]: <div>{s.title}</div> }));
+// ${marker} ${"x".repeat(32 * 1024)}
+`;
+
+/** Builds the root without installing any source in the database. */
+async function prepare(dir: string) {
+  const assets = join(dir, "public");
+  await Deno.mkdir(assets);
+  const { fixture, server } = await buildFixture(
+    dir,
+    fromFileUrl(new URL("./source.rs", import.meta.url)),
+  );
+  await run("bash", [
+    "wasm/build-browser.sh",
+    join(assets, "commonfabric_core_wasm.wasm"),
+  ], new URL("runtime/core/", root));
+  const { js, worker } = await buildShell("integration/source-page.ts");
+  await Deno.writeFile(join(assets, "main.js"), js);
+  await Deno.writeFile(join(assets, "worker.js"), worker);
+  return { fixture, server };
+}
+
+/** Selects the executable for the next shell launch and derives its manifest. */
+async function selectRoot(dir: string, fixture: string, text: string) {
+  const expected = JSON.parse(
+    await run(fixture, [], toFileUrl(dir), [entry, { [entry]: text }]),
+  );
+  const planHash = Uint8Array.from(expected.planHash).toHex();
+  const bundleHash = Uint8Array.from(expected.bundleHash).toHex();
+  const lock = new TextEncoder().encode(expected.lock).toBase64();
+  await Deno.writeTextFile(
+    join(dir, "manifest.json"),
+    JSON.stringify({
+      root: planHash,
+      plans: [{ hash: planHash }],
+    }),
+  );
+  const config = join(dir, "server.json");
+  await Deno.writeTextFile(
+    config,
+    JSON.stringify({
+      listen: "127.0.0.1:0",
+      space: "01".repeat(32),
+      plans: [join(dir, "instance.plan")],
+      database: join(dir, "space.sqlite"),
+      static_dir: join(dir, "public"),
+      bootstrap: expected.bootstrap,
+      compile: { mode: "isolated" },
+    }),
+  );
+  const found = {
+    kind: "found",
+    planHash,
+    bundleHash,
+    entry,
+    lock,
+    modules: [[entry, new TextEncoder().encode(text).toBase64()]],
+    compilerVersion: "commonfabric-core-compiler",
+    declaration: { module: entry, export: "default" },
+  };
+  return { config, planHash, lock, found };
+}
+
+/** Starts a fresh Chrome process against the stock server and its shell. */
+function visit(
+  server: string,
+  config: string,
+  test: (page: Page, wire: Wire) => Promise<void>,
+) {
+  return withShell(
+    [
+      "runtime/row-client/integration/source-shell.ts",
+      "--cache-assets",
+      "--dev-origin",
+      origin,
+      config,
+    ],
+    (local) =>
+      withProxy(
+        local,
+        true,
+        (resolver, wire) => chrome((page) => test(page, wire), [resolver]),
+      ),
+    { ROW_FIXTURE_SERVER: server },
+  );
+}
+
+/** Checks the prefilled HTTP response before the first editor request. */
+async function open(
+  page: Page,
+  wire: Wire,
+  viewer: number,
+  bundleHash: string,
+) {
+  const errors: string[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  const requests: string[] = [];
+  page.on("websocket", (socket) => {
+    socket.on("socketerror", (error) => errors.push(String(error)));
+    socket.on("framesent", ({ payload }) => {
+      if (typeof payload === "string") errors.push("Expected binary request");
+      else requests.push(decodeClientMessage(new Uint8Array(payload)).kind);
+    });
+  });
+  const opened = page.waitForEvent("websocket");
+  const response = await page.goto(origin + "/?viewer=" + viewer);
+  expect(response?.status()).toBe(200);
+  const html = await response!.text();
+  expect(new Set(html.match(/\/assets\/[a-f0-9]{64}\.(?:js|wasm)/g)).size).toBe(
+    3,
+  );
+  const socket = await opened;
+  await page.locator('body[data-ready="true"]').waitFor();
+  expect(await page.locator("main").textContent()).toBe("Title");
+  const first = Uint8Array.fromBase64(
+    JSON.parse((await page.locator("#first").textContent())!).state.first,
+  );
+  expect(decodeServerMessage(first).kind).toBe("first");
+  expect(html).not.toContain(marker);
+  expect(html).not.toContain(bundleHash);
+  expect(new TextDecoder().decode(first)).not.toContain(marker);
+  expect(first.toHex()).not.toContain(bundleHash);
+  const sizes = {
+    html: new TextEncoder().encode(html).length,
+    first: first.length,
+  };
+  const traffic = () => wire(new URL(socket.url()).pathname);
+  expect(requests).toEqual([]);
+  return { sizes, traffic, requests, errors };
+}
+
+/** Checks the negotiated extension and isolates the first binary reply. */
+function firstReply({ inbound }: ReturnType<Wire>) {
+  const split = inbound.indexOf("\r\n\r\n");
+  expect(split).toBeGreaterThan(0);
+  const headers = inbound.subarray(0, split).toString();
+  expect(headers).toMatch(/^Sec-WebSocket-Protocol: cf-row-v1$/im);
+  expect(headers).toMatch(
+    /^Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover$/im,
+  );
+  return inbound.subarray(split + 4);
+}
+
+/** Preserves the module and lock bytes across Playwright's JSON boundary. */
+function fetchSource(page: Page, hash: string) {
+  return page.evaluate(async (hash) => {
+    const result = await document.sourceHost.fetchSource(hash);
+    if (result.kind !== "found") return result;
+    return {
+      ...result,
+      modules: Array.from(
+        result.modules,
+        ([path, bytes]) => [path, bytes.toBase64()],
+      ),
+      lock: result.lock?.toBase64(),
+    };
+  }, hash);
+}
+
+/** Submits the editor's snapshot on the mounted host's connection. */
+function savePattern(page: Page, text: string) {
+  return page.evaluate(async ({ entry, text }) => {
+    const result = await document.sourceHost.savePattern({
+      entry,
+      modules: new Map([[entry, new TextEncoder().encode(text)]]),
+    });
+    return result.kind === "accepted"
+      ? { ...result, lock: result.lock.toBase64() }
+      : result;
+  }, { entry, text });
+}
+
+describe("source", { ignore: unitOnly }, () => {
+  it("saves only for the owner and delivers source only on demand over compressed WebSockets", async () => {
+    // T-CLIENT-22, T-LABEL-31 and T-LIFE-14 share one durable installation.
+
+    const dir = await Deno.makeTempDir();
+    try {
+      const { fixture, server } = await prepare(dir);
+      const { config, planHash, lock, found } = await selectRoot(
+        dir,
+        fixture,
+        source,
+      );
+      const edit = source.replaceAll("div>", "span>");
+      let editedHash = "";
+      await visit(server, config, async (owner, wire) => {
+        const browser = owner.context().browser()!;
+        const other = await browser.newPage();
+        const cold = await open(owner, wire, 0, found.bundleHash);
+        const guest = await open(other, wire, 1, found.bundleHash);
+        const missing = { kind: "no-source", planHash };
+        expect(await fetchSource(owner, planHash)).toEqual(missing);
+        const unknown = "ff".repeat(32);
+        expect(await fetchSource(owner, unknown)).toEqual({
+          kind: "refused",
+          planHash: unknown,
+          reason: "refused",
+        });
+        expect(await savePattern(other, source)).toEqual({ kind: "refused" });
+        expect(guest.requests).toEqual(["save"]);
+        firstReply(guest.traffic());
+        expect(guest.traffic().outbound[0]).toBe(0xc2);
+        expect(await fetchSource(owner, planHash)).toEqual(missing);
+
+        const offset = cold.traffic().outbound.length;
+        const saved = await savePattern(owner, source);
+        expect(saved).toEqual({
+          kind: "accepted",
+          planHash,
+          lock,
+          diagnostics: [],
+          subPlanHashes: [],
+        });
+        if (saved.kind !== "accepted") {
+          throw new Error("Expected accepted save");
+        }
+        const request = cold.traffic().outbound.subarray(offset);
+        // FIN and RSV1 on a binary message prove compression on the wire.
+        expect(cold.requests.at(-1)).toBe("save");
+        expect(request[0]).toBe(0xc2);
+        expect(request.length).toBeLessThan(source.length);
+        expect(await fetchSource(owner, saved.planHash)).toEqual(found);
+        expect(await fetchSource(other, saved.planHash)).toEqual(found);
+
+        const invalid = await savePattern(owner, "// line one\nconst =");
+        expect(invalid.kind).toBe("rejected");
+        if (invalid.kind !== "rejected") {
+          throw new Error("Expected compiler diagnostics");
+        }
+        expect(invalid.diagnostics[0]).toMatchObject({
+          file: entry,
+          line: 2,
+          column: 7,
+          rule: "parse",
+          severity: "error",
+        });
+        expect(invalid.diagnostics[0].message.length).toBeGreaterThan(0);
+        expect(await fetchSource(owner, saved.planHash)).toEqual(found);
+
+        const fresh = await browser.newPage();
+        const stored = await open(fresh, wire, 0, found.bundleHash);
+        expect(stored.sizes).toEqual(cold.sizes);
+        expect(await fetchSource(fresh, saved.planHash)).toEqual(found);
+        expect(stored.requests).toEqual(["source"]);
+        const reply = firstReply(stored.traffic());
+        expect(reply[0]).toBe(0xc2);
+        expect(reply.length).toBeLessThan(source.length);
+        expect(reply[1]).toBe(126);
+        expect(reply.length).toBe(4 + reply.readUInt16BE(2));
+        console.log({
+          baseline: cold.sizes,
+          stored: stored.sizes,
+          planHash,
+          bundleHash: found.bundleHash,
+          saveBytes: request.length,
+          foundBytes: reply.length,
+          diagnostic: invalid.diagnostics[0],
+        });
+
+        // LABEL-96 follows live plan delivery, even for the author of an edit.
+        const edited = await savePattern(owner, edit);
+        expect(edited.kind).toBe("accepted");
+        if (edited.kind !== "accepted") {
+          throw new Error("Expected accepted edit");
+        }
+        editedHash = edited.planHash;
+        expect(editedHash).not.toBe(planHash);
+        expect(await fetchSource(owner, editedHash)).toEqual({
+          kind: "refused",
+          planHash: editedHash,
+          reason: "refused",
+        });
+        expect([...guest.errors, ...cold.errors, ...stored.errors]).toEqual([]);
+      });
+
+      // Reopen the same database with the edited plan as the subscribed root.
+      const next = await selectRoot(dir, fixture, edit);
+      expect(next.planHash).toBe(editedHash);
+      await visit(server, next.config, async (owner, wire) => {
+        const cold = await open(owner, wire, 0, next.found.bundleHash);
+        expect(await fetchSource(owner, editedHash)).toEqual(next.found);
+        expect(cold.requests).toEqual(["source"]);
+        expect(firstReply(cold.traffic())[0]).toBe(0xc2);
+        expect(cold.errors).toEqual([]);
+        console.log({ editedHash, bundleHash: next.found.bundleHash });
+      });
+    } finally {
+      await Deno.remove(dir, { recursive: true });
+    }
+  });
+});

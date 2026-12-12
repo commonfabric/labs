@@ -1,10 +1,5 @@
 /** Exercises the shell through HTTP with the headers of a loopback proxy. */
 
-// deno-lint-ignore no-external-import -- Capture the raw browser stream before decoding.
-import { Buffer } from "node:buffer";
-// deno-lint-ignore no-external-import -- The test counts bytes on a loopback TCP proxy.
-import { connect, createServer } from "node:net";
-
 import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
@@ -16,42 +11,8 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { developmentOrigins } from "../demo/origins.ts";
 import { httpResources, transfers } from "../scripts/browser-transfers.ts";
-import { chrome, root, unitOnly } from "./browser.ts";
-
-/** Runs a shell on a fresh loopback port until the visit finishes. */
-async function withShell(
-  args: string[],
-  visit: (local: string) => Promise<void>,
-) {
-  const child = new Deno.Command(Deno.execPath(), {
-    cwd: root,
-    args: ["run", "--frozen", "-A", ...args],
-    stderr: "piped",
-    stdout: "null",
-  }).spawn();
-  const ready = Promise.withResolvers<string>();
-  let log = "";
-  const drain = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
-    new WritableStream({
-      write(chunk) {
-        log += chunk;
-        const match = /Row shell listening on (127\.0\.0\.1:\d+)\n/.exec(
-          log,
-        );
-        if (match) ready.resolve(match[1]);
-      },
-      close() {
-        ready.reject(new Error(log));
-      },
-    }),
-  );
-  try {
-    await visit(await ready.promise);
-  } finally {
-    if (log.includes("Row shell listening on")) child.kill("SIGTERM");
-    await Promise.all([child.status, drain]);
-  }
-}
+import { chrome, root, unitOnly, withShell } from "./browser.ts";
+import { withProxy } from "./wire.ts";
 
 /** Opens the earlier message and toggles its quote in just one session. */
 async function expandConversation(page: Page, other: Page) {
@@ -136,38 +97,7 @@ async function measureChat(
   origin: string,
   compression: boolean,
 ) {
-  const inbound: Buffer[] = [];
-  const outbound: Buffer[] = [];
-  const proxy = createServer((browser) => {
-    const shell = connect(Number(local.split(":")[1]), "127.0.0.1");
-    browser.on("error", () => shell.destroy());
-    shell.on("error", () => browser.destroy());
-    browser.on("close", () => shell.destroy());
-    let request = "";
-    function headers(chunk: Buffer) {
-      request += chunk.toString("latin1");
-      if (!request.includes("\r\n\r\n")) return;
-      browser.off("data", headers);
-      if (request.startsWith("GET /live/")) {
-        // Withhold the extension offer only on the baseline connection.
-        if (!compression) {
-          request = request.replace(/^Sec-WebSocket-Extensions:.*\r\n/im, "");
-        }
-        browser.on("data", (bytes: Buffer) => outbound.push(bytes));
-        shell.on("data", (bytes: Buffer) => inbound.push(bytes));
-      }
-      shell.write(request, "latin1");
-      browser.pipe(shell);
-      shell.pipe(browser);
-    }
-    browser.on("data", headers);
-  });
-  await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-  try {
-    const address = proxy.address();
-    if (!address || typeof address === "string") {
-      throw new Error("Missing proxy");
-    }
+  return await withProxy(local, compression, async (resolver, wire) => {
     const errors: string[] = [];
     let sample: {
       extension?: string;
@@ -185,7 +115,9 @@ async function measureChat(
       await page.getByRole("button", { name: "Show earlier messages" }).click();
       await page.locator("article").nth(30).waitFor();
       const { payload } = await delivery;
-      const response = Buffer.concat(inbound);
+      const { inbound: response, outbound: event } = wire(
+        new URL(socket.url()).pathname,
+      );
       const split = response.indexOf("\r\n\r\n");
       const headers = response.subarray(0, split).toString();
       expect(headers).toMatch(/^HTTP\/1.1 101 /);
@@ -199,7 +131,6 @@ async function measureChat(
       // This gesture sends one binary event and receives one extended-length
       // frame. Count the header and payload, excluding the HTTP upgrade.
       const reply = response.subarray(split + 4);
-      const event = Buffer.concat(outbound);
       expect(event[0]).toBe(compression ? 0xc2 : 0x82);
       expect(reply[0]).toBe(compression ? 0xc2 : 0x82);
       expect(reply[1]).toBe(126);
@@ -215,13 +146,11 @@ async function measureChat(
         "The first seedlings are ready.",
       ).waitFor();
       expect(socket.isClosed()).toBe(false);
-    }, ["--host-resolver-rules=MAP demo.localhost 127.0.0.1:" + address.port]);
+    }, [resolver]);
     expect(errors).toEqual([]);
     if (!sample) throw new Error("Missing conversation frame");
     return sample;
-  } finally {
-    proxy.close();
-  }
+  });
 }
 
 describe("serve", () => {

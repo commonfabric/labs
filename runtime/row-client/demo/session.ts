@@ -9,6 +9,15 @@ import {
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
 
+/** Provisioned viewers whose identities are known before server startup. */
+export interface SessionSigners {
+  /** Signer DIDs in viewer order. */
+  viewers: string[];
+
+  /** Signs the native server's challenge for the selected viewer. */
+  proof(viewer: number, challenge: string): Promise<string>;
+}
+
 /** Opens a challenge-bound session and verifies the principal and executable. */
 export async function openSession(
   origin: string,
@@ -16,14 +25,16 @@ export async function openSession(
   target: { hash: string } | { index: number },
   connect: (url: URL) => WebSocket,
   headers: Record<string, string> = {},
+  signers?: SessionSigners,
 ) {
   const metadata = await (await fetch(origin + "/api/bootstrap")).json();
+  const viewers = signers?.viewers ?? metadata.viewers;
   const instance = "hash" in target
     ? metadata.instances.find((item: { planHash: string }) =>
       item.planHash === target.hash
     )
     : metadata.instances[target.index];
-  if (!instance || !Number.isInteger(viewer) || !metadata.viewers[viewer]) {
+  if (!instance || !Number.isInteger(viewer) || !viewers[viewer]) {
     throw new Error("Unknown instance or development signer");
   }
   const sub: SubscribeMessage = {
@@ -48,13 +59,17 @@ export async function openSession(
     });
   try {
     const challenge = await next();
-    const auth = await fetch(origin + "/auth/dev/" + viewer, {
-      method: "POST",
-      headers: { ...headers, "content-type": "application/json" },
-      body: challenge.data,
-    });
-    if (!auth.ok) throw new Error("Development authentication failed");
-    socket.send((await auth.json()).proof);
+    if (signers) {
+      socket.send(await signers.proof(viewer, challenge.data));
+    } else {
+      const auth = await fetch(origin + "/auth/dev/" + viewer, {
+        method: "POST",
+        headers: { ...headers, "content-type": "application/json" },
+        body: challenge.data,
+      });
+      if (!auth.ok) throw new Error("Development authentication failed");
+      socket.send((await auth.json()).proof);
+    }
     const request = encodeMessage(sub);
     socket.send(request);
     const frame = new Uint8Array((await next()).data);
@@ -65,7 +80,7 @@ export async function openSession(
     if (first.kind !== "first") throw new Error("Subscription refused");
     const ids = new FrameReader(first.identifiers, "payload");
     const sessionId = ids.identifier();
-    if (ids.text() !== metadata.viewers[viewer]) {
+    if (ids.text() !== viewers[viewer]) {
       throw new Error("Unexpected authenticated principal");
     }
     const plans = new FrameReader(first.plans, "payload");
@@ -80,7 +95,7 @@ export async function openSession(
           sub,
           sessionId,
           socket,
-          viewers: metadata.viewers,
+          viewers,
         };
       }
     }

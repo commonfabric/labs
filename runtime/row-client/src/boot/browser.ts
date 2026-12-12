@@ -37,7 +37,9 @@ const mounted = new MutationObserver(() => {
   if (!root.isConnected) closeSession();
 });
 const closeSession = () => host.close();
-const host = new RowClientHost({
+
+/** The host that owns the adopted subscription and its live transport. */
+export const host = new RowClientHost({
   root,
   document: first.document,
   sessionId: config.session,

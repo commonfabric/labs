@@ -18,9 +18,9 @@ import {
 } from "../src/protocol/mod.ts";
 import { transfers } from "./browser-transfers.ts";
 import { build } from "./build-browser.ts";
+import { buildFixture } from "./native-fixture.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
-const core = join(root, "runtime/core");
 
 /** Fixture values named by the source fields in the compiler lock. */
 export interface SeedRow {
@@ -34,66 +34,6 @@ export interface SeedRow {
   subject?: number;
   /** Payload using the compiled record and union layouts. */
   fields: Record<string, unknown>;
-}
-
-/** Runs a build step and propagates a failed exit status. */
-async function run(cmd: string, args: string[]) {
-  const child = new Deno.Command(cmd, {
-    args,
-    cwd: core,
-    stdout: "piped",
-    stderr: "inherit",
-  }).spawn();
-  const output = await child.output();
-  if (!output.success) {
-    throw new Error("Build or installation failed in " + cmd);
-  }
-  return new TextDecoder().decode(output.stdout).trim();
-}
-
-/** Links the loopback fixture loader against the server build. */
-async function fixtureServer(dir: string) {
-  const output = await run("cargo", [
-    "build",
-    "--locked",
-    "--message-format=json-render-diagnostics",
-    "-p",
-    "commonfabric-core-server",
-  ]);
-  const args = [
-    "--edition=2024",
-    "-o",
-    join(dir, "fixture-server"),
-    join(root, "runtime/row-client/demo/fixtures.rs"),
-  ];
-  let server = "";
-  for (const line of output.split("\n")) {
-    const artifact = JSON.parse(line);
-    const name = artifact.target?.name;
-    if (name === "commonfabric-row-server" && artifact.executable) {
-      server = artifact.executable;
-    }
-    if (
-      [
-        "commonfabric_core_ir",
-        "commonfabric_core_store",
-        "commonfabric_core_server",
-        "commonfabric_core_kernel",
-        "commonfabric_core_exec",
-        "tokio",
-        "serde_json",
-      ].includes(name)
-    ) {
-      const lib = artifact.filenames.find((path: string) =>
-        path.endsWith(".rlib")
-      );
-      if (lib) args.push("--extern", name + "=" + lib);
-    }
-  }
-  if (!server) throw new Error("Missing row server.");
-  args.push("-L", "dependency=" + join(server, "../deps"));
-  await run("rustc", args);
-  return join(dir, "fixture-server");
 }
 
 /** Resolves fixture field and relation names against the executable lock. */
@@ -313,6 +253,10 @@ export async function launch(
       args["cache-assets"],
       pattern,
     );
+    const { fixture } = await buildFixture(
+      dir,
+      join(root, "runtime/row-client/demo/fixtures.rs"),
+    );
     const child = new Deno.Command(server, {
       args: [
         ...Array.from(origins.keys()).flatMap((
@@ -320,7 +264,7 @@ export async function launch(
         ) => ["--dev-origin", origin]),
         ...params,
       ],
-      env: { ROW_FIXTURE_SERVER: await fixtureServer(dir) },
+      env: { ROW_FIXTURE_SERVER: fixture },
       stderr: "piped",
     }).spawn();
     const ready = Promise.withResolvers<string>();

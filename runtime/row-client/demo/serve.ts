@@ -22,7 +22,7 @@ import {
   MAX_FRAME_BYTES,
 } from "../src/protocol/mod.ts";
 import { developmentOrigins } from "./origins.ts";
-import { openSession } from "./session.ts";
+import { openSession, type SessionSigners } from "./session.ts";
 import { binarySocket, handshake } from "./ws-deflate.ts";
 
 // Deno supplies origin headers through its extended socket constructor.
@@ -103,6 +103,7 @@ async function handler(
   dir: string,
   origins: ReadonlyMap<string, string>,
   cacheAssets: boolean,
+  signers?: SessionSigners,
 ) {
   const authorities = new Set(origins.values());
   const { root, plans } = JSON.parse(
@@ -177,6 +178,7 @@ async function handler(
       { hash },
       (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
       headers,
+      signers,
     );
     const generation = crypto.randomUUID();
     const live = "/live/" + generation;
@@ -229,7 +231,7 @@ function nativeServer() {
 }
 
 /** Reserves the configured port for the shell and keeps the native port private. */
-async function serve() {
+export async function serve(signers?: SessionSigners) {
   const args = parseArgs(Deno.args, {
     string: ["dev-origin", "dev-principals", "_"],
     collect: ["dev-origin"],
@@ -302,6 +304,7 @@ async function serve() {
       dirname(path),
       origins,
       args["cache-assets"],
+      signers,
     );
     const server = createServer(async (input, output) => {
       try {
@@ -349,4 +352,4 @@ async function serve() {
   }
 }
 
-await serve();
+if (import.meta.main) await serve();
