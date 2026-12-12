@@ -38,6 +38,8 @@ typedef struct {
     int wal_commit_reserved;
 #ifdef __APPLE__
     const char *path;
+    sqlite3_int64 last_synced_wal_size;
+    sqlite3_int64 wal_write_end;
 #endif
 } ObservedFile;
 
@@ -131,9 +133,39 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
         return SQLITE_FULL;
     }
     int result = observed->methods->xWrite(underlying(file), buffer, size, offset);
-    if (result == SQLITE_OK) bytes_written += (uint64_t)size;
+    if (result == SQLITE_OK) {
+        bytes_written += (uint64_t)size;
+#ifdef __APPLE__
+        if (observed->wal_frame_size != 0) {
+            // The first write under the WAL writer lock gives the logical
+            // end of the prior log. A restarted WAL begins at offset zero.
+            if (observed->wal_write_end == 0) {
+                observed->last_synced_wal_size = offset;
+            }
+            if (offset + size > observed->wal_write_end) {
+                observed->wal_write_end = offset + size;
+            }
+        }
+#endif
+    }
     return result;
 }
+
+#ifdef __APPLE__
+/** Discards written WAL bytes that a failed full sync leaves recoverable. */
+static void discard_unsynced_wal(ObservedFile *file) {
+    sqlite3_file *inner = underlying(&file->file);
+    sqlite3_int64 restore_size = file->last_synced_wal_size;
+    if (file->methods->xTruncate(inner, restore_size) == SQLITE_OK) return;
+
+    // Recovery stops at an invalid WAL magic number or frame page number.
+    const unsigned char zero[4] = {0};
+    int result = file->methods->xWrite(inner, zero, sizeof(zero), restore_size);
+    if (result != SQLITE_OK) {
+        sqlite3_log(result, "cannot discard unsynced WAL tail: %s", file->path);
+    }
+}
+#endif
 
 static int Sync(sqlite3_file *file, int flags) {
     ObservedFile *observed = (ObservedFile *)file;
@@ -145,7 +177,16 @@ static int Sync(sqlite3_file *file, int flags) {
         int fd;
         memcpy(&fd, inner + offsetof(UnixFilePrefix, fd), sizeof(fd));
         if (fail_fullfsync || fcntl(fd, F_FULLFSYNC, 0) != 0) {
+            // A checkpoint sync can run on a connection that never wrote
+            // these frames. Cleanup belongs to the writer holding the lock.
+            if (observed->wal_frame_size != 0 &&
+                observed->wal_write_end > observed->last_synced_wal_size) {
+                discard_unsynced_wal(observed);
+            }
             return SQLITE_IOERR_FSYNC;
+        }
+        if (observed->wal_frame_size != 0 && observed->wal_write_end != 0) {
+            observed->last_synced_wal_size = observed->wal_write_end;
         }
         // A newly opened journal also needs its directory entry flushed.
         unsigned short control;
@@ -245,6 +286,9 @@ int cf_store_budget_begin(sqlite3 *db, int page_size, int frames) {
     file->wal_first_frame = 0;
     file->wal_limit_hit = 0;
     file->wal_commit_reserved = 0;
+#ifdef __APPLE__
+    file->wal_write_end = 0;
+#endif
     // SQLite takes the padding policy from the main file and the sector size
     // from the WAL file.
     file->wal_pad_commit = !(main->pMethods->xDeviceCharacteristics(main) &

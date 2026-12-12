@@ -686,19 +686,26 @@ mod tests {
     #[test]
     fn t_store_7_commit_fails_if_fullfsync_fails() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().join("failed-fullfsync")).unwrap();
-        let write = |store: &mut Store, value: u8| {
+        let path = dir.path().join("failed-fullfsync");
+        let mut store = Store::open(&path).unwrap();
+        let write = |store: &mut Store, value: &str| {
             store.transact(|db, _| {
                 db.execute(
                     "INSERT OR REPLACE INTO meta VALUES ('durability', ?)",
-                    [[value]],
+                    [value],
                 )?;
                 Ok(())
             })
         };
-        write(&mut store, 1).unwrap();
+        let read = |db: &Database| {
+            db.query("SELECT v FROM meta WHERE k = 'durability'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        write(&mut store, "before").unwrap();
         store.take_work();
-        let error = probe::with_failed_fullfsync(|| write(&mut store, 2)).unwrap_err();
+        let error = probe::with_failed_fullfsync(|| write(&mut store, "failed")).unwrap_err();
         assert!(
             matches!(error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
             if error.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC)
@@ -707,6 +714,29 @@ mod tests {
         assert_eq!(work.syncs, 1, "{work:?}");
         assert_eq!(work.full_syncs, 0, "{work:?}");
         assert_eq!(work.transactions, 0, "{work:?}");
+        assert_eq!(read(&store.db), ["before"]);
+
+        // Keep the WAL through close so reopening rebuilds the index from it.
+        let mut reader = store.reader().unwrap();
+        reader
+            .db
+            .db
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )
+            .unwrap();
+        reader
+            .read(|snapshot| {
+                drop(store);
+                assert_eq!(read(snapshot.db), ["before"]);
+                Ok(())
+            })
+            .unwrap();
+        drop(reader);
+        std::fs::remove_file(dir.path().join("failed-fullfsync-shm")).unwrap();
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(read(&reopened.db), ["before"]);
     }
 
     #[test]
