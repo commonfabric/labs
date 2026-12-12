@@ -136,8 +136,8 @@ impl Snapshot<'_> {
         }
         // Keep all SQL on this snapshot. While the reader fetches the next
         // set of blobs, workers verify and decode the previous ranges.
-        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-        let size = raw.len().div_ceil(width).max(1024);
+        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+        let size = raw.len().div_ceil(width).max(512);
         let count = raw.len();
         let catalog = self.catalog;
         let table = table.as_str();
@@ -643,8 +643,8 @@ impl RawRow {
         }
         let layout = catalog.layout(table, Layout::payload_layout(&self.payload)?)?;
         let mut query_error = None;
-        let unpacked = layout.decode(&self.payload, |hash| match blobs.get(db, hash) {
-            Ok(bytes) => bytes.map(<[u8]>::to_vec),
+        let unpacked = layout.decode_with(&self.payload, |hash, kind| match blobs.get(db, hash) {
+            Ok(bytes) => bytes.map(|bytes| kind.load(bytes)),
             Err(error) => {
                 query_error = Some(error);
                 None
@@ -986,7 +986,7 @@ fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
     }
 }
 
-type BlobBytes = Option<Arc<Vec<u8>>>;
+type BlobBytes = Option<Arc<[u8]>>;
 type BlobEntry = ([u8; 32], BlobBytes);
 
 #[derive(Default)]
@@ -1007,6 +1007,7 @@ impl BlobCache {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
+        fetched.reserve(keys.len());
         let mut values = Vec::with_capacity(keys.len());
         db.run(|conn| {
             let mut statement = conn.prepare_cached(FETCH_BLOB)?;
@@ -1016,7 +1017,7 @@ impl BlobCache {
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let mut bytes = None;
                         db.visit_rows(&mut statement, [&hash], |row| {
-                            bytes = Some(Arc::new(row.get::<_, Vec<u8>>(0)?));
+                            bytes = Some(Arc::from(blob_bytes(row)?));
                             Ok(false)
                         })?;
                         entry.insert(bytes)
@@ -1033,12 +1034,7 @@ impl BlobCache {
         Self {
             bytes: values
                 .into_iter()
-                .map(|(hash, bytes)| {
-                    (
-                        hash,
-                        bytes.filter(|v| Sha256::digest(v.as_slice()).as_slice() == hash),
-                    )
-                })
+                .map(|(hash, bytes)| (hash, bytes.filter(|v| Sha256::digest(v).as_slice() == hash)))
                 .collect(),
         }
     }
@@ -1048,14 +1044,14 @@ impl BlobCache {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let Some(bytes) =
-                    fetch_blob(db.ok_or(Error::Format("Missing scanned blob"))?, hash)?
+                    verified_blob(db.ok_or(Error::Format("Missing scanned blob"))?, hash)?
                 else {
                     return Ok(None);
                 };
-                entry.insert(Some(Arc::new(bytes)))
+                entry.insert(Some(bytes))
             }
         };
-        Ok(bytes.as_deref().map(Vec::as_slice))
+        Ok(bytes.as_deref())
     }
 }
 
@@ -1089,10 +1085,25 @@ fn column_bytes<'a>(
 
 /// Loads a blob whose bytes match its address.
 pub(crate) fn fetch_blob(db: &Database, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-    Ok(db
-        .query(FETCH_BLOB, [hash], |row| row.get(0))?
-        .pop()
-        .filter(|bytes: &Vec<u8>| Sha256::digest(bytes).as_slice() == hash))
+    verified_blob(db, hash)
+}
+
+fn blob_bytes<'a>(row: &'a SqlRow<'_>) -> Result<&'a [u8]> {
+    row.get_ref(0)?
+        .as_blob()
+        .map_err(|_| Error::Format("Invalid blob bytes"))
+}
+
+fn verified_blob<T: for<'a> From<&'a [u8]>>(db: &Database, hash: &[u8; 32]) -> Result<Option<T>> {
+    let mut value = None;
+    db.scan(FETCH_BLOB, [hash], |row| {
+        let bytes = blob_bytes(row)?;
+        if Sha256::digest(bytes).as_slice() == hash {
+            value = Some(T::from(bytes));
+        }
+        Ok(false)
+    })?;
+    Ok(value)
 }
 
 /// Adds a durable reference to a blob, checking its identity and reference count.
