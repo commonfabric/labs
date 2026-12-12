@@ -57,7 +57,7 @@ use crate::{
         browser::{Browser, Catalog, Endpoint, Root},
     },
     session::{Outbound, Session},
-    source::{Lowerer, PatternCommand, PatternService, SaveError, decode_bundle, wire},
+    source::{NativeEmitter, PatternCommand, PatternService, SaveError, decode_bundle, wire},
 };
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
@@ -327,7 +327,6 @@ struct HttpState {
     // Bound the number of transport lookups queued on the reader pool.
     lookups: Arc<Semaphore>,
     compiler: Arc<CompilePool>,
-    lowerer: Arc<Lowerer>,
     compile_slots: Arc<Semaphore>,
     compile_frame: usize,
     routes: Routes,
@@ -445,7 +444,6 @@ async fn listen(
     compile: CompileConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> HostResult<()> {
-    let lowerer = Arc::new(Lowerer::new(&compile));
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -475,7 +473,6 @@ async fn listen(
         sources: Mutex::default(),
         source_reads: Semaphore::new(8),
         compiler,
-        lowerer,
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
         lookups: Arc::new(Semaphore::new(8)),
@@ -1057,7 +1054,7 @@ impl Connection {
                         queue.clone(),
                         binding,
                         &state.compiler,
-                        state.lowerer.clone(),
+                        Arc::new(NativeEmitter),
                     );
                     reply(
                         service

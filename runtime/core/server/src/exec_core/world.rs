@@ -72,7 +72,7 @@ pub(super) fn rows(
             if let Some(row) = source.row(slot)
                 && visible(plan, relation, &row, p)
             {
-                rows.push(ConfirmedRow { relation, row });
+                rows.push(confirmed_row(relation, row));
             }
         }
     }
@@ -197,10 +197,7 @@ impl Worlds {
             if let Some(row) = current
                 && visible(plan, k.relation, &row, p)
             {
-                changed.push(ConfirmedRow {
-                    relation: k.relation,
-                    row,
-                });
+                changed.push(confirmed_row(k.relation, row));
             }
         }
         for row in &changed {

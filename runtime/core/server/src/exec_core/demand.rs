@@ -275,7 +275,7 @@ impl Demand {
                     for value in row.fields.values() {
                         collect(value, &mut pending)
                     }
-                    result.push(ConfirmedRow { relation, row });
+                    result.push(confirmed_row(relation, row));
                     break;
                 }
             }

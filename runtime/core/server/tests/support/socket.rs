@@ -97,13 +97,24 @@ pub(super) async fn connect(
     signer: u8,
     paint: bool,
 ) -> (Socket, FirstMessage) {
+    connect_view(addr, n, hash, signer, paint, fixture::VIEW.0).await
+}
+
+pub(super) async fn connect_view(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
     let mut socket = authenticate(addr, n, signer).await;
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,
         space: vec![n; 32],
         instance: hash.0.to_vec(),
-        view: fixture::VIEW.0,
+        view,
         parameters: vec![],
         window: ViewWindow {
             cursor: vec![],
