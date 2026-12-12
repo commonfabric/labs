@@ -1422,9 +1422,10 @@ const createRoom = (
   );
   // A member named by principal alone has no profile to offer the room
   // through, so `offerRooms` queues a notice for them.
-  // TODO(manager-member-surface): Grant, offer and notice no one but this
-  // user once `createGroup` no longer takes `members` or `profiles` and a
-  // direct start names its counterpart's profile.
+  // TODO(manager-member-surface): Grant and offer the room to no one but a
+  // direct room's counterpart, and queue no notice, once `createGroup` no
+  // longer takes `members` or `profiles` and a direct start names its
+  // counterpart's profile.
   const offered = offerTo.map(({ recipient }) => recipient);
   const told: OfferedMember[] = [
     ...offerTo,
