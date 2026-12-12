@@ -217,8 +217,8 @@ impl Pending {
             world,
             &event_session,
             identity,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
+            &PlanTable::new(),
+            &PlanTable::new(),
         )
         .run_handler(handler, self.args.clone(), self.ordinal, labels, BUDGET);
         let Ok(run) = run else {

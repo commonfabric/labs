@@ -107,7 +107,7 @@ mod query;
 mod template;
 
 pub use function::*;
-pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable};
+pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, stable_sort_by};
 pub use policy::*;
 pub use query::*;
 pub use template::*;

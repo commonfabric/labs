@@ -385,6 +385,16 @@ impl QueryCheck<'_, '_> {
         )
     }
 
+    fn array_sources(&self, index: usize, sources: &[QueryEdge], params: &[TypeId]) -> Check {
+        for (source, &parameter) in sources.iter().zip(params) {
+            require(
+                matches!(self.schema.ty(parameter)?, TypeDef::Array { element } if *element == self.edge(source, index)?),
+                QueryOperatorType,
+            )?;
+        }
+        Ok(())
+    }
+
     fn consumer_argument(
         &self,
         function: FunctionId,
@@ -948,25 +958,17 @@ impl QueryCheck<'_, '_> {
                 first,
             } => {
                 require(!first || *filter, QueryOperatorType)?;
-                let mut params = Vec::new();
                 let (actual, result) = s.pure(*function)?;
                 require(
                     actual.len() == sources.len() + arguments.len() + 1,
                     FunctionSignature,
                 )?;
-                for (source, &ty) in sources.iter().zip(actual) {
-                    require(
-                        matches!(s.ty(ty)?,TypeDef::Array{element} if *element==edge(source)?),
-                        QueryOperatorType,
-                    )?;
-                    params.push(ty);
-                }
+                self.array_sources(index, sources, actual)?;
                 for (&parameter, argument) in actual[sources.len()..].iter().zip(arguments) {
                     self.consumer_argument(*function, parameter, argument)?;
-                    params.push(parameter);
                 }
-                params.push(edge(from)?);
-                self.function(*function, &params)?;
+                require(actual.last() == Some(&edge(from)?), FunctionSignature)?;
+                self.function_dependencies(*function)?;
                 if *filter {
                     equal(edge(from)?)?;
                     require(matches!(s.ty(result)?, TypeDef::Bool), QueryOperatorType)?;
@@ -990,12 +992,7 @@ impl QueryCheck<'_, '_> {
                 for (&parameter, argument) in params[sources.len()..].iter().zip(arguments) {
                     self.consumer_argument(*function, parameter, argument)?;
                 }
-                for (&parameter, source) in params.iter().zip(sources) {
-                    require(
-                        matches!(s.ty(parameter)?, TypeDef::Array { element } if *element == edge(source)?),
-                        QueryOperatorType,
-                    )?;
-                }
+                self.array_sources(index, sources, params)?;
                 require(
                     matches!(s.ty(result)?, TypeDef::Array { element } if *element == out),
                     QueryOperatorType,

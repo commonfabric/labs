@@ -598,7 +598,11 @@ impl<'a> Reader<'a> {
     }
 
     fn vec_entries<T: Wire>(&mut self, count: usize) -> Result<Vec<T>> {
-        (0..count).map(|_| T::read(self)).collect()
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            entries.push(T::read(self)?);
+        }
+        Ok(entries)
     }
 
     fn map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Result<PlanMap<K, V>> {

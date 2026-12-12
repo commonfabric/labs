@@ -139,12 +139,7 @@ impl Machine<'_, '_, '_> {
         let sort_cost =
             |n: usize| (n as u64).saturating_mul(u64::from(usize::BITS - n.leading_zeros()));
         self.charge(sort_cost(records.len()))?;
-        keys.sort_by_key(|k| {
-            world
-                .row_order
-                .get(k)
-                .map_or((true, 0), |(position, _)| (false, *position))
-        });
+        world.sort_keys(&mut keys);
         self.charge(self.overlay.staged.len() as u64)?;
         let mut reordered = false;
         for i in 0..self.overlay.staged.len() {
@@ -512,7 +507,7 @@ impl Machine<'_, '_, '_> {
         }
         let observed = self.labels.resolve(&label)?;
         evidence.extend_from_slice(observed.integrity());
-        evidence.sort();
+        stable_sort_by(&mut evidence, Ord::cmp);
         evidence.dedup();
         let value = FactoredLabel::new(
             Label {
@@ -726,7 +721,7 @@ impl Machine<'_, '_, '_> {
             }
             if let Change::Create(key, row) = &mut entry.change {
                 row.existence = self.joined(admission.as_ref(), &row.existence)?;
-                for (field, value) in &mut row.fields {
+                for (field, value) in row.fields.iter_mut() {
                     *value = self.with_branch(value.clone())?;
                     value.label =
                         self.attest(key, *field, &value.value, value.label.clone(), true)?;
@@ -869,7 +864,7 @@ impl Machine<'_, '_, '_> {
             relation,
             id: self.created_id(site)?,
         };
-        let mut values = std::collections::BTreeMap::new();
+        let mut values = PlanTable::new();
         let existence = self.operation_label()?;
         for (field, definition) in &definition.fields {
             self.charge(1)?;

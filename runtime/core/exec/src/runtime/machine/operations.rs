@@ -1,7 +1,5 @@
 //! Evaluation of the plan instruction table.
 
-use std::collections::BTreeMap;
-
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_oplib::{search, vector};
 
@@ -65,8 +63,10 @@ impl Machine<'_, '_, '_> {
         entries: &[RecordEntry],
         base: Option<ValueId>,
     ) -> Step<Value> {
+        // Evaluate in instruction order, then sort once. A replacement
+        // follows the base field and wins when the table coalesces keys.
         let mut fields = match base {
-            None => BTreeMap::new(),
+            None => Vec::new(),
             Some(id) => {
                 let source = self.arg(frame, id)?;
                 self.branch_on()?;
@@ -74,16 +74,18 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 };
                 self.charge(data.len() as u64)?;
-                data.clone()
+                data.iter()
+                    .map(|(&key, value)| (key, value.clone()))
+                    .collect()
             }
         };
         self.charge(entries.len() as u64)?;
         let shape = self.operands.clone();
         for entry in entries {
-            fields.insert(entry.field, self.arg(frame, entry.value)?);
+            fields.push((entry.field, self.arg(frame, entry.value)?));
         }
         self.operands = shape;
-        Ok(Value::Record(fields))
+        Ok(Value::Record(fields.into_iter().collect()))
     }
 
     fn message(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
@@ -532,36 +534,33 @@ impl Machine<'_, '_, '_> {
             CollectionMove {
                 collection,
                 occurrence,
-                before,
-            } => {
-                let collection = self.arg(frame, *collection)?;
-                let occurrence = self.arg(frame, *occurrence)?;
-                let before = before.map(|value| self.arg(frame, value)).transpose()?;
-                self.branch_on()?;
-                let handle = Self::handle(&collection)?;
-                let edit = CollectionEdit::Move {
-                    collection,
-                    occurrence,
-                    before,
-                };
-                self.stage(
-                    frame,
-                    Destination::Collection(handle),
-                    Change::Collection(edit),
-                )?;
-                return Ok(None);
+                ..
             }
-            CollectionRemove {
+            | CollectionRemove {
                 collection,
                 occurrence,
             } => {
                 let collection = self.arg(frame, *collection)?;
                 let occurrence = self.arg(frame, *occurrence)?;
+                let before = match instruction.operation {
+                    CollectionMove { before, .. } => {
+                        before.map(|value| self.arg(frame, value)).transpose()?
+                    }
+                    _ => None,
+                };
                 self.branch_on()?;
                 let handle = Self::handle(&collection)?;
-                let edit = CollectionEdit::Remove {
-                    collection,
-                    occurrence,
+                let edit = if matches!(instruction.operation, CollectionMove { .. }) {
+                    CollectionEdit::Move {
+                        collection,
+                        occurrence,
+                        before,
+                    }
+                } else {
+                    CollectionEdit::Remove {
+                        collection,
+                        occurrence,
+                    }
                 };
                 self.stage(
                     frame,
@@ -577,7 +576,7 @@ impl Machine<'_, '_, '_> {
                     .ok_or(RunFault::InvalidPlan)?;
                 Value::Reference(Reference::Pattern {
                     use_id: *sub_plan,
-                    bindings: BTreeMap::new(),
+                    bindings: PlanTable::new(),
                 })
             }
             PatternBind {
@@ -591,7 +590,7 @@ impl Machine<'_, '_, '_> {
                 let reference = Datum::new(
                     Value::Reference(Reference::Pattern {
                         use_id: *sub_plan,
-                        bindings: BTreeMap::new(),
+                        bindings: PlanTable::new(),
                     }),
                     self.operation_label()?,
                 );
@@ -699,7 +698,7 @@ impl Machine<'_, '_, '_> {
                     )
                 };
                 let label = response.label.clone();
-                let mut fields = BTreeMap::new();
+                let mut fields = PlanTable::new();
                 let pending = match &*response.value {
                     Value::Undefined => true,
                     Value::Text(_) => {
@@ -816,7 +815,7 @@ impl Machine<'_, '_, '_> {
         &mut self,
         frame: &Frame<'_>,
         reference: &Datum,
-        additions: &BTreeMap<InputId, ValueId>,
+        additions: &PlanTable<InputId, ValueId>,
     ) -> Step<Value> {
         let Reference::Pattern { use_id, bindings } = Self::reference(reference)? else {
             return Err(RunFault::InvalidValue.into());
@@ -841,7 +840,7 @@ impl Machine<'_, '_, '_> {
         frame: &Frame<'_>,
         use_id: SubPlanUseId,
         reference: &Datum,
-        bindings: &BTreeMap<InputId, ValueId>,
+        bindings: &PlanTable<InputId, ValueId>,
     ) -> Step<Option<Slot>> {
         let site = self
             .plan
@@ -876,7 +875,7 @@ impl Machine<'_, '_, '_> {
         };
         let label = self.operation_label()?;
         let record = |position: usize, rank, spans| {
-            let mut fields = BTreeMap::from([
+            let mut fields = PlanTable::from([
                 (0, Datum::new(Value::Int(position as i64), label.clone())),
                 (
                     1,
@@ -984,7 +983,7 @@ impl Machine<'_, '_, '_> {
                     let comparisons =
                         matches.len() as u64 * u64::from(matches.len().next_power_of_two().ilog2());
                     self.charge(comparisons)?;
-                    matches.sort_by(|(_, left), (_, right)| left.total_cmp(right));
+                    stable_sort_by(&mut matches, |a, b| a.1.total_cmp(&b.1));
                     for (position, distance) in matches {
                         self.allocate(512)?;
                         ranks.push(record(position, distance, None));

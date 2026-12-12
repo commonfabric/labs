@@ -83,7 +83,7 @@ pub struct FrameSnapshot<'a> {
     pub instance: &'a [u8],
     pub identity: &'a commonfabric_core_ir::identity::SpaceIdentity,
     pub bindings: Option<&'a dyn crate::eval::QueryBindings>,
-    pub policies: Option<&'a BTreeMap<PolicyId, commonfabric_core_kernel::TimedLabel>>,
+    pub policies: Option<&'a PlanTable<PolicyId, commonfabric_core_kernel::TimedLabel>>,
 }
 
 /// Releases whole batches of labeled edits on a frame boundary.
@@ -150,8 +150,8 @@ impl SubscriptionManager {
         let mut frame = Frame::new(labels, counters, fuel);
         let mut renderer = self.renderer.clone();
         let mut pending = BTreeMap::new();
-        let bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
+        let bindings = PlanTable::new();
+        let authority = PlanTable::new();
         for (&id, entry) in &self.entries {
             if entry.request.plan != plan.hash()
                 || entry.request.space != space
@@ -449,7 +449,7 @@ impl<'a> Frame<'a> {
                 rows.push(row.clone());
                 continue;
             }
-            let mut fields = BTreeMap::new();
+            let mut fields = PlanTable::new();
             for (&id, value) in row.fields()? {
                 if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?

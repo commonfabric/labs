@@ -346,7 +346,7 @@ pub fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>, Refusal> {
 pub(crate) fn check_roles(
     plan: &ir::ExecutablePlan,
     relation: ir::RelationId,
-    resolved: Option<&std::collections::BTreeMap<ir::PolicyId, TimedLabel>>,
+    resolved: Option<&ir::PlanTable<ir::PolicyId, TimedLabel>>,
     authority: Option<&TimedLabel>,
     clearance: &Clearance,
     labels: &mut LabelDictionary,
@@ -455,14 +455,14 @@ pub(crate) fn resolve(
             integrity: id.and_then(|id| world.integrity.get(&id).cloned()),
         })
     };
+    // Field destinations precede all memberships in key order.
+    let mut memberships = Vec::new();
     for (&relation, def) in &plan.relations {
         let p = &def.policies;
         let floor = get(p.declared_floor)?;
         let existence = get(p.existence)?;
         world.existence.insert(relation, existence);
-        world
-            .destinations
-            .insert(Destination::Membership(relation), write(p.write_ceiling)?);
+        memberships.push((Destination::Membership(relation), write(p.write_ceiling)?));
         for (&field, definition) in &def.fields {
             let declared = labels
                 .join_ids(&floor, &get(definition.floor)?)
@@ -488,6 +488,7 @@ pub(crate) fn resolve(
                 .insert(Destination::Field(relation, field), destination);
         }
     }
+    world.destinations.extend(memberships);
     Ok(())
 }
 

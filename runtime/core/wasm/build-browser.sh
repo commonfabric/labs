@@ -20,9 +20,13 @@ output=$(mktemp "$1.XXXXXXXX")
 trap 'rm -f "$output"' EXIT
 if command -v wasm-opt >/dev/null 2>&1; then
   # Share generic bodies, then fold identical wrappers created by the merge.
-  # The full -Oz pipeline shrinks raw bytes but increases the gzip size.
-  wasm-opt --all-features --duplicate-function-elimination \
-    --merge-similar-functions --duplicate-function-elimination "$input" -o "$output"
+  # Fold constants and simplify branches without the inlining and local
+  # rewrites of -Oz, which cost gzip bytes on this module.
+  wasm-opt --all-features --shrink-level=2 \
+    --duplicate-function-elimination --merge-similar-functions \
+    --duplicate-function-elimination --precompute-propagate --vacuum \
+    --remove-unused-brs --optimize-instructions --vacuum --dce \
+    "$input" -o "$output"
   raw_gzip=$(gzip -n -9 -c <"$input" | wc -c)
   optimized_gzip=$(gzip -n -9 -c <"$output" | wc -c)
   printf 'Browser Wasm (raw, gzip): Cargo (%d, %d), wasm-opt dedup (%d, %d)\n' \

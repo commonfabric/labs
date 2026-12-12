@@ -7,7 +7,7 @@ impl Read<'_, '_> {
         &mut self,
         rows: &[OutputRow],
         key: FunctionId,
-        aggregates: &BTreeMap<FieldId, Aggregate>,
+        aggregates: &PlanTable<FieldId, Aggregate>,
         (site, row_type): (SiteId, TypeId),
     ) -> Result<Rows, Refusal> {
         let columns = columns(self.evaluator.plan(), row_type)?;
@@ -50,9 +50,9 @@ impl Read<'_, '_> {
                         .len()
                         .saturating_mul(members.len().ilog2() as usize + 1),
                 )?;
-                members.sort_by_key(|row| row.id);
+                stable_sort_by(&mut members, |a, b| a.id.cmp(&b.id));
             }
-            let mut fields = BTreeMap::from([(key_field, key)]);
+            let mut fields = PlanTable::from([(key_field, key)]);
             for (field, aggregate) in aggregates {
                 let ty = columns.get(&field.0).ok_or(Refusal::InvalidInput)?;
                 let rows = if aggregate.kind == AggregateKind::Collect {
@@ -169,7 +169,7 @@ impl Read<'_, '_> {
             let record = match &*value.value {
                 Value::Record(fields) if fields.keys().eq(columns.keys()) => value,
                 _ if columns.len() == 1 => Datum::new(
-                    Value::Record(BTreeMap::from([(
+                    Value::Record(PlanTable::from([(
                         *columns.keys().next().expect("one column"),
                         value,
                     )])),

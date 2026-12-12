@@ -109,19 +109,19 @@ pub(crate) struct Scene {
 pub(crate) struct Node {
     template: TemplateId,
     row: Option<OutputRow>,
-    holes: BTreeMap<HoleId, Datum>,
+    holes: PlanTable<HoleId, Datum>,
     regions: Vec<(Option<u32>, Option<Node>)>,
     lists: Vec<Vec<(Id, Node)>>,
 }
 
 impl Scene {
     /// Combines one prediction with its preceding visible snapshot before diffing.
-    pub(crate) fn predict(&mut self, next: &Self, template: TemplateId, holes: &BTreeSet<HoleId>) {
+    pub(crate) fn predict(&mut self, next: &Self, template: TemplateId, holes: &PlanKeys<HoleId>) {
         fn visit(
             current: &mut Node,
             next: &Node,
             template: TemplateId,
-            holes: &BTreeSet<HoleId>,
+            holes: &PlanKeys<HoleId>,
             definitions: &BTreeMap<TemplateId, Registration>,
         ) {
             if current.template != next.template {
@@ -269,7 +269,7 @@ impl Builder<'_, '_, '_> {
         let mut node = Node {
             template: id,
             row: row.cloned(),
-            holes: BTreeMap::new(),
+            holes: PlanTable::new(),
             regions: Vec::new(),
             lists: Vec::new(),
         };
@@ -287,7 +287,7 @@ impl Builder<'_, '_, '_> {
         self.visit(&definition.root, &mut node, depth)?;
         node.holes.retain(|id, _| targets.contains_key(id));
         // Keep the typed row for captures and selectors. Text holes display the case name.
-        for (id, datum) in &mut node.holes {
+        for (id, datum) in node.holes.iter_mut() {
             let hole = &definition.holes[id];
             if hole.sink != SinkClass::Text {
                 continue;

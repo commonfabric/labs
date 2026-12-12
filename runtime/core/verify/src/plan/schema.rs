@@ -409,7 +409,7 @@ impl<'a> Schema<'a> {
     }
 
     pub fn constants(&self) -> Check<CompiledRegexes> {
-        let mut regexes = BTreeMap::new();
+        let mut regexes = PlanTable::new();
         for (index, constant) in self.plan.constants.iter().enumerate() {
             match constant {
                 Constant::Value { ty, value } => {

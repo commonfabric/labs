@@ -9,7 +9,9 @@ use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod derived;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod indexed;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod invalidation;
 pub(crate) mod library;
 mod order;
@@ -62,7 +64,7 @@ pub trait QueryBindings {
     fn input(
         &self,
         input: InputId,
-        parameters: &BTreeMap<ParameterId, Datum>,
+        parameters: &PlanTable<ParameterId, Datum>,
     ) -> Result<QueryOutput, Refusal>;
 
     /// Resolves a point reference within a field-owned collection.
@@ -85,9 +87,9 @@ pub struct Evaluator<'a> {
     pub audit: Option<&'a Audit<'a>>,
     pub reader: Option<&'a dyn SnapshotReader>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
-    pub bindings: &'a BTreeMap<InputId, Vec<OutputRow>>,
-    pub policies: Option<&'a BTreeMap<PolicyId, TimedLabel>>,
-    pub writer_authority: &'a BTreeMap<RelationId, TimedLabel>,
+    pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
+    pub policies: Option<&'a PlanTable<PolicyId, TimedLabel>>,
+    pub writer_authority: &'a PlanTable<RelationId, TimedLabel>,
     #[cfg(not(target_arch = "wasm32"))]
     pub postings: Option<&'a postings::Postings<'a>>,
     pub(crate) delivered: Option<&'a crate::client::views::Delivered>,
@@ -101,8 +103,8 @@ impl<'a> Evaluator<'a> {
         world: &'a World,
         session: &'a Session,
         identity: &'a SpaceIdentity,
-        bindings: &'a BTreeMap<InputId, Vec<OutputRow>>,
-        writer_authority: &'a BTreeMap<RelationId, TimedLabel>,
+        bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
+        writer_authority: &'a PlanTable<RelationId, TimedLabel>,
     ) -> Self {
         Self {
             plan: plan.executable(),

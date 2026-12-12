@@ -50,12 +50,12 @@ impl OutputRow {
     }
 
     /// The columns of the result row.
-    pub fn fields(&self) -> Result<&BTreeMap<u32, Datum>, Refusal> {
+    pub fn fields(&self) -> Result<&PlanTable<u32, Datum>, Refusal> {
         record(&self.record)
     }
 }
 
-pub(super) fn record(value: &Datum) -> Result<&BTreeMap<u32, Datum>, Refusal> {
+pub(super) fn record(value: &Datum) -> Result<&PlanTable<u32, Datum>, Refusal> {
     match &*value.value {
         Value::Record(fields) => Ok(fields),
         _ => Err(Refusal::InvalidInput),
@@ -67,7 +67,7 @@ pub(super) fn record(value: &Datum) -> Result<&BTreeMap<u32, Datum>, Refusal> {
 pub struct QueryOutput {
     pub rows: Vec<OutputRow>,
     pub existence: TimedLabel,
-    pub cursors: BTreeMap<Id, QueryCursor>,
+    pub cursors: PlanTable<Id, QueryCursor>,
 }
 
 pub(super) fn recompute(
@@ -140,8 +140,8 @@ pub(super) fn evaluate(
 }
 
 type Rows = Vec<OutputRow>;
-type Params<'a> = BTreeMap<ParameterId, (&'a Parameter, Datum)>;
-type GraphOutput = (Rows, BTreeMap<Id, QueryCursor>);
+type Params<'a> = PlanTable<ParameterId, (&'a Parameter, Datum)>;
+type GraphOutput = (Rows, PlanTable<Id, QueryCursor>);
 
 struct Read<'a, 'b> {
     evaluator: &'a Evaluator<'a>,
@@ -230,7 +230,7 @@ impl Read<'_, '_> {
             .ok_or(Refusal::Missing)?;
 
         let mut caller = arguments.iter();
-        let mut params = Params::new();
+        let mut params = Vec::new();
         for parameter in &query.parameters {
             self.charge(1)?;
             let value = match parameter.source {
@@ -267,8 +267,9 @@ impl Read<'_, '_> {
             } else {
                 self.availability(parameter.id, &mut Vec::new(), parameter.ty, &value)?;
             }
-            params.insert(parameter.id, (parameter, value));
+            params.push((parameter.id, (parameter, value)));
         }
+        let params: Params = params.into_iter().collect();
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
         }
@@ -361,7 +362,7 @@ impl Read<'_, '_> {
             self.charge(rows.len())?;
             results.push(rows);
         }
-        let mut cursors = BTreeMap::new();
+        let mut cursors = Vec::new();
         let rows = results.pop().ok_or(Refusal::InvalidInput)?;
         if let Operator::Window { spec, .. } = &query.nodes[end].operator {
             for row in &rows {
@@ -371,7 +372,7 @@ impl Read<'_, '_> {
                 let [fields @ .., input_order, _] = keys.as_slice() else {
                     return Err(Refusal::InvalidInput);
                 };
-                cursors.insert(
+                cursors.push((
                     row.id,
                     QueryCursor {
                         id: row.id,
@@ -388,10 +389,10 @@ impl Read<'_, '_> {
                             })
                             .collect(),
                     },
-                );
+                ));
             }
         }
-        Ok((rows, cursors))
+        Ok((rows, cursors.into_iter().collect()))
     }
 
     /// Keeps host reason scopes for verified consumers without explicit guard operands.
@@ -448,14 +449,7 @@ impl Read<'_, '_> {
                 filter,
                 first,
             } => {
-                let mut args = self.query_arrays(sources, graph)?;
-                let mut guarded = Vec::new();
-                for argument in arguments {
-                    if matches!(argument, QueryArgument::GuardedParameter { .. }) {
-                        guarded.push(args.len());
-                    }
-                    args.push(self.argument(argument, params)?);
-                }
+                let (args, guarded) = self.query_arguments(sources, graph, arguments, params)?;
                 let mut output = Vec::new();
                 for row in rows(from) {
                     self.charge(args.len() + 1)?;
@@ -538,7 +532,7 @@ impl Read<'_, '_> {
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
                     return self.binding(*input);
                 }
-                let mut values = BTreeMap::new();
+                let mut values = PlanTable::new();
                 for (id, argument) in arguments {
                     let value = self.argument(argument, params)?;
                     self.value(&value)?;
@@ -710,16 +704,29 @@ impl Read<'_, '_> {
                 }
                 // Apply has untraced output. These keys address positions in
                 // this recomputation's output and are never allocation causes.
-                Ok(items.iter().enumerate().map(|(index, record)| {
-                    let id = mint(self.evaluator.identity, &Cause::Derived {
-                        site: SiteId(site),
-                        from: Derivation::SubKey {
-                            input: "cfrow1:0000000000000000000000000000000000000000000000000000000000000000".parse().expect("zero identifier"),
-                            key: commonfabric_core_ir::identity::IdentityKey::Integer(index as i64),
-                        },
-                    });
-                    OutputRow { id, record: record.clone(), order: Rc::new(QueryOrder::Ordinal(index as u64)) }
-                }).collect())
+                Ok(items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, record)| {
+                        let id = mint(
+                            self.evaluator.identity,
+                            &Cause::Derived {
+                                site: SiteId(site),
+                                from: Derivation::SubKey {
+                                    input: Id::from_bytes([0; 32]),
+                                    key: commonfabric_core_ir::identity::IdentityKey::Integer(
+                                        index as i64,
+                                    ),
+                                },
+                            },
+                        );
+                        OutputRow {
+                            id,
+                            record: record.clone(),
+                            order: Rc::new(QueryOrder::Ordinal(index as u64)),
+                        }
+                    })
+                    .collect())
             }
             Operator::ApplyWithArguments {
                 sources,
@@ -727,14 +734,7 @@ impl Read<'_, '_> {
                 function,
                 site,
             } => {
-                let mut args = self.query_arrays(sources, graph)?;
-                let mut guarded = Vec::new();
-                for argument in arguments {
-                    if matches!(argument, QueryArgument::GuardedParameter { .. }) {
-                        guarded.push(args.len());
-                    }
-                    args.push(self.argument(argument, params)?);
-                }
+                let (args, guarded) = self.query_arguments(sources, graph, arguments, params)?;
                 let result = self.call(*function, args, &guarded)?;
                 self.observe(&result.label)?;
                 let Value::Array(items) = &*result.value else {
@@ -808,6 +808,25 @@ impl Read<'_, '_> {
                 self.bound_output(provider.project(&node.operator, rows(from))?)
             }
         }
+    }
+
+    /// Records guarded argument positions after the leading source arrays.
+    fn query_arguments(
+        &mut self,
+        sources: &[QueryEdge],
+        graph: &[Rows],
+        arguments: &[QueryArgument],
+        params: &Params<'_>,
+    ) -> Result<(Vec<Datum>, Vec<usize>), Refusal> {
+        let mut args = self.query_arrays(sources, graph)?;
+        let mut guarded = Vec::new();
+        for argument in arguments {
+            if matches!(argument, QueryArgument::GuardedParameter { .. }) {
+                guarded.push(args.len());
+            }
+            args.push(self.argument(argument, params)?);
+        }
+        Ok((args, guarded))
     }
 
     /// Packs source rows in their current order and labels the array shape.
@@ -886,14 +905,7 @@ impl Read<'_, '_> {
         let world = self.evaluator.world;
         for (key, row) in world
             .rows
-            .range(
-                RowKey {
-                    relation,
-                    id: "cfrow1:0000000000000000000000000000000000000000000000000000000000000000"
-                        .parse()
-                        .expect("zero identifier"),
-                }..,
-            )
+            .range(RowKey::start(relation)..)
             .take_while(|(key, _)| key.relation == relation)
         {
             if !self.evaluator.in_scope(key) {
@@ -982,7 +994,7 @@ impl Read<'_, '_> {
             .relations
             .get(&key.relation)
             .ok_or(Refusal::InvalidInput)?;
-        let mut fields = BTreeMap::new();
+        let mut fields = PlanTable::new();
         for field in definition.fields.keys() {
             self.charge(1)?;
             let value = cfc::project_field(
@@ -1833,7 +1845,7 @@ pub(super) fn size(value: &Datum) -> Result<usize, Refusal> {
     }
 }
 
-fn columns(plan: &ExecutablePlan, ty: TypeId) -> Result<BTreeMap<u32, TypeId>, Refusal> {
+fn columns(plan: &ExecutablePlan, ty: TypeId) -> Result<PlanTable<u32, TypeId>, Refusal> {
     let ty = plan.types.get(ty.0 as usize);
     match ty {
         Some(TypeDef::Row { fields }) => Ok(fields.iter().map(|(id, ty)| (id.0, ty.ty)).collect()),
@@ -1895,7 +1907,7 @@ impl Evaluator<'_> {
             return Ok(rows.clone());
         }
         let mut args = caller.iter();
-        let mut params = Params::new();
+        let mut params = Vec::new();
         for parameter in &self.plan().queries[&query].parameters {
             let value = match parameter.source {
                 ParameterSource::Caller => args.next().cloned(),
@@ -1913,8 +1925,9 @@ impl Evaluator<'_> {
                     }),
             }
             .ok_or(Refusal::InvalidInput)?;
-            params.insert(parameter.id, (parameter, value));
+            params.push((parameter.id, (parameter, value)));
         }
+        let params: Params = params.into_iter().collect();
         let mut read = Read {
             evaluator: self,
             observation: output.existence.clone(),
@@ -1930,7 +1943,7 @@ impl Evaluator<'_> {
         Ok(QueryOutput {
             rows,
             existence: read.observation,
-            cursors: BTreeMap::new(),
+            cursors: PlanTable::new(),
         })
     }
 }

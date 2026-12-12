@@ -1,9 +1,6 @@
 //! One authenticated browser session's confirmed and optimistic state.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::{collections::BTreeMap, rc::Rc};
 
 use crate::runtime::{Change as RowChange, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
@@ -154,7 +151,7 @@ pub struct Event {
     pub session_values: PlanTable<(crate::RowKey, FieldId), Datum>,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
-    pub arguments: BTreeMap<u32, Datum>,
+    pub arguments: PlanTable<u32, Datum>,
     pub dependencies: Vec<Vec<u8>>,
 }
 
@@ -197,7 +194,7 @@ struct Pending {
     handler: Option<HandlerId>,
     args: Vec<Datum>,
     template: TemplateId,
-    holes: BTreeSet<HoleId>,
+    holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
     allocations: BTreeMap<Id, (SiteId, u64)>,
     causes: PlanTable<Id, AllocationCause>,
@@ -773,8 +770,8 @@ impl BrowserCore {
         let (session, _) = policy.session(&browser, time, &self.labels)?;
         let mut candidates = self.pending.clone();
         let mut world = self.world(&request, &policy)?;
-        let authority = BTreeMap::new();
-        let bindings = BTreeMap::new();
+        let authority = PlanTable::new();
+        let bindings = PlanTable::new();
         let mut failed = PlanSet::new();
         for event in candidates
             .iter_mut()
@@ -795,7 +792,7 @@ impl BrowserCore {
             &verified, &world, &session, &identity, &bindings, &authority,
         );
         let mut observed = crate::runtime::Observations::default();
-        let mut fields = BTreeMap::new();
+        let mut fields = PlanTable::new();
         let owner = row
             .as_ref()
             .and_then(|row| world.rows.keys().find(|key| key.id == row.id));
@@ -845,7 +842,7 @@ impl BrowserCore {
                         && fields.len() == 1
                     {
                         Datum::new(
-                            Value::Record(BTreeMap::from([(
+                            Value::Record(PlanTable::from([(
                                 *fields.keys().next().unwrap(),
                                 datum,
                             )])),
@@ -1321,8 +1318,8 @@ impl BrowserCore {
             .values()
             .map(|snapshot| snapshot.request.clone())
             .collect();
-        let bindings = BTreeMap::new();
-        let authority = BTreeMap::new();
+        let bindings = PlanTable::new();
+        let authority = PlanTable::new();
         for request in requests {
             let policy = self.delivery_policy(request.id);
             let stale = matches!(policy, Err(Refusal::Refused));

@@ -106,7 +106,7 @@ record! {
 tagged! {
     Prediction {
         0 => ConfirmedOnly,
-        1 => Predict { holes: std::collections::BTreeSet<HoleId> },
+        1 => Predict { holes: PlanKeys<HoleId> },
         2 => SessionLocal,
     }
 }
