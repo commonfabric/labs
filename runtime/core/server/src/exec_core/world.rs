@@ -38,46 +38,195 @@ pub(super) fn promote(
     image: &mut MemoryImage,
     store: &Store,
     plan: &ExecutablePlan,
-    mut relations: BTreeSet<RelationId>,
+    relations: BTreeSet<RelationId>,
 ) -> HostResult<()> {
+    promote_with(image, store, plan, relations, None).map(|_| ())
+}
+
+type Output = (views::Image, BTreeSet<PlanHash>);
+
+pub(super) struct Hydration<'a, 'plan> {
+    pub worlds: &'a mut Worlds,
+    pub query: &'a projection::Read<'a>,
+    pub verified: &'a commonfabric_core_exec::VerifiedPlan<'plan>,
+    pub demand: &'a mut Demand,
+}
+
+pub(super) fn promote_with(
+    image: &mut MemoryImage,
+    store: &Store,
+    plan: &ExecutablePlan,
+    mut relations: BTreeSet<RelationId>,
+    hydration: Option<Hydration<'_, '_>>,
+) -> HostResult<Option<Output>> {
     demand::include_targets(plan, &mut relations);
     relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
     if relations.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    // Readers own independent connections. Only the writer installs a load,
-    // in relation order and after the image checks its durable position.
-    let accounting = image.accounting();
-    let prepare = |r| -> HostResult<_> {
-        let relation = key(plan, r);
-        let mut columns = checked(client::storage_columns(plan, r))?;
-        columns.indexes = store.image_indexes(relation)?;
-        let mut reader = store.relation_reader()?;
-        let arena = accounting.clone();
-        Ok(move || reader.read(|s| arena.load_relation_from_snapshot(s, relation, &columns)))
-    };
+    let arena = image.accounting();
+
     let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let pending = relations.into_iter().collect::<Vec<_>>();
+    // Only a complete, durable read can feed a new projection. Larger
+    // requests use the regular image path to bound concurrent readers.
+    let mut hydration = hydration.filter(|h| pending.len() <= width && h.worlds.touched.is_empty());
     for batch in pending.chunks(width) {
-        let (&last, rest) = batch.split_last().unwrap();
-        let loaded = std::thread::scope(|scope| -> HostResult<Vec<_>> {
+        let principal = hydration.as_ref().map(|h| h.query.actor.principal);
+        let (loaded, prepared) = std::thread::scope(|scope| -> HostResult<_> {
             let mut tasks = Vec::new();
-            for &r in rest {
-                tasks.push(std::thread::Builder::new().spawn_scoped(scope, prepare(r)?)?);
+            let (tx, rx) = std::sync::mpsc::channel();
+            for &r in batch {
+                let relation = key(plan, r);
+                let mut columns = checked(client::storage_columns(plan, r))?;
+                columns.indexes = store.image_indexes(relation)?;
+                let mut reader = store.relation_reader()?;
+                let tx = tx.clone();
+                let arena = &arena;
+                let visibility = plan.relations[&r].scope;
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let Some(p) = principal else {
+                        return reader
+                            .read(|s| arena.load_relation_from_snapshot(s, relation, &columns));
+                    };
+                    reader.load_relation(arena, relation, &columns, |batch| {
+                        let message = Batch::visible(r, visibility, p, batch);
+                        let _ = tx.send(message);
+                    })
+                })?);
             }
-            let current = prepare(last)?()?;
+            drop(tx);
+            let prepared = hydration
+                .as_mut()
+                .map(|h| h.collect(plan, image.sequenced(), batch.len(), rx));
             let mut loaded = Vec::with_capacity(batch.len());
             for task in tasks {
                 loaded.push(task.join().map_err(|_| "Relation loader failed")??);
             }
-            loaded.push(current);
-            Ok(loaded)
+            Ok((loaded, prepared.transpose()?))
         })?;
+        // Only publish the projection after ordered installation validates
+        // every reader against the sequenced position.
         for relation in loaded {
             image.install_loaded_relation(relation, &[])?;
         }
+        if let (Some((projection, output)), Some(h)) = (prepared, hydration.as_mut()) {
+            let p = h.query.actor.principal;
+            h.worlds.make_room(plan, p);
+            h.worlds
+                .entries
+                .insert((plan.header.lineage, p.0), projection);
+            return Ok(Some(output));
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+enum Batch {
+    Ids(RelationId, Vec<[u8; 32]>),
+    Rows(Vec<ConfirmedRow>),
+}
+
+impl Batch {
+    fn visible(
+        relation: RelationId,
+        scope: Scope,
+        p: PrincipalId,
+        batch: binding::ScanBatch<'_>,
+    ) -> Self {
+        match batch {
+            binding::ScanBatch::Headers(headers) => Self::Ids(
+                relation,
+                headers
+                    .filter_map(|(id, part, owner)| visible_to(scope, part, owner, p).then_some(id))
+                    .collect(),
+            ),
+            binding::ScanBatch::Rows(rows) => Self::Rows(
+                rows.iter()
+                    .filter(|row| visible_to(scope, row.partition, row.owner, p))
+                    .map(|row| confirmed_row(relation, row.clone().into()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl Hydration<'_, '_> {
+    fn collect(
+        &mut self,
+        plan: &ExecutablePlan,
+        root: &image::Root,
+        mut pending: usize,
+        rx: std::sync::mpsc::Receiver<Batch>,
+    ) -> HostResult<(Projection, Output)> {
+        let loaded = loaded_relations(plan, root);
+        let base = rows(
+            root,
+            plan,
+            self.query.actor.principal,
+            loaded.iter().copied(),
+        )?;
+        let mut projection = Projection {
+            loaded,
+            head: (root.positions().generation, root.positions().batch),
+            ..Default::default()
+        };
+        projection
+            .dictionary
+            .advance_positions(self.query.policy.position)?;
+        projection.apply(
+            plan,
+            self.verified.hash(),
+            self.query.policy,
+            self.query.labels,
+            base,
+            true,
+        )?;
+        // A row can refer to a later range or another relation. Register
+        // every visible target before decoding the first reference. The
+        // writer alone owns the dictionary and the non-Send World.
+        let mut queued = Vec::new();
+        let mut remaining = 0usize;
+        while pending != 0 {
+            match rx.recv()? {
+                Batch::Ids(relation, ids) => {
+                    pending -= 1;
+                    projection.loaded.insert(relation);
+                    remaining += ids.len();
+                    let expected = projection.references.len() + ids.len();
+                    projection
+                        .references
+                        .extend(ids.into_iter().map(|id| (id, relation)));
+                    if projection.references.len() != expected {
+                        return Err("Duplicate row identity".into());
+                    }
+                }
+                batch => queued.push(batch),
+            }
+        }
+        let mut batches = queued.into_iter().chain(rx);
+        while remaining != 0 {
+            let Some(Batch::Rows(rows)) = batches.next() else {
+                return Err("Incomplete relation".into());
+            };
+            remaining = remaining
+                .checked_sub(rows.len())
+                .ok_or("Unexpected row count")?;
+            projection.update(plan, self.query.policy, self.query.labels, rows, true)?;
+        }
+        let output = self
+            .query
+            .evaluate(self.verified, self.demand, &mut projection)?;
+        Ok((projection, output))
+    }
+}
+
+fn loaded_relations(plan: &ExecutablePlan, root: &image::Root) -> BTreeSet<RelationId> {
+    plan.relations
+        .keys()
+        .copied()
+        .filter(|&r| root.relation(key(plan, r)).is_some())
+        .collect()
 }
 
 pub(super) fn rows(
@@ -124,6 +273,13 @@ fn bind_collection_floors(plan: &ExecutablePlan, world: &mut World) {
 }
 
 impl Worlds {
+    fn make_room(&mut self, plan: &ExecutablePlan, p: PrincipalId) {
+        let cache_key = (plan.header.lineage, p.0);
+        if self.entries.len() >= 8 && !self.entries.contains_key(&cache_key) {
+            self.entries.pop_first();
+        }
+    }
+
     pub(super) fn observe(&mut self, result: &EventOverlay) {
         for k in result
             .upserts
@@ -162,17 +318,9 @@ impl Worlds {
         overlay: Option<&OverlayView>,
     ) -> HostResult<&mut Projection> {
         let plan = verified.executable();
-        let cache_key = (plan.header.lineage, p.0);
-        if self.entries.len() >= 8 && !self.entries.contains_key(&cache_key) {
-            self.entries.pop_first();
-        }
-        let loaded = plan
-            .relations
-            .keys()
-            .copied()
-            .filter(|&r| root.relation(key(plan, r)).is_some())
-            .collect::<BTreeSet<_>>();
-        let entry = self.entries.entry(cache_key).or_default();
+        let loaded = loaded_relations(plan, root);
+        self.make_room(plan, p);
+        let entry = self.entries.entry((plan.header.lineage, p.0)).or_default();
         let head = (root.positions().generation, root.positions().batch);
         // Mark the entry invalid until all fallible updates have succeeded.
         let position = entry.position.take();
@@ -228,53 +376,83 @@ impl Worlds {
                 changed.push(confirmed_row(k.relation, row));
             }
         }
+        entry.apply(plan, verified.hash(), policy, labels, changed, rebuild)?;
+        Ok(entry)
+    }
+}
+
+impl Projection {
+    fn apply(
+        &mut self,
+        plan: &ExecutablePlan,
+        hash: PlanHash,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        changed: Vec<ConfirmedRow>,
+        rebuild: bool,
+    ) -> HostResult<()> {
         if rebuild {
-            entry.references = changed.iter().map(|r| (r.row.id, r.relation)).collect();
-            if entry.references.len() != changed.len() {
+            self.references = changed.iter().map(|r| (r.row.id, r.relation)).collect();
+            if self.references.len() != changed.len() {
                 return Err("Duplicate row identity".into());
+            }
+        } else {
+            for row in &changed {
+                if self.references.insert(row.row.id, row.relation).is_some() {
+                    return Err("Duplicate row identity".into());
+                }
             }
         }
+        self.update(plan, policy, labels, changed, !rebuild)?;
+        self.position = Some(policy.position);
+        self.plan = Some(hash);
+        self.time = policy.time;
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        labels: &LabelStore,
+        changed: Vec<ConfirmedRow>,
+        incremental: bool,
+    ) -> HostResult<()> {
         for row in &changed {
-            if !rebuild && entry.references.insert(row.row.id, row.relation).is_some() {
-                return Err("Duplicate row identity".into());
-            }
             if let Some(t) = row.row.expiry {
                 if t > policy.time as i64 {
-                    entry.expiry = Some(entry.expiry.map_or(t, |old| old.min(t)));
+                    self.expiry = Some(self.expiry.map_or(t, |old| old.min(t)));
                 } else {
-                    entry.expired.insert(row.relation);
+                    self.expired.insert(row.relation);
                 }
             }
         }
         for (id, label) in table(labels, policy, &changed)? {
-            if let std::collections::btree_map::Entry::Vacant(e) = entry.classes.entry(id) {
-                e.insert(entry.dictionary.intern(label)?);
+            if let std::collections::btree_map::Entry::Vacant(e) = self.classes.entry(id) {
+                e.insert(self.dictionary.intern(label)?);
             }
         }
-        if rebuild {
-            entry.world = checked(client::materialize(
+        if !incremental {
+            self.world = checked(client::materialize(
                 policy,
                 plan,
                 changed,
-                &mut entry.dictionary,
-                &entry.classes,
+                &mut self.dictionary,
+                &self.classes,
             ))?;
-            bind_collection_floors(plan, &mut entry.world);
+            bind_collection_floors(plan, &mut self.world);
         } else {
             checked(client::update_rows(
-                &mut entry.world,
+                &mut self.world,
                 policy,
                 plan,
                 changed,
-                &entry.classes,
-                &entry.dictionary.public(),
-                &entry.references,
+                &self.classes,
+                &self.dictionary.public(),
+                &self.references,
             ))?;
         }
-        entry.position = Some(policy.position);
-        entry.plan = Some(verified.hash());
-        entry.time = policy.time;
-        Ok(entry)
+        Ok(())
     }
 }
 

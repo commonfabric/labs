@@ -147,6 +147,47 @@ fn class(labels: &LabelStore, label: Label) -> HostResult<u32> {
         .ok_or_else(|| "Uninstalled class".into())
 }
 
+fn integrity_floor(expr: &IntegrityExpr, name: &str) -> HostResult<Vec<IntegrityPattern>> {
+    // The kernel requires every pattern in the floor. Only a
+    // conjunction of bound atoms can be represented by this list.
+    let terms = match expr {
+        IntegrityExpr::None => return Ok(Vec::new()),
+        IntegrityExpr::Atom { .. } => std::slice::from_ref(expr),
+        IntegrityExpr::All { terms } if !terms.is_empty() => terms.as_slice(),
+        _ => return Err("Unsupported integrity expression".into()),
+    };
+    let mut floors = Vec::with_capacity(terms.len());
+    for term in terms {
+        let IntegrityExpr::Atom { atom } = term else {
+            return Err("Unsupported integrity term".into());
+        };
+        if !atom.guards.is_empty() || !atom.evidence.is_empty() {
+            return Err("Unsupported integrity constraints".into());
+        }
+        let who = match atom.parameters.as_slice() {
+            [
+                AtomParameter::Context {
+                    value: ContextValue::Principal,
+                },
+            ] => name.to_owned(),
+            [AtomParameter::Principal { value }] => String::from_utf16(&value.to_utf16())?,
+            _ => return Err("Unbound integrity subject".into()),
+        };
+        let floor = match atom.kind {
+            atom_kind::REPRESENTS_PRINCIPAL => {
+                IntegrityPattern::RepresentsPrincipal { subject: who }
+            }
+            atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
+                sender: Some(who),
+                message_id: None,
+            },
+            _ => return Err("Unbound integrity atom".into()),
+        };
+        floors.push(floor);
+    }
+    Ok(floors)
+}
+
 fn confidentiality(def: &PolicyDef, name: &str) -> HostResult<Label> {
     let mut clauses = Vec::new();
     for clause in &def.confidentiality.clauses {
@@ -343,27 +384,9 @@ impl BrowserBindings {
         for (&id, def) in &plan.policies {
             let binding = class(labels, confidentiality(def, &name)?)?;
             policy.bindings.insert(id, binding);
-            if let IntegrityExpr::Atom { atom } = &def.integrity {
-                let who = match atom.parameters.as_slice() {
-                    [
-                        AtomParameter::Context {
-                            value: ContextValue::Principal,
-                        },
-                    ] => name.clone(),
-                    [AtomParameter::Principal { value }] => String::from_utf16(&value.to_utf16())?,
-                    _ => return Err("Unbound integrity subject".into()),
-                };
-                let floor = match atom.kind {
-                    atom_kind::REPRESENTS_PRINCIPAL => {
-                        IntegrityPattern::RepresentsPrincipal { subject: who }
-                    }
-                    atom_kind::AUTHORED_BY => IntegrityPattern::AuthoredBy {
-                        sender: Some(who),
-                        message_id: None,
-                    },
-                    _ => return Err("Unbound integrity atom".into()),
-                };
-                policy.floors.insert(id, vec![floor]);
+            let floors = integrity_floor(&def.integrity, &name)?;
+            if !floors.is_empty() {
+                policy.floors.insert(id, floors);
             }
         }
         Ok(policy)
@@ -377,9 +400,13 @@ fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<
 }
 
 fn visible(plan: &ExecutablePlan, r: RelationId, row: &image::Row, p: PrincipalId) -> bool {
-    match plan.relations[&r].scope {
-        Scope::PerSpace => row.partition == 0,
-        Scope::PerUser => row.partition == partition(p) && row.owner == p.0,
+    visible_to(plan.relations[&r].scope, row.partition, row.owner, p)
+}
+
+fn visible_to(scope: Scope, part: u32, owner: [u8; 32], p: PrincipalId) -> bool {
+    match scope {
+        Scope::PerSpace => part == 0,
+        Scope::PerUser => part == partition(p) && owner == p.0,
         Scope::PerSession => false,
     }
 }
@@ -401,8 +428,13 @@ fn table(
     for r in rows {
         classes.insert(r.row.labels.existence);
         classes.extend(r.row.field_labels.values());
-        for f in r.row.fields.keys() {
-            classes.insert(*r.row.field_labels.get(f).unwrap_or(&r.row.labels.derived));
+        if r.row.field_labels.len() < r.row.fields.len()
+            || r.row
+                .fields
+                .keys()
+                .any(|f| !r.row.field_labels.contains_key(f))
+        {
+            classes.insert(r.row.labels.derived);
         }
     }
     classes.remove(&0);
@@ -884,6 +916,7 @@ impl BrowserBindings {
 
     fn first(
         &mut self,
+        image: &mut MemoryImage,
         read: CoreRead,
         actor: ActingSession,
         request: SubscribeMessage,
@@ -905,7 +938,36 @@ impl BrowserBindings {
             }
         }
         let session = browser(&self.connections, actor);
-        let (projected, applied) = projection::Read {
+        let store = read.sequencer.store();
+        let labels = &*read.labels;
+        let mut required = BTreeSet::new();
+        for &view in &demand.mounted {
+            let def = &plan.views[&view];
+            let mut relations = demand::collections(plan, def.inputs.iter().cloned());
+            if let Some(QueryNode {
+                operator: Operator::Scan { relation },
+                ..
+            }) = plan.queries[&def.query].nodes.first()
+                && !plan.relations[relation].indexes.is_empty()
+                && image.sequenced().relation(key(plan, *relation)).is_none()
+                && projection::indexed(
+                    &verified,
+                    def.query,
+                    *relation,
+                    store,
+                    labels,
+                    &policy,
+                    &session,
+                    self.identity.as_ref().unwrap(),
+                    image.sequenced(),
+                    actor,
+                )?
+            {
+                relations.remove(relation);
+            }
+            required.extend(relations);
+        }
+        let mut query = projection::Read {
             sites: &self.sites,
             assets: &self.assets,
             members: &self.seed.members,
@@ -917,20 +979,31 @@ impl BrowserBindings {
             identity: self.identity.as_ref().ok_or("Missing identity")?,
             revisions: &self.revisions,
             store: read.sequencer.store(),
-        }
-        .project(&verified, &mut demand, read.worlds)?;
+        };
+        let prepared = world::promote_with(
+            image,
+            store,
+            plan,
+            required,
+            (!demand.remote.is_empty()).then_some(world::Hydration {
+                worlds: read.worlds,
+                query: &query,
+                verified: &verified,
+                demand: &mut demand,
+            }),
+        )?;
+        query.root = image.sequenced();
+        let (projected, applied) = match prepared {
+            Some(output) => output,
+            None => query.project(&verified, &mut demand, read.worlds)?,
+        };
         let rows = world::rows(
-            self.root.as_ref().ok_or("Missing image")?,
+            image.sequenced(),
             plan,
             actor.principal,
             demand.relations.iter().copied(),
         )?;
-        let support = demand.support(
-            self.root.as_ref().ok_or("Missing image")?,
-            plan,
-            actor.principal,
-            &rows,
-        )?;
+        let support = demand.support(image.sequenced(), plan, actor.principal, &rows)?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         let classes = classes.into_iter().collect::<Vec<_>>();
@@ -1237,35 +1310,7 @@ impl Bindings for BrowserBindings {
         let demand = Demand::new(&self.assets, plan, subscription(request, hash)?, &policy)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
-        world::promote(image, store, plan, demand.relations.clone())?;
-        let mut required = BTreeSet::new();
-        for &view in &demand.mounted {
-            let def = &plan.views[&view];
-            let mut relations = demand::collections(plan, def.inputs.iter().cloned());
-            if let Some(QueryNode {
-                operator: Operator::Scan { relation },
-                ..
-            }) = plan.queries[&def.query].nodes.first()
-                && !plan.relations[relation].indexes.is_empty()
-                && image.sequenced().relation(key(plan, *relation)).is_none()
-                && projection::indexed(
-                    &verified,
-                    def.query,
-                    *relation,
-                    store,
-                    labels,
-                    &policy,
-                    &browser(&self.connections, actor),
-                    self.identity.as_ref().unwrap(),
-                    image.sequenced(),
-                    actor,
-                )?
-            {
-                relations.remove(relation);
-            }
-            required.extend(relations);
-        }
-        world::promote(image, store, plan, required)
+        world::promote(image, store, plan, demand.relations)
     }
 
     fn prepare_events(
@@ -1392,13 +1437,14 @@ impl Bindings for BrowserBindings {
             })
         })
     }
-    fn subscribe(
+    fn subscribe_with_image(
         &mut self,
+        image: &mut MemoryImage,
         read: CoreRead,
         actor: ActingSession,
         request: SubscribeMessage,
     ) -> HostResult<ViewReply<FirstMessage>> {
-        Ok(match self.first(read, actor, request) {
+        Ok(match self.first(image, read, actor, request) {
             Ok(reply) => ViewReply::Delivery(reply),
             Err(error) => {
                 if self
@@ -1622,10 +1668,23 @@ pub trait Bindings {
     fn event_preparer(&self) -> EventPreparer;
     fn subscribe(
         &mut self,
+        _read: CoreRead,
+        _actor: ActingSession,
+        _request: SubscribeMessage,
+    ) -> HostResult<ViewReply<FirstMessage>> {
+        Err("Subscription requires an image".into())
+    }
+
+    /// Allows demand-driven promotion during a subscription's durable read.
+    fn subscribe_with_image(
+        &mut self,
+        _image: &mut MemoryImage,
         read: CoreRead,
         actor: ActingSession,
         request: SubscribeMessage,
-    ) -> HostResult<ViewReply<FirstMessage>>;
+    ) -> HostResult<ViewReply<FirstMessage>> {
+        self.subscribe(read, actor, request)
+    }
     fn window(
         &mut self,
         read: CoreRead,
@@ -1742,7 +1801,15 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         actor: ActingSession,
         request: SubscribeMessage,
     ) -> HostResult<ViewReply<FirstMessage>> {
-        self.bindings.subscribe(read, actor, request)
+        if let Some(image) = &mut self.image {
+            let result = self
+                .bindings
+                .subscribe_with_image(image, read, actor, request);
+            self.bindings.publish(image.sequenced());
+            result
+        } else {
+            self.bindings.subscribe(read, actor, request)
+        }
     }
     fn window(
         &mut self,

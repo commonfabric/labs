@@ -81,21 +81,7 @@ fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
         }
     };
     unloaded(&core);
-    let request = SubscribeMessage {
-        sub_id: 1,
-        request_id: 1,
-        space: vec![1; 32],
-        instance: hash.0.to_vec(),
-        view: VIEW.0,
-        parameters: vec![],
-        window: WireWindow {
-            cursor: vec![],
-            count: 10,
-        },
-        held_plan_hashes: vec![],
-        positions: None,
-        include_changes: false,
-    };
+    let request = scan_request(hash);
     let mut labels = LabelStore::open(&store).unwrap();
     core.prepare_view(&mut store, &labels, actor, &request)
         .unwrap();
@@ -186,4 +172,104 @@ fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
         .join(format!("{}.plan", crate::auth::hex(&grandchild.0)));
     std::fs::write(path, encode_executable(&root).unwrap()).unwrap();
     assert!(PlanAssets::catalog(dir.path(), hash, &[library]).is_err());
+}
+
+#[test]
+fn integrity_floors_preserve_each_required_atom() {
+    let term = |kind| IntegrityExpr::Atom {
+        atom: PolicyAtom {
+            kind,
+            parameters: vec![AtomParameter::Context {
+                value: ContextValue::Principal,
+            }],
+            guards: Default::default(),
+            evidence: Default::default(),
+        },
+    };
+    let terms = vec![
+        term(atom_kind::AUTHORED_BY),
+        term(atom_kind::REPRESENTS_PRINCIPAL),
+    ];
+    assert_eq!(
+        integrity_floor(
+            &IntegrityExpr::All {
+                terms: terms.clone()
+            },
+            "viewer"
+        )
+        .unwrap(),
+        vec![
+            IntegrityPattern::AuthoredBy {
+                sender: Some("viewer".into()),
+                message_id: None
+            },
+            IntegrityPattern::RepresentsPrincipal {
+                subject: "viewer".into()
+            }
+        ]
+    );
+    assert!(integrity_floor(&IntegrityExpr::Any { terms }, "viewer").is_err());
+}
+
+fn scan_request(hash: PlanHash) -> SubscribeMessage {
+    SubscribeMessage {
+        sub_id: 1,
+        request_id: 1,
+        space: vec![1; 32],
+        instance: hash.0.to_vec(),
+        view: VIEW.0,
+        parameters: vec![],
+        window: WireWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    }
+}
+
+#[test]
+fn cold_scan_and_installed_image_deliver_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hash = write(dir.path(), &plan);
+    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId(
+            crate::auth::random_key()
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+        ),
+    };
+    let seed =
+        serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))
+            .unwrap();
+    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    core.open(&mut store).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut subscribe = |sub_id| {
+        let mut request = scan_request(hash);
+        request.sub_id = sub_id;
+        core.prepare_view(&mut store, &labels, actor, &request)
+            .unwrap();
+        let sequencer = Sequencer::open(&mut store, Default::default()).unwrap();
+        // Rebuild from the installed image on the second read.
+        let read = CoreRead {
+            worlds: &mut Worlds::default(),
+            sequencer: &sequencer,
+            labels: &mut labels,
+        };
+        let ViewReply::Delivery(first) = core.subscribe(read, actor, request).unwrap() else {
+            panic!("Missing delivery")
+        };
+        first.rows
+    };
+    let cold = subscribe(1);
+    assert!(cold.len() > 4);
+    assert_eq!(cold, subscribe(2));
 }

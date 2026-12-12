@@ -154,7 +154,11 @@ impl Definition {
     fn rebuild(&self, db: &Database, catalog: &Catalog) -> Result<()> {
         let table = name(self.target);
         db.batch(&format!("DELETE FROM {table}; DELETE FROM {table}_totals;"))?;
-        let snapshot = Snapshot { db, catalog };
+        let snapshot = Snapshot {
+            db,
+            catalog,
+            observe: None,
+        };
         for row in snapshot.scan_relation(self.source)? {
             self.apply(
                 db,
