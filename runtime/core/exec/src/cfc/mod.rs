@@ -387,25 +387,26 @@ pub(crate) fn check_roles(
 pub(crate) fn resolve(
     plan: &ir::ExecutablePlan,
     policy: &crate::client::BrowserPolicy,
-    classes: &std::collections::BTreeMap<u32, TimedLabel>,
+    classes: &ir::PlanTable<u32, TimedLabel>,
     labels: &mut LabelDictionary,
     world: &mut World,
 ) -> Result<(), Refusal> {
     use crate::runtime::{Destination, WritePolicy};
     for (&id, def) in &plan.policies {
-        let static_clauses = def
-            .confidentiality
-            .clauses
-            .iter()
-            .map(|clause| {
-                clause
-                    .alternatives
-                    .iter()
-                    .cloned()
-                    .map(lower_atom)
-                    .collect::<Result<Option<Vec<_>>, Refusal>>()
-            })
-            .collect::<Result<Option<Vec<_>>, Refusal>>()?;
+        let static_clauses = 'lower: {
+            let mut clauses = Vec::with_capacity(def.confidentiality.clauses.len());
+            for clause in &def.confidentiality.clauses {
+                let mut alternatives = Vec::with_capacity(clause.alternatives.len());
+                for atom in &clause.alternatives {
+                    let Some(atom) = lower_atom(atom.clone())? else {
+                        break 'lower None;
+                    };
+                    alternatives.push(atom);
+                }
+                clauses.push(alternatives);
+            }
+            Some(clauses)
+        };
         let mut label = if let Some(clauses) = static_clauses {
             labels
                 .intern(commonfabric_core_kernel::Label {

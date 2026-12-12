@@ -42,6 +42,77 @@ pub enum Refusal {
     Missing,
 }
 
+type Positions = std::collections::HashMap<commonfabric_core_ir::identity::Id, usize>;
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn position(
+    positions: &mut Positions,
+    id: commonfabric_core_ir::identity::Id,
+    next: usize,
+) -> usize {
+    *positions.entry(id).or_insert(next)
+}
+
+/// Converts bounded inputs in order, stopping at the first failure.
+/// A direct loop avoids specializing the fallible iterator adapters for
+/// every pair of value representations in the browser module.
+fn try_map<I: IntoIterator, T, E>(
+    items: I,
+    mut convert: impl FnMut(I::Item) -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    let items = items.into_iter();
+    let mut output = Vec::with_capacity(items.size_hint().0);
+    for item in items {
+        output.push(convert(item)?);
+    }
+    Ok(output)
+}
+
+/// Collects one output per input without the iterator specialization
+/// for each destination vector.
+fn map_vec<I: IntoIterator, T>(items: I, mut convert: impl FnMut(I::Item) -> T) -> Vec<T> {
+    let items = items.into_iter();
+    let mut output = Vec::with_capacity(items.size_hint().0);
+    for item in items {
+        output.push(convert(item));
+    }
+    output
+}
+
+/// Returns a stable permutation, charging each pass before its first
+/// comparison. Both the charge and comparison order are observable.
+fn merge_order<C, E>(
+    context: &mut C,
+    len: usize,
+    charge: fn(&mut C, usize) -> Result<(), E>,
+    mut after: impl FnMut(&mut C, usize, usize) -> Result<bool, E>,
+) -> Result<Vec<usize>, E> {
+    let mut order: Vec<_> = (0..len).collect();
+    let mut scratch = Vec::with_capacity(len);
+    let mut width = 1;
+    while width < len {
+        charge(context, len)?;
+        scratch.clear();
+        for pair in order.chunks(width * 2) {
+            let (mut left, mut right) = pair.split_at(width.min(pair.len()));
+            while let (Some(&a), Some(&b)) = (left.first(), right.first()) {
+                if after(context, a, b)? {
+                    scratch.push(b);
+                    right = &right[1..];
+                } else {
+                    scratch.push(a);
+                    left = &left[1..];
+                }
+            }
+            scratch.extend_from_slice(left);
+            scratch.extend_from_slice(right);
+        }
+        std::mem::swap(&mut order, &mut scratch);
+        width *= 2;
+    }
+    Ok(order)
+}
+
 #[cfg(test)]
 extern crate self as commonfabric_core_exec;
 

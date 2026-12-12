@@ -1,5 +1,6 @@
 //! Runs the verified bootstrap profile, including ArrayEntries and RecordEntries.
 
+use crate::try_map;
 use crate::{
     Datum, Value,
     runtime::{
@@ -56,7 +57,7 @@ pub(crate) fn run(
         Some(_) => return Err(RunFault::InvalidPlan),
         None => None,
     };
-    let data = args.iter().map(to_data).collect::<Result<_, _>>()?;
+    let data = try_map(args, to_data)?;
     from_data(op.run(data, regex, fuel).map_err(library_fault)?, label)
 }
 
@@ -77,27 +78,16 @@ fn to_data(datum: &Datum) -> Result<Data, RunFault> {
         Value::Int(value) => Data::Scalar(ScalarValue::Int(*value)),
         Value::Number(value) => Data::Scalar(ScalarValue::Number(value.bits())),
         Value::Text(value) => Data::Scalar(ScalarValue::String(value.to_utf16())),
-        Value::Array(values) | Value::Set(values) => {
-            Data::Array(values.iter().map(to_data).collect::<Result<_, _>>()?)
-        }
-        Value::Map(entries) => Data::Array(
-            entries
-                .iter()
-                .map(|(key, value)| Ok(Data::Array(vec![to_data(key)?, to_data(value)?])))
-                .collect::<Result<_, RunFault>>()?,
-        ),
-        Value::Record(fields) => Data::Record(
-            fields
-                .iter()
-                .map(|(key, value)| Ok((key.to_string().encode_utf16().collect(), to_data(value)?)))
-                .collect::<Result<_, RunFault>>()?,
-        ),
-        Value::Object(fields) => Data::Record(
-            fields
-                .iter()
-                .map(|(key, value)| Ok((key.to_utf16(), to_data(value)?)))
-                .collect::<Result<_, RunFault>>()?,
-        ),
+        Value::Array(values) | Value::Set(values) => Data::Array(try_map(values, to_data)?),
+        Value::Map(entries) => Data::Array(try_map(entries, |(key, value)| {
+            Ok(Data::Array(vec![to_data(key)?, to_data(value)?]))
+        })?),
+        Value::Record(fields) => Data::Record(try_map(fields, |(key, value)| {
+            Ok((key.to_string().encode_utf16().collect(), to_data(value)?))
+        })?),
+        Value::Object(fields) => Data::Record(try_map(fields, |(key, value)| {
+            Ok((key.to_utf16(), to_data(value)?))
+        })?),
         _ => return Err(RunFault::InvalidValue),
     })
 }
@@ -111,20 +101,17 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
         Data::Scalar(ScalarValue::Int(v)) => Value::Int(v),
         Data::Scalar(ScalarValue::Number(v)) => number(f64::from_bits(v)),
         Data::Scalar(ScalarValue::String(v)) => Value::Text(Text::from_utf16(&v)),
-        Data::Array(values) => {
-            Value::Array(values.into_iter().map(child).collect::<Result<_, _>>()?)
-        }
+        Data::Array(values) => Value::Array(try_map(values, child)?),
         Data::Record(values) => Value::Record(
-            values
-                .into_iter()
-                .map(|(key, value)| {
-                    let field = String::from_utf16(&key)
-                        .ok()
-                        .and_then(|text| text.parse().ok())
-                        .ok_or(RunFault::InvalidValue)?;
-                    Ok((field, child(value)?))
-                })
-                .collect::<Result<_, RunFault>>()?,
+            try_map(values, |(key, value)| {
+                let field = String::from_utf16(&key)
+                    .ok()
+                    .and_then(|text| text.parse().ok())
+                    .ok_or(RunFault::InvalidValue)?;
+                Ok::<_, RunFault>((field, child(value)?))
+            })?
+            .into_iter()
+            .collect(),
         ),
     })
 }

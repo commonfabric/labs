@@ -1,5 +1,6 @@
 //! Confirmed rows in the portable memory image.
 
+use crate::try_map;
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -125,7 +126,7 @@ pub enum RowEdit {
 }
 
 pub(super) struct Confirmed {
-    image: image::MemoryImage,
+    image: image::UnorderedImage,
     relations: Vec<RelationId>,
     principals: PlanSet<(RelationId, u32)>,
     lineage: LineageId,
@@ -137,7 +138,7 @@ impl Confirmed {
         rows: impl IntoIterator<Item = ConfirmedRow>,
     ) -> Result<Self, Refusal> {
         let positions = image::Positions::default();
-        let mut image = image::MemoryImage::new(positions.clone());
+        let mut image = image::UnorderedImage::new(positions.clone());
         let mut grouped = PlanMap::<_, Vec<_>>::new();
         let mut principals = PlanSet::new();
         for ConfirmedRow { relation, row } in rows {
@@ -146,7 +147,7 @@ impl Confirmed {
             }
             grouped.entry(relation).or_default().push(row);
         }
-        let relations = plan.relations.keys().copied().collect();
+        let relations = crate::map_vec(plan.relations.keys(), |&id| id);
         for (&relation, definition) in &plan.relations {
             let relation_key = RelationKey {
                 relation,
@@ -167,7 +168,6 @@ impl Confirmed {
                 pack_principals(&principals, relation, row);
             }
             let relation_image = image
-                .accounting()
                 .build_relation(relation_key, &spec, rows)
                 .map_err(|_| Refusal::InvalidInput)?;
             image
@@ -184,29 +184,26 @@ impl Confirmed {
 
     pub fn stage(&mut self, edits: Vec<RowEdit>) -> Result<(), Refusal> {
         let positions = self.image.sequenced().positions();
-        let changes = edits
-            .into_iter()
-            .map(|edit| match edit {
-                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
-                    let ConfirmedRow { relation, mut row } = *row;
-                    pack_principals(&self.principals, relation, &mut row);
-                    image::RowChange::Upsert {
-                        relation: RelationKey {
-                            relation,
-                            lineage: self.lineage,
-                        },
-                        row: Box::new(row),
-                    }
-                }
-                RowEdit::Remove { relation, id } => image::RowChange::Delete {
+        let changes = crate::map_vec(edits, |edit| match edit {
+            RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+                let ConfirmedRow { relation, mut row } = *row;
+                pack_principals(&self.principals, relation, &mut row);
+                image::RowChange::Upsert {
                     relation: RelationKey {
                         relation,
                         lineage: self.lineage,
                     },
-                    id,
+                    row: Box::new(row),
+                }
+            }
+            RowEdit::Remove { relation, id } => image::RowChange::Delete {
+                relation: RelationKey {
+                    relation,
+                    lineage: self.lineage,
                 },
-            })
-            .collect();
+                id,
+            },
+        });
         self.image
             .sequence(image::DeltaBatch {
                 positions: image::PositionDelta {
@@ -252,17 +249,25 @@ impl Confirmed {
                     let Some(row) = image.row(slot) else { continue };
                     let key = (relation, row.id);
                     while let Some((_, edit)) = changes.next_if(|(id, _)| *id < key) {
-                        rows.extend(edit.cloned());
+                        if let Some(row) = edit {
+                            rows.push(row.clone());
+                        }
                     }
                     if let Some((_, edit)) = changes.next_if(|(id, _)| *id == key) {
-                        rows.extend(edit.cloned());
+                        if let Some(row) = edit {
+                            rows.push(row.clone());
+                        }
                     } else {
                         rows.push(ConfirmedRow { relation, row });
                     }
                 }
             }
         }
-        rows.extend(changes.filter_map(|(_, edit)| edit.cloned()));
+        for (_, edit) in changes {
+            if let Some(row) = edit {
+                rows.push(row.clone());
+            }
+        }
         rows
     }
 }
@@ -327,7 +332,7 @@ pub fn materialize(
     plan: &ExecutablePlan,
     rows: impl IntoIterator<Item = ConfirmedRow>,
     dictionary: &mut LabelDictionary,
-    classes: &BTreeMap<u32, TimedLabel>,
+    classes: &PlanTable<u32, TimedLabel>,
 ) -> Result<World, Refusal> {
     let mut world = World::default();
     let public = dictionary.public();
@@ -357,7 +362,7 @@ pub fn update_rows(
     policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
     rows: Vec<ConfirmedRow>,
-    classes: &BTreeMap<u32, TimedLabel>,
+    classes: &PlanTable<u32, TimedLabel>,
     public: &TimedLabel,
     references: &PlanTable<[u8; 32], RelationId>,
 ) -> Result<(), Refusal> {
@@ -610,25 +615,17 @@ pub(super) fn decode(
                 writable: matches!(kind, RefKind::Writable { .. }),
             })
         }
-        (TypeDef::Array { element }, S::Array(items)) => Value::Array(
-            items
-                .into_iter()
-                .map(|item| {
-                    item.map(|item| child(*element, item))
-                        .unwrap_or_else(|| Ok(Datum::new(Value::Undefined, label.clone())))
-                })
-                .collect::<Result<_, Refusal>>()?,
-        ),
+        (TypeDef::Array { element }, S::Array(items)) => Value::Array(try_map(items, |item| {
+            item.map(|item| child(*element, item))
+                .unwrap_or_else(|| Ok(Datum::new(Value::Undefined, label.clone())))
+        })?),
         (TypeDef::Record { fields }, S::Record(values)) => {
-            let mut record = values
-                .into_iter()
-                .map(|(id, value)| {
-                    Ok((
-                        id,
-                        child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, Refusal>>()?;
+            let mut record = try_map(values, |(id, value)| {
+                Ok((
+                    id,
+                    child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
+                ))
+            })?;
             let populated = record.len();
             for (&id, field) in fields {
                 if !field.optional
@@ -658,12 +655,9 @@ pub(super) fn decode(
             S::Vector(values),
         ) => Value::Vector {
             origin: VectorOrigin::Numbers,
-            components: values
-                .into_iter()
-                .map(|value| {
-                    Component::new(f32::from_bits(value)).map_err(|_| Refusal::InvalidInput)
-                })
-                .collect::<Result<_, _>>()?,
+            components: try_map(values, |value| {
+                Component::new(f32::from_bits(value)).map_err(|_| Refusal::InvalidInput)
+            })?,
         },
         _ => return Err(Refusal::InvalidInput),
     };
@@ -674,14 +668,13 @@ pub(super) fn decode(
 fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
     let relation = RelationId(1);
     let lineage = LineageId([0; 32]);
-    let mut image = image::MemoryImage::new(Default::default());
+    let mut image = image::UnorderedImage::new(Default::default());
     let row = |id, version| image::Row {
         id: [id; 32],
         version,
         ..Default::default()
     };
     let loaded = image
-        .accounting()
         .build_relation(
             RelationKey { relation, lineage },
             &Default::default(),

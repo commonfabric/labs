@@ -1,5 +1,6 @@
 //! Structured execution, fuel charging, and monotonic run labels.
 
+use crate::try_map;
 use std::{cell::RefCell, rc::Rc};
 
 use commonfabric_core_ir::plan::*;
@@ -112,7 +113,7 @@ impl<'a> Frame<'a> {
     fn slot(&self, value: ValueId) -> Step<&Slot> {
         self.slots
             .get(value.0 as usize)
-            .ok_or(RunFault::InvalidPlan.into())
+            .ok_or_else(|| RunFault::InvalidPlan.into())
     }
 }
 
@@ -196,7 +197,7 @@ pub(crate) fn execute(
         }
         let value = vm.evaluate(
             function,
-            args.into_iter().map(Slot::immutable).collect(),
+            crate::map_vec(args, Slot::immutable),
             evaluator.depth,
         )?;
         let snapshot = vm.freeze(value, 0)?;
@@ -305,8 +306,22 @@ impl<'p> Machine<'p, '_, '_> {
         self.datum(frame.slot(id)?)
     }
 
+    /// Reads both operands in instruction order before any control observation.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn pair(&mut self, frame: &Frame<'_>, left: ValueId, right: ValueId) -> Step<(Datum, Datum)> {
+        Ok((self.arg(frame, left)?, self.arg(frame, right)?))
+    }
+
+    /// Includes a potentially faulting operand in the control label.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn branch_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
+        let value = self.arg(frame, id)?;
+        self.branch_on()?;
+        Ok(value)
+    }
+
     fn args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
-        ids.iter().map(|id| self.arg(frame, *id)).collect()
+        try_map(ids, |&id| self.arg(frame, id))
     }
 
     fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
@@ -315,7 +330,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
-        ids.iter().map(|id| self.frozen_arg(frame, *id)).collect()
+        try_map(ids, |&id| self.frozen_arg(frame, id))
     }
 
     fn transfer(&mut self, mut slot: Slot) -> Step<Slot> {
@@ -325,9 +340,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn branch_arguments(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Slot>> {
-        ids.iter()
-            .map(|id| self.transfer(frame.slot(*id)?.clone()))
-            .collect()
+        try_map(ids, |&id| self.transfer(frame.slot(id)?.clone()))
     }
 
     fn charge(&mut self, units: u64) -> Step<()> {
@@ -365,7 +378,9 @@ impl<'p> Machine<'p, '_, '_> {
             if depth > MAX_DEPTH || stack.len() > MAX_ELEMENTS * MAX_DEPTH {
                 return Err(RunFault::ResourceLimit.into());
             }
-            stack.extend(value.children().map(|child| (child, depth + 1)));
+            for child in value.children() {
+                stack.push((child, depth + 1));
+            }
         }
         Ok(())
     }
@@ -414,44 +429,43 @@ impl<'p> Machine<'p, '_, '_> {
             return Err(RunFault::ResourceLimit.into());
         }
         self.charge(value.children().count() as u64)?;
-        let mut child = |value: &Datum| self.freeze(value.clone(), depth + 1);
-        let data = match &*value.value {
-            Value::Record(fields) => Value::Record(
-                fields
-                    .iter()
-                    .map(|(field, value)| Ok((*field, child(value)?)))
-                    .collect::<Step<_>>()?,
-            ),
-            Value::Object(fields) => Value::Object(
-                fields
-                    .iter()
-                    .map(|(field, value)| Ok((field.clone(), child(value)?)))
-                    .collect::<Step<_>>()?,
-            ),
-            Value::Array(values) => Value::Array(values.iter().map(child).collect::<Step<_>>()?),
-            Value::Set(values) => Value::Set(values.iter().map(child).collect::<Step<_>>()?),
-            Value::Map(entries) => Value::Map(
-                entries
-                    .iter()
-                    .map(|(key, value)| Ok((child(key)?, child(value)?)))
-                    .collect::<Step<_>>()?,
-            ),
-            Value::Some(value) => Value::Some(child(value)?),
-            Value::Union { tag, payload } => Value::Union {
-                tag: *tag,
-                payload: child(payload)?,
-            },
-            Value::Reference(super::Reference::Pattern { use_id, bindings }) => {
-                Value::Reference(super::Reference::Pattern {
-                    use_id: *use_id,
-                    bindings: bindings
-                        .iter()
-                        .map(|(input, value)| Ok((*input, child(value)?)))
-                        .collect::<Step<_>>()?,
-                })
+        let mut data = (*value.value).clone();
+        let mut freeze = |child: &mut Datum| -> Step<()> {
+            if child.has_aliases() {
+                *child = self.freeze(child.clone(), depth + 1)?;
+            }
+            Ok(())
+        };
+        match &mut data {
+            Value::Record(fields) => {
+                for child in fields.values_mut() {
+                    freeze(child)?;
+                }
+            }
+            Value::Object(fields) => {
+                for (_, child) in fields {
+                    freeze(child)?;
+                }
+            }
+            Value::Array(values) | Value::Set(values) => {
+                for child in values {
+                    freeze(child)?;
+                }
+            }
+            Value::Map(entries) => {
+                for (key, value) in entries {
+                    freeze(key)?;
+                    freeze(value)?;
+                }
+            }
+            Value::Some(child) | Value::Union { payload: child, .. } => freeze(child)?,
+            Value::Reference(super::Reference::Pattern { bindings, .. }) => {
+                for child in bindings.values_mut() {
+                    freeze(child)?;
+                }
             }
             _ => return Err(RunFault::InvalidValue.into()),
-        };
+        }
         self.allocate_value(&data)?;
         let mut snapshot = Datum::new(data, value.label);
         snapshot.query_cursor = value.query_cursor;
@@ -459,8 +473,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn control_bool(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<bool> {
-        let value = self.arg(frame, id)?;
-        self.branch_on()?;
+        let value = self.branch_arg(frame, id)?;
         match &*value.value {
             Value::Bool(value) => Ok(*value),
             _ => Err(RunFault::InvalidValue.into()),
@@ -683,9 +696,7 @@ impl<'p> Machine<'p, '_, '_> {
         );
         self.charge(counters.fuel_used)?;
         if let Some(trace) = counters.observations {
-            self.overlay.reads.scans.extend(trace.scans);
-            self.overlay.reads.rows.extend(trace.rows);
-            self.overlay.reads.fields.extend(trace.fields);
+            self.overlay.reads.extend_reads(trace);
         }
         if let Some(label) = counters.query_fault_label {
             self.operand(&label)?;

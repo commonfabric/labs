@@ -73,7 +73,12 @@ impl Mounted {
         if &self.instance == instance {
             return Some(self);
         }
-        self.children().find_map(|child| child.find(instance))
+        for child in self.children() {
+            if let Some(found) = child.find(instance) {
+                return Some(found);
+            }
+        }
+        None
     }
 }
 
@@ -155,22 +160,21 @@ impl Renderer {
         batch: &mut RenderBatch,
     ) -> Result<Mounted, Refusal> {
         let instance = &state.instance;
+        let mut set_hole = |hole, value| {
+            batch.changes.push(Change::SetHole {
+                instance: instance.clone(),
+                hole,
+                value,
+            })
+        };
         for (&hole, value) in &node.holes {
             if state.holes.get(&hole).is_none_or(|old| old != value) {
-                batch.changes.push(Change::SetHole {
-                    instance: instance.clone(),
-                    hole,
-                    value: value.clone(),
-                });
+                set_hole(hole, value.clone());
             }
         }
         for (&hole, value) in &state.holes {
             if !node.holes.contains_key(&hole) {
-                batch.changes.push(Change::SetHole {
-                    instance: instance.clone(),
-                    hole,
-                    value: Datum::new(Value::Undefined, value.label.clone()),
-                });
+                set_hole(hole, Datum::new(Value::Undefined, value.label.clone()));
             }
         }
         let mut old_regions = state.regions.into_iter();
@@ -236,11 +240,10 @@ impl Renderer {
     ) -> Result<Vec<(Id, Mounted)>, Refusal> {
         // Index the desired keys once. Keep the mounts in desired
         // order so the reverse pass can move them directly into the result.
-        let positions: PlanTable<_, _> = desired
-            .iter()
-            .enumerate()
-            .map(|(i, (key, _))| (*key, i))
-            .collect();
+        let mut positions = crate::Positions::with_capacity(desired.len());
+        for (i, (key, _)) in desired.iter().enumerate() {
+            crate::position(&mut positions, *key, i);
+        }
         let mut retained = Vec::with_capacity(desired.len());
         retained.resize_with(desired.len(), || None);
         for (position, (key, mounted)) in current.into_iter().enumerate() {
@@ -257,7 +260,7 @@ impl Renderer {
         let mut before = None;
         let mut result = Vec::with_capacity(desired.len());
         for (i, ((key, node), old)) in desired.into_iter().zip(retained).enumerate().rev() {
-            let mounted = if let Some((_, mounted)) = old {
+            let (mounted, insert) = if let Some((_, mounted)) = old {
                 if !keep[i] {
                     batch.changes.push(Change::ListMove {
                         list: list.clone(),
@@ -265,22 +268,24 @@ impl Renderer {
                         before,
                     });
                 }
-                self.update(plan, mounted, node, batch)?
+                (mounted, None)
             } else {
                 let mounted =
                     self.mount(plan, node.template, Parent::ListItem(list.clone()), batch)?;
                 let InstanceRef::Explicit(item) = mounted.instance else {
                     unreachable!("list item mount")
                 };
-                let mounted = self.update(plan, mounted, node, batch)?;
+                (mounted, Some(item))
+            };
+            let mounted = self.update(plan, mounted, node, batch)?;
+            if let Some(item) = insert {
                 batch.changes.push(Change::ListInsert {
                     list: list.clone(),
                     key,
                     before,
                     item,
                 });
-                mounted
-            };
+            }
             before = Some(key);
             result.push((key, mounted));
         }

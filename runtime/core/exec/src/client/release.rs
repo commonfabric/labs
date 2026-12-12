@@ -405,7 +405,7 @@ impl Release<'_> {
             .advance_positions(policy.position)
             .map_err(|_| Refusal::Refused)?;
         let (viewer, display) = policy.session(self.session, 0, &dictionary)?;
-        let mut classes = BTreeMap::new();
+        let mut classes = PlanTable::new();
         for (id, label) in labels {
             let resolved = dictionary
                 .intern(label.clone())

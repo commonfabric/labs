@@ -1,5 +1,6 @@
 //! Recomputing query graph, with per-read work accounting.
 
+use crate::try_map;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::BTreeMap;
 use std::{cmp::Ordering, collections::HashMap, rc::Rc};
@@ -46,6 +47,15 @@ pub struct OutputRow {
 }
 
 impl OutputRow {
+    /// Replaces the payload while retaining the source identity and order.
+    fn with_record(&self, record: Datum) -> Self {
+        Self {
+            id: self.id,
+            order: self.order.clone(),
+            record,
+        }
+    }
+
     /// Looks up a projected column.
     pub fn field(&self, field: FieldId) -> Result<&Datum, Refusal> {
         self.fields()?.get(&field.0).ok_or(Refusal::Missing)
@@ -174,6 +184,7 @@ impl Read<'_, '_> {
 
     // Window inputs may exceed the array length limit. Bound intermediate
     // storage as rows are produced, including fan-out from joins and flat maps.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn push_row(&mut self, rows: &mut Rows, row: OutputRow) -> Result<(), Refusal> {
         self.reserve_rows(&row, 1)?;
         rows.push(row);
@@ -307,13 +318,13 @@ impl Read<'_, '_> {
         needed[end] = true;
         for index in (0..=end).rev() {
             if needed[index] {
-                for edge in inputs(&query.nodes[index].operator) {
+                visit_inputs(&query.nodes[index].operator, |edge| {
                     let source = edge.node.0 as usize;
                     needed[source] = true;
                     uses[source] += 1;
                     windowed[source] &= windowed[index]
                         || matches!(query.nodes[index].operator, Operator::Window { .. });
-                }
+                });
             }
         }
         self.scope_legacy_guards(query, &needed)?;
@@ -399,22 +410,20 @@ impl Read<'_, '_> {
                 let [fields @ .., input_order, _] = keys.as_slice() else {
                     return Err(Refusal::InvalidInput);
                 };
+                let mut values = PlanTable::new();
+                for (key, part) in spec.order.iter().zip(fields) {
+                    if let (OrderColumn::Field { field }, QueryOrder::Field { value, .. }) =
+                        (&key.column, &**part)
+                    {
+                        values.insert(*field, value.clone());
+                    }
+                }
                 cursors.push((
                     row.id,
                     QueryCursor {
                         id: row.id,
                         input_order: Rc::clone(input_order),
-                        fields: spec
-                            .order
-                            .iter()
-                            .zip(fields)
-                            .filter_map(|(key, part)| match (&key.column, &**part) {
-                                (OrderColumn::Field { field }, QueryOrder::Field { value, .. }) => {
-                                    Some((*field, value.clone()))
-                                }
-                                _ => None,
-                            })
-                            .collect(),
+                        fields: values,
                     },
                 ));
             }
@@ -459,6 +468,7 @@ impl Read<'_, '_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn node(
         &mut self,
         id: QueryId,
@@ -485,13 +495,7 @@ impl Read<'_, '_> {
                     else {
                         continue;
                     };
-                    self.push_row(
-                        &mut output,
-                        OutputRow {
-                            record,
-                            ..row.clone()
-                        },
-                    )?;
+                    self.push_row(&mut output, row.with_record(record))?;
                     if *first {
                         break;
                     }
@@ -499,54 +503,31 @@ impl Read<'_, '_> {
                 Ok(output)
             }
             Operator::Sort { from, compare } => {
-                // Keep the comparator's merge schedule and fuel charges,
-                // moving indices instead of cloning labeled rows each pass.
                 let input = rows(from);
-                let mut sorted: Vec<_> = (0..input.len()).collect();
-                let mut merged = Vec::with_capacity(input.len());
-                let mut width = 1;
-                while width < sorted.len() {
-                    self.charge(sorted.len())?;
-                    merged.clear();
-                    for pair in sorted.chunks(width * 2) {
-                        let split = width.min(pair.len());
-                        let mut left = pair[..split].iter().peekable();
-                        let mut right = pair[split..].iter().peekable();
-                        while let (Some(&&i), Some(&&j)) = (left.peek(), right.peek()) {
-                            let (a, b) = (&input[i], &input[j]);
-                            self.observe(&a.record.label)?;
-                            self.observe(&b.record.label)?;
-                            let after = match (&*a.record.value, &*b.record.value) {
-                                (_, Value::Undefined) => false,
-                                (Value::Undefined, _) => true,
-                                _ => {
-                                    let result = self.function(
-                                        *compare,
-                                        vec![a.record.clone(), b.record.clone()],
-                                    )?;
-                                    self.observe(&result.label)?;
-                                    crate::runtime::numeric::as_number(&result.value)
-                                        .map_err(|_| Refusal::InvalidInput)?
-                                        > 0.0
-                                }
-                            };
-                            merged.extend(if after { right.next() } else { left.next() }.copied());
+                let sorted = crate::merge_order(self, input.len(), Self::charge, |read, i, j| {
+                    let (a, b) = (&input[i].record, &input[j].record);
+                    read.observe(&a.label)?;
+                    read.observe(&b.label)?;
+                    Ok(match (&*a.value, &*b.value) {
+                        (_, Value::Undefined) => false,
+                        (Value::Undefined, _) => true,
+                        _ => {
+                            let result = read.function(*compare, vec![a.clone(), b.clone()])?;
+                            read.observe(&result.label)?;
+                            crate::runtime::numeric::as_number(&result.value)
+                                .map_err(|_| Refusal::InvalidInput)?
+                                > 0.0
                         }
-                        merged.extend(left.copied());
-                        merged.extend(right.copied());
-                    }
-                    std::mem::swap(&mut sorted, &mut merged);
-                    width *= 2;
-                }
-                Ok(sorted
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, source)| OutputRow {
+                    })
+                })?;
+                Ok(crate::map_vec(
+                    sorted.into_iter().enumerate(),
+                    |(i, source)| OutputRow {
                         id: input[source].id,
                         record: input[source].record.clone(),
                         order: Rc::new(QueryOrder::Ordinal(i as u64)),
-                    })
-                    .collect())
+                    },
+                ))
             }
             Operator::Scan { relation } => self.scan(
                 *relation,
@@ -618,13 +599,7 @@ impl Read<'_, '_> {
                         .lookup(reference, None)?
                         .unwrap_or_else(|| self.no_match(source.id))
                         .record;
-                    self.push_row(
-                        &mut output,
-                        OutputRow {
-                            record,
-                            ..source.clone()
-                        },
-                    )?;
+                    self.push_row(&mut output, source.with_record(record))?;
                 }
                 Ok(output)
             }
@@ -644,7 +619,7 @@ impl Read<'_, '_> {
             } => {
                 let mut output = Vec::new();
                 for row in rows(from) {
-                    let record = self.function(*function, vec![row.record.clone()])?;
+                    let record = self.unary(*function, &row.record)?;
                     if let Some(key) = sub_key {
                         self.observe(&record.label)?;
                         let Value::Array(items) = &*record.value else {
@@ -652,7 +627,7 @@ impl Read<'_, '_> {
                         };
                         self.charge(items.len())?;
                         for (index, item) in items.iter().enumerate() {
-                            let value = self.function(key.key, vec![item.clone()])?;
+                            let value = self.unary(key.key, item)?;
                             let id = self.derive(key.site, &value, DerivedKey::SubKey(row.id))?;
                             self.push_row(
                                 &mut output,
@@ -670,13 +645,7 @@ impl Read<'_, '_> {
                             )?;
                         }
                     } else {
-                        self.push_row(
-                            &mut output,
-                            OutputRow {
-                                record,
-                                ..row.clone()
-                            },
-                        )?;
+                        self.push_row(&mut output, row.with_record(record))?;
                     }
                 }
                 Ok(output)
@@ -787,6 +756,7 @@ impl Read<'_, '_> {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn project_row(
         &mut self,
         function: FunctionId,
@@ -824,10 +794,9 @@ impl Read<'_, '_> {
             return Err(Refusal::InvalidInput);
         };
         self.charge(items.len())?;
-        Ok(items
-            .iter()
-            .enumerate()
-            .map(|(index, record)| {
+        Ok(crate::map_vec(
+            items.iter().enumerate(),
+            |(index, record)| {
                 let key = commonfabric_core_ir::identity::IdentityKey::Integer(index as i64);
                 let from = if distinct {
                     Derivation::Distinct(key)
@@ -842,8 +811,8 @@ impl Read<'_, '_> {
                     record: record.clone(),
                     order: Rc::new(QueryOrder::Ordinal(index as u64)),
                 }
-            })
-            .collect())
+            },
+        ))
     }
 
     /// Records guarded argument positions after the leading source arrays.
@@ -872,20 +841,17 @@ impl Read<'_, '_> {
         graph: &[Rows],
     ) -> Result<Vec<Datum>, Refusal> {
         self.charge(sources.len())?;
-        sources
-            .iter()
-            .map(|source| {
-                let rows = &graph[source.node.0 as usize];
-                if rows.len() > MAX_ELEMENTS {
-                    return Err(Refusal::Limit);
-                }
-                self.charge(rows.len())?;
-                Ok(Datum::new(
-                    Value::Array(rows.iter().map(|row| row.record.clone()).collect()),
-                    self.observation.clone(),
-                ))
-            })
-            .collect()
+        try_map(sources, |source| {
+            let rows = &graph[source.node.0 as usize];
+            if rows.len() > MAX_ELEMENTS {
+                return Err(Refusal::Limit);
+            }
+            self.charge(rows.len())?;
+            Ok(Datum::new(
+                Value::Array(crate::map_vec(rows, |row| row.record.clone())),
+                self.observation.clone(),
+            ))
+        })
     }
 
     fn bound_output(&mut self, output: QueryOutput) -> Result<Rows, Refusal> {
@@ -915,6 +881,7 @@ impl Read<'_, '_> {
         self.observe(&label)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn scan(&mut self, relation: RelationId, references: bool) -> Result<Rows, Refusal> {
         let skip = self
             .queries
@@ -1288,6 +1255,11 @@ impl Read<'_, '_> {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn unary(&mut self, id: FunctionId, argument: &Datum) -> Result<Datum, Refusal> {
+        self.function(id, vec![argument.clone()])
+    }
+
     fn function(&mut self, id: FunctionId, args: Vec<Datum>) -> Result<Datum, Refusal> {
         self.call(id, args, &[])
     }
@@ -1366,9 +1338,7 @@ impl Read<'_, '_> {
             self.fuel.remaining(),
         )?;
         if let Some(trace) = &mut self.counts.observations {
-            trace.rows.extend(run.observations.rows);
-            trace.fields.extend(run.observations.fields);
-            trace.scans.extend(run.observations.scans);
+            trace.extend_reads(run.observations);
         }
         self.counts.function_steps += run.fuel_used;
         self.fuel
@@ -1456,11 +1426,9 @@ impl Read<'_, '_> {
                     Ok(numeric_order(*a, *b, &direction))
                 },
             )?;
-            return ranked
-                .into_iter()
-                .enumerate()
-                .skip(offset)
-                .map(|(position, (_, i))| {
+            return try_map(
+                ranked.into_iter().enumerate().skip(offset),
+                |(position, (_, i))| {
                     let row = &rows[i];
                     let input = Rc::new(QueryOrder::Ordinal(position as u64));
                     let order =
@@ -1469,8 +1437,8 @@ impl Read<'_, '_> {
                         order,
                         ..row.clone()
                     })
-                })
-                .collect();
+                },
+            );
         }
         let prefix = if matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice) {
             limit
@@ -1531,11 +1499,10 @@ impl Read<'_, '_> {
                 start
             }
         };
-        Ok(sorted
-            .into_iter()
-            .skip(start.saturating_add(offset))
-            .take(count)
-            .collect())
+        let start = start.saturating_add(offset).min(sorted.len());
+        sorted.truncate(start.saturating_add(count));
+        sorted.drain(..start);
+        Ok(sorted)
     }
 
     /// Normalizes an authored slice endpoint against the current input length.
@@ -1592,6 +1559,7 @@ impl Read<'_, '_> {
         Ok(tuple(keys, spec.direction.clone()))
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn join(
         &mut self,
         left: &[OutputRow],
@@ -1906,23 +1874,41 @@ pub(super) fn size(value: &Datum) -> Result<usize, Refusal> {
 }
 
 fn columns(plan: &ExecutablePlan, ty: TypeId) -> Result<PlanTable<u32, TypeId>, Refusal> {
-    let ty = plan.types.get(ty.0 as usize);
-    match ty {
-        Some(TypeDef::Row { fields }) => Ok(fields.iter().map(|(id, ty)| (id.0, ty.ty)).collect()),
-        Some(TypeDef::Record { fields }) => {
-            Ok(fields.iter().map(|(id, ty)| (*id, ty.ty)).collect())
+    let mut columns = PlanTable::new();
+    match plan.types.get(ty.0 as usize) {
+        Some(TypeDef::Row { fields }) => {
+            for (id, ty) in fields {
+                columns.insert(id.0, ty.ty);
+            }
         }
-        _ => Err(Refusal::InvalidInput),
+        Some(TypeDef::Record { fields }) => {
+            for (&id, ty) in fields {
+                columns.insert(id, ty.ty);
+            }
+        }
+        _ => return Err(Refusal::InvalidInput),
     }
+    Ok(columns)
 }
 
 fn tuple(keys: Vec<Rc<QueryOrder>>, direction: Direction) -> Rc<QueryOrder> {
     Rc::new(QueryOrder::Tuple { keys, direction })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
+    let mut edges = Vec::new();
+    visit_inputs(operator, |edge| edges.push(edge));
+    edges
+}
+
+/// Visits dependencies in declaration order without a per-node allocation.
+fn visit_inputs<'a>(operator: &'a Operator, mut visit: impl FnMut(&'a QueryEdge)) {
     match operator {
-        Operator::Project { from, sources, .. } => std::iter::once(from).chain(sources).collect(),
+        Operator::Project { from, sources, .. } => {
+            visit(from);
+            sources.iter().for_each(visit);
+        }
         Operator::Sort { from, .. }
         | Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
@@ -1935,15 +1921,20 @@ fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
         | Operator::Members { from, .. }
         | Operator::TextSearch { from, .. }
         | Operator::Nearest { from, .. }
-        | Operator::RecomputedSearch { from, .. } => vec![from],
-        Operator::Join { left, right, .. } => vec![left, right],
+        | Operator::RecomputedSearch { from, .. } => visit(from),
+        Operator::Join { left, right, .. } => {
+            visit(left);
+            visit(right);
+        }
         Operator::Union { sources }
         | Operator::Apply { sources, .. }
-        | Operator::ApplyWithArguments { sources, .. } => sources.iter().collect(),
+        | Operator::ApplyWithArguments { sources, .. } => sources.iter().for_each(visit),
         Operator::IndexedSearch { sources, .. } => {
-            sources.iter().map(|source| &source.from).collect()
+            for source in sources {
+                visit(&source.from);
+            }
         }
-        _ => Vec::new(),
+        _ => {}
     }
 }
 

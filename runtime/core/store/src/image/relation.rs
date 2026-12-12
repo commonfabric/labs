@@ -32,7 +32,7 @@ struct IndexLayout {
 }
 
 impl Layout {
-    fn checked(spec: &RelationColumnSpec) -> Result<Self> {
+    fn checked<const ORDERED: bool>(spec: &RelationColumnSpec) -> Result<Self> {
         if spec
             .fields
             .values()
@@ -42,31 +42,41 @@ impl Layout {
                 "A reference field requires its target relation",
             ));
         }
-        let indexes = spec
-            .indexes
-            .iter()
-            .map(|(&index, keys)| {
-                let columns = keys
-                    .iter()
-                    .map(|&key| {
-                        let kind = match key.column {
-                            OrderColumn::Id | OrderColumn::Owner => Kind::Ref,
-                            OrderColumn::Occurrence => Kind::Bytes,
-                            OrderColumn::Field(field) => spec
-                                .fields
-                                .get(&field)
-                                .ok_or(Error::Format("An ordered key names an unknown field"))?
-                                .kind(),
-                        };
-                        Ok(KeyColumn { key, kind })
-                    })
-                    .collect::<Result<_>>()?;
-                Ok(IndexLayout { index, columns })
-            })
-            .collect::<Result<_>>()?;
+        let fields = spec.fields.iter().map(|(&id, &kind)| (id, kind)).collect();
+        if !ORDERED {
+            if !spec.indexes.is_empty() {
+                return Err(Error::Format(
+                    "Image requires a relation without ordered indexes",
+                ));
+            }
+            return Ok(Self {
+                fields,
+                indexes: Box::default(),
+            });
+        }
+        let mut indexes = Vec::with_capacity(spec.indexes.len());
+        for (&index, keys) in &spec.indexes {
+            let mut columns = Vec::with_capacity(keys.len());
+            for &key in keys {
+                let kind = match key.column {
+                    OrderColumn::Id | OrderColumn::Owner => Kind::Ref,
+                    OrderColumn::Occurrence => Kind::Bytes,
+                    OrderColumn::Field(field) => spec
+                        .fields
+                        .get(&field)
+                        .ok_or(Error::Format("An ordered key names an unknown field"))?
+                        .kind(),
+                };
+                columns.push(KeyColumn { key, kind });
+            }
+            indexes.push(IndexLayout {
+                index,
+                columns: columns.into_boxed_slice(),
+            });
+        }
         Ok(Self {
-            fields: spec.fields.iter().map(|(&id, &kind)| (id, kind)).collect(),
-            indexes,
+            fields,
+            indexes: indexes.into_boxed_slice(),
         })
     }
 
@@ -298,24 +308,28 @@ pub struct RelationImage {
 }
 
 impl RelationImage {
-    pub(super) fn new(
+    pub(super) fn new<const ORDERED: bool>(
         arena: &MemoryAccounting,
         key: RelationKey,
         spec: &RelationColumnSpec,
     ) -> Result<Self> {
-        let layout = Layout::checked(spec)?;
+        let layout = Layout::checked::<ORDERED>(spec)?;
         let mut fields = Directory::default();
         for &(id, kind) in &layout.fields {
             fields.edit(id, arena, || (FieldColumns::new(kind), 0));
         }
-        let indexes: Orders = layout
-            .indexes
-            .iter()
-            .map(|_| IndexState {
-                visibility: Sparse::default(),
-                order: OrderState::new(arena, None),
-            })
-            .collect();
+        let indexes: Orders = if ORDERED {
+            layout
+                .indexes
+                .iter()
+                .map(|_| IndexState {
+                    visibility: Sparse::default(),
+                    order: OrderState::new(arena, None),
+                })
+                .collect()
+        } else {
+            Box::default()
+        };
         let layout_bytes = layout.buffers();
         let index_bytes = size_of_val(&*indexes);
         Ok(Self {
@@ -521,8 +535,12 @@ impl RelationImage {
         column.resolve(&self.arena, source, target);
     }
 
+    pub(super) fn has_orders(&self) -> bool {
+        !self.indexes.is_empty()
+    }
+
     /// Applies a relation's changes and prepares index edits from its prior version.
-    pub(super) fn apply_changes<'a>(
+    pub(super) fn apply_changes<'a, const ORDERED: bool>(
         &mut self,
         before: &Self,
         changes: impl IntoIterator<Item = &'a RowChange>,
@@ -531,15 +549,15 @@ impl RelationImage {
         for change in changes {
             let id = change.id();
             match change {
-                RowChange::Upsert { row, .. } => self.upsert(row)?,
-                RowChange::Delete { .. } => self.delete(&id),
+                RowChange::Upsert { row, .. } => self.upsert::<ORDERED>(row)?,
+                RowChange::Delete { .. } => self.delete::<ORDERED>(&id),
             }
-            if !self.indexes.is_empty() {
+            if ORDERED && self.has_orders() {
                 slots.extend(before.lookup_slot(&id));
                 slots.extend(self.lookup_slot(&id));
             }
         }
-        if slots.is_empty() {
+        if !ORDERED || slots.is_empty() {
             return Ok(());
         }
         let slots = slots
@@ -590,7 +608,7 @@ impl RelationImage {
         spec: &RelationColumnSpec,
         rows: Vec<Row>,
     ) -> Result<Self> {
-        let mut image = Self::new(arena, key, spec)?;
+        let mut image = Self::new::<true>(arena, key, spec)?;
         let mut ids = Vec::with_capacity(rows.len());
         for (i, row) in rows.iter().enumerate() {
             if i > 0 && rows[i - 1].id >= row.id {
@@ -618,7 +636,7 @@ impl RelationImage {
         Ok(image)
     }
 
-    pub(super) fn upsert(&mut self, row: &Row) -> Result<()> {
+    pub(super) fn upsert<const ORDERED: bool>(&mut self, row: &Row) -> Result<()> {
         self.validate(row)?;
         let (slot, was_live) = if let Some(slot) = self.lookup_slot(&row.id) {
             (slot, true)
@@ -636,7 +654,9 @@ impl RelationImage {
             self.by_id.insert(&self.arena, row.id, slot);
             (slot, false)
         };
-        self.update_visibility(slot, Some(row));
+        if ORDERED {
+            self.update_visibility(slot, Some(row));
+        }
         self.header.set(&self.arena, slot, row);
         for &(id, kind) in &self.layout.fields {
             let field = self
@@ -647,11 +667,13 @@ impl RelationImage {
         Ok(())
     }
 
-    fn delete(&mut self, id: &RowId) {
+    fn delete<const ORDERED: bool>(&mut self, id: &RowId) {
         let Some(slot) = self.lookup_slot(id) else {
             return;
         };
-        self.update_visibility(slot, None);
+        if ORDERED {
+            self.update_visibility(slot, None);
+        }
         for &(id, kind) in &self.layout.fields {
             if !matches!(
                 self.fields.get(id).expect("Declared field").value,

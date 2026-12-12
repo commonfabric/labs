@@ -89,7 +89,7 @@ pub(super) fn resolve(
             reference: Binding::Verb { handler, state },
         } => Ok(Target::Handler(
             *handler,
-            state.values().map(read).collect::<Result<_, _>>()?,
+            crate::try_map(state.values(), read)?,
         )),
         EventBindingTarget::VerbRef { reference } => match &*read(reference)?.value {
             Value::Reference(Reference::Handle(id)) => Ok(Target::Verb(*id)),

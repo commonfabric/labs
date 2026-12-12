@@ -1,5 +1,6 @@
 //! Evaluation of the plan instruction table.
 
+use crate::try_map;
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_oplib::{search, vector};
 
@@ -21,11 +22,15 @@ impl Machine<'_, '_, '_> {
                 Literal::Bytes { value } | Literal::Opaque { value } => value.0.len(),
                 Literal::Vector { components, .. } => components.len().saturating_mul(4),
                 Literal::Record { fields } => {
-                    stack.extend(fields.iter().map(|f| (&f.value, depth + 1)));
+                    for field in fields {
+                        stack.push((&field.value, depth + 1));
+                    }
                     fields.len().saturating_mul(32)
                 }
                 Literal::Array { elements } => {
-                    stack.extend(elements.iter().map(|value| (value, depth + 1)));
+                    for element in elements {
+                        stack.push((element, depth + 1));
+                    }
                     elements.len().saturating_mul(32)
                 }
                 Literal::Union { payload, .. } | Literal::Some { value: payload } => {
@@ -68,15 +73,12 @@ impl Machine<'_, '_, '_> {
         let mut fields = match base {
             None => Vec::new(),
             Some(id) => {
-                let source = self.arg(frame, id)?;
-                self.branch_on()?;
+                let source = self.branch_arg(frame, id)?;
                 let Value::Record(data) = source.value.as_ref() else {
                     return Err(RunFault::InvalidValue.into());
                 };
                 self.charge(data.len() as u64)?;
-                data.iter()
-                    .map(|(&key, value)| (key, value.clone()))
-                    .collect()
+                crate::map_vec(data, |(&key, value)| (key, value.clone()))
             }
         };
         self.charge(entries.len() as u64)?;
@@ -137,8 +139,7 @@ impl Machine<'_, '_, '_> {
         left: ValueId,
         right: ValueId,
     ) -> Step<(Datum, Datum)> {
-        let left = self.arg(frame, left)?;
-        let right = self.arg(frame, right)?;
+        let (left, right) = self.pair(frame, left, right)?;
         self.inspect(&left, true)?;
         self.inspect(&right, true)?;
         Ok((left, right))
@@ -152,8 +153,7 @@ impl Machine<'_, '_, '_> {
         right: ValueId,
     ) -> Step<Value> {
         use Operation::*;
-        let lhs = self.arg(frame, left)?;
-        let rhs = self.arg(frame, right)?;
+        let (lhs, rhs) = self.pair(frame, left, right)?;
         // Faulting arithmetic changes the control path as well as the result.
         if !matches!(
             op,
@@ -206,7 +206,8 @@ impl Machine<'_, '_, '_> {
                 Value::Bool(!value)
             }
             BoolEq { left, right } | EnumEq { left, right } => {
-                Value::Bool(self.arg(frame, *left)?.value == self.arg(frame, *right)?.value)
+                let (left, right) = self.pair(frame, *left, *right)?;
+                Value::Bool(left.value == right.value)
             }
             RefEq { left, right } => {
                 let (left, right) = self.inspected_pair(frame, *left, *right)?;
@@ -244,8 +245,7 @@ impl Machine<'_, '_, '_> {
                 value,
                 loss,
             } => {
-                let value = self.arg(frame, *value)?;
-                self.branch_on()?;
+                let value = self.branch_arg(frame, *value)?;
                 numeric::convert(from, to, &value.value, loss, &mut self.fuel)?
             }
             Library {
@@ -306,8 +306,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             RowMoveAfter { row, previous } => {
-                let link = self.arg(frame, *row)?;
-                let anchor = self.arg(frame, *previous)?;
+                let (link, anchor) = self.pair(frame, *row, *previous)?;
                 let key = Self::row_key(&link)?;
                 let before = Self::row_key(&anchor)?;
                 if key.relation != before.relation {
@@ -341,13 +340,11 @@ impl Machine<'_, '_, '_> {
                 }
             }
             OptionalIsSome { value } => {
-                let value = self.arg(frame, *value)?;
-                self.branch_on()?;
+                let value = self.branch_arg(frame, *value)?;
                 Value::Bool(*value.value != Value::Undefined)
             }
             OptionalGet { value } => {
-                let value = self.arg(frame, *value)?;
-                self.branch_on()?;
+                let value = self.branch_arg(frame, *value)?;
                 match &*value.value {
                     Value::Undefined => return Err(RunFault::Range.into()),
                     Value::Some(value) => {
@@ -364,8 +361,7 @@ impl Machine<'_, '_, '_> {
                 Value::Int(i64::from(*tag))
             }
             UnionGet { union, tag } => {
-                let value = self.arg(frame, *union)?;
-                self.branch_on()?;
+                let value = self.branch_arg(frame, *union)?;
                 let Value::Union {
                     tag: actual,
                     payload,
@@ -431,8 +427,7 @@ impl Machine<'_, '_, '_> {
                 ..
             }
             | FieldSet { reference, value } => {
-                let destination = self.arg(frame, *reference)?;
-                let payload = self.arg(frame, *value)?;
+                let (destination, payload) = self.pair(frame, *reference, *value)?;
                 let (key, field) = match (destination.value.as_ref(), &instruction.operation) {
                     (Value::Reference(Reference::Row(key)), RowSet { field, .. }) => (key, *field),
                     (
@@ -494,8 +489,7 @@ impl Machine<'_, '_, '_> {
                 collection,
                 reference,
             } => {
-                let collection = self.arg(frame, *collection)?;
-                let reference = self.arg(frame, *reference)?;
+                let (collection, reference) = self.pair(frame, *collection, *reference)?;
                 return self.relational(Read::CollectionPoint(collection, reference));
             }
             OutputRead {
@@ -549,8 +543,7 @@ impl Machine<'_, '_, '_> {
                 collection,
                 occurrence,
             } => {
-                let collection = self.arg(frame, *collection)?;
-                let occurrence = self.arg(frame, *occurrence)?;
+                let (collection, occurrence) = self.pair(frame, *collection, *occurrence)?;
                 let before = match instruction.operation {
                     CollectionMove { before, .. } => {
                         before.map(|value| self.arg(frame, value)).transpose()?
@@ -625,8 +618,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             RequireIntegrity { value, meets } => {
-                let meets = self.arg(frame, *meets)?;
-                self.branch_on()?;
+                let meets = self.branch_arg(frame, *meets)?;
                 if *meets.value != Value::Bool(true) {
                     return Err(RunFault::ReadRefused.into());
                 }
@@ -634,8 +626,7 @@ impl Machine<'_, '_, '_> {
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
             }
             SearchRanks { keys, target, spec } => {
-                let keys = self.arg(frame, *keys)?;
-                let target = self.arg(frame, *target)?;
+                let (keys, target) = self.pair(frame, *keys, *target)?;
                 return self.search_ranks(&keys, &target, spec).map(Some);
             }
             ReasonOf { .. } => return Err(RunFault::InvalidPlan.into()),
@@ -729,17 +720,12 @@ impl Machine<'_, '_, '_> {
                 let Value::Array(values) = &*value.value else {
                     return Err(RunFault::InvalidValue.into());
                 };
-                let numbers = values
-                    .iter()
-                    .map(|value| numeric::as_number(&value.value))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let numbers = try_map(values, |v| numeric::as_number(&v.value))?;
                 let vector = vector::Vector::new("numbers", &numbers, &mut self.fuel)
                     .map_err(numeric::fault)?;
-                let components = vector
-                    .components()
-                    .iter()
-                    .map(|n| Component::new(*n).map_err(|_| RunFault::Range))
-                    .collect::<Result<_, _>>()?;
+                let components = try_map(vector.components(), |&n| {
+                    Component::new(n).map_err(|_| RunFault::Range)
+                })?;
                 Value::Vector {
                     origin: VectorOrigin::Numbers,
                     components,
@@ -762,8 +748,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             Copy { value } => {
-                let datum = self.arg(frame, *value)?;
-                self.branch_on()?;
+                let datum = self.branch_arg(frame, *value)?;
                 if let Value::Object(fields) = &*datum.value {
                     self.charge(fields.len() as u64)?;
                 }
@@ -869,6 +854,7 @@ impl Machine<'_, '_, '_> {
     }
 
     /// Ranks authorized keys using the exact text or vector search library.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn search_ranks(&mut self, keys: &Datum, target: &Datum, spec: &SearchSpec) -> Step<Slot> {
         self.inspect(keys, true)?;
         self.inspect(target, true)?;
@@ -901,29 +887,20 @@ impl Machine<'_, '_, '_> {
                     return Err(RunFault::InvalidValue.into());
                 };
                 self.allocate(keys.len().saturating_mul(32))?;
-                let documents = keys
-                    .iter()
-                    .map(|key| {
-                        let Value::Array(fields) = &*key.value else {
-                            return Err(RunFault::InvalidValue.into());
-                        };
-                        self.charge(fields.len() as u64)?;
-                        self.allocate(fields.len().saturating_mul(32))?;
-                        fields
-                            .iter()
-                            .map(|field| match &*field.value {
-                                Value::Text(text) => Ok(text.clone()),
-                                _ => Err(RunFault::InvalidValue.into()),
-                            })
-                            .collect::<Step<Vec<_>>>()
+                let documents = try_map(keys, |key| -> Step<Vec<Text>> {
+                    let Value::Array(fields) = &*key.value else {
+                        return Err(RunFault::InvalidValue.into());
+                    };
+                    self.charge(fields.len() as u64)?;
+                    self.allocate(fields.len().saturating_mul(32))?;
+                    try_map(fields, |field| match &*field.value {
+                        Value::Text(text) => Ok(text.clone()),
+                        _ => Err(RunFault::InvalidValue.into()),
                     })
-                    .collect::<Step<Vec<_>>>()?;
+                })?;
                 let options = search::Options {
                     weights: weights.as_ref().map(|weights| {
-                        weights
-                            .iter()
-                            .map(|weight| f64::from_bits(weight.bits()))
-                            .collect()
+                        crate::map_vec(weights, |weight| f64::from_bits(weight.bits()))
                     }),
                     any: *any,
                     prefix: *prefix,
@@ -932,26 +909,18 @@ impl Machine<'_, '_, '_> {
                     .map_err(numeric::fault)?;
                 for hit in hits {
                     self.allocate(512usize.saturating_mul(1 + hit.spans.len()))?;
-                    let spans = hit
-                        .spans
-                        .into_iter()
-                        .map(|span| {
-                            let fields = [span.field, span.start, span.end]
-                                .into_iter()
-                                .enumerate()
-                                .map(|(id, value)| {
-                                    (
-                                        id as u32,
-                                        Datum::new(
-                                            Value::Number(Number::new(value as f64)),
-                                            label.clone(),
-                                        ),
-                                    )
-                                })
-                                .collect();
-                            Datum::new(Value::Record(fields), label.clone())
-                        })
-                        .collect();
+                    let spans = crate::map_vec(hit.spans, |span| {
+                        let mut fields = PlanTable::new();
+                        for (id, value) in
+                            [span.field, span.start, span.end].into_iter().enumerate()
+                        {
+                            fields.insert(
+                                id as u32,
+                                Datum::new(Value::Number(Number::new(value as f64)), label.clone()),
+                            );
+                        }
+                        Datum::new(Value::Record(fields), label.clone())
+                    });
                     ranks.push(record(hit.position, hit.score, Some(spans)));
                 }
             }
