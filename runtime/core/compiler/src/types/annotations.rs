@@ -1,0 +1,602 @@
+//! Written types, instantiation, and the boundary between decoded and stored data.
+use super::*;
+impl<'a> Checker<'a, '_> {
+    pub(super) fn annotation(&mut self, t: &'a TSType<'a>) -> Result<Ty> {
+        use TSType::*;
+        let s = t.span();
+        self.step(|c| {
+            Ok(match t {
+                TSBooleanKeyword(_) => T::Bool,
+                TSNumberKeyword(_) => T::Number,
+                TSStringKeyword(_) => T::String,
+                TSBigIntKeyword(_) => T::Int,
+                TSUnknownKeyword(_) => T::Opaque,
+                TSNullKeyword(_) => T::Null,
+                TSUndefinedKeyword(_) => T::Undefined,
+                TSVoidKeyword(_) => T::Void,
+                TSParenthesizedType(p) => c.annotation(&p.type_annotation)?,
+                TSArrayType(a) => c.annotation(&a.element_type)?.array(),
+                TSTypeOperatorType(op) if op.operator == TSTypeOperatorOperator::Readonly => {
+                    match c.annotation(&op.type_annotation)? {
+                        T::Array(t, _) => T::Array(t, Mode::Readonly),
+                        t @ T::Tuple(_) => t,
+                        _ => return Err(c.bad(s, "write readonly T[]")),
+                    }
+                }
+                TSTupleType(t) => T::Tuple(Rc::new(
+                    t.element_types
+                        .iter()
+                        .map(|e| {
+                            c.annotation(
+                                e.as_ts_type()
+                                    .ok_or_else(|| c.bad(s, "write a fixed tuple"))?,
+                            )
+                        })
+                        .collect::<Result<_>>()?,
+                )),
+                TSLiteralType(l) => match &l.literal {
+                    oxc_ast::ast::TSLiteral::StringLiteral(x) => T::Literal(literal(x)),
+                    oxc_ast::ast::TSLiteral::NumericLiteral(x) => T::Numeric(x.value.to_string()),
+                    oxc_ast::ast::TSLiteral::BooleanLiteral(x) => T::Boolean(x.value),
+                    _ => return Err(c.bad(s, "write a scalar type")),
+                },
+                TSUnionType(u) => {
+                    let ts = u
+                        .types
+                        .iter()
+                        .map(|t| c.annotation(t))
+                        .collect::<Result<_>>()?;
+                    c.union(ts, s)?
+                }
+                TSTypeLiteral(t) => T::Record(c.properties(&t.members, Fields::new())?.into()),
+                TSIndexedAccessType(i) => {
+                    let obj = c.annotation(&i.object_type)?;
+                    let T::Literal(n) = c.annotation(&i.index_type)? else {
+                        return Err(c.bad(s, "write a constant field name"));
+                    };
+                    c.member(obj, &n, s)?
+                }
+                TSTypeQuery(q) => {
+                    let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else {
+                        return Err(c.bad(s, "write typeof name"));
+                    };
+                    c.identifier(id)?
+                }
+                TSFunctionType(f) => {
+                    let args = c.parameters(&f.params, &[])?;
+                    let result = c.annotation(&f.return_type.type_annotation)?;
+                    T::Function(args.into(), result.into(), false)
+                }
+                TSTypeReference(r) => {
+                    let args = c.arguments(r.type_arguments.as_deref())?;
+                    let origin = c.type_name(&r.type_name);
+                    if let Some(o) = origin {
+                        c.named(o, &args, s)?
+                    } else if let TSTypeName::IdentifierReference(id) = &r.type_name {
+                        c.intrinsic(id.name.as_str(), &args, s)?
+                    } else {
+                        return Err(c.bad(s, "unresolved qualified type"));
+                    }
+                }
+                TSAnyKeyword(_)
+                | TSIntrinsicKeyword(_)
+                | TSNeverKeyword(_)
+                | TSObjectKeyword(_)
+                | TSSymbolKeyword(_)
+                | TSConditionalType(_)
+                | TSConstructorType(_)
+                | TSImportType(_)
+                | TSInferType(_)
+                | TSIntersectionType(_)
+                | TSMappedType(_)
+                | TSNamedTupleMember(_)
+                | TSTemplateLiteralType(_)
+                | TSThisType(_)
+                | TSTypeOperatorType(_)
+                | TSTypePredicate(_)
+                | JSDocNullableType(_)
+                | JSDocNonNullableType(_)
+                | JSDocUnknownType(_) => {
+                    return Err(c.bad(s, "write a scalar, record or array type"));
+                }
+            })
+        })
+    }
+    fn type_name(&self, n: &TSTypeName) -> Option<Origin> {
+        match n {
+            TSTypeName::IdentifierReference(id) => self.origin(id),
+            TSTypeName::QualifiedName(q) => match self.type_name(&q.left)? {
+                Origin::Namespace(f) => self.lookup(&f, q.right.name.as_str()),
+                Origin::Author(a) if a == "JSX" && q.right.name == "Element" => {
+                    Some(Origin::Author("JSX.Element".into()))
+                }
+                _ => None,
+            },
+            TSTypeName::ThisExpression(_) => None,
+        }
+    }
+    pub(super) fn arguments(
+        &mut self,
+        params: Option<&'a TSTypeParameterInstantiation<'a>>,
+    ) -> Result<Vec<Ty>> {
+        params
+            .into_iter()
+            .flat_map(|p| p.params.iter())
+            .map(|t| self.annotation(t))
+            .collect()
+    }
+    fn properties(&mut self, props: &'a [TSSignature<'a>], mut fields: Fields) -> Result<Fields> {
+        for prop in props {
+            let TSSignature::TSPropertySignature(p) = prop else {
+                return Err(self.bad(prop.span(), "write a named field"));
+            };
+            let name = self.property_key(&p.key)?;
+            let a = p
+                .type_annotation
+                .as_ref()
+                .ok_or_else(|| self.bad(p.span, "write the field type"))?;
+            let mut ty = self.annotation(&a.type_annotation)?;
+            let default = matches!(ty, T::Default(_));
+            if let T::Default(x) = ty {
+                ty = (*x).clone();
+            }
+            if p.optional {
+                ty = ty.optional()
+            }
+            if let Some(f) = fields.get(&name) {
+                self.require(&ty, &f.ty, p.span)?
+            }
+            fields.insert(
+                name,
+                Field {
+                    ty,
+                    readonly: p.readonly,
+                    default,
+                },
+            );
+        }
+        Ok(fields)
+    }
+    pub(super) fn property_key(&mut self, k: &'a PropertyKey<'a>) -> Result<String> {
+        if let Some(n) = k.static_name() {
+            return Ok(n.into_owned());
+        }
+        if let PropertyKey::Identifier(id) = k
+            && matches!(self.identifier(id)?,T::Author(n) if n=="UI")
+        {
+            return Ok("[UI]".into());
+        }
+        Err(self.bad(k.span(), "write a constant property name"))
+    }
+    pub(super) fn union(&mut self, ts: Vec<Ty>, s: Span) -> Result<Ty> {
+        let mut optional = false;
+        let mut null = false;
+        let mut items = vec![];
+        for t in ts {
+            match t {
+                T::Undefined => optional = true,
+                T::Null => null = true,
+                T::Union(xs) => {
+                    self.budget.charge(&self.file, xs.len())?;
+                    items.extend(xs.iter().cloned())
+                }
+                _ => items.push(t),
+            }
+        }
+        let mut t = if items.len() == 1 {
+            items.remove(0)
+        } else if items.is_empty() {
+            T::Undefined
+        } else {
+            if !items.iter().all(|x| matches!(x, T::Literal(_))) {
+                let Some(fields) = items[0].fields() else {
+                    return Err(self.bad(s, "write a string enum or tagged record union"));
+                };
+                let mut tagged = false;
+                for k in fields.keys() {
+                    self.budget.charge(&self.file, items.len())?;
+                    let mut tags = Set::new();
+                    if items.iter().all(|x| {
+                        let field = x.fields().and_then(|f| f.get(k));
+                        matches!(field.map(|f| &f.ty), Some(T::Literal(l)) if tags.insert(l))
+                    }) {
+                        tagged = true;
+                        break;
+                    }
+                }
+                if !tagged {
+                    return Err(self.bad(s, "give each record a distinct literal tag"));
+                }
+            }
+            T::Union(items.into())
+        };
+        if null {
+            t = T::Nullable(t.into())
+        }
+        if optional {
+            t = t.optional()
+        }
+        Ok(t)
+    }
+    fn intrinsic(&mut self, n: &str, args: &[Ty], s: Span) -> Result<Ty> {
+        Ok(match (n, args) {
+            ("Uint8Array", []) => T::Bytes,
+            ("Array", [t]) => t.clone().array(),
+            ("Map", [k, v]) => T::Map(k.clone().into(), v.clone().into()),
+            ("Set", [t]) => T::Set(t.clone().into()),
+            ("Partial" | "Required" | "Readonly", [t]) | ("Pick" | "Omit", [t, _]) => {
+                let mut fs = t
+                    .fields()
+                    .ok_or_else(|| self.bad(s, "apply a utility to a record"))?
+                    .clone();
+                if let Some(keys) = args.get(1) {
+                    let keys = match keys {
+                        T::Union(xs) => xs.as_slice(),
+                        _ => std::slice::from_ref(keys),
+                    };
+                    let mut names = Set::new();
+                    for key in keys {
+                        let T::Literal(k) = key else {
+                            return Err(self.bad(s, "write literal keys"));
+                        };
+                        if n == "Pick" && !fs.contains_key(k) {
+                            return Err(self.error(s, "unknown Pick key"));
+                        }
+                        names.insert(k);
+                    }
+                    fs.retain(|k, _| names.contains(k) == (n == "Pick"));
+                }
+                for f in fs.values_mut() {
+                    match n {
+                        "Readonly" => f.readonly = true,
+                        "Partial" => f.ty = f.ty.clone().optional(),
+                        "Required" => {
+                            if let T::Optional(t) = &f.ty {
+                                f.ty = (**t).clone()
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                T::Record(fs.into())
+            }
+            _ => return Err(self.bad(s, &format!("unsupported type {n}; write a concrete type"))),
+        })
+    }
+    pub(super) fn named(&mut self, o: Origin, args: &[Ty], s: Span) -> Result<Ty> {
+        match o {
+            Origin::Local(file, id) => self.at(&file, |c| c.expand(id, args, s)),
+            Origin::Author(n) => Ok(match (n.as_str(), args) {
+                ("JSX.Element", []) => T::View,
+                ("CurrentPrincipal", []) => T::CurrentPrincipal,
+
+                ("Principal", []) => T::Principal,
+                ("Statement", []) => {
+                    let mut f = Field::new(T::Principal);
+                    f.readonly = true;
+                    f.default = true;
+                    T::Record(Rc::new(Map::from([("issuer".into(), f)])))
+                }
+                ("HandlerContext", []) => T::record([
+                    ("issuer", T::Principal),
+                    ("time", T::Number),
+                    ("utcDay", T::Number),
+                    (
+                        "random",
+                        T::Function(vec![].into(), T::Number.into(), false),
+                    ),
+                ]),
+                ("PatternContext", []) => {
+                    T::record([("viewer", T::Principal), ("utcDay", T::Number)])
+                }
+                (
+                    "PerUser"
+                    | "PerSpace"
+                    | "PerSession"
+                    | "Kept"
+                    | "AuthoredByCurrentUser"
+                    | "RepresentsCurrentUser",
+                    [t],
+                )
+                | (
+                    "Confidential" | "Integrity" | "AddIntegrity" | "RequiresIntegrity"
+                    | "MaxConfidentiality" | "WriteAuthorizedBy" | "Cfc" | "Reclassified"
+                    | "ExactCopy",
+                    [t, _],
+                ) => t.clone(),
+                ("Default", [t, d]) => {
+                    if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
+                        self.require(d, t, s)?
+                    }
+                    T::Default(t.clone().into())
+                }
+                ("Writable", [t]) => T::Writable(t.clone().into()),
+                ("Available", [t]) => T::Available(t.clone().into()),
+                ("InstanceRef", [t]) => T::Instance(t.clone().into()),
+                ("InterfaceRow", [t]) => {
+                    let mut fs = t
+                        .fields()
+                        .ok_or_else(|| self.bad(s, "write an interface"))?
+                        .clone();
+                    for f in fs.values_mut() {
+                        f.ty = T::Available(f.ty.clone().into())
+                    }
+                    T::Record(fs.into())
+                }
+                ("Collection" | "Members", [t]) => {
+                    self.stored(t, s, "row")?;
+                    T::Array(
+                        if n == "Members" {
+                            T::Instance(t.clone().into())
+                        } else {
+                            t.clone()
+                        }
+                        .into(),
+                        Mode::Collection,
+                    )
+                }
+                ("Verb", [t]) => {
+                    self.stored(t, s, "event")?;
+                    T::Verb(t.clone().into())
+                }
+                ("PatternRef" | "Pattern" | "PerRowRef", [i, o]) => {
+                    self.stored(i, s, "input")?;
+                    self.stored(o, s, "output")?;
+                    T::Pattern(i.clone().into(), o.clone().into())
+                }
+                ("PatternState", [t]) => self.state(t, s)?,
+                ("Vector", [t]) => {
+                    self.require(t, &T::String, s)?;
+                    T::Vector(t.clone().into())
+                }
+                ("EmbeddingRequest", [t]) => T::record([("sink", t.clone()), ("text", T::String)]),
+                ("EmbeddingResult", [t]) => T::record([
+                    ("pending", T::Bool),
+                    ("result", T::Vector(t.clone().into()).optional()),
+                    ("error", T::String.optional()),
+                ]),
+                ("SearchSpan", []) => T::record([
+                    ("field", T::Number),
+                    ("start", T::Number),
+                    ("end", T::Number),
+                ]),
+                ("TextSearchResult", [row]) => T::record([
+                    ("row", row.clone()),
+                    ("score", T::Number),
+                    (
+                        "spans",
+                        self.named(Origin::Author("SearchSpan".into()), &[], s)?
+                            .array(),
+                    ),
+                ]),
+                ("NearestResult", [row]) => {
+                    T::record([("row", row.clone()), ("distance", T::Number)])
+                }
+                ("NearestOptions", []) => T::record([(
+                    "metric",
+                    T::Union(
+                        vec![T::Literal("cosine".into()), T::Literal("euclidean".into())].into(),
+                    )
+                    .optional(),
+                )]),
+                ("TextSearchOptions", [row]) => T::record([
+                    (
+                        "fields",
+                        T::Function(
+                            vec![row.clone()].into(),
+                            T::Array(T::String.into(), Mode::Readonly).into(),
+                            false,
+                        ),
+                    ),
+                    ("prefix", T::Bool.optional()),
+                    (
+                        "weights",
+                        T::Array(T::Number.into(), Mode::Readonly).optional(),
+                    ),
+                    (
+                        "match",
+                        T::Union(vec![T::Literal("all".into()), T::Literal("any".into())].into())
+                            .optional(),
+                    ),
+                ]),
+                ("UnavailableReason" | "Unavailable", []) => Self::reasons(),
+                ("Unavailable", [t]) => self.reason(t, s)?,
+
+                _ => {
+                    return Err(
+                        self.bad(s, &format!("write a supported {n} type with its arguments"))
+                    );
+                }
+            }),
+            _ => Err(self.bad(s, "expected a type declaration")),
+        }
+    }
+    pub(super) fn reasons() -> Ty {
+        let mut reasons = vec![];
+        for name in ["pending", "syncing", "refused", "error", "obsolete"] {
+            let reason = T::Literal(name.into());
+            reasons.push(match name {
+                "error" => T::record([
+                    ("reason", reason),
+                    ("kind", T::String),
+                    ("message", T::String),
+                ]),
+                "obsolete" => T::record([("reason", reason), ("message", T::String.optional())]),
+                _ => T::record([("reason", reason)]),
+            })
+        }
+        T::Union(reasons.into())
+    }
+    pub(super) fn reason(&self, t: &Ty, s: Span) -> Result<Ty> {
+        if let T::Union(reasons) = Self::reasons() {
+            for reason in reasons.iter() {
+                if reason
+                    .fields()
+                    .and_then(|f| f.get("reason"))
+                    .is_some_and(|f| &f.ty == t)
+                {
+                    return Ok(reason.clone());
+                }
+            }
+        }
+        Err(self.error(s, "unknown unavailable reason"))
+    }
+    pub(super) fn state(&mut self, t: &Ty, s: Span) -> Result<Ty> {
+        self.stored(t, s, "state")?;
+        let mut fs = t
+            .fields()
+            .ok_or_else(|| self.error(s, "expected a state record"))?
+            .clone();
+        for f in fs.values_mut() {
+            if let T::Array(x, m) = &mut f.ty
+                && matches!(
+                    &**x,
+                    T::Row(..) | T::Record(_) | T::Instance(_) | T::Union(_)
+                )
+            {
+                *m = Mode::Collection
+            }
+        }
+        Ok(T::Record(fs.into()))
+    }
+    pub(super) fn stored(&mut self, t: &Ty, s: Span, name: &str) -> Result<()> {
+        self.step(|c| {
+            match t {
+                T::Null | T::Nullable(_) => {
+                    return Err(c.error(
+                        s,
+                        &format!("null in stored state at {name}; use | undefined"),
+                    ));
+                }
+                T::Array(x, _) => {
+                    if matches!(&**x, T::Undefined | T::Optional(_)) {
+                        return Err(c.error(
+                            s,
+                            &format!("stored array {name} requires a value for each element"),
+                        ));
+                    }
+                    c.stored(x, s, name)?
+                }
+                T::Writable(x)
+                | T::Available(x)
+                | T::Optional(x)
+                | T::Instance(x)
+                | T::Default(x)
+                | T::Verb(x) => c.stored(x, s, name)?,
+                T::Function(ps, ret, _) => {
+                    for p in ps.iter() {
+                        c.stored(p, s, "query parameter")?
+                    }
+                    c.stored(ret, s, "query result")?
+                }
+                T::Tuple(xs) | T::Union(xs) => {
+                    for x in xs.iter() {
+                        c.stored(x, s, name)?
+                    }
+                }
+                T::Map(..) | T::Set(_) => {
+                    return Err(c.error(s, "Map and Set are local to a function"));
+                }
+                T::Row(_, fs) | T::Record(fs) => {
+                    for (k, f) in fs.iter() {
+                        c.stored(&f.ty, s, k)?
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+    pub(super) fn substitute(
+        &mut self,
+        params: Option<&'a TSTypeParameterDeclaration<'a>>,
+        args: &[Ty],
+        s: Span,
+    ) -> Result<()> {
+        let ps = params.map_or(&[][..], |p| p.params.as_slice());
+        if ps.len() != args.len() {
+            return Err(self.bad(s, "write the type arguments"));
+        }
+        for (p, t) in ps.iter().zip(args) {
+            if let Some(a) = &p.constraint {
+                let constraint = self.annotation(a)?;
+                self.require(t, &constraint, s)?
+            }
+            self.params.insert(self.key(&p.name)?, t.clone());
+        }
+        Ok(())
+    }
+    pub(super) fn expand(&mut self, id: SymbolId, args: &[Ty], s: Span) -> Result<Ty> {
+        let k = (self.file.clone(), id);
+        if args.is_empty()
+            && let Some(t) = self.params.get(&k).or_else(|| self.aliases.get(&k))
+        {
+            return Ok(t.clone());
+        }
+        let d = self
+            .source()
+            .decls
+            .get(&id)
+            .copied()
+            .ok_or_else(|| self.bad(s, "unresolved declaration"))?;
+        if !self.active.insert(k.clone()) {
+            return if matches!(d, AstKind::TSInterfaceDeclaration(_)) {
+                Ok(T::Ref(k))
+            } else {
+                Err(self.bad(s, "recursive type requires a row interface"))
+            };
+        }
+        let saved = self.params.clone();
+        let t = match d {
+            AstKind::TSTypeAliasDeclaration(a) => {
+                self.substitute(a.type_parameters.as_deref(), args, s)?;
+                self.annotation(&a.type_annotation)?
+            }
+            AstKind::TSInterfaceDeclaration(i) => {
+                self.substitute(i.type_parameters.as_deref(), args, s)?;
+                let mut fs = Fields::new();
+                for base in &i.extends {
+                    let Expression::Identifier(n) = &base.expression else {
+                        return Err(self.bad(base.span, "write an interface name"));
+                    };
+                    let args = self.arguments(base.type_arguments.as_deref())?;
+                    let parent = self.named(
+                        self.origin(n)
+                            .ok_or_else(|| self.bad(base.span, "unresolved interface"))?,
+                        &args,
+                        base.span,
+                    )?;
+                    self.save(base.span, &parent)?;
+                    fs.extend(
+                        parent
+                            .fields()
+                            .ok_or_else(|| self.error(base.span, "expected record"))?
+                            .clone(),
+                    );
+                }
+                let fs = self.properties(&i.body.body, fs)?;
+                for (name, f) in &fs {
+                    self.stored(&f.ty, i.span, name)?
+                }
+                T::Row(k.clone(), fs.into())
+            }
+            _ => return Err(self.bad(s, "expected a type declaration")),
+        };
+        self.active.remove(&k);
+        self.params = saved;
+        if !args.is_empty() {
+            self.charge_type(&t)?;
+            return Ok(t);
+        }
+        self.aliases.insert(k, t.clone());
+        self.save(
+            match d {
+                AstKind::TSTypeAliasDeclaration(a) => a.id.span,
+                AstKind::TSInterfaceDeclaration(i) => i.id.span,
+                _ => d.span(),
+            },
+            &t,
+        )?;
+        Ok(t)
+    }
+}

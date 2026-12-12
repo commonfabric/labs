@@ -82,12 +82,21 @@ fn survey(name: &str, entry: &str, source: &str, json: &str) {
             include_str!("../../../../base/pattern-language/survey/topics/ui.tsx").into(),
         );
     }
-    let analysis = success(&req);
+    let checked = parity(&req);
+    let analysis = resolve_bindings(&req).unwrap();
     let expected = req.lock.take().unwrap();
     req.lock_mode = LockMode::Init;
-    let CompileResponse::Analyzed { lineage, .. } = parity(&req) else {
-        panic!("initialization failed")
+    assert_eq!(checked, parity(&req));
+    let lineage = lock::default_lineage(&analysis, &req.entry);
+    let CompileResponse::Rejected(errors) = checked else {
+        panic!("survey omits pattern type arguments")
     };
+    assert!(
+        errors
+            .iter()
+            .any(|d| d.rule == "Unresolved type" && d.message.contains("pattern")),
+        "{errors:?}"
+    );
     assert_eq!(lineage, expected.lineage);
     assert_eq!(analysis.len(), req.modules.len());
     for (file, module) in analysis {
@@ -139,8 +148,9 @@ survey_case!(home, "home", "main.tsx");
 
 #[test]
 fn aliases_follow_symbols_across_reexports_and_shadowing() {
-    let mut req =
-        request("import {p as q} from './lib'; const x=y; const y=q; x(); function f(x){x()}");
+    let mut req = request(
+        "import {p as q} from './lib'; const y=q; const x=y; x<{},{}>(()=>({})); function f(x:number){return x}",
+    );
     req.modules.insert(
         "lib/index.ts".into(),
         "export {default as p} from '../b.ts'".into(),
@@ -161,6 +171,19 @@ fn aliases_follow_symbols_across_reexports_and_shadowing() {
         .map(|r| r.export.as_str())
         .collect();
     assert_eq!(calls, ["pattern"]);
+    // Binding alone must also handle forward aliases and a shadowing call.
+    req.modules.insert(
+        req.entry.clone(),
+        "import {p as q} from './lib'; const x=y; const y=q; x(); function f(x){x()}".into(),
+    );
+    let bindings = resolve_bindings(&req).unwrap();
+    let called: Vec<_> = bindings[&req.entry]
+        .references
+        .iter()
+        .filter(|r| r.called)
+        .map(|r| r.export.as_str())
+        .collect();
+    assert_eq!(called, ["pattern"]);
 }
 
 #[test]
@@ -442,7 +465,7 @@ fn strict_check_reports_changes_and_renames_keep_site_and_field_ids() {
 #[test]
 fn star_and_namespace_reexports_track_the_original_symbol() {
     let mut req = request(
-        "import * as all from './barrel'; const alias=all.api.handler; alias(); all.pattern();",
+        "import * as all from './barrel'; const alias=all.api.handler; alias<void,{}>(()=>{}); all.pattern<{},{}>(()=>({}));",
     );
     req.modules.insert(
         "barrel.ts".into(),
@@ -503,7 +526,7 @@ fn jsx_and_prefix_depth_precede_oxc() {
 #[test]
 fn destructured_namespace_and_default_exports_keep_identity() {
     let mut req = request(
-        "import * as lib from './lib'; const {language: {pattern: p}} = lib; const A = p(); function f(p){p()}",
+        "import * as lib from './lib'; const {language: {pattern: p}} = lib; const A = p<{},{}>(()=>({})); function f(p:number){return p}",
     );
     req.modules.insert(
         "lib.ts".into(),

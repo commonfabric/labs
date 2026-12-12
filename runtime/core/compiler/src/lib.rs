@@ -14,6 +14,8 @@ mod frontend;
 pub mod isolated;
 mod limits;
 pub mod lock;
+pub mod table;
+mod types;
 
 pub use bundle::{SourceBundle, WireError};
 pub use frontend::{Analysis, AuthoringReference, ModuleAnalysis};
@@ -81,8 +83,7 @@ impl Diagnostic {
     }
 }
 
-/// Analysis is the last available source stage. It carries no executable or
-/// claim of type correctness.
+/// A checked source bundle or diagnostics. Analysis carries no executable.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum CompileResponse {
     Analyzed {
@@ -93,20 +94,9 @@ pub enum CompileResponse {
     Rejected(Vec<Diagnostic>),
 }
 
-/// Stage 1b receives source and resolved binding locations. Lowering supplies
-/// the complete declaration set to `LockMode::reconcile` after typing.
-pub trait TypeChecker {
-    type Typed;
-    fn check(
-        &self,
-        request: &CompileRequest,
-        analysis: &Analysis,
-    ) -> Result<Self::Typed, Vec<Diagnostic>>;
-}
-
 /// Validates the entire bundle before parsing any module.
 pub fn compile_in_process(request: &CompileRequest) -> CompileResponse {
-    match analyze(request) {
+    match analyze(request, true) {
         Ok((bundle_hash, analysis)) => CompileResponse::Analyzed {
             lineage: request
                 .lock
@@ -116,11 +106,20 @@ pub fn compile_in_process(request: &CompileRequest) -> CompileResponse {
             bundle_hash,
             analysis,
         },
-        Err(error) => CompileResponse::Rejected(vec![error]),
+        Err(errors) => CompileResponse::Rejected(errors),
     }
 }
 
-fn analyze(request: &CompileRequest) -> Result<([u8; 32], Analysis), Diagnostic> {
+/// Runs only parsing and binding resolution for the source census.
+pub fn resolve_bindings(request: &CompileRequest) -> Result<Analysis, Vec<Diagnostic>> {
+    analyze(request, false).map(|(_, a)| a)
+}
+impl From<Diagnostic> for Vec<Diagnostic> {
+    fn from(d: Diagnostic) -> Self {
+        vec![d]
+    }
+}
+fn analyze(request: &CompileRequest, check: bool) -> Result<([u8; 32], Analysis), Vec<Diagnostic>> {
     let mut budget = limits::validate(request)?;
     request
         .lock_mode
@@ -135,7 +134,7 @@ fn analyze(request: &CompileRequest) -> Result<([u8; 32], Analysis), Diagnostic>
     let analysis = std::thread::scope(|scope| {
         std::thread::Builder::new()
             .stack_size(limits::STACK_BYTES)
-            .spawn_scoped(scope, || frontend::analyze(request, &mut budget))
+            .spawn_scoped(scope, || frontend::analyze(request, &mut budget, check))
             .map_err(|_| fault())?
             .join()
             .map_err(|_| fault())?

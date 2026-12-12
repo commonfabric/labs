@@ -127,7 +127,7 @@ fn require(ok: bool, reason: &str) -> Result<(), LockError> {
 
 /// Matches the TypeScript compiler's default lineage over reachable pattern
 /// bindings. Ancillary files still participate in the source hash.
-pub(crate) fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
+pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
     let mut seen = BTreeSet::new();
     let mut pending = vec![entry];
     let mut names: Vec<&String> = vec![];

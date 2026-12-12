@@ -1,0 +1,194 @@
+//! Resolves pattern elements by declaration and controls by the row registry.
+use super::*;
+impl<'a> Checker<'a, '_> {
+    pub(super) fn children(&mut self, children: &'a [JSXChild<'a>]) -> Result<()> {
+        for child in children {
+            match child {
+                JSXChild::Text(_) => {}
+                JSXChild::Element(x) => {
+                    self.jsx(x)?;
+                }
+                JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
+                JSXChild::ExpressionContainer(e) => {
+                    if let Some(x) = e.expression.as_expression() {
+                        self.expr(x, None)?;
+                    }
+                }
+                JSXChild::Spread(x) => {
+                    return Err(self.bad(x.span, "use an array expression as a child"));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn component(&mut self, m: &'a JSXMemberExpression<'a>) -> Result<Ty> {
+        self.step(|c| {
+            let obj = match &m.object {
+                JSXMemberExpressionObject::IdentifierReference(id) => c.identifier(id)?,
+                JSXMemberExpressionObject::MemberExpression(x) => c.component(x)?,
+                JSXMemberExpressionObject::ThisExpression(_) => {
+                    return Err(c.bad(m.span, "expected a pattern reference"));
+                }
+            };
+            c.member(obj, m.property.name.as_str(), m.span)
+        })
+    }
+    pub(super) fn jsx(&mut self, x: &'a JSXElement<'a>) -> Result<Ty> {
+        self.step(|c| c.element(x))
+    }
+    fn element(&mut self, x: &'a JSXElement<'a>) -> Result<Ty> {
+        let c = self;
+        let open = &x.opening_element;
+        let mut tag = "";
+        let target = match &open.name {
+            JSXElementName::Identifier(n) => {
+                tag = n.name.as_str();
+                None
+            }
+            JSXElementName::IdentifierReference(id) => Some(c.identifier(id)?),
+            JSXElementName::MemberExpression(m) => Some(c.component(m)?),
+            JSXElementName::NamespacedName(_) | JSXElementName::ThisExpression(_) => {
+                return Err(c.bad(open.span, "unsupported element name"));
+            }
+        };
+        let mut props = Fields::new();
+        let mut special = Map::new();
+        if let Some(t) = target {
+            if let T::Pattern(input, _) = t {
+                if let T::Record(fields) = c.creation(&input, open.span)? {
+                    props = (*fields).clone()
+                }
+            } else {
+                return Err(c.error(open.span, "expected a pattern reference"));
+            }
+        } else {
+            if let Some(component) = c.table.components.get(tag) {
+                for (&name, &raw) in &component.attributes {
+                    let text = raw.trim_start_matches('?');
+                    if let Some(t) = attribute_type(text) {
+                        let field = if raw.starts_with('?') {
+                            t.optional()
+                        } else {
+                            t
+                        };
+                        props.insert(name.into(), Field::new(field));
+                    } else {
+                        special.insert(name, text);
+                    }
+                }
+            } else if !c.table.native.contains(&tag) {
+                return Err(c.error(open.span, "unregistered component"));
+            }
+            for n in ["class", "className", "title", "id", "aria-label", "role"] {
+                props.insert(n.into(), Field::new(T::String.optional()));
+            }
+            for n in ["onClick", "onInput", "onSubmit", "onChange"] {
+                special.insert(n, "event");
+            }
+            if matches!(tag, "input" | "button" | "textarea" | "select" | "option") {
+                props.insert("disabled".into(), Field::new(T::Bool.optional()));
+                for n in ["type", "name", "value", "placeholder"] {
+                    props.insert(n.into(), Field::new(T::String.optional()));
+                }
+            }
+            if tag == "img" {
+                for n in ["alt", "src"] {
+                    props.insert(n.into(), Field::new(T::String));
+                }
+            }
+            if tag == "a" {
+                props.insert("href".into(), Field::new(T::String.optional()));
+            }
+        }
+        let mut supplied = Set::new();
+        for attr in &open.attributes {
+            match attr {
+                JSXAttributeItem::SpreadAttribute(sp) => {
+                    let t = c.expr(&sp.argument, None)?;
+                    for (k, f) in t
+                        .fields()
+                        .ok_or_else(|| c.error(sp.span, "expected record props"))?
+                    {
+                        let want = props
+                            .get(k)
+                            .ok_or_else(|| c.error(sp.span, "unknown attribute"))?;
+                        c.require(&f.ty, &want.ty, sp.span)?;
+                        supplied.insert(k.clone());
+                    }
+                }
+                JSXAttributeItem::Attribute(a) => {
+                    let JSXAttributeName::Identifier(id) = &a.name else {
+                        return Err(c.bad(a.span, "unsupported attribute"));
+                    };
+                    let k = id.name.as_str();
+                    let want = props.get(k).map(|f| &f.ty);
+                    let actual = match &a.value {
+                        None => T::Bool,
+                        Some(JSXAttributeValue::ExpressionContainer(e)) => c.expr(
+                            e.expression
+                                .as_expression()
+                                .ok_or_else(|| c.bad(a.span, "expected a value"))?,
+                            want,
+                        )?,
+                        Some(JSXAttributeValue::StringLiteral(l)) => T::Literal(literal(l)),
+                        Some(JSXAttributeValue::Element(x)) => c.jsx(x)?,
+                        Some(JSXAttributeValue::Fragment(x)) => {
+                            c.children(&x.children)?;
+                            T::View
+                        }
+                    };
+                    if let Some(w) = want {
+                        c.require(&actual, w, a.span)?
+                    } else if !match special.get(k) {
+                        Some(_) if k.starts_with("on") => {
+                            matches!(actual, T::Function(..) | T::Verb(_) | T::Writable(_))
+                        }
+                        Some(text) if text.starts_with("CellLike") => {
+                            matches!(actual, T::Writable(_))
+                                || text.ends_with("| string") && actual.wide() == T::String
+                        }
+                        Some(&"TailwindNumberType" | &"number | string") => {
+                            matches!(actual.wide(), T::Number | T::String)
+                        }
+                        _ => false,
+                    } {
+                        return Err(c.error(a.span, &format!("invalid attribute {k}")));
+                    }
+                    supplied.insert(k.into());
+                }
+            }
+        }
+        for (k, f) in props {
+            if !matches!(f.ty, T::Optional(_)) && !supplied.contains(&k) {
+                return Err(c.error(open.span, &format!("missing attribute {k}")));
+            }
+        }
+        if let Some(component) = c.table.components.get(tag) {
+            for (k, t) in &component.attributes {
+                if !t.starts_with('?') && !supplied.contains(*k) {
+                    return Err(c.error(open.span, &format!("missing attribute {k}")));
+                }
+            }
+        }
+        c.children(&x.children)?;
+        Ok(T::View)
+    }
+}
+
+fn attribute_type(text: &str) -> Option<Ty> {
+    match text {
+        "boolean" => Some(T::Bool),
+        "string" => Some(T::String),
+        "number" => Some(T::Number),
+        s if s.starts_with(['"', '|']) => {
+            let variants = s
+                .split('|')
+                .map(str::trim)
+                .filter(|s| s.starts_with('"'))
+                .map(|s| T::Literal(s.trim_matches('"').into()))
+                .collect::<Vec<_>>();
+            Some(T::Union(variants.into()))
+        }
+        _ => None,
+    }
+}
