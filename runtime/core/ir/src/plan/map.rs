@@ -133,6 +133,11 @@ impl<K, V> PlanMap<K, V> {
         self.0.clear();
     }
 
+    /// Retains only entries matching the predicate.
+    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut keep: F) {
+        self.0.retain_mut(|(key, value)| keep(&*key, value));
+    }
+
     /// Returns the entry with the smallest key.
     pub fn first_key_value(&self) -> Option<(&K, &V)> {
         self.0.first().map(entry_ref)

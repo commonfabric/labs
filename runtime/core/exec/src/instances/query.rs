@@ -192,7 +192,7 @@ impl RangeSource<'_> {
             confirmed,
             self.access.classes,
             &labels.public(),
-            &BTreeMap::new(),
+            &Default::default(),
         )?;
         let mut rows = Vec::with_capacity(keys.len());
         for key in keys {
