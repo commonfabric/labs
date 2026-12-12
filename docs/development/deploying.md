@@ -32,6 +32,48 @@ The Rapids job declares GitHub's `toolshed` environment, which holds
 production job downloads the selected commit's artifacts itself and fails with
 a message naming that commit if they are absent.
 
+## Reaching the bastion
+
+Each deploy job reaches the bastion with the runner's own OpenSSH client. Its
+step "Pin the bastion's host keys", the same in every such job, writes the
+client a configuration of its own in the job's temporary directory: the
+address from `BASTION_HOST`, the private key from `BASTION_SSH_PRIVATE_KEY`,
+and a known-hosts file listing exactly the host keys in the repository
+variable `BASTION_HOST_KEYS`, with `StrictHostKeyChecking yes`. The client
+refuses a server that presents any other host key, and gives up on a connection
+whose server stops answering its keepalive messages. A remote command has no
+time limit of its own: the Rapids and replica service jobs end at their job
+limits, and the production job, which sets none, at GitHub's. Every later call names
+that configuration (`ssh -F "$RUNNER_TEMP/bastion/config" bastion …`).
+
+`BASTION_HOST_KEYS` holds one host public key per line, such as
+`ssh-ed25519 AAAAC3…`: the first two fields of the bastion's
+`/etc/ssh/ssh_host_<type>_key.pub`, read from the host or from infra and not
+from a scan of its address. The client accepts the bastion presenting any key
+listed, so a connection is only as hard to impersonate as the weakest key in
+the list. The variable therefore lists the bastion's strongest host key alone,
+today its Ed25519 key, and not the ECDSA P-256 or RSA keys it also holds. It is
+a variable rather than a secret because host keys are public, and a variable's
+value can be read back where a secret's cannot. To replace the pinned key,
+install the new key on the bastion, list both keys in the variable, and only
+then remove the old key from the variable and from the bastion.
+
+The configuration offers only the hybrid post-quantum key exchange methods the
+runner's OpenSSH implements, `mlkem768x25519-sha256` first and then
+`sntrup761x25519-sha512` (named `sntrup761x25519-sha512@openssh.com` before
+OpenSSH 9.9), so a server that offers none of them is refused
+rather than reached over classical key exchange. The step connects once, before
+any deploy, and prints the key exchange and the host key the bastion
+negotiated. Ubuntu 24.04's OpenSSH 9.6, on the runner and on the bastion,
+negotiates `sntrup761x25519-sha512@openssh.com`; `mlkem768x25519-sha256`
+needs OpenSSH 9.9 or later on both ends.
+
+A step sends the values a wrapper reads from its environment as `declare -x`
+lines on the remote shell's standard input, so the bastion's process list does not
+show the token. A step whose output a later step reads saves the bastion's
+standard output as its `stdout` output; standard error goes to the job log
+alone.
+
 ## Estuary deployment and verification
 
 **Manual Production Deployment** (`deploy-production.yml`) runs from `main`.
@@ -105,8 +147,8 @@ The coordinator dispatches `rapids-release.yml` on Labs `main` with the single
 required string input `infra_sha`. The run is named `Deploy Rapids <infra_sha>`.
 The `rapids-release-deploy` concurrency group serializes runs without canceling
 an in-progress deployment. The job has a 60-minute total limit covering setup,
-validation, deployment, and receipt upload. Within that budget, the remote
-command has a 45-minute limit. The receiver performs these steps in order:
+validation, deployment, and receipt upload. The receiver performs these steps
+in order:
 
 1. Require a 40-character lowercase hexadecimal SHA and ask GitHub whether it
    is an ancestor of infra `main`, before checking out or executing infra code.
@@ -131,9 +173,8 @@ command has a 45-minute limit. The receiver performs these steps in order:
 5. Pass the captured `RAPIDS_RECEIPT:<base64-json>` output to
    `releases/rapids_deploy.py <infra_sha> --save-receipt <path>`. The validator
    binds the receipt to the candidate, the Labs workflow SHA, run and attempt,
-   and the expected worker set and SHAs. The captured stream includes remote
-   stderr and the SSH action's success banner; the parser requires exactly one
-   receipt marker line.
+   and the expected worker set and SHAs. The captured stream is the bastion's
+   standard output, and the parser requires exactly one receipt marker line.
 6. Upload only the verified receipt as
    `rapids-deployment-<run_id>-<run_attempt>`, retained for 90 days. A failed
    validation or deployment stops this sequence before proof is uploaded.
