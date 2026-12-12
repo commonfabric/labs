@@ -61,7 +61,10 @@ export function checkPattern(
   for (const file of authored) {
     walk(file, (node) => {
       if (isBody(node)) bodyCount++;
-      if (ts.isTypeReferenceNode(node)) schema.typeReference(node);
+      if (
+        ts.isTypeReferenceNode(node) ||
+        ts.isExpressionWithTypeArguments(node)
+      ) schema.typeReference(node);
       schema.statementDeclaration(node);
       if (ts.isCallExpression(node)) {
         const name = symbols.callName(node);

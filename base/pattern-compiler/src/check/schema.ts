@@ -6,6 +6,7 @@ import type { Report } from "./diagnostic.ts";
 import {
   bodyOf,
   constInitializer,
+  containingBody,
   resolveValue,
   symbolAt,
   type Symbols,
@@ -53,15 +54,19 @@ const referenceTypes = [
   "Collection",
   "PatternState",
 ];
+const storedWrappers = [...scopes, ...referenceTypes, "Default"];
 
 type TypeBindings = ReadonlyMap<ts.Symbol, ts.TypeNode>;
+type TypeApplication = ts.TypeReferenceNode | ts.ExpressionWithTypeArguments;
 
 export class SchemaChecks {
   readonly #symbols: Symbols;
   readonly #report: Report;
   readonly #checker: ts.TypeChecker;
   readonly #authored: ReadonlySet<ts.SourceFile>;
-  readonly #eventTypes = new Map<ts.Type, ts.Node>();
+  readonly #eventTypes: { type: ts.Type; location: ts.Node }[] = [];
+  readonly #policyConstants = new Set<ts.VariableDeclaration>();
+  readonly #checkedSyntax = new Map<string, Set<ts.TypeNode>>();
   readonly #rowTypes = new Set<ts.Type>();
   readonly #rowSymbols = new Set<ts.Symbol>();
 
@@ -76,7 +81,7 @@ export class SchemaChecks {
     this.#authored = authored;
   }
 
-  typeReference(node: ts.TypeReferenceNode): void {
+  typeReference(node: TypeApplication): void {
     this.#visitTypeReference(node, new Map(), new Set(), true);
   }
 
@@ -101,32 +106,40 @@ export class SchemaChecks {
       if (kind === "pattern" && index === 1) {
         if (argument) this.#storedNode(argument, "LANG-97");
         if (signature && body) {
-          this.#stored(
-            this.#checker.getReturnTypeOfSignature(signature),
-            body.type ?? body.body,
-            "LANG-97",
-            new Set(),
-          );
+          if (body.type) this.#storedNode(body.type, "LANG-97");
+          else {
+            this.#stored(
+              this.#checker.getReturnTypeOfSignature(signature),
+              body.body,
+              "LANG-97",
+              new Set(),
+            );
+          }
         }
       } else {
         const rule = kind === "handler" && index === 0 ? "LANG-98" : "LANG-96";
         const type = argument
           ? this.#checker.getTypeFromTypeNode(argument)
           : parameter && this.#checker.getTypeAtLocation(parameter);
-        const location = argument ?? parameter?.type ?? parameter;
+        const annotation = argument ?? parameter?.type;
+        const location = annotation ?? parameter;
         if (type && location) {
-          if (argument) this.#storedNode(argument, rule);
+          if (annotation) this.#storedNode(annotation, rule);
           else this.#stored(type, location, rule, new Set());
-          if (rule === "LANG-98") this.#eventTypes.set(type, location);
+          if (rule === "LANG-98") this.#eventTypes.push({ type, location });
         }
       }
     }
   }
 
   finish(): void {
-    for (const [type, location] of this.#eventTypes) {
+    for (const { type, location } of this.#eventTypes) {
       this.#eventAuthority(type, location, new Set());
     }
+  }
+
+  isPolicyConstant(declaration: ts.VariableDeclaration): boolean {
+    return this.#policyConstants.has(declaration);
   }
 
   isRow(type: ts.Type): boolean {
@@ -197,13 +210,13 @@ export class SchemaChecks {
   }
 
   #visitTypeReference(
-    node: ts.TypeReferenceNode,
+    node: TypeApplication,
     bindings: TypeBindings,
     seen: Set<ts.Symbol>,
     generic: boolean,
     use: ts.Node = node,
   ): void {
-    const symbol = symbolAt(this.#checker, node.typeName);
+    const symbol = this.#typeSymbol(node);
     if (!symbol || seen.has(symbol)) return;
     for (const [name, indices] of policyArguments) {
       if (!this.#symbols.isNamed(symbol, name)) continue;
@@ -247,23 +260,57 @@ export class SchemaChecks {
         );
       }
     }
-    const alias = symbol.declarations?.find(ts.isTypeAliasDeclaration);
-    if (!alias || !this.#authored.has(alias.getSourceFile())) return;
-    const nested = new Map(bindings);
-    alias.typeParameters?.forEach((parameter, index) => {
-      const key = symbolAt(this.#checker, parameter.name);
-      const value = node.typeArguments?.[index] ?? parameter.default;
-      if (key && value) nested.set(key, this.#substitution(value, bindings));
-    });
     seen.add(symbol);
-    const visit = (child: ts.Node): void => {
-      if (ts.isTypeReferenceNode(child)) {
-        this.#visitTypeReference(child, nested, seen, generic, use);
-      }
-      ts.forEachChild(child, visit);
-    };
-    visit(alias.type);
+    for (const declaration of this.#typeDeclarations(symbol)) {
+      const nested = this.#bindTypes(declaration, node, bindings);
+      const visit = (child: ts.Node): void => {
+        if (
+          ts.isTypeReferenceNode(child) ||
+          ts.isExpressionWithTypeArguments(child)
+        ) {
+          this.#visitTypeReference(child, nested, seen, generic, use);
+        }
+        ts.forEachChild(child, visit);
+      };
+      visit(declaration);
+    }
     seen.delete(symbol);
+  }
+
+  #typeSymbol(node: TypeApplication): ts.Symbol | undefined {
+    return symbolAt(
+      this.#checker,
+      ts.isTypeReferenceNode(node) ? node.typeName : node.expression,
+    );
+  }
+
+  #typeDeclarations(
+    symbol: ts.Symbol,
+  ): (ts.TypeAliasDeclaration | ts.InterfaceDeclaration)[] {
+    return symbol.declarations?.filter((
+      declaration,
+    ): declaration is ts.TypeAliasDeclaration | ts.InterfaceDeclaration =>
+      (ts.isTypeAliasDeclaration(declaration) ||
+        ts.isInterfaceDeclaration(declaration)) &&
+      this.#authored.has(declaration.getSourceFile())
+    ) ?? [];
+  }
+
+  #bindTypes(
+    declaration: ts.TypeAliasDeclaration | ts.InterfaceDeclaration,
+    node: TypeApplication,
+    bindings: TypeBindings,
+  ): TypeBindings {
+    const nested = new Map(bindings);
+    declaration.typeParameters?.forEach((parameter, index) => {
+      const key = symbolAt(this.#checker, parameter.name);
+      const argument = node.typeArguments?.[index];
+      const value = argument
+        ? this.#substitution(argument, bindings)
+        : parameter.default && this.#substitution(parameter.default, nested);
+      if (key && value) nested.set(key, value);
+    });
+    return nested;
   }
 
   #substitution(node: ts.TypeNode, bindings: TypeBindings): ts.TypeNode {
@@ -320,7 +367,9 @@ export class SchemaChecks {
     location: ts.Node = node,
     structured = false,
   ): void {
-    if (this.#constantType(node, bindings, new Set(), generic)) {
+    const dependencies = new Set<ts.VariableDeclaration>();
+    if (this.#constantType(node, bindings, new Set(), generic, dependencies)) {
+      for (const constant of dependencies) this.#policyConstants.add(constant);
       if (
         structured &&
         !this.#atomList(
@@ -363,23 +412,29 @@ export class SchemaChecks {
     bindings: TypeBindings,
     seen: Set<ts.Symbol>,
     generic: boolean,
+    dependencies = new Set<ts.VariableDeclaration>(),
   ): boolean {
     const node = this.#substitution(initial, bindings);
     if (ts.isTypeQueryNode(node)) {
       const declaration = symbolAt(this.#checker, node.exprName)
         ?.valueDeclaration;
-      const initializer = constInitializer(declaration);
-      return !!initializer && this.#constantExpression(initializer, new Set());
+      return this.#constantBinding(declaration, new Set(), dependencies);
     }
     if (
       ts.isParenthesizedTypeNode(node) || ts.isTypeOperatorNode(node) ||
       ts.isNamedTupleMember(node)
     ) {
-      return this.#constantType(node.type, bindings, seen, generic);
+      return this.#constantType(
+        node.type,
+        bindings,
+        seen,
+        generic,
+        dependencies,
+      );
     }
     if (ts.isTupleTypeNode(node)) {
       return node.elements.every((item) =>
-        this.#constantType(item, bindings, seen, generic)
+        this.#constantType(item, bindings, seen, generic, dependencies)
       );
     }
     if (ts.isTypeLiteralNode(node)) {
@@ -387,12 +442,12 @@ export class SchemaChecks {
         ts.isPropertySignature(member) && !member.questionToken &&
         !!member.type &&
         !ts.isComputedPropertyName(member.name) &&
-        this.#constantType(member.type, bindings, seen, generic)
+        this.#constantType(member.type, bindings, seen, generic, dependencies)
       );
     }
     if (ts.isIntersectionTypeNode(node)) {
       return node.types.every((part) =>
-        this.#constantType(part, bindings, seen, generic)
+        this.#constantType(part, bindings, seen, generic, dependencies)
       );
     }
     if (ts.isLiteralTypeNode(node)) return true;
@@ -416,6 +471,7 @@ export class SchemaChecks {
           nested,
           new Set(seen).add(symbol),
           generic,
+          dependencies,
         );
       }
     }
@@ -447,12 +503,13 @@ export class SchemaChecks {
   #constantExpression(
     initial: ts.Expression,
     seen: Set<ts.Expression>,
+    dependencies: Set<ts.VariableDeclaration>,
   ): boolean {
     const node = unwrap(initial);
     if (seen.has(node)) return false;
     const path = new Set(seen).add(node);
     const constant = (value: ts.Expression) =>
-      this.#constantExpression(value, path);
+      this.#constantExpression(value, path, dependencies);
     if (
       ts.isLiteralExpression(node) ||
       node.kind === ts.SyntaxKind.TrueKeyword ||
@@ -478,11 +535,12 @@ export class SchemaChecks {
             constant(property.initializer);
         }
         if (ts.isShorthandPropertyAssignment(property)) {
-          const initializer = constInitializer(
+          return this.#constantBinding(
             this.#checker.getShorthandAssignmentValueSymbol(property)
               ?.valueDeclaration,
+            path,
+            dependencies,
           );
-          return !!initializer && constant(initializer);
         }
         return ts.isSpreadAssignment(property) && constant(property.expression);
       });
@@ -507,10 +565,27 @@ export class SchemaChecks {
       }
     }
     const declaration = symbolAt(this.#checker, node)?.valueDeclaration;
+    if (declaration && ts.isPropertyAssignment(declaration)) {
+      return (ts.isPropertyAccessExpression(node) ||
+        ts.isElementAccessExpression(node)) &&
+        constant(node.expression) && constant(declaration.initializer);
+    }
+    return this.#constantBinding(declaration, path, dependencies);
+  }
+
+  #constantBinding(
+    declaration: ts.Declaration | undefined,
+    seen: Set<ts.Expression>,
+    dependencies: Set<ts.VariableDeclaration>,
+  ): boolean {
+    if (
+      !declaration || !ts.isVariableDeclaration(declaration) ||
+      containingBody(declaration)
+    ) return false;
     const initializer = constInitializer(declaration);
-    if (initializer) return constant(initializer);
-    return !!declaration && ts.isPropertyAssignment(declaration) &&
-      constant(declaration.initializer);
+    if (!initializer) return false;
+    dependencies.add(declaration);
+    return this.#constantExpression(initializer, seen, dependencies);
   }
 
   #storedNode(node: ts.TypeNode, rule: string): void {
@@ -520,6 +595,147 @@ export class SchemaChecks {
       rule,
       new Set(),
     );
+    this.#checkStoredSyntax(node, rule);
+  }
+
+  #checkStoredSyntax(node: ts.TypeNode, rule: string): void {
+    const checked = this.#checkedSyntax.get(rule) ?? new Set<ts.TypeNode>();
+    if (checked.has(node)) return;
+    checked.add(node);
+    this.#checkedSyntax.set(rule, checked);
+    this.#storedSyntax(node, rule, new Map(), new Set());
+  }
+
+  #valueAnnotation(node: ts.Node): ts.TypeNode | undefined {
+    if (ts.isTypeNode(node)) return node;
+    if (!ts.isExpression(node)) return undefined;
+    const value = unwrap(node);
+    if (ts.isCallExpression(value)) {
+      const type = this.#checker.getResolvedSignature(value)?.declaration?.type;
+      if (type && ts.isTypeNode(type)) return type;
+      return undefined;
+    }
+    const declaration = symbolAt(this.#checker, value)?.valueDeclaration;
+    if (
+      declaration &&
+      (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) ||
+        ts.isPropertySignature(declaration))
+    ) return declaration.type;
+  }
+
+  // A wrapper can erase its argument before TypeScript exposes the stored type.
+  #storedSyntax(
+    node: ts.Node,
+    rule: string,
+    bindings: TypeBindings,
+    seen: Set<ts.Node | ts.Symbol>,
+    insideWrapper = false,
+  ): void {
+    if (seen.has(node)) return;
+    const path = new Set(seen).add(node);
+    if (
+      ts.isPropertySignature(node) &&
+      this.#metadata(symbolAt(this.#checker, node.name))
+    ) return;
+    if (ts.isFunctionTypeNode(node) || ts.isMethodSignature(node)) {
+      for (const parameter of node.parameters) {
+        if (parameter.type) {
+          this.#storedSyntax(parameter.type, "LANG-98", bindings, path);
+        }
+      }
+      if (rule === "LANG-97" && node.type) {
+        this.#storedSyntax(node.type, rule, bindings, path, insideWrapper);
+      }
+      return;
+    }
+    if (ts.isTypeParameterDeclaration(node)) return;
+    if (
+      ts.isConditionalTypeNode(node) || ts.isIndexedAccessTypeNode(node) ||
+      ts.isTypeQueryNode(node) ||
+      ts.isTypeOperatorNode(node) &&
+        node.operator !== ts.SyntaxKind.ReadonlyKeyword
+    ) {
+      if (insideWrapper) {
+        this.#stored(
+          this.#checker.getTypeAtLocation(node),
+          node,
+          rule,
+          new Set(),
+        );
+      }
+      return;
+    }
+    if (
+      ts.isTypeReferenceNode(node) || ts.isExpressionWithTypeArguments(node)
+    ) {
+      const symbol = this.#typeSymbol(node);
+      const bound = symbol && bindings.get(symbol);
+      if (bound) {
+        this.#storedSyntax(bound, rule, bindings, path, insideWrapper);
+        return;
+      }
+      if (symbol && path.has(symbol)) return;
+      if (
+        [...policyArguments.keys()].some((name) =>
+          this.#symbols.isNamed(symbol, name)
+        )
+      ) {
+        const value = node.typeArguments?.[0];
+        if (value) {
+          this.#storedSyntax(value, rule, bindings, path, insideWrapper);
+        }
+        return;
+      }
+      if (storedWrappers.some((name) => this.#symbols.isNamed(symbol, name))) {
+        node.typeArguments?.forEach((argument, index) => {
+          const argumentRule = this.#symbols.isNamed(symbol, "Verb")
+            ? "LANG-98"
+            : index === 1 && symbol &&
+                ["Pattern", "PatternRef", "PerRowRef"].includes(symbol!.name)
+            ? "LANG-97"
+            : rule;
+          this.#stored(
+            this.#checker.getTypeFromTypeNode(
+              this.#substitution(argument, bindings),
+            ),
+            argument,
+            argumentRule,
+            new Set(),
+          );
+          this.#storedSyntax(argument, argumentRule, bindings, path, true);
+        });
+        return;
+      }
+      if (symbol) {
+        path.add(symbol);
+        const declarations = this.#typeDeclarations(symbol);
+        for (const declaration of declarations) {
+          const nested = this.#bindTypes(declaration, node, bindings);
+          const children = ts.isTypeAliasDeclaration(declaration)
+            ? [declaration.type]
+            : [...declaration.heritageClauses ?? [], ...declaration.members];
+          for (const child of children) {
+            this.#storedSyntax(child, rule, nested, path, insideWrapper);
+          }
+        }
+        if (declarations.length) return;
+      }
+    }
+    if (
+      insideWrapper &&
+      ts.isLiteralTypeNode(node) &&
+      node.literal.kind === ts.SyntaxKind.NullKeyword
+    ) {
+      this.#stored(
+        this.#checker.getTypeAtLocation(node),
+        node.parent,
+        rule,
+        new Set(),
+      );
+    }
+    ts.forEachChild(node, (child) => {
+      this.#storedSyntax(child, rule, bindings, path, insideWrapper);
+    });
   }
 
   #stored(
@@ -544,6 +760,13 @@ export class SchemaChecks {
     }
     if (seen.has(type)) return;
     seen = new Set(seen).add(type);
+    if (type.flags & ts.TypeFlags.Never) {
+      const annotation = this.#valueAnnotation(node);
+      if (annotation && this.#authored.has(annotation.getSourceFile())) {
+        this.#checkStoredSyntax(annotation, rule);
+      }
+      return;
+    }
     if (type.flags & ts.TypeFlags.Null) {
       this.#report(
         node,
@@ -566,20 +789,6 @@ export class SchemaChecks {
           "Keep the field typed as `Row[]`; apply `Kept<Row[]>` to a derived collection declaration.",
         );
       }
-      if (
-        scopes.some((name) => this.#symbols.isNamed(symbol, name)) ||
-        this.#symbols.isNamed(symbol, "Default") ||
-        referenceTypes.some((name) => this.#symbols.isNamed(symbol, name))
-      ) {
-        for (const argument of node.typeArguments ?? []) {
-          this.#stored(
-            this.#checker.getTypeFromTypeNode(argument),
-            argument,
-            rule,
-            seen,
-          );
-        }
-      }
     }
     if (
       !type.isUnion() &&
@@ -593,7 +802,7 @@ export class SchemaChecks {
 
     if (
       type.flags &
-      (ts.TypeFlags.Any | ts.TypeFlags.Never | ts.TypeFlags.Unknown |
+      (ts.TypeFlags.Any | ts.TypeFlags.Unknown |
         ts.TypeFlags.TypeParameter | ts.TypeFlags.StringLike |
         ts.TypeFlags.NumberLike |
         ts.TypeFlags.BigIntLike | ts.TypeFlags.BooleanLike |
@@ -697,6 +906,14 @@ export class SchemaChecks {
             seen,
           );
         }
+        if (rule === "LANG-97" && !this.#symbols.isType(type, "Verb")) {
+          this.#stored(
+            this.#checker.getReturnTypeOfSignature(signature),
+            signature.declaration?.type ?? node,
+            rule,
+            seen,
+          );
+        }
       }
       return;
     }
@@ -715,8 +932,8 @@ export class SchemaChecks {
     }
   }
 
-  #metadata(property: ts.Symbol): boolean {
-    return property.declarations?.some((declaration) => {
+  #metadata(property: ts.Symbol | undefined): boolean {
+    return property?.declarations?.some((declaration) => {
       if (!("name" in declaration) || !declaration.name) return false;
       const name = declaration.name as ts.Node;
       if (ts.isComputedPropertyName(name)) {

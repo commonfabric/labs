@@ -127,6 +127,7 @@ export function isAssignment(node: ts.BinaryExpression): boolean {
 
 export function writtenTarget(node: ts.Node): ts.Expression | undefined {
   if (ts.isBinaryExpression(node) && isAssignment(node)) return node.left;
+  if (ts.isDeleteExpression(node)) return node.expression;
   if (
     (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
     (node.operator === ts.SyntaxKind.PlusPlusToken ||
@@ -259,6 +260,23 @@ export class Symbols {
       const parent = declaration.parent;
       if (ts.isInterfaceDeclaration(parent) || ts.isModuleDeclaration(parent)) {
         return `${parent.name.text}.${symbol!.name}`;
+      }
+    }
+  }
+
+  authoringMember(symbol: ts.Symbol | undefined): string | undefined {
+    for (const declaration of symbol?.declarations ?? []) {
+      if (!this.isAuthoringDeclaration(declaration)) continue;
+      for (let parent = declaration.parent; parent; parent = parent.parent) {
+        if (
+          ts.isInterfaceDeclaration(parent) || ts.isTypeAliasDeclaration(parent)
+        ) {
+          const owner = symbolAt(this.checker, parent.name);
+          for (const name of ["Writable", "Collection"]) {
+            if (this.isNamed(owner, name)) return `${name}.${symbol!.name}`;
+          }
+          break;
+        }
       }
     }
   }

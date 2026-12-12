@@ -54,8 +54,41 @@ import api from "../../static/assets/types/commonfabric.d.ts" with {
 import dom from "../../static/assets/types/dom.d.ts" with { type: "text" };
 // @ts-types="./fixtures/source-text.d.ts"
 import es from "../../static/assets/types/es2023.d.ts" with { type: "text" };
-// @ts-types="./fixtures/source-text.d.ts"
-import jsx from "../../../runtime/html/src/jsx.d.ts" with { type: "text" };
+
+const jsx = `
+  declare namespace JSX {
+    type Child = import("@commonfabric/api").RenderNode;
+    type Binding = (event: never) => void;
+    type Content = { children?: Child };
+    type TextControl = {
+      value?: string;
+      placeholder?: string;
+      "aria-label"?: string;
+      "oncf-input"?: Binding;
+      "oncf-submit"?: Binding;
+    };
+    interface IntrinsicElements extends Record<
+      "article" | "aside" | "blockquote" | "div" | "h1" | "h2" | "h3" |
+      "li" | "nav" | "ol" | "p" | "section" | "span" | "ul", Content
+    > {
+      button: Content & {
+        type?: "button" | "submit" | "reset";
+        "aria-label"?: string;
+        "aria-pressed"?: boolean;
+        disabled?: boolean;
+        title?: string;
+        onClick?: Binding;
+      };
+      form: Content;
+      textarea: TextControl;
+      img: { alt: string; src: string };
+      "cf-input": TextControl;
+      "cf-textarea": TextControl;
+      "cf-drag-source": Content & { type: string; $cell: object; disabled?: boolean };
+      "cf-drop-zone": Content & { accept: string; "oncf-drop"?: Binding };
+    }
+  }
+`;
 
 const library = {
   "/authoring.ts": authoring,
@@ -128,10 +161,17 @@ function check(
   );
 }
 
+function diagnosticSpans(source: string, rule: string): string[] {
+  return check(source).diagnostics
+    .filter((diagnostic) => diagnostic.rule === rule)
+    .map(({ start, end }) => source.slice(start.offset, end.offset));
+}
+
 const imports = `
   import {
-    type Confidential, type Default, type Kept, type Members,
+    type Collection, type Confidential, type Default, type Kept, type Members,
     type PatternRef, type PatternState, type PerRowRef, type PerSession, type HandlerContext,
+    type RequiresIntegrity, type WriteAuthorizedBy,
     type PerSpace, type PerUser, type Principal, type Statement,
     type Verb, type Writable, handler, pattern, UI, cfcAtom, toVector,
   } from "@commonfabric/pattern-language";
@@ -694,6 +734,396 @@ describe("checkPattern()", () => {
     expect(normalize(check(renamed, "/renamed.ts"))).toEqual(original);
   });
 
+  describe("binding and declaration invariance", () => {
+    it("checks both handler declarations when event types resolve to the same scalar", () => {
+      const handlers = [
+        'handler<HandlerContext["time"], {}>(() => {});',
+        "handler<number, {}>(() => {});",
+      ];
+      for (const order of [handlers, [...handlers].reverse()]) {
+        const source = imports + order.join("\n");
+        expect(
+          check(source).diagnostics.map(({ rule, start, end }) => [
+            rule,
+            source.slice(start.offset, end.offset),
+          ]),
+        ).toEqual([["LANG-32", 'HandlerContext["time"]']]);
+      }
+    });
+
+    it("treats user-defined set and read methods alike even on a collection", () => {
+      for (const method of ["set", "read"]) {
+        const source = imports + `
+          type Row = { count: number };
+          type Rows = Collection<Row> & { ${method}: (count: number) => number[] };
+          export default pattern<{ rows: Rows }>(({ rows }) => ({
+            values: rows.${method}(1),
+          }));
+        `;
+        expect(check(source).diagnostics).toEqual([]);
+      }
+      const source = imports + `
+        export default pattern<{ rows: Collection<{ count: number }>; field: Writable<number> }>(
+          ({ rows, field }) => {
+            rows.push({ count: 1 });
+            rows.insertBefore({ count: 2 }, rows[0]);
+            rows.remove(rows[0]);
+            field.set(1);
+            return {};
+          },
+        );
+      `;
+      expect(diagnosticSpans(source, "LANG-46")).toEqual([
+        "rows.push({ count: 1 })",
+        "rows.insertBefore({ count: 2 }, rows[0])",
+        "rows.remove(rows[0])",
+        "field.set(1)",
+      ]);
+    });
+
+    it("accepts key and caption as ordinary typed sub-pattern and component inputs", () => {
+      for (const field of ["key", "caption"]) {
+        const source = imports + `
+          const Panel = pattern<{ ${field}: string }>((props) => ({ text: props.${field} }));
+          function Label(props: { ${field}: string }) {
+            return <span>{props.${field}}</span>;
+          }
+          export default pattern<{}>(() => ({
+            [UI]: <div><Panel ${field}="title" /><Label ${field}="title" /></div>,
+          }));
+        `;
+        expect(check(source).diagnostics).toEqual([]);
+      }
+    });
+  });
+
+  describe("stored schemas", () => {
+    const wrappers = {
+      Collection: "Collection<Row>",
+      Default: 'Default<Row, { value: "" }>',
+      PerSpace: "PerSpace<Row>",
+      PerUser: "PerUser<Row>",
+      PerSession: "PerSession<Row>",
+      Writable: "Writable<Row>",
+      Members: "Members<Row>",
+      Verb: "Verb<Row>",
+    };
+    for (const [name, wrapper] of Object.entries(wrappers)) {
+      it(`checks ${name} arguments through aliases and instantiated interfaces`, () => {
+        const source = (value: string) =>
+          imports + `
+          type Row = { value: ${value} };
+          type Wrapped = ${wrapper};
+          interface Box<T> { nested: T }
+          export default pattern<{ rows: Box<Wrapped> }>(() => ({}));
+        `;
+        expect(check(source("string")).diagnostics).toEqual([]);
+        expect(
+          diagnosticSpans(
+            source("string | null"),
+            name === "Verb" ? "LANG-98" : "LANG-96",
+          ),
+        ).toContain("string | null");
+      });
+    }
+
+    it("checks erased wrapper arguments at output and event boundaries", () => {
+      const source = imports + `
+        interface Value { text: string | null }
+        type InvalidRows<T extends object> = Collection<T>;
+        type Rows = InvalidRows<Value>;
+        pattern<{}, { rows?: Rows }>(() => ({}));
+        handler<{ payload?: Rows }, {}>(() => {});
+      `;
+      expect(diagnosticSpans(source, "LANG-97")).toContain("string | null");
+      expect(diagnosticSpans(source, "LANG-98")).toContain("string | null");
+    });
+
+    it("recovers an erased wrapper from a helper's declared return type", () => {
+      const source = imports + `
+        type Rows = Collection<{ text: string | null }>;
+        function rows(): Rows { throw new Error("unavailable"); }
+        pattern<{}>(() => ({ value: rows() }));
+      `;
+      expect(diagnosticSpans(source, "LANG-97")).toContain("string | null");
+    });
+
+    it("accepts wrapper arguments whose resolved data shape has no null", () => {
+      const source = imports + `
+        type Present<T> = T extends null ? string : T;
+        type Note = { text: Present<null> };
+        pattern<{ notes: Collection<Note> }>(() => ({}));
+      `;
+      expect(check(source).diagnostics).toEqual([]);
+    });
+
+    it("checks return values of declared and inferred callable outputs", () => {
+      const source = (value: string) =>
+        imports + `
+        const render = (value: string) => ({ value: ${value} });
+        const declared = pattern<{}, { render: (text: string) => { value: ${
+          value === "null" ? "null" : "string"
+        } } }>(
+          () => ({ render }),
+        );
+        const inferred = pattern<{}>(() => ({ output: () => ({ inferred: ${value} }) }));
+      `;
+      expect(check(source('"text"')).diagnostics).toEqual([]);
+      expect(diagnosticSpans(source("null"), "LANG-97")).toEqual([
+        "null",
+        "null",
+        "null",
+      ]);
+    });
+  });
+
+  describe("policy constants", () => {
+    it("validates policies in concrete generic interfaces and their bases", () => {
+      const source = (reader: string, writer: string) =>
+        imports + `
+        type Reader = { kind: "reader"; role: "member" };
+        ${reader}
+        ${writer}
+        interface Access<T, Readers extends readonly unknown[]> {
+          allowed: Confidential<T, Readers>;
+          proof: RequiresIntegrity<T, Readers>;
+          edit: WriteAuthorizedBy<T, typeof writer>;
+        }
+        interface Document<T> extends Access<T, typeof readers> {}
+        export default pattern<Document<string>>(() => ({}));
+      `;
+      expect(
+        check(source(
+          'const readers: readonly [Reader] = [{ kind: "reader", role: "member" }];',
+          "const writer = handler<void, {}>(() => {});",
+        )).diagnostics,
+      ).toEqual([]);
+      const rejected = source(
+        "declare const readers: readonly [Reader];",
+        "declare const writer: Verb<void>;",
+      );
+      expect(diagnosticSpans(rejected, "LANG-27")).toContain(
+        "Document<string>",
+      );
+      expect(diagnosticSpans(rejected, "LANG-27")).toContain("typeof writer");
+    });
+
+    it("requires every part of a policy value to stay immutable throughout the module", () => {
+      const prefix = imports + `
+        type Reader = { kind: "reader"; target: { role: "member" } };
+        const target: Reader["target"] = { role: "member" };
+        const atom: Reader = { kind: "reader", target };
+        const readers: [Reader] = [atom];
+        export default pattern<{ text: Confidential<string, typeof readers> }>(() => ({}));
+      `;
+      expect(
+        check(
+          prefix + `function copy() {
+        const local: Reader["target"] = { ...target };
+        local.role = "member";
+      }`,
+        ).diagnostics,
+      ).toEqual([]);
+      const source = prefix + `
+        atom.target.role = "member";
+        function replace() { readers[0] = atom; }
+        function update(value: Reader) { Object.assign(value.target, { role: "member" }); }
+        function unused() {
+          const alias = readers[0];
+          update(alias);
+        }
+        function iterate() {
+          readers.forEach((reader) => { reader.target.role = "member"; });
+        }
+      `;
+      expect(diagnosticSpans(source, "LANG-27")).toEqual([
+        "atom.target.role",
+        "readers[0]",
+        "value.target",
+        "reader.target.role",
+      ]);
+    });
+  });
+
+  describe("writes through aliases", () => {
+    it("tracks for-of rows, including destructuring, and later reassignments", () => {
+      const source = imports + `
+        type Row = { details: { count: number } };
+        export default pattern<{ rows: Row[] }>(({ rows }) => {
+          for (const row of rows) { row.details.count++; }
+          for (const { details } of rows) { details.count++; }
+          for (const [, row] of rows.entries()) { row.details.count += 2; }
+          let alias: Row = { details: { count: 0 } };
+          alias = rows[0];
+          alias.details.count++;
+          let another: Row;
+          [another] = rows;
+          another.details.count++;
+          return {};
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-46")).toEqual([
+        "row.details.count++",
+        "details.count++",
+        "row.details.count += 2",
+        "alias.details.count++",
+        "another.details.count++",
+      ]);
+    });
+
+    it("tracks callbacks, both comparator arguments, and rows carried by copied arrays", () => {
+      const methods = [
+        "map",
+        "flatMap",
+        "filter",
+        "find",
+        "findLast",
+        "findIndex",
+        "findLastIndex",
+        "some",
+        "every",
+        "forEach",
+      ];
+      const callbacks = methods.map((method) =>
+        `rows.${method}((row) => { row.count++; return true; })`
+      );
+      const extra = [
+        "rows.reduce((sum, row) => { row.count++; return sum + row.count; }, 0)",
+        "rows.reduceRight((left, right) => { left.count++; right.count++; return left; })",
+        "rows.slice().sort((left, right) => { right.count++; return left.count - right.count; })",
+        "Array.from(rows, (row) => { row.count++; return row; })",
+      ];
+      const source = imports + `
+        export default pattern<{ rows: { count: number }[] }>(({ rows }) => {
+          ${[...callbacks, ...extra].join(";\n")};
+          const result = [...rows].filter((row) => row.count > 0).map((row) => ({ row }));
+          result[0].row.count++;
+          const local = rows.map((row) => ({ count: row.count }));
+          local[0].count++;
+          const total = rows.reduce((sum, row) => {
+            sum.count += row.count;
+            return sum;
+          }, { count: 0 });
+          return { count: local[0].count + total.count };
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-46")).toEqual([
+        ...callbacks,
+        ...extra,
+        "result[0].row.count++",
+      ]);
+    });
+
+    it("reports unresolved pattern, handler, and array callback bodies", () => {
+      const source = imports + `
+        type State = { count: number };
+        function write(state: State) { state.count++; return {}; }
+        function change(_: void, state: State) { state.count++; }
+        pattern<State>(true ? write : write);
+        handler<void, State>(true ? change : change);
+        pattern<{ states: State[] }>(({ states }) => ({
+          results: states.map(true ? write : write),
+        }));
+      `;
+      expect(diagnosticSpans(source, "LANG-70")).toEqual([
+        "true ? write : write",
+        "true ? change : change",
+        "true ? write : write",
+      ]);
+    });
+
+    it("requires a writable reference for writes at any depth in a passed record", () => {
+      const source = (writable: boolean) =>
+        imports + `
+        type Input = { row: { details: { count: ${
+          writable ? "Writable<number>" : "number"
+        } } } };
+        const update = handler<void, Input>((_, { row }) => {
+          const detail = row.details;
+          ${
+          writable
+            ? "detail.count.set(1)"
+            : "detail.count = 1; Object.assign(detail, { count: 2 })"
+        };
+        });
+        const Panel = pattern<Input>((state) => ({ update: update(state) }));
+        export default pattern<{ rows: Input["row"][] }>(({ rows }) => ({
+          [UI]: <div>{rows.map((row) => <Panel row={row} />)}</div>,
+        }));
+      `;
+      expect(check(source(true)).diagnostics).toEqual([]);
+      expect(diagnosticSpans(source(false), "LANG-16")).toEqual([
+        "detail.count",
+        "detail",
+      ]);
+    });
+  });
+
+  describe("excluded operations", () => {
+    it("requires known, ordinary keys in Object.assign patches", () => {
+      const source = imports + `
+        handler<void, { title: string; constructor: string; prototype: string }>((_, row) => {
+          const field = "title";
+          const patch = { [field]: "changed" };
+          Object.assign(row, { title: "allowed" });
+          Object.assign(row, patch);
+          Object.assign(row, { ...patch });
+          Object.assign(row, { constructor: "" });
+          Object.assign(row, { prototype: "" });
+          Object.assign({}, { "__proto__": {} });
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-19")).toEqual([
+        "patch",
+        "{ ...patch }",
+        '{ constructor: "" }',
+        '{ prototype: "" }',
+        '{ "__proto__": {} }',
+      ]);
+    });
+
+    it("rejects joining opaque values, including unions and nested arrays", () => {
+      const source = imports + `
+        export default pattern<{ row: PatternRef<{}, {}> }>((state, { viewer }) => {
+          const choices: readonly (string | Principal)[] = ["label", viewer];
+          const ordinary = ["a", "b"].join(",");
+          const direct = [viewer].join(",");
+          const mixed = choices.join(",");
+          const nested = [[viewer]].join(",");
+          const reference = [state.row].join(",");
+          return { ordinary, direct, mixed, nested, reference };
+        });
+      `;
+      expect(diagnosticSpans(source, "LANG-81")).toEqual([
+        "[viewer]",
+        "choices",
+        "[[viewer]]",
+        "[state.row]",
+      ]);
+    });
+
+    it("uses the pinned Unicode regular expression properties in literals and constructors", () => {
+      const source = imports + String.raw`
+        export default pattern<{}>(() => {
+          const accepted = /[\p{ASCII}\p{ASCII_Hex_Digit}\p{AHex}\p{Any}\p{White_Space}\p{space}]/u;
+          const negated = /\P{White_Space}/u;
+          const escaped = /\\p{Script=Greek}/;
+          const host = /\p{Script=Greek}/u;
+          const unpinned = /[\P{Letter}]/u;
+          const folded = /\P{ASCII}/iu;
+          const dynamic = new RegExp("\\p{Emoji}", "u");
+          return { ok: accepted.test("x") && negated.test("x") && escaped.test("x") };
+        });
+      `;
+      expect(diagnosticSpans(source, "CORE-88")).toEqual([
+        String.raw`/\p{Script=Greek}/u`,
+        String.raw`/[\P{Letter}]/u`,
+        String.raw`/\P{ASCII}/iu`,
+        String.raw`new RegExp("\\p{Emoji}", "u")`,
+      ]);
+    });
+  });
+
   it("checks nested reference schemas while allowing bound verbs and member interfaces", () => {
     const result = check(
       imports + `
@@ -743,24 +1173,41 @@ describe("checkPattern()", () => {
         return { index };
       });
     `;
-    const result = check(source);
+    const result = check(source, "/fixture.tsx", {
+      "/lib.d.ts": `${library["/lib.d.ts"]}
+        declare var Proxy: ProxyConstructor;
+        declare function setTimeout(callback: () => void, milliseconds?: number): number;
+      `,
+    });
     expect(result.accepted).toBe(false);
-    const spans = result.diagnostics.map(({ start, end }) =>
-      source.slice(start.offset, end.offset)
+    const rewrites = new Map(
+      result.diagnostics.filter(({ rule }) => !rule.startsWith("TS")).map((
+        { start, end, rewrite },
+      ) => [
+        source.slice(start.offset, end.offset),
+        rewrite,
+      ]),
     );
-    expect(spans).toEqual(expect.arrayContaining([
-      "eval",
-      "Function",
-      "Proxy",
-      "Reflect",
-      "globalThis",
-      "setTimeout",
-      '"text".substr',
-      "new RegExp(String(offset))",
-      "/text/y",
-      "/text/y.lastIndex",
-      "Object.setPrototypeOf",
-    ]));
+    for (
+      const [operation, replacement] of [
+        ["eval", "switch (command.kind)"],
+        ["Function", "function apply(row: Row): Result"],
+        ["Proxy", "const view: Summary = { title: row.title }"],
+        ["Reflect", "row.title"],
+        ["globalThis", "context.viewer"],
+        ["setTimeout", "context.utcDay"],
+        ['"text".substr', "text.slice(start, start + length)"],
+        ["new RegExp(String(offset))", "/^[a-z]+$/u"],
+        ["/text/y", "gimsu"],
+        ["/text/y.lastIndex", "text.search(regexp)"],
+        [
+          "Object.setPrototypeOf",
+          "const result: Row = { title: source.title }",
+        ],
+      ]
+    ) {
+      expect(rewrites.get(operation)).toContain(replacement);
+    }
   });
 
   it("accepts an exact atom constructor and ignores a local policy name that shadows the authoring type", () => {
@@ -792,9 +1239,20 @@ describe("checkPattern()", () => {
           'export function render(text: string) { return text.localeCompare("x"); }',
       },
     );
-    expect(result.diagnostics.map(({ file, rule }) => ({ file, rule })))
+    expect(
+      result.diagnostics.map(({ file, rule, rewrite }) => ({
+        file,
+        rule,
+        rewrite,
+      })),
+    )
       .toEqual([
-        { file: "/support.ts", rule: "PLAN-63" },
+        {
+          file: "/support.ts",
+          rule: "PLAN-63",
+          rewrite:
+            "Compare strings using `a < b ? -1 : a > b ? 1 : 0` in a typed comparator.",
+        },
       ]);
   });
 

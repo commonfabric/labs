@@ -41,12 +41,38 @@ const library = new Map<string, ReadonlySet<string>>(
 
 const globals = new Set(["Number", "String", "Boolean", "BigInt"]);
 const constructors = new Set(["Error", "Map", "Set", "RegExp"]);
-const hostExcluded = new Set([
-  "eval",
-  "Function",
-  "Proxy",
-  "Reflect",
-  "globalThis",
+const hostExcluded = new Map([
+  [
+    "eval",
+    "Decode the input into a tagged union and dispatch with a typed `switch (command.kind)`.",
+  ],
+  [
+    "Function",
+    "Declare a typed helper, such as `function apply(row: Row): Result { return project(row); }`.",
+  ],
+  [
+    "Proxy",
+    "Project the source into a typed record, such as `const view: Summary = { title: row.title }`.",
+  ],
+  [
+    "Reflect",
+    "Read a declared field directly, as in `row.title`, or dispatch over known keys with a typed switch.",
+  ],
+  [
+    "globalThis",
+    "Pass the required value as a typed pattern input, or read `context.viewer` or `context.utcDay`.",
+  ],
+]);
+const prototypeKeys = new Set(["__proto__", "constructor", "prototype"]);
+
+// Match the property names in the core regular-expression parser.
+const regexpProperties = new Set([
+  "ASCII",
+  "ASCII_Hex_Digit",
+  "AHex",
+  "Any",
+  "White_Space",
+  "space",
 ]);
 const timers = new Set([
   "setTimeout",
@@ -80,8 +106,34 @@ const asyncRewrite =
   "Enqueue an effect from a synchronous handler and declare its response as a later typed event.";
 const typeRewrite =
   "Declare the value's type, validate decoded data, and narrow with a type guard before using it.";
-const memberRewrite =
-  "Use a method from the pinned standard library table, or express the operation in a typed helper.";
+const memberRewrites: Readonly<Record<string, string>> = {
+  "String.localeCompare":
+    "Compare strings using `a < b ? -1 : a > b ? 1 : 0` in a typed comparator.",
+  "String.toLocaleLowerCase":
+    "Use `text.toLowerCase()` for pinned case conversion.",
+  "String.toLocaleUpperCase":
+    "Use `text.toUpperCase()` for pinned case conversion.",
+  "String.substr":
+    "Use `text.slice(start, start + length)` with a normalized nonnegative start.",
+  "Number.toLocaleString":
+    "Use `String(value)` or `value.toFixed(digits)` for deterministic text.",
+  "Number.toPrecision":
+    "Use `value.toFixed(fractionDigits)` when the number of decimal places is fixed.",
+  "Number.toExponential":
+    "Use `String(value)` and store the unformatted number in the output record.",
+  "RegExp.lastIndex":
+    "Use `text.search(regexp)` for the first match position or iterate over `text.matchAll(regexp)`.",
+  "ObjectConstructor.setPrototypeOf":
+    "Build a typed record with explicit fields, as in `const result: Row = { title: source.title }`.",
+  "ObjectConstructor.getPrototypeOf":
+    "Use a typed discriminant such as `row.kind` to distinguish record variants.",
+  "ObjectConstructor.defineProperty":
+    "Declare the field in `interface Row` and initialize it in a record literal or assign it directly in a handler.",
+  "ObjectConstructor.hasOwn":
+    "Use `Object.keys(row).includes(key)` on a record with known fields.",
+  "Array.copyWithin":
+    "For local arrays, copy the range with `items.slice(start, end)` and splice it at the destination.",
+};
 const principalRewrite =
   "Keep the `Principal` opaque, compare it with `===`, or look up a readable display field by principal.";
 
@@ -296,7 +348,7 @@ export class LanguageChecks {
       );
     }
     if (ts.isJsxAttribute(node) && ts.isIdentifier(node.name)) {
-      if (node.name.text === "key") {
+      if (node.name.text === "key" && this.#jsxIdentityKey(node)) {
         this.#report(
           node,
           "LANG-53",
@@ -318,6 +370,21 @@ export class LanguageChecks {
         principalRewrite,
       );
     }
+  }
+
+  #jsxIdentityKey(node: ts.JsxAttribute): boolean {
+    const element = node.parent.parent;
+    const tag = element.tagName;
+    if (
+      ts.isJsxNamespacedName(tag) ||
+      ts.isIdentifier(tag) && /^[a-z]|-/u.test(tag.text)
+    ) {
+      return true;
+    }
+    // A component's declared props can include an ordinary input named `key`.
+    const props = this.#checker.getResolvedSignature(element)?.parameters[0];
+    return !props || !this.#checker.getTypeOfSymbolAtLocation(props, element)
+      .getProperty("key");
   }
 
   #principal(type: ts.Type): boolean {
@@ -345,14 +412,15 @@ export class LanguageChecks {
       !this.#symbols.librarySymbol(symbol) &&
       !(symbol?.name === "globalThis" && !symbol.declarations?.length)
     ) return;
-    if (hostExcluded.has(symbol!.name)) {
+    const rewrite = hostExcluded.get(symbol!.name);
+    if (rewrite) {
       this.#report(
         node,
         "LANG-70",
         `The host capability \`${
           symbol!.name
         }\` is outside the closed language.`,
-        "Use a typed helper, a tagged union with a `switch`, or a `PatternRef<Input, Output>`.",
+        rewrite,
       );
     } else if (timers.has(symbol!.name)) {
       this.#report(
@@ -433,7 +501,7 @@ export class LanguageChecks {
       return;
     }
     if (name) {
-      this.#libraryCall(node, name, args);
+      this.#libraryCall(node, target, name, args);
       return;
     }
     if (
@@ -516,11 +584,43 @@ export class LanguageChecks {
 
   #libraryCall(
     node: ts.CallExpression | ts.NewExpression,
+    target: ts.Expression,
     name: string,
     args: readonly ts.Expression[],
   ): void {
     const [owner, member] = name.split(".");
     if (!library.get(owner)?.has(member)) return;
+    if (name === "ObjectConstructor.assign") {
+      for (const patch of args.slice(1)) {
+        if (this.#excludedPatchKeys(patch, new Set())) {
+          this.#report(
+            patch,
+            "LANG-19",
+            "An `Object.assign()` patch requires static fields and cannot name prototype keys.",
+            "Project the permitted fields explicitly, as in `Object.assign(row, { title: patch.title })`.",
+          );
+        }
+      }
+    }
+    if (
+      (name === "Array.join" || name === "ReadonlyArray.join") &&
+      (ts.isPropertyAccessExpression(target) ||
+        ts.isElementAccessExpression(target))
+    ) {
+      const array = target.expression;
+      const element = this.#checker.getIndexTypeOfType(
+        this.#checker.getTypeAtLocation(array),
+        ts.IndexKind.Number,
+      );
+      if (element && this.#opaque(element, array, new Set())) {
+        this.#report(
+          array,
+          "LANG-81",
+          "`join()` cannot convert principals, vectors, or references to text.",
+          "Project readable strings first, as in `rows.map((row) => row.title).join(', ')`.",
+        );
+      }
+    }
     if (name === "NumberConstructor.parseInt" && args.length < 2) {
       this.#report(
         node,
@@ -594,12 +694,48 @@ export class LanguageChecks {
     }
   }
 
+  #excludedPatchKeys(
+    initial: ts.Expression,
+    seen: Set<ts.Expression>,
+  ): boolean {
+    const patch = resolveValue(this.#checker, initial);
+    if (seen.has(patch)) return false;
+    seen.add(patch);
+    if (ts.isObjectLiteralExpression(patch)) {
+      return patch.properties.some((property) =>
+        ts.isSpreadAssignment(property)
+          ? this.#excludedPatchKeys(property.expression, seen)
+          : ts.isComputedPropertyName(property.name) ||
+            (ts.isIdentifier(property.name) ||
+                ts.isStringLiteralLike(property.name)) &&
+              prototypeKeys.has(property.name.text)
+      );
+    }
+    if (ts.isConditionalExpression(patch)) {
+      return this.#excludedPatchKeys(patch.whenTrue, seen) ||
+        this.#excludedPatchKeys(patch.whenFalse, seen);
+    }
+    const type = this.#checker.getTypeAtLocation(patch);
+    return (type.isUnion() ? type.types : [type]).some((part) =>
+      !!(part.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) ||
+      !!this.#checker.getIndexTypeOfType(part, ts.IndexKind.String) ||
+      part.getProperties().some((field) =>
+        prototypeKeys.has(field.name) ||
+        field.declarations?.some((declaration) =>
+          !!ts.getNameOfDeclaration(declaration) &&
+          ts.isComputedPropertyName(ts.getNameOfDeclaration(declaration)!)
+        )
+      )
+    );
+  }
+
   #opaque(type: ts.Type, node: ts.Node, seen: Set<ts.Type>): boolean {
     if (
       this.#principal(type) || this.#schema.isRow(type) ||
-      ["PatternRef", "Writable", "Verb", "Members", "InstanceRef"].some((
-        name,
-      ) => this.#symbols.isType(type, name))
+      ["PatternRef", "Writable", "Verb", "Members", "InstanceRef", "Vector"]
+        .some((
+          name,
+        ) => this.#symbols.isType(type, name))
     ) return true;
     if (seen.has(type)) return false;
     seen.add(type);
@@ -697,7 +833,10 @@ export class LanguageChecks {
         `The standard library does not support \`${member}\` on \`${
           owner.replace("Constructor", "")
         }\`.`,
-        memberRewrite,
+        memberRewrites[resolved] ??
+          `Express \`${member}()\` in a typed helper using supported operations on \`${
+            owner.replace("Constructor", "")
+          }\`.`,
       );
     }
   }
@@ -835,6 +974,7 @@ export class LanguageChecks {
 
   #regexp(node: ts.Node, source: string, flags: string): void {
     let inClass = false;
+    let unsupportedProperty = false;
     let excluded = /[^gimsu]/u.test(flags) ||
       new Set(flags).size !== flags.length;
     for (let index = 0; index < source.length; index++) {
@@ -844,6 +984,18 @@ export class LanguageChecks {
         if (!inClass && next !== undefined && /[1-9k]/u.test(next)) {
           excluded = true;
         }
+        if (
+          (next === "p" || next === "P") &&
+          (flags.includes("u") || source[index + 1] === "{")
+        ) {
+          const end = source.indexOf("}", index + 2);
+          if (
+            !flags.includes("u") || source[index + 1] !== "{" || end < 0 ||
+            !regexpProperties.has(source.slice(index + 2, end)) ||
+            (next === "P" && flags.includes("i"))
+          ) unsupportedProperty = true;
+          if (end >= 0) index = end;
+        }
       } else if (char === "[" && !inClass) inClass = true;
       else if (char === "]") inClass = false;
       else if (
@@ -852,6 +1004,15 @@ export class LanguageChecks {
         !(source[index + 2] === "<" && source[index + 3] !== "=" &&
           source[index + 3] !== "!")
       ) excluded = true;
+    }
+    if (unsupportedProperty) {
+      this.#report(
+        node,
+        "CORE-88",
+        "This Unicode property escape is outside the pinned regular expression dialect.",
+        "Use `ASCII`, `ASCII_Hex_Digit` (`AHex`), `Any`, or `White_Space` (`space`) with the `u` flag. For a negated property, omit `i`.",
+      );
+      return;
     }
     if (!excluded) {
       try {
