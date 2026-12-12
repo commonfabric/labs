@@ -76,12 +76,6 @@ fn survey(name: &str, entry: &str, source: &str, json: &str) {
     req.modules = BTreeMap::from([(entry.into(), source.into())]);
     req.lock = Some(lock);
     req.lock_mode = LockMode::Check;
-    if name == "topics" {
-        req.modules.insert(
-            "ui.tsx".into(),
-            include_str!("../../../../base/pattern-language/survey/topics/ui.tsx").into(),
-        );
-    }
     let analysis = resolve_bindings(&req).unwrap();
     let expected = req.lock.as_ref().unwrap();
     let lineage = lock::default_lineage(&analysis, &req.entry);
@@ -596,7 +590,41 @@ fn positions_use_utf16_columns_across_crlf_and_unicode_line_breaks() {
 
 #[test]
 fn valid_bundle_with_an_invalid_nonentry_file_has_no_partial_result() {
-    let mut req = request("export const a = 0;");
+    let mut req = request("import './bad'; export const a = 0;");
     req.modules.insert("bad.ts".into(), "const = ;".into());
     assert_eq!(rejected(&req).file, "bad.ts");
+}
+
+#[test]
+fn disconnected_module_graph_is_rejected_at_the_first_surplus_file() {
+    let mut req = request("export {x} from './bridge';");
+    req.modules
+        .insert("bridge.ts".into(), "export * from './leaf';".into());
+    req.modules
+        .insert("leaf.ts".into(), "export const x = 1;".into());
+    assert_eq!(success(&req).len(), 3);
+    req.modules
+        .insert("extra.ts".into(), "import './other';".into());
+    req.modules
+        .insert("other.ts".into(), "export const y = 2;".into());
+    let d = rejected(&req);
+    assert_eq!(d.rule, "PLAN-91");
+    assert_eq!(d.file, "extra.ts");
+    assert!(d.message.contains("unreachable"));
+}
+
+#[test]
+fn reachability_includes_side_effect_imports_even_at_the_bundle_limit() {
+    let mut req = request(&" ".repeat(MAX_MODULE_BYTES));
+    let mut entry = String::new();
+    let count = req.limits.max_total_bytes / MAX_MODULE_BYTES;
+    for n in 1..count {
+        entry.push_str(&format!("import './part{n}';\n"));
+        req.modules
+            .insert(format!("part{n}.ts"), " ".repeat(MAX_MODULE_BYTES));
+    }
+    assert_eq!(rejected(&req).rule, "PLAN-91");
+    entry.push_str(&" ".repeat(MAX_MODULE_BYTES - entry.len()));
+    req.modules.insert(req.entry.clone(), entry);
+    assert_eq!(success(&req).len(), count);
 }

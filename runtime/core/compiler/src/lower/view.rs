@@ -242,14 +242,7 @@ impl<'a> Lower<'a, '_> {
             _ => return Err(f.fail("expected a conditional JSX child")),
         };
         let condition = self.expr(f, test)?;
-        if self.plan.types[condition.ty.0 as usize] != TypeDef::Bool {
-            return Err(self.graph.error(
-                &f.file,
-                test.span(),
-                "PLAN-61",
-                "use a boolean template selector",
-            ));
-        }
+        let condition = self.truthy(f, condition)?;
         p.nodes += 1;
         let selector = p.hole(condition.clone(), SinkClass::Text);
         for (index, (id, branch)) in ids.into_iter().zip(branches).enumerate() {
@@ -351,7 +344,7 @@ impl<'a> Lower<'a, '_> {
                     if !value.is_empty() {
                         p.nodes += 1;
                         nodes.push(TemplateNode::Text {
-                            value: value.as_str().into(),
+                            value: crate::frontend::jsx_text(&value).as_str().into(),
                         });
                     }
                 }
@@ -438,7 +431,7 @@ impl<'a> Lower<'a, '_> {
                         value: self.constant(
                             ty,
                             Literal::String {
-                                value: crate::frontend::literal(l).as_str().into(),
+                                value: crate::frontend::jsx_attribute(l),
                             },
                         ),
                     }
@@ -567,7 +560,7 @@ impl<'a> Lower<'a, '_> {
         for st in &body.body.statements[..body.body.statements.len() - 1] {
             self.statement(&mut f, st)?
         }
-        if !self.lists.is_empty() {
+        if !self.lists.is_empty() || !self.sites.is_empty() {
             self.projection = Some((f.clone(), parameters.clone()));
         }
         let base = f;
@@ -625,7 +618,18 @@ impl<'a> Lower<'a, '_> {
                 }
                 _ => false,
             };
-            if collection_output && base.block.instructions.is_empty() {
+            let query = QueryId(id);
+            let vector = if name == "[UI]" {
+                None
+            } else {
+                self.vector_output(&mut f, e, query)?
+            };
+            let mapped = vector.as_ref().is_some_and(|v| v.mapped);
+            if name != "[UI]"
+                && vector.is_none()
+                && collection_output
+                && base.block.instructions.is_empty()
+            {
                 if declared
                     .get(&name)
                     .is_some_and(|d| !d.attributes.is_empty())
@@ -656,7 +660,10 @@ impl<'a> Lower<'a, '_> {
                     true,
                 )
             } else {
-                let value = self.expr(&mut f, e)?;
+                let value = match &vector {
+                    Some(v) => v.value.clone(),
+                    None => self.expr(&mut f, e)?,
+                };
                 let field = FieldId(id);
                 fields.insert(
                     ExportFieldId(id),
@@ -722,21 +729,37 @@ impl<'a> Lower<'a, '_> {
                 Operation::RecordNew { fields: entries },
                 Trace::new(),
             );
-            let result = self.ty(TypeDef::Array { element: row_type });
-            let array = f.push(
-                result,
-                Operation::ArrayNew {
-                    elements: vec![row.id],
-                },
-                Trace::new(),
-            );
-            f.block.exit = Exit::Return {
-                value: Some(array.id),
+            let (result, returned) = if mapped {
+                (row_type, row.id)
+            } else {
+                let result = self.ty(TypeDef::Array { element: row_type });
+                let array = f.push(
+                    result,
+                    Operation::ArrayNew {
+                        elements: vec![row.id],
+                    },
+                    Trace::new(),
+                );
+                (result, array.id)
             };
-            let live = compact(&mut f.block, &mut inputs, &mut parameters)?;
-            // The projection record immediately precedes the result array.
+            f.block.exit = Exit::Return {
+                value: Some(returned),
+            };
+            let mut nodes = vec![];
+            let mut sources = vec![];
+            let live = if let Some(v) = vector {
+                inputs.retain(|i| matches!(i, ViewInput::PolicyPosition));
+                inputs.extend(v.inputs);
+                parameters = v.parameters;
+                nodes = v.nodes;
+                sources.push(v.edge);
+                Map::new()
+            } else {
+                compact(&mut f.block, &mut inputs, &mut parameters)?
+            };
+            let indexed = !sources.is_empty();
             let mut site = f.site();
-            site.instruction -= 2;
+            site.instruction -= if mapped { 1 } else { 2 };
             self.sinks.push(Sink {
                 destination: Trace::new(),
                 site,
@@ -747,9 +770,6 @@ impl<'a> Lower<'a, '_> {
                 ceiling,
                 dynamic,
             });
-            let query = QueryId(id);
-            let mut nodes = vec![];
-            let mut sources = vec![];
             let mut scans = Set::new();
             parameters.retain(|p| {
                 if let ParameterSource::Input { input } = p.source
@@ -776,7 +796,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 true
             });
-            if template.is_none() {
+            if !indexed && template.is_none() {
                 self.select_sources(
                     &base,
                     output,
@@ -811,19 +831,29 @@ impl<'a> Lower<'a, '_> {
                 .lock
                 .site_id(&format!("{path}/apply"))
                 .map_err(|_| Error::error(file, "PLAN-12", "missing projection site"))?;
-            let arguments = parameters
-                .iter()
-                .map(|p| QueryArgument::Parameter { id: p.id })
-                .collect();
-            let operator = Operator::ApplyWithArguments {
-                sources,
-                arguments,
-                function,
-                site,
+            let operator = if mapped {
+                Operator::Map {
+                    from: sources.remove(0),
+                    function,
+                    sub_key: None,
+                }
+            } else if indexed {
+                Operator::Apply { sources, function }
+            } else {
+                let arguments = parameters
+                    .iter()
+                    .map(|p| QueryArgument::Parameter { id: p.id })
+                    .collect();
+                Operator::ApplyWithArguments {
+                    sources,
+                    arguments,
+                    function,
+                    site,
+                }
             };
             let node = NodeId(nodes.len() as u32);
             nodes.push(QueryNode { row_type, operator });
-            let derived = if scans.is_empty() {
+            let derived = if !indexed && scans.is_empty() {
                 self.plan.functions[function.0 as usize]
                     .result_label
                     .clone()
@@ -852,7 +882,11 @@ impl<'a> Lower<'a, '_> {
                     output: QueryEdge { node, row_type },
                     viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs: inputs.clone(),
-                    identity: ElementIdentity::Untraced,
+                    identity: if mapped {
+                        ElementIdentity::Input { from: NodeId(0) }
+                    } else {
+                        ElementIdentity::Untraced
+                    },
                     row_set_mode: RowSetMode::Strict,
                     evaluation: Evaluation::Recompute,
                     guards: vec![],
@@ -1102,7 +1136,9 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
             visit(left);
             visit(right)
         }
-        ContextNumber { value }
+        FieldGet { reference: value }
+        | ToVector { numbers: value }
+        | ContextNumber { value }
         | OptionalIsSome { value }
         | OptionalSome { value }
         | OptionalGet { value }

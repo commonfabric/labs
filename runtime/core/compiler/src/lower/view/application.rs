@@ -168,23 +168,17 @@ impl<'a> Lower<'a, '_> {
                     self.literal(f, TypeDef::Bool, Literal::Bool { value: true })
                 }
                 ArgumentValue::String(s) => {
-                    let text = crate::frontend::literal(s);
+                    let text = crate::frontend::jsx_attribute(s);
                     if let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] {
                         let tag = cases
                             .iter()
-                            .find(|(_, n)| n.index_key() == text.as_bytes())
+                            .find(|(_, n)| **n == text)
                             .map(|(&tag, _)| tag)
                             .ok_or_else(|| f.fail("unknown child enum literal"))?;
                         let constant = self.constant(ty, Literal::Enum { tag });
                         f.push(ty, Operation::Constant { constant }, Trace::new())
                     } else {
-                        self.literal(
-                            f,
-                            TypeDef::String,
-                            Literal::String {
-                                value: text.as_str().into(),
-                            },
-                        )
+                        self.literal(f, TypeDef::String, Literal::String { value: text })
                     }
                 }
             };

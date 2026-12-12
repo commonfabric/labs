@@ -10,8 +10,14 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LockMode {
     Check,
+
+    /// Deterministic compatibility mode for the TypeScript compiler.
     Init,
+
     Update,
+
+    /// Caller-supplied fresh identity for an independent initial save (LIFE-57).
+    InitWithLineage([u8; 32]),
 }
 
 /// Active names and permanent reservations within one scope.
@@ -142,7 +148,7 @@ pub(crate) fn reachable<'a>(analysis: &'a crate::Analysis, entry: &'a str) -> BT
 }
 
 /// Matches the TypeScript compiler's default lineage over reachable pattern
-/// bindings. Ancillary files still participate in the source hash.
+/// bindings. Use `InitWithLineage` for independent saves.
 pub fn default_lineage(analysis: &crate::Analysis, entry: &str) -> String {
     let mut names: Vec<&String> = reachable(analysis, entry)
         .into_iter()
@@ -262,11 +268,32 @@ impl PlanLock {
     }
 }
 
+impl crate::CompileRequest {
+    pub(crate) fn lineage(&self, analysis: &crate::Analysis) -> String {
+        self.lock
+            .as_ref()
+            .map(|l| l.lineage.clone())
+            .or_else(|| self.lock_mode.initial_lineage())
+            .unwrap_or_else(|| default_lineage(analysis, &self.entry))
+    }
+}
+
 impl LockMode {
+    fn initial_lineage(self) -> Option<String> {
+        match self {
+            Self::InitWithLineage(bytes) => {
+                Some(bytes.iter().map(|b| format!("{b:02x}")).collect())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn validate(self, lock: Option<&PlanLock>) -> Result<(), LockError> {
         match (self, lock) {
-            (Self::Init, None) => Ok(()),
-            (Self::Init, Some(_)) => Err(LockError::Invalid("lock already exists".into())),
+            (Self::Init | Self::InitWithLineage(_), None) => Ok(()),
+            (Self::Init | Self::InitWithLineage(_), Some(_)) => {
+                Err(LockError::Invalid("lock already exists".into()))
+            }
             (_, None) => Err(LockError::Invalid("missing lock".into())),
             (_, Some(lock)) => lock.clone().normalize().map(|_| ()),
         }
@@ -282,6 +309,10 @@ impl LockMode {
         mut edits: BTreeMap<String, Edits>,
     ) -> Result<(PlanLock, Diff), LockError> {
         self.validate(previous)?;
+        require(
+            self.initial_lineage().is_none_or(|id| id == lineage),
+            "lineage mismatch",
+        )?;
         let mut lock = match previous {
             Some(lock) => lock.clone(),
             None => PlanLock::new(lineage.into())?,

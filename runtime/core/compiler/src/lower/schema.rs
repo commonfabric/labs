@@ -308,16 +308,19 @@ fn atom(t: &Ty) -> Option<PolicyAtom> {
     let Ty::Literal(name) = &fields.get("type")?.ty else {
         return None;
     };
-    let kind = match name.strip_prefix("https://commonfabric.org/cfc/atom/")? {
+    let kind = match std::str::from_utf8(name.index_key())
+        .ok()?
+        .strip_prefix("https://commonfabric.org/cfc/atom/")?
+    {
         "User" => atom_kind::USER,
         "Service" => atom_kind::SERVICE,
         "DisplayableToUser" => atom_kind::DISPLAYABLE_TO_USER,
         _ => return None,
     };
     let arg = match &fields.get("subject")?.ty {
-        Ty::Literal(s) if !s.is_empty() => AtomParameter::Principal {
-            value: s.as_str().into(),
-        },
+        Ty::Literal(s) if !s.index_key().is_empty() => {
+            AtomParameter::Principal { value: s.clone() }
+        }
         Ty::CurrentPrincipal => AtomParameter::Context {
             value: ContextValue::Principal,
         },
@@ -509,15 +512,15 @@ impl Lower<'_, '_> {
             let fs = item.fields().ok_or_else(fail)?;
             if fs.len() == 2
                 && let Some(Ty::Literal(uri)) = fs.get("type").map(|f| &f.ty)
-                && uri == "https://commonfabric.org/cfc/atom/PolicyCertified"
+                && uri.index_key() == b"https://commonfabric.org/cfc/atom/PolicyCertified"
                 && let Some(Ty::Literal(policy)) = fs.get("policy").map(|f| &f.ty)
-                && !policy.is_empty()
+                && !policy.index_key().is_empty()
             {
                 terms.push(IntegrityExpr::Atom {
                     atom: PolicyAtom {
                         kind: crate::POLICY_CERTIFIED,
                         parameters: vec![AtomParameter::Text {
-                            value: policy.as_str().into(),
+                            value: policy.clone(),
                         }],
                         guards: Map::new(),
                         evidence: Map::new(),
@@ -533,7 +536,7 @@ impl Lower<'_, '_> {
             let Some(Ty::Literal(kind)) = fs.get("kind").map(|f| &f.ty) else {
                 return Err(fail());
             };
-            let kind = match kind.as_str() {
+            let kind = match std::str::from_utf8(kind.index_key()).map_err(|_| fail())? {
                 "represents-principal" => atom_kind::REPRESENTS_PRINCIPAL,
                 "authored-by" => atom_kind::AUTHORED_BY,
                 _ => return Err(fail()),
@@ -570,7 +573,7 @@ impl Lower<'_, '_> {
                     .iter()
                     .filter_map(|t| {
                         if let Ty::Literal(name) = t {
-                            Some(name.as_str())
+                            Some(name.clone())
                         } else {
                             None
                         }
@@ -580,7 +583,7 @@ impl Lower<'_, '_> {
                     cases: names
                         .into_iter()
                         .enumerate()
-                        .map(|(i, name)| (i as u32, name.into()))
+                        .map(|(i, name)| (i as u32, name))
                         .collect(),
                 }
             }
@@ -668,9 +671,15 @@ impl Lower<'_, '_> {
                     return Err(policy_error("expected a literal vector sink"));
                 };
                 TypeDef::Vector {
-                    source: VectorSource::Embedding {
-                        sink: sink.clone(),
-                        repeatable: true,
+                    source: if sink.index_key() == b"numbers" {
+                        VectorSource::Numbers
+                    } else {
+                        VectorSource::Embedding {
+                            sink: std::str::from_utf8(sink.index_key())
+                                .map_err(|_| policy_error("invalid vector sink"))?
+                                .to_owned(),
+                            repeatable: true,
+                        }
                     },
                 }
             }
@@ -690,7 +699,7 @@ impl Lower<'_, '_> {
         Ok(self.ty(definition))
     }
 
-    pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>) -> Result<()> {
+    pub(super) fn schema(&mut self, root: &str, rows: Vec<Row>, entry: bool) -> Result<()> {
         // Reserve row indices first so recursive edges terminate at a reference.
         for row in &rows {
             if let Some(key) = &row.key {
@@ -757,14 +766,12 @@ impl Lower<'_, '_> {
                             Some(Literal::Enum {
                                 tag: cases
                                     .iter()
-                                    .find(|(_, name)| name.index_key() == s.as_bytes())
+                                    .find(|(_, name)| *name == s)
                                     .map(|(&tag, _)| tag)
                                     .ok_or_else(|| policy_error("invalid enum default"))?,
                             })
                         } else {
-                            Some(Literal::String {
-                                value: s.as_str().into(),
-                            })
+                            Some(Literal::String { value: s.clone() })
                         }
                     }
                     Some(Ty::Boolean(value)) => Some(Literal::Bool { value: *value }),
@@ -899,25 +906,42 @@ impl Lower<'_, '_> {
                             (relation, field, row_type, fields[&field].clone())
                         };
                     let value_ty = self.read_type(&def.ty);
-                    self.plan.inputs.insert(
-                        input,
-                        InputDef {
-                            ty: value_ty,
-                            kind: if let TypeDef::Reference {
-                                kind: RefKind::RowRef { row_type },
-                            } = self.plan.types[value_ty.0 as usize]
-                            {
-                                let TypeDef::Row { fields } = &self.plan.types[row_type.0 as usize]
-                                else {
-                                    return Err(policy_error("unresolved input row"));
-                                };
+                    // The entry reads a stored handle through its owning
+                    // field. A child receives a row directly from its caller.
+                    let (ty, kind) = match self.plan.types[value_ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. },
+                        } if entry => (
+                            self.ty(TypeDef::Reference {
+                                kind: RefKind::FieldRef { row_type, field },
+                            }),
+                            InputKind::Reference {
+                                reads: [field].into(),
+                                writes: Set::new(),
+                            },
+                        ),
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { row_type },
+                        } => {
+                            let TypeDef::Row { fields } = &self.plan.types[row_type.0 as usize]
+                            else {
+                                return Err(policy_error("unresolved input row"));
+                            };
+                            (
+                                value_ty,
                                 InputKind::Reference {
                                     reads: fields.keys().copied().collect(),
                                     writes: Set::new(),
-                                }
-                            } else {
-                                InputKind::Value
-                            },
+                                },
+                            )
+                        }
+                        _ => (value_ty, InputKind::Value),
+                    };
+                    self.plan.inputs.insert(
+                        input,
+                        InputDef {
+                            ty,
+                            kind,
                             default: def.default,
                             requires_integrity: def.ty.requires_integrity,
                         },

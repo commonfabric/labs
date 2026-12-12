@@ -321,6 +321,17 @@ pub(super) fn declarations<'a>(
             .collect::<Set<_>>();
         let mut handlers = vec![];
         let mut sites = Map::new();
+        for ((module, start, _), (_, op, _)) in graph
+            .facts
+            .calls
+            .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
+        {
+            if matches!(op, Ty::Author(name) if name == "nearest") {
+                let path = format!("{root}/nearest/{}", sites.len());
+                decl.derived_sites.push(path.clone());
+                sites.insert((module.clone(), *start), path);
+            }
+        }
         for ((module, start, _), (call, t, ts)) in &graph.facts.calls {
             if !reachable.contains(module.as_str()) || !matches!(t,Ty::Author(n) if n=="handler") {
                 continue;

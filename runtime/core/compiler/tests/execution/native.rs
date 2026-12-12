@@ -250,22 +250,15 @@ impl Survey {
         let root = std::path::Path::new("..")
             .join("../base/pattern-language/survey")
             .join(dir);
-        let modules = std::fs::read_dir(root)
-            .unwrap()
-            .map(|file| file.unwrap().path())
-            .filter(|path| {
-                matches!(
-                    path.extension().and_then(|s| s.to_str()),
-                    Some("ts" | "tsx")
-                )
-            })
-            .map(|p| {
-                (
-                    p.file_name().unwrap().to_str().unwrap().to_owned(),
-                    std::fs::read_to_string(p).unwrap(),
-                )
-            })
-            .collect();
+        let modules = commonfabric_core_compiler::collect_modules(entry, |name| {
+            let path = root.join(name);
+            if path.is_file() {
+                std::fs::read_to_string(path).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
         let req = CompileRequest {
             entry: entry.into(),
             modules,
@@ -567,6 +560,10 @@ impl Survey {
     }
 
     fn query(&mut self, id: QueryId) -> Vec<Datum> {
+        self.measured_query(id, &mut EvalCounters::default())
+    }
+
+    fn measured_query(&mut self, id: QueryId, counts: &mut EvalCounters) -> Vec<Datum> {
         let imports = self.library.iter().map(|(p, _)| p).collect::<Vec<_>>();
         let verified = verify_plan_with_imports(&self.plan, &imports).unwrap();
         let session = self.session();
@@ -581,18 +578,12 @@ impl Survey {
             &bindings,
             &authority,
         );
-        eval.query(
-            id,
-            &[],
-            &mut self.labels,
-            1_000_000,
-            &mut EvalCounters::default(),
-        )
-        .unwrap_or_else(|e| panic!("{id:?} {e:?}"))
-        .rows
-        .iter()
-        .map(|row| row.record.clone())
-        .collect()
+        eval.query(id, &[], &mut self.labels, 1_000_000, counts)
+            .unwrap_or_else(|e| panic!("{id:?} {e:?}"))
+            .rows
+            .iter()
+            .map(|row| row.record.clone())
+            .collect()
     }
 
     fn output(&mut self, name: &str) -> Value {
@@ -1399,4 +1390,340 @@ fn selected_discussion_reads_only_matching_rows_beyond_one_array() {
     assert_eq!(*replies[0].value, Value::Reference(Reference::Row(reply)));
     app.send("selectTopic", vec![number(2.)]);
     assert_eq!(app.output("comments"), Value::Array(vec![]));
+}
+
+impl Survey {
+    fn source(source: &str) -> Self {
+        Self::compile(CompileRequest {
+            entry: "entry.tsx".into(),
+            modules: [("entry.tsx".into(), source.into())].into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        })
+    }
+
+    fn set_input(&mut self, name: &str, value: Value) {
+        let (row, field) = self.input(name);
+        let datum = if self.plan.relations[&row.relation].fields[&field]
+            .ty
+            .optional
+            && value != Value::Undefined
+        {
+            self.value(Value::Some(self.value(value)))
+        } else {
+            self.value(value)
+        };
+        self.world
+            .rows
+            .get_mut(&row)
+            .unwrap()
+            .fields
+            .insert(field, datum);
+    }
+}
+
+fn unwrap_present(v: Value) -> Value {
+    match v {
+        Value::Some(inner) => (*inner.value).clone(),
+        other => other,
+    }
+}
+
+#[test]
+fn logical_operators_return_the_selected_operand_for_present_and_absent_values() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        interface Item { n:number }
+        interface State {
+            a?:boolean; b:boolean; n?:number; t?:string; items:Item[]; ref?:Item; other:Item;
+        }
+        export const Logic = pattern((s:PatternState<State>) => ({
+            andBool:s.a && s.b, orBool:s.a || s.b, nullBool:s.a ?? s.b,
+            andNum:s.n && 42, orNum:s.n || 42, nullNum:s.n ?? 42,
+            andText:s.t && "other", orText:s.t || "other", nullText:s.t ?? "other",
+            required:s.other && s.other.n, field:s.ref && s.ref.n, andRef:s.ref && s.other, orRef:s.ref || s.other, nullRef:s.ref ?? s.other,
+            directAnd:s.items.find(r => (r && r) === r), directOr:s.items.find(r => (r || r) === r),
+            nan:(0/0) || 42, zero:-0 && 1, negative:-3 && 2,
+            empty:"" || "fallback", nonempty:"x" && "y", keep:false ?? true,
+            missing:undefined && 7, absent:undefined ?? 7, explicitNull:null ?? 8, orMissing:undefined || 9, orNull:null || 10
+        }));
+    "#,
+    );
+    let first = app.supply("items", 1, &[("n", app.value(number(1.)))]);
+    let second = app.supply("items", 2, &[("n", app.value(number(2.)))]);
+    app.set_input("other", reference(&second));
+    for (kind, field, right, cases) in [
+        (
+            "Bool",
+            "a",
+            Value::Bool(false),
+            vec![(Value::Bool(true), true), (Value::Bool(false), false)],
+        ),
+        (
+            "Bool",
+            "a",
+            Value::Bool(true),
+            vec![(Value::Bool(true), true), (Value::Bool(false), false)],
+        ),
+        (
+            "Num",
+            "n",
+            number(42.),
+            vec![
+                (number(0.), false),
+                (number(-0.), false),
+                (number(f64::NAN), false),
+                (number(1.), true),
+                (number(-5.), true),
+                (number(f64::INFINITY), true),
+            ],
+        ),
+        (
+            "Text",
+            "t",
+            text("other"),
+            vec![(text(""), false), (text("0"), true), (text(" "), true)],
+        ),
+        (
+            "Ref",
+            "ref",
+            reference(&second),
+            vec![(reference(&first), true)],
+        ),
+    ] {
+        if kind == "Bool" {
+            app.set_input("b", right.clone());
+        }
+        for (left, truthy) in std::iter::once((Value::Undefined, false)).chain(cases) {
+            app.set_input(field, left.clone());
+            for (op, select_right) in [
+                ("and", truthy),
+                ("or", !truthy),
+                ("null", left == Value::Undefined),
+            ] {
+                let name = format!("{op}{kind}");
+                let expected = if select_right { &right } else { &left };
+                assert_eq!(
+                    &unwrap_present(app.output(&name)),
+                    expected,
+                    "{name} with {left:?}"
+                );
+            }
+        }
+    }
+    for (name, expected) in [
+        ("directAnd", reference(&first)),
+        ("directOr", reference(&first)),
+        ("nan", number(42.)),
+        ("zero", number(-0.)),
+        ("negative", number(2.)),
+        ("empty", text("fallback")),
+        ("nonempty", text("y")),
+        ("keep", Value::Bool(false)),
+        ("field", number(1.)),
+        ("orMissing", number(9.)),
+        ("orNull", number(10.)),
+        ("required", number(2.)),
+        ("missing", Value::Undefined),
+        ("absent", number(7.)),
+        ("explicitNull", number(8.)),
+    ] {
+        assert_eq!(unwrap_present(app.output(name)), expected, "{name}");
+    }
+}
+
+#[test]
+fn short_circuit_avoids_reading_a_missing_reference() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        interface Row { n:number }
+        export const Lazy = pattern((s:PatternState<{rows:Row[]; bad?:Row; n?:number}>) => ({
+            and:0 && (s.bad?.n ?? 5), or:1 || (s.bad?.n ?? 5), coalesce:s.n ?? (s.bad?.n ?? 5)
+        }));
+    "#,
+    );
+    app.set_input(
+        "bad",
+        reference(&RowKey {
+            relation: app.relation("rows"),
+            id: Id::from_bytes([7; 32]),
+        }),
+    );
+    app.set_input("n", number(0.));
+    assert_eq!(app.output("and"), number(0.));
+    assert_eq!(app.output("or"), number(1.));
+    assert_eq!(app.output("coalesce"), number(0.));
+}
+
+#[test]
+fn array_at_and_includes_use_relative_positions_and_same_value_zero() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        export const Arrays = pattern((s:PatternState<{n:number}>) => ({
+            last:[1,2].at(-1), first:[1,2].at(-2), before:[1,2].at(-3), after:[1,2].at(2),
+            fractional:[1,2].at(-1.9), dynamic:[1,2].at(s.n),
+            skipped:[1,2].includes(1,1), found:[1,2].includes(2,-1), early:[1,2].includes(1,-4),
+            beyond:[1,2].includes(2,2), nan:[0/0].includes(0/0), zero:[-0].includes(0),
+            words:["a","b"].includes("a",1), bools:[true,false].at(-1)
+        }));
+    "#,
+    );
+    app.set_input("n", number(-1.));
+    for (name, expected) in [
+        ("last", number(2.)),
+        ("first", number(1.)),
+        ("before", Value::Undefined),
+        ("after", Value::Undefined),
+        ("fractional", number(2.)),
+        ("dynamic", number(2.)),
+        ("skipped", Value::Bool(false)),
+        ("found", Value::Bool(true)),
+        ("early", Value::Bool(true)),
+        ("beyond", Value::Bool(false)),
+        ("nan", Value::Bool(true)),
+        ("zero", Value::Bool(true)),
+        ("words", Value::Bool(false)),
+        ("bools", Value::Bool(false)),
+    ] {
+        assert_eq!(unwrap_present(app.output(name)), expected, "{name}");
+    }
+}
+
+#[test]
+fn literal_code_units_survive_plan_encoding_and_execution() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState, type Default} from '@commonfabric/pattern-language';
+        export const Strings = pattern((s:PatternState<{v:Default<string,'\uDC00'>}>) => ({
+            high:'\uD800', low:s.v, replacement:'\uFFFD', mixed:'�\uD800😀\uFFFD\uDFFF',
+            unequal:'\uD800' !== '\uFFFD', length:'\uD800'.length
+        }));
+    "#,
+    );
+    for (name, units) in [
+        ("high", vec![0xd800]),
+        ("low", vec![0xdc00]),
+        ("replacement", vec![0xfffd]),
+        (
+            "mixed",
+            vec![0xfffd, 0xd800, 0xd83d, 0xde00, 0xfffd, 0xdfff],
+        ),
+    ] {
+        assert_eq!(app.output(name), Value::Text(Text::from_utf16(&units)));
+    }
+    assert_eq!(app.output("unequal"), Value::Bool(true));
+    assert_eq!(app.output("length"), number(1.));
+}
+
+#[path = "../fixtures/vectors.rs"]
+mod vectors;
+
+fn numeric_vector(components: &[f32]) -> Value {
+    Value::Vector {
+        origin: VectorOrigin::Numbers,
+        components: components
+            .iter()
+            .map(|&c| Component::new(c).unwrap())
+            .collect(),
+    }
+}
+
+#[test]
+fn nearest_windows_rank_before_limiting_and_project_only_retained_hits() {
+    let mut app = Survey::source(vectors::SOURCE);
+    assert_eq!(app.output("built"), numeric_vector(&[1., 2.1]));
+    app.set_input("target", numeric_vector(&[1., 0.]));
+    app.set_input("limit", number(2.));
+    let id = app
+        .plan
+        .interface
+        .outputs
+        .iter()
+        .find(|(_, o)| o.name.current == Text::from("ranks"))
+        .unwrap()
+        .0;
+    let query = app.plan.views[id].query;
+    let mut insert = |i: u8, coords: &[f32]| {
+        app.supply(
+            "items",
+            i,
+            &[
+                ("x", app.value(numeric_vector(coords))),
+                ("rank", app.value(number(i.into()))),
+            ],
+        );
+    };
+    insert(1, &[1.]);
+    insert(2, &[0., 0.]);
+    insert(3, &[1., 1.]);
+    insert(4, &[1., 0.]);
+    assert_eq!(app.outputs("ranks"), [number(4.), number(2.)]);
+    assert_eq!(app.output("count"), number(2.));
+    let Value::Array(hits) = app.output("hits") else {
+        panic!()
+    };
+    assert_eq!(hits.len(), 2);
+    for (hit, distance) in hits.iter().zip([0., 1.]) {
+        let Value::Record(fields) = &*hit.value else {
+            panic!()
+        };
+        assert_eq!(*fields[&0].value, number(distance));
+    }
+    let mut small = EvalCounters::default();
+    app.measured_query(query, &mut small);
+    let template = app.world.rows[&RowKey {
+        relation: app.relation("items"),
+        id: Id::from_bytes([3; 32]),
+    }]
+        .clone();
+    for i in 5..=4222u32 {
+        let mut id = [5; 32];
+        id[..4].copy_from_slice(&i.to_le_bytes());
+        let key = RowKey {
+            relation: app.relation("items"),
+            id: Id::from_bytes(id),
+        };
+        app.world.rows.insert(key, template.clone());
+    }
+    let mut large = EvalCounters::default();
+    assert_eq!(app.measured_query(query, &mut large).len(), 2);
+    assert_eq!((small.rows_scanned, large.rows_scanned), (4, 4222));
+    assert_eq!(small.function_steps, large.function_steps);
+    assert!(large.function_steps > 0);
+    assert_eq!(large.rows_returned, 2);
+    app.set_input("limit", number(0.));
+    assert!(app.outputs("ranks").is_empty());
+    app.set_input("target", numeric_vector(&[0., 0.]));
+    assert_eq!(app.output("count"), number(0.));
+}
+
+#[test]
+fn relative_positions_preserve_identity_for_opaque_row_handles() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        interface Item { n:number }
+        export const Positions = pattern((s:PatternState<{items:Item[];index:number}>)=>({
+            selected:s.items.at(s.index),
+            included:!!s.items.some(r => r.n === 1 && s.items.includes(r,s.index))
+        }));
+    "#,
+    );
+    let first = app.supply("items", 1, &[("n", app.value(number(1.)))]);
+    let second = app.supply("items", 2, &[("n", app.value(number(2.)))]);
+    for (index, selected, included) in [
+        (-1.9, reference(&second), false),
+        (-2., reference(&first), true),
+        (-3., Value::Undefined, true),
+        (1., reference(&second), false),
+        (f64::NAN, reference(&first), true),
+    ] {
+        app.set_input("index", number(index));
+        assert_eq!(unwrap_present(app.output("selected")), selected);
+        assert_eq!(app.output("included"), Value::Bool(included));
+    }
 }

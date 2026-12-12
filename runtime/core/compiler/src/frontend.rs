@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use commonfabric_core_ir::plan::Text;
+
 #[cfg(not(feature = "oxc-0-158"))]
 use {
     compat_oxc_allocator as oxc_allocator, compat_oxc_ast as oxc_ast,
@@ -111,12 +113,64 @@ macro_rules! diagnostic_offset {
     }};
 }
 
-pub(crate) fn literal(s: &StringLiteral<'_>) -> String {
+/// Reconstructs JavaScript code units before interning a value or a literal type.
+pub(crate) fn literal(s: &StringLiteral<'_>) -> Text {
     #[cfg(feature = "oxc-0-158")]
-    let text = s.value.as_str().unwrap_or_default();
+    return Text::from_utf16(&s.value.encode_utf16().collect::<Vec<_>>());
+
     #[cfg(not(feature = "oxc-0-158"))]
-    let text = s.value.as_str();
-    text.to_string()
+    {
+        if !s.lone_surrogates {
+            return s.value.as_str().into();
+        }
+        // In flagged strings Oxc escapes every surrogate and U+FFFD as
+        // U+FFFD followed by the four hexadecimal digits of the code unit.
+        let mut parts = s.value.split('\u{fffd}');
+        let mut units: Vec<_> = parts.next().unwrap().encode_utf16().collect();
+        for part in parts {
+            units.push(u16::from_str_radix(&part[..4], 16).expect("Oxc surrogate escape"));
+            units.extend(part[4..].encode_utf16());
+        }
+        Text::from_utf16(&units)
+    }
+}
+
+/// Decodes entity references in JSX syntax. Expression strings stay literal.
+pub(crate) fn jsx_text(input: &str) -> String {
+    let mut parts = input.split('&');
+    let mut output = parts.next().unwrap().to_owned();
+    for part in parts {
+        let decoded = part.split_once(';').and_then(|(name, tail)| {
+            let ch = match name {
+                "amp" => '&',
+                "lt" => '<',
+                "gt" => '>',
+                "quot" => '"',
+                "apos" => '\'',
+                _ => {
+                    let digits = name.strip_prefix('#')?;
+                    let (digits, radix) = digits
+                        .strip_prefix(['x', 'X'])
+                        .map_or((digits, 10), |s| (s, 16));
+                    if digits.starts_with('+') {
+                        return None;
+                    }
+                    char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
+                }
+            };
+            Some((ch, tail))
+        });
+        let (ch, tail) = decoded.unwrap_or(('&', part));
+        output.push(ch);
+        output.push_str(tail);
+    }
+    output
+}
+
+pub(crate) fn jsx_attribute(s: &StringLiteral<'_>) -> Text {
+    // JSX quoted attributes have no JavaScript escape sequences.
+    let raw = s.raw.as_ref().expect("parsed JSX attribute").as_str();
+    jsx_text(&raw[1..raw.len() - 1]).as_str().into()
 }
 
 fn parse<'a>(
@@ -240,18 +294,19 @@ fn parse<'a>(
             module.stars.push(source.name.to_string());
         }
     }
+    let name = |s: &StringLiteral| {
+        String::from_utf16(&literal(s).to_utf16()).map_err(|_| {
+            Diagnostic::at(
+                file,
+                text,
+                s.span.start as usize,
+                "PLAN-3",
+                "expected a Unicode name",
+            )
+        })
+    };
     for node in nodes.iter() {
         match node.kind() {
-            #[cfg(not(feature = "oxc-0-158"))]
-            AstKind::StringLiteral(l) if l.lone_surrogates => {
-                return Err(Diagnostic::at(
-                    file,
-                    text,
-                    l.span.start as usize,
-                    "PLAN-55",
-                    "use a well-formed Unicode string",
-                ));
-            }
             AstKind::VariableDeclarator(var) => {
                 if let Some(binding) = var.id.get_binding_identifier()
                     && let Some(Expression::CallExpression(call)) =
@@ -278,7 +333,7 @@ fn parse<'a>(
                             for field in &object.properties {
                                 let name = match &field.key {
                                     PropertyKey::StaticIdentifier(n) => n.name.to_string(),
-                                    PropertyKey::StringLiteral(s) => literal(s),
+                                    PropertyKey::StringLiteral(s) => name(s)?,
                                     _ => continue,
                                 };
                                 budget.charge(
@@ -338,17 +393,17 @@ fn parse<'a>(
                         "nonliteral module request",
                     ));
                 };
-                module.requests.insert(literal(s), s.span.start);
+                module.requests.insert(name(s)?, s.span.start);
             }
             AstKind::TSImportType(import) => {
                 module
                     .requests
-                    .insert(literal(&import.source), import.source.span.start);
+                    .insert(name(&import.source)?, import.source.span.start);
             }
             AstKind::TSExternalModuleReference(import) => {
                 module
                     .requests
-                    .insert(literal(&import.expression), import.expression.span.start);
+                    .insert(name(&import.expression)?, import.expression.span.start);
             }
             _ => {}
         }
@@ -634,66 +689,73 @@ pub(crate) fn analyze(
     stage: crate::Stage,
 ) -> Result<crate::Output, Vec<Diagnostic>> {
     let arena = Allocator::default();
-    let mut sources = BTreeMap::new();
+    let mut sources = BTreeMap::<&str, crate::types::Source>::new();
     let mut modules = BTreeMap::new();
-    for (file, text) in &request.modules {
-        let (module, source) = parse(file, text, budget, &arena)?;
-        sources.insert(file.as_str(), source);
-        let mut paths = BTreeMap::new();
-        for (spec, start) in &module.requests {
-            let path = resolve(file, text, spec, *start, |path| {
-                Ok(request.modules.contains_key(path))
-            })?;
-            budget.charge(file, path.len())?;
-            paths.insert(spec.clone(), path);
-        }
-        modules.insert(file.clone(), (module, paths));
-    }
     let mut visiting = BTreeSet::new();
     let mut linked = BTreeMap::new();
     let mut analysis = Analysis::new();
-    for root in request.modules.keys() {
-        let mut stack = vec![(root.clone(), false)];
-        while let Some((file, exit)) = stack.pop() {
-            if linked.contains_key(&file) {
-                continue;
+    let mut stack = vec![(request.entry.clone(), false)];
+    while let Some((file, exit)) = stack.pop() {
+        if linked.contains_key(&file) {
+            continue;
+        }
+        if exit {
+            let (module, paths) = modules.remove(&file).unwrap();
+            let mut linker = Linker {
+                file: &file,
+                text: &request.modules[&file],
+                paths,
+                linked: &linked,
+                locals: BTreeMap::new(),
+            };
+            let (exports, result) = linker.link(module, budget)?;
+            sources.get_mut(file.as_str()).unwrap().origins = linker.locals;
+            visiting.remove(&file);
+            analysis.insert(file.clone(), result);
+            linked.insert(file, exports);
+        } else {
+            let (file, text) = request.modules.get_key_value(&file).unwrap();
+            let (module, source) = parse(file, text, budget, &arena)?;
+            sources.insert(file.as_str(), source);
+            let mut paths = BTreeMap::new();
+            for (spec, start) in &module.requests {
+                let path = resolve(file, text, spec, *start, |path| {
+                    Ok(request.modules.contains_key(path))
+                })?;
+                budget.charge(file, path.len())?;
+                paths.insert(spec.clone(), path);
             }
-            if exit {
-                let (module, paths) = modules.remove(&file).unwrap();
-                let mut linker = Linker {
-                    file: &file,
-                    text: &request.modules[&file],
-                    paths,
-                    linked: &linked,
-                    locals: BTreeMap::new(),
-                };
-                let (exports, result) = linker.link(module, budget)?;
-                sources.get_mut(file.as_str()).unwrap().origins = linker.locals;
-                visiting.remove(&file);
-                analysis.insert(file.clone(), result);
-                linked.insert(file, exports);
-            } else {
-                visiting.insert(file.clone());
-                stack.push((file.clone(), true));
-                let (module, paths) = &modules[&file];
-                for (spec, path) in paths {
-                    if path == AUTHORING_MODULE {
-                        continue;
-                    }
-                    if visiting.contains(path) {
-                        return Err(Diagnostic::at(
-                            &file,
-                            &request.modules[&file],
-                            module.requests[spec] as usize,
-                            "PLAN-3",
-                            "cyclic import",
-                        )
-                        .into());
-                    }
-                    stack.push((path.clone(), false));
+            modules.insert(file.clone(), (module, paths));
+            visiting.insert(file.clone());
+            stack.push((file.clone(), true));
+            let (module, paths) = &modules[file];
+            for (spec, path) in paths {
+                if path == AUTHORING_MODULE {
+                    continue;
                 }
+                if visiting.contains(path) {
+                    return Err(Diagnostic::at(
+                        file,
+                        text,
+                        module.requests[spec] as usize,
+                        "PLAN-3",
+                        "cyclic import",
+                    )
+                    .into());
+                }
+                stack.push((path.clone(), false));
             }
         }
+    }
+
+    if let Some(file) = request
+        .modules
+        .keys()
+        .find(|file| !linked.contains_key(*file))
+    {
+        return Err(
+            Diagnostic::error(file, "PLAN-91", "module is unreachable from the entry").into(),
+        );
     }
     let mut executable = None;
     if stage != crate::Stage::Bind {

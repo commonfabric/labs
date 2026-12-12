@@ -8,17 +8,15 @@ fn request(name: &str, entry: &str) -> CompileRequest {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../base/pattern-language/survey")
         .join(name);
-    let modules = std::fs::read_dir(root)
-        .unwrap()
-        .map(|f| f.unwrap().path())
-        .filter(|p| matches!(p.extension().and_then(|x| x.to_str()), Some("ts" | "tsx")))
-        .map(|p| {
-            (
-                p.file_name().unwrap().to_str().unwrap().to_string(),
-                std::fs::read_to_string(p).unwrap(),
-            )
-        })
-        .collect();
+    let modules = commonfabric_core_compiler::collect_modules(entry, |name| {
+        let path = root.join(name);
+        if path.is_file() {
+            std::fs::read_to_string(path).map(Some)
+        } else {
+            Ok(None)
+        }
+    })
+    .unwrap();
     CompileRequest {
         entry: entry.into(),
         modules,

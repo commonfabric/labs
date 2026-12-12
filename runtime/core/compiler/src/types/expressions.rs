@@ -234,7 +234,9 @@ impl<'a> Checker<'a, '_> {
             return self.member(obj, "[UI]", s);
         }
         if let T::Literal(n) = key {
-            return self.member(obj, &n, s);
+            let n = std::str::from_utf8(n.index_key())
+                .map_err(|_| self.bad(s, "expected a Unicode field name"))?;
+            return self.member(obj, n, s);
         }
         self.require(&key, &T::Number, s)?;
         if let (T::Tuple(ts), T::Numeric(n)) = (&obj, &key)
@@ -536,11 +538,17 @@ impl<'a> Checker<'a, '_> {
                 }
                 let b = c.expr(&l.right, expected)?;
                 c.flow.facts.retain(|k, v| saved.get(k) == Some(v));
-                if op == "??" && matches!(a, T::Undefined | T::Null) {
+                if op != "&&" && matches!(a, T::Undefined | T::Null) {
                     b
                 } else if op == "&&" && (b == T::View || matches!(&b,T::Array(t,_) if **t==T::View))
                 {
                     T::View
+                } else if op == "&&" && matches!(a.present(), T::Row(..) | T::Ref(_)) {
+                    if matches!(a, T::Optional(_)) {
+                        b.optional()
+                    } else {
+                        b
+                    }
                 } else if op == "??" || op == "||" {
                     c.join(a.present(), b, s)?
                 } else {

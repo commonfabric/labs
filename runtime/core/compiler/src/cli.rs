@@ -137,7 +137,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
     let root = entry.parent().unwrap().join(".").canonicalize()?;
     let modules = collect_modules(name, |file| source(&root, file)).map_err(|d| diagnostic(&d))?;
     let (lock_mode, previous) = match &lock {
-        None | Some((LockMode::Init, _)) => (LockMode::Init, None),
+        None => (LockMode::Init, None),
+        Some((LockMode::Init, _)) => {
+            let mut lineage = [0; 32];
+            fs::File::open("/dev/urandom")?.read_exact(&mut lineage)?;
+            (LockMode::InitWithLineage(lineage), None)
+        }
         Some((mode, path)) => {
             let json = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
             (

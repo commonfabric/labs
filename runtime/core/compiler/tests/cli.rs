@@ -156,6 +156,13 @@ export const Page=pattern((s:PatternState<{name:string}>)=>({[UI]:<Label name={s
         hash.map(|b| format!("{b:02x}")).concat()
     );
     let original = fs::read_to_string(&lock).unwrap();
+    let copy = dir.0.join("copy.lock");
+    let other = dir.0.join("other");
+    let independent = manifest(
+        &other,
+        compile(&entry, &other, &["--init-lock", copy.to_str().unwrap()]),
+    );
+    assert_ne!(independent["lineage"], summary["lineage"]);
     assert!(
         !compile(&entry, &out, &["--init-lock", file])
             .status

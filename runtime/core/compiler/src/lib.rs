@@ -174,11 +174,7 @@ fn compile(request: &CompileRequest, stage: Stage) -> CompileResponse {
                 executable,
             },
         )) => CompileResponse::Analyzed {
-            lineage: request
-                .lock
-                .as_ref()
-                .map(|lock| lock.lineage.clone())
-                .unwrap_or_else(|| lock::default_lineage(&analysis, &request.entry)),
+            lineage: request.lineage(&analysis),
             executable,
             bundle_hash,
             analysis,
