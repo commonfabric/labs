@@ -1,0 +1,218 @@
+# M8 The client
+
+Milestone 8 of [the implementation plan](README.md). It replaces the one
+hand-written template of M3 with the general browser host: templates from
+compiled views, bindings for the existing components, pending events for
+every handler, the chosen first screen, trusted actions, and guest frames.
+
+Specification:
+[Client and rendering](../../specs/compiled-row-runtime/09-client-and-rendering.md).
+
+Needs: [M7](m7-compiler.md) for compiled views. The protocol and the
+pending-event work can start after Gate A.
+
+## Work packages
+
+M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
+the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
+M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
+[M7.12](m7-compiler.md). M8.7 last.
+
+### M8.1 Tests in browsers
+
+- [ ] **Goal.** Browser tests for what a person sees, written before the
+      host that passes them.
+- **Role.** Tester.
+- **Files owned.** `runtime/row-client/integration/`.
+- **Tests to write.**
+  - A list reordered on the server keeps each row's element, focus, and
+    sub-pattern state.
+  - An event shows on its author's screen within one frame. When the server
+    refuses it, the screen returns to the authoritative state. A second
+    event that depended on the refused one is also undone.
+  - Two pending events on one row, acknowledged in order, never show an
+    intermediate state that neither the client nor the server held.
+  - A cold open is one response and no further request before first paint.
+  - A value withheld from a viewer is in no message the browser receives,
+    in any representation. The test inspects the socket's frames.
+  - A session's rows are not sent to another session.
+  - A trusted action whose evidence was built by the page's own script is
+    refused.
+- **Rules.** Tests wait on events and never on time. A browser test runs
+  unsandboxed on macOS, as
+  [the testing guide](../../development/TESTING.md#browser-tests-in-agent-sandboxes)
+  says.
+
+### M8.2 Templates
+
+- [ ] **Goal.** The browser host instantiates a compiled template, fills
+      its holes from rows, and applies row deltas to the smallest region.
+- **Read first.** Client and rendering: "Templates and holes",
+  "Sub-patterns in lists".
+- **Files owned.** `runtime/row-client/src/render/`.
+
+### M8.3 Bindings for existing components
+
+- [ ] **Goal.** Each existing `cf-` component that the four workloads use
+      receives values and sends events through a handle, with no component
+      reading a cell.
+- **Read first.** Client and rendering: bindings.
+- **Files owned.** `runtime/row-client/src/bindings/`. Changes to
+  components in `runtime/ui/` are limited to what the binding needs.
+- **Rules.** The list of components and what each needed is recorded, so
+  M11 knows the size of the rest. A text field's binding meets the three
+  requirements of CLIENT-11: no submit and no replacement during an
+  input-method composition, a reset that reaches the inner field, and one
+  event for one gesture. Where a component does not, the component is
+  changed, and its existing tests still pass.
+- **Tests.** T-CLIENT-20's cases for a text field. A bundle of one bound
+  component for the new client holds no file of `runtime-client`,
+  `runner`, or `html`. The ceiling on the whole client is M8.5's test.
+
+### M8.4 Pending events
+
+- [ ] **Goal.** A handler whose lookups the client holds runs locally in
+      the core on a gesture, its writes are shown as pending, and the
+      server's outcome replaces them. Any other event is sent and shown as
+      in flight until the server's frame arrives (CLIENT-49, CLIENT-50).
+- **Read first.** Client and rendering: "Pending events".
+- **Files owned.** `runtime/row-client/src/pending/`.
+- **Rules.** The local run uses the same plan and the same core as the
+  server. No prediction is written by hand. A handler whose result depends
+  on rows the client does not hold is not predicted, and the view shows the
+  event as in flight.
+
+### M8.5 The first screen
+
+- [ ] **Goal.** The option chosen in M5.8, built for every pattern.
+- **Read first.** Client and rendering: "The first screen", "The browser
+  host".
+- **Files owned.** `runtime/row-client/src/boot/`.
+- **Tests.** T-CLIENT-15, measured on a cold browser profile. The size of
+  the WebAssembly build and its start time are within the module's budget.
+  The JavaScript the browser loads before the first screen of each
+  workload is under CLIENT-12's ceiling, compressed and not. That is the
+  whole client as shipped: the shell, the browser host, and every kept
+  component the screen's templates bind. The check reads the bytes from
+  the browser's network record and not from a bundle built for the test,
+  and it runs in continuous integration.
+
+### M8.6 Trusted actions and guest frames
+
+- [ ] **Goal.** A trusted action's arguments are built by the server from
+      what it showed, and its gesture evidence comes from something the
+      server did not construct. A guest frame is an opaque function with
+      declared inputs and outputs.
+- **Needs.** Nothing more. The rulings on verifying a trusted action, on
+  gesture evidence, on the check in the browser, and on guest frames are in
+  [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
+- **Read first.** Client and rendering: "Trusted actions", "Guest frames".
+  Labels and policy: LABEL-25 to LABEL-28.
+- **Files owned.** `runtime/row-client/src/trusted/` and the matching
+  checks in `runtime/core/kernel/`, under the correspondence gate.
+- **Tests.** T-CLIENT-16, in a browser: a guest that tries to fetch a URL
+  is blocked by the browser. After a confidential value is delivered to a
+  guest, a message from it to a less restricted destination is refused. A
+  guest that sends events faster than the cap is held to the cap.
+
+### M8.8 The UI package and the shell without the replaced packages
+
+- [ ] **Goal.** `runtime/ui` and the shell's views build with no import of
+      `runtime-client`, `runner`, or `html`, apart from the components
+      listed for removal.
+- **Read first.** The overview's table of what is replaced and what is
+  kept. Client and rendering: CLIENT-9 to CLIENT-12.
+- **Files owned.** A new interface package in `base/` that names a handle
+  for a value, a handle for an event, and the services a component asks
+  its host for, and imports nothing from `runtime/`. The import lines of
+  `runtime/ui/src/` and `runtime/shell/src/`.
+- **Rules.** Today's renderer provides the interface from cells, and the
+  new client provides it from the core, so a component has one source and
+  both runtimes use it until M12. A component that exists only to show a
+  cell or a piece is not moved. It is named in a removal list kept beside
+  the check, keeps its imports while today's runtime uses it, and is
+  deleted with that runtime in [M12](m12-cutover.md). The list only
+  shrinks: the check fails when a file is added to it after this package
+  merges. Beside each file the list records the imports of replaced
+  packages the file has, and the check fails when a listed file imports
+  anything from them that its entry does not record. Nothing here
+  changes what a component does under today's runtime.
+- **Done when.** A check fails on an import of a replaced package from
+  either tree by a file that is not on the removal list, and every
+  component's existing tests pass under today's
+  renderer through the interface.
+
+### M8.9 The shared editor and presence
+
+- [ ] **Goal.** `cf-code-editor` bound to a text field: local edits as
+      pending events, remote edits delivered as edits and mapped over the
+      pending ones, highlights and margin rows from ranges, selections
+      that carry a version, and presence rooms relayed by the server host.
+- **Needs.** M8.3, M8.4, and [M5.13](m5-rows-and-composition.md).
+- **Read first.** Client and rendering: "A shared editor".
+- **Files owned.** `runtime/row-client/src/bindings/editor/`, and the
+  presence relay in `runtime/core/server/src/presence/`. Changes to
+  `runtime/ui/src/v2/components/cf-code-editor/` are limited to what the
+  binding needs.
+- **Rules.** The editor's existing features (prose Markdown, mentions,
+  backlinks, mathematics) keep their tests. The shared note is written by
+  hand as a plan with its comments.
+- **Tests.** T-CLIENT-21, and the end-to-end rows of the shared-text
+  targets.
+
+### M8.10 The chat extensions in browsers
+
+- [ ] **Goal.** Every scenario and every condition of
+      [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      passing in browsers, on plans compiled from source.
+- **Needs.** M8.2 to M8.6 and M8.9, [M7.9](m7-compiler.md), and
+  [M5.14](m5-rows-and-composition.md). The suite uses templates, pending
+  events, the first screen, and the trusted surface of R4's confirmation,
+  as well as the shared editor.
+- **Files owned.** The browser suite under
+  `runtime/row-client/test/chat-extensions/`.
+- **Rules.** A browser per person, through the proxy, with Bea's
+  connection delayed by a varying amount in the S scenarios. No session
+  reloads where a scenario says so. The suite waits on events and never
+  on a time. It runs with both settings off and with both on.
+- **Tests.** T-VERIFY-5, for the browser run.
+- **Role.** One implementer.
+
+### M8.11 Source on demand
+
+- [ ] **Goal.** The browser host sends `save` and `source`, shows the
+      diagnostics of a `saved` message at their locations, and receives
+      no source it did not ask for.
+- **Needs.** [M7.12](m7-compiler.md).
+- **Read first.** Client and rendering: CLIENT-86 and CLIENT-87.
+- **Files owned.** `runtime/row-client/src/source/`.
+- **Tests.** T-CLIENT-22.
+
+### M8.7 The figures
+
+- [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
+      through the proxy.
+- **Role.** The measurer.
+
+## Gate
+
+- M8.1 passes.
+- Every end-to-end target holds on compiled patterns in browsers.
+- M8.10 is merged, and the browser run of the chat extensions passes
+  every condition with both settings off and with both on (T-VERIFY-5).
+- M8.9 is merged with T-CLIENT-21 passing, and the shared-text targets
+  hold with five people typing.
+- The three end-to-end rows of
+  [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
+  hold in browsers on the mixed list and the mixed board. These two run
+  from the hand-written plans of [M5.10](m5-rows-and-composition.md),
+  because their member plans are generated and the language lane writes
+  no source for them.
+- The ceiling on the WebAssembly build's size is set with the owner
+  (CORE-17) and enforced. The build is pinned one of two ways, and which
+  is decided here: committed, or published with its hash committed
+  (CORE-18).
+- The WebAssembly build is within its size and start budget, and the
+  JavaScript loaded before the first screen is under its ceiling
+  (T-CLIENT-15).
+- M8.6 is merged with T-CLIENT-16 passing in a browser.

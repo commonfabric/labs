@@ -75,6 +75,18 @@ decision is reversed or superseded).
 - [Test-run records](test-records.md)
 - [Choosing which tests a change runs](test-selection.md)
 
+### The compiled row runtime
+
+- [The compiled row runtime](compiled-row-runtime/README.md) (proposal; not
+  implemented) — a rewrite of most of the runtime, as fifteen modules that
+  can each be reviewed apart: terms, targets and measurement, the pattern
+  language, the compiler and plan, core execution, the data model, store
+  and commit, queries and views, labels and policy, the client, effects and
+  agents, the server host, spaces and servers, lifecycle and migration, and
+  verification. The deployment moves to it once, and nothing in it exists
+  for that move. Its implementation plan is in
+  [`../plans/compiled-row-runtime/`](../plans/compiled-row-runtime/README.md).
+
 ### Contextual flow control and security
 
 Contextual Flow Control is specified in `commonfabric/specs` under `cfc/`. The

@@ -1,0 +1,876 @@
+# Queries, views, and rules
+
+Module 07 of [the compiled row runtime](README.md). It says what each query
+operator means, how a query is answered at size, when work is kept between
+reads and when it is dropped, how a subscriber is told of a change, how
+viewers share work, and how a rule fires. Review it with knowledge of query
+evaluation, incremental view maintenance, and indexes.
+
+## Scope
+
+This module covers the operators, views, demand, and rules of the `exec`
+crate.
+
+It leaves to other modules:
+
+- how an author writes a query, and what the compiler recognizes
+  ([Pattern language](02-pattern-language.md),
+  [Compiler and plan](03-compiler-and-plan.md));
+- how a function inside a query runs, and fuel
+  ([Core execution](04-core-execution.md));
+- the tables, indexes, memory image, and positions a query reads
+  ([Store and commit](06-store-and-commit.md));
+- what a viewer may read, and what a refusal looks like
+  ([Labels and policy](08-labels-and-policy.md));
+- the messages that carry rows and deltas to a browser
+  ([Client and rendering](09-client-and-rendering.md));
+- queries that read another space or server
+  ([Across spaces and servers](12-across-spaces-and-servers.md)).
+
+## Design
+
+A value is stored if and only if it could not be recomputed from earlier
+log records. A filter, a tally, a formatted string, and a view are computed.
+The definition of every computed value is one evaluator that reads current
+rows and keeps nothing (D11). Everything else in this module is a faster way
+to get the same answer, admitted by a test against that evaluator.
+
+### Operators
+
+A query is a tree of operators over collections. Each operator's output is a
+collection of rows, and each output row has an identity, values with their
+labels, and an existence label.
+
+| Operator | Output |
+| --- | --- |
+| Scan | The rows of a stored collection, in its order |
+| Lookup by reference | For each input row, the row its reference column names, or a mark that there is none |
+| Filter | The input rows for which a predicate function returns true |
+| Map | One output row per input row, with fields a function computes. A `flatMap` whose function reads only its row is a map that gives one output row per element of the function's result, each with a sub-key (DATA-41) |
+| Inner join | One row per pair of rows whose keys are equal |
+| Left join | One row per left row and matching right row, and one row with a mark of no match for a left row that has none |
+| Group and aggregate | One row per distinct grouping value, with aggregates over the group |
+| Distinct | One row per distinct value |
+| Sort and window | The input in a stated order, restricted to a window |
+| Union | The rows of both inputs |
+| Per row, by reference | For each input row, the columns of the plan the row's pattern reference names, joined to the row, with the rows grouped by plan (DATA-77) |
+| Members | For each instance a collection of instances refers to, the fields of the reader's interface from the member's own plan, with each distinct plan evaluated once over its members (DATA-44) |
+| Apply | For each input row, the columns of a sub-pattern's plan joined to the row (DATA-39) |
+| Text search | The input rows that match a query's words, each with its score, in order of score ([Search](15-search.md)) |
+| Nearest | The input rows that have a vector, each with its distance from a target, in order of distance ([Search](15-search.md)) |
+
+- **VIEW-1.** An output row's identity is derived from the stored rows it
+  came from, as DATA-41 says. An operator emits the same row whatever order
+  its input changes arrived in. Distinct emits one canonical row per value
+  that depends on nothing but the value. Where the witnesses of a value
+  have different labels, distinct keeps a partial per contribution class,
+  as an aggregate does, and a viewer's row is combined from the classes
+  the viewer may read (VIEW-28).
+- **VIEW-2.** Every ordered output has a total order: the stated order
+  keys, each in its type's order, then the order the input had, and last
+  the row identifier (CORE-91). The order the input had is the occurrence
+  order of a stored collection, or the order of the operator below. A sort
+  is therefore stable, as a JavaScript sort is: two rows whose keys compare
+  equal stay in the order they were in, and moving an occurrence changes
+  which of them comes first. A relation with no order of its own is ordered
+  by row identifier. A window, a cursor, and an index that serves a sorted
+  window each carry the whole of this key. Two evaluations of one query
+  over the same rows return the same sequence.
+- **VIEW-3.** A left join's output states, for each row, whether a match
+  existed. That mark is separate from a matched row whose fields hold no
+  value (DATA-7).
+- **VIEW-4.** An output row's value labels are those of the fields it
+  returns. The labels of everything that decided whether the row appears and
+  where (predicates, join keys, order keys, references followed) go to its
+  existence label (LABEL-36).
+- **VIEW-5.** A function inside a query that reads another relation does so
+  through a lookup by key. The lookup is part of the query's plan, is
+  answered from the memory image or an index when the function asks, and is
+  an input of the view like any other. No relation is copied or scanned
+  ahead of a function that might read it. The compiler lowers a keyed
+  lookup inside a filter or a map to a lookup or a join edge of the query,
+  so a write to the relation that is looked up finds the outer rows it
+  affects through the inverse index and scans nothing. A lookup the
+  compiler cannot lower makes the query one that VIEW-11 names.
+- **VIEW-6.** A statement is a row of a relation. Queries over statements,
+  including a reader's rule for which issuers it accepts, run through these
+  operators and through no second query path.
+- **VIEW-7.** A row-set read is strict or `skip` as LABEL-39 to LABEL-43
+  say. The mode is checked against the schema of the relation whose rows may
+  be withheld, which for a join is the joined relation and not the one the
+  query starts from.
+
+### The recomputing evaluator
+
+The recomputing evaluator computes a query from the rows at one position and
+keeps nothing afterward. Over the memory image a filter and a window cost
+tens of nanoseconds per row, so a relation of a few thousand rows needs
+nothing more.
+
+- **VIEW-8.** The recomputing evaluator is the meaning of every view. Every
+  other way of answering a read returns the rows, order, labels, and
+  refusals that it returns for the same viewer at the same position.
+- **VIEW-9.** Every composition of operators that the plan verifier accepts
+  is evaluated to the recomputing evaluator's result. A composition with no
+  faster form runs on the recomputing evaluator. No composition is accepted
+  and then evaluated to something else, and none is accepted and then
+  returns nothing.
+- **VIEW-10.** A read that is asked for once runs the query as one pass,
+  over the memory image if the relation is loaded and through an index if it
+  is not. It registers no subscription, writes nothing durable, and keeps no
+  state after it returns. One kind of read is the exception: a `skip` read
+  that drops a withheld contributor owes an audit record (LABEL-84). That
+  record is an event on the space's queue, the result is returned only
+  after the record is durable, and such a read is measured against the
+  target for a durable event and not against a read target.
+- **VIEW-11.** A query whose work grows with a relation's size, and that no
+  index or derived relation bounds, is named in the plan's interface with
+  the relation it scans. The compiler reports it to the author
+  ([Compiler and plan](03-compiler-and-plan.md)). Nothing falls back to a
+  scan without that entry.
+
+Before a query runs, its plan is reordered where the result is provably the
+same:
+
+| Rewrite | Condition |
+| --- | --- |
+| Take a window before a map | The order key is a stored or derived column, and the map computes each row from that row alone |
+| Take a window before a lookup or a left join | The join returns at most one row per left row, which a reference column's type shows, no order key or predicate reads the joined row, and the whole order key of VIEW-2, the input's order included, exists below the join |
+| Move a filter below a map or a join | The predicate reads only columns that exist below |
+| Turn a filter into a key range of an index | The predicate is an equality or a range on a prefix of a declared index |
+| Merge a reader's query into the view it reads | The view is a pattern's output whose columns each have a stated source (DATA-46) |
+| Apply a clearance filter after an operator | The operator is one that [Sharing across viewers](#sharing-across-viewers) lists as shared |
+
+- **VIEW-12.** Each rewrite is tested by running generated queries with the
+  rewrite on and off and comparing the results.
+- **VIEW-13.** A choice between plans that depends on a relation's size
+  reads the row count the store keeps per relation and label class. It never
+  scans to count.
+
+### Windows
+
+A window is an anchor, a direction, and a count. The anchor is the start of
+the order, its end, or a cursor: the order key and identifier of a row.
+
+- **VIEW-14.** A window over a stored column is a seek in a full index on
+  label class, order key, and row identifier: the SQLite index when the
+  relation is not loaded (STORE-6), the ordered index of the memory image
+  when it is (STORE-39). The class that leads the index is the index's
+  visibility class (STORE-73), which covers the row's existence, the
+  labels of the key's fields, and a reference's link label. A viewer's
+  window merges, through a heap, one seek per visibility class that the
+  viewer may read and that holds rows in that index, by the counts the
+  store keeps. Its work is the window's count times the logarithm of those
+  classes, and does not grow with rows the viewer may not read or with
+  classes that are empty. A window that holds fewer rows than its count
+  registers the open end of its range, so a row that arrives past its last
+  row is matched (VIEW-35).
+- **VIEW-15.** No bounded set of candidates stands in for the full order. A
+  view's own state for a window is its cursor and the rows it last returned.
+  A row that leaves the window is replaced by the next row in the index.
+- **VIEW-16.** An offset is answered by walking that many rows from the
+  anchor. The compiler reports a window whose offset is not bounded, and a
+  consumer that pages forward uses a cursor.
+- **VIEW-17.** A window whose predicate is not a key range of an index is
+  answered by walking the index in order and testing each row until the
+  count is met. Its work is not bounded by its count, so VIEW-11 applies to
+  it. An author bounds it by making the tested value a derived column.
+- **VIEW-18.** The work of the first read of a window, of a read after a
+  write, and of a new viewer's first read is the same: the window's count
+  times the viewer's classes, at any size of the relation and any length of
+  history.
+
+### Derived relations
+
+A _derived relation_ is a table of computed values that the engine keeps
+current, so that an index can answer a window or a lookup over a value that
+no handler wrote. It is the only durable state a view has.
+
+```sql
+-- One derived relation, for a count per group.
+CREATE TABLE derived_9c01 (
+  grp   BLOB    NOT NULL,  -- the grouping value, key-encoded
+  conf  INTEGER NOT NULL,  -- the contribution class
+  integ INTEGER NOT NULL,  -- integrity record of these contributors
+  n     INTEGER NOT NULL,  -- contributing rows
+  v_1   BLOB    NOT NULL,  -- the partial aggregate, key-encoded
+  PRIMARY KEY (grp, conf, integ)
+) WITHOUT ROWID;
+CREATE INDEX derived_9c01_x1 ON derived_9c01 (conf, v_1, grp);
+```
+
+There are three kinds. A _grouped_ derived relation has one row per grouping
+value, contribution class, and integrity record of the contributors, and
+holds partial aggregates. Integrity is part of the key because a meet
+cannot be undone: when the one contributor of lower integrity is removed,
+its partial goes, and the result has the integrity of the rest again. A
+_per-row_ derived relation has one row per source row and holds a computed
+order key or a computed predicate, with the source row's labels. A _kept_
+derived relation has one row per element of a computed collection that the
+author typed `Kept<T>` (LANG-83), keyed by the element's identity
+(DATA-41), and holds the element's values with their labels. A join or a
+`flatMap` can make it larger than any of its sources, so the compiler
+declares one only where the author asks.
+
+- **VIEW-19.** The plan declares each derived relation: its source query,
+  its key, its values, and its indexes. The compiler declares one where a
+  window or a keyed lookup reads a computed value over a relation whose size
+  no declaration bounds. An author asks for a kept derived relation with
+  `Kept<T>` (LANG-83).
+- **VIEW-20.** A commit applies the batch's combined change to each derived
+  relation its writes feed, in the batch's own transaction (STORE-26). The
+  work is proportional to the rows the batch changed and not to the derived
+  relation's size. The plan's interface states this cost for each relation
+  that feeds a derived relation.
+- **VIEW-21.** Every committed change reaches every derived relation and
+  every maintained view that reads the changed relation, whichever partition
+  the change is in. A user-partition row changes the views of that user as a
+  space-partition row changes everyone's.
+- **VIEW-22.** A derived relation is a function of the stored rows. A test
+  rebuilds each one from its source and compares it with the stored table
+  after every event of a generated sequence, including a crash.
+- **VIEW-23.** A derived relation that a plan upgrade adds to a populated
+  space is filled in bounded transactions off the commit path. Until it is
+  complete, the views that would read it run on the recomputing evaluator
+  and are named as VIEW-11 says.
+- **VIEW-24.** A change that removes a contribution the derived relation
+  does not hold is a fault. The relation is rebuilt from its source, and the
+  fault is reported to the operator. It is never ignored.
+
+### Aggregates
+
+- **VIEW-25.** Aggregates are exact. Count, minimum, maximum, and existence
+  are exact for every type. A sum is kept incrementally only over bounded
+  integers and decimals, where adding and removing a contribution return to
+  the same value. A sum over `number` is defined as addition in row
+  identifier order, is evaluated by the recomputing evaluator, and has no
+  incremental form. An average is a sum and a count, divided at the read.
+- **VIEW-26.** A partial aggregate is kept per group and per _contribution
+  class_: the interned label of what decides whether a row counts for a
+  viewer, which is the row's existence label joined with the labels of the
+  fields the predicate and the aggregated expression read. The class is a
+  property of the row. It does not depend on which viewers are connected,
+  and the number of classes in one group has no limit at which storage
+  changes form.
+- **VIEW-27.** Each partial holds its count of contributors, so removing the
+  last contributor of a class removes the class's row and with it the
+  clause it carried (LABEL-42).
+- **VIEW-28.** A viewer's aggregate combines the partials of the classes the
+  viewer may read. A strict read is refused when a class the viewer may not
+  read has a contributor. A `skip` read combines the readable classes and
+  writes its audit record (LABEL-41).
+- **VIEW-29.** Minimum and maximum are answered by an index on group, class,
+  and value over the source relation, and store nothing.
+- **VIEW-30.** A window ordered by an aggregate reads the derived relation's
+  index when each group's contributors are of one class. Where groups mix
+  classes and the aggregate is monotone (a count, a sum of values that are
+  not negative, a minimum, or a maximum), the viewer's window is found by
+  walking each readable class's index in order and stopping when no group
+  not yet seen can enter the window. The walk is exact. Its work depends
+  on the data: where the classes rank the groups alike it is proportional
+  to the window and the number of classes, and where they rank them in
+  opposite orders it can reach every group. The walk therefore has a
+  budget, a stated multiple of the window per class. A walk that spends
+  it stops, and the engine keeps the combined total per group for that set
+  of readable classes as a derived relation with an index in the window's
+  order. Building it reads every group once. It is then maintained with
+  the partials, shared by every viewer who reads the same set of classes,
+  held by demand, and dropped when no viewer reads it. Reads after the
+  build are proportional to the window. VIEW-11 names such a query in the
+  plan's interface as one whose first read for a set of classes may read
+  every group, and the build is counted and reported. For an aggregate
+  that is not monotone the totals are combined over all groups, and
+  VIEW-11 names the query in the plan's interface.
+
+### A view's inputs
+
+- **VIEW-31.** The plan carries, for each view, the set of everything its
+  result depends on:
+
+  | Input | Why |
+  | --- | --- |
+  | Every relation an operator reads | The rows |
+  | Every relation a function in the view reads, directly or through a helper | VIEW-5 |
+  | Every relation reached through a reference column or a binding | [Where a value comes from](05-data-model.md#where-a-value-comes-from) |
+  | The override mark of each column read | DATA-49 |
+  | The policy position and the grant position, when access decides which rows appear | LABEL-5, LABEL-52 |
+  | The time bucket, when the view reads the date or the time | A view can change with no write |
+  | The next expiry among the rows read | A row stops being readable at its expiry (LABEL-4) |
+  | The position of each mirror of another space the view reads | [Across spaces and servers](12-across-spaces-and-servers.md) |
+
+- **VIEW-32.** The plan verifier checks that the declared set covers every
+  read in the view's operators and functions, and every other row of the
+  table that applies to the view, and rejects a plan whose set omits one.
+- **VIEW-76.** A view that reads a collection of instances declares the
+  collection and the interface in its input set. What each member plan's
+  exported view reads is added to that set when the plan joins the
+  collection (DATA-69), from the member plan's own verified declaration,
+  so a write to a member's relation reaches the view as VIEW-35 says. The
+  verifier checks the reader's part when the reader's plan is installed
+  and a member's part when the member's plan is.
+- **VIEW-77.** A collection of instances has an _interface relation_: a
+  derived relation (VIEW-19) with one row per member, which holds the
+  fields of the reader's minimum (DATA-45) and every other interface field
+  that a view of the reader selects, orders, filters, or searches on. The
+  compiler declares it without being asked, because it has one row per
+  member and so cannot be larger than the collection. A commit that changes
+  what a member supplies for one of these fields writes the member's row
+  in the same transaction, by running that member's plan for that member
+  alone (VIEW-20). Indexes, text indexes, and vector indexes are declared
+  over it as over a stored collection (STORE-6, SEARCH-14). Each row
+  carries its member's labels and the `skip` permission its member's plan
+  declares (DATA-69), so a read of the relation is strict or `skip` row by
+  row as a read of that member's own relation would be (LABEL-40).
+- **VIEW-85.** A member has its row in the interface relation for as long
+  as it is in the collection, whatever its fields hold. Each field of the
+  row holds a value or a mark that it has none. VIEW-84's rule that a
+  derived relation stores no row for an unavailable result is for a
+  relation whose rows are results, and here a row is a member. A field
+  with the mark reads as unavailable, with the reason the member gives
+  when asked (VIEW-79): a terminal reason is stored beside the mark, and a
+  transient one is not stored, so after a wake the field reads as syncing
+  until the member answers. An index over the field holds the marked rows
+  in one place, after every value.
+- **VIEW-86.** The interface relation holds only fields that are the same
+  for every viewer. A field that a member computes from the viewer, or
+  holds in user scope or session scope, is not in it. A view that selects
+  such a field reads it by the grouped read of DATA-44 for the rows of its
+  window. A view that orders, filters, or searches on one reads every
+  member for each viewer, and the compiler reports that cost at the site
+  (VIEW-11). A field that a member binds from another space is in the
+  relation, and its row is written when the change arrives from that
+  space, in the transaction that applies the arrival
+  ([Across spaces and servers](12-across-spaces-and-servers.md)), and not
+  in the transaction of the source's commit. Until the first arrival the
+  field has the mark and reads as syncing.
+- **VIEW-78.** A window, a filter, an order, a search, or an aggregate over
+  fields the interface relation holds reads that relation and nothing of
+  any member. It loads and evaluates no member plan, and its work is that
+  of the same view over a collection with one plan, whatever the number of
+  distinct plans. A field the relation does not hold is read by the
+  grouped read of DATA-44 for the rows in the window.
+- **VIEW-33.** A viewer's time zone and locale are parameters of a query
+  and not ambient state. Two viewers in different time zones read two
+  parameter bindings of one view.
+- **VIEW-34.** The position a view records is one position per member of
+  its input set. A view is current when every recorded position equals the
+  input's current position, which is one comparison per input and reads no
+  row.
+
+### Invalidation
+
+- **VIEW-35.** A write to any member of a view's input set is considered
+  for the view. It is considered by key: each maintained window and each
+  parked view registers the key ranges it reads, per index, and a changed
+  row is matched against those ranges by its old and its new key. A write
+  whose keys fall outside every range of a view does not touch the view.
+- **VIEW-36.** The work a commit does for maintained views is proportional
+  to the rows the batch changed and to the views those rows fall in. It does
+  not grow with the size of a view's result or state, or with the number of
+  views the rows do not fall in.
+- **VIEW-37.** A change of a policy or grant position reevaluates the
+  clearance of each viewer class of the views that have it as an input. A
+  memoized clearance decision is keyed on both positions (LABEL-5), so a
+  decision made before a revocation is not used after it.
+- **VIEW-38.** Expiry is driven by an index. The store's partial index on
+  `expiry` gives the next expiry in a relation by one seek. At that time the
+  rows that expired are treated as removed for every view that holds them,
+  and the next expiry is read again. No commit visits a view's rows to
+  recompute a bound.
+- **VIEW-39.** The first override on a column replans and rebuilds the
+  views over it once (DATA-49). A plan upgrade rebuilds the views whose
+  definition changed.
+
+### Demand
+
+A view is in one of three states.
+
+| State | When | What is kept | What a commit does |
+| --- | --- | --- | --- |
+| Maintained | It has a consumer | Per viewer class and window: the rows last returned, and the key ranges read | Updates it, and queues its output changes |
+| Parked | Its last consumer left within the grace period | The same, and the positions of VIEW-34 | Nothing |
+| Cold | Otherwise | Nothing | Nothing |
+
+- **VIEW-40.** A consumer is a subscription, a rule whose trigger reads the
+  view, or a maintained view that reads it. A view is maintained for as long
+  as it has a consumer, and the transition is made by the consumer's arrival
+  and departure and by nothing else.
+- **VIEW-41.** A subscription ends when its session unsubscribes or ends
+  (`unsubscribe` in [Core execution](04-core-execution.md)). A session that
+  disconnects without unsubscribing is ended by the host.
+- **VIEW-42.** A relation with no maintained view, no derived relation, and
+  no rule costs a write nothing beyond its row.
+- **VIEW-43.** Parked views are kept in a cache bounded in bytes, and the
+  least recently read is dropped first. A view that is dropped, and every
+  view of a space that parks, becomes cold. The memory a view held is
+  released when it becomes cold, and a test measures it from outside the
+  executor.
+- **VIEW-44.** View state is keyed by plan, view, parameters, viewer class,
+  and window. It is never keyed by viewer. The rows themselves are held once
+  in the memory image, however many views and parameter bindings read them
+  (STORE-41).
+
+### Output deltas
+
+- **VIEW-45.** A new subscription takes a snapshot and its position
+  together. The first rows are read at that position, and every later change
+  is applied in order from it, so no change falls between the first rows
+  and the stream.
+- **VIEW-46.** A subscriber is sent the changes to the output it holds and
+  never the whole result again. A delta says which rows entered the window
+  and where, which left, and which fields of which rows changed, with the
+  values and labels of what entered or changed. Its size is proportional to
+  the change.
+- **VIEW-47.** A subscriber that applies every delta holds exactly what a
+  fresh read at the same position returns.
+- **VIEW-48.** A delta is computed in one of two ways: by an incremental
+  form of the view's operators, or by reading the window again and comparing
+  it with the rows last returned. Both give the same delta. The second costs
+  the window's count and is used until a count of work requires the first.
+- **VIEW-49.** Deltas are queued at step 4 of the sequencer and released
+  after the commit is durable, on the tick LABEL-54 describes. A delta is
+  checked for delivery to its viewer class when it is released.
+- **VIEW-50.** A commit that changes nothing a subscriber holds sends that
+  subscriber nothing. The outcome of an event is reported by its own
+  acknowledgment, and no client learns an outcome by waiting for a delta.
+- **VIEW-51.** A subscriber that reconnects presents the positions it
+  holds. If the change index reaches back to them, it is sent the changes in
+  its key ranges. If not, it is sent the window again.
+
+### Sharing across viewers
+
+A clearance filter does not commute with every operator. Filtering after a
+left join, a sort with a limit, or a distinct can hide a row the viewer may
+read or return a short page.
+
+| Operator | Computed once and filtered per viewer |
+| --- | --- |
+| Filter, map, inner join, union | Yes |
+| Left join | No. Whether a match exists is decided over the rows the viewer may read. |
+| Sort with a window | No. The order is shared as one index led by the label class, and each viewer's window merges the classes it may read. |
+| Distinct | No. It is evaluated over the rows the viewer may read. |
+| Aggregate | No, unless every contributor is readable by the whole audience. Partials are shared per contribution class, and each viewer combines the classes it may read. |
+
+- **VIEW-52.** A _viewer class_ is the set of viewers for whom a view gives
+  the same labeled output: the same readable label classes among the view's
+  inputs, the same scope partition, and the same trust context. Sharing
+  starts with this conservative definition. A wider one is an optimization
+  under VIEW-8.
+- **VIEW-53.** A new viewer of a class that is already served reads the
+  state that exists. Its first read costs what a repeated read costs.
+- **VIEW-54.** The ceiling of a display is checked when a delta is released
+  to it (LABEL-8). It is not part of a viewer class, so the number of
+  classes does not grow with the number of connected displays.
+
+### Incremental forms
+
+An incremental form updates an operator's output from a change to its
+input. Forms are added one operator at a time, where a count of work would
+otherwise grow with a relation's size.
+
+| Operator | Incremental form | State it keeps |
+| --- | --- | --- |
+| Filter, map, `flatMap` of a row's own values, union | Apply the function to the changed rows | None |
+| Lookup, inner join | Probe the other side's index with the changed rows, at the position before and after the batch | None. The store's indexes are the only arrangement. |
+| Left join | As inner join, and recheck the no-match mark of the affected left rows | None |
+| Sort and window | Match the changed keys against the registered key ranges (VIEW-35) and refill from the index | The rows last returned |
+| Group and aggregate | Add and remove contributions in the derived relation | The derived relation |
+| Distinct | A grouped derived relation with a count per value | The derived relation |
+| Apply | A join between the collection and the sub-pattern's state relation, on the owner column | None |
+| A recursive walk | Recompute for the roots a change can reach, through the inverse index | None |
+
+- **VIEW-55.** A change that adds an incremental form covers one operator,
+  states the count of work before and after, and passes the recomputation
+  test for every composition that uses the operator. No form is added
+  because it is expected to be needed.
+- **VIEW-56.** An operator keeps no private copy of a relation. Joins and
+  walks probe the indexes the store already has.
+
+### Parking
+
+Two things are called parked, and they differ.
+
+A _parked view_ belongs to a space that is in memory. It keeps its state and
+the positions it was computed at, and writes do not touch it.
+
+- **VIEW-57.** Reading a parked view compares positions (VIEW-34). If all
+  are equal, the stored rows are returned and no row is read.
+- **VIEW-58.** If a position differs, the view reads the change index for
+  its registered key ranges from its recorded positions. That index is
+  ordered by relation, index, label class, key, and position, so the view
+  finds the changes in its own ranges by seeks, and its work is proportional
+  to those changes and not to the commits made since. Changes in the same
+  relation outside its ranges are not read.
+- **VIEW-59.** When the change index does not reach back to the view's
+  position, the view becomes cold and is read from the index.
+
+A _space parked on disk_ holds no view at all.
+
+- **VIEW-60.** A park writes nothing for a view (STORE-56). There is no
+  checkpoint of operator state, so there is none that can be too small. The
+  first read after a wake is a seek in a stored index or a derived
+  relation, and it reads pages in proportion to the rows returned.
+
+### Values that are not available
+
+A derived value is a value, or it is _unavailable_ with a reason. A
+computation never receives an unavailable value as if it were data.
+
+| Reason | Meaning | Ends |
+| --- | --- | --- |
+| Pending | A request it depends on is waiting for its response (EFFECT-8) | When the response settles |
+| Syncing | A source it reads is not loaded or cannot be reached (XSPACE-1) | When the source answers |
+| Refused | The kernel refused a read it depends on: for confidentiality, or because a value does not carry an integrity the reader requires (LABEL-92) | When the state it was decided on changes |
+| Error | A computation it depends on failed. It carries a kind, such as a type that did not match, a failed assertion, or a failed effect, and a message that holds no value, schema, or stack | When its inputs change |
+| Obsolete | Its source was retired. It may carry guidance on what replaces it | Never, for that source |
+
+- **VIEW-79.** Each expression of a view and each input of a computation
+  holds a value or one of these reasons. A reason is not a value of the
+  expression's type: it is not stored in a field, compared, or passed to a
+  function. A source's refusal and its being unavailable stay distinct
+  from zero rows through every operator (LABEL-43, XSPACE-1).
+- **VIEW-80.** A computation one of whose inputs is unavailable does not
+  run, and its result is unavailable. With several such inputs the result
+  takes the reason that ranks first: error, obsolete, and refused before
+  pending, and pending before syncing, and among equals the first in the
+  order the inputs are written. A message and a kind travel with the
+  reason.
+- **VIEW-81.** A _guard_ is the one way an expression reads a reason
+  (LANG-92). A guarded computation runs with the input unavailable and
+  sees which reason it has. The compiler records, per input path, which
+  computations guard it, and all others propagate.
+- **VIEW-82.** In a row-set read, a row one of whose required fields is
+  refused is a withheld row, and the read's row mode decides: strict
+  refuses the read, and `skip` drops the row where the owning schema
+  permits (LABEL-40). A row whose required field is pending or syncing
+  makes the read pending or syncing, since a row that may yet appear is
+  not dropped.
+- **VIEW-83.** A reason carries the label of what decided it: the label of
+  the request for pending, of the source for syncing, and of the refused
+  value for refused. A reason a viewer may not learn is delivered to that
+  viewer as refused, with no kind and no message.
+- **VIEW-84.** A handler whose event or state input is unavailable is not
+  run. Its event is refused, with the reason and the input named as
+  LABEL-50 allows. A derived relation stores no row for an unavailable
+  result, except as VIEW-85 says for an interface relation, and keeps the
+  reason beside the view, so a transient reason
+  writes nothing durable.
+
+### Queries that take parameters
+
+- **VIEW-61.** A query that takes parameters is evaluated where its rows
+  are, with the parameters and the requested fields sent to it (DATA-52). A
+  parameter that selects on a key becomes a key range of an index. The rows
+  read and the rows sent are proportional to the rows that match.
+- **VIEW-62.** Each binding of parameters is a set of key ranges over shared
+  rows and indexes. A binding holds no copy of a relation, and a thousand
+  bindings of one view cost a thousand cursors.
+
+### Rules
+
+Work that has to happen while nobody is looking is a declared _rule_: a
+trigger query, a handler, the principal it runs as, a budget, and a mode.
+
+- **VIEW-63.** A rule's trigger is a consumer of the query it reads
+  (VIEW-40). At step 4 of the sequencer, written rows are matched against
+  the rule's key ranges by the mechanism of VIEW-35. A firing comes from
+  one of three declared transitions and from nothing else. The first is
+  this matching of written rows. The second is a trigger that is gated on
+  demand gaining its first consumer while a key it would request has no
+  response row ([EFFECT-19](10-effects-and-agents.md)). The third is the
+  clock passing a time the rule declared: a schedule's due time (VIEW-71)
+  or the boundary of a freshness interval
+  ([EFFECT-27](10-effects-and-agents.md)). In the second and third cases
+  the server host submits the firing as an event of the rule's principal,
+  and the subscription or the tick itself writes nothing. No caller hands
+  the engine a change and asks it to fire, and a change to a relation the
+  trigger does not read fires nothing.
+- **VIEW-64.** The mode is one of two. A rule that fires _for each
+  occurrence_ is tested against each event's writes, and fires once per
+  event that matches. A rule that fires _for the latest state_ is tested
+  against the batch's combined change and fires once. Its handler reads the
+  current state, and the number of times it fires for several changes is not
+  part of its meaning. A matching change that commits while a firing of the
+  same rule for the same key is still waiting to run adds no second firing.
+  Because the number of firings depends on how changes were batched, the
+  handler of a latest-state rule has to give the same state however often
+  it runs: the compiler refuses one that reads a field it writes, or that
+  creates a row on each firing, and an author who needs to count uses the
+  mode that fires for each occurrence.
+- **VIEW-65.** A firing is an event. It is written, without an outcome, in
+  the transaction of the commit that caused it (STORE-19), so a crash
+  between that commit and the firing neither loses it nor repeats it. It
+  enters the sequencer when that commit is durable, and it does not wait for
+  a tick (LABEL-56). When a space opens, the firings that have no outcome
+  are queued again, in ingress order, before any new event is admitted.
+- **VIEW-66.** Within a batch, firings are ordered by the ingress identifier
+  of the event that caused them, then by rule. The order does not depend on
+  how the events were batched.
+- **VIEW-67.** The rule's principal, and whoever installed the rule, are
+  checked for access at each firing against current policy and current
+  grant positions. A rule whose principal lost access does not fire, and the
+  refusal is recorded. Whether a rule is halted is the result of this check
+  and is not a stored status that can disagree with it.
+- **VIEW-75.** A rule's handler is a handler. It reads through indexes and
+  the memory image as any handler does, and every row it writes or removes
+  passes the commit check, the write admission, and the fuel bound that an
+  event from a person passes.
+- **VIEW-68.** A firing carries the label of everything that triggered it,
+  including a trigger that a later change in the same coalescing window
+  canceled. The owner has ruled this
+  ([Rulings needed](08-labels-and-policy.md#rulings-needed)).
+- **VIEW-69.** A budget is fuel and effect requests per interval, kept per
+  rule and per label class of the trigger, so firings on confidential rows
+  cannot use up the budget of public ones. The budget is checked before the
+  handler runs. A firing over budget is held until the budget allows it, and
+  its handler does not run meanwhile. Every run is charged, including one
+  that faults or is refused. A held firing is recorded and is visible to
+  whoever installed the rule.
+- **VIEW-70.** An event carries the number of rule firings between it and
+  the gesture, response, or schedule that started the chain. The engine
+  sets that number when it creates the firing, and no caller supplies it. A
+  firing past a stated limit is refused and recorded.
+- **VIEW-71.** A rule with a schedule records the time it is next due. When
+  its space parks, that time and the spaces its trigger watches are written
+  to the directory of parked spaces (STORE-60), so the rule fires in a space
+  that has nothing in memory.
+- **VIEW-72.** A trigger query can read another space, as
+  [Across spaces and servers](12-across-spaces-and-servers.md) describes.
+
+### Counts
+
+- **VIEW-73.** Rows read, rows decoded, index seeks, rows sent, and bytes
+  sent are counted at the store's binding and at the core's entry points,
+  outside the operators. A count of rows read includes every row that was
+  decoded on the way to an answer, whether it came from a table, an index,
+  or a derived relation.
+- **VIEW-74.** Each view's counts, for the first read, the read after a
+  relevant write, the read by a new viewer, and the repeated read, are
+  asserted at 100, 1,000, and 10,000 rows of the relation and of unrelated
+  history (TGT-21).
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| The compiler accepts an aggregate that feeds a window, the aggregate publishes nothing downstream, and the view returns no rows | VIEW-9, VIEW-30 | T-VIEW-4 | B-089 |
+| A window keeps a capped set of candidates. After the candidates are lowered or removed, the view reports a wrong winner or nothing, and a viewer who cannot read the first candidates gets a wrong answer. | VIEW-14, VIEW-15, VIEW-60 | T-VIEW-2 | B-090, C-130, A-009, A-136 |
+| A per-user view reads a relation through a helper or a second branch, a write to that relation does not invalidate it, and it stays stale until a restart | VIEW-5, VIEW-31, VIEW-32, VIEW-35 | T-VIEW-3, T-VIEW-13 | B-091 |
+| The first read of a window, the read after a write, and a new viewer's first read each scan and evaluate the whole relation | VIEW-14, VIEW-18, VIEW-53 | T-VIEW-5 | B-092, C-124, C-123 |
+| No view is maintained in the running system, because the host takes and at once releases its hold on every view | VIEW-40, VIEW-41 | T-VIEW-10 | C-119 |
+| A view's output is rebuilt from operator state, per viewer, on every read that misses a cache | VIEW-36, VIEW-44, VIEW-48 | T-VIEW-6 | C-120 |
+| A subscriber is sent the full result after every event | VIEW-46 | T-VIEW-9 | C-121 |
+| Every viewer's cached result is dropped by any write to a relation the view reads | VIEW-35 | T-VIEW-5, T-VIEW-7 | C-122 |
+| Each scan holds the whole relation in memory, once per view and per parameter binding | VIEW-44, VIEW-56, VIEW-62, STORE-41 | T-VIEW-17 | C-125 |
+| After every commit the engine visits every row of a maintained view's state to recompute an expiry bound, so the cost of a commit grows with the view | VIEW-36, VIEW-38 | T-VIEW-6 | C-126 |
+| A parked view's catch-up reads every change to the relations it reads, including changes outside its keys, and the test that claims otherwise writes its unrelated changes to another relation | VIEW-58 | T-VIEW-7 | C-127 |
+| A relation read inside a function forces a full rebuild on any change, or is loaded whole before the function runs | VIEW-5 | T-VIEW-3, T-VIEW-17 | C-128, A-020 |
+| A checkpoint stores base rows, so a wake decodes and evaluates the whole view while the reported count says one row | VIEW-60, VIEW-73 | T-VIEW-16, T-STORE-12 | C-129, C-114, A-009 |
+| A contribution is stored under a key that depends on which viewers are registered, so a removal after a new viewer arrives finds nothing and is dropped | VIEW-24, VIEW-26 | T-VIEW-11 | C-131, A-154 |
+| A clearance decision cached with view state is used after the policy changed | VIEW-37 | T-VIEW-19 | C-132 |
+| The recomputation test is one scripted scenario on a store production does not use, and covers no composed query, restart, revocation, or parked catch-up | VIEW-8, VIEW-12, VIEW-22 | T-VIEW-1 | C-133, A-355 |
+| A read from another space is fetched whole on every query | VIEW-31, VIEW-61 | T-VIEW-17 | C-134 |
+| A planner counts a table by scanning and decoding it | VIEW-13 | T-VIEW-14 | C-135 |
+| A second query path for statements exists beside the one the runtime uses, reads fields by position, and is the one the tests exercise | VIEW-6 | T-VIEW-1 | C-136 |
+| A fast read is reported that is a repeated read of a per-viewer result cache | VIEW-18, VIEW-74 | T-VIEW-5 | A-011, A-243 |
+| An operator that collapses rows emits a row that depends on arrival order, and drifts from recomputation | VIEW-1 | T-VIEW-12 | A-013 |
+| A clearance filter is applied after an operator it does not commute with, and hides a readable row or returns a short page | VIEW-52, the sharing table | T-VIEW-1, T-VIEW-12 | A-042 |
+| An incremental sum over floating-point values drifts when contributions are removed | VIEW-25 | T-VIEW-11 | A-043 |
+| A join keeps its own copy of both inputs | VIEW-56 | T-VIEW-17 | A-044 |
+| A row-set check on a join reads the policy of the relation the query starts from and not of the joined one | VIEW-7 | T-LABEL-13 | A-003 |
+| A query degrades to a scan with no notice to its author | VIEW-11, VIEW-17 | T-VIEW-4 | A-062 |
+| A faster row encoding is expected to meet the read targets without any maintained state | VIEW-14, VIEW-20 | T-VIEW-5 | A-027 |
+| Per-viewer display ceilings enter the classes that operators share, and the classes multiply with the viewers | VIEW-54 | T-VIEW-8 | A-019 |
+| A change in a user partition never reaches the views that read it | VIEW-21 | T-STORE-3 | C-107 |
+| A left join cannot tell that no row matched from a matched row whose fields are empty | VIEW-3 | T-VIEW-12 | B-099 |
+| A rule fires on a change a caller pushes in, without comparing the change's relation with the rule's trigger | VIEW-63 | T-VIEW-15 | C-139 |
+| A firing over budget still runs its handler, and neither it nor a faulted run is charged | VIEW-69 | T-VIEW-15 | C-139 |
+| Changes to one key coalesce only when they arrive in one call, and the depth of a chain is whatever the caller says | VIEW-64, VIEW-70 | T-VIEW-15 | C-139 |
+| Pending firings are kept in a journal that a second engine over the same store overwrites, so firings are lost and an identifier is reused | VIEW-65, STORE-13, STORE-19 | T-VIEW-15, T-STORE-4 | C-139 |
+| A rule reported as halted fires again, and a rule's writes and removals skip the checks a handler's writes pass | VIEW-67, VIEW-75 | T-VIEW-15 | C-139 |
+| A sorted window breaks a tie by row identifier where JavaScript's stable sort keeps the input's order, so the author sees another row | VIEW-2 | T-VIEW-21 | D-007 |
+| A one-shot read is said to write nothing durable, and a `skip` read owes a durable audit record | VIEW-10 | T-VIEW-22 | D-008 |
+| A window led by confidentiality alone walks rows whose existence is withheld, a mixed-class ranking reads every group, a partial keeps one integrity that a removal cannot restore, and a lookup inside a filter forces a scan | VIEW-14, VIEW-30, the key of a grouped derived relation, VIEW-5 | T-STORE-24, T-VIEW-23 | D-022 |
+| A latest-state rule that counts gives different totals when the same writes arrive in one batch or in two | VIEW-64 | T-VIEW-23 | D-010 |
+
+## Tests
+
+Every test here runs against the file-backed store (STORE-1), in the native
+build, and, where the browser evaluates the view, in the WebAssembly build.
+
+- **T-VIEW-1. Recomputation.** For every view of every workload plan and
+  for generated queries, after every event of a generated sequence, the
+  view's rows, order, labels, and refusals equal the recomputing
+  evaluator's, for every viewer class. Sequences include inserts, updates
+  that move a row across a window's edge, removals, a change of a row's
+  label, a write to a relation read only through a reference or a helper, a
+  grant and a revocation, an expiry, a date change, a second viewer of a
+  served class arriving, a park and a wake at every point, and a restart.
+  Sizes include one more than every bound the implementation has.
+- **T-VIEW-2. No capped window.** A top-1 window over 257 rows with scores
+  0 to 256. The 256 highest are lowered below zero, the space is parked and
+  woken, and the view returns the row with score 0. A top-3 window over
+  1,000 rows returns the right three after the top 300 are removed, for a
+  viewer who may read every row and for one who may not read the first 256.
+- **T-VIEW-3. Indirect inputs.** A per-user list filters on a membership
+  relation it reads through a helper function. A membership row is added in
+  another session. The list shows the new entry without a refresh or a
+  restart.
+- **T-VIEW-4. Every accepted composition.** Each pair and each triple of
+  operators the verifier accepts, including an aggregate feeding a window
+  and a window feeding a left join, passes T-VIEW-1 or is listed as VIEW-11
+  says. No accepted composition returns an empty result where rows exist.
+- **T-VIEW-5. Three reads.** For a window of 50: the first read with
+  nothing cached, the read after a relevant write, and a new viewer's first
+  read each read a number of rows proportional to 50, at 100, 1,000, and
+  10,000 rows of the relation and of unrelated history. A repeated read is
+  reported apart from them.
+- **T-VIEW-6. Commit cost.** One-row commits against a maintained grouped
+  view and a maintained window take the same work at 1,000, 10,000, and
+  100,000 rows of view input, with rows that carry expiries.
+- **T-VIEW-7. Parked catch-up.** A parked view over rows with one key
+  value. 10,000 rows with other key values are written to the same
+  relation, and 50 rows with its key. Reading the view reads a number of
+  rows proportional to 50. With no relevant change it reads none.
+- **T-VIEW-8. A new viewer.** A second viewer of a served class subscribes.
+  No relation is scanned and no state is built. One hundred connected
+  displays with different ceilings add no viewer class.
+- **T-VIEW-9. Deltas.** A subscriber that applies every delta holds what a
+  fresh read returns, after each event of T-VIEW-1's sequences. Bytes sent
+  for a one-row change do not grow with the window's count or the
+  relation's size. A commit outside the window sends nothing.
+- **T-VIEW-10. Demand.** A view with a subscriber is maintained until the
+  subscriber leaves. A commit to a relation with no consumer does no view
+  work, by count. A session that disconnects is removed. Memory after the
+  last consumer leaves and the grace period ends returns to the level before
+  the first arrived.
+- **T-VIEW-11. Aggregates.** Seventy rows in seventy contribution classes
+  are counted, a second viewer arrives, one row is removed, and each viewer
+  reads 69. Removing the last contributor of a class removes its clause from
+  the group's label. A removal the derived relation does not hold faults
+  and rebuilds. A sum of decimals returns to its earlier value after a
+  contribution is added and removed. A derived relation equals its rebuild
+  after a crash at each fault point.
+- **T-VIEW-12. Left join and distinct.** A left join reports no match for a
+  viewer who may not read the only matching row, and a match with empty
+  fields is distinct from it. Distinct gives the same rows for every
+  permutation of the order its input changes arrive in.
+- **T-VIEW-13. The input set.** A plan whose declared input set omits a
+  relation that one of the view's functions reads is rejected by the
+  verifier. So is one that omits the next expiry where the rows read carry
+  one, or the position of a mirror the view reads.
+- **T-VIEW-14. Reordering.** Generated queries return the same result with
+  each rewrite on and off. No plan choice scans a relation to count it.
+- **T-VIEW-15. Rules.** Per-occurrence firings of a batch equal those of
+  the same events committed one at a time, in the same order. A
+  latest-state rule fires once for a batch, and once for an insert and a
+  removal of one key committed in two batches while its firing waits. A
+  write to a relation the trigger does not read fires nothing. The process
+  is killed between a triggering commit and its firing, the space is opened
+  by a new process that admits a new event first, and the rule fires
+  exactly once with an unused ingress identifier. A rule's output fed back
+  to its own trigger stops at the limit. With a budget of 6 and a handler
+  that costs 5, fifty triggers run the handler once per interval and charge
+  every run. A rule whose principal lost access does not fire, and fires
+  again only after access returns. A rule's write that the commit check
+  refuses is refused. A budget used up by confidential firings does not
+  delay a public one. A scheduled rule fires in a space parked on disk.
+- **T-VIEW-16. Counts are real.** The counts a read reports equal those of
+  instrumentation at the store's binding. A read after a wake counts every
+  row it decoded.
+- **T-VIEW-17. Parameters.** A bound query over 10,000 rows with two
+  matches reads and sends two rows. A thousand parameter bindings of one
+  view hold one copy of its relation. A two-hop walk over 2,000 loaded rows
+  makes no call into SQLite and copies no relation.
+- **T-VIEW-18. A cold read leaves nothing.** A one-time read over 1,000
+  rows writes nothing durable and registers nothing, and the heap after it
+  equals the heap before.
+- **T-VIEW-19. Revocation.** A grant is revoked while a view that depends
+  on it is maintained, parked, and cold. In each state the next read and
+  the next delta reflect the revocation.
+- **T-VIEW-20. Time.** A view that reads the date changes at the bucket's
+  edge with no write. A row with an expiry leaves every maintained window
+  and every parked view that holds it at its expiry. Two viewers in
+  different time zones do not share a binding.
+
+- **T-VIEW-21. Stable order.** A collection in the order [b, a] whose two
+  rows have equal scores is sorted by score and windowed to one row. The
+  result is b, as in plain JavaScript. After a is moved before b the result
+  is a. Both hold with each rewrite on and off, for a window taken before a
+  join, and for a cursor that resumes between the two.
+- **T-VIEW-22. Audit of a one-shot skip.** A one-shot `skip` read that drops
+  a contributor is followed at once by a kill and a restart. Its audit
+  record is present. A one-shot read that drops nothing wrote nothing.
+- **T-VIEW-24. Unavailable values.** For each of the five reasons, a
+  computation that reads the value does not run and its consumers three
+  levels down are unavailable with the same reason, in the engine and in
+  plain evaluation. A guard on the first level runs and sees the reason.
+  With two unavailable inputs the result has the reason VIEW-80 ranks
+  first. A handler with an unavailable input is not run and writes
+  nothing. A row-set read over a refused field is refused when strict and
+  drops the row under `skip`, and over a pending field is pending. A
+  pending result writes nothing to the store. A reason whose label the
+  viewer may not read arrives as refused with no message.
+- **T-VIEW-23. Mixed classes and integrity.** A window of 50 over 10,000 groups
+  whose contributors are of two classes that rank the groups alike reads a
+  number of derived rows proportional to 50 for a count, on a first read and
+  for a new viewer class. Where one class contributes `i` to group `i` and the
+  other 10,000 less `i`, and one group in the middle has the highest total, the
+  result is exact, the walk stops at its budget, the first read for that set of
+  classes builds the combined relation once and reports it, and every later
+  read by any viewer of that set is proportional to 50. A group gains one
+  contributor of lower integrity and loses it again, and its integrity equals
+  what recomputation gives. A write to a relation that a filter looks up
+  changes the outer rows it affects and scans no relation. A latest-state rule
+  whose handler reads a field it writes fails to compile.
+
+## Interfaces to other modules
+
+- [Compiler and plan](03-compiler-and-plan.md) emits the operator tree,
+  the declared indexes and derived relations, each view's input set, and
+  the interface entries of VIEW-11 and VIEW-20.
+- [Core execution](04-core-execution.md) runs the functions inside
+  operators, checks VIEW-32 in the plan verifier, and exposes `read`,
+  `subscribe`, `unsubscribe`, and `tick`.
+- [Data model](05-data-model.md) defines the identity of derived elements,
+  bindings, overrides, and queries that take parameters.
+- [Store and commit](06-store-and-commit.md) provides the indexes, the
+  memory image, the change index, the row counts, and the transaction that
+  derived relations are written in.
+- [Labels and policy](08-labels-and-policy.md) decides clearance, row-set
+  reads, the label of a projection, and the release of deltas.
+- [Client and rendering](09-client-and-rendering.md) carries subscriptions
+  and deltas and applies them to templates.
+- [Across spaces and servers](12-across-spaces-and-servers.md) evaluates
+  the part of a query that another space or server holds.
+- [Verification](14-verification.md) owns the recomputation test that
+  T-VIEW-1 instantiates.
+- [Search](15-search.md) defines the text search and nearest operators,
+  their indexes, and why a maintained text search has no incremental form.
+
+## Open questions
+
+- **When the compiler declares a derived relation.** VIEW-19 needs a rule
+  an author can predict. The candidates are a declared bound on a
+  relation's size, and a default that every window over a computed value
+  gets one.
+- **Forbidding a derived relation.** An author cannot stop the compiler
+  from declaring a grouped or per-row derived relation, to save its storage
+  at the cost of computing the view at each read. Whether one may, and how
+  that is written, is not decided.
+- **Windows ordered by an aggregate over mixed classes.** VIEW-30 is exact
+  and costs the number of groups per viewer class. Whether any workload has
+  many groups with mixed classes is not known.
+- **Viewers that share nothing.** Where every row's label derives from its
+  own data, each viewer is its own class, and a window merges as many
+  classes as the viewer may read. The corpus has not been counted for this.
+- **The grace period and the size of the parked-view cache** are set by
+  measurement.
+- **The limit on a chain of rule firings**, and the default budget of a
+  rule, have no chosen values.
+- **A held firing.** VIEW-69 holds a firing that is over budget. Whether a
+  rule may instead declare that such a firing is dropped is not decided.
+- **Offsets.** VIEW-16 walks an offset. A jump to a far position in a large
+  list, such as from a scroll bar, would need a count per class and a way to
+  seek by rank. No index here provides one, and none is planned. If a
+  product needs it, it gets a structure built for that case.
