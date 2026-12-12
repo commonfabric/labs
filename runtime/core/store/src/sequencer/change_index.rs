@@ -1,14 +1,16 @@
 //! Records the old and new visibility-led keys reached by a row write.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use commonfabric_core_ir::plan::{LineageId, RelationId};
 
 use rusqlite::params;
 
 use crate::{
     LabelClassId,
     binding::{
-        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_key,
-        external_hash, load_column, retain_blob,
+        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_hash,
+        column_key, external_hash, load_column, retain_blob, retire_blob,
     },
     log::{encode_index, sql_position},
     schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
@@ -62,6 +64,13 @@ fn read_range(
     open: bool,
 ) -> Result<Vec<IndexedChange>> {
     let db = snapshot.db();
+    let floor = change_floor(snapshot, window.partition)?;
+    if window.after < floor {
+        return Err(Error::BelowChangeFloor {
+            partition: window.partition,
+            floor,
+        });
+    }
     let schema = load_schema(db, relation)?;
     let access = schema
         .indexes
@@ -305,9 +314,11 @@ pub(super) fn write(
                     .copied()
                     .ok_or(Error::Format("No position for change-index partition"))?
             };
+            // Retention can outlive this index's definition and sort directions.
+            let hashes: Vec<u8> = blobs.keys().flatten().copied().collect();
             count += db.execute(
-                "INSERT INTO change_index (relation, idx, part, vis, key, position, id, op)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO change_index (relation, idx, part, vis, key, position, id, op, hashes)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     relation.relation.0,
                     entry.index,
@@ -317,6 +328,7 @@ pub(super) fn write(
                     sql_position(position)?,
                     id,
                     op,
+                    hashes,
                 ],
             )?;
             for (hash, bytes) in blobs {
@@ -336,4 +348,157 @@ pub(super) fn write(
         }
         Ok(count)
     })
+}
+
+/// Returns the oldest cursor from which a partition can still catch up.
+pub fn change_floor(snapshot: &Snapshot<'_>, partition: u32) -> Result<u64> {
+    Ok(snapshot
+        .db()
+        .query(
+            "SELECT position FROM change_floors WHERE part = ?",
+            [partition],
+            |row| row.get(0),
+        )?
+        .pop()
+        .unwrap_or(0))
+}
+
+/// The last discarded batch supplies the exclusive catch-up cursor. A
+/// partition can stay at the same position through many later batches.
+pub(crate) fn advance_floors(db: &Database, mut header: crate::log::Header) -> Result<()> {
+    header.partition_positions.insert(0, header.space_position);
+    for (part, position) in header.partition_positions {
+        if position != 0 {
+            db.execute(
+                "INSERT INTO change_floors VALUES (?, ?)
+                 ON CONFLICT(part) DO UPDATE SET position = excluded.position
+                 WHERE position < excluded.position",
+                params![part, sql_position(position)?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Walks a bounded page of the primary key. A secondary position index on
+/// this WITHOUT ROWID table would duplicate every long key on each write.
+/// If floors advance mid-scan, another pass covers the prefix already read.
+pub(crate) fn trim_changes(db: &Database, floor: u64) -> Result<bool> {
+    const LIMIT: usize = 32;
+    let prior = db
+        .query("SELECT floor FROM change_cursor", [], |row| {
+            row.get::<_, u64>(0)
+        })?
+        .pop();
+    let start = prior.unwrap_or(floor);
+    let seek = if prior.is_some() {
+        "WHERE (relation, idx, part, vis, key, position, id) >
+               (SELECT relation, idx, part, vis, key, position, id FROM change_cursor)"
+    } else {
+        ""
+    };
+    let entries = db.query(
+        &format!(
+            "SELECT relation, idx, part, vis, key, position, id, hashes,
+                   (SELECT position FROM change_floors WHERE part = change_index.part)
+                  FROM change_index {seek}
+                  ORDER BY relation, idx, part, vis, key, position, id LIMIT ?"
+        ),
+        [LIMIT],
+        |row| {
+            Ok((
+                row.get::<_, u32>(0)?,
+                row.get::<_, u64>(1)?,
+                row.get::<_, u32>(2)?,
+                row.get::<_, u32>(3)?,
+                row.get::<_, Vec<u8>>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, RowId>(6)?,
+                row.get::<_, Option<Vec<u8>>>(7)?,
+                row.get::<_, Option<i64>>(8)?,
+            ))
+        },
+    )?;
+    db.execute("DELETE FROM change_cursor", [])?;
+    if entries.len() == LIMIT {
+        let (relation, idx, part, vis, key, position, id, ..) = entries.last().unwrap();
+        db.execute(
+            "INSERT INTO change_cursor VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![relation, idx, part, vis, key, position, id, start],
+        )?;
+    } else if start == floor {
+        db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('changes_trimmed', ?)",
+            [floor.to_le_bytes()],
+        )?;
+    }
+    let more = entries.len() == LIMIT || start != floor;
+    for (relation, idx, part, vis, key, position, id, hashes, through) in entries {
+        if through.is_none_or(|through| position > through) {
+            continue;
+        }
+        let hashes = match hashes {
+            Some(hashes) => hashes,
+            None => legacy_hashes(db, relation, idx, &key)?,
+        };
+        let (hashes, tail) = hashes.as_chunks::<32>();
+        if !tail.is_empty() {
+            return Err(Error::Format("Invalid change index blob hashes"));
+        }
+        for hash in hashes {
+            if db.execute(
+                "DELETE FROM change_index_blobs WHERE hash = ? AND refs = 1",
+                [hash],
+            )? == 1
+            {
+                retire_blob(db, hash)?;
+            } else if db.execute(
+                "UPDATE change_index_blobs SET refs = refs - 1 WHERE hash = ?",
+                [hash],
+            )? != 1
+            {
+                return Err(Error::Format("Missing change index blob reference"));
+            }
+        }
+        db.execute(
+            "DELETE FROM change_index WHERE relation = ? AND idx = ? AND part = ?
+             AND vis = ? AND key = ? AND position = ? AND id = ?",
+            params![relation, idx, part, vis, key, position, id],
+        )?;
+    }
+    Ok(more)
+}
+
+fn legacy_hashes(db: &Database, relation: u32, idx: u64, key: &[u8]) -> Result<Vec<u8>> {
+    let Some((lineage, mut remaining)) = key.split_first_chunk::<32>() else {
+        return Err(Error::Format("Missing change key lineage"));
+    };
+    if remaining.len() < 2 * BLOB_THRESHOLD {
+        return Ok(Vec::new());
+    }
+    let schema = load_schema(
+        db,
+        RelationKey {
+            lineage: LineageId(*lineage),
+            relation: RelationId(relation),
+        },
+    )?;
+    let access = schema
+        .indexes
+        .iter()
+        .find(|(name, _)| encode_index(index_id(name)) == idx)
+        .ok_or(Error::Format("Missing legacy change index definition"))?
+        .1;
+    let mut hashes = BTreeSet::new();
+    for &(_, descending) in &access.keys {
+        if let Some(bytes) = key::take_ordered(&mut remaining, descending)?
+            && bytes.len() > BLOB_THRESHOLD
+        {
+            hashes.insert(column_hash(&bytes)?);
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(Error::Format("Change key has extra components"));
+    }
+    Ok(hashes.into_iter().flatten().collect())
 }

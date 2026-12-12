@@ -716,6 +716,30 @@ pub(super) fn upsert(
         Some(hash)
     };
     let payload = layout.encode(&packed, &mut externalize)?;
+    let change_blobs = schema
+        .fields
+        .values()
+        .any(|field| field.column && field.kind.external_column())
+        || catalog
+            .layouts
+            .values()
+            .any(|(owner, layout)| owner == relation && !layout.fields().is_empty());
+    let prior = if change_blobs {
+        previous_row(db, table, &row.id, schema)?
+    } else {
+        None
+    };
+    // SQLite rewrites both directions of every index whose columns
+    // appear in SET. Skip unchanged keys when updating a packed field.
+    let mut unchanged = BTreeSet::new();
+    if let Some(prior) = &prior {
+        if prior.row.owner == row.owner {
+            unchanged.insert("owner".to_owned());
+        }
+        if prior.row.occurrence == row.occurrence {
+            unchanged.insert("occurrence".to_owned());
+        }
+    }
     let mut values = vec![
         blob(&row.id),
         integer(row.partition),
@@ -737,12 +761,20 @@ pub(super) fn upsert(
                 .get(&id)
                 .map(|value| field.kind.store(value))
                 .transpose()?;
-            values.push(value.map_or(Sql::Null, |bytes| {
-                if !field.kind.external_column() {
-                    return Sql::Blob(bytes);
+            let stored = value.map(|bytes| {
+                if field.kind.external_column() {
+                    column_key(&bytes, externalize(&bytes))
+                } else {
+                    bytes
                 }
-                Sql::Blob(column_key(&bytes, externalize(&bytes)))
-            }));
+            });
+            if prior
+                .as_ref()
+                .is_some_and(|prior| prior.columns.get(&id) == stored.as_ref())
+            {
+                unchanged.insert(format!("f_{id}"));
+            }
+            values.push(stored.map_or(Sql::Null, Sql::Blob));
         }
         values.push(
             row.field_labels
@@ -767,21 +799,19 @@ pub(super) fn upsert(
             .visibility
             .get(&index_id(name))
             .ok_or(Error::Format("A row is missing an index visibility class"))?;
+        if prior
+            .as_ref()
+            .is_some_and(|prior| prior.row.visibility[&index_id(name)] == *label)
+        {
+            unchanged.insert(format!("v_{name}"));
+        }
         values.push(integer(*label));
     }
-    let change_blobs = !blobs.is_empty()
-        || schema
-            .fields
-            .values()
-            .any(|field| field.column && field.kind.external_column())
-        || catalog
-            .layouts
-            .values()
-            .any(|(owner, layout)| owner == relation && !layout.fields().is_empty());
-    let mut old = BTreeSet::new();
-    if change_blobs && let Some(prior) = previous_row(db, table, &row.id, schema)? {
-        old = prior.blob_hashes(catalog, relation, schema)?;
-    }
+    let mut old = prior
+        .as_ref()
+        .map(|prior| prior.blob_hashes(catalog, relation, schema))
+        .transpose()?
+        .unwrap_or_default();
     for (hash, bytes) in blobs {
         if !old.remove(&hash) {
             retain_blob(db, &hash, &bytes)?;
@@ -792,6 +822,7 @@ pub(super) fn upsert(
     let placeholders = vec!["?"; columns.len()].join(", ");
     let updates = columns[1..]
         .iter()
+        .filter(|name| !unchanged.contains(*name))
         .map(|name| format!("{name} = excluded.{name}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -833,6 +864,13 @@ fn external_prefix(value: &[u8]) -> Option<&[u8]> {
         && value[0] == PRESENT
         && value[EXTERNAL_PREFIX_LEN - 1] == EXTERNAL)
         .then(|| &value[1..1 + BLOB_THRESHOLD])
+}
+
+pub(crate) fn column_hash(bytes: &[u8]) -> Result<[u8; 32]> {
+    match column_slot(&column_key(bytes, None))? {
+        Slot::External(hash) => Ok(*hash),
+        _ => Err(Error::Format("Expected an external column")),
+    }
 }
 
 fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
@@ -915,8 +953,18 @@ pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Resul
 
 /// Releases one durable blob reference and removes the blob when it is unheld.
 pub(crate) fn release_blob(db: &Database, hash: &[u8; 32]) -> Result<()> {
-    if db.execute("DELETE FROM blobs WHERE hash = ? AND refs = 1", [hash])? == 0
-        && db.execute("UPDATE blobs SET refs = refs - 1 WHERE hash = ?", [hash])? == 0
+    release_references(db, hash, 1)
+}
+
+pub(super) fn release_references(db: &Database, hash: &[u8; 32], refs: u64) -> Result<()> {
+    if db.execute(
+        "DELETE FROM blobs WHERE hash = ? AND refs = ?",
+        params![hash, refs],
+    )? == 0
+        && db.execute(
+            "UPDATE blobs SET refs = refs - ?1 WHERE hash = ?2 AND refs > ?1",
+            params![refs, hash],
+        )? == 0
     {
         return Err(Error::Format("A row references an unknown large value"));
     }

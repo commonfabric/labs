@@ -30,7 +30,10 @@ use self::{
     overlay::{BatchRows, next_version},
 };
 
-pub use change_index::{ChangeWindow, IndexedChange, read_change_range, read_changes};
+pub use change_index::{
+    ChangeWindow, IndexedChange, change_floor, read_change_range, read_changes,
+};
+pub(crate) use change_index::{advance_floors, trim_changes};
 pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 
 /// The runtime's fixed-width row identifier.
@@ -558,6 +561,10 @@ impl<'a> Sequencer<'a> {
                 .map_err(image_error)?;
         }
         self.state.sequenced = prepared.positions.clone();
+        let through = self
+            .store
+            .retry_limits
+            .latest(prepared.events.iter().map(|(event, _)| event.ingress));
         let outcome = self.store.write(|writer| {
             verify_head(writer.db(), self.state.epoch, &self.state.durable)?;
             if let BatchMode::Replay(_, plans) = mode {
@@ -568,6 +575,9 @@ impl<'a> Sequencer<'a> {
                     Ok(())
                 })?;
             }
+            if let Some(through) = through {
+                crate::events::record_limit(writer, prepared.positions.batch, through)?;
+            }
             prepared.commit(writer, self.state.epoch, plane)
         });
         match outcome {
@@ -576,6 +586,11 @@ impl<'a> Sequencer<'a> {
                 crate::park::fault::crash("after batch sync");
                 if let Some(image) = image {
                     image.publish_durable();
+                }
+                if through.is_some() {
+                    self.store
+                        .retry_limits
+                        .release(report.outcomes.iter().map(|(id, _)| *id));
                 }
                 self.state.durable = self.state.sequenced.clone();
                 self.state.coarse_time_ms = options.coarse_time_ms;

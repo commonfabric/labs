@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS events (ingress INTEGER PRIMARY KEY, principal BLOB N
 CREATE UNIQUE INDEX IF NOT EXISTS events_retry ON events (principal, target, retry_key)
     WHERE retry_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_dependency ON events (principal, retry_key) WHERE retry_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS completed_batch ON events (batch) WHERE outcome IS NOT NULL;
+CREATE TABLE IF NOT EXISTS retry_limits (batch INTEGER PRIMARY KEY, through_ms INTEGER,
+    retired_ms INTEGER);
 CREATE TABLE IF NOT EXISTS batch_log (batch INTEGER PRIMARY KEY, record BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS aggregate_defs (
     lineage BLOB NOT NULL, target INTEGER NOT NULL, source INTEGER NOT NULL,
@@ -33,9 +36,14 @@ CREATE TABLE IF NOT EXISTS derived_backfill (
     PRIMARY KEY (lineage, relation, plan, generation)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS change_index (relation INTEGER NOT NULL, idx INTEGER NOT NULL,
     part INTEGER NOT NULL, vis INTEGER NOT NULL, key BLOB NOT NULL, position INTEGER NOT NULL,
-    id BLOB NOT NULL, op INTEGER NOT NULL,
+    id BLOB NOT NULL, op INTEGER NOT NULL, hashes BLOB,
     PRIMARY KEY (relation, idx, part, vis, key, position, id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS change_floors (part INTEGER PRIMARY KEY, position INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS change_cursor (relation INTEGER, idx INTEGER, part INTEGER,
+    vis INTEGER, key BLOB, position INTEGER, id BLOB, floor INTEGER);
 CREATE TABLE IF NOT EXISTS change_index_blobs (hash BLOB PRIMARY KEY,
+    refs INTEGER NOT NULL CHECK(refs > 0)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS retiring_blobs (hash BLOB PRIMARY KEY,
     refs INTEGER NOT NULL CHECK(refs > 0)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL CHECK(refs > 0),
     bytes BLOB NOT NULL) WITHOUT ROWID;
