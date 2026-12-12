@@ -35,6 +35,8 @@ mod native {
         dev_origins: Vec<String>,
         #[serde(default)]
         compile: CompileConfig,
+        #[serde(default)]
+        pattern_owners: std::collections::BTreeMap<String, String>,
         #[serde(flatten)]
         mode: Mode,
     }
@@ -131,7 +133,8 @@ mod native {
         }
         let auth = Auth::new(server, principals, dev, Duration::from_secs(30), 1_024)
             .map_err(std::io::Error::other)?
-            .with_dev_origins(config.dev_origins)?;
+            .with_dev_origins(config.dev_origins)?
+            .with_pattern_owners(config.pattern_owners)?;
         let static_dir = config.static_dir.canonicalize()?;
         let listener = TcpListener::bind(config.listen).await?;
         let config = match config.mode {

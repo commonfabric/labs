@@ -15,6 +15,7 @@ mod socket;
 
 use std::{fs, path::Path, sync::Arc};
 
+use commonfabric_core_abi::source::{self as crab, SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_compiler::{
     Analysis, CompileRequest, Diagnostic, LockMode, PlanLock, SourceBundle,
     emit::{Artifact, emit},
@@ -167,14 +168,7 @@ async fn source_visibility() {
         "spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0
     }))
     .unwrap();
-    let auth = Auth::new(
-        key(99).verifying_key(),
-        [key(1).verifying_key(), key(2).verifying_key()],
-        0,
-        LIMIT,
-        64,
-    )
-    .unwrap();
+    let auth = auth();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();
@@ -344,10 +338,12 @@ impl PlanEmitter for FixtureEmitter {
             .clone()
             .unwrap_or_else(|| PlanLock::new(lineage.into()).unwrap());
         let mut plan = fixture::fixture();
-        if self.0 == 2 {
+        if self.0 >= 2 {
             plan.constants[0] = Constant::Value {
                 ty: fixture::INT,
-                value: Literal::Int { value: 2 },
+                value: Literal::Int {
+                    value: self.0.into(),
+                },
             };
         }
         let mut artifact = emit(&plan).unwrap();
@@ -770,4 +766,419 @@ export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}))
     let bundle = SourceBundle::decode(&stored.bytes, saved.source.bundle_hash).unwrap();
     assert_eq!(bundle.modules, request.modules);
     assert_eq!(bundle.lock, Some(saved.lock));
+}
+
+async fn exchange(socket: &mut Socket, request: SourceMessage) -> SourceMessage {
+    socket
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
+        panic!("Expected a CRAB source reply");
+    };
+    SourceMessage::decode(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_sequence() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let public = root.join("public");
+        fs::create_dir(&public).unwrap();
+        let mut plan = fixture::fixture();
+        fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+            Prediction::ConfirmedOnly;
+        let hash = executable_hash(&plan).unwrap();
+        fs::write(
+            root.join(format!("{}.plan", hex(&hash.0))),
+            encode_executable(&plan).unwrap(),
+        )
+        .unwrap();
+        let mut large = bundle();
+        for i in 0..16 {
+            let path = if i == 0 {
+                "main.ts".into()
+            } else {
+                format!("part{i}.ts")
+            };
+            large
+                .modules
+                .insert(path, format!("//{}", "x".repeat(65534)));
+        }
+        large.modules.remove("other.ts");
+        assert_eq!(
+            large.modules.values().map(String::len).sum::<usize>(),
+            1 << 20
+        );
+        let source = record(&large);
+        let mut spaces = vec![];
+        for n in [1, 2] {
+            let path = root.join(format!("{n}.sqlite"));
+            let mut store = Store::open(&path).unwrap();
+            store
+                .install_plan_with_source(&plan, (n == 1).then_some(&source))
+                .unwrap();
+            store.park().unwrap();
+            spaces
+                .push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}));
+        }
+        let config = serde_json::from_value(json!({
+            "spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0
+        }))
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
+            let _ = done.await;
+        }));
+        let fetch = |space| SourceMessage::FetchSource {
+            request_id: 47,
+            space: vec![space; 32],
+            plan_hash: hash.0,
+        };
+        let reply = |seq, result| SourceMessage::SourceReply {
+            seq,
+            request_id: 47,
+            plan_hash: hash.0,
+            result,
+        };
+        let (mut viewer, first) = connect(addr, 1, hash, 1, true).await;
+        let (mut plain, baseline) = connect(addr, 2, hash, 1, true).await;
+        assert_eq!(first.seq, 1);
+        // The first dictionary begins with the fresh session ID. Each
+        // subscription also names its own space. Compare every other byte.
+        let normalize = |mut first: FirstMessage, space: u8| {
+            let ids = &mut first.dictionaries.identifiers;
+            assert_eq!(ids[..4], 32u32.to_le_bytes());
+            ids[4..36].fill(0);
+            let offset = ids.windows(32).position(|w| w == [space; 32]).unwrap();
+            ids[offset..offset + 32].fill(0);
+            ServerMessage::First(first).encode().unwrap()
+        };
+        let first = normalize(first, 1);
+        let baseline = normalize(baseline, 2);
+        assert_eq!(first, baseline);
+        let frame = window(&mut viewer).await.encode().unwrap();
+        assert_eq!(frame, window(&mut plain).await.encode().unwrap());
+        for bytes in [&first, &frame] {
+            assert!(
+                !bytes
+                    .windows(32)
+                    .any(|w| w == source.bundle_hash || w == [b'x'; 32])
+            );
+        }
+        assert_eq!(
+            exchange(&mut viewer, fetch(1)).await,
+            reply(
+                3,
+                SourceResult::Found {
+                    bundle_hash: source.bundle_hash,
+                    bundle: crab::SourceBundle {
+                        entry: source.entry.clone(),
+                        modules: large.modules,
+                        lock: Some(large.lock.unwrap().to_json().unwrap().into_bytes()),
+                    },
+                    compiler_version: source.compiler_version,
+                    declaration: Some(crab::Declaration {
+                        module: source.entry,
+                        export: "default".into()
+                    }),
+                    debug: None,
+                }
+            )
+        );
+        assert!(matches!(window(&mut viewer).await, ServerMessage::Frame(frame) if frame.seq == 4));
+        assert_eq!(
+            exchange(&mut viewer, fetch(2)).await,
+            reply(5, SourceResult::Refused)
+        );
+        let mut other = authenticate(addr, 1, 2).await;
+        assert_eq!(
+            exchange(&mut other, fetch(1)).await,
+            reply(1, SourceResult::Refused)
+        );
+        assert_eq!(
+            exchange(&mut plain, fetch(2)).await,
+            reply(3, SourceResult::NoSource)
+        );
+        send(
+            &mut viewer,
+            ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 }),
+        )
+        .await;
+        assert_eq!(
+            exchange(&mut viewer, fetch(1)).await,
+            reply(6, SourceResult::Refused)
+        );
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+fn auth() -> Auth {
+    Auth::new(
+        key(99).verifying_key(),
+        [key(1).verifying_key(), key(2).verifying_key()],
+        0,
+        LIMIT,
+        64,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn t_life_14_websocket_save_checks_owner_and_expected_hash_before_install() {
+    let executable = Some(compiler::binary());
+    timeout(LIMIT, websocket_save(executable)).await.unwrap();
+}
+
+async fn websocket_save(executable: Option<std::path::PathBuf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let public = root.join("public");
+    fs::create_dir(&public).unwrap();
+    let mut plan = fixture::fixture();
+    fixture::scan_template(&mut plan, fixture::REL, fixture::ROW).prediction =
+        Prediction::ConfirmedOnly;
+    let hash = executable_hash(&plan).unwrap();
+    fs::write(
+        root.join(format!("{}.plan", hex(&hash.0))),
+        encode_executable(&plan).unwrap(),
+    )
+    .unwrap();
+    let path = root.join("space.sqlite");
+    let config = serde_json::from_value(json!({
+        "spaces":[{"space_id":hex(&[1;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}],
+        "plans_dir":root,"workers":1,"readers":1,"idle_ms":0
+    }))
+    .unwrap();
+    let auth = auth()
+        .with_pattern_owners(
+            [(
+                hex(&[1; 32]),
+                commonfabric_core_server::auth::did(&key(1).verifying_key()),
+            )]
+            .into(),
+        )
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel();
+    let compile = CompileConfig {
+        executable,
+        per_minute: 4,
+        ..Default::default()
+    };
+    let task = tokio::spawn(commonfabric_core_server::http::serve_multi_with_compiler(
+        listener,
+        public,
+        auth,
+        config,
+        compile,
+        async {
+            let _ = done.await;
+        },
+    ));
+    let text = r#"import {pattern, UI} from "@commonfabric/pattern-language";
+export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}));"#;
+    let save = |request_id, source: &str, expected_plan_hash| SourceMessage::SavePattern {
+        request_id,
+        space: vec![1; 32],
+        expected_plan_hash,
+        lock_mode: crab::LockMode::Init,
+        bundle: crab::SourceBundle {
+            entry: "main.tsx".into(),
+            lock: None,
+            modules: [("main.tsx".into(), source.into())].into(),
+        },
+    };
+    let mut other = authenticate(addr, 1, 2).await;
+    assert_eq!(
+        exchange(&mut other, save(21, text, None)).await,
+        SourceMessage::SavePatternResult {
+            seq: 1,
+            request_id: 21,
+            result: SaveResult::Refused,
+        }
+    );
+    let (mut owner, _) = connect(addr, 1, hash, 1, true).await;
+    assert!(
+        matches!(exchange(&mut owner, save(22, "// line one\nconst =", None)).await,
+            SourceMessage::SavePatternResult { seq: 2, request_id: 22, result: SaveResult::Rejected { diagnostics } } if diagnostics[0].line == 2 && diagnostics[0].file == "main.tsx")
+    );
+    let mismatch = exchange(
+        &mut owner,
+        save(23, &text.replace("title", "different"), Some([0; 32])),
+    )
+    .await;
+    let SourceMessage::SavePatternResult {
+        seq: 3,
+        request_id: 23,
+        result: SaveResult::Mismatch {
+            plan_hash: declined,
+            ..
+        },
+    } = mismatch
+    else {
+        panic!("{mismatch:?}")
+    };
+    let request = save(24, text, None);
+    owner
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    assert!(matches!(window(&mut owner).await, ServerMessage::Frame(frame) if frame.seq == 4));
+    let bytes = owner.next().await.unwrap().unwrap().into_data();
+    let accepted = SourceMessage::decode(&bytes).unwrap();
+    let SourceMessage::SavePatternResult {
+        seq: 5,
+        request_id: 24,
+        result: SaveResult::Accepted {
+            plan_hash, lock, ..
+        },
+    } = accepted
+    else {
+        panic!("{accepted:?}")
+    };
+    let mut checked = save(25, text, Some(plan_hash));
+    if let SourceMessage::SavePattern {
+        bundle, lock_mode, ..
+    } = &mut checked
+    {
+        bundle.lock = Some(lock.clone());
+        *lock_mode = crab::LockMode::Check;
+    }
+    assert!(
+        matches!(exchange(&mut owner, checked).await, SourceMessage::SavePatternResult {
+        seq: 6, request_id: 25, result: SaveResult::Accepted { plan_hash: saved, .. }
+    } if saved == plan_hash)
+    );
+    assert!(
+        matches!(exchange(&mut owner, save(26, text, None)).await, SourceMessage::SavePatternResult {
+        seq: 7, request_id: 26, result: SaveResult::Busy { retry_after_ms }
+    } if retry_after_ms > 0)
+    );
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Store::open(path).unwrap();
+    assert!(store.source_bundle(PlanHash(declined)).unwrap().is_none());
+    let saved = store.source_bundle(PlanHash(plan_hash)).unwrap().unwrap();
+    let decoded = SourceBundle::decode(&saved.bytes, saved.bundle_hash).unwrap();
+    assert_eq!(decoded.modules["main.tsx"], text);
+    assert_eq!(decoded.lock.unwrap().to_json().unwrap().as_bytes(), lock);
+}
+
+#[tokio::test]
+async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart() {
+    use commonfabric_core_kernel::trusted::{Endorsement, Evidence, SessionCrypto, Values};
+    use commonfabric_core_server::source::succession::{History, record};
+    use commonfabric_core_verify::succession::SuccessionError;
+    use ed25519_dalek::{Signature, Signer, VerifyingKey};
+
+    struct Crypto;
+    impl SessionCrypto for Crypto {
+        fn verify_ed25519(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8; 64]) -> bool {
+            VerifyingKey::from_bytes(key).is_ok_and(|key| {
+                key.verify_strict(bytes, &Signature::from_bytes(signature))
+                    .is_ok()
+            })
+        }
+
+        fn decode(&self, _: &str) -> Option<Evidence> {
+            unreachable!()
+        }
+
+        fn disclosure_digest(&self, _: &Values) -> String {
+            unreachable!()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let pool = pool(CompileMode::InProcess);
+    let owner = principal(1);
+    let space = start(dir.path());
+    let compiler = |version| {
+        PatternService::new(&space, owner, &pool, Arc::new(FixtureEmitter(version))).unwrap()
+    };
+    let first = compiler(1)
+        .save(owner, &request().encode().unwrap())
+        .await
+        .unwrap()
+        .source;
+    let second = compiler(2)
+        .recompile_plan(owner, first.plan_hash)
+        .await
+        .unwrap()
+        .source;
+    let mut changed = request();
+    changed
+        .modules
+        .insert("other.ts".into(), "// revised".into());
+    let third = compiler(3)
+        .save(owner, &changed.encode().unwrap())
+        .await
+        .unwrap()
+        .source;
+    space.shutdown().await.unwrap();
+
+    let lineage = first.lineage;
+    let links = [(first, second, 1), (second, third, 2)].map(|(from, to, seed)| {
+        from.succession_to(&to, principal(seed).0)
+            .unwrap()
+            .sign(|bytes| key(seed).sign(bytes).to_bytes())
+            .unwrap()
+    });
+    assert_eq!(links[0].claim.bundle_hash, Some(first.bundle_hash));
+    assert_eq!(links[1].claim.bundle_hash, None);
+    let mut store = Store::open(&path).unwrap();
+    let mut forged = links[0].clone();
+    forged.signature[0] ^= 1;
+    assert!(record(&mut store, &Crypto, &forged).is_err());
+    record(&mut store, &Crypto, &links[1]).unwrap();
+    let from = first.plan_hash;
+    let to = third.plan_hash;
+    assert_eq!(
+        History::load(&store, lineage)
+            .unwrap()
+            .verify(&Crypto, from, to),
+        Err(SuccessionError::MissingLink)
+    );
+    record(&mut store, &Crypto, &links[0]).unwrap();
+    store.park().unwrap();
+    start(dir.path()).shutdown().await.unwrap();
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.successions(lineage).unwrap(), links);
+    let history = History::load(&store, lineage).unwrap();
+    let signers = history.verify(&Crypto, from, to).unwrap();
+    assert_eq!(
+        history.verify(&Crypto, second.plan_hash, to).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        signers.iter().map(|s| s.key()).collect::<Vec<_>>(),
+        [owner.0, principal(2).0]
+    );
+    let delegates = [principal(2).0];
+    let mut endorsements = [Endorsement {
+        plan_hash: from.0,
+        issuer: owner.0,
+        succession_signers: &delegates,
+        revoked: false,
+    }];
+    let mut trust = history.trust(&endorsements);
+    assert!(!trust.successor_trust);
+    assert!(trust.endorses(&Crypto, from.0));
+    assert!(!trust.endorses(&Crypto, to.0));
+    trust.successor_trust = true;
+    assert!(trust.endorses(&Crypto, to.0));
+    endorsements[0].revoked = true;
+    let mut revoked = history.trust(&endorsements);
+    revoked.successor_trust = true;
+    assert!(!revoked.endorses(&Crypto, to.0));
 }

@@ -1,6 +1,11 @@
 //! Keeps source reads on demand and admits a completed compile as one
 //! operation on the space's exclusive writer.
 
+mod lower;
+pub mod succession;
+pub(crate) mod wire;
+
+pub(crate) use lower::Lowerer;
 use std::sync::Arc;
 
 use commonfabric_core_compiler::{
@@ -55,6 +60,7 @@ pub enum SaveError {
     Compile(CompileError),
     Diagnostics(Vec<Diagnostic>),
     InvalidOutput,
+    Mismatch(PlanHash),
     InvalidSource,
     LockConflict,
     SourceChanged,
@@ -75,6 +81,8 @@ pub struct PatternService<'a> {
     space: PatternSpace,
     queue: Arc<Queue>,
     pool: &'a CompilePool,
+    notify: Option<&'a (dyn Fn() + Sync)>,
+    expected: Option<PlanHash>,
     emitter: Arc<dyn PlanEmitter>,
 }
 
@@ -87,12 +95,29 @@ impl<'a> PatternService<'a> {
         emitter: Arc<dyn PlanEmitter>,
     ) -> crate::HostResult<Self> {
         let id = worker.queue.id.as_slice().try_into()?;
-        Ok(Self {
-            space: PatternSpace { id, owner },
-            queue: worker.queue.clone(),
+        Ok(Self::from_queue(
+            worker.queue.clone(),
+            PatternSpace { id, owner },
             pool,
             emitter,
-        })
+        ))
+    }
+
+    pub(crate) fn from_queue(
+        queue: Arc<Queue>,
+        space: PatternSpace,
+        pool: &'a CompilePool,
+        emitter: Arc<dyn PlanEmitter>,
+    ) -> Self {
+        debug_assert_eq!(queue.id, space.id);
+        Self {
+            space,
+            queue,
+            notify: None,
+            expected: None,
+            pool,
+            emitter,
+        }
     }
 
     /// Compiles a canonical request and queues only a verified result.
@@ -150,6 +175,12 @@ impl<'a> PatternService<'a> {
             .await
             .map_err(|_| SaveError::Busy)?
             .map_err(SaveError::Compile)??;
+        if self
+            .expected
+            .is_some_and(|hash| hash != offer.saved.source.plan_hash)
+        {
+            return Err(SaveError::Mismatch(offer.saved.source.plan_hash));
+        }
         let size = offer.size;
         let (reply, saved) = oneshot::channel();
         self.queue.pattern(
@@ -161,6 +192,9 @@ impl<'a> PatternService<'a> {
             },
             size,
         )?;
+        if let Some(notify) = self.notify {
+            notify();
+        }
         saved.await.map_err(|_| SaveError::Busy)?
     }
 }
