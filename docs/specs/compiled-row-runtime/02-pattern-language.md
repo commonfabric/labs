@@ -52,7 +52,10 @@ one of the four rules below requires it.
   not only interpreted.
 
 A pattern's source is a module that the ordinary TypeScript compiler
-type-checks against the authoring types in `base/pattern-language/`.
+type-checks against the authoring types in `base/pattern-language/`. That
+is what an author's editor runs. The compiler has a type checker of its
+own, which [Types and inference](#types-and-inference) defines and which
+accepts a subset of what TypeScript accepts.
 
 - **LANG-5.** A pattern's source runs as plain JavaScript under the
   plain-evaluation harness, which supplies arrays for collections and a
@@ -276,10 +279,10 @@ is represented and enforced is in
   declaration given through a value the compiler cannot resolve, and a
   declaration the compiler cannot carry into the plan exactly, are compile
   errors. No policy type is treated as transparent.
-- **LANG-28.** A policy type has its meaning by its definition, resolved by
-  symbol. A local alias of a policy type means what the type it names means,
-  and a pattern-local type with the same spelling as a policy type means
-  nothing special.
+- **LANG-28.** A policy type has its meaning by its definition, resolved to
+  its declaration. A local alias of a policy type means what the type it
+  names means, and a pattern-local type with the same spelling as a policy
+  type means nothing special.
 - **LANG-29.** Whether a row-set read may drop rows the viewer may not read
   is declared on the row type, and the default is that it may not. A derived
   value that needs the dropped form says so where it reads.
@@ -602,6 +605,147 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   plain-evaluation harness runs. [Search](15-search.md) defines both, and
   the `Vector` type.
 
+### Types and inference
+
+The compiler does not run the TypeScript compiler. It types a module with
+a checker of its own, by the rules of this section.
+
+- **LANG-99.** The compiler types a module by these rules and by no other.
+  The rules accept a subset of what the TypeScript compiler accepts under
+  its `strict` setting. A module the compiler accepts is one TypeScript
+  accepts, and each declaration has the type TypeScript gives it, as the
+  table of LANG-100 relates the two. Where TypeScript accepts an expression
+  and these rules give it no type, the compiler reports "Unresolved type"
+  at the expression, with the written type that would give it one. It
+  never substitutes a wider type. An expression whose type is not
+  assignable where it is used is a "Type error".
+- **LANG-100.** These are the types of the language, with the type each has
+  in a plan ([Compiler and plan](03-compiler-and-plan.md#the-function-representation)):
+
+  | Written as | In a plan |
+  | --- | --- |
+  | `boolean`, `number`, `bigint`, `string` | `Bool`, `Number`, `Int`, `String` |
+  | A union of string literals | `Enum` |
+  | The decimal type, bytes, `Principal`, and the context's time and date | `Decimal`, `Bytes`, `Principal`, `Time`, `Date` |
+  | An object type or an interface that declares no row | `Record` |
+  | A tuple of fixed length | `Record`, with its positions as fields |
+  | `T[]`, `readonly T[]`, and `Array<T>` over a value type | `Array` |
+  | `T \| undefined`, and an optional property | `Optional` |
+  | A union of records that share one property, typed in each record as a different string literal | `Union`, tagged by that property |
+  | An interface that declares a row (LANG-8), as the type of a value | `Row` |
+  | An array of a row type, in declared state or as an input | `Collection` |
+  | `Writable<T>` | `FieldRef` |
+  | A function type, as the type of an input (LANG-60) | `QueryRef` |
+  | `Map<K, V>` and `Set<T>`, local to a function | `Map`, `Set` |
+  | `unknown` | `Opaque` (LANG-21) |
+  | `void`, and `undefined` as a function's whole result | `Unit` |
+
+  The scope, default, and policy types, `Kept`, `Text`, `Anchor`,
+  `Vector`, `PatternRef`, and the type a guard narrows to are types of the
+  authoring module, and each has the meaning its own requirement gives it.
+  `null` is in a type only where LANG-97 allows it. Every other form of
+  type is outside the language: an intersection, a conditional type, a
+  mapped type that LANG-101 does not name, a template literal type, an
+  index signature, `keyof`, a union that is none of the three in the
+  table, a function type in any other position, `object`, `symbol`, and a
+  class.
+- **LANG-101.** A type alias and an interface, generic or not, are
+  expanded where they are used, and an interface that extends another has
+  the fields of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
+  over a record or a row type, with their keys written as string literals,
+  are computed by their definitions. `T["field"]` with a constant key is
+  the field's type, and `typeof name` is the type of the binding. A type
+  refers to itself only through a row type, where the use is a reference.
+- **LANG-102.** These positions carry a written type: a parameter of a
+  function, unless the function is a callback in a position that gives its
+  parameters a type; the type arguments of `handler` and `pattern`
+  (LANG-8, LANG-58); a `let` with no initializer; an empty array literal,
+  `new Map()`, and `new Set()` where no expected type reaches them; and
+  the result of a function that calls itself, directly or through other
+  functions. Every other type is inferred.
+- **LANG-103.** The type of an expression is computed from its parts, in
+  one pass over a function in source order, with no fixed point. An
+  _expected type_ flows down from a written type, a parameter's type, a
+  function's result type, or a field's type, into an object literal, an
+  array literal, a conditional expression, the parameters of an arrow
+  function, and a literal. A literal has its literal type where its
+  expected type is a literal union or where it is the whole initializer of
+  a `const`, and its base type elsewhere. The type of an array literal's
+  elements, of a conditional expression, and of a function with several
+  `return` statements is the one type every part is assignable to, or the
+  union of the parts' types where that union is a type of LANG-100. A
+  `const` has its initializer's type. A `let` has its written type, or
+  its initializer's type with a literal type widened to its base.
+- **LANG-104.** A type is assignable to itself. A literal type is
+  assignable to its base type and to a union that lists it, `T` to
+  `T | undefined`, and a member of a tagged union to the union. A record
+  or a row is assignable to a record type when it has each of that type's
+  fields with an assignable type, and an object literal written where a
+  record type is expected has no field the type lacks. A tuple is
+  assignable to a tuple of the same length, position by position. An
+  array is assignable to an array type with the same element type, or
+  with an assignable element type where the target is `readonly`. A
+  function is assignable to a function type with the same parameter types
+  and an assignable result. A type assertion is accepted where the
+  expression is assignable to the asserted type, and `as const` gives a
+  literal its literal type (LANG-69). No assignment converts a value: a
+  number is not a string, and `undefined` is not `false`.
+- **LANG-105.** A generic function or type alias of a pattern's own
+  modules is checked once for each distinct list of type arguments it is
+  used with, with the arguments substituted. The type arguments are
+  written at the call, or found by matching each argument's type against
+  the parameter's written type where the type parameter stands alone, as
+  an array's element, as a record's field, or as a callback's parameter or
+  result. A call whose matching leaves a type parameter with no type, or
+  with two, is an error that asks for written type arguments. A constraint
+  `T extends X` holds when the argument is assignable to `X`. A generic
+  function is in the language when each of its uses is (LANG-69), and no
+  plan holds a generic function.
+- **LANG-106.** A type is narrowed, from a test to the end of the branch
+  the test guards, by these forms and no others: a comparison with
+  `undefined` or `null` by `===` or `!==`; a comparison by `===` or `!==`
+  of a literal with a value typed as a literal union or with the tag of a
+  tagged union; a `switch` over such a value; the truth of a value whose
+  type includes `undefined` or `null`; `?.` and `??`; and a guard of the
+  authoring module (LANG-91, LANG-92). After an `if` whose guarded branch
+  always ends in `return`, `throw`, `break`, or `continue`, the rest of
+  the block has the narrowing of the other branch. What is narrowed is a
+  `const`, a parameter, a `let` that no closure assigns, or a field read
+  from one of these through constant property names. An assignment to the
+  binding or to the field ends its narrowing. The narrowing of a field
+  read through a row also ends at the next write, and at the next call of
+  a function that writes (LANG-73), because the field may then hold
+  another value.
+- **LANG-107.** `value.name` is typed by the type of `value`: it is a
+  field of a record or a row, or a member the language's table lists for
+  that type (PLAN-5). An operator is typed by the standard library table's
+  row for the types of its operands. The target of a call is a function
+  the bundle declares, an export of the authoring module, a member of the
+  table, or a pattern reference (LANG-70). A pattern's own function has
+  one signature, and an overload declaration is outside the language.
+  Where the table gives a member several signatures, the number and the
+  types of the arguments select one, as the table states.
+- **LANG-108.** A module imports and exports by `import` and `export`
+  declarations with constant specifiers: named, default, namespace, and
+  type-only imports, and exports of declarations and of names from
+  another module. A specifier is the authoring module's, or a relative
+  path that resolves, against the importing module's specifier, to a
+  module of the bundle (PLAN-91). Ambient declarations, declaration files,
+  `require`, and an import of JSON or of any other kind of file are
+  outside the language.
+- **LANG-109.** A JSX element is typed by what its name resolves to
+  (LANG-55). For a component, each attribute's value is assignable to the
+  type the language's table gives that attribute. For a pattern or a
+  pattern reference, the attributes are its inputs, and they are checked
+  as the arguments of a call are.
+- **LANG-110.** Syntax that TypeScript has and JavaScript lacks is in the
+  language where removing it leaves the same program: a written type, an
+  interface, a type alias, type arguments, `satisfies`, a type assertion
+  that LANG-104 accepts, and a type-only import. `enum`, `namespace`, a
+  parameter property, a decorator, and `import =` are outside the
+  language. This is what lets the plain-evaluation harness run a module
+  with its types removed (LANG-5).
+
 ### Typing rules
 
 - **LANG-67.** `number` is a JavaScript number. `bigint` is a signed 64-bit
@@ -637,8 +781,8 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   enqueues, and whether it reads the context. An author declares none of
   them.
 - **LANG-74.** The functions the language gives special meaning are
-  recognized by the symbol the type checker resolves and never by the
-  spelling of a name. Renaming a helper, renaming a row type, or reordering
+  recognized by their declarations (PLAN-4) and never by the spelling of a
+  name. Renaming a helper, renaming a row type, or reordering
   declarations changes no behavior.
 - **LANG-75.** Strings keep JavaScript's semantics for length and indexing,
   which are by UTF-16 code unit, and for iteration, which is by code point.
@@ -857,6 +1001,33 @@ implementation plan sets out.
   collection, on a collection that reads the viewer, a session-scope value,
   or the context's date, and on one that holds a sum over `number` is each
   a compile error that names the reason.
+- **T-LANG-20. Agreement with TypeScript.** The check runs over every
+  fixture of this module's tests and of
+  [Compiler and plan](03-compiler-and-plan.md#tests)'s, the four workload
+  patterns, the chat extensions, and programs from the generator of
+  T-PLAN-1. Where the compiler accepts a module, the TypeScript compiler,
+  under `strict` and against the declarations in `base/pattern-language/`,
+  reports no error. The type TypeScript gives each exported declaration,
+  each derived value, and each handler's event and state, mapped to a plan
+  type by the table of LANG-100 in the test's own code, equals the type in
+  the compiler's plan. The names the authoring package exports, each with
+  its kind and its number of type parameters, and the members it declares
+  on collections, rows, and field references, equal those the compiler's
+  table prints (PLAN-5), in both directions. Each component the table
+  lists is one that `runtime/ui` registers, with the attributes the table
+  gives it.
+- **T-LANG-21. Types and inference.** Each rule of LANG-100 to LANG-110
+  has a fixture the compiler accepts and one it rejects with "Unresolved
+  type" or "Type error" at the stated location. The rejected fixtures
+  include each excluded form of type; a parameter with no written type; an
+  empty array literal that no expected type reaches; a function that
+  calls itself with no written result; a generic call whose matching
+  leaves a type parameter open, which compiles once the argument is
+  written; an object literal with a field its expected type lacks; an
+  array assigned to a mutable array of a wider element type; a read after
+  a narrowing was ended by an assignment, by a write, and by a call of a
+  helper that writes; an overload declaration; and `enum`. Each accepted
+  fixture passes plain evaluation.
 
 ## Interfaces to other modules
 
@@ -911,6 +1082,11 @@ implementation plan sets out.
   cursor form is for the survey.
 - **Write-once fields.** Whether a type can declare a field that is set when
   its row is created and never changed is not decided.
+- **How much of TypeScript's inference the rules cover.** LANG-99 rejects
+  what its rules cannot type, where TypeScript would infer a type. Each
+  "Unresolved type" that the survey's patterns and the rewrites report on
+  code TypeScript accepts is recorded, and a rule is added where the
+  record shows a general need (LANG-6).
 - **A language that is too small.** When a construct is missing, authors
   write around it, and the code written around it costs more than the
   construct would have. The four workload patterns are the first check, and

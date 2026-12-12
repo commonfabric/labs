@@ -35,7 +35,7 @@ modules declare, and a list of diagnostics.
 
 | Stage | What it does | What it can report |
 | --- | --- | --- |
-| 1. Parse and type | Parses each module, resolves every name to its declaration, and gives every expression a type by [the language's typing rules](02-pattern-language.md#typing-rules) | Syntax errors, names that do not resolve, and type errors |
+| 1. Parse and type | Parses each module, resolves every name to its declaration, and gives every expression a type by [the language's typing rules](02-pattern-language.md#types-and-inference) | Syntax errors, names that do not resolve, and type errors |
 | 2. Check | Walks every executable body and every declaration, and tests each construct against the language | Every construct outside the language, with its location and a typed rewrite |
 | 3. Resolve | Resolves every call and every special function by the declarations stage 1 found, closes the call graph, converts closures to functions with explicit captures, and infers each function's effects through its helpers | Unresolved calls, captures that change, effects where none are allowed |
 | 4. Lower | Turns declarations into relations and policies, derived values into operators, bodies into the function representation, and JSX into templates | Shapes that have no operator are lowered to the recomputing form, with a cost notice |
@@ -65,7 +65,7 @@ modules declare, and a list of diagnostics.
   it writes. The checker, the effect inference, the lowering, and the
   census read that one table, and the compiler's command-line program
   prints it in a canonical form. The declarations an author's editor reads,
-  in `base/pattern-language/`, are held to the table by a test.
+  in `base/pattern-language/`, are held to the table by T-LANG-20.
 - **PLAN-6.** An analysis the compiler performs is consumed by a check or by
   the plan. An analysis whose result nothing reads is removed.
 - **PLAN-7.** The plan the compiler emits passes the plan verifier. A plan
@@ -696,7 +696,8 @@ reports a cost and does not.
 | --- | --- | --- |
 | Outside the language | A statement, an expression, a declaration, or a JSX form is not in the language | Error |
 | Unsupported method | A standard-library member is not in the table | Error |
-| Unresolved type | A type is `any`, is not resolved, or is asserted without proof | Error |
+| Unresolved type | A type is `any`, is asserted without proof, or is one the typing rules give an expression no type for (LANG-99) | Error |
+| Type error | An expression's type is not assignable where it is used (LANG-104) | Error |
 | Syntax error | A module's text does not parse as TypeScript and JSX | Error |
 | Limit exceeded | A module, a bundle, a depth of nesting, or the compile's work is over a stated limit (PLAN-94) | Error |
 | Unresolved name | A call, an identifier, a field, a component, an event target, or an import does not resolve | Error |
