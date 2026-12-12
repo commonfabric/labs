@@ -2,7 +2,10 @@
   "name": "@commonfabric/row-client",
   "exports": {
     ".": "./src/mod.ts",
-    "./render": "./src/render/mod.ts"
+    "./host": "./src/host/mod.ts",
+    "./protocol": "./src/protocol/mod.ts",
+    "./render": "./src/render/mod.ts",
+    "./worker": "./src/worker/mod.ts"
   },
   "tasks": {
     "test": "deno run --config=../../deno.jsonc --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",

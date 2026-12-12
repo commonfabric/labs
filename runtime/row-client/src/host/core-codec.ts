@@ -1,0 +1,52 @@
+/** The render and gesture data that crosses the browser core ABI. */
+
+import type { Bytes, EventMessage } from "../protocol/mod.ts";
+import type {
+  Change,
+  RenderEvent,
+  TemplateDef,
+  TemplateKey,
+} from "../render/mod.ts";
+
+/** A decoded template and the plan constants it references. */
+export interface TemplateRegistration {
+  readonly key: TemplateKey;
+  readonly definition: TemplateDef;
+  readonly constants: ReadonlyMap<number, unknown>;
+}
+
+/** A core-produced batch of template registrations and DOM commands. */
+export interface RenderBatch {
+  readonly templates?: readonly TemplateRegistration[];
+  readonly changes: readonly Change[];
+}
+
+/** A local render batch and, for a durable action, one outbound event. */
+export interface SubmitResult extends RenderBatch {
+  readonly event?: EventMessage;
+}
+
+/**
+ * The browser core's representation of gestures and render batches. Reply
+ * decoders receive the success payload after the CRAB header and status.
+ * Use `FrameReader` in payload mode to read its UTF-16 text fields.
+ * `deliver` reconciles confirmed and pending state together and stages server
+ * changes for `tick`. Its reply lists the verified plans currently installed.
+ * A subscription unsubscribe returns the commands that unmount its instances.
+ */
+export interface HostCoreCodec {
+  /** Encodes one gesture as a CRAB request. The bridge adds the host time. */
+  encodeGesture(event: RenderEvent): Bytes;
+
+  /** Decodes a gesture's immediate changes and optional durable event. */
+  decodeSubmit(payload: Bytes): SubmitResult;
+
+  /**
+   * Decodes changes emitted by `tick` or subscription `unsubscribe`,
+   * including registrations for new templates and refusal notices.
+   */
+  decodeChanges(payload: Bytes): RenderBatch;
+
+  /** Returns the hashes currently installed after a server delivery. */
+  decodeHeldPlanHashes(payload: Bytes): readonly string[];
+}

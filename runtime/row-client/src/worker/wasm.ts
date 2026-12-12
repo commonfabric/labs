@@ -1,0 +1,99 @@
+/** The browser-core ABI adapter used inside the dedicated worker. */
+
+import {
+  type Bytes,
+  FrameReader,
+  FrameWriter,
+  MAX_FRAME_BYTES,
+} from "../protocol/mod.ts";
+import type { CoreBridge, UnsubscribeTarget } from "./core-bridge.ts";
+
+type Entry = (address: number, length: number) => bigint;
+
+interface BrowserExports {
+  readonly memory: WebAssembly.Memory;
+  readonly alloc: (length: number) => number;
+  readonly dealloc: (address: number, length: number) => void;
+  readonly deliver: Entry;
+  readonly submit: Entry;
+  readonly tick: Entry;
+  readonly unsubscribe: Entry;
+}
+
+function checkExports(
+  exports: WebAssembly.Exports,
+): asserts exports is WebAssembly.Exports & BrowserExports {
+  const { memory, alloc, dealloc, deliver, submit, tick, unsubscribe } =
+    exports;
+  if (
+    !(memory instanceof WebAssembly.Memory) || typeof alloc !== "function" ||
+    typeof dealloc !== "function" || typeof deliver !== "function" ||
+    typeof submit !== "function" || typeof tick !== "function" ||
+    typeof unsubscribe !== "function"
+  ) {
+    throw new TypeError("Missing browser core WASM exports");
+  }
+}
+
+function timedFrame(nowMs: number, buffer?: Bytes): Bytes {
+  if (!Number.isFinite(nowMs) || nowMs < 0) {
+    throw new RangeError("Invalid host clock");
+  }
+  const writer = new FrameWriter();
+  writer.f64(nowMs);
+  if (buffer !== undefined) writer.bytes(new FrameReader(buffer).rest());
+  return writer.finish();
+}
+
+/** Adapts one WASM instance's linear-memory transport to the CoreBridge. */
+export function bindWasmCore(exports: WebAssembly.Exports): CoreBridge {
+  checkExports(exports);
+  const wasm: BrowserExports = exports;
+
+  function exchange(entry: Entry, request: Bytes): Bytes {
+    new FrameReader(request);
+    const length = request.length;
+    const address = wasm.alloc(length) >>> 0;
+    if (address === 0) throw new Error("Core ABI allocation failed");
+
+    let packed: bigint;
+    try {
+      new Uint8Array(wasm.memory.buffer, address, length).set(request);
+      packed = entry(address, length);
+      if (packed === 0n) throw new Error("Core ABI exchange failed");
+    } catch (error) {
+      wasm.dealloc(address, length);
+      throw error;
+    }
+
+    const replyAddress = Number(BigInt.asUintN(64, packed) >> 32n);
+    const replyLength = Number(packed & 0xffff_ffffn);
+    try {
+      if (replyAddress === 0 || replyLength > MAX_FRAME_BYTES) {
+        throw new RangeError("Invalid core ABI reply bounds");
+      }
+      // The entry may grow memory. Copy from the current buffer before release.
+      return new Uint8Array(wasm.memory.buffer, replyAddress, replyLength)
+        .slice();
+    } finally {
+      wasm.dealloc(replyAddress, replyLength);
+    }
+  }
+
+  return {
+    deliver: (buffer) => exchange(wasm.deliver, buffer),
+    submit: (buffer, nowMs) => exchange(wasm.submit, timedFrame(nowMs, buffer)),
+    tick: (nowMs) => exchange(wasm.tick, timedFrame(nowMs)),
+    unsubscribe(target: UnsubscribeTarget) {
+      const writer = new FrameWriter();
+      if (target.kind === "subscription") {
+        writer.u8(0);
+        writer.u32(target.subId);
+      } else {
+        writer.u8(1);
+        writer.identifier(target.sessionId);
+      }
+      return exchange(wasm.unsubscribe, writer.finish());
+    },
+  };
+}

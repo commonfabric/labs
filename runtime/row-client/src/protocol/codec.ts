@@ -1,0 +1,368 @@
+/** Canonical CRAB v1 encoding for compiled-row session messages. */
+
+import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";
+import type {
+  ClientMessage,
+  EventOutcome,
+  Positions,
+  RowMessage,
+  ServerMessage,
+  ViewWindow,
+} from "./messages.ts";
+
+function optional<T>(read: FrameReader, decode: () => T): T | undefined {
+  return read.bool() ? decode() : undefined;
+}
+
+function writeOptional<T>(
+  writer: FrameWriter,
+  value: T | undefined,
+  write: (value: T) => void,
+): void {
+  writer.bool(value !== undefined);
+  if (value !== undefined) write(value);
+}
+
+function positions(read: FrameReader): Positions {
+  const space = read.u64();
+  const user = optional(read, () => read.u64());
+  return user === undefined ? { space } : { space, user };
+}
+
+function writePositions(writer: FrameWriter, value: Positions): void {
+  writer.u64(value.space);
+  writeOptional(writer, value.user, (user) => writer.u64(user));
+}
+
+function windowFields(read: FrameReader): ViewWindow {
+  return { cursor: read.blob(), count: read.u32() };
+}
+
+function writeWindow(writer: FrameWriter, value: ViewWindow): void {
+  writer.blob(value.cursor);
+  writer.u32(value.count);
+}
+
+function distinct<T>(values: T[]): T[] {
+  if (new Set(values).size !== values.length) {
+    throw new TypeError("Duplicate frame field");
+  }
+  return values;
+}
+
+function positive<T extends number | bigint>(value: T): T {
+  if (value <= 0) throw new RangeError("Invalid sequence or request number");
+  return value;
+}
+
+function readOutcome(read: FrameReader): EventOutcome {
+  const clientEventId = read.identifier();
+  switch (read.u8()) {
+    case 0:
+      return { clientEventId, kind: "committed", allocations: read.blob() };
+    case 1:
+      return { clientEventId, kind: "refused", reason: read.text() };
+    case 2:
+      return { clientEventId, kind: "fault" };
+    case 3:
+      return { clientEventId, kind: "busy", retryAfterMs: read.u32() };
+    case 4:
+      return { clientEventId, kind: "plan-changed" };
+    default:
+      throw new TypeError("Invalid event outcome tag");
+  }
+}
+
+function writeOutcome(writer: FrameWriter, outcome: EventOutcome): void {
+  writer.identifier(outcome.clientEventId);
+  switch (outcome.kind) {
+    case "committed":
+      writer.u8(0);
+      writer.blob(outcome.allocations);
+      break;
+    case "refused":
+      writer.u8(1);
+      writer.text(outcome.reason);
+      break;
+    case "fault":
+      writer.u8(2);
+      break;
+    case "busy":
+      writer.u8(3);
+      writer.u32(outcome.retryAfterMs);
+      break;
+    case "plan-changed":
+      writer.u8(4);
+      break;
+    default:
+      throw new TypeError("Invalid event outcome tag");
+  }
+}
+
+function eventTime(nowMs: number): number {
+  if (!Number.isFinite(nowMs) || nowMs < 0 || Object.is(nowMs, -0)) {
+    throw new RangeError("Invalid event creation time");
+  }
+  return nowMs;
+}
+
+function planHash(hash: string): string {
+  if (!/^[0-9a-f]{64}$/.test(hash)) throw new TypeError("Invalid plan hash");
+  return hash;
+}
+
+function dictionaries(read: FrameReader) {
+  return { plans: read.blob(), identifiers: read.blob(), labels: read.blob() };
+}
+
+/** Encodes one message, with one tag after the CRAB header. */
+export function encodeMessage(message: RowMessage): Bytes {
+  const writer = new FrameWriter();
+  switch (message.kind) {
+    case "subscribe":
+      writer.u8(0);
+      writer.u32(message.subId);
+      writer.u32(positive(message.requestId));
+      writer.identifier(message.space);
+      writer.identifier(message.instance);
+      writer.u32(message.view);
+      writer.blob(message.parameters);
+      writeWindow(writer, message.window);
+      writer.list(
+        distinct(message.heldPlanHashes.map(planHash)).sort(),
+        (hash) => writer.bytes(Uint8Array.fromHex(hash)),
+      );
+      writeOptional(writer, message.positions, (value) => {
+        writePositions(writer, value);
+      });
+      writer.bool(message.includeChanges);
+      break;
+    case "window":
+      writer.u8(1);
+      writer.u32(message.subId);
+      writer.u32(positive(message.requestId));
+      writeWindow(writer, message.window);
+      break;
+    case "unsubscribe":
+      writer.u8(2);
+      writer.u32(message.subId);
+      break;
+    case "event":
+      writer.u8(3);
+      writer.identifier(message.clientEventId);
+      writer.identifier(message.space);
+      writer.identifier(message.instance);
+      writer.u32(message.verb);
+      writer.f64(eventTime(message.createdAtMs));
+      writeOptional(writer, message.owningRow, (row) => writer.blob(row));
+      writer.blob(message.arguments);
+      writer.blob(message.sessionValues);
+      writer.list(
+        distinct([...message.dependencies]),
+        (id) => writer.identifier(id),
+      );
+      writeOptional(writer, message.evidence, (value) => writer.blob(value));
+      break;
+    case "first":
+      writer.u8(4);
+      writer.u64(positive(message.seq));
+      writer.u32(message.subId);
+      writer.u32(positive(message.requestId));
+      writePositions(writer, message.positions);
+      writer.blob(message.plans);
+      writer.blob(message.identifiers);
+      writer.blob(message.labels);
+      writer.blob(message.rows);
+      writer.blob(message.supportRows);
+      writeOptional(writer, message.changes, (value) => writer.blob(value));
+      break;
+    case "frame":
+      writer.u8(5);
+      writer.u64(positive(message.seq));
+      writer.blob(message.plans);
+      writer.blob(message.identifiers);
+      writer.blob(message.labels);
+      distinct(message.deltas.map((delta) => delta.subId));
+      writer.list(message.deltas, (delta) => {
+        writer.u32(delta.subId);
+        writer.u32(
+          delta.requestId === undefined ? 0 : positive(delta.requestId),
+        );
+        writePositions(writer, delta.positions);
+        writer.blob(delta.delta);
+      });
+      distinct(message.outcomes.map((outcome) => outcome.clientEventId));
+      writer.list(message.outcomes, (outcome) => writeOutcome(writer, outcome));
+      break;
+    case "refusal":
+      writer.u8(6);
+      writer.u64(positive(message.seq));
+      writer.u32(message.subId);
+      writer.u32(positive(message.requestId));
+      if (message.reason !== "busy" && message.reason !== "refused") {
+        throw new TypeError("Invalid refusal reason");
+      }
+      writer.bool(message.reason === "busy");
+      if (message.reason === "busy") writer.u32(message.retryAfterMs);
+      break;
+    case "stream":
+      writer.u8(7);
+      writer.u64(positive(message.seq));
+      writer.u32(message.subId);
+      writer.blob(message.hole);
+      writer.text(message.text);
+      break;
+    default:
+      throw new TypeError("Invalid message tag");
+  }
+  return writer.finish();
+}
+
+/** Decodes one complete message and rejects malformed or trailing fields. */
+export function decodeMessage(bytes: Bytes): RowMessage {
+  const reader = new FrameReader(bytes);
+  const message = readMessage(reader);
+  reader.end();
+  return message;
+}
+
+/** Decodes a message from the client direction. */
+export function decodeClientMessage(bytes: Bytes): ClientMessage {
+  const message = decodeMessage(bytes);
+  if ("seq" in message) throw new TypeError("Expected a client message");
+  return message;
+}
+
+/** Decodes a message from the server direction. */
+export function decodeServerMessage(bytes: Bytes): ServerMessage {
+  const message = decodeMessage(bytes);
+  if (!("seq" in message)) throw new TypeError("Expected a server message");
+  return message;
+}
+
+function readMessage(read: FrameReader): RowMessage {
+  switch (read.u8()) {
+    case 0: {
+      const subId = read.u32();
+      const requestId = positive(read.u32());
+      const space = read.identifier();
+      const instance = read.identifier();
+      const view = read.u32();
+      const parameters = read.blob();
+      const window = windowFields(read);
+      const heldPlanHashes = distinct(read.list(() => read.bytes(32).toHex()));
+      if (
+        heldPlanHashes.some((hash, index) =>
+          index > 0 && heldPlanHashes[index - 1]! > hash
+        )
+      ) {
+        throw new TypeError("Unsorted plan hashes");
+      }
+      const confirmed = optional(read, () => positions(read));
+      return {
+        kind: "subscribe",
+        subId,
+        requestId,
+        space,
+        instance,
+        view,
+        parameters,
+        window,
+        heldPlanHashes,
+        ...(confirmed === undefined ? {} : { positions: confirmed }),
+        includeChanges: read.bool(),
+      };
+    }
+    case 1:
+      return {
+        kind: "window",
+        subId: read.u32(),
+        requestId: positive(read.u32()),
+        window: windowFields(read),
+      };
+    case 2:
+      return { kind: "unsubscribe", subId: read.u32() };
+    case 3: {
+      const clientEventId = read.identifier();
+      const space = read.identifier();
+      const instance = read.identifier();
+      const verb = read.u32();
+      const createdAtMs = eventTime(read.f64());
+      const owningRow = optional(read, () => read.blob());
+      const args = read.blob();
+      const sessionValues = read.blob();
+      const dependencies = distinct(read.list(() => read.identifier()));
+      const evidence = optional(read, () => read.blob());
+      return {
+        kind: "event",
+        clientEventId,
+        space,
+        instance,
+        verb,
+        createdAtMs,
+        ...(owningRow === undefined ? {} : { owningRow }),
+        arguments: args,
+        sessionValues,
+        dependencies,
+        ...(evidence === undefined ? {} : { evidence }),
+      };
+    }
+    case 4: {
+      const first = {
+        kind: "first" as const,
+        seq: positive(read.u64()),
+        subId: read.u32(),
+        requestId: positive(read.u32()),
+        positions: positions(read),
+        ...dictionaries(read),
+        rows: read.blob(),
+        supportRows: read.blob(),
+      };
+      const changes = optional(read, () => read.blob());
+      return changes === undefined ? first : { ...first, changes };
+    }
+    case 5: {
+      const seq = positive(read.u64());
+      const tables = dictionaries(read);
+      const deltas = read.list(() => {
+        const subId = read.u32();
+        const requestId = read.u32();
+        return {
+          subId,
+          ...(requestId === 0 ? {} : { requestId }),
+          positions: positions(read),
+          delta: read.blob(),
+        };
+      });
+      const outcomes = read.list(() => readOutcome(read));
+      distinct(deltas.map((delta) => delta.subId));
+      distinct(outcomes.map((outcome) => outcome.clientEventId));
+      return { kind: "frame", seq, ...tables, deltas, outcomes };
+    }
+    case 6: {
+      const seq = positive(read.u64());
+      const subId = read.u32();
+      const requestId = positive(read.u32());
+      return read.bool()
+        ? {
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "busy",
+          retryAfterMs: read.u32(),
+        }
+        : { kind: "refusal", seq, subId, requestId, reason: "refused" };
+    }
+    case 7:
+      return {
+        kind: "stream",
+        seq: positive(read.u64()),
+        subId: read.u32(),
+        hole: read.blob(),
+        text: read.text(),
+      };
+    default:
+      throw new TypeError("Invalid message tag");
+  }
+}

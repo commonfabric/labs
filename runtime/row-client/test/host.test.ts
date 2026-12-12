@@ -1,0 +1,892 @@
+import { describe, it } from "@commonfabric/test-support/test";
+import { expect } from "@std/expect";
+import {
+  bindWasmCore,
+  type Bytes,
+  type Change,
+  type ClientMessage,
+  type Clock,
+  type CoreBridge,
+  type CoreEntry,
+  type CoreReply,
+  decodeClientMessage,
+  decodeServerMessage,
+  encodeMessage,
+  type EventMessage,
+  type EventOutcome,
+  type FirstMessage,
+  type FrameMessage,
+  FrameReader,
+  type FrameScheduler,
+  FrameWriter,
+  type HostCoreCodec,
+  type RenderBatch,
+  RowClientHost,
+  type RowTransport,
+  type RowTransportListener,
+  type ServerMessage,
+  type SubmitResult,
+  type SubscribeMessage,
+  type UnsubscribeTarget,
+} from "../src/mod.ts";
+import { testDom } from "./dom.ts";
+import {
+  binding,
+  element,
+  key,
+  listNode,
+  setHole,
+  template,
+} from "./fixtures.ts";
+
+class TestScheduler implements Clock, FrameScheduler {
+  time = 1000;
+  frames = new Set<() => void>();
+  timers = new Map<() => void, number>();
+
+  now(): number {
+    return this.time;
+  }
+
+  requestFrame(callback: () => void): () => void {
+    this.frames.add(callback);
+    return () => this.frames.delete(callback);
+  }
+
+  delay(callback: () => void, delayMs: number): () => void {
+    this.timers.set(callback, this.time + delayMs);
+    return () => this.timers.delete(callback);
+  }
+
+  paint(): void {
+    const frames = [...this.frames];
+    this.frames.clear();
+    for (const frame of frames) frame();
+  }
+
+  advance(milliseconds: number): void {
+    this.time += milliseconds;
+    for (const [timer, deadline] of [...this.timers]) {
+      if (deadline <= this.time && this.timers.delete(timer)) timer();
+    }
+  }
+}
+
+class MemoryTransport implements RowTransport {
+  listener?: RowTransportListener;
+  connected = true;
+  closed = false;
+  sent: ClientMessage[] = [];
+
+  listen(listener: RowTransportListener): () => void {
+    this.listener = listener;
+    listener.connected(this.connected);
+    return () => this.listener = undefined;
+  }
+
+  send(bytes: Bytes): boolean {
+    if (!this.connected) return false;
+    this.sent.push(decodeClientMessage(bytes));
+    return true;
+  }
+
+  receive(message: ServerMessage): void {
+    this.listener?.receive(encodeMessage(message));
+  }
+
+  setConnected(connected: boolean): void {
+    this.connected = connected;
+    this.listener?.connected(connected);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.connected = false;
+  }
+
+  subscriptions(): SubscribeMessage[] {
+    return this.sent.filter((message) => message.kind === "subscribe");
+  }
+
+  events(): EventMessage[] {
+    return this.sent.filter((message) => message.kind === "event");
+  }
+}
+
+const empty = new Uint8Array();
+const id = (name: string) => new TextEncoder().encode(name).toHex();
+const dictionaries = { plans: empty, identifiers: empty, labels: empty };
+const committed = (
+  clientEventId: string,
+): Extract<EventOutcome, { kind: "committed" }> => ({
+  clientEventId: id(clientEventId),
+  kind: "committed",
+  allocations: empty,
+});
+const refused = (clientEventId: string, reason: string): Change => ({
+  kind: "Refused",
+  event: id(clientEventId),
+  reason,
+});
+const oldHash = "a".repeat(64);
+const newHash = "b".repeat(64);
+const rootTemplate = template({
+  kind: "Fragment",
+  children: [
+    element("button", [{ kind: "Text", value: "Add" }], [], [[
+      "click",
+      binding(),
+    ]]),
+    element("span", [{ kind: "Hole", hole: 0 }]),
+    listNode,
+  ],
+}, [{ kind: "Text" }]);
+const itemTemplate = template(element("li", [{ kind: "Hole", hole: 0 }]), [
+  { kind: "Text" },
+]);
+const initialTemplates = [
+  { key: key(1, oldHash), definition: rootTemplate, constants: new Map() },
+  { key: key(2, oldHash), definition: itemTemplate, constants: new Map() },
+];
+const mountScreen: Change = {
+  kind: "Mount",
+  instance: 1,
+  templateKey: key(1, oldHash),
+  parent: { kind: "root" },
+};
+const rootList = { instance: 1, list: 0 };
+
+function item(row: string, id: number, text: string): Change[] {
+  return [
+    {
+      kind: "Mount",
+      instance: id,
+      templateKey: key(2, oldHash),
+      parent: { kind: "list-item", list: rootList },
+    },
+    setHole(id, 0, text),
+    { kind: "ListInsert", list: rootList, key: row, item: id },
+  ];
+}
+
+function event(
+  clientEventId: string,
+  dependencies: string[] = [],
+  space = "space",
+  owningRow?: Bytes,
+): EventMessage {
+  return {
+    kind: "event",
+    clientEventId: id(clientEventId),
+    instance: id("instance"),
+    verb: 1,
+    createdAtMs: 999,
+    space: id(space),
+    dependencies: dependencies.map(id),
+    arguments: empty,
+    sessionValues: empty,
+    ...(owningRow === undefined ? {} : { owningRow }),
+  };
+}
+
+function frame(
+  seq: bigint,
+  outcomes: readonly EventOutcome[] = [],
+  deltas: FrameMessage["deltas"] = [],
+): FrameMessage {
+  return { kind: "frame", seq, outcomes, deltas, ...dictionaries };
+}
+
+function first(request: SubscribeMessage, seq = 1n): FirstMessage {
+  return {
+    kind: "first",
+    seq,
+    subId: request.subId,
+    requestId: request.requestId,
+    positions: { space: 10n, user: 1n },
+    rows: empty,
+    supportRows: empty,
+    ...dictionaries,
+  };
+}
+
+function success(id = 0): Bytes {
+  const writer = new FrameWriter();
+  writer.u8(0);
+  writer.u32(id);
+  return writer.finish();
+}
+
+function fixture(onNotice?: () => void) {
+  const { document, root } = testDom();
+  const transport = new MemoryTransport();
+  const scheduler = new TestScheduler();
+  const entries: CoreEntry[] = [];
+  const deliveries: ServerMessage[] = [];
+  const times: { entry: string; now: number }[] = [];
+  const targets: UnsubscribeTarget[] = [];
+  const notices: unknown[] = [];
+  const loading: [number, boolean][] = [];
+  const issues: unknown[] = [];
+  const errors: unknown[] = [];
+  const batches = new Map<number, RenderBatch>();
+  const gestures: SubmitResult[] = [];
+  let nextBatch = 0;
+  let changes: Change[] = [];
+  let templates = [...initialTemplates];
+  let heldPlanHashes = [oldHash];
+  let releases = 0;
+  let onDeliver = (_message: ServerMessage): CoreReply => success();
+  let onTick = (): void => {};
+
+  function reply(batch: RenderBatch): Bytes {
+    batches.set(++nextBatch, batch);
+    return success(nextBatch);
+  }
+
+  function decodeBatch(payload: Bytes): SubmitResult {
+    const id = new DataView(payload.buffer, payload.byteOffset).getUint32(
+      0,
+      true,
+    );
+    const batch = batches.get(id)!;
+    batches.delete(id);
+    return batch;
+  }
+
+  const codec: HostCoreCodec = {
+    encodeGesture(gesture) {
+      const writer = new FrameWriter();
+      writer.text(gesture.eventType);
+      return writer.finish();
+    },
+    decodeSubmit: decodeBatch,
+    decodeChanges: decodeBatch,
+    decodeHeldPlanHashes: () => heldPlanHashes,
+  };
+
+  const core: CoreBridge = {
+    deliver(bytes) {
+      const message = decodeServerMessage(bytes);
+      deliveries.push(message);
+      return onDeliver(message);
+    },
+    submit(bytes, now) {
+      times.push({ entry: "submit", now });
+      const reader = new FrameReader(bytes);
+      const eventType = reader.text();
+      if (eventType !== "click") throw new Error("Unexpected gesture");
+      reader.end();
+      return reply(gestures.shift()!);
+    },
+    tick(now) {
+      times.push({ entry: "tick", now });
+      onTick();
+      const bytes = reply({ templates, changes });
+      changes = [];
+      templates = [];
+      return bytes;
+    },
+    unsubscribe(target) {
+      targets.push(target);
+      return target.kind === "subscription"
+        ? reply({ changes: [{ kind: "Unmount", instance: target.subId }] })
+        : success();
+    },
+  };
+
+  const host = new RowClientHost({
+    document,
+    root,
+    transport,
+    sessionId: id("session"),
+    core,
+    codec,
+    entryCounter: { count: (entry) => entries.push(entry) },
+    scheduler,
+    clock: scheduler,
+    onLoadingChange: (...change) => loading.push(change),
+    renderer: {
+      onRefused(notice) {
+        notices.push(notice);
+        onNotice?.();
+      },
+    },
+    onRenderIssues(batch) {
+      for (const issue of batch) issues.push(issue);
+    },
+    onError: (error) => errors.push(error),
+    releaseCore: () => releases++,
+  });
+
+  function open(subId = 1, space = "space"): void {
+    host.subscribe({
+      subId,
+      space: id(space),
+      instance: id("instance"),
+      view: 1,
+      window: { cursor: empty, count: 50 },
+      parameters: empty,
+      includeChanges: false,
+    });
+  }
+
+  function show(): void {
+    open();
+    changes = [mountScreen, setHole(1, 0, "confirmed")];
+    transport.receive(first(transport.subscriptions()[0]!));
+    scheduler.paint();
+  }
+
+  function submit(result: SubmitResult): void {
+    gestures.push(result);
+    root.elements("button")[0]!.dispatch(new Event("click"));
+  }
+
+  return {
+    root,
+    transport,
+    scheduler,
+    host,
+    entries,
+    deliveries,
+    targets,
+    notices,
+    loading,
+    times,
+    issues,
+    errors,
+    open,
+    show,
+    submit,
+    get releases() {
+      return releases;
+    },
+    stage(batch: Change[]) {
+      for (const change of batch) changes.push(change);
+    },
+    onDeliver(handler: (message: ServerMessage) => CoreReply) {
+      onDeliver = handler;
+    },
+    onTick(handler: () => void) {
+      onTick = handler;
+    },
+    install(hash: string) {
+      heldPlanHashes = [hash];
+      templates.push({
+        key: key(1, hash),
+        definition: rootTemplate,
+        constants: new Map(),
+      });
+    },
+    text: () => root.elements("span")[0]?.textContent,
+  };
+}
+
+describe("host", () => {
+  describe("gestures and frames", () => {
+    it("applies a gesture before paint and enters once per message and animation frame for a 50-item batch", () => {
+      const f = fixture();
+      f.show();
+      f.entries.length = 0;
+      f.times.length = 0;
+      f.scheduler.advance(12);
+      f.submit({ event: event("e1"), changes: [setHole(1, 0, "predicted")] });
+      expect(f.text()).toBe("predicted");
+      expect(f.entries).toEqual(["submit"]);
+
+      f.onDeliver((message) => {
+        if (message.kind === "frame" && message.seq === 2n) {
+          f.stage(
+            Array.from({ length: 50 }, (_, i) =>
+              item(
+                `row-${i}`,
+                i + 2,
+                String(i),
+              )).flat(),
+          );
+        }
+        if (message.seq === 4n) f.stage([setHole(1, 0, "settled")]);
+        return success();
+      });
+      f.transport.receive(frame(2n, [], [
+        {
+          subId: 1,
+          positions: { space: 11n, user: 1n },
+          delta: Uint8Array.of(50),
+        },
+      ]));
+      f.transport.receive(frame(3n));
+      f.transport.receive(frame(4n, [committed("e1")]));
+      expect(f.entries).toEqual(["submit", "deliver", "deliver", "deliver"]);
+      expect(f.root.elements("li")).toHaveLength(0);
+      expect(f.text()).toBe("predicted");
+      f.scheduler.advance(8);
+      f.scheduler.paint();
+      f.scheduler.paint();
+      expect(f.root.elements("li")).toHaveLength(50);
+      expect(f.text()).toBe("settled");
+      expect(f.times).toEqual([
+        { entry: "submit", now: 1012 },
+        { entry: "tick", now: 1020 },
+      ]);
+      expect(f.entries).toEqual([
+        "submit",
+        "deliver",
+        "deliver",
+        "deliver",
+        "tick",
+      ]);
+      expect(f.issues).toEqual([]);
+    });
+
+    it("paints a stream as text inside the server frame batch", () => {
+      const f = fixture();
+      f.show();
+      f.onDeliver((message) => {
+        if (message.kind === "stream") f.stage([setHole(1, 0, message.text)]);
+        return success();
+      });
+      f.transport.receive({
+        kind: "stream",
+        seq: 2n,
+        subId: 1,
+        hole: empty,
+        text: "<b>value</b>\ud800",
+      });
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.paint();
+      expect(f.text()).toBe("<b>value</b>\ud800");
+      expect(f.root.elements("b")).toHaveLength(0);
+    });
+  });
+
+  describe("message order", () => {
+    it("drops duplicates and stale messages after a gap and resumes at a fresh first", () => {
+      const f = fixture();
+      f.show();
+      f.onDeliver((message) => {
+        if (message.kind === "first") {
+          f.stage([setHole(1, 0, "resynchronized")]);
+        }
+        return success();
+      });
+      const original = f.transport.subscriptions()[0]!;
+      f.transport.receive(first(original));
+      expect(f.transport.subscriptions()).toEqual([original]);
+      f.transport.receive(frame(3n));
+      f.transport.receive(frame(2n));
+      f.transport.receive(first(original, 4n));
+      const requests = f.transport.subscriptions();
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.positions).toEqual({ space: 10n, user: 1n });
+      expect(requests[1]?.heldPlanHashes).toEqual([oldHash]);
+      expect(f.deliveries.map((value) => value.seq)).toEqual([1n]);
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+
+      f.transport.receive(first(requests[1]!, 5n));
+      f.transport.receive(frame(6n));
+      f.scheduler.paint();
+      expect(f.deliveries.map((value) => value.seq)).toEqual([1n, 5n, 6n]);
+      expect(f.text()).toBe("resynchronized");
+    });
+
+    it("discards queued worker deliveries and resubscribes after the last successful core entry", async () => {
+      const f = fixture();
+      f.show();
+      const inFlight = Promise.withResolvers<Bytes>();
+      const resubscribed = Promise.withResolvers<void>();
+      const send = f.transport.send.bind(f.transport);
+      f.transport.send = (bytes) => {
+        const sent = send(bytes);
+        if (f.transport.subscriptions().length === 2) resubscribed.resolve();
+        return sent;
+      };
+      f.onDeliver(() => inFlight.promise);
+      f.transport.receive(frame(2n, [], [
+        { subId: 1, positions: { space: 11n, user: 1n }, delta: empty },
+      ]));
+      f.transport.receive(frame(3n, [], [
+        { subId: 1, positions: { space: 12n, user: 1n }, delta: empty },
+      ]));
+      f.transport.receive(frame(5n));
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      inFlight.resolve(success());
+      await resubscribed.promise;
+      expect(f.deliveries.map((value) => value.seq)).toEqual([1n, 2n]);
+      expect(f.transport.subscriptions()[1]?.positions).toEqual({
+        space: 11n,
+        user: 1n,
+      });
+      await f.host.close();
+      expect(f.errors).toEqual([]);
+    });
+  });
+
+  describe("outcomes and recovery", () => {
+    it("rekeys a committed prediction in one paint and retains its DOM node and dependent edit", () => {
+      const f = fixture();
+      f.show();
+      const cause = Uint8Array.of(9, 2);
+      f.submit({
+        event: event("create"),
+        changes: item("provisional", 2, "new"),
+      });
+      const node = f.root.elements("li")[0];
+      f.submit({
+        event: event("edit", ["create"], "space", cause),
+        changes: [setHole(2, 0, "edited")],
+      });
+      f.onDeliver((message) => {
+        if (message.kind === "frame") {
+          f.stage([{
+            kind: "Rekey",
+            list: rootList,
+            from: "provisional",
+            to: "confirmed",
+          }]);
+        }
+        return success();
+      });
+      f.transport.receive(
+        frame(2n, [{ ...committed("create"), allocations: cause }]),
+      );
+      expect(f.root.elements("li")).toHaveLength(1);
+      f.scheduler.paint();
+      expect(f.root.elements("li")).toHaveLength(1);
+      expect(f.root.elements("li")[0]).toBe(node);
+      expect(node?.textContent).toBe("edited");
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      expect(f.transport.events().map((value) => value.clientEventId)).toEqual(
+        ["create", "edit", "edit"].map(id),
+      );
+      expect(f.transport.events().at(-1)?.owningRow).toEqual(cause);
+    });
+
+    for (const kind of ["refused", "fault", "plan-changed"] as const) {
+      it(`undoes \`${kind}\` and transitive dependents while keeping unrelated events`, () => {
+        const f = fixture();
+        f.show();
+        f.submit({
+          event: event("create"),
+          changes: item("provisional", 2, "new"),
+        });
+        f.submit({
+          event: event("edit", ["create"]),
+          changes: [setHole(2, 0, "edited")],
+        });
+        f.submit({
+          event: event("edit-again", ["edit"]),
+          changes: [setHole(2, 0, "edited again")],
+        });
+        f.submit({
+          event: event("unrelated"),
+          changes: [setHole(1, 0, "kept")],
+        });
+        const reason = kind === "refused"
+          ? "Refused"
+          : kind === "fault"
+          ? "Action failed"
+          : "Action was not applied";
+        f.onDeliver((message) => {
+          if (message.kind === "frame") {
+            f.stage([
+              { kind: "ListRemove", list: rootList, key: "provisional" },
+              refused("create", reason),
+            ]);
+          }
+          return success();
+        });
+        f.transport.receive(frame(2n, [
+          kind === "refused"
+            ? { kind, clientEventId: id("create"), reason }
+            : { kind, clientEventId: id("create") },
+        ]));
+        expect(f.root.elements("li")[0]?.textContent).toBe("edited again");
+        f.scheduler.paint();
+        expect(f.root.elements("li")).toHaveLength(0);
+        expect(f.text()).toBe("kept");
+        expect(f.notices).toEqual([refused("create", reason)]);
+        if (kind === "plan-changed") {
+          const request = f.transport.subscriptions()[1]!;
+          expect(request.heldPlanHashes).toEqual([oldHash]);
+          const oldButton = f.root.elements("button")[0];
+          f.install(newHash);
+          f.stage([
+            { kind: "Unmount", instance: 1 },
+            {
+              kind: "Mount",
+              instance: 1,
+              templateKey: key(1, newHash),
+              parent: { kind: "root" },
+            },
+            setHole(1, 0, "kept"),
+          ]);
+          f.transport.receive(first(request, 3n));
+          f.scheduler.paint();
+          expect(f.root.elements("button")[0]).not.toBe(oldButton);
+          expect(f.text()).toBe("kept");
+        } else {
+          expect(f.transport.subscriptions()).toHaveLength(1);
+        }
+        f.transport.setConnected(false);
+        f.transport.setConnected(true);
+        expect(f.transport.events().map((value) => value.clientEventId))
+          .toEqual(
+            ["create", "edit", "edit-again", "unrelated", "unrelated"].map(id),
+          );
+      });
+    }
+
+    it("keeps predictions until the busy deadline and resends the same ordered events", () => {
+      const f = fixture();
+      f.show();
+      const events = [event("a"), event("b", ["a"]), event("c", ["b"])];
+      for (const value of events) {
+        f.submit({
+          event: value,
+          changes: [setHole(1, 0, value.clientEventId)],
+        });
+      }
+      f.transport.receive(frame(2n, [
+        { kind: "busy", clientEventId: id("a"), retryAfterMs: 20 },
+      ]));
+      f.scheduler.paint();
+      f.scheduler.advance(19);
+      expect(f.text()).toBe(id("c"));
+      expect(f.transport.events()).toEqual(events);
+      f.scheduler.advance(1);
+      expect(f.transport.events()).toEqual([...events, ...events]);
+      f.transport.receive(
+        frame(
+          3n,
+          events.map((value) => ({
+            kind: "committed",
+            clientEventId: value.clientEventId,
+            allocations: empty,
+          })),
+        ),
+      );
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      expect(f.transport.events()).toEqual([...events, ...events]);
+    });
+
+    it("preserves replay order across spaces without shortening an active busy delay", () => {
+      const f = fixture();
+      f.show();
+      const slow = event("slow");
+      const other = event("other", [], "other space");
+      f.submit({ event: slow, changes: [] });
+      f.transport.receive(frame(2n, [
+        { kind: "busy", clientEventId: slow.clientEventId, retryAfterMs: 10 },
+      ]));
+      f.submit({ event: other, changes: [] });
+      expect(f.transport.events()).toEqual([slow, other]);
+      f.transport.setConnected(false);
+      f.transport.setConnected(true);
+      f.scheduler.advance(9);
+      expect(f.transport.events()).toEqual([slow, other]);
+      f.scheduler.advance(1);
+      expect(f.transport.events()).toEqual([slow, other, slow, other]);
+    });
+
+    it("marks a busy subscribe or window loading and retries exactly at the deadline", () => {
+      const f = fixture();
+      f.open();
+      const request = f.transport.subscriptions()[0]!;
+      f.transport.receive({
+        kind: "refusal",
+        seq: 1n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "busy",
+        retryAfterMs: 10,
+      });
+      f.scheduler.advance(9);
+      expect(f.transport.subscriptions()).toEqual([request]);
+      f.scheduler.advance(1);
+      expect(f.transport.subscriptions()).toEqual([request, request]);
+      f.stage([mountScreen, setHole(1, 0, "confirmed")]);
+      f.transport.receive(first(request, 2n));
+      f.scheduler.paint();
+      f.host.window(1, { cursor: Uint8Array.of(1), count: 3 });
+      const window = f.transport.sent.at(-1)!;
+      if (window.kind !== "window") {
+        throw new Error("Expected a window request");
+      }
+      f.transport.receive({
+        kind: "refusal",
+        seq: 3n,
+        subId: 1,
+        requestId: window.requestId,
+        reason: "busy",
+        retryAfterMs: 5,
+      });
+      f.scheduler.paint();
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.advance(4);
+      expect(f.transport.sent).toHaveLength(3);
+      f.scheduler.advance(1);
+      expect(f.transport.sent.slice(-2)).toEqual([window, window]);
+      f.transport.receive(frame(4n, [], [{
+        subId: 1,
+        requestId: window.requestId,
+        positions: { space: 11n },
+        delta: empty,
+      }]));
+      expect(f.loading).toEqual([[1, true], [1, false], [1, true], [1, false]]);
+    });
+
+    it("keeps the loading deadline when a busy window is replaced by a reconnect subscribe", () => {
+      const f = fixture();
+      f.show();
+      const newWindow = { cursor: Uint8Array.of(7), count: 5 };
+      f.host.window(1, newWindow);
+      const request = f.transport.sent.at(-1)!;
+      if (request.kind !== "window") {
+        throw new Error("Expected a window request");
+      }
+      f.transport.receive({
+        kind: "refusal",
+        seq: 2n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "busy",
+        retryAfterMs: 30,
+      });
+      f.transport.setConnected(false);
+      f.scheduler.advance(10);
+      f.transport.setConnected(true);
+      f.scheduler.advance(19);
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      expect(f.text()).toBe("confirmed");
+      f.scheduler.advance(1);
+      expect(f.transport.subscriptions()[1]?.window).toEqual(newWindow);
+    });
+
+    it("resends only unacknowledged events on reconnect with unchanged bytes", () => {
+      const f = fixture();
+      f.show();
+      const events = [event("a"), event("b", ["a"]), event("c")];
+      f.submit({ event: events[0], changes: [] });
+      f.submit({ event: events[1], changes: [] });
+      f.transport.receive(frame(2n, [committed("a")]));
+      f.transport.setConnected(false);
+      f.submit({ event: events[2], changes: [] });
+      expect(f.transport.events()).toEqual(events.slice(0, 2));
+      f.transport.setConnected(true);
+      expect(f.transport.events()).toEqual([
+        ...events.slice(0, 2),
+        ...events.slice(1),
+      ]);
+      expect(f.transport.subscriptions()[1]?.positions).toEqual({
+        space: 10n,
+        user: 1n,
+      });
+    });
+  });
+
+  describe("cleanup", () => {
+    it("closes safely from a refusal callback during a paint", async () => {
+      const f = fixture(() => f.host.close());
+      f.show();
+      f.stage([refused("a", "Refused")]);
+      f.transport.receive(frame(2n));
+      f.scheduler.paint();
+      await f.host.close();
+      expect(f.root.childNodes).toHaveLength(0);
+      expect(f.targets).toEqual([{
+        kind: "session",
+        sessionId: id("session"),
+      }]);
+      expect(f.errors).toEqual([]);
+    });
+
+    it("unsubscribes the view and session and releases DOM, listeners, frames, and retries", async () => {
+      const f = fixture();
+      f.show();
+      const button = f.root.elements("button")[0]!;
+      f.submit({ event: event("a"), changes: [] });
+      f.transport.receive(
+        frame(2n, [{ kind: "busy", clientEventId: id("a"), retryAfterMs: 10 }]),
+      );
+      f.host.unmount(1);
+      expect(f.transport.sent.at(-1)).toEqual({
+        kind: "unsubscribe",
+        subId: 1,
+      });
+      expect(f.root.elements("button")).toHaveLength(0);
+      expect(button.listeners.get("click")?.size).toBe(0);
+      expect(f.scheduler.frames.size).toBe(1);
+      expect(f.scheduler.timers.size).toBe(1);
+      await f.host.close();
+      await f.host.close();
+      expect(f.targets).toEqual([
+        { kind: "subscription", subId: 1 },
+        { kind: "session", sessionId: id("session") },
+      ]);
+      expect(f.entries.filter((entry) => entry === "unsubscribe")).toHaveLength(
+        2,
+      );
+      expect(f.root.childNodes).toHaveLength(0);
+      expect(f.root.listeners.get("compositionstart")?.size).toBe(0);
+      expect(f.transport.listener).toBeUndefined();
+      expect(f.transport.closed).toBe(true);
+      expect(f.scheduler.frames.size).toBe(0);
+      expect(f.scheduler.timers.size).toBe(0);
+      expect(f.releases).toBe(1);
+    });
+  });
+
+  describe("WASM boundary", () => {
+    it("packs host time and scope into single requests and copies replies from grown memory", async () => {
+      const memory = new WebAssembly.Memory({ initial: 1 });
+      const requests: Bytes[] = [];
+      const releases: number[] = [];
+      const output = success();
+      const exchange = (address: number, length: number) => {
+        requests.push(new Uint8Array(memory.buffer, address, length).slice());
+        const reply = memory.buffer.byteLength;
+        memory.grow(1);
+        new Uint8Array(memory.buffer, reply, output.length).set(output);
+        return (BigInt(reply) << 32n) | BigInt(output.length);
+      };
+      const core = bindWasmCore({
+        memory,
+        alloc: () => 32,
+        dealloc: (address: number) => {
+          releases.push(address);
+          new Uint8Array(memory.buffer, address, output.length).fill(0);
+        },
+        deliver: exchange,
+        submit: exchange,
+        tick: exchange,
+        unsubscribe: exchange,
+      });
+      const gesture = new FrameWriter();
+      gesture.text("\ud800");
+      const bytes = gesture.finish();
+      expect(await core.deliver(bytes)).toEqual(output);
+      expect(await core.submit(bytes, 27.5)).toEqual(output);
+      expect(await core.tick(31)).toEqual(output);
+      expect(await core.unsubscribe({ kind: "session", sessionId: "00dc" }))
+        .toEqual(output);
+      expect(requests[0]).toEqual(bytes);
+      const submit = new FrameReader(requests[1]!);
+      expect(submit.f64()).toBe(27.5);
+      expect(submit.text()).toBe("\ud800");
+      submit.end();
+      const tick = new FrameReader(requests[2]!);
+      expect(tick.f64()).toBe(31);
+      tick.end();
+      const unsubscribe = new FrameReader(requests[3]!);
+      expect(unsubscribe.u8()).toBe(1);
+      expect(unsubscribe.identifier()).toBe("00dc");
+      unsubscribe.end();
+      expect(releases).toEqual([65_536, 131_072, 196_608, 262_144]);
+    });
+  });
+});
