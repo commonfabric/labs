@@ -371,39 +371,44 @@ export async function relayArtifacts(options: RelayOptions): Promise<string[]> {
 const USAGE = "usage: records-relay --artifacts <dir> [--run-json <file>]\n" +
   "       records-relay --decide <payload> --listing <file>";
 
-/** What a command line asks the relay to do. */
-export type RelayArgs =
-  | { artifactsDir: string; runJson?: string }
-  | { decide: string; listing: string };
-
 /** Parses the command line; undefined means a malformed one. */
 export function parseRelayArgs(
-  args: readonly string[],
-): RelayArgs | undefined {
-  const values = new Map<string, string>();
-  for (let i = 0; i < args.length; i += 2) {
-    const flag = args[i];
-    const value = args[i + 1];
-    if (
-      flag === undefined || value === undefined || values.has(flag) ||
-      !["--artifacts", "--run-json", "--decide", "--listing"].includes(flag)
-    ) {
-      return undefined;
+  argsIn: readonly string[],
+): { artifactsDir: string; runJson?: string } | undefined {
+  let artifactsDir: string | undefined;
+  let runJson: string | undefined;
+  const args = [...argsIn];
+  while (args.length > 0) {
+    const flag = args.shift()!;
+    const value = args.shift();
+    if (value === undefined) return undefined;
+    switch (flag) {
+      case "--artifacts":
+        artifactsDir = value;
+        break;
+      case "--run-json":
+        runJson = value;
+        break;
+      default:
+        return undefined;
     }
-    values.set(flag, value);
-  }
-  const artifactsDir = values.get("--artifacts");
-  const runJson = values.get("--run-json");
-  const decide = values.get("--decide");
-  const listing = values.get("--listing");
-  if (decide !== undefined || listing !== undefined) {
-    return decide === undefined || listing === undefined ||
-        artifactsDir !== undefined || runJson !== undefined
-      ? undefined
-      : { decide, listing };
   }
   if (artifactsDir === undefined) return undefined;
   return { artifactsDir, ...(runJson === undefined ? {} : { runJson }) };
+}
+
+/**
+ * The payload and the listing a `--decide` command line names; undefined for
+ * any other command line.
+ */
+export function parseDecideArgs(
+  args: readonly string[],
+): { payload: string; listing: string } | undefined {
+  const [decide, payload, list, listing, ...rest] = args;
+  return decide === "--decide" && payload !== undefined &&
+      list === "--listing" && listing !== undefined && rest.length === 0
+    ? { payload, listing }
+    : undefined;
 }
 
 /** The member list an environment carries: comma-separated numeric ids. */
@@ -450,17 +455,13 @@ export async function main(
   args: readonly string[],
   deps: RelayDeps,
 ): Promise<number> {
-  const parsed = parseRelayArgs(args);
-  if (parsed === undefined) {
-    console.error(USAGE);
-    return 2;
-  }
   const { env = Deno.env.get, print = console.log, ...shipping } = deps;
-  if ("decide" in parsed) {
+  const deciding = parseDecideArgs(args);
+  if (deciding !== undefined) {
     const run = runFactsOfPayload(
-      JSON.parse(await Deno.readTextFile(parsed.decide)),
+      JSON.parse(await Deno.readTextFile(deciding.payload)),
     );
-    const listed = (await Deno.readTextFile(parsed.listing)).split("\n")
+    const listed = (await Deno.readTextFile(deciding.listing)).split("\n")
       .filter((name) => name.length > 0);
     const { ships, lone } = decideRun(run, memberActorIdsOf(env), listed);
     console.error(
@@ -472,6 +473,11 @@ export async function main(
     print(`attempt=${run.runAttempt}`);
     if (lone !== undefined) print(`lone=${lone}`);
     return 0;
+  }
+  const parsed = parseRelayArgs(args);
+  if (parsed === undefined) {
+    console.error(USAGE);
+    return 2;
   }
   const payloadPath = parsed.runJson ?? readEnv("GITHUB_EVENT_PATH", env);
   if (payloadPath === undefined) {

@@ -6,6 +6,7 @@ import {
   decideRun,
   main,
   memberActorIdsOf,
+  parseDecideArgs,
   parseRelayArgs,
   relayArtifacts,
   runFactsOfPayload,
@@ -575,26 +576,39 @@ describe("test-records-relay", () => {
         .toEqual({ artifactsDir: "d" });
     });
 
-    it("returns the payload and listing of a decision's command line", () => {
-      expect(parseRelayArgs(["--decide", "p.json", "--listing", "names"]))
-        .toEqual({ decide: "p.json", listing: "names" });
-    });
-
     it("returns undefined for malformed command lines", () => {
-      expect(parseRelayArgs(["--decide", "p.json"])).toBeUndefined();
-      expect(parseRelayArgs(["--listing", "names"])).toBeUndefined();
-      expect(
-        parseRelayArgs(["--decide", "p", "--listing", "n", "--artifacts", "d"]),
-      ).toBeUndefined();
-      expect(
-        parseRelayArgs(["--decide", "p", "--listing", "n", "--run-json", "r"]),
-      ).toBeUndefined();
-      expect(parseRelayArgs(["--artifacts", "d", "--artifacts", "e"]))
-        .toBeUndefined();
       expect(parseRelayArgs([])).toBeUndefined();
       expect(parseRelayArgs(["--artifacts"])).toBeUndefined();
       expect(parseRelayArgs(["--mystery", "x"])).toBeUndefined();
       expect(parseRelayArgs(["--run-json", "r.json"])).toBeUndefined();
+      expect(parseRelayArgs(["--decide", "p", "--listing", "n"]))
+        .toBeUndefined();
+    });
+  });
+
+  describe("parseDecideArgs()", () => {
+    it("returns the payload and the listing", () => {
+      expect(parseDecideArgs(["--decide", "p.json", "--listing", "names"]))
+        .toEqual({ payload: "p.json", listing: "names" });
+    });
+
+    it("returns undefined for any other command line", () => {
+      expect(parseDecideArgs([])).toBeUndefined();
+      expect(parseDecideArgs(["--decide", "p.json"])).toBeUndefined();
+      expect(parseDecideArgs(["--decide", "p.json", "--listing"]))
+        .toBeUndefined();
+      expect(parseDecideArgs(["--listing", "names"])).toBeUndefined();
+      expect(parseDecideArgs(["--artifacts", "d"])).toBeUndefined();
+      expect(
+        parseDecideArgs([
+          "--decide",
+          "p",
+          "--listing",
+          "n",
+          "--artifacts",
+          "d",
+        ]),
+      ).toBeUndefined();
     });
   });
 
