@@ -91,12 +91,13 @@ export type EventBindingTarget =
   | { readonly kind: "Handler"; readonly handler: number }
   | { readonly kind: "VerbRef" | "FieldRef"; readonly reference: unknown };
 
-/** One argument to a declared gesture. The host supplies handle arguments. */
+/** One argument to a declared gesture. The host supplies handles and payloads. */
 export type EventArgument =
   | { readonly kind: "Column"; readonly field: number }
   | { readonly kind: "Compute"; readonly function: number }
   | { readonly kind: "Handle"; readonly name: string }
-  | { readonly kind: "Constant"; readonly value: number };
+  | { readonly kind: "Constant"; readonly value: number }
+  | { readonly kind: "Payload"; readonly name: string };
 
 /** An event's core-side lookup. */
 export interface EventLookup {

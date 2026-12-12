@@ -400,12 +400,20 @@ export class Renderer {
       anchor: atPath(fragment, path),
     }));
     for (
-      const [bindingIndex, { path, eventType, names }] of blueprint.events
+      const [bindingIndex, { path, eventType, handles, payload }] of blueprint
+        .events
         .entries()
     ) {
       const element = atPath(fragment, path) as DomElement;
       const listener: EventListener = (event) => {
-        this.#dispatch(instance, element, bindingIndex, event, names);
+        this.#dispatch(
+          instance,
+          element,
+          bindingIndex,
+          event,
+          handles,
+          payload,
+        );
       };
       element.addEventListener(eventType, listener);
       cleanups.push(() => element.removeEventListener(eventType, listener));
@@ -702,7 +710,8 @@ export class Renderer {
     element: DomElement,
     bindingIndex: number,
     event: Event,
-    names: readonly string[],
+    handleNames: readonly string[],
+    payloadNames: readonly string[],
   ): void {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
@@ -711,13 +720,14 @@ export class Renderer {
     if (
       Reflect.get(event, "isComposing") === true ||
       (this.#composing && (EDITING_EVENTS.has(event.type) ||
-        (names.includes("value") && element.contains(this.#composing))))
+        ((handleNames.includes("value") || payloadNames.includes("value")) &&
+          element.contains(this.#composing))))
     ) {
       if (event.type === "cf-submit") event.preventDefault();
       return;
     }
 
-    const handles = Object.fromEntries(names.map((name) => {
+    const handles = Object.fromEntries(handleNames.map((name) => {
       const result = this.#options.components?.readHandle?.(
         element,
         event,
@@ -728,11 +738,24 @@ export class Renderer {
         result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
+    const detail: unknown = payloadNames.length
+      ? Reflect.get(event, "detail")
+      : undefined;
+    const payload = Object.fromEntries(payloadNames.flatMap((name) => {
+      const property = detail !== null && typeof detail === "object"
+        ? Object.getOwnPropertyDescriptor(detail, name)
+        : undefined;
+      const value = property
+        ? scalarEventValue(property.value)
+        : handleValue(element, event, name);
+      return value === undefined ? [] : [[name, value] as const];
+    }));
     this.#options.onEvent?.({
       instance,
       bindingIndex,
       eventType: event.type,
       handles,
+      ...(payloadNames.length > 0 ? { payload } : {}),
     });
   }
 }
@@ -855,15 +878,20 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
 }
 
 /** Reads a declared value from the event or its bound element. */
-function handleValue(element: DomElement, event: Event, name: string): unknown {
+function handleValue(element: DomElement, event: Event, name: string) {
   for (const source of [event, element]) {
-    const value = Reflect.get(source, name);
-    switch (typeof value) {
-      case "string":
-      case "boolean":
-      case "number":
-      case "bigint":
-        return value;
-    }
+    const value = scalarEventValue(Reflect.get(source, name));
+    if (value !== undefined) return value;
+  }
+}
+
+/** Copies only scalar data into an event argument. */
+function scalarEventValue(value: unknown) {
+  switch (typeof value) {
+    case "string":
+    case "boolean":
+    case "number":
+    case "bigint":
+      return value;
   }
 }

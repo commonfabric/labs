@@ -62,3 +62,16 @@ with strict null checking. The checker inspects instantiated callable return
 types and individual inferred return branches for invalid stored shapes. It
 resolves chained indexed access with the supplied generic arguments and traces
 writes through stable local aliases of an object.
+
+## View lowering
+
+View lowering emits empty content for Boolean and undefined children. A child
+that mixes Boolean and renderable values needs an explicit conditional. An `&&`
+child also needs an explicit conditional if its left operand can render a falsy
+value such as zero. Keyed JSX lists use the standard array `map` method with
+traced row identity.
+
+Event binding projects captured values from the view row. For event-supplied
+arguments, bind scalar values with `Payload` and references with `Handle`. DOM
+event names are normalized to their browser spellings. Capture-phase bindings
+receive a source diagnostic.

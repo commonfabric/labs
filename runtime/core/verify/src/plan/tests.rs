@@ -810,6 +810,33 @@ fn event_mut(plan: &mut ExecutablePlan) -> &mut EventBinding {
     events.values_mut().next().unwrap()
 }
 
+#[test]
+fn verifies_scalar_payloads_and_reserves_handles_for_references() {
+    let mut plan = query_fixture();
+    event_mut(&mut plan).arguments.insert(
+        FIELD,
+        EventArgument::Payload {
+            name: "count".into(),
+        },
+    );
+    let bytes = encode_executable(&plan).unwrap();
+    let plan = decode_executable(&bytes).unwrap();
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidEventBinding, |plan| {
+        event_mut(plan)
+            .arguments
+            .insert(FIELD, EventArgument::Payload { name: "".into() });
+    });
+    mutation(&plan, InvalidReferenceOrigin, |plan| {
+        event_mut(plan).arguments.insert(
+            FIELD,
+            EventArgument::Handle {
+                name: "count".into(),
+            },
+        );
+    });
+}
+
 #[derive(Clone, Copy)]
 enum Observation {
     Read,

@@ -92,10 +92,13 @@ the list's key lookup.
 [Custom element move behavior](https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-conformance)
 
 `onEvent` receives the instance reference, binding index, event type, and
-declared handle values. During IME composition the renderer suppresses editing
-and submit events, including `cf-submit`, `keydown`, `keypress`, `cf-keydown`,
-and `cf-keypress`. It keeps the latest core value write for each composing
-control's destination and applies it on `compositionend`. The optional
+declared handle values. When the binding declares scalar payload fields,
+`onEvent` also receives `payload`. The renderer reads those fields from the
+event's own detail data and falls back to scalar event or element fields when
+the detail field is absent. During IME composition the renderer suppresses
+editing and submit events, including `cf-submit`, `keydown`, `keypress`,
+`cf-keydown`, and `cf-keypress`. It keeps the latest core value write for each
+composing control's destination and applies it on `compositionend`. The optional
 `onDeferredIssue` callback receives sink violations from these deferred writes.
 
 `ComponentBindingRegistry` can bind component properties and supply handle

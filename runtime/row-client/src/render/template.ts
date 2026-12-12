@@ -24,7 +24,8 @@ interface ConstantTarget extends Target {
 interface EventTarget {
   readonly path: Path;
   readonly eventType: string;
-  readonly names: readonly string[];
+  readonly handles: readonly string[];
+  readonly payload: readonly string[];
 }
 
 interface RegionTarget {
@@ -173,7 +174,7 @@ export function compileTemplate(
           }
         }
         for (const [eventType, binding] of node.events) {
-          events.push({ path, eventType, names: handleNames(binding) });
+          events.push({ path, eventType, ...eventInputs(binding) });
         }
         parent.insertBefore(element, null);
         for (const child of node.children) {
@@ -220,9 +221,10 @@ function childContainer(node: DomNode): DomNode {
   return node;
 }
 
-/** Collects declared handles from the gesture and its lookup arguments. */
-function handleNames(binding: EventBinding): string[] {
-  const names = new Set<string>();
+/** Collects host-supplied arguments for the gesture and its lookups. */
+function eventInputs(binding: EventBinding) {
+  const handles = new Set<string>();
+  const payload = new Set<string>();
   for (
     const args of [
       binding.arguments,
@@ -230,8 +232,9 @@ function handleNames(binding: EventBinding): string[] {
     ]
   ) {
     for (const argument of args.values()) {
-      if (argument.kind === "Handle") names.add(argument.name);
+      if (argument.kind === "Handle") handles.add(argument.name);
+      if (argument.kind === "Payload") payload.add(argument.name);
     }
   }
-  return [...names];
+  return { handles: [...handles], payload: [...payload] };
 }

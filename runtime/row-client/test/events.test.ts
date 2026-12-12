@@ -2,7 +2,12 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import type { Change, RenderEvent, RenderIssue } from "../src/mod.ts";
+import type {
+  Change,
+  EventArgument,
+  RenderEvent,
+  RenderIssue,
+} from "../src/mod.ts";
 import {
   binding,
   element,
@@ -89,6 +94,50 @@ describe("events", () => {
       },
       { instance: 3, bindingIndex: 0, eventType: "submit", handles: {} },
     ]);
+  });
+
+  it("sends only declared scalar detail values separately from reference handles", () => {
+    const events: RenderEvent[] = [];
+    const card = { id: "card" };
+    const { root, renderer } = fixture({
+      onEvent: (event) => events.push(event),
+      components: {
+        readHandle: (_element, _event, name) =>
+          name === "card" ? { handled: true, value: card } : { handled: false },
+      },
+    });
+    const gesture = binding("card");
+    const args = new Map<number, EventArgument>(gesture.arguments);
+    args.set(2, { kind: "Payload", name: "value" });
+    args.set(3, { kind: "Payload", name: "invalid" });
+    renderer.registerTemplate(
+      key(1),
+      template({
+        kind: "Component",
+        component: "cf-input",
+        properties: new Map(),
+        children: [],
+        events: new Map([["cf-submit", { ...gesture, arguments: args }]]),
+      }),
+    );
+    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    const [input] = root.elements("cf-input");
+    input.value = "old";
+    const detail = {
+      value: "renamed",
+      invalid: card,
+      get ignored(): never {
+        throw new Error("Undeclared payload field");
+      },
+    };
+    input.dispatch(new CustomEvent("cf-submit", { detail }));
+    expect(events).toEqual([{
+      instance: 1,
+      bindingIndex: 0,
+      eventType: "cf-submit",
+      handles: { card },
+      payload: { value: "renamed" },
+    }]);
   });
 
   it("suppresses editing and submit events during IME composition even without a value handle", () => {

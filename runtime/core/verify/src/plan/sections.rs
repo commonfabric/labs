@@ -564,6 +564,17 @@ impl Schema<'_> {
                 )?;
                 expected.ty
             }
+            EventArgument::Payload { name } => {
+                require(
+                    !name.to_utf16().is_empty()
+                        && matches!(
+                            self.ty(expected.ty)?,
+                            TypeDef::String | TypeDef::Bool | TypeDef::Number | TypeDef::Int
+                        ),
+                    InvalidEventBinding,
+                )?;
+                expected.ty
+            }
         };
         self.storable(actual)?;
         self.binding_type(actual, expected)
