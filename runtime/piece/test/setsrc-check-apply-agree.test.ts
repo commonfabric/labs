@@ -14,6 +14,7 @@ import { expect } from "@std/expect";
 import { stub } from "@std/testing/mock";
 import { createSession, Identity } from "@commonfabric/identity";
 import {
+  getPatternIdentityRef,
   getPieceSourceSnapshot,
   Runtime,
   type RuntimeProgram,
@@ -169,7 +170,8 @@ describe("setsrc-check-apply-agree", () => {
   ): Promise<Verdict | string> {
     const piece = await start();
     const arranged = await arrange(piece);
-    const before = getPieceSourceSnapshot(piece.getCell())?.pattern;
+    // The pointer alone: a row's source log need not validate.
+    const before = getPatternIdentityRef(piece.getCell());
     const load = runtime.patternManager.loadPatternByIdentity.bind(
       runtime.patternManager,
     );

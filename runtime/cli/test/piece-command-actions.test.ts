@@ -1105,7 +1105,7 @@ describe("piece-command-actions", () => {
       const servedRuntime = new Runtime({
         apiUrl: new URL("http://localhost:9999"),
         storageManager: Object.assign(servedStorage, {
-          serverFlags: () => Promise.resolve({}),
+          serverFlags: () => Promise.resolve({ patternLifecycle: true }),
           runPatternLifecycle: (
             _space: unknown,
             verb: string,
@@ -1216,7 +1216,7 @@ describe("piece-command-actions", () => {
       const servedRuntime = new Runtime({
         apiUrl: new URL("http://localhost:9999"),
         storageManager: Object.assign(servedStorage, {
-          serverFlags: () => Promise.resolve({}),
+          serverFlags: () => Promise.resolve({ patternLifecycle: true }),
           runPatternLifecycle: (
             _space: unknown,
             _verb: string,

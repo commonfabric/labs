@@ -6168,8 +6168,18 @@ export class PieceController<T = unknown> {
       // A rejection is not evidence that setup did not commit: syncPattern()
       // and result pull both run after the atomic setup. Keep mutation versions
       // monotonic and reload the schema attached to the durable winner.
+      // The refresh does not answer for the mutation: a refusal the caller
+      // acts on (a pin that no longer holds, a held id) stays the error
+      // thrown when the current pattern then fails to load for the refresh.
       if (this.#latestSuccessfulMutationVersion <= mutationVersion) {
-        await this.#refreshCellSchema(this.#mutationVersion);
+        await this.#refreshCellSchema(this.#mutationVersion).catch(
+          (refreshFailure) =>
+            pieceUpdateLogger.warn("mutation-refresh-failed", () => [
+              "the schema refresh after a failed mutation failed;",
+              `the mutation's own error is thrown (${this.#cell.space})`,
+              refreshFailure,
+            ]),
+        );
       }
       throw error;
     }
@@ -6987,7 +6997,18 @@ function assertSourceUpdatePreconditions(
         (what === "check" ? "given." : "proved against."),
     );
   }
-  assertRevisionPin(state, expectedRevision, what);
+  if (what === "write") {
+    assertRevisionPin(state, expectedRevision, what);
+  } else if (
+    expectedRevision !== undefined && state.revisionId !== expectedRevision
+  ) {
+    const where = (revision: string | null) =>
+      revision === null ? "is empty" : `ends at revision ${revision}`;
+    throw new PieceSourceChangedError(
+      `The piece's source log ${where(state.revisionId)}, not the one that ` +
+        `${where(expectedRevision)} this check was given.`,
+    );
+  }
   if (!anyPin) return undefined;
   if (
     loaded.identity !== state.pattern.identity ||
@@ -7011,7 +7032,7 @@ function assertSourceUpdatePreconditions(
 function assertRevisionPin(
   expected: PieceSourceSnapshot,
   pinned: string | null | undefined,
-  what: "change" | "write" | "check",
+  what: "change" | "write",
 ): void {
   if (pinned === undefined || expected.revisionId === pinned) return;
   throw new PieceSourceChangedError(

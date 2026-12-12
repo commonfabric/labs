@@ -1629,7 +1629,7 @@ describe("cli piece parsing", () => {
     const runtime = {
       experimental: { serverExecution: true },
       storageManager: {
-        serverFlags: () => Promise.resolve({}),
+        serverFlags: () => Promise.resolve({ patternLifecycle: true }),
         runPatternLifecycle: (
           _space: unknown,
           verb: string,
@@ -6337,7 +6337,8 @@ describe("cli piece parsing", () => {
             get: () => Promise.reject(passed),
           } as any),
         resolvePieceAddress: () => Promise.resolve(PIECE),
-        getPinnedProgramFromFile: () => Promise.resolve({} as any),
+        getPinnedProgramFromFile: () =>
+          Promise.resolve({ main: "/main.tsx", files: [] }),
       };
       const config = {
         apiUrl: API_URL,

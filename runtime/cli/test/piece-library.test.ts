@@ -672,7 +672,10 @@ export default pattern<{ title: string; settings: string | Record<string, string
           },
         );
 
-        expect(answers).toEqual([true, true, false, undefined, undefined]);
+        // The older server's scopes are a field it does not advertise beside
+        // `patternLifecycle`, so the probe answers as the sending connection
+        // would: not taken.
+        expect(answers).toEqual([true, true, false, false, undefined]);
         expect(asked).toEqual([space, space, space, space, space]);
       });
     });
