@@ -131,9 +131,37 @@ on loopback: script that runs on any of them can make model calls.
 `runtime/toolshed/routes/first-party-routes.test.ts` checks the refusal and the
 exception on the whole app.
 
-A proof may name the toolshed's public origin (`API_URL`) as well as the
-authority a request was sent to. The server's own runtimes sign for the public
-origin, and `API_INTERNAL_URL` sends their requests to the server's own listener.
+Refusing other origins does not stop a page on a domain that resolves to the
+toolshed's address. A site can make its domain name resolve to the address a
+toolshed listens on, such as `127.0.0.1` for a local development toolshed. This
+is called DNS rebinding. The site's page then sends the toolshed requests that
+are same-origin for the browser, so no CORS check applies. Those requests carry
+the site's host in their `Host` header, and proofs signed with a key the page
+generated. Certificate validation stops this for a toolshed reached over HTTPS,
+but not for one reached over plain HTTP. So the toolshed refuses a request to a
+protected route unless the host it names is one the toolshed is reached at:
+
+- the host of `API_URL`, the public origin;
+- the host of `API_INTERNAL_URL`, the listener the server's own runtimes send
+  their requests to;
+- the host of `SANDBOX_TOOLSHED_URL`, the origin sandboxes call it at;
+- `localhost`, or an IP address.
+
+No site can make `localhost` or an IP address resolve to another address. So a
+page's same-origin requests name `localhost` or an IP address only if the page
+was loaded from that address. Only the host name is compared, not the port. The
+attack needs a name the site controls, and none of the names above is one. A
+deployment that answers to another name sets `API_URL` to it. A reverse proxy in
+front of a toolshed reached over plain HTTP must pass the client's `Host` header
+on unchanged. A proxy that replaces it with the address it forwards to makes
+every request name that address, which the check admits.
+
+A proof may name the authority the request was sent to, or the authority of any
+of those three origins. The server's own runtimes sign for the public origin,
+and `API_INTERNAL_URL` sends their requests to the server's own listener. The
+space invitation and meeting room routes are different: they allow requests
+from any origin, and their proofs must name the public origin whatever host the
+request names.
 
 ## Request Proof Format
 
@@ -233,6 +261,9 @@ above: it has its own DID-key verification path.
   covered by the proof.
 - A proof cannot be reused across another host because the authority is covered
   by the proof.
+- A web page whose domain name resolves to the toolshed's address cannot call a
+  protected route, because the toolshed refuses a request naming a host it is
+  not reached at.
 - A body cannot be changed after the proof is attached because
   `CF-Request-Body-SHA256` is verified and covered by the proof when a body is
   present.
