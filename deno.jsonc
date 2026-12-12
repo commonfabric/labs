@@ -41,6 +41,7 @@
     "./runtime/navigation",
     "./runtime/pattern-index",
     "./runtime/piece",
+    "./runtime/row-client",
     "./runtime/runner",
     "./runtime/runtime-client",
     "./runtime/shell",

@@ -161,6 +161,7 @@ const DIRS = [
   "runtime/pattern-index",
   "runtime/piece",
   "base/platform",
+  "runtime/row-client",
   "runtime/runner",
   "runtime/runtime-client",
   "base/schema-generator/src",
