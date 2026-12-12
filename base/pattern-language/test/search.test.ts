@@ -11,11 +11,9 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { expect } from "@std/expect";
 
-import vectors from "../../../runtime/core/oplib/vectors/search.json" with {
-  type: "json",
-};
 import { searchLog } from "../src/search-log.ts";
 import { tokenize } from "../src/tokenizer.ts";
+import vectors from "./vectors/search.json" with { type: "json" };
 
 function vectorText(value: unknown): string {
   if (typeof value === "string") return value;

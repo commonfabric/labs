@@ -23,6 +23,8 @@ STORE = {"pagesRead", "storeBytesRead", "syncs"}
 CONTROL_COUNTS = {"rowsRead", "rowsWritten", "pagesRead", "syncs", "roundTrips", "coreEntries", "wireBytes"}
 DURABLE_COUNTS = {"logRowsWritten", "eventRowsWritten", "indexEntriesWritten", "changeIndexEntriesWritten"}
 MIXED_COUNTS = {"plansEvaluated", "plansLoaded", "plansSent"}
+TRACE_COUNTS = ("events_checked", "authorization_decisions", "syncs", "full_syncs")
+CASE_FIELDS = ("workload", "operation", "size", "plans")
 NO_COUNTERPART = {
     "Search targets": "Today's runtime has no server search (TGT-16).",
     "Mixed-kind targets": "Today's runtime has no mixed-kind collection (TGT-16).",
@@ -370,9 +372,88 @@ def over_budget(median_ms, p95_ms, target):
     return median_ms > budget_ms(target.median) or p95_ms > budget_ms(target.p95)
 
 
-def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targets):
+def trace_count(case, arm, record, field):
+    """Read one exact count from a native figure or the target report's counts."""
+    counts = record.get("counts", {})
+    if not isinstance(counts, dict):
+        raise ValueError(f"T-TGT-13 {case}: invalid {arm} counts")
+    value = counts.get(field, record.get(field))
+    if isinstance(value, dict) and valid_count(value, False) and value["min"] == value["max"]:
+        value = value["min"]
+    top_level = record.get(field, value)
+    if not counter(value) or not counter(top_level) or top_level != value:
+        raise ValueError(f"T-TGT-13 {case}: missing or invalid {arm} {field}")
+    return value
+
+
+def check_trace(case, rows, documents):
+    """Compare the counters emitted by the two TGT-41 storage arms."""
+    for field in TRACE_COUNTS:
+        left = trace_count(case, "rows", rows, field)
+        right = trace_count(case, "documents", documents, field)
+        if left != right:
+            raise ValueError(f"T-TGT-13 {case}: {field} differs (rows={left}, documents={right})")
+    for field in (*CASE_FIELDS, "endpoint", "hardware"):
+        if rows.get(field) != documents.get(field):
+            raise ValueError(f"T-TGT-13 {case}: {field} differs")
+
+
+def storage_arms(records, *, native=False):
+    """Separate main-report figures or native harness records by storage arm."""
+    rows, documents = {}, {}
+    for position, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise ValueError("Expected a figure object")
+        if native:
+            if position == 0 and record.get("kind") == "metadata" and "arm" not in record:
+                continue
+            key = tuple(record.get(field) for field in CASE_FIELDS)
+            if (record.get("kind") != "figure" or not all(map(description, key[:2]))
+                    or not all(map(counter, key[2:]))):
+                raise ValueError(f"T-TGT-13: invalid native figure {key}")
+        else:
+            key = record.get("target")
+            if not description(key):
+                raise ValueError("Each observation needs a target identifier")
+        arm = record.get("arm", None if native else "rows")
+        if arm not in ("rows", "documents"):
+            raise ValueError(f"T-TGT-13 {key}: unknown arm {arm}")
+        group = rows if arm == "rows" else documents
+        if key in group:
+            raise ValueError(f"T-TGT-13 {key}: duplicate {arm} figure")
+        group[key] = record
+    if native and rows.keys() != documents.keys():
+        raise ValueError(f"T-TGT-13: unmatched native figures {sorted(rows.keys() ^ documents.keys())}")
+    return rows, documents
+
+
+def check_native_pairs(records):
+    """Check native JSONL counters independently of publication qualification."""
+    rows, documents = storage_arms(records, native=True)
+    if not rows:
+        raise ValueError("T-TGT-13: no native figures")
+    for case, row in rows.items():
+        document = documents[case]
+        for record in (row, document):
+            if not counter(record.get("samples")) or record["samples"] < 300:
+                raise ValueError(f"T-TGT-13 {case}: expected at least 300 samples")
+        if row["samples"] != document["samples"]:
+            raise ValueError(f"T-TGT-13 {case}: samples differ")
+        check_trace(case, row, document)
+    return len(rows)
+
+
+def figure_text(figure):
+    return (f"{times(figure)}. {counts_text(figure)}. {figure['endpoint']}. "
+            f"{figure['scope']}. {figure['hardware']}.")
+
+
+def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targets, documents=None):
+    documents = documents or {}
     rows = []
     misses = []
+    if documents.keys() - figures.keys():
+        raise ValueError(f"T-TGT-13: missing rows figures for {sorted(documents.keys() - figures.keys())}")
     for unused, kind in ((controls.keys() - target_data.keys(), "controls"), (figures.keys() - target_data.keys(), "figures")):
         if unused:
             raise ValueError(f"Unknown targets in {kind}: {sorted(unused)}")
@@ -394,7 +475,18 @@ def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targ
             validate_record(f"{label} engine", figure, required_target_counts(target))
             if isinstance(control, dict) and control["endpoint"] != figure["endpoint"]:
                 raise ValueError(f"{label}: control and engine endpoints differ")
-            observed = f"{times(figure)}. {counts_text(figure)}. {figure['endpoint']}. {figure['scope']}. {figure['hardware']}."
+            document = documents.get(label)
+            observed = figure_text(figure)
+            if document is not None:
+                validate_record(f"{label} documents", document, required_target_counts(target))
+                check_trace(label, figure, document)
+                if figure["count"] != document["count"]:
+                    raise ValueError(f"T-TGT-13 {label}: samples differ")
+                if check_targets and document.get("referenceQualified") is not True:
+                    raise ValueError(f"T-TGT-13 {label}: documents require reference-hardware evidence")
+                observed = f"Rows: {observed} Documents: {figure_text(document)}"
+            elif check_targets or "arm" in figure:
+                raise ValueError(f"T-TGT-13 {label}: missing documents figure")
             if over_budget(figure["medianMs"], figure["p95Ms"], target):
                 status.append("Target miss")
             if figure["medianMs"] > 5 * floor_median or figure["p95Ms"] > 5 * floor_p95:
@@ -459,7 +551,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--floor", action="append", type=Path, default=[])
     parser.add_argument("--control", action="append", type=Path, default=[])
-    parser.add_argument("--figures", action="append", type=Path, default=[])
+    parser.add_argument("--figures", action="append", type=Path, default=[],
+                        help="Target figures. For TGT-41 supply arms rows and documents with "
+                             "events_checked, authorization_decisions, syncs and full_syncs.")
+    parser.add_argument("--check-matched", action="extend", nargs="+", type=Path, default=[],
+                        help="Check native rows/documents JSONL trace counts only, outside publication.")
     parser.add_argument("--run-floor", action="append", default=[])
     parser.add_argument("--run-control", action="append", default=[])
     parser.add_argument("--expected-main-revision", metavar="SHA",
@@ -469,9 +565,16 @@ def main(argv=None):
                         help="Check local floors, including dirty or unstamped builds, outside publication.")
     parser.add_argument("--check-targets", action="store_true")
     args = parser.parse_args(argv)
+    if args.check_matched and (args.floor or args.control or args.figures or args.run_floor
+                               or args.run_control or args.check_targets or args.smoke or args.expected_main_revision):
+        parser.error("--check-matched accepts only native comparison files")
     if args.smoke and (args.control or args.run_control or args.figures or args.check_targets):
         parser.error("--smoke accepts floor evidence only")
     try:
+        if args.check_matched:
+            total = sum(check_native_pairs(read_commands([path], [])) for path in args.check_matched)
+            print(f"T-TGT-13: matched trace counts for {total} native pairs (outside publication)")
+            return 0
         pinned_main = args.expected_main_revision
         if not args.smoke and not valid_revision(pinned_main):
             raise ValueError("Publication requires --expected-main-revision with a full commit hash")
@@ -487,13 +590,14 @@ def main(argv=None):
             if pinned_commit.returncode or pinned_commit.stdout.strip() != pinned_main:
                 raise ValueError(f"--expected-main-revision {pinned_main} must name a local Git commit")
             controls = index(read_commands(args.control, args.run_control), "target")
-            figures = index(read_commands(args.figures, []), "target")
+            figures, documents = storage_arms(read_commands(args.figures, []))
             revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
             dirty = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
             if dirty:
                 raise ValueError("Publication requires a clean checkout")
             require_clean_evidence(floors, revision=revision)
             require_clean_evidence(figures, revision=revision)
+            require_clean_evidence(documents, revision=revision)
             measured_controls = {
                 key: record for key, record in controls.items() if record.get("noCounterpart") is not True
             }
@@ -501,10 +605,11 @@ def main(argv=None):
                 measured_controls, revision=pinned_main, revision_field="mainRevision",
                 source="pinned main",
             )
-            rows, misses = report(floors, controls, figures, target_data,
+            rows, misses = report(floors, controls, figures, target_data, documents=documents,
                                    sqlite_vectors=args.sqlite_vectors, check_targets=args.check_targets)
     except (OSError, OverflowError, ValueError, subprocess.CalledProcessError) as error:
-        print(f"T-TGT-1: {error}", file=sys.stderr)
+        prefix = "" if str(error).startswith("T-TGT-13") else "T-TGT-1: "
+        print(f"{prefix}{error}", file=sys.stderr)
         return 1
 
     print(f"# {'Floor smoke check' if args.smoke else 'Compiled row runtime results'}\n")
