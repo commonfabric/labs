@@ -4155,3 +4155,112 @@ fn native_property_holes_require_browser_scalar_types() {
         verify_plan(&plan).unwrap();
     }
 }
+
+#[test]
+fn installation_intersects_text_editor_slots_by_hole_identity() {
+    let mut plan = query_fixture();
+    let relation = plan.relations.get_mut(&RELATION).unwrap();
+    relation.scope = Scope::PerSession;
+    let column = relation.fields.get_mut(&FIELD).unwrap();
+    column.ty = field(STRING);
+    column.default = None;
+    plan.types[ROW.0 as usize] = TypeDef::Row {
+        fields: [(FIELD, field(STRING))].into(),
+    };
+    plan.functions[3].body.instructions[0] = instruction(
+        Some(INT),
+        Operation::Constant {
+            constant: ConstantId(0),
+        },
+    );
+    let writer = &mut plan.functions[0];
+    writer
+        .effects
+        .writes_through_parameters
+        .insert(FIELD_PARAM, [FIELD].into());
+    plan.handlers.get_mut(&HANDLE).unwrap().effects = writer.effects.clone();
+    let input = InputId(1);
+    let event = EventBinding {
+        target: EventBindingTarget::FieldRef {
+            reference: Binding::Input { input },
+        },
+        argument_row_type: ROW,
+        arguments: [(
+            FIELD,
+            EventArgument::Payload {
+                name: "value".into(),
+            },
+        )]
+        .into(),
+        lookups: vec![],
+        session_reads: Default::default(),
+        prediction: Prediction::ConfirmedOnly,
+    };
+    let component = |id, event| TemplateNode::Component {
+        component: "cf-textarea".into(),
+        properties: [("value".into(), Attribute::Hole { hole: HoleId(id) })].into(),
+        children: vec![],
+        events: [("cf-change".into(), event)].into(),
+    };
+    let handler = EventBinding {
+        target: EventBindingTarget::Handler { handler: HANDLE },
+        prediction: Prediction::SessionLocal,
+        ..event.clone()
+    };
+    let mut wrong = event.clone();
+    wrong.arguments.insert(
+        FIELD,
+        EventArgument::Payload {
+            name: "other".into(),
+        },
+    );
+    let mut ambiguous = component(3, event.clone());
+    let TemplateNode::Component { events, .. } = &mut ambiguous else {
+        unreachable!()
+    };
+    events.insert("cf-input".into(), event.clone());
+    let template = plan.templates.get_mut(&TEMPLATE).unwrap();
+    for id in 0..5 {
+        template.holes.insert(
+            HoleId(id),
+            Hole {
+                field: FIELD,
+                ty: STRING,
+                sink: SinkClass::ComponentProperty {
+                    property: "value".into(),
+                },
+            },
+        );
+    }
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            component(0, event.clone()),
+            component(0, event.clone()),
+            component(1, handler.clone()),
+            component(2, wrong),
+            ambiguous,
+            component(4, event),
+            component(4, handler),
+        ],
+    };
+    let installed = InstalledPlan::install(
+        &encode_executable(&plan).unwrap(),
+        executable_hash(&plan).unwrap(),
+    )
+    .unwrap();
+    let checked = installed.verified();
+    for id in 0..5 {
+        let hole = &checked.templates[&TEMPLATE].holes[&HoleId(id)];
+        assert_eq!(
+            checked
+                .text_editor(hole)
+                .map(|slot| (slot.input, slot.row_type, slot.field)),
+            (id < 2).then_some((input, ROW, FIELD)),
+            "hole {id}"
+        );
+        assert_eq!(
+            checked.text_editor(&plan.templates[&TEMPLATE].holes[&HoleId(id)]),
+            None
+        );
+    }
+}

@@ -485,6 +485,7 @@ fn run(plan: &ExecutablePlan, bit: i64, membership: bool) -> (Vec<u8>, Vec<u8>) 
     let verified = installed.verified();
     let derived = verified.function_labels(MAIN).unwrap();
     assert_ne!(derived, LabelExpr::Dynamic);
+    assert_eq!(verified.static_result(MAIN), Some(&derived));
     assert_eq!(
         verified.site_label(&LabelTarget::FunctionResult { function: MAIN }),
         Some(derived.clone())
@@ -745,4 +746,25 @@ fn map_membership_retains_the_label_of_the_inserted_key() {
     ]);
     body.exit = ret(5);
     reject(plan, declared(PUBLIC));
+}
+
+#[test]
+fn installed_results_use_only_proved_expressions_at_the_selected_site() {
+    let mut plan = helper();
+    let site = LabelTarget::FunctionResult { function: MAIN };
+    for indexed in [both(), LabelExpr::Dynamic, declared(ALICE)] {
+        plan.labels.insert(site.clone(), indexed.clone());
+        let installed = InstalledPlan::install(
+            &encode_executable(&plan).unwrap(),
+            executable_hash(&plan).unwrap(),
+        )
+        .unwrap();
+        let verified = installed.verified();
+        assert_eq!(
+            verified.static_result(MAIN),
+            (indexed != LabelExpr::Dynamic).then_some(&indexed)
+        );
+        assert_eq!(verified.static_result(FunctionId(1)), None);
+        assert_eq!(verified.static_result(FunctionId(2)), None);
+    }
 }

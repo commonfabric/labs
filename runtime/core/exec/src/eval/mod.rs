@@ -7,8 +7,10 @@ use crate::{Datum, Refusal, RowKey, Value, VerifiedPlan, World, cfc::Session};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 
+mod derivations;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod derived;
+pub use derivations::{DerivationCounters, ResultCounts};
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod indexed;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
@@ -80,10 +82,12 @@ pub type Audit<'a> = dyn Fn(&RowKey) -> Result<(), Refusal> + 'a;
 
 /// Snapshot inputs resolved by the authenticated execution host.
 pub struct Evaluator<'a> {
-    pub(crate) plan: &'a ExecutablePlan,
+    pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
     pub session: &'a Session,
     pub identity: &'a SpaceIdentity,
+    /// Optional measurements for trusted execution and replay.
+    pub derivations: Option<&'a DerivationCounters>,
     pub audit: Option<&'a Audit<'a>>,
     pub reader: Option<&'a dyn SnapshotReader>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
@@ -99,7 +103,7 @@ pub struct Evaluator<'a> {
 impl<'a> Evaluator<'a> {
     /// Starts an evaluator from a verifier-issued handle.
     pub fn new(
-        plan: &VerifiedPlan<'a>,
+        plan: &'a VerifiedPlan<'a>,
         world: &'a World,
         session: &'a Session,
         identity: &'a SpaceIdentity,
@@ -107,7 +111,7 @@ impl<'a> Evaluator<'a> {
         writer_authority: &'a PlanTable<RelationId, TimedLabel>,
     ) -> Self {
         Self {
-            plan: plan.executable(),
+            plan,
             world,
             session,
             identity,
@@ -115,6 +119,7 @@ impl<'a> Evaluator<'a> {
             policies: Some(&world.policies),
             writer_authority,
             reader: None,
+            derivations: None,
             audit: None,
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -138,7 +143,7 @@ impl<'a> Evaluator<'a> {
     }
 
     /// Returns the verified executable used for this snapshot.
-    pub fn plan(&self) -> &'a ExecutablePlan {
+    pub fn plan(&self) -> &'a VerifiedPlan<'a> {
         self.plan
     }
 
@@ -214,6 +219,16 @@ impl<'a> Evaluator<'a> {
         args: &[Datum],
         labels: &mut LabelDictionary,
     ) -> Result<TimedLabel, Refusal> {
+        self.expression_label(expr, Some(query), args, labels)
+    }
+
+    fn expression_label(
+        &self,
+        expr: &LabelExpr,
+        query: Option<QueryId>,
+        args: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, Refusal> {
         match expr {
             LabelExpr::Dynamic => Ok(labels.public()),
             LabelExpr::Declared { policy } => self
@@ -244,6 +259,7 @@ impl<'a> Evaluator<'a> {
                     .ok_or(Refusal::Refused),
             },
             LabelExpr::Param { parameter } => {
+                let query = query.ok_or(Refusal::Refused)?;
                 let definition = self.plan().queries.get(&query).ok_or(Refusal::Refused)?;
                 let mut caller = args.iter();
                 for param in &definition.parameters {
@@ -267,7 +283,7 @@ impl<'a> Evaluator<'a> {
             LabelExpr::Join { terms } => {
                 let mut result = None;
                 for term in terms {
-                    let operand = self.view_label(term, query, args, labels)?;
+                    let operand = self.expression_label(term, query, args, labels)?;
                     result = Some(match result {
                         Some(previous) => labels
                             .join_ids(&previous, &operand)
@@ -343,6 +359,18 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<Run, Refusal> {
+        self.execute_handler(handler, args, ingress, labels, budget)
+            .map(|(run, _)| run)
+    }
+
+    fn execute_handler(
+        &self,
+        handler: HandlerId,
+        args: Vec<Datum>,
+        ingress: u64,
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Result<(Run, Option<FunctionId>), Refusal> {
         let definition = self.plan().handlers.get(&handler).ok_or(Refusal::Missing)?;
         for input in args
             .iter()
@@ -380,7 +408,7 @@ impl<'a> Evaluator<'a> {
         let mut world = self.world.clone();
         self.session.context(&mut world, labels);
         self.bind_viewer(&mut world, labels);
-        execute(
+        let run = execute(
             self,
             &world,
             definition.function,
@@ -389,7 +417,9 @@ impl<'a> Evaluator<'a> {
             labels,
             budget,
         )
-        .map_err(|_| Refusal::Refused)
+        .map_err(|_| Refusal::Refused)?;
+        let shared = self.shared_result(definition.function, &run, labels);
+        Ok((run, shared))
     }
 
     /// Preserves observations of unavailable support without publishing partial writes.
@@ -401,7 +431,7 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<Run, Refusal> {
-        let mut run = self.trace_handler(handler, args, ingress, labels, budget)?;
+        let (mut run, shared) = self.execute_handler(handler, args, ingress, labels, budget)?;
         if let Err(fault) = &run.result
             && fault.fault == crate::runtime::RunFault::MissingRow
             && run.observations.rows.iter().any(|key| {
@@ -415,7 +445,17 @@ impl<'a> Evaluator<'a> {
             run.observations.allocations.clear();
             return Ok(run);
         }
-        crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        if let Some(source) = shared {
+            self.record_reuse(source);
+            let result = run.result.as_ref().map_err(|_| Refusal::Refused)?;
+            if !crate::cfc::readable(result, self.session.clearance(), labels)
+                .map_err(|_| Refusal::Refused)?
+            {
+                return Err(Refusal::Refused);
+            }
+        } else {
+            crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        }
         for entry in &run.changes {
             use crate::runtime::Destination;
             let relation = match entry.destination {
@@ -446,6 +486,7 @@ impl<'a> Evaluator<'a> {
             require_available(input, labels)?;
         }
         self.function_in(function, args, &[], ExecutionOrigin::Pure, labels, budget)
+            .map(|(run, _)| run)
     }
 
     /// Accepts path projections from verified guards, including unavailable values.
@@ -457,7 +498,7 @@ impl<'a> Evaluator<'a> {
         origin: ExecutionOrigin,
         labels: &mut LabelDictionary,
         budget: u64,
-    ) -> Result<Run, Refusal> {
+    ) -> Result<(Run, Option<FunctionId>), Refusal> {
         let definition = self
             .plan()
             .functions
@@ -476,7 +517,10 @@ impl<'a> Evaluator<'a> {
             &contextual
         };
         self.check_arguments_except(function, &args, guarded)?;
-        execute(self, world, function, args, origin, labels, budget).map_err(|_| Refusal::Refused)
+        let run = execute(self, world, function, args, origin, labels, budget)
+            .map_err(|_| Refusal::Refused)?;
+        let shared = self.shared_result(function, &run, labels);
+        Ok((run, shared))
     }
 
     pub(crate) fn check_arguments(

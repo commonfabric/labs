@@ -1,6 +1,7 @@
 //! Replays the verifier's paired worlds as authenticated handlers and gestures.
 
 use super::*;
+use commonfabric_core_exec::eval::{DerivationCounters, ResultCounts};
 use commonfabric_core_exec::runtime::{RunFault, Visible, VisibleRun};
 use commonfabric_core_store::schema::Value as Stored;
 use commonfabric_core_verify::InstalledPlan;
@@ -314,7 +315,12 @@ fn replay(
     plan: &ExecutablePlan,
     case: Case,
     bit: u8,
-) -> (VisibleRun, VisibleRun, Result<Vec<Change>, Refusal>) {
+) -> (
+    VisibleRun,
+    VisibleRun,
+    VisibleRun,
+    Result<Vec<Change>, Refusal>,
+) {
     let mut first = baseline(plan);
     let installed = InstalledPlan::install(&first.plans[0].bytes, first.subscription.plan).unwrap();
     let verified = installed.verified();
@@ -324,10 +330,10 @@ fn replay(
         "{case:?}"
     );
     assert_eq!(verified.view_label(VIEW), verified.function_labels(MAIN));
-    assert_eq!(
-        verified.function_labels(plan.handlers[&HANDLER].function),
-        Some(LabelExpr::Dynamic)
-    );
+    let entry = plan.handlers[&HANDLER].function;
+    if entry != MAIN {
+        assert_eq!(verified.function_labels(entry), Some(LabelExpr::Dynamic));
+    }
     // The handler's incoming control label still participates at writes.
     for target in plan.labels.keys() {
         assert_eq!(verified.site_label(target), Some(LabelExpr::Dynamic));
@@ -378,29 +384,53 @@ fn replay(
     )
     .unwrap();
     let (reader, _) = first.policy.session(&first.session, 0, &labels).unwrap();
-    let arg = Datum::new(
+    let mut arg = Datum::new(
         Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
         labels.public(),
     );
-    let run = Evaluator::new(
-        &verified,
-        &world,
-        &reader,
-        &SpaceIdentity::new(&[8; 32]),
-        &Default::default(),
-        &Default::default(),
-    )
-    .trace_handler(HANDLER, vec![arg], 1, &mut labels, 128)
-    .unwrap();
+    let counters = DerivationCounters::default();
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let bindings = Default::default();
+    let authority = Default::default();
+    let mut evaluator =
+        Evaluator::new(&verified, &world, &reader, &identity, &bindings, &authority);
+    evaluator.derivations = Some(&counters);
+    let run = evaluator
+        .trace_handler(HANDLER, vec![arg.clone()], 1, &mut labels, 128)
+        .unwrap();
+    let admitted = evaluator.run_handler(HANDLER, vec![arg.clone()], 1, &mut labels, 128);
     assert_eq!(run.changes.len(), usize::from(case == Case::Write));
     let exhausted = case == Case::Loop && bit == 1;
+    let bound = verified.function_labels(MAIN).unwrap();
+    let resolved = if exhausted || bound == LabelExpr::Dynamic {
+        0
+    } else {
+        2
+    };
+    // The trusted trace resolves a bound, while only admission can reuse a check.
+    let reused = u64::from(resolved != 0 && (bound == declared(ALICE) || case == Case::Multiple));
+    for index in 0..plan.functions.len() {
+        let function = FunctionId(index as u32);
+        let expected = if function == MAIN {
+            ResultCounts { resolved, reused }
+        } else {
+            ResultCounts::default()
+        };
+        assert_eq!(
+            counters.function(function),
+            expected,
+            "{case:?} bit={bit}, {bound:?}, {function:?}"
+        );
+    }
     if exhausted {
+        assert_eq!(admitted, Err(Refusal::Refused));
         assert_eq!(
             run.result.as_ref().unwrap_err().fault,
             RunFault::FuelExhausted
         );
         assert_eq!(run.fuel_used, 128);
     } else {
+        assert_eq!(admitted.unwrap(), run);
         let expected = match case {
             Case::Write | Case::Branch | Case::Loop => 1 - bit,
             Case::Multiple => 1 + bit,
@@ -416,7 +446,36 @@ fn replay(
     assert_eq!(low.outcome, Visible::Refused);
     assert_eq!(low.fuel, Visible::Refused);
     assert!(low.changes.is_empty());
+    let alice = session(&labels, "alice", 0);
+    let partial = run.visible_to(alice.clearance(), &mut labels).unwrap();
     let high = run.visible_to(reader.clearance(), &mut labels).unwrap();
+    assert_eq!(
+        partial,
+        if case == Case::Multiple {
+            low.clone()
+        } else {
+            high.clone()
+        }
+    );
+
+    // The forwarding call observes its argument even when the callee ignores it.
+    if case == Case::Read && entry != MAIN && bound == declared(ALICE) {
+        arg.label = world.policies[&BOB].clone();
+        let private = evaluator
+            .run_handler(HANDLER, vec![arg], 1, &mut labels, 128)
+            .unwrap();
+        assert_eq!(
+            private.visible_to(alice.clearance(), &mut labels).unwrap(),
+            low
+        );
+        assert_eq!(
+            counters.function(MAIN),
+            ResultCounts {
+                resolved: 3,
+                reused: 1
+            }
+        );
+    }
     // The button reads only public data. Removing the display grants
     // isolates the static view check from the handler's dynamic checks.
     let restricted = verified.view_label(VIEW).unwrap() != LabelExpr::Dynamic;
@@ -466,7 +525,7 @@ fn replay(
         s.render.changes
     });
     assert_eq!(submitted.is_err(), exhausted, "{case:?} {submitted:?}");
-    (low, high, submitted)
+    (low, high, partial, submitted)
 }
 
 #[test]
@@ -481,20 +540,146 @@ fn paired_worlds_replay_verified_and_dynamic_handlers_and_browser_gestures() {
         Case::Write,
         Case::Order,
     ] {
-        let mut dynamic = scenario(case, false);
-        dynamic.functions[1].result_label = LabelExpr::Dynamic;
-        dynamic.labels.clear();
-        dynamic.views.get_mut(&VIEW).unwrap().label = LabelExpr::Dynamic;
-        let reference = [0, 1].map(|bit| replay(&dynamic, case, bit));
-        assert_eq!(reference[0].0, reference[1].0);
-        assert_ne!(reference[0].1, reference[1].1);
-        for strict in [false, true] {
-            let plan = scenario(case, strict);
-            assert_eq!(
-                [0, 1].map(|bit| replay(&plan, case, bit)),
-                reference,
-                "{case:?}, strict={strict}"
-            );
+        for direct in [false, true] {
+            let build = |strict| {
+                let mut plan = scenario(case, strict);
+                if direct {
+                    plan.handlers.get_mut(&HANDLER).unwrap().function = MAIN;
+                    plan.functions.pop();
+                }
+                plan
+            };
+            let mut dynamic = build(false);
+            dynamic.functions[1].result_label = LabelExpr::Dynamic;
+            dynamic.labels.clear();
+            dynamic.views.get_mut(&VIEW).unwrap().label = LabelExpr::Dynamic;
+            let reference = [0, 1].map(|bit| replay(&dynamic, case, bit));
+            assert_eq!(reference[0].0, reference[1].0);
+            assert_ne!(reference[0].1, reference[1].1);
+            for strict in [false, true] {
+                let plan = build(strict);
+                assert_eq!(
+                    [0, 1].map(|bit| replay(&plan, case, bit)),
+                    reference,
+                    "{case:?}, strict={strict}, direct={direct}"
+                );
+            }
         }
     }
+}
+
+#[test]
+fn predicate_reuses_only_an_installed_and_resolved_result() {
+    let mut plan = scenario(Case::Read, false);
+    scan_template(&mut plan, REL, ROW);
+    let predicate = FunctionId(plan.functions.len() as u32);
+    let mut definition = plan.functions[0].clone();
+    definition.signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![ROW],
+        result: BOOL,
+    });
+    definition.effects = EffectSummary::default();
+    definition.body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(1),
+                right: ValueId(1),
+            },
+        ),
+    ];
+    definition.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    plan.functions.push(definition);
+    let query = QueryId(1);
+    let filter = plan.queries.get_mut(&query).unwrap();
+    filter.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Filter {
+            from: filter.output.clone(),
+            predicate,
+        },
+    });
+    filter.output.node = NodeId(1);
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let reader = session(&labels, "reader", 0);
+    let mut data = world(&labels);
+    let public = PolicyId(1);
+    data.policies.insert(public, labels.public());
+    for i in 0..3 {
+        insert_ordered(
+            &mut data,
+            REL,
+            &identity,
+            &labels,
+            i,
+            [(KEY, Value::Int(i as i64))],
+        );
+    }
+    let mut evaluate = |expression, available: bool, expected| {
+        plan.labels.insert(
+            LabelTarget::FunctionResult {
+                function: predicate,
+            },
+            expression,
+        );
+        let verified = verify_plan(&plan).unwrap();
+        let bindings = Default::default();
+        let authority = Default::default();
+        let mut evaluator =
+            Evaluator::new(&verified, &data, &reader, &identity, &bindings, &authority);
+        let counters = DerivationCounters::default();
+        evaluator.derivations = Some(&counters);
+        if !available {
+            evaluator.policies = None;
+        }
+        let mut work = EvalCounters::default();
+        let output = evaluator
+            .query(query, &[], &mut labels, 1024, &mut work)
+            .unwrap();
+        assert_eq!(output.rows.len(), 3);
+        assert_eq!(counters.function(predicate), expected);
+        let rows = output
+            .rows
+            .into_iter()
+            .map(|row| (row.id, row.record))
+            .collect::<Vec<_>>();
+        (rows, output.existence, work)
+    };
+    let dynamic = evaluate(LabelExpr::Dynamic, true, ResultCounts::default());
+    assert_eq!(
+        evaluate(
+            LabelExpr::Param {
+                parameter: ParameterId(0)
+            },
+            true,
+            ResultCounts::default()
+        ),
+        dynamic
+    );
+    assert_eq!(
+        evaluate(
+            declared(public),
+            true,
+            ResultCounts {
+                resolved: 3,
+                reused: 3
+            }
+        ),
+        dynamic
+    );
+    assert_eq!(
+        evaluate(declared(public), false, ResultCounts::default()),
+        dynamic
+    );
 }

@@ -1262,6 +1262,16 @@ impl Read<'_, '_> {
         args: Vec<Datum>,
         guarded: &[usize],
     ) -> Result<Datum, Refusal> {
+        self.call_observed(id, args, guarded)
+            .map(|(value, _)| value)
+    }
+
+    fn call_observed(
+        &mut self,
+        id: FunctionId,
+        args: Vec<Datum>,
+        guarded: &[usize],
+    ) -> Result<(Datum, Option<FunctionId>), Refusal> {
         let mut scoped;
         let evaluator = if self.unavailable.is_empty() {
             if self.evaluator.world.reasons.is_empty() {
@@ -1308,7 +1318,7 @@ impl Read<'_, '_> {
                 ..*self.evaluator
             })
         };
-        let run = evaluator.as_ref().unwrap_or(self.evaluator).function_in(
+        let (run, shared) = evaluator.as_ref().unwrap_or(self.evaluator).function_in(
             id,
             args,
             guarded,
@@ -1330,12 +1340,16 @@ impl Read<'_, '_> {
             .map_err(|_| Refusal::Limit)?;
         self.observe(&run.fuel_label)?;
         let value = run.result.map_err(|fault| cfc::query_fault(fault.fault))?;
-        Ok(value)
+        Ok((value, shared))
     }
 
     fn predicate(&mut self, function: FunctionId, row: &OutputRow) -> Result<bool, Refusal> {
-        let value = self.function(function, vec![row.record.clone()])?;
-        self.observe(&value.label)?;
+        let (value, shared) = self.call_observed(function, vec![row.record.clone()], &[])?;
+        if let Some(source) = shared {
+            self.evaluator.record_reuse(source);
+        } else {
+            self.observe(&value.label)?;
+        }
         match *value.value {
             Value::Bool(result) => Ok(result),
             _ => Err(Refusal::InvalidInput),
