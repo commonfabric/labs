@@ -5,7 +5,11 @@
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod binding;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod log;
 pub mod schema;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod sequencer;
 
 /// Identifies one class in the space's durable label dictionary.
 pub type LabelClassId = u32;
