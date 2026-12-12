@@ -15,9 +15,9 @@ DID (`base/identity/src/identity.ts`). An ML-DSA-65 principal is a 32-byte
 ML-DSA-65 seed, from which its ML-DSA-65 key derives, and is named by a hash of
 that key, `did:peer:3zQm...`. An Ed25519 principal, the kind every identity
 was before ML-DSA-65 keys, is a 32-byte Ed25519 seed, the private key of its
-Ed25519 key, and is named by that key, `did:key:z6Mk...`; from step 2 of the
-rollout it also holds an ML-DSA-65 seed of its own, binds that seed's key, and
-signs with it on its behalf. Everything that acts or is acted upon — users,
+Ed25519 key, and is named by that key, `did:key:z6Mk...`. It may also hold an
+ML-DSA-65 seed of its own and bind that seed's key, and from step 2 of the
+rollout it then signs with it. Everything that acts or is acted upon — users,
 services, spaces — is a DID.
 [`docs/specs/hybrid-identity.md`](../specs/hybrid-identity.md) specifies both.
 

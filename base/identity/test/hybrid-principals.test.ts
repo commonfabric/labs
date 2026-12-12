@@ -17,6 +17,7 @@ import {
   BEFORE_CUT_OVER,
   BOUND_ED25519_ALG,
   Identity,
+  type IdentityCreateConfig,
   MLDSA65_ALG,
   type VerificationPolicy,
   VerifierIdentity,
@@ -369,6 +370,14 @@ test("an Ed25519 principal without an ML-DSA-65 seed travels as its Ed25519 pair
   expect(plain.keyPair.algorithm).toBe("Ed25519");
   expect((await Identity.fromKeyPair(plain.keyPair)).mldsa65Did)
     .toBeUndefined();
+});
+
+test("Identity.fromKeyFile() takes the ML-DSA-65 seed from the file alone, ignoring one in its options", async () => {
+  const unbound = await Identity.fromRaw(SEED);
+  const options: IdentityCreateConfig = { mldsa65Seed: MLDSA65_SEED };
+  const read = await Identity.fromKeyFile(unbound.toKeyFile(), options);
+  expect(read.did()).toBe(unbound.did());
+  expect(read.mldsa65Did).toBeUndefined();
 });
 
 test("Identity.fromKeyPair() refuses a bound key pair whose private key is not two seeds long", async () => {
