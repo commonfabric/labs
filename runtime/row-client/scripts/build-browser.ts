@@ -78,9 +78,9 @@ function bindings({ lock, plan }: CompiledPattern) {
 }
 
 /** Writes one executable per compiler artifact plus its dependency edges. */
-async function writePlans(entry: string, output: string) {
+async function writePlans(entry: string, output: string, pattern?: string) {
   const path = resolve(entry);
-  const result = compilePatternSource(sources(path), path);
+  const result = compilePatternSource(sources(path), path, { pattern });
   for (const { file, start, severity, rule, message } of result.diagnostics) {
     console.error(
       `${file}:${start.line}:${start.column} ${severity} ${rule}: ${message}`,
@@ -120,11 +120,12 @@ export async function build(
   listen = "127.0.0.1:8090",
   bootstrapPath?: string | ((compiled: CompiledPattern) => object),
   cacheAssets = false,
+  pattern?: string,
 ) {
   const output = resolve(directory);
   const assets = resolve(output, "public");
   await Deno.mkdir(assets, { recursive: true });
-  const { lock, plans, compiled } = await writePlans(entry, output);
+  const { lock, plans, compiled } = await writePlans(entry, output, pattern);
   const inputs = plans.flatMap((plan) => plan.inputs);
   const descriptor: unknown = typeof bootstrapPath === "function"
     ? bootstrapPath(compiled)

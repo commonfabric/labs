@@ -17,9 +17,21 @@ deno run -A runtime/row-client/scripts/home-browser.ts --verify
 ```
 
 The server descriptor lists root executables in `plans` and dependencies in
-`libraries`. The optional `--bootstrap` file supplies plan-typed `rows` with
-numeric relation and field IDs. A supplied `inputs` array replaces the singleton
-bindings derived from the compiler lock.
+`libraries`. Pass `--bootstrap FILE` to supply a JSON object like
+[`demo/lunch-poll.json`](demo/lunch-poll.json). Use `{"rows":[]}` for plan
+defaults.
+
+- Each entry in `rows` has a numeric `relation` and a `fields` object keyed by
+  decimal field IDs from `instance.lock`. Supply one entry per relation. The
+  server fills defaults and checks field values against the plan.
+- Use `each_principal: true` for a row per development signer, or `subject` for
+  a specific signer's DID. In `fields`, `{"context":"principal"}` binds a
+  principal and `{"context":"subject"}` binds its text. `{"row":540002363}`
+  references a row by relation ID. The optional `attest` array lists supplied
+  field IDs that represent the subject.
+- The build derives `inputs` from the compiler lock across the root and its
+  libraries. An explicit `inputs` array replaces those bindings. Each binding is
+  an `[inputId, relationId, fieldId]` triple.
 
 The development shell selects a signer with `?viewer=0` or `?viewer=1`.
 Development signers last for one server process. Each navigation gets a fresh,
@@ -34,13 +46,39 @@ reload. The remaining transfer depends on the size of the filled view.
 command to start the server. You can also add or remove the flag on the command
 without rebuilding.
 
-Both survey launchers compile the source module and start a loopback server. The
-fixture loader resolves signer indices and loads ordered rows and tagged values
-against the compiled schema. With `--verify`, Chrome checks two viewers,
-including message windows, quotes and thread children in FabriChat, and owner
-tabs, the overview child and visitor redaction in Home. Add `--extended` to also
-exercise the private conversation editor or favorite removal. These checks fail
-if the server refuses the corresponding projection or write.
+The FabriChat and Home launchers compile the source module and start a loopback
+server. The fixture loader resolves signer indices and loads ordered rows and
+tagged values against the compiled schema. With `--verify`, Chrome checks two
+viewers, including message windows, quotes and thread children in FabriChat, and
+owner tabs, the overview child and visitor redaction in Home. Add `--extended`
+to also exercise the private conversation editor or favorite removal. These
+checks fail if the server refuses the corresponding projection or write.
+
+## Mixed List and Mixed Board
+
+These launchers select the named consumer from a survey module that also exports
+providers. Both currently stop at compilation, before fixture loading or Chrome
+startup. Mixed List reports `LANG-27` for the `StoredTitle` and
+`PolicyCertified` atoms. Mixed Board reports `PLAN-61` for the reference target
+of `Writable<Status>`.
+
+```sh
+deno run -A runtime/row-client/scripts/mixed-list-browser.ts --cache-assets
+deno run -A runtime/row-client/scripts/mixed-board-browser.ts --cache-assets
+```
+
+Verification is the default. The list checks sorted paging, expansion, selection
+and per-reader seen state. The board checks search, expansion, cross-column
+moves and renaming with a second viewer. The fixtures describe the visible
+fields. Writes also require the providers' writable fields and verbs to be
+bound. Neither survey exposes a create button.
+
+Use `--serve` to request a loopback server on port 8094 for the list or 8095 for
+the board. Override the port with `--port N` and repeat `--dev-origin URL` for
+each proxy origin. Both modes accept `--cache-assets`. On reload the
+verification counts the document, page resources and worker resources for each
+viewer and checks that both modules and the Wasm transfer zero bytes with
+caching enabled.
 
 ## Live FabriChat and Home demos
 
