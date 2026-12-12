@@ -4,6 +4,7 @@
  * accounts for every file the repository's coverage figures count.
  */
 
+import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import * as path from "@std/path";
 
 /**
@@ -88,8 +89,9 @@ export async function collectCoverageFiles(
 /**
  * Whether `source` names a file of the checkout at `root`: a path relative to
  * `root` that does not climb out of it, or an absolute path inside it, with a
- * file there. A lane takes a runner's report naming files only this way, so a
- * runner writing one keeps only the files this holds for.
+ * file there that is inside `root` once every symbolic link is resolved. A
+ * lane takes a runner's report naming files only this way, so a runner writing
+ * one keeps only the files this holds for.
  */
 export async function isCheckoutFile(
   source: string,
@@ -100,7 +102,9 @@ export async function isCheckoutFile(
     return false;
   }
   try {
-    return (await Deno.stat(path.join(root, inside))).isFile;
+    const file = await Deno.realPath(path.join(root, inside));
+    return file.startsWith(`${await Deno.realPath(root)}${path.SEPARATOR}`) &&
+      (await Deno.stat(file)).isFile;
   } catch (error) {
     if (error instanceof Deno.errors.NotFound) return false;
     throw error;
@@ -228,20 +232,25 @@ async function removeEmptyCoverageProfiles(files: string[]): Promise<number> {
  *
  * A report is written whatever the outcome, so a caller collecting it as
  * a build artifact still finds one to collect and reads the outcome from
- * the answer rather than from the file.
- *
- * @throws where a runner's report cannot be read or names a file the
- * repository does not hold, as {@linkcode readRunnerReport} says.
+ * the answer rather than from the file. A runner's report that
+ * {@linkcode readRunnerReport} throws for is left out of it, and `refused`
+ * says why, once for each.
  */
 export async function writeLcovReport(
   profileDir: string,
   outputPath: string,
   deps: WriteCoverageLcovDeps,
-): Promise<{ ok: boolean }> {
+): Promise<{ ok: boolean; refused: string[] }> {
   const { profiles, reports } = await collectCoverageFiles(profileDir);
-  const written = await Promise.all(
-    reports.toSorted().map((at) => readRunnerReport(at, deps.root)),
-  );
+  const written: string[] = [];
+  const refused: string[] = [];
+  for (const at of reports.toSorted()) {
+    try {
+      written.push(await readRunnerReport(at, deps.root));
+    } catch (error) {
+      refused.push(describeFailure(error));
+    }
+  }
   const converted = await convertProfiles(
     profileDir,
     outputPath,
@@ -260,7 +269,7 @@ export async function writeLcovReport(
         `report to ${outputPath}.`,
     );
   }
-  return { ok: converted.ok };
+  return { ok: converted.ok, refused };
 }
 
 /**
@@ -382,7 +391,8 @@ export interface WriteCoverageLcovDeps {
 /**
  * Runs the conversion for a command line naming a profile directory and a
  * report, and returns the status it exits with: 2 for a command line it
- * cannot read, 1 where the report lost a counted file, and 0 otherwise.
+ * cannot read, 1 where the report lost a counted file or left out a runner's
+ * report, and 0 otherwise.
  */
 export async function main(
   args: readonly string[],
@@ -393,5 +403,7 @@ export async function main(
     console.error("Usage: write-coverage-lcov <profile-dir> <output.lcov>");
     return 2;
   }
-  return (await writeLcovReport(profileDir, outputPath, deps)).ok ? 0 : 1;
+  const { ok, refused } = await writeLcovReport(profileDir, outputPath, deps);
+  for (const why of refused) console.error(why);
+  return ok && refused.length === 0 ? 0 : 1;
 }

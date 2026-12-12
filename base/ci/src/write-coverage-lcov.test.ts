@@ -288,35 +288,63 @@ test("write-coverage-lcov refuses a runner's report naming a file the repository
     const dir = join(root, "raw");
     await Deno.mkdir(dir);
     const deps = { root, tracks: () => true };
+    const output = join(root, "out.lcov");
     const write = async (source: string) => {
       await Deno.writeTextFile(
         join(dir, "runner.lcov"),
         `SF:${source}\nDA:1,1\nend_of_record\n`,
       );
-      return writeLcovReport(dir, join(root, "out.lcov"), deps);
+      return writeLcovReport(dir, output, deps);
     };
     for (const source of ["/elsewhere/b.py", "../tool.py", "gone.py"]) {
-      await assertRejects(
-        () => write(source),
-        Error,
-        `runner.lcov:1 names ${source}, which is not a file of the repository`,
-      );
+      assertEquals(await write(source), {
+        ok: true,
+        refused: [
+          `${join(dir, "runner.lcov")}:1 names ${source}, which is not a ` +
+          `file of the repository at ${root}`,
+        ],
+      });
+      assertEquals(await Deno.readTextFile(output), "");
     }
     await Deno.writeTextFile(
       join(dir, "runner.lcov"),
       "SF:tool.py\nDA:1,1\nend_of_record\nSF:gone.py\nDA:1,1\nend_of_record\n",
     );
-    await assertRejects(
-      () => writeLcovReport(dir, join(root, "out.lcov"), deps),
-      Error,
-      "runner.lcov:4 names gone.py,",
-    );
-    assertEquals(await write("tool.py"), { ok: true });
-    assertEquals(await write(join(root, "tool.py")), { ok: true });
+    const { refused } = await writeLcovReport(dir, output, deps);
+    assertEquals(refused.length, 1);
+    assertStringIncludes(refused[0]!, "runner.lcov:4 names gone.py,");
+    for (const source of ["tool.py", join(root, "tool.py")]) {
+      assertEquals(await write(source), { ok: true, refused: [] });
+    }
     assertEquals(
-      await Deno.readTextFile(join(root, "out.lcov")),
+      await Deno.readTextFile(output),
       "SF:tool.py\nDA:1,1\nend_of_record\n",
     );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("write-coverage-lcov writes everything but a refused runner's report, and exits 1 naming it", async () => {
+  const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    const rawDir = await generateSampleProfiles(root);
+    await Deno.writeTextFile(join(root, "tool.py"), "a = 1\n");
+    const report = (source: string) => `SF:${source}\nDA:1,1\nend_of_record\n`;
+    for (const [name, source] of [["a", "gone.py"], ["b", "tool.py"]]) {
+      await Deno.writeTextFile(join(rawDir, `${name}.lcov`), report(source!));
+    }
+    const output = join(root, "out.lcov");
+
+    const result = await convert([rawDir, output], root);
+
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.stderr, "a.lcov:1 names gone.py,");
+    assert(!result.stderr.includes("b.lcov"), result.stderr);
+    const lcov = await Deno.readTextFile(output);
+    assertStringIncludes(lcov, "SF:sample.ts\n");
+    assertStringIncludes(lcov, report("tool.py"));
+    assert(!lcov.includes("gone.py"), lcov);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
@@ -347,20 +375,40 @@ test("isCheckoutFile holds only for a file inside the checkout", async () => {
   }
 });
 
+test("isCheckoutFile follows a symbolic link, and holds only where it ends inside the checkout", async () => {
+  const dir = await Deno.makeTempDir({ prefix: "write-lcov-" });
+  try {
+    const root = join(dir, "checkout");
+    const outside = join(dir, "checkout-sibling");
+    for (const tree of [join(root, "tool"), outside]) {
+      await Deno.mkdir(tree, { recursive: true });
+      await Deno.writeTextFile(join(tree, "a.py"), "a = 1\n");
+    }
+    await Deno.symlink(join(root, "tool"), join(root, "within"));
+    await Deno.symlink(outside, join(root, "out"));
+    await Deno.symlink(join(outside, "a.py"), join(root, "out.py"));
+    await Deno.symlink(root, join(dir, "linked"));
+
+    // The checkout itself may be reached through a link.
+    for (const at of [root, join(dir, "linked")]) {
+      assert(await isCheckoutFile("within/a.py", at), at);
+      assert(await isCheckoutFile("tool/a.py", at), at);
+      assert(!(await isCheckoutFile("out/a.py", at)), at);
+      assert(!(await isCheckoutFile("out.py", at)), at);
+    }
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
 test("write-coverage-lcov fails loudly on a runner's report it cannot read", async () => {
   const root = await Deno.makeTempDir({ prefix: "write-lcov-" });
   try {
     const loop = join(root, "loop.lcov");
     await Deno.symlink(loop, loop);
-    await assertRejects(
-      () =>
-        writeLcovReport(root, join(root, "out", "out.lcov"), {
-          root,
-          tracks: () => true,
-        }),
-      Deno.errors.FilesystemLoop,
-      "loop.lcov",
-    );
+    const result = await convert([root, join(root, "out", "out.lcov")], root);
+    assertEquals(result.code, 1);
+    assertStringIncludes(result.stderr, loop);
   } finally {
     await Deno.remove(root, { recursive: true });
   }

@@ -540,12 +540,13 @@ the directory `measuringInto()` (`@commonfabric/ci/suite`) names for each
 coverage member it measures, a file of its own per invocation whose name ends
 `.lcov`, naming each source file by its path relative to the repository root
 or by an absolute path inside the root, and only files the checkout holds
-(`isCheckoutFile()` in `@commonfabric/ci/write-coverage-lcov`). A path
-relative to anything else names the wrong file, so a coverage.py run either
-starts at the root or is configured to write absolute paths. The lane joins
-those reports to whatever V8 profiles the same directory holds, so a measured
-set is scored from one report, and fails, naming the report and the line, on a
-report naming any other file.
+once every symbolic link is resolved (`isCheckoutFile()` in
+`@commonfabric/ci/write-coverage-lcov`). A path relative to anything else names
+the wrong file, so a coverage.py run either starts at the root or is configured
+to write absolute paths. The lane joins those reports to whatever V8 profiles
+the same directory holds, so a measured set is scored from one report, and
+fails, naming the report and the line, on a report naming any other file, which
+it leaves out of the joined one.
 
 ## The store
 
