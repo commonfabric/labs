@@ -23,7 +23,11 @@ fn array_index(key: &[u16]) -> Option<u32> {
 
 pub(super) fn enumerate(fields: &mut Fields, fuel: &mut Fuel) -> Result<()> {
     fuel.charge((fields.len() * 256) as u64)?;
-    fields.sort_by_key(|(key, _)| array_index(key).unwrap_or(u32::MAX));
+    super::stable_sort_by(fields, |(a, _), (b, _)| {
+        array_index(a)
+            .unwrap_or(u32::MAX)
+            .cmp(&array_index(b).unwrap_or(u32::MAX))
+    });
     Ok(())
 }
 
@@ -79,14 +83,11 @@ pub(super) fn run(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
             )
         }
         ("Object.assign", _) => {
-            let mut index: BTreeMap<_, _> = fields
-                .iter()
-                .enumerate()
-                .map(|(at, (key, _))| {
-                    fuel.charge(((key.len() * 2 + VALUE_HEADER) * 64) as u64)?;
-                    Ok((key.clone(), at))
-                })
-                .collect::<Result<_>>()?;
+            let mut index = BTreeMap::new();
+            for (at, (key, _)) in fields.iter().enumerate() {
+                fuel.charge(((key.len() * 2 + VALUE_HEADER) * 64) as u64)?;
+                index.insert(key.clone(), at);
+            }
             for record in args {
                 if matches!(record, Data::Null | UNDEFINED) {
                     continue;

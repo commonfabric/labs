@@ -174,7 +174,7 @@ fn sort(
 pub(super) fn sort_indices(
     indices: &mut [usize],
     scratch: &mut [usize],
-    after: &mut impl FnMut(usize, usize) -> Result<bool>,
+    after: &mut dyn FnMut(usize, usize) -> Result<bool>,
 ) -> Result<()> {
     if indices.len() < 2 {
         return Ok(());

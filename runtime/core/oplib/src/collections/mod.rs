@@ -6,6 +6,8 @@ mod array;
 mod callback;
 mod json;
 mod keyed;
+#[cfg(all(feature = "browser", not(feature = "server")))]
+mod order;
 mod prefix;
 pub use prefix::sorted_prefix;
 #[cfg(feature = "text")]
@@ -17,6 +19,15 @@ mod rows;
 #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 mod search;
 mod truth;
+
+#[cfg(all(feature = "browser", not(feature = "server")))]
+pub use order::stable_sort_by;
+
+/// Retains the input order of values that compare equal.
+#[cfg(any(not(feature = "browser"), feature = "server"))]
+pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    values.sort_by(compare);
+}
 
 pub use callback::run_array_with_callback;
 pub use json::parse_json;

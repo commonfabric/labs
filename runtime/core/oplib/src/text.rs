@@ -6,6 +6,27 @@ use super::{Fault, Fuel};
 
 const MAX_OUTPUT: usize = 32 * 1024 * 1024;
 
+/// Returns the two or three conjoining jamo of a modern Hangul syllable.
+#[cfg(any(
+    all(feature = "search", any(not(feature = "browser"), feature = "server")),
+    all(feature = "browser", feature = "text", not(feature = "server"))
+))]
+pub(crate) fn hangul(c: char) -> Option<impl Iterator<Item = char>> {
+    let syllable = (c as u32).checked_sub(0xac00).filter(|&s| s < 11_172)?;
+    let trailing = syllable % 28;
+    let points = [
+        0x1100 + syllable / 588,
+        0x1161 + syllable % 588 / 28,
+        0x11a7 + trailing,
+    ];
+    Some(
+        points
+            .into_iter()
+            .take(if trailing == 0 { 2 } else { 3 })
+            .map(|p| char::from_u32(p).unwrap()),
+    )
+}
+
 struct ReplacementOutput {
     units: Vec<u16>,
     limit: usize,
@@ -833,12 +854,17 @@ impl Text {
                     )
                 }
             };
-            let converted = if upper {
-                prefix.to_uppercase()
-            } else {
-                prefix.to_lowercase()
-            };
-            bytes.extend_from_slice(converted.as_bytes());
+            #[cfg(all(feature = "browser", feature = "text", not(feature = "server")))]
+            crate::compact::case(prefix, upper, &mut bytes);
+            #[cfg(any(not(feature = "browser"), not(feature = "text"), feature = "server"))]
+            {
+                let converted = if upper {
+                    prefix.to_uppercase()
+                } else {
+                    prefix.to_lowercase()
+                };
+                bytes.extend_from_slice(converted.as_bytes());
+            }
             if suffix.is_empty() {
                 break;
             }

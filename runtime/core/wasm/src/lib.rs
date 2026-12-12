@@ -126,7 +126,7 @@ mod browser {
     }
 
     /// Consumes a matching input and publishes one owned reply.
-    fn exchange(address: u32, len: u32, run: impl FnOnce(&mut Core, &[u8]) -> Vec<u8>) -> u64 {
+    fn exchange(address: u32, len: u32, run: fn(&mut Core, &[u8]) -> Vec<u8>) -> u64 {
         INSTANCE.with_borrow_mut(|instance| {
             if instance.output.is_some() || !matches_slot(&instance.input, address, len) {
                 return 0;

@@ -22,9 +22,12 @@ if command -v wasm-opt >/dev/null 2>&1; then
   # Share generic bodies, then fold identical wrappers created by the merge.
   # Fold constants and simplify branches without the inlining and local
   # rewrites of -Oz, which cost gzip bytes on this module.
+  # Folding common branch tails exposes redundant local stores and branches.
   wasm-opt --all-features --shrink-level=2 \
     --duplicate-function-elimination --merge-similar-functions \
     --duplicate-function-elimination --precompute-propagate --vacuum \
+    --remove-unused-brs --optimize-instructions --vacuum --dce \
+    --code-folding --rse --vacuum --merge-blocks --precompute-propagate \
     --remove-unused-brs --optimize-instructions --vacuum --dce \
     "$input" -o "$output"
   raw_gzip=$(gzip -n -9 -c <"$input" | wc -c)
