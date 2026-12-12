@@ -25,6 +25,8 @@ describe("check-host-boundary", () => {
         "runtime/core/ir",
         "runtime/core/oplib",
         "runtime/core/verify",
+        "runtime/core/compiler",
+        "runtime/core/reference",
         "runtime/core/store",
         "runtime/core/exec",
         "runtime/core/abi",
@@ -33,6 +35,22 @@ describe("check-host-boundary", () => {
         "runtime/row-client",
       ]),
     );
+  });
+
+  it("reports workload names in the compiler and reference evaluator", () => {
+    const sources = new Map(hostSources());
+    for (
+      const [path, change] of [
+        ["runtime/core/compiler/src/cli.rs", 'const RELATION: &str = "links";'],
+        ["runtime/core/reference/src/lib.rs", "fn load_lunch_poll() {}"],
+      ]
+    ) {
+      const source = sources.get(path);
+      if (!source) throw new Error(`Missing source ${path}`);
+      const line = source.split("\n").length + 1;
+      expect(() => checkHostBoundary([[path, source + "\n" + change]]))
+        .toThrow(`${path}:${line} forbidden workload name`);
+    }
   });
 
   it("fails T-SERVER-11 when a host gains a pattern relation or workload name", () => {
