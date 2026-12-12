@@ -51,6 +51,21 @@ impl From<PolicyError> for Failure {
 
 impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn policy_unavailable() -> Self {
+        RunFault::PolicyUnavailable.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn read_refused() -> Self {
+        RunFault::ReadRefused.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn write_refused(site: &InstructionSite) -> Self {
+        RunFault::WriteRefused(site.clone()).into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn invalid_value() -> Self {
         RunFault::InvalidValue.into()
     }
@@ -236,7 +251,7 @@ pub(crate) fn execute(
                 FailureKind::Run(fault) => fault,
             };
             vm.overlay.staged.clear();
-            let label = vm.operation_label()?;
+            let label = vm.current_label()?;
             vm.observe(&label)?;
             Err(FaultObservation { fault, label })
         }
@@ -298,7 +313,11 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn operation_label(&mut self) -> Result<TimedLabel, PolicyError> {
+    fn operation_label(&mut self) -> Step<TimedLabel> {
+        self.current_label().map_err(Failure::from)
+    }
+
+    fn current_label(&mut self) -> Result<TimedLabel, PolicyError> {
         match (&self.branch, &self.operands) {
             (Some(a), Some(b)) => self.labels.join_ids(a, b),
             (Some(label), None) | (None, Some(label)) => Ok(label.clone()),

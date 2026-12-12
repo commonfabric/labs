@@ -126,7 +126,7 @@ pub enum RowEdit {
 }
 
 pub(super) struct Confirmed {
-    image: image::UnorderedImage,
+    image: image::SubscriptionImage,
     relations: Vec<RelationId>,
     principals: PlanSet<(RelationId, u32)>,
     lineage: LineageId,
@@ -137,8 +137,7 @@ impl Confirmed {
         plan: &ExecutablePlan,
         rows: impl IntoIterator<Item = ConfirmedRow>,
     ) -> Result<Self, Refusal> {
-        let positions = image::Positions::default();
-        let mut image = image::UnorderedImage::new(positions.clone());
+        let mut loaded = Vec::with_capacity(plan.relations.len());
         let mut grouped = PlanMap::<_, Vec<_>>::new();
         let mut principals = PlanSet::new();
         for ConfirmedRow { relation, row } in rows {
@@ -167,15 +166,10 @@ impl Confirmed {
             for row in &mut rows {
                 pack_principals(&principals, relation, row);
             }
-            let relation_image = image
-                .build_relation(relation_key, &spec, rows)
-                .map_err(|_| Refusal::InvalidInput)?;
-            image
-                .install_relation(relation_image, &positions, &[])
-                .map_err(|_| Refusal::InvalidInput)?;
+            loaded.push((relation_key, spec, rows));
         }
         Ok(Self {
-            image,
+            image: image::SubscriptionImage::load(loaded).map_err(|_| Refusal::InvalidInput)?,
             relations,
             principals,
             lineage: plan.header.lineage,
@@ -183,7 +177,9 @@ impl Confirmed {
     }
 
     pub fn stage(&mut self, edits: Vec<RowEdit>) -> Result<(), Refusal> {
-        let positions = self.image.sequenced().positions();
+        if self.image.batch() == u64::MAX {
+            return Err(Refusal::Limit);
+        }
         let changes = crate::map_vec(edits, |edit| match edit {
             RowEdit::Put(row) | RowEdit::PutSupport(row) => {
                 let ConfirmedRow { relation, mut row } = *row;
@@ -204,25 +200,11 @@ impl Confirmed {
                 id,
             },
         });
-        self.image
-            .sequence(image::DeltaBatch {
-                positions: image::PositionDelta {
-                    generation: positions.generation,
-                    batch: positions.batch.checked_add(1).ok_or(Refusal::Limit)?,
-                    space_position: positions.space_position,
-                    partitions: Default::default(),
-                },
-                changes,
-            })
-            .map_err(|_| Refusal::InvalidInput)
+        self.image.stage(changes).map_err(|_| Refusal::InvalidInput)
     }
 
     pub fn finish(&mut self, committed: bool) {
-        if committed {
-            self.image.publish_durable();
-        } else {
-            self.image.abort_sequenced();
-        }
+        self.image.finish(committed);
     }
 
     pub fn rows(&self, edits: &[RowEdit]) -> Vec<ConfirmedRow> {
@@ -244,7 +226,7 @@ impl Confirmed {
                 relation,
                 lineage: self.lineage,
             };
-            if let Some(image) = self.image.sequenced().relation(key) {
+            if let Some(image) = self.image.relation(key) {
                 for slot in image.slots() {
                     let Some(row) = image.row(slot) else { continue };
                     let key = (relation, row.id);
@@ -668,22 +650,17 @@ pub(super) fn decode(
 fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
     let relation = RelationId(1);
     let lineage = LineageId([0; 32]);
-    let mut image = image::UnorderedImage::new(Default::default());
     let row = |id, version| image::Row {
         id: [id; 32],
         version,
         ..Default::default()
     };
-    let loaded = image
-        .build_relation(
-            RelationKey { relation, lineage },
-            &Default::default(),
-            [row(4, 1), row(2, 1), row(6, 1)],
-        )
-        .unwrap();
-    image
-        .install_relation(loaded, &Default::default(), &[])
-        .unwrap();
+    let image = image::SubscriptionImage::load(vec![(
+        RelationKey { relation, lineage },
+        Default::default(),
+        vec![row(4, 1), row(2, 1), row(6, 1)],
+    )])
+    .unwrap();
     let confirmed = Confirmed {
         image,
         relations: vec![relation],

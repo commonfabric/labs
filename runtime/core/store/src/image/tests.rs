@@ -449,3 +449,69 @@ fn growing_directories_preserve_snapshots_and_distinguish_high_bits() {
     drop(snapshot);
     assert_eq!(directory.bytes(|_| 0), arena.total_bytes());
 }
+
+#[test]
+fn subscription_loads_cycles_and_publishes_whole_batches() {
+    let other = RelationKey {
+        relation: RelationId(2),
+        ..RELATION
+    };
+    let load = |source, target, from, to| {
+        let spec = RelationColumnSpec {
+            fields: PlanTable::from([(7, FieldKind::Ref(target))]),
+            ..Default::default()
+        };
+        let row = Row {
+            id: id(from),
+            fields: PlanTable::from([(7, Value::Ref(id(to)))]),
+            ..Default::default()
+        };
+        (source, spec, vec![row])
+    };
+    let first = || load(RELATION, other, 1, 2);
+    assert!(SubscriptionImage::load(vec![first(), first()]).is_err());
+    let mut image = SubscriptionImage::load(vec![first(), load(other, RELATION, 2, 1)]).unwrap();
+    let root = image.sequenced();
+    let a = image.relation(RELATION).unwrap().slot(&id(1)).unwrap();
+    let b = image.relation(other).unwrap().slot(&id(2)).unwrap();
+    assert_eq!(root.follow_ref(RELATION, a, 7), Some((other, b)));
+    assert_eq!(root.follow_ref(other, b, 7), Some((RELATION, a)));
+
+    let delete = || RowChange::Delete {
+        relation: other,
+        id: id(2),
+    };
+    image.stage(vec![delete()]).unwrap();
+    assert_eq!(image.sequenced().follow_ref(RELATION, a, 7), None);
+    assert!(image.stage(vec![]).is_err());
+    image.finish(false);
+    assert_eq!(
+        image.sequenced().follow_ref(RELATION, a, 7),
+        Some((other, b))
+    );
+    let invalid = Row {
+        id: id(1),
+        fields: PlanTable::from([(7, Value::Bool(true))]),
+        ..Default::default()
+    };
+    assert!(
+        image
+            .stage(vec![
+                delete(),
+                RowChange::Upsert {
+                    relation: RELATION,
+                    row: Box::new(invalid)
+                }
+            ])
+            .is_err()
+    );
+    assert_eq!(image.batch(), 0);
+    assert_eq!(
+        image.sequenced().follow_ref(RELATION, a, 7),
+        Some((other, b))
+    );
+    image.stage(vec![delete()]).unwrap();
+    image.finish(true);
+    assert_eq!(image.batch(), 1);
+    assert_eq!(image.sequenced().follow_ref(RELATION, a, 7), None);
+}

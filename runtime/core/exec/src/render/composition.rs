@@ -119,7 +119,7 @@ impl Composition {
             renderer: self.renderer.clone(),
             previous: &self.children,
             patterns: PlanTable::new(),
-            replaced: HashSet::new(),
+            replaced: crate::Seen::new(),
             children: Default::default(),
             output: ComposedBatch::default(),
         };
@@ -185,7 +185,7 @@ struct Frame<'a> {
     fuel: u64,
     renderer: Renderer,
     previous: &'a PlanTable<SlotRef, Child>,
-    replaced: HashSet<InstanceRef>,
+    replaced: crate::Seen<InstanceRef>,
     patterns: PlanTable<PlanHash, PlanTable<SubPlanUseId, FieldId>>,
     children: Vec<(SlotRef, Child)>,
     output: ComposedBatch,

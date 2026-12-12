@@ -116,6 +116,24 @@ impl<T> DerefMut for Allocation<T> {
     }
 }
 
+commonfabric_core_oplib::select_build! {
+    browser {
+        // Directory and tree nodes have no weak observers. Reuse their
+        // allocation path for a shared edit, including the arena charge.
+        fn edit_allocation<T: Clone>(node: &mut Arc<Allocation<T>>) -> &mut Allocation<T> {
+            if Arc::get_mut(node).is_none() {
+                *node = node.accounting.allocate(node.data.clone(), node.buffers);
+            }
+            Arc::get_mut(node).expect("Private image node")
+        }
+    }
+    full {
+        fn edit_allocation<T: Clone>(node: &mut Arc<Allocation<T>>) -> &mut Allocation<T> {
+            Arc::make_mut(node)
+        }
+    }
+}
+
 const FANOUT: usize = 16;
 
 /// The typed allocation at the end of a directory path.
@@ -197,7 +215,7 @@ impl<T: Chunk> Directory<T> {
         }) else {
             unreachable!("Directory depth matches the root")
         };
-        Arc::make_mut(T::edit_leaf(leaf))
+        edit_allocation(T::edit_leaf(leaf))
     }
 
     pub(super) fn bytes(&self, children: impl Fn(&T) -> usize) -> usize {
@@ -270,7 +288,7 @@ fn leaf_slot<'a, L: Clone>(
         let DirectoryNode::Branch(branch) = branch else {
             unreachable!("Directory depth matches the root")
         };
-        node = &mut Arc::make_mut(branch)[digit(index, level)];
+        node = &mut edit_allocation(branch)[digit(index, level)];
     }
     node
 }
@@ -423,7 +441,7 @@ impl<K: Ord + Clone, V: Clone> Map<K, V> {
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         let mut link = &mut self.0;
         while let Some(node) = link {
-            let node = Arc::make_mut(node);
+            let node = edit_allocation(node);
             match key.cmp(&node.key) {
                 Ordering::Less => link = &mut node.left,
                 Ordering::Greater => link = &mut node.right,
@@ -470,7 +488,7 @@ fn insert<K: Ord + Clone, V: Clone>(
         ));
         return;
     };
-    let node = Arc::make_mut(node);
+    let node = edit_allocation(node);
     match key.cmp(&node.key) {
         Ordering::Less => insert(&mut node.left, accounting, key, value),
         Ordering::Greater => insert(&mut node.right, accounting, key, value),
@@ -491,7 +509,7 @@ where
     let Some(node) = link else {
         return;
     };
-    let node = Arc::make_mut(node);
+    let node = edit_allocation(node);
     match key.cmp(node.key.borrow()) {
         Ordering::Less => remove(&mut node.left, key),
         Ordering::Greater => remove(&mut node.right, key),
@@ -513,7 +531,7 @@ where
 }
 
 fn remove_first<K: Clone, V: Clone>(link: &mut Link<K, V>) -> (K, V) {
-    let node = Arc::make_mut(link.as_mut().expect("Subtree is nonempty"));
+    let node = edit_allocation(link.as_mut().expect("Subtree is nonempty"));
     if node.left.is_none() {
         let result = (node.key.clone(), node.value.clone());
         *link = node.right.take();
@@ -529,7 +547,7 @@ fn height<K, V>(link: &Link<K, V>) -> u8 {
 }
 
 fn balance<K: Clone, V: Clone>(link: &mut Link<K, V>) {
-    let node = Arc::make_mut(link.as_mut().expect("Subtree is nonempty"));
+    let node = edit_allocation(link.as_mut().expect("Subtree is nonempty"));
     let left = height(&node.left);
     let right = height(&node.right);
     node.height = 1 + left.max(right);
@@ -550,7 +568,7 @@ fn balance<K: Clone, V: Clone>(link: &mut Link<K, V>) {
 
 fn rotate<K: Clone, V: Clone>(link: &mut Link<K, V>, right: bool) {
     let mut lower = link.take().expect("Subtree is nonempty");
-    let node = Arc::make_mut(&mut lower);
+    let node = edit_allocation(&mut lower);
     let mut upper = if right {
         &mut node.left
     } else {
@@ -558,7 +576,7 @@ fn rotate<K: Clone, V: Clone>(link: &mut Link<K, V>, right: bool) {
     }
     .take()
     .expect("Rotation has a pivot");
-    let pivot = Arc::make_mut(&mut upper);
+    let pivot = edit_allocation(&mut upper);
     if right {
         node.left = pivot.right.take();
     } else {
@@ -576,12 +594,12 @@ fn rotate<K: Clone, V: Clone>(link: &mut Link<K, V>, right: bool) {
 
 /// Sizes the Arc header and payload together, including their alignment.
 pub(super) fn arc_bytes<T>() -> usize {
-    Layout::new::<[usize; 2]>()
-        .extend(Layout::new::<T>())
-        .expect("Arc layout fits in memory")
-        .0
-        .pad_to_align()
-        .size()
+    const {
+        let Ok((layout, _)) = Layout::new::<[usize; 2]>().extend(Layout::new::<T>()) else {
+            panic!("Arc layout exceeds the address space")
+        };
+        layout.pad_to_align().size()
+    }
 }
 
 /// An arena charge for a public Arc payload with a fixed allocation layout.

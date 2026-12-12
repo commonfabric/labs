@@ -92,7 +92,7 @@ impl Machine<'_, '_, '_> {
         Ok(Value::Record(fields.into_iter().collect()))
     }
 
-    fn message(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
+    fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
         let data = self.frozen_arg(frame, source)?;
         self.inspect(&data, true)?;
         Ok(data)
@@ -104,11 +104,11 @@ impl Machine<'_, '_, '_> {
         let (destination, change) = match *op {
             Send { handler, event } => (
                 Destination::Handler(handler),
-                Change::Send(handler, self.message(frame, event)?),
+                Change::Send(handler, self.payload(frame, event)?),
             ),
             Enqueue { effect, request } => (
                 Destination::Effect(effect),
-                Change::Enqueue(effect, self.message(frame, request)?),
+                Change::Enqueue(effect, self.payload(frame, request)?),
             ),
             SendMember {
                 member,
@@ -119,12 +119,12 @@ impl Machine<'_, '_, '_> {
                 let receiver = self.arg(frame, member)?;
                 (
                     Destination::Member(interface, verb),
-                    Change::SendMember(receiver, interface, verb, self.message(frame, event)?),
+                    Change::SendMember(receiver, interface, verb, self.payload(frame, event)?),
                 )
             }
             SendVerb { reference, event } => {
                 let receiver = self.arg(frame, reference)?;
-                let data = self.message(frame, event)?;
+                let data = self.payload(frame, event)?;
                 (
                     Destination::Verb(Self::handle(&receiver)?),
                     Change::SendVerb(receiver, data),
@@ -306,6 +306,7 @@ impl Machine<'_, '_, '_> {
         .map_err(Into::into)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn operation(
         &mut self,
         frame: &Frame<'_>,
@@ -472,7 +473,7 @@ impl Machine<'_, '_, '_> {
                 record,
             } => {
                 let record = self.arg(frame, *record)?;
-                self.create_row(frame, *relation, *site, &record)?
+                self.create_row(frame, *relation, *site, record)?
             }
             RowSet {
                 row: reference,
@@ -557,8 +558,7 @@ impl Machine<'_, '_, '_> {
                 collection, value, ..
             } => {
                 let collection = self.arg(frame, *collection)?;
-                let value = self.frozen_arg(frame, *value)?;
-                self.inspect(&value, true)?;
+                let value = self.payload(frame, *value)?;
                 Self::storable(&value)?;
                 let handle = Self::handle(&collection)?;
                 let before = if let CollectionInsert { before, .. } = instruction.operation {
@@ -662,7 +662,7 @@ impl Machine<'_, '_, '_> {
             RequireIntegrity { value, meets } => {
                 let meets = self.branch_arg(frame, *meets)?;
                 if *meets.value != Value::Bool(true) {
-                    return Err(RunFault::ReadRefused.into());
+                    return Err(Failure::read_refused());
                 }
                 let value = self.arg(frame, *value)?;
                 return Ok(Some(Slot::immutable(self.with_branch(value)?)));
@@ -684,7 +684,7 @@ impl Machine<'_, '_, '_> {
                     .world
                     .context
                     .get(value)
-                    .ok_or(RunFault::PolicyUnavailable)?
+                    .ok_or_else(Failure::policy_unavailable)?
                     .clone();
                 self.use_read_label(&datum.label)?;
                 (*datum.value).clone()
@@ -709,7 +709,7 @@ impl Machine<'_, '_, '_> {
                     .embeddings
                     .get(sink)
                     .filter(|binding| binding.dimension > 0)
-                    .ok_or(RunFault::PolicyUnavailable)?;
+                    .ok_or_else(Failure::policy_unavailable)?;
                 input.label = self.operation_label()?;
                 let response = if self.labels.can_write_ids(&input.label, &binding.ceiling)? {
                     let mut response = self.read(Read::Embedding {

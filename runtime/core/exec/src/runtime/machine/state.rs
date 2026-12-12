@@ -48,7 +48,7 @@ impl Machine<'_, '_, '_> {
             .labels
             .can_access_id(self.environment.session.clearance(), label)?
         {
-            return Err(RunFault::ReadRefused.into());
+            return Err(Failure::read_refused());
         }
         Ok(())
     }
@@ -56,7 +56,7 @@ impl Machine<'_, '_, '_> {
     /// Resolves the existence label shared by present and absent observations.
     pub(super) fn relation_existence(&mut self, relation: RelationId) -> Step<TimedLabel> {
         crate::cfc::membership(self.environment.world, relation, self.labels)
-            .map_err(|_| RunFault::PolicyUnavailable.into())
+            .map_err(|_| Failure::policy_unavailable())
     }
 
     pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
@@ -215,7 +215,7 @@ impl Machine<'_, '_, '_> {
             .world
             .field_labels
             .get(&(key.relation, field))
-            .ok_or(RunFault::PolicyUnavailable)?
+            .ok_or_else(Failure::policy_unavailable)?
             .clone();
         self.use_read_label(&declared)?;
         let row = self.existence(key, link)?;
@@ -315,7 +315,7 @@ impl Machine<'_, '_, '_> {
                 if let IntegrityAtom::RepresentsPrincipal { subject } = atom {
                     let prior = self.represented_rows.insert(key.clone(), subject.clone());
                     if prior.is_some_and(|other| other != *subject) {
-                        return Err(RunFault::ReadRefused.into());
+                        return Err(Failure::read_refused());
                     }
                 }
             }
@@ -342,7 +342,7 @@ impl Machine<'_, '_, '_> {
             self.operand(label)?;
             self.branch_on()?;
             if !self.meets_requirement(requirement, label)? {
-                return Err(RunFault::ReadRefused.into());
+                return Err(Failure::read_refused());
             }
         }
         Ok(())
@@ -353,7 +353,7 @@ impl Machine<'_, '_, '_> {
             .environment
             .session
             .parameter(&ParameterSource::Viewer, self.labels)
-            .ok_or(RunFault::PolicyUnavailable)?;
+            .ok_or_else(Failure::policy_unavailable)?;
         self.use_read_label(&value.label)?;
         match &*value.value {
             Value::Principal(principal) => Ok(principal.clone()),
@@ -386,7 +386,7 @@ impl Machine<'_, '_, '_> {
             .world
             .integrity
             .get(&id)
-            .ok_or(RunFault::PolicyUnavailable)?;
+            .ok_or_else(Failure::policy_unavailable)?;
         Ok(self.labels.can_access_id(floor, label)?)
     }
 
@@ -466,7 +466,7 @@ impl Machine<'_, '_, '_> {
             let handler = self
                 .handler
                 .and_then(|id| self.plan.handlers.get(&id))
-                .ok_or(RunFault::PolicyUnavailable)?;
+                .ok_or_else(Failure::policy_unavailable)?;
             let declared = if creating {
                 handler.effects.creates.contains(&key.relation)
             } else {
@@ -480,7 +480,7 @@ impl Machine<'_, '_, '_> {
                     .any(|fields| fields.contains(&field))
             };
             if !declared || !self.writer_allowed(&Destination::Field(key.relation, field)) {
-                return Err(RunFault::PolicyUnavailable.into());
+                return Err(Failure::policy_unavailable());
             }
             let claim = if kind == atom_kind::AUTHORED_BY {
                 IntegrityAtom::AuthoredBy {
@@ -493,7 +493,7 @@ impl Machine<'_, '_, '_> {
                     Value::Principal(p) if *p == Text::from(subject.as_str()) => {}
                     Value::Reference(Reference::Row(row))
                         if self.represented_rows.get(row) == Some(&subject) => {}
-                    _ => return Err(RunFault::PolicyUnavailable.into()),
+                    _ => return Err(Failure::policy_unavailable()),
                 }
                 IntegrityAtom::RepresentsPrincipal { subject }
             };
@@ -503,7 +503,7 @@ impl Machine<'_, '_, '_> {
                     .and_then(|id| self.plan.policies[&id].authorized_writers.as_ref())
                     .is_none()
             {
-                return Err(RunFault::PolicyUnavailable.into());
+                return Err(Failure::policy_unavailable());
             }
             evidence.push(claim);
         }
@@ -552,7 +552,10 @@ impl Machine<'_, '_, '_> {
 
     pub(super) fn read(&mut self, request: Read) -> Step<Datum> {
         self.branch_on()?;
-        let reader = self.environment.reader.ok_or(RunFault::PolicyUnavailable)?;
+        let reader = self
+            .environment
+            .reader
+            .ok_or_else(Failure::policy_unavailable)?;
         let read = match reader.read(
             request,
             self.environment.world,
@@ -647,7 +650,7 @@ impl Machine<'_, '_, '_> {
             .world
             .destinations
             .get(destination)
-            .ok_or(RunFault::PolicyUnavailable)?;
+            .ok_or_else(Failure::policy_unavailable)?;
         let existence_ceiling = match destination {
             Destination::Membership(relation) => {
                 self.environment.world.existence_ceilings.get(relation)
@@ -665,7 +668,7 @@ impl Machine<'_, '_, '_> {
                 None => true,
             };
         if !allowed {
-            return Err(RunFault::WriteRefused(site.clone()).into());
+            return Err(Failure::write_refused(site));
         }
         Ok(policy.integrity.is_some())
     }
@@ -711,15 +714,15 @@ impl Machine<'_, '_, '_> {
                 let declared = world
                     .field_labels
                     .get(&(key.relation, *field))
-                    .ok_or(RunFault::PolicyUnavailable)?;
+                    .ok_or_else(Failure::policy_unavailable)?;
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = self.labels.join_ids(declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
-                    return Err(RunFault::WriteRefused(entry.site.clone()).into());
+                    return Err(Failure::write_refused(&entry.site));
                 }
                 // RULING-NEEDED: LABEL-92
                 if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
-                    return Err(RunFault::WriteRefused(entry.site.clone()).into());
+                    return Err(Failure::write_refused(&entry.site));
                 }
                 value.label = label;
             } else {
@@ -728,9 +731,8 @@ impl Machine<'_, '_, '_> {
             if let Change::Create(key, row) = &mut entry.change {
                 row.existence = Self::join_label(self.labels, admission.as_ref(), &row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
-                    *value = self.with_branch(value.clone())?;
-                    value.label =
-                        self.attest(key, *field, &value.value, value.label.clone(), true)?;
+                    let label = Self::join_label(self.labels, self.branch.as_ref(), &value.label)?;
+                    value.label = self.attest(key, *field, &value.value, label, true)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -745,7 +747,8 @@ impl Machine<'_, '_, '_> {
                 Change::Create(..) | Change::Set(..) => {}
                 change => {
                     for value in change.payloads() {
-                        *value = self.with_branch(value.clone())?;
+                        value.label =
+                            Self::join_label(self.labels, self.branch.as_ref(), &value.label)?;
                     }
                 }
             }
@@ -806,6 +809,16 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Observes the entire frozen payload before checking storage constraints.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn prepare_write(&mut self, value: Datum) -> Step<Datum> {
+        let value = self.freeze(value, 0)?;
+        self.inspect(&value, true)?;
+        self.branch_on()?;
+        Self::storable(&value)?;
+        Ok(value)
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn write_field(
         &mut self,
@@ -815,10 +828,7 @@ impl Machine<'_, '_, '_> {
         link: &Datum,
         value: Datum,
     ) -> Step<()> {
-        let mut value = self.freeze(value, 0)?;
-        self.inspect(&value, true)?;
-        self.branch_on()?;
-        Self::storable(&value)?;
+        let mut value = self.prepare_write(value)?;
         let mut row = self.existence(key, link)?.clone();
         let field_info = self
             .plan
@@ -847,12 +857,9 @@ impl Machine<'_, '_, '_> {
         frame: &Frame<'_>,
         relation: RelationId,
         site: SiteId,
-        record: &Datum,
+        record: Datum,
     ) -> Step<Value> {
-        let record = self.freeze(record.clone(), 0)?;
-        self.inspect(&record, true)?;
-        self.branch_on()?;
-        Self::storable(&record)?;
+        let record = self.prepare_write(record)?;
         let Value::Record(fields) = &*record.value else {
             return Err(Failure::invalid_value());
         };
@@ -874,14 +881,15 @@ impl Machine<'_, '_, '_> {
         };
         let mut values = PlanTable::new();
         let existence = self.operation_label()?;
+        let issuer = if matches!(definition.kind, RowKind::Statement { .. }) {
+            definition.owner_column
+        } else {
+            None
+        };
         for (field, definition) in &definition.fields {
             self.charge(1)?;
             let mut value = match (fields.get(&field.0), definition.default) {
-                _ if matches!(
-                    self.plan.relations[&relation].kind,
-                    RowKind::Statement { .. }
-                ) && self.plan.relations[&relation].owner_column == Some(*field) =>
-                {
+                _ if issuer == Some(*field) => {
                     Datum::new(Value::Principal(self.principal()?), self.operation_label()?)
                 }
                 (Some(value), _) => value.clone(),

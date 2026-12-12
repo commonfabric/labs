@@ -1,6 +1,6 @@
 //! Declarative render snapshots and incremental change lists.
 
-use std::{collections::HashSet, rc::Rc};
+use std::rc::Rc;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
@@ -98,14 +98,12 @@ impl RenderBatch {
 }
 
 /// One view's rendered hierarchy before numeric mount IDs are assigned.
-#[derive(Clone)]
 pub(crate) struct Scene {
     pub plan: PlanHash,
     pub root: Option<Node>,
     pub registrations: PlanTable<TemplateId, Registration>,
 }
 
-#[derive(Clone)]
 pub(crate) struct Node {
     template: TemplateId,
     row: Option<OutputRow>,
@@ -123,10 +121,15 @@ enum Slot {
 
 impl Scene {
     /// Combines one prediction with its preceding visible snapshot before diffing.
-    pub(crate) fn predict(&mut self, next: Self, template: TemplateId, holes: &PlanKeys<HoleId>) {
+    pub(crate) fn predict(
+        &mut self,
+        mut next: Self,
+        template: TemplateId,
+        holes: &PlanKeys<HoleId>,
+    ) {
         fn visit(
             current: &mut Node,
-            next: &Node,
+            next: &mut Node,
             template: TemplateId,
             holes: &PlanKeys<HoleId>,
             definitions: &PlanTable<TemplateId, Registration>,
@@ -186,24 +189,26 @@ impl Scene {
                     if holes.contains(key)
                         && !matches!(def.holes[key].sink, SinkClass::Trusted { .. })
                     {
-                        current.regions[index] = next.regions[index].clone();
+                        // The whole selected subtree is already the prediction.
+                        // Leave no child to visit again below.
+                        current.regions[index] = std::mem::take(&mut next.regions[index]);
                     }
                 }
             }
-            for ((_, old), (_, new)) in current.regions.iter_mut().zip(&next.regions) {
+            for ((_, old), (_, new)) in current.regions.iter_mut().zip(&mut next.regions) {
                 if let (Some(old), Some(new)) = (old, new) {
                     visit(old, new, template, holes, definitions)
                 }
             }
-            for (list, new) in current.lists.iter_mut().zip(&next.lists) {
+            for (list, new) in current.lists.iter_mut().zip(&mut next.lists) {
                 for (id, child) in list {
-                    if let Some((_, node)) = new.iter().find(|(key, _)| key == id) {
+                    if let Some((_, node)) = new.iter_mut().find(|(key, _)| key == id) {
                         visit(child, node, template, holes, definitions)
                     }
                 }
             }
         }
-        if let (Some(current), Some(new)) = (&mut self.root, &next.root) {
+        if let (Some(current), Some(new)) = (&mut self.root, &mut next.root) {
             visit(current, new, template, holes, &next.registrations);
             self.registrations.extend(next.registrations);
         }
