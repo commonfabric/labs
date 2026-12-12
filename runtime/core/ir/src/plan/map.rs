@@ -199,7 +199,22 @@ impl<K: Ord, V> PlanMap<K, V> {
         }
     }
 
+    /// Takes ownership of a batch, retaining the last value for each key.
+    pub fn from_entries(mut entries: Vec<(K, V)>) -> Self {
+        sort_entries(&mut entries);
+        entries.dedup_by(|later, earlier| {
+            if later.0 == earlier.0 {
+                mem::swap(&mut later.1, &mut earlier.1);
+                true
+            } else {
+                false
+            }
+        });
+        Self(entries)
+    }
+
     /// Sorts decoded entries by key and rejects duplicate keys.
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     pub fn from_unique(mut entries: Vec<(K, V)>) -> Option<Self> {
         commonfabric_core_oplib::collections::sort_unique_by(&mut entries, |a, b| a.0.cmp(&b.0))
             .then_some(Self(entries))
@@ -220,17 +235,7 @@ impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for PlanMap<K, V> {
 
 impl<K: Ord, V> FromIterator<(K, V)> for PlanMap<K, V> {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(entries: T) -> Self {
-        let mut entries: Vec<_> = entries.into_iter().collect();
-        sort_entries(&mut entries);
-        entries.dedup_by(|later, earlier| {
-            if later.0 == earlier.0 {
-                mem::swap(&mut later.1, &mut earlier.1);
-                true
-            } else {
-                false
-            }
-        });
-        Self(entries)
+        Self::from_entries(entries.into_iter().collect())
     }
 }
 

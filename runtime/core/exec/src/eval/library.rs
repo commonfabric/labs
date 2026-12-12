@@ -84,7 +84,10 @@ fn to_data(datum: &Datum) -> Result<Data, RunFault> {
             Ok(Data::Array(vec![to_data(key)?, to_data(value)?]))
         })?),
         Value::Record(fields) => Data::Record(try_map(fields, |(key, value)| {
-            Ok((key.to_string().encode_utf16().collect(), to_data(value)?))
+            Ok((
+                commonfabric_core_oplib::numeric::decimal_name(*key),
+                to_data(value)?,
+            ))
         })?),
         Value::Object(fields) => Data::Record(try_map(fields, |(key, value)| {
             Ok((key.to_utf16(), to_data(value)?))
@@ -103,17 +106,13 @@ fn from_data(data: Data, label: &TimedLabel) -> Result<Value, RunFault> {
         Data::Scalar(ScalarValue::Number(v)) => number(f64::from_bits(v)),
         Data::Scalar(ScalarValue::String(v)) => Value::Text(Text::from_utf16(&v)),
         Data::Array(values) => Value::Array(try_map(values, child)?),
-        Data::Record(values) => Value::Record(
-            try_map(values, |(key, value)| {
-                let field = String::from_utf16(&key)
-                    .ok()
-                    .and_then(|text| text.parse().ok())
-                    .ok_or(RunFault::InvalidValue)?;
-                Ok::<_, RunFault>((field, child(value)?))
-            })?
-            .into_iter()
-            .collect(),
-        ),
+        Data::Record(values) => Value::Record(crate::table(try_map(values, |(key, value)| {
+            let field = String::from_utf16(&key)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .ok_or(RunFault::InvalidValue)?;
+            Ok::<_, RunFault>((field, child(value)?))
+        })?)),
     })
 }
 

@@ -72,12 +72,12 @@ struct MutationOrigins {
 
 impl MutationOrigins {
     fn verify(mut self, schema: &Schema<'_>) -> Check {
-        let mut pending: Vec<_> = self
-            .required
-            .iter()
-            .enumerate()
-            .flat_map(|(index, &bits)| origins(bits).map(move |p| (FunctionId(index as u32), p)))
-            .collect();
+        let mut pending = Vec::new();
+        for (index, &bits) in self.required.iter().enumerate() {
+            for parameter in origins(bits) {
+                pending.push((FunctionId(index as u32), parameter));
+            }
+        }
         // Each required parameter is visited once, including in recursive helpers.
         while let Some((function, parameter)) = pending.pop() {
             if let Some(callers) = self.callers[function.0 as usize].remove(&parameter) {
@@ -85,7 +85,9 @@ impl MutationOrigins {
                 for (caller, sources) in callers {
                     require_reference_origin(sources)?;
                     let required = &mut self.required[caller.0 as usize];
-                    pending.extend(origins(sources & !*required).map(|p| (caller, p)));
+                    for parameter in origins(sources & !*required) {
+                        pending.push((caller, parameter));
+                    }
                     *required |= sources;
                 }
             }
@@ -546,6 +548,11 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         self.schema().ty(self.result.ok_or(ResultType)?)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn result_kind(&self, mask: u16) -> Check {
+        require(kind::accepts(self.outcome()?, mask), ResultType)
+    }
+
     fn result(&self, expected: &TypeDef) -> Check {
         require(self.outcome()? == expected, ResultType)
     }
@@ -606,14 +613,13 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
         rejection: Failure,
     ) -> Check<Vec<Value>> {
         require(ids.len() == types.len(), rejection)?;
-        ids.iter()
-            .zip(types)
-            .map(|(&id, &ty)| {
-                let value = self.value(id)?;
-                require(value.ty == ty, rejection)?;
-                Ok(*value)
-            })
-            .collect()
+        let mut values = Vec::with_capacity(ids.len());
+        for (&id, &ty) in ids.iter().zip(types) {
+            let value = self.value(id)?;
+            require(value.ty == ty, rejection)?;
+            values.push(*value);
+        }
+        Ok(values)
     }
 
     fn call_arguments(

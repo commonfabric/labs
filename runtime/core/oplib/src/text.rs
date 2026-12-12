@@ -159,12 +159,18 @@ pub fn utf8_split<E>(
 }
 
 /// Counts JavaScript code units without allocating a UTF-16 copy.
-#[inline(never)]
 pub fn utf8_length(value: &str) -> usize {
-    value
-        .bytes()
-        .map(|byte| usize::from(byte & 0xc0 != 0x80) + usize::from(byte >= 0xf0))
-        .sum()
+    code_units(value.as_bytes())
+}
+
+// Count lead bytes directly so search can keep byte offsets throughout.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn code_units(bytes: &[u8]) -> usize {
+    let mut units = 0;
+    for &byte in bytes {
+        units += usize::from(byte & 0xc0 != 0x80) + usize::from(byte >= 0xf0);
+    }
+    units
 }
 
 // Walk to the first code point boundary at or after the UTF-16 position.
@@ -221,6 +227,8 @@ pub fn utf8_match(value: &str, needle: &str, position: usize, kind: Utf8Match) -
     if needle.is_empty() {
         return (units - usize::from(inside_pair)) as isize;
     }
+    let value = value.as_bytes();
+    let needle = needle.as_bytes();
     match kind {
         Utf8Match::Find | Utf8Match::Last | Utf8Match::Includes => {
             let backward = matches!(kind, Utf8Match::Last);
@@ -229,10 +237,10 @@ pub fn utf8_match(value: &str, needle: &str, position: usize, kind: Utf8Match) -
             } else {
                 boundary
             };
-            match find(value.as_bytes(), needle.as_bytes(), start, backward) {
-                Some(index) if backward => utf8_length(&value[..index]) as isize,
+            match find(value, needle, start, backward) {
+                Some(index) if backward => code_units(&value[..index]) as isize,
                 Some(index) if matches!(kind, Utf8Match::Find) => {
-                    (units + utf8_length(&value[boundary..index])) as isize
+                    (units + code_units(&value[boundary..index])) as isize
                 }
                 Some(_) => 0,
                 None => -1,

@@ -28,7 +28,7 @@ fn order_entries(len: usize, entries: &mut dyn Entries) {
     super::callback::sort_indices(&mut order, &mut scratch, &mut |a, b| {
         Ok(entries.compare(a, b).is_gt())
     })
-    .expect("matching index and scratch lengths");
+    .unwrap_or_else(|_| unreachable!("matching index and scratch lengths"));
     // Each permutation cycle ends at its first displaced entry.
     for start in 0..len {
         let mut dest = start;

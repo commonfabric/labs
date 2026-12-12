@@ -631,7 +631,8 @@ impl<'p> Machine<'p, '_, '_> {
                         self.charge(1)?;
                     }
                     let mut path = top.path.clone();
-                    path.extend([pc, arm]);
+                    path.push(pc);
+                    path.push(arm);
                     let child = Frame::new(function, body, top.locals.clone(), path, args)?;
                     if stack.len() + calls >= MAX_FRAMES {
                         return Err(Failure::limit());

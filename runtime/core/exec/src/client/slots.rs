@@ -364,8 +364,12 @@ impl<'a> Library<'a> {
         let mut bases = PlanTable::new();
         let mut minimum = Vec::new();
         let mut pending = vec![request.plan];
-        pending.extend(policy.members.values().copied());
-        pending.extend(policy.children.keys().copied());
+        for &member in policy.members.values() {
+            pending.push(member);
+        }
+        for &child in policy.children.keys() {
+            pending.push(child);
+        }
         let mut seen = PlanSet::new();
         while let Some(hash) = pending.pop() {
             if !seen.insert(hash) {
@@ -468,7 +472,7 @@ impl<'a> Library<'a> {
             identity: evaluator.identity,
             state: &core.session_local,
             bases,
-            minimum: minimum.into_iter().collect(),
+            minimum: crate::table(minimum),
             pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
         })

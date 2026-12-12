@@ -48,25 +48,30 @@ impl<'a> Schema<'a> {
     ) -> Check<Self> {
         // Relation order says nothing about row type order. Build the index
         // in bulk, then check every declaration against its selected type.
-        let nested_fields = plan.relations.values().flat_map(|relation| {
-            relation.fields.iter().filter_map(move |(&field, slot)| {
-                slot.nested_path
-                    .as_ref()
-                    .map(|_| ((relation.row_type, field), &slot.ty))
-            })
-        });
+        let mut nested_fields = Vec::new();
+        for relation in plan.relations.values() {
+            for (&field, slot) in &relation.fields {
+                if slot.nested_path.is_some() {
+                    nested_fields.push(((relation.row_type, field), &slot.ty));
+                }
+            }
+        }
+        let mut imported = Vec::with_capacity(imports.len());
+        for plan in imports {
+            imported.push((plan.hash, &plan.plan));
+        }
         let mut schema = Self {
             budget,
             callers: vec![Vec::new(); plan.functions.len()],
             runtime_reads: vec![Cell::new(false); plan.functions.len()],
             parameter_reads: vec![Cell::new(0); plan.functions.len()],
-            imports: imports.iter().map(|plan| (plan.hash, &plan.plan)).collect(),
+            imports: PlanMap::from_entries(imported),
             plan,
             relations_by_row: vec![Vec::new(); plan.types.len()],
             unstorable_types: vec![None; plan.types.len()],
             reference_types: vec![false; plan.types.len()],
             library_types: vec![false; plan.types.len()],
-            nested_fields: nested_fields.collect(),
+            nested_fields: PlanMap::from_entries(nested_fields),
             grouped: PlanSet::new(),
             states: vec![Vec::new(); plan.functions.len()],
         };
@@ -353,7 +358,7 @@ impl<'a> Schema<'a> {
         self.plan.effects.get(&id).ok_or(UnknownEffect(id))
     }
 
-    pub fn template(&self, id: TemplateId) -> Check<&'a TemplateDef> {
+    pub fn template(&self, id: TemplateId) -> Check<&'a PlanTemplate> {
         self.plan.templates.get(&id).ok_or(UnknownTemplate(id))
     }
 
@@ -643,11 +648,12 @@ impl<'a> Schema<'a> {
         }
         // Compare paths in bulk so descending field order cannot force
         // quadratic insertion work. Report the duplicate at its original slot.
-        let mut paths: Vec<_> = relation
-            .fields
-            .iter()
-            .filter_map(|(&id, field)| field.nested_path.as_ref().map(|path| (path, id)))
-            .collect();
+        let mut paths = Vec::new();
+        for (&id, field) in &relation.fields {
+            if let Some(path) = &field.nested_path {
+                paths.push((path, id));
+            }
+        }
         let member = |m: &NestedMember| match m {
             NestedMember::RecordField { slot } => (0, *slot),
             NestedMember::UnionCase { tag } => (1, *tag),

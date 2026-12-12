@@ -6,6 +6,9 @@ use crate::{Fault, Fuel, text::Text, tokenize};
 
 pub use super::search_types::*;
 
+/// Whether this build consumes materialized text documents.
+pub const LOCAL_SCAN: bool = true;
+
 /// Compute normalized-query IDF from viewer-readable document counts.
 pub fn inverse_frequencies(rows: usize, documents: &[usize]) -> Result<Vec<f64>, Fault> {
     inverse_frequencies_with_fuel(rows, documents, &mut Fuel::new(u64::MAX))

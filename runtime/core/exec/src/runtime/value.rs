@@ -227,7 +227,7 @@ impl Datum {
     }
 
     /// Visits the children in the value's deterministic structural order.
-    pub(crate) fn children(&self) -> Box<dyn Iterator<Item = &Self> + '_> {
+    pub(crate) fn children(&self) -> impl Iterator<Item = &Self> {
         self.value.children()
     }
 }
@@ -268,18 +268,49 @@ impl Value {
         payload.saturating_add(VALUE_ACCOUNTED_BYTES)
     }
 
-    /// Visits the children in the value's deterministic structural order.
-    pub(crate) fn children(&self) -> Box<dyn Iterator<Item = &Datum> + '_> {
-        match self {
-            Value::Record(fields) => Box::new(fields.values()),
-            Value::Object(fields) => Box::new(fields.iter().map(|(_, value)| value)),
-            Value::Array(values) | Value::Set(values) => Box::new(values.iter()),
-            Value::Map(entries) => Box::new(entries.iter().flat_map(|(k, v)| [k, v])),
-            Value::Union { payload, .. } | Value::Some(payload) => {
-                Box::new(std::iter::once(payload))
+    commonfabric_core_oplib::select_build! {
+        browser {
+            /// Traverses flat tables and vectors without boxing a separate
+            /// iterator for every container shape.
+            pub(crate) fn children(&self) -> impl Iterator<Item = &Datum> {
+                (0..).map_while(|index| self.child(index))
             }
-            Value::Reference(Reference::Pattern { bindings, .. }) => Box::new(bindings.values()),
-            _ => Box::new(std::iter::empty()),
+
+            #[inline(never)]
+            fn child(&self, index: usize) -> Option<&Datum> {
+                match self {
+                    Value::Record(fields) => fields.values().nth(index),
+                    Value::Object(fields) => Some(&fields.get(index)?.1),
+                    Value::Array(values) | Value::Set(values) => values.get(index),
+                    Value::Map(entries) => {
+                        let (key, value) = entries.get(index / 2)?;
+                        Some(if index.is_multiple_of(2) { key } else { value })
+                    }
+                    Value::Union { payload, .. } | Value::Some(payload) => {
+                        (index == 0).then_some(payload)
+                    }
+                    Value::Reference(Reference::Pattern { bindings, .. }) => {
+                        bindings.values().nth(index)
+                    }
+                    _ => None,
+                }
+            }
+        }
+        full {
+            /// Visits the children in the value's deterministic structural order.
+            pub(crate) fn children(&self) -> Box<dyn Iterator<Item = &Datum> + '_> {
+                match self {
+                    Value::Record(fields) => Box::new(fields.values()),
+                    Value::Object(fields) => Box::new(fields.iter().map(|(_, value)| value)),
+                    Value::Array(values) | Value::Set(values) => Box::new(values.iter()),
+                    Value::Map(entries) => Box::new(entries.iter().flat_map(|(k, v)| [k, v])),
+                    Value::Union { payload, .. } | Value::Some(payload) => {
+                        Box::new(std::iter::once(payload))
+                    }
+                    Value::Reference(Reference::Pattern { bindings, .. }) => Box::new(bindings.values()),
+                    _ => Box::new(std::iter::empty()),
+                }
+            }
         }
     }
 
@@ -365,9 +396,9 @@ impl Value {
             Literal::Date { days } => Self::Date(*days),
             Literal::Opaque { value } => Self::Opaque(value.clone()),
             Literal::Enum { tag } => Self::Enum(*tag),
-            Literal::Record { fields } => {
-                Self::Record(fields.iter().map(|f| (f.field, child(&f.value))).collect())
-            }
+            Literal::Record { fields } => Self::Record(crate::table(crate::map_vec(fields, |f| {
+                (f.field, child(&f.value))
+            }))),
             Literal::Array { elements } => Self::Array(crate::map_vec(elements, child)),
             Literal::Union { tag, payload } => Self::Union {
                 tag: *tag,
@@ -380,4 +411,23 @@ impl Value {
             },
         }
     }
+}
+
+#[test]
+fn children_keep_map_pairs_and_visit_record_and_binding_keys_in_order() {
+    let label = commonfabric_core_kernel::LabelDictionary::new().public();
+    let datum = |n| Datum::new(Value::Int(n), label.clone());
+    let pairs = Value::Map(vec![(datum(3), datum(1)), (datum(2), datum(4))]);
+    assert!(
+        pairs
+            .children()
+            .eq([&datum(3), &datum(1), &datum(2), &datum(4)])
+    );
+    let record = Value::Record(PlanTable::from([(2, datum(2)), (1, datum(1))]));
+    assert!(record.children().eq([&datum(1), &datum(2)]));
+    let reference = Value::Reference(Reference::Pattern {
+        use_id: SubPlanUseId(0),
+        bindings: PlanTable::from([(InputId(2), datum(2)), (InputId(1), datum(1))]),
+    });
+    assert!(reference.children().eq([&datum(1), &datum(2)]));
 }

@@ -382,6 +382,15 @@ pub fn format_integer(n: i64, fuel: &mut Fuel) -> Result<String, Fault> {
     Ok(text)
 }
 
+/// Returns the decimal UTF-16 name of a numeric property or partition.
+pub fn decimal_name(id: u32) -> Vec<u16> {
+    #[cfg(target_arch = "wasm32")]
+    let text = format::integer(i64::from(id));
+    #[cfg(not(target_arch = "wasm32"))]
+    let text = id.to_string();
+    text.encode_utf16().collect()
+}
+
 /// Returns the signed 64-bit residue of an already bounded integer.
 pub fn as_int64(n: i64, fuel: &mut Fuel) -> Result<i64, Fault> {
     fuel.charge(8)?;
@@ -390,4 +399,14 @@ pub fn as_int64(n: i64, fuel: &mut Fuel) -> Result<i64, Fault> {
 
 fn canonical(number: f64) -> f64 {
     if number.is_nan() { NAN } else { number }
+}
+
+#[test]
+fn decimal_names_cover_the_unsigned_id_range() {
+    for id in [0, 1, 10, 128, u32::MAX] {
+        assert_eq!(
+            decimal_name(id),
+            id.to_string().encode_utf16().collect::<Vec<_>>()
+        );
+    }
 }

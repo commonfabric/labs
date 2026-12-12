@@ -352,7 +352,7 @@ impl BrowserCore {
     fn baseline(
         &mut self,
         mut first: First,
-        support: Vec<ConfirmedRow>,
+        mut support: Vec<ConfirmedRow>,
         changes: views::Changes,
     ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
@@ -391,7 +391,7 @@ impl BrowserCore {
         }
         let plan = plans.get(&request.plan).ok_or(Refusal::Missing)?.verified();
         let support_ids = support.iter().map(|r| image::parse_id(&r.row.id)).collect();
-        first.rows.extend(support);
+        first.rows.append(&mut support);
         if !plan.executable().views.contains_key(&request.view) || first.rows.len() > MAX_ROWS {
             return Err(Refusal::InvalidInput);
         }
@@ -698,11 +698,9 @@ impl BrowserCore {
                     .rekey(subscription, old, new, &mut self.staged);
             }
         }
-        self.staged.extend(
-            rejected
-                .into_iter()
-                .map(|event| Change::Refused { event: Some(event) }),
-        );
+        for event in rejected {
+            self.staged.push(Change::Refused { event: Some(event) });
+        }
         self.last_sequence = frame.sequence;
         self.rebase();
         Ok(())
@@ -1646,8 +1644,10 @@ impl BrowserPolicy {
         let mut evidence = self.access.clone();
         let user = Atom::User(browser.principal.clone());
         let display = Atom::DisplayableToUser(browser.principal.clone());
-        evidence.facts.extend([user.clone(), display.clone()]);
-        evidence.display.extend([user, display]);
+        evidence.facts.push(user.clone());
+        evidence.facts.push(display.clone());
+        evidence.display.push(user);
+        evidence.display.push(display);
         let (clearance, display) = evidence.clearances(now, self.position);
         Ok((
             Session::authenticated(

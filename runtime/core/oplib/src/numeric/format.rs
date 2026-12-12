@@ -2,6 +2,17 @@
 
 use crate::{Fault, Fuel, text::Text};
 
+/// Appends ASCII decimal digits with a point before the fractional part.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn decimal_point(out: &mut String, digits: &str, point: usize) {
+    let (whole, fraction) = digits.split_at_checked(point).expect("decimal digits");
+    out.push_str(whole);
+    if !fraction.is_empty() {
+        out.push('.');
+        out.push_str(fraction);
+    }
+}
+
 /// Formats a binary64 value using ECMAScript's shortest decimal representation.
 pub fn to_decimal(value: f64, fuel: &mut Fuel) -> Result<Text, Fault> {
     fuel.charge(8)?;
@@ -51,9 +62,7 @@ pub fn to_decimal(value: f64, fuel: &mut Fuel) -> Result<Text, Fault> {
     if (1..=21).contains(&point) {
         let point = point as usize;
         if point < digits.len() {
-            result.push_str(&digits[..point]);
-            result.push('.');
-            result.push_str(&digits[point..]);
+            decimal_point(&mut result, &digits, point);
         } else {
             result.push_str(&digits);
             result.extend(std::iter::repeat_n('0', point - digits.len()));
@@ -63,11 +72,7 @@ pub fn to_decimal(value: f64, fuel: &mut Fuel) -> Result<Text, Fault> {
         result.extend(std::iter::repeat_n('0', (-point) as usize));
         result.push_str(&digits);
     } else {
-        result.push_str(&digits[..1]);
-        if digits.len() > 1 {
-            result.push('.');
-            result.push_str(&digits[1..]);
-        }
+        decimal_point(&mut result, &digits, 1);
         result.push('e');
         if point > 0 {
             result.push('+');
@@ -129,9 +134,7 @@ pub fn to_fixed(value: f64, digits: f64, fuel: &mut Fuel) -> Result<Text, Fault>
         result.push_str(&integer);
     } else {
         let point = integer.len() - digits;
-        result.push_str(&integer[..point]);
-        result.push('.');
-        result.push_str(&integer[point..]);
+        decimal_point(&mut result, &integer, point);
     }
     Ok(Text::from(result.as_str()))
 }

@@ -12,6 +12,47 @@ record! {
     }
 }
 
+// Registrations can outlive their scene. Share the verified tree in
+// the browser, where the plan and render batch belong to one instance.
+commonfabric_core_oplib::select_build! {
+    browser {
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        pub struct PlanTemplate(std::rc::Rc<TemplateDef>);
+
+        impl std::ops::Deref for PlanTemplate {
+            type Target = TemplateDef;
+            fn deref(&self) -> &TemplateDef {
+                &self.0
+            }
+        }
+
+        impl std::ops::DerefMut for PlanTemplate {
+            fn deref_mut(&mut self) -> &mut TemplateDef {
+                std::rc::Rc::make_mut(&mut self.0)
+            }
+        }
+
+        impl From<TemplateDef> for PlanTemplate {
+            fn from(template: TemplateDef) -> Self {
+                Self(std::rc::Rc::new(template))
+            }
+        }
+
+        impl Wire for PlanTemplate {
+            fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
+                TemplateDef::read(reader).map(Self::from)
+            }
+
+            fn write(&self, writer: &mut Writer) -> Result<(), CodecError> {
+                self.0.write(writer)
+            }
+        }
+    }
+    full {
+        pub type PlanTemplate = TemplateDef;
+    }
+}
+
 tagged! {
     TemplateNode {
         0 => Element { tag: Text, attributes: PlanTable<Text, Attribute>,

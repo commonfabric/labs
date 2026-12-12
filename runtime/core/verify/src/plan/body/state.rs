@@ -29,7 +29,7 @@ impl InstructionCheck<'_, '_, '_> {
                 } else {
                     self.read_row(row)?;
                 }
-                self.result(&TypeDef::Bool)?;
+                self.result_kind(kind::BOOL)?;
                 0
             }
             Operation::FieldGet { reference } | Operation::FieldSet { reference, .. } => {
@@ -393,16 +393,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::LabelMeets { value, requirement } => {
                 self.value(*value)?;
                 s.policy(*requirement)?;
-                self.result(&TypeDef::Bool)?;
-                0
-            }
-            Operation::ContextNumber { value } => {
-                let value = self.value(*value)?;
-                require(
-                    matches!(s.ty(value.ty)?, TypeDef::Date | TypeDef::Time),
-                    OperandType,
-                )?;
-                self.result(&TypeDef::Number)?;
+                self.result_kind(kind::BOOL)?;
                 0
             }
             Operation::RequireIntegrity { value, meets } => {
@@ -417,7 +408,7 @@ impl InstructionCheck<'_, '_, '_> {
                     matches!(s.ty(ty)?, TypeDef::Available { .. }),
                     InvalidAvailability,
                 )?;
-                self.result(&TypeDef::UnavailableReason)?;
+                self.result_kind(kind::REASON)?;
                 0
             }
             Operation::Send { handler, event } => {
@@ -490,9 +481,9 @@ impl InstructionCheck<'_, '_, '_> {
                 self.handler_only()?;
                 require(effects.context.contains(value), UndeclaredContext)?;
                 match value {
-                    ContextValue::Principal => self.result(&TypeDef::Principal)?,
-                    ContextValue::Time => self.result(&TypeDef::Time)?,
-                    ContextValue::Random => self.result(&TypeDef::Number)?,
+                    ContextValue::Principal => self.result_kind(kind::PRINCIPAL)?,
+                    ContextValue::Time => self.result_kind(kind::TIME)?,
+                    ContextValue::Random => self.result_kind(kind::NUMBER)?,
                     ContextValue::Owner => require(
                         matches!(
                             self.outcome()?,

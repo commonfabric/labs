@@ -129,14 +129,14 @@ record! {
 tagged! {
     #[derive(Ord, PartialOrd)]
     LabelTarget {
-        0 => OperatorColumn { query: QueryId, node: NodeId, field: FieldId },
-        1 => ElementExistence { query: QueryId, node: NodeId },
-        2 => ElementOrder { query: QueryId, node: NodeId },
-        3 => TemplateExistence { template: TemplateId, node: u32 },
-        4 => FunctionResult { function: FunctionId },
-        5 => EffectRequest { effect: EffectId },
+        0 => OperatorColumn { [query: QueryId, node: NodeId, field: FieldId] },
+        1 => ElementExistence { [query: QueryId, node: NodeId] },
+        2 => ElementOrder { [query: QueryId, node: NodeId] },
+        3 => TemplateExistence { [template: TemplateId, node: u32] },
+        4 => FunctionResult { [function: FunctionId] },
+        5 => EffectRequest { [effect: EffectId] },
         6 => SinkValue { site: InstructionSite },
         7 => SinkDestination { site: InstructionSite },
         8 => SinkBranch { site: InstructionSite },
-    }
+    } operands([0u32; 3])
 }

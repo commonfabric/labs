@@ -562,13 +562,12 @@ impl Schema<'_> {
             let effects = &self.function(handler.function)?.effects;
             require(lookups == effects.reads.queries, EventLookups)?;
             let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
-            let mut expected = effects
-                .reads
-                .fields
-                .iter()
-                .filter(|field| session(&field.relation))
-                .cloned()
-                .collect::<PlanKeys<_>>();
+            let mut expected = PlanKeys::new();
+            for field in &effects.reads.fields {
+                if session(&field.relation) {
+                    expected.insert(field.clone());
+                }
+            }
             // A captured writable singleton is a field even when the handler
             // accesses it through a parameter instead of a row instruction.
             let params = &self.function(handler.function)?.body.parameters;

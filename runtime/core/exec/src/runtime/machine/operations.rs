@@ -89,7 +89,7 @@ impl Machine<'_, '_, '_> {
             fields.push((entry.field, self.arg(frame, entry.value)?));
         }
         self.operands = shape;
-        Ok(Value::Record(fields.into_iter().collect()))
+        Ok(Value::Record(crate::table(fields)))
     }
 
     fn payload(&mut self, frame: &Frame<'_>, source: ValueId) -> Step<Datum> {
@@ -888,21 +888,35 @@ impl Machine<'_, '_, '_> {
                     return Err(Failure::invalid_value());
                 };
                 self.allocate(keys.len().saturating_mul(32))?;
-                let documents = try_map(keys, |key| -> Step<Vec<Text>> {
+                // Charge and validate every field even when the host supplies
+                // search results and no local scan consumes the documents.
+                let mut documents = search::scan_buffer(keys.len());
+                for key in keys {
                     let Value::Array(fields) = &*key.value else {
                         return Err(Failure::invalid_value());
                     };
                     self.charge(fields.len() as u64)?;
                     self.allocate(fields.len().saturating_mul(32))?;
-                    try_map(fields, |field| match &*field.value {
-                        Value::Text(text) => Ok(text.clone()),
-                        _ => Err(Failure::invalid_value()),
-                    })
-                })?;
+                    let mut document = search::scan_buffer(fields.len());
+                    for field in fields {
+                        let Value::Text(text) = &*field.value else {
+                            return Err(Failure::invalid_value());
+                        };
+                        if search::LOCAL_SCAN {
+                            document.push(text.clone());
+                        }
+                    }
+                    if search::LOCAL_SCAN {
+                        documents.push(document);
+                    }
+                }
                 let options = search::Options {
-                    weights: weights.as_ref().map(|weights| {
-                        crate::map_vec(weights, |weight| f64::from_bits(weight.bits()))
-                    }),
+                    weights: weights
+                        .as_ref()
+                        .filter(|_| search::LOCAL_SCAN)
+                        .map(|weights| {
+                            crate::map_vec(weights, |weight| f64::from_bits(weight.bits()))
+                        }),
                     any: *any,
                     prefix: *prefix,
                 };

@@ -136,7 +136,7 @@ impl Composition {
         self.renderer = frame.renderer;
         self.root = root;
         let output = frame.output;
-        self.children = frame.children.into_iter().collect();
+        self.children = crate::table(frame.children);
         Ok(output)
     }
 
@@ -212,7 +212,7 @@ impl Frame<'_> {
             .ok_or(Refusal::Limit)?;
         let mut batch = RenderBatch::default();
         let root = self.renderer.render(previous, scene, &mut batch)?;
-        self.output.templates.extend(batch.templates);
+        self.output.templates.append(&mut batch.templates);
         for change in batch.changes {
             if let Change::SetRegion {
                 instance, region, ..
@@ -331,7 +331,7 @@ impl Frame<'_> {
                             .ok_or(Refusal::Missing)?
                             .target
                             .clone();
-                        inputs.extend(bindings.clone());
+                        inputs = bindings.clone();
                     }
                 }
                 for (input, binding) in &sub.bindings {

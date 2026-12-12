@@ -31,6 +31,7 @@ pub mod sources;
 pub mod subs;
 
 pub use crate::runtime::{Datum, Reference, Row, RowKey, Value, World};
+use commonfabric_core_ir::plan::PlanTable;
 pub use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 
 /// Fixed outcomes of an executor boundary.
@@ -48,6 +49,11 @@ commonfabric_core_oplib::select_build! {
     browser {
         use commonfabric_core_ir::plan::{PlanMap as Index, PlanSet as Seen};
 
+        /// Reuses the owned batch as the backing storage for a flat table.
+        fn table<K: Ord, V>(entries: Vec<(K, V)>) -> PlanTable<K, V> {
+            PlanTable::from_entries(entries)
+        }
+
         fn positions<K>(_capacity: usize) -> Index<K, usize> {
             Index::new()
         }
@@ -63,6 +69,10 @@ commonfabric_core_oplib::select_build! {
     }
     full {
         use std::collections::{HashMap as Index, HashSet as Seen};
+
+        fn table<K: Ord, V>(entries: Vec<(K, V)>) -> PlanTable<K, V> {
+            entries.into_iter().collect()
+        }
 
         fn positions<K>(capacity: usize) -> Index<K, usize> {
             Index::with_capacity(capacity)

@@ -241,22 +241,30 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
     }
     for relation in plan.relations.values() {
         pending.push(relation.row_type);
-        pending.extend(relation.fields.values().map(|field| field.ty.ty));
+        for field in relation.fields.values() {
+            pending.push(field.ty.ty);
+        }
     }
     for input in plan.inputs.values() {
         pending.push(input.ty);
         if let InputKind::Query { parameters } = &input.kind {
-            pending.extend(parameters.iter().map(|param| param.ty));
+            for param in parameters {
+                pending.push(param.ty);
+            }
         }
     }
     for query in plan.queries.values() {
-        pending.extend(query.parameters.iter().map(|param| param.ty));
+        for param in &query.parameters {
+            pending.push(param.ty);
+        }
         for node in &query.nodes {
             pending.push(node.row_type);
             match &node.operator {
                 Operator::Project { from, sources, .. } => {
                     pending.push(from.row_type);
-                    pending.extend(sources.iter().map(|edge| edge.row_type));
+                    for edge in sources {
+                        pending.push(edge.row_type);
+                    }
                 }
                 Operator::Sort { from, .. }
                 | Operator::Lookup { from, .. }
@@ -272,16 +280,21 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                 | Operator::Nearest { from, .. }
                 | Operator::RecomputedSearch { from, .. } => pending.push(from.row_type),
                 Operator::Join { left, right, .. } => {
-                    pending.extend([left.row_type, right.row_type]);
+                    pending.push(left.row_type);
+                    pending.push(right.row_type);
                 }
                 Operator::Union { sources }
                 | Operator::Apply { sources, .. }
                 | Operator::ApplyWithArguments { sources, .. } => {
-                    pending.extend(sources.iter().map(|edge| edge.row_type));
+                    for edge in sources {
+                        pending.push(edge.row_type);
+                    }
                 }
                 Operator::IndexedSearch { rows, sources, .. } => {
                     pending.push(*rows);
-                    pending.extend(sources.iter().map(|source| source.from.row_type));
+                    for source in sources {
+                        pending.push(source.from.row_type);
+                    }
                 }
                 Operator::Scan { .. }
                 | Operator::Input { .. }
@@ -291,17 +304,25 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
         }
         pending.push(query.output.row_type);
     }
-    pending.extend(plan.views.values().map(|view| view.row_type));
-    pending.extend(plan.constants.iter().filter_map(|constant| match constant {
-        Constant::Value { ty, .. } => Some(*ty),
-        Constant::Regex { .. } => None,
-    }));
-    for handler in plan.handlers.values() {
-        pending.extend([handler.argument_row_type, handler.result]);
+    for view in plan.views.values() {
+        pending.push(view.row_type);
     }
-    pending.extend(plan.effects.values().map(|effect| effect.response));
+    for constant in &plan.constants {
+        if let Constant::Value { ty, .. } = constant {
+            pending.push(*ty);
+        }
+    }
+    for handler in plan.handlers.values() {
+        pending.push(handler.argument_row_type);
+        pending.push(handler.result);
+    }
+    for effect in plan.effects.values() {
+        pending.push(effect.response);
+    }
     for template in plan.templates.values() {
-        pending.extend(template.holes.values().map(|hole| hole.ty));
+        for hole in template.holes.values() {
+            pending.push(hole.ty);
+        }
         let mut nodes = vec![&template.root];
         while let Some(node) = nodes.pop() {
             match node {
@@ -311,7 +332,9 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                 | TemplateNode::Component {
                     children, events, ..
                 } => {
-                    pending.extend(events.values().map(|event| event.argument_row_type));
+                    for event in events.values() {
+                        pending.push(event.argument_row_type);
+                    }
                     nodes.extend(children);
                 }
                 TemplateNode::Fragment { children } => nodes.extend(children),
@@ -326,14 +349,19 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
     }
     for output in plan.interface.outputs.values() {
         pending.push(output.row_type);
-        pending.extend(output.fields.values().map(|field| field.ty.ty));
+        for field in output.fields.values() {
+            pending.push(field.ty.ty);
+        }
     }
     for query in plan.interface.queries.values() {
         pending.push(query.row_type);
-        pending.extend(query.parameters.iter().map(|param| param.ty));
+        for param in &query.parameters {
+            pending.push(param.ty);
+        }
     }
     for verb in plan.interface.verbs.values() {
-        pending.extend([verb.argument_row_type, verb.result]);
+        pending.push(verb.argument_row_type);
+        pending.push(verb.result);
     }
     for interface in plan
         .interface
@@ -341,19 +369,20 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
         .values()
         .chain(plan.interface.requires.values())
     {
-        pending.extend(
-            interface
-                .inputs
-                .values()
-                .chain(interface.outputs.values())
-                .map(|field| field.ty.ty),
-        );
+        for fields in [&interface.inputs, &interface.outputs] {
+            for field in fields.values() {
+                pending.push(field.ty.ty);
+            }
+        }
         for query in interface.queries.values() {
             pending.push(query.row_type);
-            pending.extend(query.parameters.iter().map(|param| param.ty));
+            for param in &query.parameters {
+                pending.push(param.ty);
+            }
         }
         for verb in interface.verbs.values() {
-            pending.extend([verb.argument_row_type, verb.result]);
+            pending.push(verb.argument_row_type);
+            pending.push(verb.result);
         }
     }
 
@@ -369,14 +398,29 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
         }
         match &plan.types[id.0 as usize] {
             TypeDef::FunctionLocal { .. } => return Err(CodecError::FunctionLocalType(detail(id))),
-            TypeDef::Record { fields } => pending.extend(fields.values().map(|field| field.ty)),
-            TypeDef::Row { fields } => pending.extend(fields.values().map(|field| field.ty)),
-            TypeDef::Union { cases } => pending.extend(cases.values().copied()),
+            TypeDef::Record { fields } => {
+                for field in fields.values() {
+                    pending.push(field.ty);
+                }
+            }
+            TypeDef::Row { fields } => {
+                for field in fields.values() {
+                    pending.push(field.ty);
+                }
+            }
+            TypeDef::Union { cases } => {
+                for &ty in cases.values() {
+                    pending.push(ty);
+                }
+            }
             TypeDef::Array { element } | TypeDef::Set { element } => pending.push(*element),
             TypeDef::Optional { value } | TypeDef::Available { value } => pending.push(*value),
-            TypeDef::Map { key, value } => pending.extend([*key, *value]),
+            TypeDef::Map { key, value } => {
+                pending.push(*key);
+                pending.push(*value);
+            }
             TypeDef::Signature { parameters, result } => {
-                pending.extend(parameters.iter().copied());
+                pending.extend_from_slice(parameters);
                 pending.push(*result);
             }
             TypeDef::Reference { kind } => match kind {
@@ -627,15 +671,11 @@ impl<'a> Reader<'a> {
     /// Reads only the prefix selected by the tag. Each nested operand
     /// consumes its own depth and entry budget through its wire reader.
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    pub(super) fn operands<T: Wire, const N: usize>(
-        &mut self,
-        mut values: [T; N],
-        n: usize,
-    ) -> Read<[T; N]> {
-        for value in &mut values[..n] {
+    pub(super) fn operands<T: Wire>(&mut self, values: &mut [T]) -> Read<()> {
+        for value in values {
             *value = T::read(self)?;
         }
-        Ok(values)
+        Ok(())
     }
 
     fn unsigned(&mut self) -> Read<u64> {
@@ -670,8 +710,20 @@ impl<'a> Reader<'a> {
         self.bytes(size)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     fn count(&mut self) -> Read<usize> {
+        #[cfg(target_arch = "wasm32")]
+        return self.entry_count().map(|n| n.get() - 1).ok_or(Failure(()));
+        #[cfg(not(target_arch = "wasm32"))]
         self.count_at_most(MAX_COUNT)
+    }
+
+    // MAX_COUNT leaves room to encode count + 1 in one Wasm register.
+    // Zero signals the failure already recorded on the reader.
+    #[cfg(target_arch = "wasm32")]
+    #[inline(never)]
+    fn entry_count(&mut self) -> Option<std::num::NonZeroUsize> {
+        std::num::NonZeroUsize::new(self.count_at_most(MAX_COUNT).ok()? + 1)
     }
 
     fn count_at_most(&mut self, max: usize) -> Read<usize> {
@@ -680,6 +732,7 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     fn vec_entries<T: Wire>(&mut self, count: usize) -> Read<Vec<T>> {
         let mut entries = Vec::new();
         for _ in 0..count {
@@ -688,8 +741,9 @@ impl<'a> Reader<'a> {
         Ok(entries)
     }
 
-    fn map_at_most<K: Wire + Ord, V: Wire>(&mut self, max: usize) -> Read<PlanMap<K, V>> {
-        let count = self.count_at_most(max)?;
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
+    fn map<K: Wire + Ord, V: Wire>(&mut self) -> Read<PlanMap<K, V>> {
+        let count = self.count()?;
         let mut previous = None;
         let mut entries = Vec::new();
         for _ in 0..count {
@@ -769,6 +823,7 @@ impl<'a> Reader<'a> {
         terms
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(always))]
     pub(super) fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Read<T>) -> Read<T> {
         self.budget.enter().map_err(|e| self.fail(e))?;
         let result = read(self);
@@ -983,7 +1038,7 @@ impl<K: Wire + Ord, V: Wire> Wire for PlanMap<K, V> {
     }
 
     fn read(reader: &mut Reader<'_>) -> Read<Self> {
-        reader.map_at_most(MAX_COUNT)
+        reader.map()
     }
 }
 
@@ -1141,6 +1196,41 @@ fn compact_tables_keep_wire_order_when_varint_order_differs_from_id_order() {
     }
 }
 
+#[cfg(test)]
+fn check_grouped_operation(bytes: &[u8], op: super::Operation) {
+    use super::Operation;
+
+    let mut writer = Writer {
+        bytes: Vec::new(),
+        budget: Budget::default(),
+    };
+    op.write(&mut writer).unwrap();
+    assert_eq!(writer.bytes, bytes);
+    let mut reader = Reader::new(bytes);
+    assert_eq!(reader.decode::<Operation>(), Ok(op));
+    assert_eq!(reader.finish(), Ok(()));
+    for end in 0..bytes.len() {
+        let mut reader = Reader::new(&bytes[..end]);
+        assert_eq!(reader.decode::<Operation>(), Err(CodecError::UnexpectedEnd));
+        assert_eq!(reader.position(), end);
+        assert_eq!(reader.budget.depth, 0);
+    }
+}
+
+#[test]
+fn grouped_ids_keep_their_namespaces_and_error_offsets() {
+    use super::{InterfaceId, Operation, ValueId, VerbId};
+
+    let bytes = [66, 0, 128, 1, 255, 1, 255, 255, 255, 255, 15];
+    let op = Operation::SendMember {
+        member: ValueId(0),
+        interface: InterfaceId(128),
+        verb: VerbId(255),
+        event: ValueId(u32::MAX),
+    };
+    check_grouped_operation(&bytes, op);
+}
+
 #[test]
 fn grouped_operands_stop_at_the_variant_boundary() {
     use super::{JoinKind, NodeId, Operation, QueryEdge, SiteId, ValueId};
@@ -1153,21 +1243,7 @@ fn grouped_operands_stop_at_the_variant_boundary() {
         delete: ValueId(255),
         insert: vec![ValueId(3), ValueId(4)],
     };
-    let mut writer = Writer {
-        bytes: Vec::new(),
-        budget: Budget::default(),
-    };
-    op.write(&mut writer).unwrap();
-    assert_eq!(writer.bytes, bytes);
-    let mut reader = Reader::new(&bytes);
-    assert_eq!(reader.decode::<Operation>(), Ok(op));
-    assert_eq!(reader.finish(), Ok(()));
-    for end in 0..bytes.len() {
-        let mut reader = Reader::new(&bytes[..end]);
-        assert_eq!(reader.decode::<Operation>(), Err(CodecError::UnexpectedEnd));
-        assert_eq!(reader.position(), end);
-        assert_eq!(reader.budget.depth, 0);
-    }
+    check_grouped_operation(&bytes, op);
     let mut reader = Reader::new(&[2, 1, 128, 0, 3]);
     assert_eq!(
         reader.decode::<Operation>(),

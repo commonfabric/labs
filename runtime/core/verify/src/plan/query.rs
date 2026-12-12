@@ -1047,11 +1047,12 @@ impl QueryCheck<'_, '_> {
                 )?;
                 self.array_sources(index, sources, actual)?;
                 self.consumer_arguments(*function, &actual[sources.len()..], arguments)?;
-                require(actual.last() == Some(&edge(from)?), FunctionSignature)?;
+                let source = edge(from)?;
+                require(actual.last() == Some(&source), FunctionSignature)?;
                 self.function_dependencies(*function)?;
                 if *filter {
-                    equal(edge(from)?)?;
-                    require(matches!(s.ty(result)?, TypeDef::Bool), QueryOperatorType)?;
+                    equal(source)?;
+                    require(kind::accepts(s.ty(result)?, kind::BOOL), QueryOperatorType)?;
                 } else {
                     equal(result)?;
                 }
@@ -1372,10 +1373,13 @@ impl QueryCheck<'_, '_> {
             .map(|id| self.function(id, &[row]))
             .transpose()?;
         let valid = match aggregate.kind {
-            AggregateKind::Count => kind::accepts(s.ty(out.ty)?, kind::INDEX) && !out.optional,
-            AggregateKind::Exists => matches!(s.ty(out.ty)?, TypeDef::Bool) && !out.optional,
-            AggregateKind::Min | AggregateKind::Max => {
-                value == Some(out.ty) && s.ordered(out.ty)?
+            AggregateKind::Count | AggregateKind::Exists => {
+                let mask = if aggregate.kind == AggregateKind::Count {
+                    kind::INDEX
+                } else {
+                    kind::BOOL
+                };
+                kind::accepts(s.ty(out.ty)?, mask) && !out.optional
             }
             AggregateKind::Collect => {
                 value.is_none()
@@ -1383,8 +1387,15 @@ impl QueryCheck<'_, '_> {
                     && !out.optional
                     && matches!(s.ty(out.ty)?, TypeDef::Array { element } if *element == row)
             }
-            AggregateKind::Sum | AggregateKind::Average => {
-                value == Some(out.ty) && kind::accepts(s.ty(out.ty)?, kind::NUMERIC)
+            AggregateKind::Sum
+            | AggregateKind::Average
+            | AggregateKind::Min
+            | AggregateKind::Max => {
+                let mask = match aggregate.kind {
+                    AggregateKind::Min | AggregateKind::Max => kind::ORDERED,
+                    _ => kind::NUMERIC,
+                };
+                value == Some(out.ty) && kind::accepts(s.ty(out.ty)?, mask)
             }
         };
         require(valid, QueryOperatorType)
