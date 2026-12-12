@@ -62,9 +62,9 @@ describe("delegation", () => {
   beforeEach(async () => {
     dir = await Deno.makeTempDir({ prefix: "cf-delegation-" });
     keyPath = join(dir, "me.key");
-    const pkcs8 = await Identity.generatePkcs8();
+    const pkcs8 = await Identity.generateKeyFile();
     await Deno.writeFile(keyPath, pkcs8);
-    signer = await Identity.fromPkcs8(pkcs8);
+    signer = await Identity.fromKeyFile(pkcs8);
   });
 
   afterEach(async () => {
@@ -121,7 +121,7 @@ describe("delegation", () => {
         }
       });
       expect(thrown).toEqual(
-        new Error("The space did:web:example.com is not a did:key"),
+        new Error("The space did:web:example.com is not a principal's DID"),
       );
       expect(out).toBe("");
       expect(state.disposed).toBe(1);

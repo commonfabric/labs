@@ -3,7 +3,7 @@
  * Memory payloads; every record is a complete, bounded WebSocket message.
  */
 
-import { isCanonicalEd25519DID } from "@commonfabric/identity";
+import { isPrincipalDID } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
 
 import {
@@ -151,7 +151,7 @@ export function routerHeader(value: unknown): RouterHeader {
   for (const name of ["space", "principal"]) {
     if (route[name] !== undefined) {
       requireRouted(
-        typeof route[name] === "string" && isCanonicalEd25519DID(route[name]),
+        typeof route[name] === "string" && isPrincipalDID(route[name]),
       );
     }
   }

@@ -72,7 +72,7 @@ describe("piece-library", () => {
         { implementation: "noble" },
       );
       keyPath = await Deno.makeTempFile();
-      await Deno.writeFile(keyPath, identity.toPkcs8());
+      await Deno.writeFile(keyPath, identity.toKeyFile());
       opened = [];
     });
 

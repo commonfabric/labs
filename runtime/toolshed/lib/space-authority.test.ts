@@ -99,6 +99,14 @@ describe("isValidSpaceDid", () => {
     expect(isValidSpaceDid(ALICE)).toBe(true);
   });
 
+  it("accepts an ML-DSA-65 key's did:peer:3, and not its long did:peer:2 form", () => {
+    const peer3 = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
+    expect(isValidSpaceDid(peer3)).toBe(true);
+    expect(isValidSpaceDid(`${peer3}\nprod`)).toBe(false);
+    expect(isValidSpaceDid(peer3.slice(0, -1))).toBe(false);
+    expect(isValidSpaceDid("did:peer:2.Vz5FbZkpYSQdtDEJQGU")).toBe(false);
+  });
+
   it("rejects newlines, whitespace, and non-did:key forms", () => {
     // Each of these reaches four consumers that must agree: the hosted-space
     // lookup, the ACL key, the `\n`-joined channel id, and the `.sqlite`

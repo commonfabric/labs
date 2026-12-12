@@ -39,7 +39,7 @@ describe("CLI runtime creation", () => {
       { implementation: "noble" },
     );
     const keyPath = await Deno.makeTempFile();
-    await Deno.writeFile(keyPath, identity.toPkcs8());
+    await Deno.writeFile(keyPath, identity.toKeyFile());
     const originalHealthCheck = Runtime.prototype.healthCheck;
     let created: Runtime | undefined;
     Runtime.prototype.healthCheck = function () {
@@ -87,7 +87,7 @@ describe("CLI runtime creation", () => {
       { implementation: "noble" },
     );
     const keyPath = await Deno.makeTempFile();
-    await Deno.writeFile(keyPath, identity.toPkcs8());
+    await Deno.writeFile(keyPath, identity.toKeyFile());
     const originalHealthCheck = Runtime.prototype.healthCheck;
     const originalGetSpaceCell = Runtime.prototype.getSpaceCell;
     const originalEnsureSpaceSession =
@@ -159,7 +159,7 @@ describe("CLI runtime creation", () => {
       { implementation: "noble" },
     );
     const keyPath = await Deno.makeTempFile();
-    await Deno.writeFile(keyPath, identity.toPkcs8());
+    await Deno.writeFile(keyPath, identity.toKeyFile());
 
     const originalHealthCheck = Runtime.prototype.healthCheck;
     const originalGetSpaceCell = Runtime.prototype.getSpaceCell;
@@ -234,7 +234,7 @@ describe("CLI runtime creation", () => {
       { implementation: "noble" },
     );
     const keyPath = await Deno.makeTempFile();
-    await Deno.writeFile(keyPath, identity.toPkcs8());
+    await Deno.writeFile(keyPath, identity.toKeyFile());
 
     const originalHealthCheck = Runtime.prototype.healthCheck;
     const originalEnsureSpaceSession =

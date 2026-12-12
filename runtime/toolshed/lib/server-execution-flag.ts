@@ -13,7 +13,7 @@ import {
   type EnvReader,
   experimentalOptionsWithFollowedPosture,
 } from "@commonfabric/runner";
-import { isCanonicalEd25519DID } from "@commonfabric/identity";
+import { isPrincipalDID } from "@commonfabric/identity";
 import { SERVER_EXECUTION_DEFAULT_ENABLED } from "@commonfabric/memory/v2/server-execution-default";
 
 /** Whether THIS toolshed process runs the server-execution v2 posture:
@@ -115,9 +115,9 @@ export function memoryAclPrincipalsFor(options: {
       );
     }
     for (const did of peers) {
-      if (!isCanonicalEd25519DID(did)) {
+      if (!isPrincipalDID(did)) {
         throw new Error(
-          `MEMORY_DELEGATING_DIDS lists ${did}, which is not an Ed25519 DID`,
+          `MEMORY_DELEGATING_DIDS lists ${did}, which is not a principal's DID`,
         );
       }
       if (did === options.processIdentityDid) {

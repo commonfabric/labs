@@ -18,7 +18,7 @@ describe("openGithubFabricRuntime", () => {
 
   beforeEach(async () => {
     identityPath = await Deno.makeTempFile({ suffix: ".key" });
-    await Deno.writeFile(identityPath, await Identity.generatePkcs8());
+    await Deno.writeFile(identityPath, await Identity.generateKeyFile());
     realFetch = globalThis.fetch;
   });
 
@@ -238,7 +238,7 @@ describe("openGithubFabricRuntime", () => {
       "healthCheck",
       () => Promise.resolve(true),
     );
-    const did = (await Identity.fromPkcs8(await Deno.readFile(identityPath)))
+    const did = (await Identity.fromKeyFile(await Deno.readFile(identityPath)))
       .did();
 
     const fabric = await openGithubFabricRuntime({

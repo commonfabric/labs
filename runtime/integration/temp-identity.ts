@@ -34,7 +34,7 @@ export interface TempIdentity extends AsyncDisposable {
  * Generates a fresh identity and writes its PKCS8 keyfile to a temporary
  * file, giving a test both the in-process identity and a keyfile path that a
  * spawned CLI can load. The keyfile parses through the same
- * `Identity.fromPkcs8` path the CLI's `--identity` loading uses. Callers that
+ * `Identity.fromKeyFile` path the CLI's `--identity` loading uses. Callers that
  * serialize the identity (for example shell login) need
  * `{ implementation: "noble" }`.
  *
@@ -47,8 +47,8 @@ export interface TempIdentity extends AsyncDisposable {
 export async function writeTempIdentity(
   config: IdentityCreateConfig = {},
 ): Promise<TempIdentity> {
-  const pkcs8 = await Identity.generatePkcs8();
-  const identity = await Identity.fromPkcs8(pkcs8, config);
+  const pkcs8 = await Identity.generateKeyFile();
+  const identity = await Identity.fromKeyFile(pkcs8, config);
   const path = await Deno.makeTempFile({ prefix: IDENTITY_KEYFILE_PREFIX });
   const remove = async (): Promise<void> => {
     try {

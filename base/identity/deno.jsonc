@@ -17,15 +17,14 @@
     "./did": "./src/did.ts",
     // The deterministic DAG-CBOR subset, for a caller that signs or verifies
     // bytes of its own format.
-    "./dag-cbor": "./src/dag-cbor.ts",
-    // Synchronous signature verification, for a caller deciding inside a
-    // synchronous transaction; it loads a pure-JS SHA-512 the rest does not.
-    "./verify-sync": "./src/ed25519/verify-sync.ts"
+    "./dag-cbor": "./src/dag-cbor.ts"
   },
   "imports": {
+    "@noble/curves": "npm:@noble/curves@^2.5.0",
     // Dependency guide: ../../docs/development/DEPENDENCIES.md
     "@noble/ed25519": "npm:@noble/ed25519@^3.1.0",
     "@noble/hashes": "npm:@noble/hashes@^2.2.0",
+    "@noble/post-quantum": "npm:@noble/post-quantum@^0.8.0",
     "@scure/bip39": "npm:@scure/bip39@^2.2.0"
   }
 }

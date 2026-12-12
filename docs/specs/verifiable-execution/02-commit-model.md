@@ -70,8 +70,10 @@ The **first commit** in a space has special significance:
 2. This establishes the **root of trust** for the space. The genesis commit
    effectively bootstraps the space's history.
 
-3. For full trust anchoring, the genesis commit SHOULD be signed by the space
-   DID itself (not a delegated signer).
+3. The genesis commit is not signed: no commit is
+   ([`hybrid-identity.md`](../hybrid-identity.md), "What is signed"). A space's
+   trust is anchored by the root delegation its own key signs, and its history
+   by the signed checkpoints that cover it.
 
 ### 5.4 Commit Chain
 
@@ -373,7 +375,7 @@ The commit log preserves both original submission and server resolution:
 ```typescript
 // Shown at module scope.
 interface CommitLogEntry {
-  original: SignedClientCommit;
+  original: ClientCommit;
   resolution: {
     since: number;
     commitResolutions: Map<Reference<Commit>, number>;
@@ -451,7 +453,8 @@ changed.
 For any document received, the client can:
 
 1. Look up the commit by `since`
-2. Verify the commit's signature and authorization
+2. Verify the signed checkpoint that covers the commit, and the commit's
+   authorization
 3. Check the `codeCID` to see what code produced it
 4. Examine the commit's `reads` to trace input provenance
 

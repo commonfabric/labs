@@ -1,8 +1,5 @@
 import { Command, EnumType, ValidationError } from "@cliffy/command";
-import {
-  decodeDelegationChains,
-  isCanonicalEd25519DID,
-} from "@commonfabric/identity";
+import { decodeDelegationChains, isPrincipalDID } from "@commonfabric/identity";
 import {
   PATTERN_INDEX_ADMIT_ROLES,
   type PatternIndexAdmitRole,
@@ -234,8 +231,8 @@ export async function admit(
   did: string,
   { render: out = render, ...access }: IndexDeps = {},
 ): Promise<void> {
-  if (!isCanonicalEd25519DID(did)) {
-    throw new ValidationError(`"${did}" is not an ed25519 did:key.`);
+  if (!isPrincipalDID(did)) {
+    throw new ValidationError(`"${did}" is not a principal's DID.`);
   }
   const signer = await loadIdentity(requireIdentityPath(options));
   const client = await openPatternIndexClient({

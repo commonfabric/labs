@@ -30,7 +30,7 @@ describe("cli id", () => {
   it("Creates a new key", async () => {
     const { code, stdout, stderr } = await cf(argv`id new`);
     const keyBuffer = encode(stdout.join("\n"));
-    await Identity.fromPkcs8(keyBuffer);
+    await Identity.fromKeyFile(keyBuffer);
     expect(code).toBe(0);
     checkStderr(stderr);
   });
@@ -50,7 +50,7 @@ describe("cli id", () => {
       argv`id derive ${"example passphrase"}`,
     );
     const keyBuffer = encode(stdout.join("\n"));
-    const identity = await Identity.fromPkcs8(keyBuffer);
+    const identity = await Identity.fromKeyFile(keyBuffer);
     expect(identity.did()).toBe(EXAMPLE_PASSPHRASE_DID);
     expect(code).toBe(0);
     checkStderr(stderr);
@@ -61,7 +61,7 @@ describe("cli id", () => {
       argv`id from-mnemonic ${TEST_MNEMONIC}`,
     );
     const keyBuffer = encode(stdout.join("\n"));
-    const identity = await Identity.fromPkcs8(keyBuffer);
+    const identity = await Identity.fromKeyFile(keyBuffer);
     expect(identity.did()).toBe(TEST_MNEMONIC_DID);
     // Must match the browser's mnemonic-login derivation...
     const browser = await Identity.fromMnemonic(TEST_MNEMONIC, {
@@ -85,7 +85,7 @@ describe("cli id", () => {
       stdin: "example passphrase\n",
     });
     const keyBuffer = encode(stdout.join("\n"));
-    const identity = await Identity.fromPkcs8(keyBuffer);
+    const identity = await Identity.fromKeyFile(keyBuffer);
     expect(identity.did()).toBe(EXAMPLE_PASSPHRASE_DID);
     expect(code).toBe(0);
     checkStderr(stderr);
@@ -96,7 +96,7 @@ describe("cli id", () => {
       stdin: "example passphrase",
     });
     const keyBuffer = encode(stdout.join("\n"));
-    const identity = await Identity.fromPkcs8(keyBuffer);
+    const identity = await Identity.fromKeyFile(keyBuffer);
     expect(identity.did()).toBe(EXAMPLE_PASSPHRASE_DID);
     expect(code).toBe(0);
     checkStderr(stderr);
@@ -108,7 +108,7 @@ describe("cli id", () => {
       { stdin: `${TEST_MNEMONIC}\n` },
     );
     const keyBuffer = encode(stdout.join("\n"));
-    const identity = await Identity.fromPkcs8(keyBuffer);
+    const identity = await Identity.fromKeyFile(keyBuffer);
     expect(identity.did()).toBe(TEST_MNEMONIC_DID);
     expect(code).toBe(0);
     checkStderr(stderr);
@@ -125,7 +125,7 @@ describe("cli id", () => {
     // Trailing newline (as editors/`echo` produce) must be stripped.
     await Deno.writeTextFile(file, "example passphrase\n");
     const { code, stdout, stderr } = await cf(argv`id derive -- ${file}`);
-    const identity = await Identity.fromPkcs8(encode(stdout.join("\n")));
+    const identity = await Identity.fromKeyFile(encode(stdout.join("\n")));
     expect(identity.did()).toBe(EXAMPLE_PASSPHRASE_DID);
     expect(code).toBe(0);
     checkStderr(stderr);
@@ -137,7 +137,7 @@ describe("cli id", () => {
     const { code, stdout, stderr } = await cf(
       argv`id from-mnemonic -- ${file}`,
     );
-    const identity = await Identity.fromPkcs8(encode(stdout.join("\n")));
+    const identity = await Identity.fromKeyFile(encode(stdout.join("\n")));
     expect(identity.did()).toBe(TEST_MNEMONIC_DID);
     expect(code).toBe(0);
     checkStderr(stderr);
@@ -169,8 +169,8 @@ describe("cli id", () => {
         received: unknown[],
       ) => Promise<void>,
     ): Promise<void> {
-      const pkcs8 = await Identity.generatePkcs8();
-      const did = (await Identity.fromPkcs8(pkcs8)).did();
+      const pkcs8 = await Identity.generateKeyFile();
+      const did = (await Identity.fromKeyFile(pkcs8)).did();
       const received: unknown[] = [];
       const server = Deno.serve(
         { hostname: "127.0.0.1", port: 0, onListen: () => {} },
@@ -215,7 +215,7 @@ describe("cli id", () => {
               device: { name: "cf", platform: Deno.build.os },
             },
           ]);
-          const kept = await Identity.fromPkcs8(await Deno.readFile(keyfile));
+          const kept = await Identity.fromKeyFile(await Deno.readFile(keyfile));
           expect(kept.did()).toBe(did);
           // A regular file, readable and writable by its owner only.
           expect((await Deno.stat(keyfile)).mode).toBe(0o100600);

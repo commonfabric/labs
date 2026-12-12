@@ -1331,9 +1331,7 @@ describe("assign-slug", () => {
     });
 
     it("returns a URL naming the space's DID when the session's space is configured by DID", async () => {
-      const spaceIdentity = await signer.derive(
-        `assign-slug-did-${crypto.randomUUID()}`,
-      );
+      const spaceIdentity = await Identity.generate();
       const didPieces = new PiecesController(
         createSession({
           identity: signer,

@@ -905,7 +905,7 @@ describe("sync", () => {
   describe("openDocSource()", () => {
     it("opens a session as the identity in the keyfile, on the space the name derives", async () => {
       const identity = join(dir, "identity.key");
-      await Deno.writeFile(identity, await Identity.generatePkcs8());
+      await Deno.writeFile(identity, await Identity.generateKeyFile());
       const source = await openDocSource(
         { apiUrl: "http://localhost:1", space: SPACE, identity },
         {
@@ -935,7 +935,7 @@ describe("sync", () => {
 
     it("opens sessions that declare they are not demand", async () => {
       const identity = join(dir, "identity.key");
-      await Deno.writeFile(identity, await Identity.generatePkcs8());
+      await Deno.writeFile(identity, await Identity.generateKeyFile());
       const demand: unknown[] = [];
       const source = await openDocSource(
         { apiUrl: "http://localhost:1", space: SPACE, identity },
@@ -965,7 +965,7 @@ describe("sync", () => {
 
     it("derives the space's DID from a space name", async () => {
       const identity = join(dir, "identity.key");
-      await Deno.writeFile(identity, await Identity.generatePkcs8());
+      await Deno.writeFile(identity, await Identity.generateKeyFile());
       const source = await openDocSource(
         { apiUrl: "http://localhost:1", space: "some-space", identity },
         {
@@ -998,7 +998,7 @@ describe("sync", () => {
           const deployed = await boardServer({ namesInstances });
           try {
             const identity = join(dir, "identity.key");
-            await Deno.writeFile(identity, await Identity.generatePkcs8());
+            await Deno.writeFile(identity, await Identity.generateKeyFile());
             const source = await openDocSource(
               { apiUrl: "http://localhost:1", space: SPACE, identity },
               {
@@ -1130,11 +1130,11 @@ describe("sync", () => {
   describe("identityDid()", () => {
     it("returns the DID of the identity the keyfile holds", async () => {
       const path = join(dir, "identity.key");
-      const pkcs8 = await Identity.generatePkcs8();
+      const pkcs8 = await Identity.generateKeyFile();
       await Deno.writeFile(path, pkcs8);
 
       expect(await identityDid(path)).toBe(
-        (await Identity.fromPkcs8(pkcs8)).did(),
+        (await Identity.fromKeyFile(pkcs8)).did(),
       );
     });
 

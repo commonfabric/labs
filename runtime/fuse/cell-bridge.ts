@@ -280,7 +280,7 @@ const openSpacePieces: PiecesLoader = async (config) =>
   await PiecesController.initialize({
     apiUrl: config.apiUrl,
     space: config.space,
-    identity: await Identity.fromPkcs8(await Deno.readFile(config.identity)),
+    identity: await Identity.fromKeyFile(await Deno.readFile(config.identity)),
     deferSpaceCellSync: config.deferSpaceCellSync,
     clientBuild: { application: "fuse", gitSha: null },
   });

@@ -24,7 +24,7 @@ describe("CellBridge", () => {
 
       beforeEach(async () => {
         identityPath = await Deno.makeTempFile({ suffix: ".key" });
-        await Deno.writeFile(identityPath, await Identity.generatePkcs8());
+        await Deno.writeFile(identityPath, await Identity.generateKeyFile());
         requested = [];
         realFetch = globalThis.fetch;
         // A server without a meta route, whose health probe fails. A 404 is

@@ -417,6 +417,15 @@ describe("space-invites", () => {
         true,
       );
     });
+    it("returns `true` for an ML-DSA-65 principal's did:peer:3, and `false` for its long form", () => {
+      const peer3 = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
+      expect(isInviteAddressee({ principal: peer3, profile: space })).toBe(
+        true,
+      );
+      expect(
+        isInviteAddressee({ principal: "did:peer:2.Vz5FbZkp", profile: space }),
+      ).toBe(false);
+    });
     it("returns `false` for a value that is not a record", () => {
       for (
         const value of [null, undefined, inviter, 7, [inviter, space]]
