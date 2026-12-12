@@ -1,5 +1,6 @@
 /** Holds the signing key inside the shell and exposes only review operations. */
 
+import { bindTextField } from "../src/bindings/mod.ts";
 import { registerRowComponents } from "../../ui/src/v2/row-components.ts";
 import type { CFIframe } from "../../ui/src/v2/components/cf-iframe/index.ts";
 import {
@@ -14,7 +15,23 @@ const pair = await crypto.subtle.generateKey("Ed25519", false, [
   "sign",
   "verify",
 ]) as CryptoKeyPair;
+const edits: string[] = [];
+const input = document.createElement("cf-input");
+document.querySelector("main")!.append(input);
+const field = bindTextField(
+  input,
+  {
+    send: (value) => {
+      edits.push(value);
+    },
+  },
+  undefined,
+  "cf-change",
+);
+field.write("");
 const api = {
+  edits,
+  reset: () => field.write(""),
   publicKey: Array.from(
     new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)),
   ),

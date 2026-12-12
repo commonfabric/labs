@@ -63,14 +63,21 @@ describe("first screen", () => {
     const sample = {
       ...ceilings,
       decodedWasm: 1000000,
-      transfer: 400600,
-      startMs: 1,
     };
     checkBudget(sample, true);
     for (const limit of ["js", "decodedJs", "wasm"] as const) {
       expect(() =>
         checkBudget({ ...sample, [limit]: sample[limit] + 1 }, limit === "wasm")
       ).toThrow();
+    }
+  });
+  it("enforces the startup limit independently of strict WASM size", () => {
+    const sample = { ...ceilings, decodedWasm: 1000000 };
+    checkBudget(sample, false);
+    for (const startMs of [0, NaN, Infinity, ceilings.startMs + 1]) {
+      expect(() => checkBudget({ ...sample, startMs }, false)).toThrow(
+        "WASM startup",
+      );
     }
   });
   it("checks every migrated control for replaced package imports", async () => {

@@ -1,0 +1,92 @@
+/** Development authentication shared by the shell and native fixtures. */
+
+import { sha256 } from "@commonfabric/content-hash";
+
+import {
+  decodeServerMessage,
+  encodeMessage,
+  FrameReader,
+  type SubscribeMessage,
+} from "../src/protocol/mod.ts";
+
+/** Opens a challenge-bound session and verifies the principal and executable. */
+export async function openSession(
+  origin: string,
+  viewer: number,
+  target: { hash: string } | { index: number },
+  connect: (url: URL) => WebSocket,
+  headers: Record<string, string> = {},
+) {
+  const metadata = await (await fetch(origin + "/api/bootstrap")).json();
+  const instance = "hash" in target
+    ? metadata.instances.find((item: { planHash: string }) =>
+      item.planHash === target.hash
+    )
+    : metadata.instances[target.index];
+  if (!instance || !Number.isInteger(viewer) || !metadata.viewers[viewer]) {
+    throw new Error("Unknown instance or development signer");
+  }
+  const sub: SubscribeMessage = {
+    kind: "subscribe",
+    requestId: 1,
+    subId: 1,
+    space: metadata.spaceId,
+    instance: instance.instanceId,
+    view: instance.rootViewId,
+    parameters: new Uint8Array(),
+    window: { cursor: new Uint8Array(), count: 65536 },
+    heldPlanHashes: [],
+    includeChanges: false,
+  };
+  const socket = connect(new URL("/ws", origin.replace(/^http/, "ws")));
+  socket.binaryType = "arraybuffer";
+  const next = () =>
+    new Promise<MessageEvent>((resolve, reject) => {
+      socket.onmessage = resolve;
+      socket.onerror = reject;
+      socket.onclose = () => reject(new Error("Subscription closed"));
+    });
+  try {
+    const challenge = await next();
+    const auth = await fetch(origin + "/auth/dev/" + viewer, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: challenge.data,
+    });
+    if (!auth.ok) throw new Error("Development authentication failed");
+    socket.send((await auth.json()).proof);
+    const request = encodeMessage(sub);
+    socket.send(request);
+    const frame = new Uint8Array((await next()).data);
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    const first = decodeServerMessage(frame);
+    if (first.kind !== "first") throw new Error("Subscription refused");
+    const ids = new FrameReader(first.identifiers, "payload");
+    const sessionId = ids.identifier();
+    if (ids.text() !== metadata.viewers[viewer]) {
+      throw new Error("Unexpected authenticated principal");
+    }
+    const plans = new FrameReader(first.plans, "payload");
+    const count = plans.u32();
+    for (let i = 0; i < count; i++) {
+      const key = plans.bytes(32).toHex();
+      const bytes = plans.blob();
+      if (key === instance.planHash && sha256(bytes).toHex() === key) {
+        return {
+          frame,
+          request,
+          sub,
+          sessionId,
+          socket,
+          viewers: metadata.viewers,
+        };
+      }
+    }
+    throw new Error("Missing installed executable");
+  } catch (error) {
+    socket.close();
+    throw error;
+  }
+}

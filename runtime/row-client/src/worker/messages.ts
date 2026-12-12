@@ -14,10 +14,11 @@ export type WorkerCall = Call & { readonly id: number };
 
 /** Loads a browser core or enters it once. */
 export type WorkerRequest =
-  | { readonly source: string | WebAssembly.Module }
+  | { readonly source: string | WebAssembly.Module | Bytes }
   | WorkerCall;
 
 /** A transferred reply or a fatal worker failure. */
 export type WorkerReply =
+  | { readonly ready: true }
   | { readonly id: number; readonly bytes: Bytes }
   | { readonly failed: true };

@@ -12,6 +12,12 @@ function screens() {
 }
 
 describe("cold browser", { ignore: unitOnly }, () => {
+  for (const survey of ["home", "fabrichat"]) {
+    it(
+      "emits all child plans and their own bindings for " + survey,
+      async () => (await screens()).checkBundle(survey),
+    );
+  }
   it("T-CLIENT-9 adopts one response before the composer accepts input", async () =>
     (await screens()).openScreen(
       "Composer",
@@ -28,9 +34,15 @@ describe("cold browser", { ignore: unitOnly }, () => {
     await (await screens()).openScreen("Composer", async (page) => {
       const unrelated = await page.context().newPage();
       await unrelated.route("**/*", async (route) => {
-        const response = await route.fetch();
+        const response = await route.fetch({
+          headers: {
+            "sec-fetch-mode": "navigate",
+            "sec-fetch-dest": "document",
+            "sec-fetch-site": "same-origin",
+          },
+        });
         await route.fulfill({
-          response,
+          contentType: "text/html",
           body: (await response.text()).replace("<strong>0", "<strong>wrong"),
         });
       });

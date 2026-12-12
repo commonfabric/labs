@@ -42,6 +42,59 @@ async function open(runPage: (page: Page, origin: string) => Promise<void>) {
 }
 
 describe("shell boundaries", { ignore: unitOnly }, () => {
+  for (const trigger of ["blur", "expiry", "composition"]) {
+    it(
+      "discards a debounced change after an equal reset on " + trigger,
+      () =>
+        open(async (page) => {
+          const now = new Date("2026-01-01T00:00:00Z");
+          await page.clock.install({ time: now });
+          await page.clock.pauseAt(new Date(now.getTime() + 10000));
+          const editor = page.locator("cf-input input");
+          const composing = trigger === "composition";
+          const result = await editor.evaluate((input, composing) => {
+            if (!(input instanceof HTMLInputElement)) {
+              throw new Error("Missing editor");
+            }
+            input.focus();
+            const options = { bubbles: true, composed: true };
+            if (composing) {
+              input.dispatchEvent(
+                new CompositionEvent("compositionstart", options),
+              );
+            }
+            input.value = "unfinished";
+            input.dispatchEvent(
+              new InputEvent("input", { ...options, isComposing: composing }),
+            );
+            document.reviewApi.reset();
+            const after = input.value;
+            if (composing) {
+              input.dispatchEvent(
+                new CompositionEvent("compositionend", options),
+              );
+            }
+            return [after, input.value];
+          }, composing);
+          expect(result).toEqual([composing ? "unfinished" : "", ""]);
+          if (trigger === "blur") await editor.blur();
+          await page.clock.runFor(301);
+          expect(await page.evaluate(() => document.reviewApi.edits)).toEqual(
+            [],
+          );
+          await editor.fill("fresh");
+          await page.clock.runFor(299);
+          expect(await page.evaluate(() => document.reviewApi.edits)).toEqual(
+            [],
+          );
+          await page.clock.runFor(1);
+          expect(await page.evaluate(() => document.reviewApi.edits)).toEqual([
+            "fresh",
+          ]);
+        }),
+    );
+  }
+
   it("delivers an opaque row handle once through the board controls", () =>
     open(async (page) => {
       await page.evaluate(() => {

@@ -62,6 +62,9 @@ export interface RowClientHostOptions {
   readonly clock?: Clock;
   readonly scheduler?: FrameScheduler;
   readonly renderer?: Omit<RendererOptions, "onEvent">;
+  /** Reports the number of changes applied at the end of a frame. */
+  readonly onTick?: (changes: number) => void;
+
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   readonly onSubscriptionRefused?: (subId: number) => void;
@@ -949,6 +952,7 @@ export class RowClientHost {
             }, Math.max(0, batch.deadlineMs - this.#clock.now()));
           }
           this.#apply(batch);
+          this.#options.onTick?.(batch.changes.length);
         });
       });
     });
