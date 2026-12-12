@@ -2124,6 +2124,146 @@ fn array_writes_join_proven_reference_origins_through_tracked_aliases() {
 }
 
 #[test]
+fn row_removal_rejects_array_origins_after_a_call_can_replace_elements() {
+    for (nested, forwarded) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut plan, _) = Observation::Remove.fixture(0);
+        let array = TypeId(plan.types.len() as u32);
+        let record = TypeId(array.0 + 1);
+        let signature = TypeId(record.0 + 1);
+        let argument = if nested { record } else { array };
+        plan.types.extend([
+            TypeDef::Array { element: ROW_REF },
+            TypeDef::Record {
+                fields: BTreeMap::from([(0, field(array))]),
+            },
+            TypeDef::Signature {
+                parameters: vec![argument, INT],
+                result: UNIT,
+            },
+        ]);
+
+        let helper_id = FunctionId(plan.functions.len() as u32);
+        let mut helper = function(signature, vec![argument, INT], FunctionKind::Handler);
+        helper.effects.context.insert(ContextValue::Owner);
+        let array_parameter = if nested {
+            helper.body.instructions.push(instruction(
+                Some(array),
+                Operation::RecordGet {
+                    record: ValueId(0),
+                    field: 0,
+                },
+            ));
+            ValueId(2)
+        } else {
+            ValueId(0)
+        };
+        let owner = ValueId(2 + helper.body.instructions.len() as u32);
+        helper.body.instructions.extend([
+            instruction(
+                Some(ROW_REF),
+                Operation::Context {
+                    value: ContextValue::Owner,
+                },
+            ),
+            instruction(
+                Some(array),
+                Operation::ArraySet {
+                    array: array_parameter,
+                    index: ValueId(1),
+                    value: owner,
+                },
+            ),
+        ]);
+        let callee = if forwarded {
+            let instructions = std::mem::take(&mut helper.body.instructions);
+            helper.body.instructions.push(instruction(
+                None,
+                Operation::Block {
+                    arm: Box::new(Arm {
+                        arguments: vec![ValueId(0), ValueId(1)],
+                        body: Block {
+                            parameters: vec![argument, INT],
+                            result: None,
+                            instructions,
+                            exit: Exit::Yield { value: None },
+                        },
+                    }),
+                },
+            ));
+            let mut forwarder = function(signature, vec![argument, INT], FunctionKind::Handler);
+            forwarder.calls.insert(helper_id);
+            forwarder.effects = helper.effects.clone();
+            forwarder.body.instructions.push(instruction(
+                None,
+                Operation::Call {
+                    function: helper_id,
+                    arguments: vec![ValueId(0), ValueId(1)],
+                },
+            ));
+            plan.functions.extend([helper, forwarder]);
+            FunctionId(helper_id.0 + 1)
+        } else {
+            plan.functions.push(helper);
+            helper_id
+        };
+
+        let zero = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: INT,
+            value: Literal::Int { value: 0 },
+        });
+        let caller = &mut plan.functions[0];
+        caller.calls.insert(callee);
+        caller.effects.context.insert(ContextValue::Owner);
+        plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
+        caller.body.instructions = vec![
+            instruction(
+                Some(array),
+                Operation::ArrayNew {
+                    elements: vec![ValueId(1)],
+                },
+            ),
+            instruction(
+                Some(record),
+                Operation::RecordNew {
+                    fields: vec![RecordEntry {
+                        field: 0,
+                        value: ValueId(3),
+                    }],
+                },
+            ),
+            instruction(Some(INT), Operation::Constant { constant: zero }),
+            instruction(
+                None,
+                Operation::Call {
+                    function: callee,
+                    arguments: vec![ValueId(if nested { 4 } else { 3 }), ValueId(5)],
+                },
+            ),
+            instruction(
+                Some(ROW_REF),
+                Operation::ArrayGet {
+                    array: ValueId(3),
+                    index: ValueId(5),
+                    out_of_range: OutOfRange::Fault,
+                },
+            ),
+            instruction(None, Operation::RowRemove { row: ValueId(1) }),
+        ];
+        mutation(&plan, InvalidReferenceOrigin, |changed| {
+            changed.functions[0].body.instructions[5].operation =
+                Operation::RowRemove { row: ValueId(7) };
+        });
+        plan.functions[helper_id.0 as usize]
+            .body
+            .instructions
+            .clear();
+        plan.functions[0].body.instructions[5].operation = Operation::RowRemove { row: ValueId(7) };
+        verify_plan(&plan).expect("read-only call preserves the array's reference origins");
+    }
+}
+
+#[test]
 fn bootstrap_profile_admits_and_executes_structured_library_calls() {
     use commonfabric_core_oplib::{Fuel, collections::Data, profile};
 

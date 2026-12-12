@@ -763,7 +763,7 @@ impl<'a> Schema<'a> {
     }
 }
 
-fn visit_types(ty: &TypeDef, mut visit: impl FnMut(TypeId) -> Check) -> Check {
+pub(super) fn visit_types(ty: &TypeDef, mut visit: impl FnMut(TypeId) -> Check) -> Check {
     match ty {
         TypeDef::Row { fields } => {
             for field in fields.values() {

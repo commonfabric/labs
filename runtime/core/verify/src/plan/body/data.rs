@@ -283,7 +283,7 @@ impl InstructionCheck<'_, '_, '_> {
                 )?;
                 self.cover_call(*compare, &values)?;
                 self.exact_result(Some(array.ty))?;
-                origins
+                self.array_origins(array, element)
             }
             Operation::MapNew { entries } => {
                 let TypeDef::Map { key, value } = self.outcome()? else {
