@@ -4840,6 +4840,12 @@ describe("the lane's own housekeeping", () => {
             /test summary[^]*two\.lcov:4 names \/elsewhere\/b\.py/,
           );
           expect(printed).toContain("FAILED: 0 failed, 1 passed");
+          expect(
+            await Deno.readTextFile(
+              `${root}/coverage/${COVERAGE_REPORT_DIR}/pytest/tool/` +
+                COVERAGE_REPORT_FILE,
+            ),
+          ).toBe("SF:tool/a.py\nDA:1,1\nend_of_record\n");
         } finally {
           await Deno.remove(root, { recursive: true });
         }
@@ -8867,7 +8873,8 @@ describe("converting what a lane collected", () => {
       options(root),
       BAKERY.coverage.sources.tracks,
     );
-    expect(converted).toEqual({ ok: true, reports: ["pytest/tool"] });
+    expect(converted)
+      .toEqual({ ok: true, reports: ["pytest/tool"], refused: [] });
     expect(
       await Deno.readTextFile(
         `${root}/coverage/${COVERAGE_REPORT_DIR}/pytest/tool/` +
@@ -8879,19 +8886,32 @@ describe("converting what a lane collected", () => {
     );
   });
 
-  it("throws where a runner's report names a file the checkout does not hold", async () => {
+  it("refuses a runner's report naming a file the checkout does not hold, and writes the rest", async () => {
     // A report naming such a file would charge or credit a file no reader
-    // of the set's report can find.
-    const root = await collected([]);
+    // of the set's report can find. The sets after it are converted too.
+    const root = await collected(["workspace-unit/runtime__bakery"]);
     const dir = `${root}/coverage${COVERAGE_PROFILE_SUFFIX}/pytest/tool`;
     await Deno.mkdir(dir, { recursive: true });
     await Deno.writeTextFile(
       `${dir}/one.lcov`,
       "SF:/elsewhere/b.py\nDA:1,0\nend_of_record\n",
     );
-    await expect(
-      convertCoverage(options(root), BAKERY.coverage.sources.tracks),
-    ).rejects.toThrow("names /elsewhere/b.py, which is not a file");
+    const converted = await convertCoverage(
+      options(root),
+      BAKERY.coverage.sources.tracks,
+    );
+    expect(converted.reports).toEqual([
+      "pytest/tool",
+      "workspace-unit/runtime__bakery",
+    ]);
+    expect(converted.refused).toEqual([
+      expect.stringContaining("names /elsewhere/b.py, which is not a file"),
+    ]);
+    for (const name of converted.reports) {
+      const at = `${root}/coverage/${COVERAGE_REPORT_DIR}/${name}/` +
+        COVERAGE_REPORT_FILE;
+      expect(await Deno.readTextFile(at)).toBe("");
+    }
   });
 
   it("converts a directory no measured set names", async () => {
@@ -8947,7 +8967,7 @@ describe("converting what a lane collected", () => {
       options(root),
       BAKERY.coverage.sources.tracks,
     );
-    expect(converted).toEqual({ ok: true, reports: [] });
+    expect(converted).toEqual({ ok: true, reports: [], refused: [] });
   });
 
   function options(root: string) {

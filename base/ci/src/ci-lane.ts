@@ -1190,7 +1190,7 @@ export async function writeIncomparable(
  * Converts every coverage directory a lane wrote into one report, the
  * profiles it holds converted and the reports a runner wrote there joined
  * to them, and says whether every conversion accounted for what it was
- * given.
+ * given, and why each runner's report left out was refused.
  *
  * Every directory is converted rather than only the ones a measured set
  * names, because the repository-wide figure the full run publishes is the
@@ -1202,10 +1202,11 @@ export async function writeIncomparable(
 export async function convertCoverage(
   options: LaneOptions,
   tracks: (relativePath: string) => boolean,
-): Promise<{ ok: boolean; reports: string[] }> {
+): Promise<{ ok: boolean; reports: string[]; refused: string[] }> {
   const root = coverageRoot(options);
   const profiles = profileRoot(options);
   const reports: string[] = [];
+  const refused: string[] = [];
   let ok = true;
   for (const suiteId of await directoriesIn(profiles)) {
     for (const member of await directoriesIn(path.join(profiles, suiteId))) {
@@ -1216,10 +1217,11 @@ export async function convertCoverage(
         { root: options.root, tracks },
       );
       if (!outcome.ok) ok = false;
+      for (const why of outcome.refused) refused.push(why);
       reports.push(name);
     }
   }
-  return { ok, reports: reports.sort() };
+  return { ok, reports: reports.sort(), refused };
 }
 
 /**
@@ -3387,6 +3389,7 @@ export async function runLane(
     ok = false;
     notes.push("Converting a coverage profile lost a tracked file.");
   }
+  for (const why of converted?.refused ?? []) failLane(why);
   // A signal can arrive once every batch has run, while the capabilities
   // close or the conversion runs, and a lane told to stop has failed
   // whenever it was told. One that had failed already says why.

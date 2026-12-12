@@ -941,12 +941,15 @@ test("writePatternCoverageLcov names only files of the checkout", async () => {
     await Deno.writeTextFile(join(dir, "main.tsx"), "export {};\n");
     const outside = join(outer, "outside.tsx");
     await Deno.writeTextFile(outside, "export {};\n");
+    const linked = join(dir, "linked.tsx");
+    await Deno.symlink(outside, linked);
     const collector = new PatternCoverageCollector();
     for (
       const fileName of [
         "/main.tsx",
         "/~cf/abc123/main.tsx",
         "/gone.tsx",
+        "/linked.tsx",
         toFileUrl(outside).href,
       ]
     ) {
@@ -975,6 +978,7 @@ test("writePatternCoverageLcov names only files of the checkout", async () => {
     assertEquals(warnings.length, 1);
     assert(warnings[0].includes(join(dir, "gone.tsx")));
     assert(warnings[0].includes(outside));
+    assert(warnings[0].includes(linked));
     assert(!warnings[0].includes("abc123"), "a mounted module is not lost");
   } finally {
     console.warn = warn;

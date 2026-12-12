@@ -109,11 +109,11 @@ absolute paths. The lane converts the V8 profiles it finds there, joins every
 such report to them, and rewrites absolute paths inside the checkout as relative
 ones, so the coverage gate scores one report per measured set whatever language
 wrote its parts. A report that cannot be read, or that names a file the checkout
-does not hold, fails the lane, naming the report and the line, once the lane has
-done and said everything else it does on the way out. A lane that converts
-nothing, because it was told to stop, leaves each such report under
-`lcov/runner/` (`RUNNER_REPORT_DIR`) in its coverage directory instead, which
-only the repository-wide figure reads.
+does not hold, is left out of the set's report and fails the lane, naming the
+report and the line, once the lane has done and said everything else it does on
+the way out. A lane that converts nothing, because it was told to stop, leaves
+each such report under `lcov/runner/` (`RUNNER_REPORT_DIR`) in its coverage
+directory instead, which only the repository-wide figure reads.
 
 A command that is itself the check, such as a linter or a repository gate, is a
 check of a suite `commandSuite()` builds: one unit, run whole, holding one
