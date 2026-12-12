@@ -303,6 +303,24 @@ export function undeclaredVerbFieldError(
 }
 
 /**
+ * Whether the verb whose event schema is `schema` takes `key` at the root of
+ * its event: whether {@link undeclaredVerbFieldError} lets an event carrying
+ * that field through. A position the check passes over, as it does one with
+ * no property map, takes any field.
+ *
+ * A caller that adds a field to an event a verb of someone else's piece is
+ * sent asks this first, since that piece may still run a program from before
+ * the verb took the field, and leaves the field out for one that does not
+ * take it, rather than have the whole event refused.
+ */
+export function verbEventTakesField(
+  schema: JSONSchema | undefined,
+  key: string,
+): boolean {
+  return undeclaredVerbFieldError({ [key]: null }, schema) === undefined;
+}
+
+/**
  * Reject a payload that cannot satisfy the verb's event schema, before it is
  * sent.
  *

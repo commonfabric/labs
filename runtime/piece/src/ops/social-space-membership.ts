@@ -20,7 +20,7 @@
  * describes the whole arrangement.
  */
 
-import type { SpaceGrantLevel } from "@commonfabric/api";
+import type { JSONSchema, SpaceGrantLevel } from "@commonfabric/api";
 import type { DID } from "@commonfabric/identity";
 import type { ACL } from "@commonfabric/memory/acl";
 import type { InviteAddressee } from "@commonfabric/memory/space-invites";
@@ -36,7 +36,8 @@ import {
 } from "@commonfabric/runner";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { callVerb, type VerbCall } from "../verb-call.ts";
+import { callVerb, pieceVerbs, type VerbCall } from "../verb-call.ts";
+import { verbEventTakesField } from "../verb-input.ts";
 import { profileInboxOf } from "./private-inbox.ts";
 import { representedPrincipalsOf } from "./profile-space-root.ts";
 import { ADMITTED_SPACE_KINDS } from "./share-intake.ts";
@@ -194,8 +195,8 @@ export interface SocialSpaceOfferOutcome {
  * the space, the principal `runtime` acts as, and returns what came of it.
  * The profile is the one checked as the principal's, listed on the roster,
  * and whose inbox the offer goes to; the offer names it as the one it is for,
- * or names none when the destination's `toProfile` is `null`. In order,
- * stopping at the first step that fails:
+ * or names none when the destination's `toProfile` is `null` or the inbox
+ * takes no `toProfile`. In order, stopping at the first step that fails:
  *
  * 1. refuses the space or the principal for a {@link SocialSpaceRefusal},
  *    vetting the space as the share intake vets an offered one, which reads
@@ -221,7 +222,9 @@ export interface SocialSpaceOfferOutcome {
  *    kind, the one it declares or `loom` for a Loom space declaring none,
  *    this runtime's host, the acting principal as its sender, and as
  *    `toProfile` the profile's space, or no profile when the destination's
- *    `toProfile` is `null`, and confirms it in the inbox's offers.
+ *    `toProfile` is `null`, and confirms it in the inbox's offers. An inbox
+ *    whose `receive` takes no `toProfile`, as one still running a program
+ *    from before offers named a profile does, is sent the offer without one.
  *
  * Every step leaves what it does in place when it has been done already, so
  * an offer made again after a failure resumes it: a grant held already is
@@ -322,7 +325,8 @@ export async function offerSocialSpace(
   }
 
   const host = normalizeSpaceHost(new URL(runtime.apiUrl).origin).origin;
-  const sent = {
+  const receiver = inbox.resolveAsCell();
+  const sent: SentOffer = {
     kind,
     id: offer.id,
     space,
@@ -331,11 +335,17 @@ export async function offerSocialSpace(
     title: offer.title,
     from: actor,
     sharedAt: Date.now(),
-    toProfile: destination.toProfile === null ? null : { space: profile.space },
+    ...(await receiveTakesToProfile(runtime, receiver)
+      ? {
+        toProfile: destination.toProfile === null
+          ? null
+          : { space: profile.space },
+      }
+      : {}),
   };
   const delivery = await callVerb(
     runtime,
-    inbox.resolveAsCell().getAsNormalizedFullLink(),
+    receiver.getAsNormalizedFullLink(),
     "receive",
     sent,
   );
@@ -624,28 +634,70 @@ function rankOf(level: unknown): number {
   return LEVEL_RANKS.get(level) ?? 0;
 }
 
+/** The event an offer sends to an inbox's `receive`. */
+interface SentOffer {
+  kind: string;
+  id: string;
+  space: DID;
+  host: string;
+  ownerOrigin: string;
+  title: string;
+  from: DID;
+  sharedAt: number;
+
+  /** The profile the offer is for, `null` for none, absent for an inbox
+   * whose `receive` takes no `toProfile`. */
+  toProfile?: { space: DID } | null;
+}
+
+/**
+ * Whether the `receive` of `inbox` takes a `toProfile`. An inbox still
+ * running a program from before offers named a profile declares none, and is
+ * sent its offer without one, as an offer naming no profile of the
+ * recipient's; `docs/features/private-inbox.md` says how a reader takes such
+ * an offer. An inbox whose verbs cannot be read, or that has no `receive`, is
+ * taken to take one, so that the call to `receive` reports what is wrong with
+ * it.
+ */
+async function receiveTakesToProfile(
+  runtime: Runtime,
+  inbox: Cell<unknown>,
+): Promise<boolean> {
+  let receive;
+  try {
+    receive = (await pieceVerbs(runtime, inbox)).find((verb) =>
+      verb.name === "receive"
+    );
+  } catch {
+    return true;
+  }
+  return receive === undefined ||
+    verbEventTakesField(
+      receive.inputSchema === true
+        ? undefined
+        : receive.inputSchema as JSONSchema,
+      "toProfile",
+    );
+}
+
 /**
  * Whether the offers `inbox` holds include `sent`: a row with its `id`, its
- * sender and its space, naming its `toProfile`.
+ * sender and its space, naming its `toProfile` when it was sent one.
  */
 async function holdsOffer(
   inbox: Cell<unknown>,
-  sent: {
-    id: string;
-    from: DID;
-    space: DID;
-    toProfile: { space: DID } | null;
-  },
+  sent: SentOffer,
 ): Promise<boolean> {
   const offers = await inbox.key("offers").asSchema(OFFERS_SCHEMA).pull();
   return Array.isArray(offers) &&
     offers.some((row) =>
       isObjectNotArray(row) && row.id === sent.id && row.from === sent.from &&
       row.space === sent.space &&
-      (sent.toProfile === null
-        ? row.toProfile === null
-        : isObjectNotArray(row.toProfile) &&
-          row.toProfile.space === sent.toProfile.space)
+      (sent.toProfile === undefined ||
+        (sent.toProfile === null
+          ? row.toProfile === null
+          : isObjectNotArray(row.toProfile) &&
+            row.toProfile.space === sent.toProfile.space))
     );
 }
 

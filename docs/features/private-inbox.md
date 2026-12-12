@@ -897,9 +897,13 @@ that fails:
    one it declares or `loom` for a Loom space declaring none, this host's
    origin as `host` and `ownerOrigin`, the acting principal as `from`, and the
    profile's space as `toProfile`, or `null` when the destination says so
-   (below), and reads the inbox's offers back for a row
-   with its `id`, `from`, `space` and `toProfile` (`deliver` when the send or
-   its handling fails, `unconfirmed` when no such row is there).
+   (below), and reads the inbox's offers back for a row with its `id`,
+   `from`, `space` and `toProfile` (`deliver` when the send or its handling
+   fails, `unconfirmed` when no such row is there). An inbox whose `receive`
+   takes no `toProfile`, as one still running a program from before offers
+   named a profile does, is sent the offer without one, since `receive`
+   refuses a whole event carrying a field it does not declare, and the row is
+   read back without one.
 
 A `receive` whose handling's outcome is withheld from the acting runtime, as
 the handling of a handler that reads data the space does not admit is, may

@@ -149,6 +149,45 @@ export default pattern(() => {
   }],
 };
 
+/**
+ * A stand-in for an inbox made before an offer named the profile it is for,
+ * whose `receive` declares every field of an offer but `toProfile`, as such an
+ * inbox, still running the program it was made with, does.
+ */
+const inboxBeforeToProfileProgram: RuntimeProgram = {
+  main: "/inbox.tsx",
+  files: [{
+    name: "/inbox.tsx",
+    contents: `
+import { handler, pattern, Writable } from "commonfabric";
+
+type Offer = {
+  kind: string;
+  id: string;
+  space: string;
+  host: string;
+  ownerOrigin: string;
+  title: string;
+  from: string;
+  sharedAt: number;
+};
+
+const receive = handler<Offer, { offers: Writable<Offer[]> }>(
+  (event, { offers }) => {
+    const held = offers.get().some((each) =>
+      each.from === event.from && each.id === event.id
+    );
+    if (!held) offers.push(event);
+  },
+);
+
+export default pattern(() => {
+  const offers = new Writable<Offer[]>([]).for("offers");
+  return { offers, receive: receive({ offers }) };
+});`,
+  }],
+};
+
 /** A stand-in for an inbox whose `receive` keeps nothing it is sent. */
 const droppingInboxProgram: RuntimeProgram = {
   main: "/inbox.tsx",
@@ -586,6 +625,44 @@ describe("social-space-membership", () => {
         expect((await aclOf(space))?.[recipient]).toBeUndefined();
         expect(await offersIn(inbox!)).toEqual([]);
       });
+
+      for (
+        const [named, toProfile] of [
+          ["the profile", undefined],
+          ["no profile", null],
+        ] as const
+      ) {
+        it(`delivers an offer naming ${named} to an inbox whose \`receive\` takes no \`toProfile\`, sending it none`, async () => {
+          const space = await roomSpace();
+          const { profile, inbox } = await profileOf(
+            inboxBeforeToProfileProgram,
+          );
+
+          const outcome = await offerSocialSpace(runtime, space, OFFER, {
+            principal: recipient,
+            profile,
+            ...(toProfile === undefined ? {} : { toProfile }),
+          });
+
+          expect(outcome.error).toBeUndefined();
+          expect(outcome.detail).toBeUndefined();
+          expect(outcome).toMatchObject({
+            granted: true,
+            listed: true,
+            delivered: true,
+          });
+          const offers = await offersIn(inbox!);
+          expect(offers).toEqual([
+            expect.objectContaining({
+              kind: "fabrichat-room",
+              id: "offer-1",
+              space,
+              from: owner.did(),
+            }),
+          ]);
+          expect("toProfile" in offers[0]).toBe(false);
+        });
+      }
     });
 
     it("adds one roster entry and one offer when the offer is made again", async () => {

@@ -5,6 +5,7 @@ import {
   normalizeAbsentVerbPayload,
   undeclaredVerbFieldError,
   verbEventForDispatch,
+  verbEventTakesField,
   verbInputSchemaError,
 } from "../src/verb-input.ts";
 
@@ -101,6 +102,40 @@ describe("verb-input", () => {
         type: "object",
         properties: { x: { $ref: "#/$defs/Missing" } },
       })).toBeUndefined();
+    });
+  });
+
+  describe("verbEventTakesField()", () => {
+    /** An event declaring `id` and `from`, and no other field. */
+    const CLOSED: JSONSchema = {
+      type: "object",
+      properties: { id: { type: "string" }, from: { type: "string" } },
+    };
+
+    it("returns `true` for a field the event declares", () => {
+      expect(verbEventTakesField(CLOSED, "from")).toBe(true);
+      expect(verbEventTakesField({ allOf: [CLOSED] }, "id")).toBe(true);
+    });
+
+    it("returns `false` for a field an event with a property map does not declare", () => {
+      expect(verbEventTakesField(CLOSED, "toProfile")).toBe(false);
+      expect(verbEventTakesField({ allOf: [CLOSED] }, "toProfile"))
+        .toBe(false);
+      expect(verbEventTakesField({
+        $ref: "#/$defs/Offer",
+        $defs: { Offer: CLOSED },
+      }, "toProfile")).toBe(false);
+    });
+
+    it("returns `true` for any field of an event the check passes over", () => {
+      expect(verbEventTakesField(undefined, "toProfile")).toBe(true);
+      expect(verbEventTakesField(true, "toProfile")).toBe(true);
+      expect(verbEventTakesField({ type: "object" }, "toProfile")).toBe(true);
+      expect(verbEventTakesField({ anyOf: [CLOSED] }, "toProfile")).toBe(true);
+      expect(verbEventTakesField({
+        ...CLOSED,
+        additionalProperties: true,
+      }, "toProfile")).toBe(true);
     });
   });
 
