@@ -8,21 +8,23 @@ import type {
   EventBinding,
   FieldType,
   HandlerDef,
-  QueryDef,
   TemplateDef,
   TypeId,
   ViewDef,
 } from "../../plan/schema.ts";
 import type { assembly } from "../assembly.ts";
 import type { LoweredDeclarations } from "../declarations/mod.ts";
-import { type BodyScope, buildExpression } from "../expressions/body.ts";
+import type { BodyScope } from "../expressions/body.ts";
 import {
   type LowerDiagnostic,
   LoweringError,
   refuse,
 } from "../expressions/context.ts";
-import { type LoweredQuery, lowerQuery } from "../expressions/mod.ts";
-import { buildProjection } from "../expressions/query.ts";
+import {
+  buildProjection,
+  prepareList,
+  type QueryProjection,
+} from "../expressions/query.ts";
 import { nameOf, singleResult } from "../expressions/syntax.ts";
 import { handlerEventSource, resolveBoundHandler } from "../handlers/mod.ts";
 import {
@@ -40,13 +42,14 @@ interface Column {
   readonly type: FieldType;
   readonly guards: readonly ViewGuard[];
   readonly use?: ViewValueUse;
+  readonly literal?: ViewScope["literal"];
 }
 
 interface ViewProjection {
   readonly node: ts.Expression;
   readonly query: number;
   readonly columns: Map<number, Column>;
-  readonly source?: LoweredQuery;
+  readonly source?: ReturnType<typeof prepareList>;
   readonly parameter?: ts.ParameterDeclaration;
 }
 
@@ -79,7 +82,7 @@ export function assembleViews(
   const addColumn = (scope: ViewScope, column: Column) => {
     const columns = projections.get(scope.view)!.columns;
     const field = columns.size;
-    columns.set(field, column);
+    columns.set(field, { ...column, literal: scope.literal });
     return {
       field,
       ty: column.type.optional
@@ -96,15 +99,29 @@ export function assembleViews(
 
   const emit = (column: Column, scope: BodyScope): Value => {
     const { node, use, type: field } = column;
+    if (column.literal) {
+      const { parameter, value } = column.literal;
+      scope.bindParameter(
+        parameter.name,
+        scope.expression(
+          value,
+          context.internType(checker.getTypeAtLocation(parameter)),
+        ),
+      );
+    }
     const optional = field.optional
       ? type({ variant: "Optional", value: field.ty })
       : undefined;
     const produce = () => {
       if (use?.variant === "Selector") return scope.condition(node);
       if (use?.variant === "Constant") {
-        return scope.emit(
+        const value = scope.emit(
           { variant: "Constant", constant: use.constant },
           field.ty,
+        );
+        return optional === undefined ? value : scope.emit(
+          { variant: "OptionalSome", value: scope.slot(value) },
+          optional,
         );
       }
       if (use?.variant === "Attribute" && use.presence) {
@@ -175,19 +192,13 @@ export function assembleViews(
           "A nested or conditional list needs a view query bound to its enclosing row.",
         );
       }
-      const result = lowerQuery(context, node);
-      for (const diagnostic of result.diagnostics) diagnostics.push(diagnostic);
-      const source = result.value;
-      if (!source) throw new LoweringError(result.diagnostics[0]);
-      if (
-        source.cardinality !== "Many" ||
-        source.definition.identity.variant === "Untraced" ||
-        source.arguments.size
-      ) return;
+      const source = prepareList(context, node, diagnostics);
+      if (!source) return;
+      const query = reserveQuery();
       const view = projections.size;
       projections.set(view, {
         node,
-        query: source.query,
+        query,
         source,
         columns: new Map(),
         parameter: callback.parameters[0],
@@ -199,8 +210,8 @@ export function assembleViews(
       });
       return {
         view,
-        query: source.query,
-        key: source.definition.identity,
+        query,
+        key: source.key,
         window: {
           order: [
             {
@@ -254,12 +265,6 @@ export function assembleViews(
           !object || !ts.isObjectLiteralExpression(object) ||
           invocation.arguments.length !== 1
         ) return;
-        if (scope.guards.length) {
-          refuse(
-            expr,
-            "Guarded event captures need a projection scoped to the active template arm.",
-          );
-        }
         for (const property of object.properties) {
           if (
             !ts.isPropertyAssignment(property) &&
@@ -291,7 +296,9 @@ export function assembleViews(
           const ty = context.typeDef(field.ty);
           if (ty.variant === "Reference") {
             arguments_.set(id, { variant: "Handle", name });
-          } else if (["String", "Number", "Int", "Bool"].includes(ty.variant)) {
+          } else if (
+            ["String", "Number", "Int", "Bool", "Record"].includes(ty.variant)
+          ) {
             arguments_.set(id, { variant: "Payload", name });
           } else {
             refuse(
@@ -341,46 +348,21 @@ export function assembleViews(
             value: scope.slot(emit(column, scope)),
           })),
         }, rowType);
-      let query: QueryDef;
-      if (projection.source) {
-        const { definition } = projection.source;
-        const parameter = projection.parameter;
-        const body = buildExpression(
-          context,
-          projection.node,
-          [definition.output.rowType],
-          rowType,
-          (scope, [row]) => {
-            if (parameter) scope.bindParameter(parameter.name, row);
-            return record(scope);
-          },
-        );
-        const functionId = context.addFunction(body);
-        query = {
-          ...definition,
-          nodes: [...definition.nodes, {
-            rowType,
-            operator: {
-              variant: "Map",
-              from: definition.output,
-              function: functionId,
-              subKey: undefined,
-            },
-          }],
-          output: { rowType, node: definition.nodes.length },
-        };
-      } else {
-        query = buildProjection(context, projection.node, {
-          sources: [...projection.columns.values()].flatMap((
-            { node, guards, use },
-          ) => [
-            ...guards.map(({ condition }) => condition),
-            ...(use?.variant === "Constant" ? [] : [node]),
-          ]),
-          type: rowType,
-          emit: record,
-        }, diagnostics);
-      }
+      const columns: QueryProjection = {
+        item: projection.parameter
+          ? { source: projection.node, parameter: projection.parameter }
+          : undefined,
+        sources: [...projection.columns.values()].flatMap((
+          { node, guards, use },
+        ) => [
+          ...guards.map(({ condition }) => condition),
+          ...(use?.variant === "Constant" ? [] : [node]),
+        ]),
+        type: rowType,
+        emit: record,
+      };
+      const query = projection.source?.project(columns) ??
+        buildProjection(context, projection.node, columns, diagnostics);
       queries.set(projection.query, query);
       return {
         query: projection.query,

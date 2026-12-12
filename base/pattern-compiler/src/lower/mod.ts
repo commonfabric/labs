@@ -193,7 +193,8 @@ function lower(
     for (const statement of body.body.statements.slice(0, -1)) {
       if (
         !ts.isVariableStatement(statement) &&
-        !ts.isFunctionDeclaration(statement) && !ts.isEmptyStatement(statement)
+        !ts.isFunctionDeclaration(statement) &&
+        !ts.isEmptyStatement(statement) && !ts.isForOfStatement(statement)
       ) {
         refuse(
           statement,

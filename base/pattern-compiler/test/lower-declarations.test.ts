@@ -875,11 +875,11 @@ describe("lowerDeclarations", () => {
       },
     });
     expect(policies[id("author")].authorship).toMatchObject({
-      kind: 0,
+      kind: 6,
       parameters: [{ variant: "Context", value: { variant: "Principal" } }],
     });
     expect(policies[id("profile")].representedPrincipal).toMatchObject({
-      kind: 0,
+      kind: 7,
       parameters: [{ variant: "Context", value: { variant: "Principal" } }],
     });
     expect(result.types[result.outputFields.get(id("profile"))!.ty]).toEqual({
@@ -1004,6 +1004,34 @@ describe("lowerDeclarations", () => {
       problem.end.offset,
     )).toBe("typeof write");
     expect(result.policies.size).toBe(0);
+  });
+
+  it("encodes both principal claims in integrity requirements", () => {
+    for (
+      const [name, kind] of [["authored-by", 6], [
+        "represents-principal",
+        7,
+      ]] as const
+    ) {
+      for (const subject of ["Principal", "CurrentPrincipal"]) {
+        const result = lower(`
+          interface Input{verified:RequiresIntegrity<string,readonly [{kind:"${name}";subject:${subject}}]>}
+          export const App=pattern<Input>((state)=>({verified:state.verified}));
+        `);
+        expect(result.diagnostics).toEqual([]);
+        expect([...result.policies.values()][0].integrity).toMatchObject({
+          variant: "Atom",
+          atom: {
+            kind,
+            parameters: [{
+              variant: "Context",
+              value: { variant: "Principal" },
+            }],
+          },
+        });
+        encode(result);
+      }
+    }
   });
 
   it("joins union output policies independent of branch and declaration order", () => {
@@ -1179,9 +1207,35 @@ describe("lowerDeclarations", () => {
   }
 
   for (
+    const [source, file] of [[lunchPoll, "lunch-poll/main.tsx"], [
+      topics,
+      "topics/main.ts",
+    ]]
+  ) {
+    it(`preserves the profile integrity subject in ${file}`, () => {
+      const result = lowerDeclarations(programFor(source, "/" + file), {
+        lineage,
+        updateLock: true,
+      });
+      expect(result.diagnostics).toEqual([]);
+      expect([...result.policies.values()].map((p) => p.integrity))
+        .toContainEqual({
+          variant: "Atom",
+          atom: {
+            kind: 7,
+            parameters: [{
+              variant: "Context",
+              value: { variant: "Principal" },
+            }],
+            guards: new Map(),
+            evidence: new Map(),
+          },
+        });
+    });
+  }
+
+  for (
     const [name, source, extension, atom] of [
-      ["lunch-poll", lunchPoll, "tsx", "represents-principal"],
-      ["topics", topics, "ts", "represents-principal"],
       ["mixed-list", mixedList, "tsx", "StoredTitle"],
     ]
   ) {

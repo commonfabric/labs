@@ -82,7 +82,65 @@ impl InstructionCheck<'_, '_, '_> {
                 self.field_access(reference, row, *field, true)?;
                 0
             }
-            Operation::RowRemove { row } => {
+            Operation::Embedding { sink, text } => {
+                require(
+                    !sink.is_empty() && sink != "numbers" && self.ty(*text)? == &TypeDef::String,
+                    OperandType,
+                )?;
+                let TypeDef::Record { fields } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                require(fields.len() == 3, ResultType)?;
+                for (index, ty) in [
+                    TypeDef::String,
+                    TypeDef::Bool,
+                    TypeDef::Vector {
+                        source: VectorSource::Embedding { sink: sink.clone() },
+                    },
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let field = fields.get(&(index as u32)).ok_or(ResultType)?;
+                    require(
+                        field.optional == (index != 1)
+                            && field.requires_integrity.is_none()
+                            && s.ty(field.ty)? == ty,
+                        ResultType,
+                    )?;
+                }
+                0
+            }
+            Operation::RowScan { relation } | Operation::RowResolve { relation, .. } => {
+                let rel = s.relation(*relation)?;
+                require(
+                    matches!(rel.source, RelationSource::Stored),
+                    InvalidRelationShape,
+                )?;
+                require(effects.reads.relations.contains(relation), UndeclaredRead)?;
+                let reference = TypeDef::Reference {
+                    kind: RefKind::RowRef {
+                        row_type: rel.row_type,
+                    },
+                };
+                if let Operation::RowResolve { row, .. } = operation {
+                    self.operand(*row, &reference)?;
+                    self.result(&reference)?;
+                } else {
+                    self.handler_only()?;
+                    require(
+                        matches!(self.outcome()?, TypeDef::Array { element } if s.ty(*element)? == &reference),
+                        ResultType,
+                    )?;
+                }
+                LOCAL
+            }
+            Operation::RowRemove { row } | Operation::RowMoveAfter { row, .. } => {
+                if let Operation::RowMoveAfter { previous, .. } = operation {
+                    let anchor = self.value(*previous)?;
+                    self.require_mutation_origin(anchor)?;
+                    self.typed(*row, anchor.ty)?;
+                }
                 self.handler_only()?;
                 let reference = self.value(*row)?;
                 let row = self.row_type(reference, true)?;

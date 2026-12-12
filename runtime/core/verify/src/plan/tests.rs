@@ -3764,3 +3764,46 @@ fn scalar_distinct_requires_a_key_of_its_output_type() {
         };
     });
 }
+
+#[test]
+fn principal_claims_require_one_typed_subject_and_the_matching_attestation_slot() {
+    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+        let mut plan = fixture();
+        let claim = PolicyAtom {
+            kind,
+            parameters: vec![AtomParameter::Context {
+                value: ContextValue::Principal,
+            }],
+            guards: BTreeMap::new(),
+            evidence: BTreeMap::new(),
+        };
+        plan.policies.get_mut(&POLICY).unwrap().integrity = IntegrityExpr::Atom {
+            atom: claim.clone(),
+        };
+        for parameters in [
+            vec![],
+            vec![AtomParameter::Int { value: 0 }],
+            vec![AtomParameter::Context {
+                value: ContextValue::Time,
+            }],
+            vec![claim.parameters[0].clone(); 2],
+        ] {
+            mutation(&plan, InvalidPolicy, |plan| {
+                plan.policies.get_mut(&POLICY).unwrap().integrity = IntegrityExpr::Atom {
+                    atom: PolicyAtom {
+                        parameters,
+                        ..claim.clone()
+                    },
+                };
+            });
+        }
+        mutation(&plan, InvalidPolicy, |plan| {
+            let policy = plan.policies.get_mut(&POLICY).unwrap();
+            if kind == atom_kind::AUTHORED_BY {
+                policy.represented_principal = Some(claim);
+            } else {
+                policy.authorship = Some(claim);
+            }
+        });
+    }
+}

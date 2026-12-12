@@ -124,22 +124,39 @@ struct Machine<'p, 'e, 'k> {
     rows: BTreeMap<super::RowKey, Option<super::Row>>,
     ordinals: BTreeMap<SiteId, u64>,
     occurrence_ordinal: u64,
+    handler: Option<HandlerId>,
     allocated: usize,
     collections: Vec<Rc<RefCell<Datum>>>,
     #[cfg(test)]
     ignore_branch: bool,
 }
 
+pub(super) enum Entry {
+    Function(FunctionId),
+    Query(QueryId),
+    Handler(HandlerId),
+}
+impl From<FunctionId> for Entry {
+    fn from(id: FunctionId) -> Self {
+        Self::Function(id)
+    }
+}
+
 pub(super) fn execute(
     plan: &ExecutablePlan,
-    function: FunctionId,
+    function: impl Into<Entry>,
     arguments: Vec<Datum>,
     environment: &Environment<'_>,
     labels: &mut LabelDictionary,
     budget: u64,
     #[cfg_attr(not(test), allow(unused_variables))] ignore_branch: bool,
 ) -> Result<Run, PolicyError> {
+    let entry = function.into();
     let mut machine = Machine {
+        handler: match entry {
+            Entry::Handler(id) => Some(id),
+            _ => None,
+        },
         plan,
         environment,
         labels,
@@ -156,8 +173,21 @@ pub(super) fn execute(
         #[cfg(test)]
         ignore_branch,
     };
-    let arguments = arguments.into_iter().map(Slot::immutable).collect();
-    let result = machine.evaluate(function, arguments, 0).and_then(|result| {
+    let result = match entry {
+        Entry::Handler(id) => match plan.handlers.get(&id) {
+            Some(handler) => machine.evaluate(
+                handler.function,
+                arguments.into_iter().map(Slot::immutable).collect(),
+                0,
+            ),
+            None => Err(RunFault::InvalidPlan.into()),
+        },
+        Entry::Function(id) => {
+            machine.evaluate(id, arguments.into_iter().map(Slot::immutable).collect(), 0)
+        }
+        Entry::Query(id) => machine.query(id, arguments, &Cardinality::Many, 0),
+    }
+    .and_then(|result| {
         let result = machine.freeze(result, 0)?;
         machine.commit()?;
         machine.with_branch(result)

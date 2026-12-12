@@ -2,7 +2,7 @@
 
 import ts from "typescript";
 
-import type { Body } from "../check/symbols.ts";
+import { type Body, symbolAt } from "../check/symbols.ts";
 import type {
   CollectionRead,
   ExecutablePlan,
@@ -82,7 +82,51 @@ export function assembly(
       pattern,
     );
   const reserveQuery = () => nextQuery++;
+  // Keep each accumulator and the loops populating it in the same query body.
+  const folds = new Map<ts.Symbol, ts.Statement[]>();
+  if (ts.isBlock(body.body)) {
+    for (const statement of body.body.statements) {
+      if (ts.isVariableStatement(statement)) {
+        for (
+          const { name, initializer } of statement.declarationList.declarations
+        ) {
+          if (
+            initializer && ts.isNewExpression(initializer) &&
+            ts.isIdentifier(initializer.expression) &&
+            initializer.expression.text === "Map" &&
+            authoring.librarySymbol(symbolAt(checker, initializer.expression))
+          ) {
+            const symbol = symbolAt(checker, name);
+            if (symbol) folds.set(symbol, [statement]);
+          }
+        }
+      } else if (ts.isForOfStatement(statement)) {
+        let found = false;
+        const collect = (node: ts.Node): void => {
+          if (
+            ts.isCallExpression(node) &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            authoring.libraryMember(symbolAt(checker, node.expression.name)) ===
+              "Map.set"
+          ) {
+            const symbol = symbolAt(checker, node.expression.expression);
+            const fold = symbol && folds.get(symbol);
+            if (fold) {
+              fold.push(statement);
+              found = true;
+            }
+          }
+          ts.forEachChild(node, collect);
+        };
+        collect(statement.statement);
+        if (!found) {
+          refuse(statement, "A pattern loop must populate a local map.");
+        }
+      }
+    }
+  }
   const context: ExpressionLowerContext = {
+    folds,
     program,
     checker,
     symbols: authoring,
@@ -96,11 +140,26 @@ export function assembly(
       const relation = path === undefined
         ? undefined
         : relationByPath.get(path);
-      if (relation !== undefined) return relations.get(relation);
+      if (relation !== undefined) {
+        const binding = relations.get(relation);
+        if (binding) {
+          return {
+            ...binding,
+            rowType: declarations.internTypeDef({
+              variant: "Reference",
+              kind: { variant: "RowRef", rowType: binding.rowType },
+            }),
+          };
+        }
+      }
     },
     relationsForType: (type) =>
       [...relations.values()].filter((rel) => rel.rowType === type),
     resolveField(type, name) {
+      const def = types[type];
+      if (def.variant === "Reference" && def.kind.variant === "RowRef") {
+        type = def.kind.rowType;
+      }
       const slot = fields.get(type)?.get(name) ??
         declarations.recordField(type, name);
       const row = types[type];

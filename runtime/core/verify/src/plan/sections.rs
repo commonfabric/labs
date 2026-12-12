@@ -559,6 +559,22 @@ impl Schema<'_> {
         Ok(())
     }
 
+    fn payload_safe(&self, ty: TypeId) -> Check<bool> {
+        self.charge(1)?;
+        match self.ty(ty)? {
+            TypeDef::String | TypeDef::Bool | TypeDef::Number | TypeDef::Int => Ok(true),
+            TypeDef::Record { fields } => {
+                for field in fields.values() {
+                    if field.requires_integrity.is_some() || !self.payload_safe(field.ty)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn event_argument(&self, binding: &EventArgument, row: TypeId, expected: &FieldType) -> Check {
         let actual = match binding {
             EventArgument::Column { field } => {
@@ -583,10 +599,8 @@ impl Schema<'_> {
             EventArgument::Payload { name } => {
                 require(
                     !name.to_utf16().is_empty()
-                        && matches!(
-                            self.ty(expected.ty)?,
-                            TypeDef::String | TypeDef::Bool | TypeDef::Number | TypeDef::Int
-                        ),
+                        && self.payload_safe(expected.ty)?
+                        && expected.requires_integrity.is_none(),
                     InvalidEventBinding,
                 )?;
                 expected.ty
@@ -607,6 +621,17 @@ impl Schema<'_> {
         for policy in self.plan.policies.values() {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
+            require(
+                policy
+                    .authorship
+                    .as_ref()
+                    .is_none_or(|atom| atom.kind == atom_kind::AUTHORED_BY)
+                    && policy
+                        .represented_principal
+                        .as_ref()
+                        .is_none_or(|atom| atom.kind == atom_kind::REPRESENTS_PRINCIPAL),
+                InvalidPolicy,
+            )?;
             for atom in policy
                 .authorship
                 .iter()
@@ -687,6 +712,7 @@ impl Schema<'_> {
                             op,
                             Operation::RowCreate { .. }
                                 | Operation::RowSet { .. }
+                                | Operation::RowMoveAfter { .. }
                                 | Operation::RowRemove { .. }
                                 | Operation::FieldSet { .. }
                                 | Operation::CollectionAppend { .. }
@@ -735,6 +761,35 @@ impl Schema<'_> {
     }
 
     fn atom(&self, atom: &PolicyAtom) -> Check {
+        if atom.kind == atom_kind::HANDLER {
+            let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
+                return Err(InvalidPolicy);
+            };
+            let handler = HandlerId(u32::try_from(*value).map_err(|_| InvalidPolicy)?);
+            require(
+                atom.guards.is_empty()
+                    && atom.evidence.is_empty()
+                    && self.plan.handlers.contains_key(&handler),
+                InvalidPolicy,
+            )?;
+        }
+        if matches!(
+            atom.kind,
+            atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+        ) {
+            require(
+                atom.evidence.is_empty()
+                    && atom.guards.is_empty()
+                    && matches!(
+                        atom.parameters.as_slice(),
+                        [AtomParameter::Principal { .. }
+                            | AtomParameter::Context {
+                                value: ContextValue::Principal
+                            }]
+                    ),
+                InvalidPolicy,
+            )?;
+        }
         for parameter in atom.parameters.iter().chain(atom.guards.values()).chain(
             atom.evidence
                 .values()

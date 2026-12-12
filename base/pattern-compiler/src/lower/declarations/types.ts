@@ -33,6 +33,7 @@ export interface TypeContext {
     path: string,
     optional: boolean,
   ) => FieldType;
+  readonly embeddings?: ReadonlySet<string>;
   readonly effectByName: ReadonlyMap<string, number>;
 }
 
@@ -229,6 +230,9 @@ export function typeTables(context: TypeContext) {
           cases: new Map(values.map((value, index) => [index, value])),
         });
       }
+      if (parts.every((part) => part.isNumberLiteral())) {
+        return addType({ variant: "Number" });
+      }
       const representations = parts.map((part) =>
         part.isIntersection() ? part.types : [part]
       );
@@ -321,6 +325,12 @@ export function typeTables(context: TypeContext) {
       }
       const sink = context.effectByName.get(origin.value);
       if (sink === undefined) {
+        if (context.embeddings?.has(origin.value)) {
+          return addType({
+            variant: "Vector",
+            source: { variant: "Embedding", sink: origin.value },
+          });
+        }
         return invalid(type, "Unresolved vector effect source in");
       }
       return addType({

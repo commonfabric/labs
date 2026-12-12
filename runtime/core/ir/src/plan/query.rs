@@ -91,6 +91,8 @@ tagged! {
                                    function: FunctionId, site: SiteId },
         19 => IndexedSearch { sources: Vec<IndexedSearchSource>, target: QueryArgument,
                              rows: TypeId, function: FunctionId, site: SiteId },
+        21 => Project { from: QueryEdge, sources: Vec<QueryEdge>, arguments: Vec<QueryArgument>, function: FunctionId, filter: bool, first: bool },
+        22 => Sort { from: QueryEdge, compare: FunctionId },
         20 => RecomputedSearch { from: QueryEdge, target: QueryArgument,
                                  function: FunctionId, direction: Direction },
     }

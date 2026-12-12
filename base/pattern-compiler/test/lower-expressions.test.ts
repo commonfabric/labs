@@ -1417,7 +1417,7 @@ describe("compiled-row expression lowering", () => {
     const helper = test.function("selectedProfile");
     const ops = operations(helper.body);
     expect(ops.some(({ variant }) => variant === "SetHas")).toBe(true);
-    expect(ops.some(({ variant }) => variant === "Query")).toBe(true);
+    expect(ops.some(({ variant }) => variant === "RowResolve")).toBe(true);
     for (const name of ["own", "joined", "isHost"]) {
       const { definition } = success(test.query(name));
       expect(definition.viewerDependent).toBe(true);

@@ -53,6 +53,7 @@ pub(super) enum SemanticType {
 pub(super) enum VectorKind {
     Numbers,
     Effect(u32),
+    Embedding(String),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -134,6 +135,7 @@ impl SemanticType {
             TypeDef::Vector { source } => Self::Vector(match source {
                 VectorSource::Numbers => VectorKind::Numbers,
                 VectorSource::Effect { sink } => VectorKind::Effect(sink.0),
+                VectorSource::Embedding { sink } => VectorKind::Embedding(sink.clone()),
             }),
             TypeDef::Record { fields } => Self::Record(
                 fields

@@ -16,7 +16,9 @@ pub fn join_integrity(a: &[IntegrityAtom], b: &[IntegrityAtom]) -> Vec<Integrity
             let hereditary = match atom {
                 IntegrityAtom::PolicyCertified { .. } => true,
                 // Value-bound claims under §15.
-                IntegrityAtom::AuthoredBy { .. } | IntegrityAtom::ExternalIngest(_) => false,
+                IntegrityAtom::RepresentsPrincipal { .. }
+                | IntegrityAtom::AuthoredBy { .. }
+                | IntegrityAtom::ExternalIngest(_) => false,
                 // Environment provenance under §15.
                 IntegrityAtom::RuntimeImage { .. } => false,
             };

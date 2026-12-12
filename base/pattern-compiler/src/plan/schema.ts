@@ -157,6 +157,7 @@ export type RefKind = Value<typeof refKind>;
 const vectorSource = tagged({
   Numbers: [0],
   Effect: [1, { sink: u32 }],
+  Embedding: [2, { sink: utf8 }],
 });
 
 /** Vector source. */
@@ -1236,6 +1237,10 @@ const operation = tagged({
   ContextNumber: [95, { value: u32 }],
   RequireIntegrity: [96, { value: u32, meets: u32 }],
   SearchRanks: [97, { keys: u32, target: u32, spec: searchSpec }],
+  RowScan: [98, { relation: u32 }],
+  RowResolve: [99, { relation: u32, row: u32 }],
+  RowMoveAfter: [100, { row: u32, previous: u32 }],
+  Embedding: [101, { sink: utf8, text: u32 }],
 });
 
 /** Operation. */
@@ -1306,6 +1311,18 @@ const viewDef = record({
 
 /** View definition. */
 export type ViewDef = Value<typeof viewDef>;
+
+/** Portable IDs of declared policy atoms in the core IR. */
+export const atomKinds = {
+  User: 0,
+  Service: 1,
+  DisplayableToUser: 2,
+  Expires: 3,
+  TTL: 4,
+  Handler: 5,
+  AuthoredBy: 6,
+  RepresentsPrincipal: 7,
+} as const;
 
 /** Wire codec for policy atoms. */
 export const policyAtom = record({
@@ -1704,6 +1721,15 @@ const operator = tagged({
     function: u32,
     site: digest,
   }],
+  Project: [21, {
+    from: queryEdge,
+    sources: list(queryEdge),
+    arguments: list(queryArgument),
+    function: u32,
+    filter: bool,
+    first: bool,
+  }],
+  Sort: [22, { from: queryEdge, compare: u32 }],
   RecomputedSearch: [20, {
     from: queryEdge,
     target: queryArgument,

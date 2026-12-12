@@ -125,6 +125,7 @@ impl Projection<'_> {
             Change::Create(key, row) => {
                 format!("Create({key:?}, {:?})", self.fields(row.fields.iter())?)
             }
+            Change::MoveAfter(key, anchor) => format!("MoveAfter({key:?}, {anchor:?})"),
             Change::Remove(key) => format!("Remove({key:?})"),
             Change::Send(target, value) => format!("Send({target:?}, {:?})", self.value(value)?),
             Change::Enqueue(target, value) => {

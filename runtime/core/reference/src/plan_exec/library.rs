@@ -288,6 +288,13 @@ fn string(op: &str, args: &[Datum], fuel: &mut Fuel) -> Result<Value, RunFault> 
     let index = || n(1).map(|n| n.unwrap_or(0.0));
     match op {
         "length" => source.length(fuel).map(|n| number(n as f64)),
+        "less" | "greater" => source.compare(required(1)?, fuel).map(|order| {
+            Value::Bool(if op == "less" {
+                order.is_lt()
+            } else {
+                order.is_gt()
+            })
+        }),
         "compare" => source
             .compare(required(1)?, fuel)
             .map(|o| Value::Int(o as i64)),

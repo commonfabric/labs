@@ -276,6 +276,36 @@ impl Machine<'_, '_, '_> {
             | SetSize { .. }
             | SetValues { .. }
             | SetClear { .. } => return self.keyed(frame, instruction),
+            RowScan { relation } => self.scan_references(*relation)?,
+            RowResolve { relation, row } => {
+                let link = self.arg(frame, *row)?;
+                let key = Self::row_key(&link)?;
+                if key.relation != *relation {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
+                Value::Reference(Reference::Row(key.clone()))
+            }
+            RowMoveAfter { row, previous } => {
+                let link = self.arg(frame, *row)?;
+                let anchor = self.arg(frame, *previous)?;
+                let key = Self::row_key(&link)?;
+                let before = Self::row_key(&anchor)?;
+                if key.relation != before.relation {
+                    return Err(RunFault::InvalidValue.into());
+                }
+                self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
+                self.existence(before, &anchor)?
+                    .ok_or(RunFault::MissingRow)?;
+                if key != before {
+                    self.stage(
+                        frame,
+                        Destination::Membership(key.relation),
+                        Change::MoveAfter(key.clone(), before.clone()),
+                    )?;
+                }
+                return Ok(None);
+            }
             RowGet { row, field } => {
                 let link = self.arg(frame, *row)?;
                 if let Value::Record(fields) = &*link.value {
@@ -497,13 +527,7 @@ impl Machine<'_, '_, '_> {
             }
             LabelMeets { value, requirement } => {
                 let value = self.arg(frame, *value)?;
-                let clearance = self
-                    .environment
-                    .world
-                    .integrity
-                    .get(requirement)
-                    .ok_or(RunFault::PolicyUnavailable)?;
-                Value::Bool(self.labels.can_access_id(clearance, &value.label)?)
+                Value::Bool(self.meets_requirement(*requirement, &value.label)?)
             }
             ContextNumber { value } => {
                 let value = self.arg(frame, *value)?;
@@ -621,6 +645,29 @@ impl Machine<'_, '_, '_> {
                     .get_mut(local.0 as usize)
                     .ok_or(RunFault::InvalidPlan)? = Some(slot);
                 return Ok(None);
+            }
+            Embedding { sink, text } => {
+                let input = self.arg(frame, *text)?;
+                let response = self.read(Read::Embedding(sink.clone(), input))?;
+                let label = response.label.clone();
+                let mut fields = BTreeMap::new();
+                let pending = match &*response.value {
+                    Value::Undefined => true,
+                    Value::Text(_) => {
+                        fields.insert(0, response);
+                        false
+                    }
+                    Value::Vector {
+                        origin: VectorOrigin::Model { .. },
+                        ..
+                    } => {
+                        fields.insert(2, response);
+                        false
+                    }
+                    _ => return Err(RunFault::InvalidValue.into()),
+                };
+                fields.insert(1, Datum::new(Value::Bool(pending), label));
+                Value::Record(fields)
             }
             ToVector { numbers } => {
                 let value = self.arg(frame, *numbers)?;

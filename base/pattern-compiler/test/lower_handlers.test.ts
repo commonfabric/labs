@@ -416,7 +416,7 @@ describe("lowerHandlers", () => {
     );
   });
 
-  it("refuses an issuer-keyed statement write before emitting a plan", () => {
+  it("creates a statement with the authenticated issuer", async () => {
     const text = imports + `
       import type { Statement } from "@commonfabric/pattern-language";
       interface Subject { title: string }
@@ -428,18 +428,51 @@ describe("lowerHandlers", () => {
       const vote = handler<{ subject: Subject }, State>(({subject}, state) => {
         state.votes.push({subject, approved: true});
       });
-      export const App = pattern((state: PatternState<State>) => ({ vote: vote(state) }));
+      const retract=handler<{vote:Vote},State>(({vote},state)=>{state.votes.remove(vote);});
+      const revise=handler<{vote:Vote},State>(({vote})=>{vote.approved=false;});
+      export const App = pattern((state: PatternState<State>) => ({ vote: vote(state),retract:retract(state),revise:revise(state) }));
     `;
-    const result = compilePatternSource({ [entry]: text }, entry);
-    expect(result.accepted).toBe(false);
-    expect("planBytes" in result).toBe(false);
-    const problem = result.diagnostics.find(({ message }) =>
-      message.includes("issuer-keyed")
+    const result = compile(text);
+    const { id } = handlerFor(result, "vote");
+    const relation =
+      Object.entries(result.lock.relations.active).find(([key]) =>
+        key.endsWith(".subjects")
+      )![1];
+    const subject = { relation, id: 1 };
+    const revise = handlerFor(result, "revise").id;
+    const retract = handlerFor(result, "retract").id;
+    const args = [{ 0: { created: "vote" } }];
+    const [run, changed, removed, accepted, done] = await runNativePlan<
+      NativeRun[]
+    >({
+      plan: result.planBytes.toHex(),
+      handlerRuns: [
+        {
+          handler: id,
+          args: [{ 0: subject }],
+          issuer: "alice",
+          ingress: 1,
+          save: "vote",
+        },
+        { handler: revise, args, issuer: "bob", ingress: 2 },
+        { handler: retract, args, issuer: "bob", ingress: 3 },
+        { handler: revise, args, issuer: "alice", ingress: 4 },
+        { handler: retract, args, issuer: "alice", ingress: 5 },
+      ],
+    });
+    for (const denied of [changed, removed]) {
+      expect(denied.fault).toContain("WriteRefused");
+      expect(denied.changes).toEqual([]);
+    }
+    expect(accepted.fault).toBeNull();
+    expect(done.fault).toBeNull();
+    expect(done.rows).toEqual([]);
+    expect(run.fault).toBe(null);
+    expect(run.rows.length).toBe(1);
+    const row = run.rows[0];
+    expect(row.fields[result.lock.fields[row.relation].active.issuer]).toBe(
+      "alice",
     );
-    expect(problem && text.slice(problem.start.offset, problem.end.offset))
-      .toBe(
-        "state.votes.push({subject, approved: true})",
-      );
   });
 
   it("verifies separate scalar payload and reference handle bindings", async () => {
@@ -464,7 +497,7 @@ describe("lowerHandlers", () => {
     await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
   });
 
-  it("reports an ordering edit at its occurrence-binding boundary", () => {
+  it("moves a stored row immediately after its live anchor", async () => {
     const text = imports + `
       interface Item { title: string }
       interface State { items: PerSpace<Default<Item[], []>>; first: Item; second: Item }
@@ -473,24 +506,33 @@ describe("lowerHandlers", () => {
       });
       export const App = pattern((state: PatternState<State>) => ({ reorder: reorder(state) }));
     `;
-    const result = compilePatternSource({ [entry]: text }, entry);
-    expect(result.accepted).toBe(false);
-    expect("planBytes" in result).toBe(false);
-    const problem = result.diagnostics.find(({ message }) =>
-      message.includes("occurrence")
-    );
-    expect(problem && text.slice(problem.start.offset, problem.end.offset))
-      .toBe(
-        "state.items.moveAfter(state.first, state.second)",
-      );
+    const result = compile(text);
+    const { id } = handlerFor(result, "reorder");
+    const relation =
+      Object.entries(result.lock.relations.active).find(([key]) =>
+        key.endsWith(".items")
+      )![1];
+    const rows = [1, 2].map((id) => ({
+      relation,
+      id,
+      fields: { [result.lock.fields[relation].active.title]: String(id) },
+    }));
+    const [run] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      rows,
+      handlerRuns: [{ handler: id, args: [{}, ...rows], ingress: 1 }],
+    });
+    expect(run.fault).toBe(null);
+    expect(run.changes[0]).toHaveProperty("move");
   });
 
   it("retains the locked handler ID in a declared writer policy", async () => {
     const result = compile(
       imports + `
       const update = handler<void, { note: string }>((_, state) => { state.note = "new"; });
+      const other = handler<void, { note: string }>((_, state) => { state.note = "other"; });
       interface State { note: WriteAuthorizedBy<string, typeof update> }
-      export const App = pattern((state: PatternState<State>) => ({ update: update(state) }));
+      export const App = pattern((state: PatternState<State>) => ({ update: update(state),other:other(state) }));
     `,
     );
     const { id } = handlerFor(result, "update");
@@ -504,7 +546,22 @@ describe("lowerHandlers", () => {
       kind: 5,
       parameters: [{ variant: "Int", value: BigInt(id) }],
     });
-    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+    const relation = [...result.plan.relations.keys()][0];
+    const field = result.lock.fields[relation].active.note;
+    const row = { relation, id: 1, fields: { [field]: "old" } };
+    const args = [{}, { relation, id: 1 }];
+    const [denied, accepted] = await runNativePlan<NativeRun[]>({
+      plan: result.planBytes.toHex(),
+      rows: [row],
+      handlerRuns: [
+        { handler: handlerFor(result, "other").id, ingress: 1, args },
+        { handler: id, ingress: 2, args },
+      ],
+    });
+    expect(denied.fault).toContain("WriteRefused");
+    expect(denied.changes).toEqual([]);
+    expect(accepted.fault).toBeNull();
+    expect(accepted.rows[0].fields[field]).toBe("new");
   });
 
   it("reports a destructured write at the exact assignment target", () => {
@@ -526,31 +583,4 @@ describe("lowerHandlers", () => {
     );
     expect("planBytes" in result).toBe(false);
   });
-
-  for (
-    const [name, line, extension] of [["lunch-poll", 36, "tsx"], [
-      "topics",
-      91,
-      "ts",
-    ]] as const
-  ) {
-    it(`reports the unresolved integrity atom in the unmodified ${name} survey`, () => {
-      const file = `survey/${name}/main.${extension}`;
-      const contents = Deno.readTextFileSync(
-        new URL(`../../pattern-language/${file}`, import.meta.url),
-      );
-      const result = compilePatternSource({ [file]: contents }, file);
-      expect(result.accepted).toBe(false);
-      expect("planBytes" in result).toBe(false);
-      expect(
-        result.diagnostics.map((
-          { rule, start, message },
-        ) => [rule, start.line, message]),
-      ).toEqual([[
-        "LANG-27",
-        line,
-        "Policy atom `represents-principal` has no registered portable representation.",
-      ]]);
-    });
-  }
 });

@@ -89,6 +89,9 @@ pub enum IntegrityAtom {
     RuntimeImage {
         image_hash: String,
     },
+    RepresentsPrincipal {
+        subject: String,
+    },
 }
 
 /// Trusted admission evidence for the exact bytes named by `value_digest`.

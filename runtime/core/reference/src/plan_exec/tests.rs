@@ -456,7 +456,8 @@ impl SnapshotReader for TestReader {
             label: label.clone(),
         })?;
         let value = match request {
-            Read::QueryRef(_, _, Cardinality::OptionalRow)
+            Read::Embedding(_, _)
+            | Read::QueryRef(_, _, Cardinality::OptionalRow)
             | Read::Output(_, Cardinality::OptionalRow)
             | Read::CollectionPoint(_, _) => Value::Undefined,
             _ => Value::Array(Vec::new()),
@@ -2052,4 +2053,156 @@ fn collection_append_and_insert_refuse_nested_null_at_the_raw_entry_point() {
             }
         }
     }
+}
+
+#[test]
+fn required_claims_match_the_authenticated_subject_and_do_not_substitute_for_each_other() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER]);
+    let read = body.add(
+        Operation::RowGet {
+            row: v(0),
+            field: FIELD,
+        },
+        Some(INT),
+    );
+    let main = handler(&mut plan, body.finish(ret(read.0)), &[]);
+    let id = PolicyId(0);
+    plan.relations
+        .get_mut(&RELATION)
+        .unwrap()
+        .fields
+        .get_mut(&FIELD)
+        .unwrap()
+        .ty
+        .requires_integrity = Some(id);
+    fixture.world.context.insert(
+        ContextValue::Principal,
+        fixture.public(Value::Principal(text("alice"))),
+    );
+    for kind in [atom_kind::AUTHORED_BY, atom_kind::REPRESENTS_PRINCIPAL] {
+        plan.policies.insert(
+            id,
+            PolicyDef {
+                integrity: IntegrityExpr::Atom {
+                    atom: PolicyAtom {
+                        kind,
+                        parameters: vec![AtomParameter::Context {
+                            value: ContextValue::Principal,
+                        }],
+                        guards: BTreeMap::new(),
+                        evidence: BTreeMap::new(),
+                    },
+                },
+                confidentiality: Confidentiality {
+                    clauses: BTreeSet::new(),
+                },
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        );
+        for subject in ["alice", "bob"] {
+            for (claim, evidence) in [
+                (
+                    atom_kind::AUTHORED_BY,
+                    IntegrityAtom::AuthoredBy {
+                        sender: subject.into(),
+                        message_id: None,
+                    },
+                ),
+                (
+                    atom_kind::REPRESENTS_PRINCIPAL,
+                    IntegrityAtom::RepresentsPrincipal {
+                        subject: subject.into(),
+                    },
+                ),
+            ] {
+                let label = fixture
+                    .labels
+                    .intern(Label {
+                        integrity: vec![evidence],
+                        ..Label::default()
+                    })
+                    .unwrap();
+                fixture
+                    .world
+                    .rows
+                    .get_mut(&fixture.row)
+                    .unwrap()
+                    .fields
+                    .get_mut(&FIELD)
+                    .unwrap()
+                    .label = label;
+                let run = fixture.run(&plan, main, vec![fixture.link()], 256);
+                if claim == kind && subject == "alice" {
+                    assert_eq!(*run.result.unwrap().value, Value::Int(9));
+                } else {
+                    assert_eq!(run.result.unwrap_err().fault, RunFault::ReadRefused);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn moving_then_removing_the_anchor_keeps_the_staged_and_committed_order_identical() {
+    let mut fixture = Fixture::new();
+    let mut plan = plan();
+    let array = add_type(&mut plan, TypeDef::Array { element: OTHER });
+    let mut body = Body::new(&[OTHER, OTHER]);
+    let live = body.add(
+        Operation::RowResolve {
+            relation: RELATION,
+            row: v(0),
+        },
+        Some(OTHER),
+    );
+    body.add(
+        Operation::RowMoveAfter {
+            row: live,
+            previous: v(1),
+        },
+        None,
+    );
+    body.add(Operation::RowRemove { row: v(1) }, None);
+    let scan = body.add(Operation::RowScan { relation: RELATION }, Some(array));
+    let main = handler(&mut plan, body.finish(ret(scan.0)), &[]);
+    let row = fixture.world.rows[&fixture.row].clone();
+    let mut links = Vec::new();
+    for i in 0..4 {
+        let key = RowKey {
+            relation: RELATION,
+            id: mint(
+                &fixture.identity,
+                &Cause::Created {
+                    ingress: 0,
+                    site: SiteId([0; 32]),
+                    ordinal: i,
+                },
+            ),
+        };
+        fixture.world.rows.insert(key.clone(), row.clone());
+        fixture
+            .world
+            .row_order
+            .insert(key.clone(), (i, fixture.public.clone()));
+        links.push(fixture.public(Value::Reference(Reference::Row(key))));
+    }
+    let args = vec![links[0].clone(), links[2].clone()];
+    let run = fixture.run(&plan, main, args.clone(), 2048);
+    assert_eq!(
+        *run.result.as_ref().unwrap().value,
+        Value::Array(vec![links[1].clone(), links[0].clone(), links[3].clone()])
+    );
+    run.apply_rows(&mut fixture.world);
+    let mut body = Body::new(&[]);
+    let scan = body.add(Operation::RowScan { relation: RELATION }, Some(array));
+    let view = handler(&mut plan, body.finish(ret(scan.0)), &[]);
+    let read = fixture.run(&plan, view, vec![], 2048);
+    assert_eq!(read.result, run.result);
+    let failed = fixture.run(&plan, main, args, 2048);
+    assert_eq!(failed.result.unwrap_err().fault, RunFault::MissingRow);
+    assert!(failed.changes.is_empty());
 }

@@ -120,6 +120,22 @@ Use `--lock entry.lock` on subsequent compiles. Supplying both `--lock` and
 `--out-lock` allows the compiler to update permanent IDs. The `.plan` file holds
 the executable frame. The optional debug file is bound to that frame's hash.
 
-The current profile compiles one pattern entry and reports a source error for
-unsupported composition bindings, issuer-keyed statement writes, and stored
-collection edits that need authenticated occurrence references.
+The compiler takes one pattern entry. Stored collections supply ordered row
+references to handlers and derived queries. A handler can find a row, edit its
+fields, remove it, or move it after another live row. A scan in the same event
+sees the earlier edits. Statement creation uses the locked allocation site and
+records the event principal in the issuer column. Only that principal can edit
+or remove the statement.
+
+An integrity requirement can ask for `authored-by` or `represents-principal`.
+The reference interpreter checks the requested subject against the evidence on
+the stored value. Handler authorization, authorship, and representation have
+separate policy slots.
+
+Conditional searches with computed targets rank the rows when the selected
+branch runs. For `embed`, the reference interpreter asks the snapshot reader for
+the named sink and text. The reader supplies a pending response, an error, or a
+vector identified by its model digest. The compiler reports `VIEW-11` when a
+projection recomputes over an unbounded input.
+
+The compiler diagnoses unsupported composition bindings at their source.

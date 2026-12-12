@@ -1,10 +1,11 @@
 //! Verifies compiler plans and runs query and handler fixtures for Deno tests.
 
-use std::{collections::BTreeMap, io::Read};
+use std::{collections::BTreeMap, io::Read as _};
 
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{
-    Atom, Clearance, Label, LabelDictionary, MemoPosition, TimedLabel, make_principal,
+    Atom, Clearance, IntegrityAtom, Label, LabelDictionary, MemoPosition, TimedLabel,
+    make_principal,
 };
 use commonfabric_core_reference::plan_exec::*;
 use commonfabric_core_verify::{BootstrapLibraryOp, verify_plan};
@@ -110,7 +111,7 @@ fn fixture_world(plan: &ExecutablePlan, rows: &Json, public: &TimedLabel) -> Wor
     for row in rows.as_array().into_iter().flatten() {
         let key = row_key(row);
         let relation = &plan.relations[&key.relation];
-        let input = datum(&plan, relation.row_type, &row["fields"], public);
+        let input = datum(plan, relation.row_type, &row["fields"], public);
         let Value::Record(fields) = &*input.value else {
             unreachable!()
         };
@@ -129,6 +130,50 @@ fn fixture_world(plan: &ExecutablePlan, rows: &Json, public: &TimedLabel) -> Wor
         }
     }
     world
+}
+
+/// Resolves demand-driven requests against supplied model responses.
+struct Embeddings<'a>(&'a Json);
+
+impl SnapshotReader for Embeddings<'_> {
+    fn read(
+        &self,
+        request: Read,
+        _world: &World,
+        _staged: &[Staged],
+        fuel: &mut commonfabric_core_oplib::Fuel,
+    ) -> Result<ReadValue, ReadFault> {
+        let Read::Embedding(sink, input) = request else {
+            panic!("unexpected fixture read")
+        };
+        let label = input.label.clone();
+        fuel.charge(1).map_err(|_| ReadFault {
+            fault: RunFault::FuelExhausted,
+            label: label.clone(),
+        })?;
+        let key = output(&input);
+        let response = self
+            .0
+            .get(sink)
+            .and_then(|items| items.get(key.as_str().unwrap()))
+            .expect("missing embedding fixture");
+        let value = match response {
+            Json::Null => Value::Undefined,
+            Json::String(error) => Value::Text(Text::from(error.as_str())),
+            Json::Array(numbers) => Value::Vector {
+                origin: VectorOrigin::Model { digest: [1; 32] },
+                components: numbers
+                    .iter()
+                    .map(|v| Component::new(v.as_f64().unwrap() as f32).unwrap())
+                    .collect(),
+            },
+            _ => panic!("invalid embedding fixture"),
+        };
+        Ok(ReadValue {
+            value: Datum::new(value, label.clone()),
+            work_label: label,
+        })
+    }
 }
 
 fn handler_runs(
@@ -163,10 +208,64 @@ fn handler_runs(
             },
         );
     }
-    let library = BTreeMap::from([(
-        LibraryOpId(BootstrapLibraryOp::MathFloor as u32),
-        LibraryOp::Numeric("floor"),
-    )]);
+    let library = BTreeMap::from([
+        (
+            LibraryOpId(BootstrapLibraryOp::NumberIsSafeInteger as u32),
+            LibraryOp::Numeric("isSafeInteger"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::MathMax as u32),
+            LibraryOp::Numeric("max"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::StringConcat as u32),
+            LibraryOp::String("concat"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::NumberIsNaN as u32),
+            LibraryOp::Numeric("isNaN"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::MathTrunc as u32),
+            LibraryOp::Numeric("trunc"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::StringLess as u32),
+            LibraryOp::String("less"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::StringGreater as u32),
+            LibraryOp::String("greater"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::MathFloor as u32),
+            LibraryOp::Numeric("floor"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::StringTrim as u32),
+            LibraryOp::String("trim"),
+        ),
+        (
+            LibraryOpId(BootstrapLibraryOp::RegExpTest as u32),
+            LibraryOp::RegExp("test"),
+        ),
+    ]);
+    for row in rows.as_array().into_iter().flatten() {
+        let key = row_key(row);
+        for (field, claims) in row["integrity"].as_object().into_iter().flatten() {
+            let value = world
+                .rows
+                .get_mut(&key)
+                .unwrap()
+                .fields
+                .get_mut(&FieldId(field.parse()?))
+                .unwrap();
+            value.label = labels.intern(Label {
+                confidentiality: Vec::new(),
+                integrity: serde_json::from_value::<Vec<IntegrityAtom>>(claims.clone())?,
+            })?;
+        }
+    }
     let identity = SpaceIdentity::new(&[1; 32]);
     let owner = Atom::User("fixture-owner".into());
     let secret = labels.intern(Label {
@@ -176,7 +275,10 @@ fn handler_runs(
     let actor = Clearance::new(&make_principal(0, &[owner]), &[], MemoPosition::default());
     let observer = Clearance::new(&make_principal(0, &[]), &[], MemoPosition::default());
     let mut results = Vec::new();
+    let mut created = BTreeMap::new();
     for step in runs {
+        let mut step = step.clone();
+        resolve_creations(&mut step, &created);
         let handler = HandlerId(id(&step["handler"]));
         let definition = &plan.handlers[&handler];
         let function = &plan.functions[definition.function.0 as usize];
@@ -238,22 +340,104 @@ fn handler_runs(
             Change::Create(key, row) => json!({"create": key.id.to_string(), "relation": key.relation.0, "fields": row_fields(row)}),
             Change::Set(key, field, value) => json!({"set": key.id.to_string(), "field": field.0, "value": output(value)}),
             Change::Remove(key) => json!({"remove": key.id.to_string()}),
+            Change::MoveAfter(key,anchor)=>json!({"move":key.id.to_string(),"after":anchor.id.to_string()}),
             Change::Send(id, event) => json!({"send": id.0, "event": output(event)}),
             other => panic!("unsupported fixture change {other:?}"),
         }).collect::<Vec<_>>();
         if step["apply"] != false {
             run.apply_rows(&mut world);
+            if let Some(name) = step["save"].as_str() {
+                let key = run
+                    .changes
+                    .iter()
+                    .find_map(|entry| {
+                        if let Change::Create(k, _) = &entry.change {
+                            Some(k)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "step {} expected row creation, got {fault:?}",
+                            step["ingress"]
+                        )
+                    });
+                created.insert(
+                    name.to_string(),
+                    json!({"relation":key.relation.0,"id":key.id.to_string()}),
+                );
+            }
         }
-        let rows = world.rows.iter().map(|(key, row)| {
-            json!({"id": key.id.to_string(), "relation": key.relation.0, "fields": row_fields(row)})
-        }).collect::<Vec<_>>();
+        let mut queries = BTreeMap::new();
+        if let Some(bindings) = step["bindings"].as_object() {
+            for (&qid, query) in &plan.queries {
+                for param in &query.parameters {
+                    let value = match param.source {
+                        ParameterSource::Input { input } => {
+                            let source = &bindings[&input.0.to_string()];
+                            let key = row_key(source);
+                            world.rows[&key]
+                                .fields
+                                .get(&FieldId(id(&source["field"])))
+                                .cloned()
+                                .unwrap_or_else(|| Datum::new(Value::Undefined, public.clone()))
+                        }
+                        ParameterSource::Viewer => world.context[&ContextValue::Principal].clone(),
+                        ParameterSource::CurrentDate => {
+                            Datum::new(Value::Date(time.div_euclid(86_400)), public.clone())
+                        }
+                        _ => panic!("unsupported query parameter"),
+                    };
+                    world.query_parameters.insert((qid, param.id), value);
+                }
+                let env = Environment {
+                    world: &world,
+                    clearance: &actor,
+                    reader: Some(&Embeddings(&step["embeddings"])),
+                    library: &library,
+                    identity: &identity,
+                    ingress: 0,
+                };
+                let run = interpret_query(plan, qid, vec![], &env, labels, 10_000_000)?;
+                let value = run
+                    .result
+                    .unwrap_or_else(|error| panic!("query {qid:?}: {error:?}"));
+                queries.insert(qid.0, output(&value));
+            }
+        }
+        let mut rows = Vec::new();
+        for (key, row) in &world.rows {
+            let mut record =
+                json!({"id":key.id.to_string(),"relation":key.relation.0,"fields":row_fields(row)});
+            for (field, value) in &row.fields {
+                let label = labels.resolve(&value.label)?;
+                if !label.integrity().is_empty() {
+                    record["integrity"][field.0.to_string()] = json!(label.integrity());
+                }
+            }
+            rows.push(record);
+        }
         results.push(json!({
-            "value": value, "fault": fault, "changes": changes, "rows": rows,
+            "queries":queries, "value": value, "fault": fault, "changes": changes, "rows": rows,
             "public": labels.can_access_id(&observer, label)?,
             "visible": format!("{visible:?}"),
         }));
     }
     Ok(Json::Array(results))
+}
+
+/// Resolves a step's handles to the full identities minted by earlier steps.
+fn resolve_creations(value: &mut Json, created: &BTreeMap<String, Json>) {
+    if let Some(name) = value.get("created").and_then(Json::as_str) {
+        *value = created[name].clone();
+    } else {
+        match value {
+            Json::Object(map) => map.values_mut().for_each(|v| resolve_creations(v, created)),
+            Json::Array(items) => items.iter_mut().for_each(|v| resolve_creations(v, created)),
+            _ => {}
+        }
+    }
 }
 
 fn row_fields(row: &Row) -> Json {
@@ -298,6 +482,13 @@ fn datum(plan: &ExecutablePlan, ty: TypeId, json: &Json, label: &TimedLabel) -> 
         TypeDef::Date => Value::Date(json.as_i64().unwrap()),
         TypeDef::Time => Value::Time(json.as_i64().unwrap()),
         TypeDef::Opaque => Value::Opaque(Bytes(json.as_str().unwrap().as_bytes().to_vec())),
+        TypeDef::Union { cases } => {
+            let tag = id(&json["tag"]);
+            Value::Union {
+                tag,
+                payload: child(cases[&tag], &json["payload"]),
+            }
+        }
         TypeDef::Enum { cases } => {
             let tag = id(json);
             assert!(cases.contains_key(&tag));
@@ -379,8 +570,14 @@ fn output(datum: &Datum) -> Json {
         ),
         Value::Reference(Reference::Row(row)) => {
             let id = row.id.to_string();
-            json!({"relation": row.relation.0, "id": u32::from_str_radix(&id[id.len() - 8..], 16).unwrap()})
+            let value = if id[7..id.len() - 8].bytes().all(|c| c == b'0') {
+                json!(u32::from_str_radix(&id[id.len() - 8..], 16).unwrap())
+            } else {
+                json!(id)
+            };
+            json!({"relation": row.relation.0, "id": value})
         }
+        Value::Union { tag, payload } => json!({"tag":tag,"payload":output(payload)}),
         Value::Enum(tag) => json!(tag),
         Value::Record(fields) => Json::Object(
             fields

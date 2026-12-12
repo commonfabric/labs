@@ -37,6 +37,10 @@ export interface ViewGuard {
 /** The projected row and lexical bindings visible at a template site. */
 export interface ViewScope {
   readonly view: ViewId;
+  readonly literal?: {
+    parameter: ts.ParameterDeclaration;
+    value: ts.Expression;
+  };
   readonly guards: readonly ViewGuard[];
   readonly item?: {
     readonly parent: ViewScope;

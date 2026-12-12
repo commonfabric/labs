@@ -221,6 +221,7 @@ tagged! {
     VectorSource {
         0 => Numbers,
         1 => Effect { sink: EffectId },
+        2 => Embedding { sink: String },
     }
 }
 

@@ -68,6 +68,7 @@ export interface PatternBinding {
  * owns these tables and discards them when a lowering error aborts the plan.
  */
 export interface ExpressionLowerContext {
+  readonly folds?: ReadonlyMap<ts.Symbol, readonly ts.Statement[]>;
   readonly program: ts.Program;
   readonly checker: ts.TypeChecker;
   readonly symbols: Symbols;

@@ -6,7 +6,10 @@ use schema::Fields;
 fn operator_work(operator: &Operator) -> usize {
     match operator {
         Operator::Input { arguments, .. } => arguments.len(),
-        Operator::ApplyWithArguments {
+        Operator::Project {
+            sources, arguments, ..
+        }
+        | Operator::ApplyWithArguments {
             sources, arguments, ..
         } => sources.len() + arguments.len(),
         Operator::IndexedSearch { sources, .. } => {
@@ -29,7 +32,9 @@ fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
         Operator::Union { sources }
         | Operator::Apply { sources, .. }
         | Operator::ApplyWithArguments { sources, .. } => sources.iter_mut().collect(),
-        Operator::Lookup { from, .. }
+        Operator::Project { from, sources, .. } => std::iter::once(from).chain(sources).collect(),
+        Operator::Sort { from, .. }
+        | Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
         | Operator::Map { from, .. }
         | Operator::Group { from, .. }
@@ -493,7 +498,9 @@ impl QueryCheck<'_, '_> {
             {
                 ElementIdentity::Input { from: node }
             }
-            Operator::Filter { from, .. }
+            Operator::Sort { from, .. }
+            | Operator::Project { from, .. }
+            | Operator::Filter { from, .. }
             | Operator::Lookup { from, .. }
             | Operator::Members { from, .. }
             | Operator::Window { from, .. }
@@ -626,7 +633,11 @@ impl QueryCheck<'_, '_> {
         let equal = |actual| require(actual == out, QueryOperatorType);
         match &node.operator {
             Operator::Scan { relation } | Operator::PointRead { relation, .. } => {
-                equal(s.relation(*relation)?.row_type)?;
+                let rel = s.relation(*relation)?;
+                if !matches!((&node.operator,s.ty(out)?, &rel.source),(Operator::Scan{..},TypeDef::Reference{kind:RefKind::RowRef{row_type}},RelationSource::Stored) if *row_type==rel.row_type)
+                {
+                    equal(rel.row_type)?;
+                }
                 self.input(ViewInput::Relation {
                     relation: *relation,
                 })?;
@@ -830,6 +841,50 @@ impl QueryCheck<'_, '_> {
                     collection,
                     interface: *interface,
                 })?;
+            }
+            Operator::Sort { from, compare } => {
+                equal(edge(from)?)?;
+                require(
+                    matches!(
+                        s.ty(self.function(*compare, &[out, out])?)?,
+                        TypeDef::Number
+                    ),
+                    QueryOperatorType,
+                )?;
+            }
+            Operator::Project {
+                from,
+                sources,
+                arguments,
+                function,
+                filter,
+                first,
+            } => {
+                require(!first || *filter, QueryOperatorType)?;
+                let mut params = Vec::new();
+                let (actual, result) = s.pure(*function)?;
+                require(
+                    actual.len() == sources.len() + arguments.len() + 1,
+                    FunctionSignature,
+                )?;
+                for (source, &ty) in sources.iter().zip(actual) {
+                    require(
+                        matches!(s.ty(ty)?,TypeDef::Array{element} if *element==edge(source)?),
+                        QueryOperatorType,
+                    )?;
+                    params.push(ty);
+                }
+                for arg in arguments {
+                    params.push(self.argument(arg, None)?);
+                }
+                params.push(edge(from)?);
+                self.function(*function, &params)?;
+                if *filter {
+                    equal(edge(from)?)?;
+                    require(matches!(s.ty(result)?, TypeDef::Bool), QueryOperatorType)?;
+                } else {
+                    equal(result)?;
+                }
             }
             Operator::Apply { sources, function }
             | Operator::ApplyWithArguments {
@@ -1099,7 +1154,9 @@ impl QueryCheck<'_, '_> {
         let source = |edge: &QueryEdge| sources[edge.node.0 as usize].ok_or(QueryIncremental);
         let s = self.schema;
         match operator {
-            Operator::Apply { .. }
+            Operator::Sort { .. }
+            | Operator::Project { .. }
+            | Operator::Apply { .. }
             | Operator::ApplyWithArguments { .. }
             | Operator::IndexedSearch { .. }
             | Operator::RecomputedSearch { .. } => Err(QueryIncremental),

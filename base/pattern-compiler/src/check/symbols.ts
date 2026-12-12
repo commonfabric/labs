@@ -46,6 +46,15 @@ export function symbolAt(
       );
     }
   }
+  if (
+    ts.isIdentifier(node) && node.parent &&
+    ts.isShorthandPropertyAssignment(node.parent) && node === node.parent.name
+  ) {
+    return unalias(
+      checker,
+      checker.getShorthandAssignmentValueSymbol(node.parent),
+    );
+  }
   if (ts.isBindingElement(node) && ts.isIdentifier(node.name)) {
     return unalias(checker, checker.getSymbolAtLocation(node.name));
   }

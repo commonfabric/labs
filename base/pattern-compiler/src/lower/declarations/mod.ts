@@ -350,7 +350,22 @@ export function lowerDeclarations(
     [...patterns.values()].sort((a, b) => utf8Compare(a.path, b.path));
 
   const eventRows = new Map<TypeId, TypeId>();
+  const embeddings = new Set<string>();
+  const findRequests = (node: ts.Node): void => {
+    if (
+      ts.isCallExpression(node) && authoring.callName(node) === "embed" &&
+      node.arguments.length === 1
+    ) {
+      const request = checker.getTypeAtLocation(node.arguments[0]);
+      const field = request.getProperty("sink");
+      const sink = field && checker.getTypeOfSymbol(field);
+      if (sink?.isStringLiteral()) embeddings.add(sink.value);
+    }
+    ts.forEachChild(node, findRequests);
+  };
+  for (const file of modules) findRequests(file);
   const tables = typeTables({
+    embeddings,
     symbols: authoring,
     effectByName: options.effectByName ?? new Map(),
     reference,
@@ -1136,7 +1151,7 @@ export function lowerDeclarations(
       source: subject,
       fields: rowFields(subject, path),
       scope: row.scope,
-      storage: false,
+      storage: true,
     };
     addRow(external, true);
     statementTargets.set(subject.path, path);
@@ -1912,7 +1927,9 @@ export function lowerDeclarations(
         : { variant: "Record" },
       scope: row.scope,
       fields,
-      ownerColumn: row.ownerPath === undefined
+      ownerColumn: row.subject
+        ? fieldId(row.fields.find((field) => field.name === "issuer")!.path)
+        : row.ownerPath === undefined
         ? undefined
         : fieldId(row.ownerPath),
       policies: {
@@ -1967,8 +1984,11 @@ export function lowerDeclarations(
       const type = base.variant === "Optional"
         ? tables.types[base.value]
         : base;
-      if (type.variant === "Reference") {
-        ty = base.variant === "Optional" ? base.value : ty;
+      if (
+        type.variant === "Reference" &&
+        (base.variant !== "Optional" || type.kind.variant !== "RowRef")
+      ) {
+        if (base.variant === "Optional") ty = base.value;
         kind = { variant: "Reference", reads: new Set(), writes: new Set() };
       } else if (type.variant === "Signature") {
         ty = tables.addType({

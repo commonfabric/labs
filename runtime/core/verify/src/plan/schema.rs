@@ -624,7 +624,13 @@ impl<'a> Schema<'a> {
         if let Some(owner) = relation.owner_column {
             let field = self.row_field(relation.row_type, owner)?;
             require(
-                !field.optional && matches!(self.reference(field.ty)?, RefKind::RowRef { .. }),
+                !field.optional
+                    && match relation.kind {
+                        RowKind::Statement { .. } => self.ty(field.ty)? == &TypeDef::Principal,
+                        RowKind::Record => {
+                            matches!(self.reference(field.ty)?, RefKind::RowRef { .. })
+                        }
+                    },
                 InvalidRelationShape,
             )?;
         }
