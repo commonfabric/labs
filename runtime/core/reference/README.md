@@ -68,12 +68,13 @@ value, and a stored write containing it faults.
 Row operations use a run-local overlay. The batch records row changes,
 creations, removals, collection edits, instance requests, sent events, and
 effect requests. Every staged source and the previous label of each replaced
-field contribute to the label of the atomic admission decision. The dictionary
-checks the batch under that label before publishing any change. Replacing a
-field also requires the admission label to fit the field's declared label joined
-with the relation's existence label and preserve the existing field's integrity
-evidence. Success, refusal, and published values all carry the dependency of
-admission. A fault discards the whole batch. `Run::apply_rows` advances an
+field contribute to the label of the atomic admission decision. Replacing a
+field requires admission confidentiality to fit the field's declared label
+joined with the relation's existence label. Under CFC §8.12.4.1, the floor
+checks the attempted write's integrity, and the stored replacement carries that
+integrity alongside admission confidentiality. The interpreter also checks that
+the replacement preserves the evidence readers of the existing field can
+require. A fault discards the whole batch. `Run::apply_rows` advances an
 in-memory snapshot for a subsequent event. The host owns transaction delivery,
 including dispatch of staged sent events.
 

@@ -1513,6 +1513,55 @@ fn uncertified_batch_admission_preserves_a_certified_field_for_later_reads() {
 }
 
 #[test]
+fn certified_overwrite_satisfies_the_floor_and_stores_its_certificate() {
+    assert_certified_overwrite(true);
+}
+
+#[test]
+fn certified_overwrite_stores_its_certificate_without_a_floor() {
+    assert_certified_overwrite(false);
+}
+
+/// Checks admission and the stored label for a certified replacement.
+fn assert_certified_overwrite(requires_floor: bool) {
+    let mut fixture = Fixture::new();
+    let (certified, floor) = policy_certificate(&mut fixture, "field");
+    fixture.world.existence.insert(RELATION, certified.clone());
+    fixture
+        .world
+        .existence_ceilings
+        .insert(RELATION, certified.clone());
+    fixture.world.rows.get_mut(&fixture.row).unwrap().existence = certified.clone();
+    fixture
+        .world
+        .destinations
+        .get_mut(&Destination::Field(RELATION, FIELD))
+        .unwrap()
+        .integrity = requires_floor.then_some(floor);
+
+    let mut plan = plan();
+    let mut body = Body::new(&[OTHER, INT]);
+    body.add(
+        Operation::RowSet {
+            row: v(0),
+            field: FIELD,
+            value: v(1),
+        },
+        None,
+    );
+    let write = handler(&mut plan, body.finish(ret(1)), &[]);
+    let mut link = fixture.link();
+    link.label = certified.clone();
+    let replacement = Datum::new(Value::Int(17), certified);
+
+    let run = fixture.run(&plan, write, vec![link, replacement.clone()], 128);
+    assert_eq!(run.result.as_ref().unwrap().label, fixture.public);
+    let mut snapshot = fixture.world.clone();
+    run.apply_rows(&mut snapshot);
+    assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
+}
+
+#[test]
 fn a_hidden_previous_field_witness_cannot_reveal_write_admission() {
     let mut fixture = Fixture::new();
     fixture.reader = fixture.viewer.clone();

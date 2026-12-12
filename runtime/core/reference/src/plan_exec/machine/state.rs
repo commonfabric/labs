@@ -4,7 +4,7 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, mint},
     plan::*,
 };
-use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_kernel::{FactoredLabel, Label, TimedLabel};
 
 use super::{Datum, Frame, Machine, RunFault, Staged, Step, Value};
 use crate::plan_exec::{Change, Destination, Read, Reference, Row, RowKey, World};
@@ -240,30 +240,35 @@ impl Machine<'_, '_, '_> {
         self.operands = None;
         let mut changes = std::mem::take(&mut self.changes);
         let world = self.environment.world;
-        // Staged sources and prior field evidence can decide whether the batch publishes.
         for entry in &changes {
             self.operand(&entry.label)?;
-            match &entry.change {
-                Change::Create(_, row) => {
-                    for value in row.fields.values() {
-                        self.operand(&value.label)?;
-                    }
+            if let Change::Create(_, row) = &entry.change {
+                for value in row.fields.values() {
+                    self.operand(&value.label)?;
                 }
-                Change::Set(key, field, _) => {
-                    if let Some(previous) = previous_field_label(world, key, *field) {
-                        self.operand(previous)?;
-                    }
-                }
-                _ => {}
+            }
+        }
+        let attempted = self.operation_label()?;
+        // Prior field evidence can decide whether the whole batch publishes.
+        for entry in &changes {
+            if let Change::Set(key, field, _) = &entry.change
+                && let Some(previous) = previous_field_label(world, key, *field)
+            {
+                self.operand(previous)?;
             }
         }
         self.branch_on()?;
-        let branch = self.branch.clone();
+        let admission = self.branch.clone();
+        let overwrite = admission
+            .as_ref()
+            .map(|label| self.overwrite_label(label, &attempted))
+            .transpose()?;
         for entry in &mut changes {
-            entry.label = self.joined(branch.as_ref(), &entry.label)?;
+            entry.label = self.joined(admission.as_ref(), &entry.label)?;
             self.charge(1)?;
-            self.admit(&entry.destination, &entry.label, &entry.site)?;
-            if let Change::Set(key, field, _) = &entry.change {
+            if let Change::Set(key, field, value) = &mut entry.change {
+                let label = self.joined(overwrite.as_ref(), &value.label)?;
+                self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -273,14 +278,17 @@ impl Machine<'_, '_, '_> {
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = self.labels.join_ids(declared, &existence)?;
                 if !self.labels.can_write_ids(&entry.label, &readable_at)?
-                    || !self.preserves_field_integrity(key, *field, &entry.label)?
+                    || !self.preserves_field_integrity(key, *field, &label)?
                 {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
+                value.label = label;
+            } else {
+                self.admit(&entry.destination, &entry.label, &entry.site)?;
             }
             if let Change::Create(key, row) = &entry.change {
                 for (field, value) in &row.fields {
-                    let label = self.joined(branch.as_ref(), &value.label)?;
+                    let label = self.joined(admission.as_ref(), &value.label)?;
                     self.charge(1)?;
                     self.admit(
                         &Destination::Field(key.relation, *field),
@@ -293,11 +301,12 @@ impl Machine<'_, '_, '_> {
         for entry in &mut changes {
             match &mut entry.change {
                 Change::Create(_, row) => {
-                    row.existence = self.joined(branch.as_ref(), &row.existence)?;
+                    row.existence = self.joined(admission.as_ref(), &row.existence)?;
                     for value in row.fields.values_mut() {
                         *value = self.with_branch(value.clone())?;
                     }
                 }
+                Change::Set(..) => {}
                 change => {
                     for value in change.payloads() {
                         *value = self.with_branch(value.clone())?;
@@ -307,6 +316,27 @@ impl Machine<'_, '_, '_> {
         }
         self.changes = changes;
         Ok(())
+    }
+
+    /// Combines admission confidentiality with attempted integrity (§8.12.4.1).
+    fn overwrite_label(
+        &mut self,
+        admission: &TimedLabel,
+        attempted: &TimedLabel,
+    ) -> Step<TimedLabel> {
+        let observed = self.labels.resolve(admission)?;
+        let integrity = self.labels.resolve(attempted)?.integrity();
+        if observed.integrity() == integrity {
+            return Ok(admission.clone());
+        }
+        let label = FactoredLabel::new(
+            Label {
+                confidentiality: observed.confidentiality().to_vec(),
+                integrity: integrity.to_vec(),
+            },
+            observed.exchange_units().to_vec(),
+        )?;
+        Ok(self.labels.intern(label)?)
     }
 
     /// Checks the evidence that readers of the pre-commit snapshot can require.
