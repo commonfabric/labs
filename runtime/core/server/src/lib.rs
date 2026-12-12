@@ -8,6 +8,8 @@ pub mod protocol;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod auth;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod compile;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod config;
 pub mod directory;
 #[cfg(not(target_arch = "wasm32"))]

@@ -12,15 +12,16 @@ mod native {
     use commonfabric_core_server::{
         HostResult,
         auth::{Auth, parse_did, random_key},
+        compile::{CompileConfig, CompileMode},
         config::MultiConfig,
         exec_core::{Bootstrap, ExecSpaceCore},
-        http::{HttpConfig, PlanAssets, serve, serve_multi},
+        http::{HttpConfig, PlanAssets, serve_multi_with_compiler, serve_with_compiler},
         queue::{Limits, Space, SpaceConfig},
     };
     use serde::Deserialize;
     use tokio::{net::TcpListener, signal};
 
-    const USAGE: &str = "Usage: commonfabric-row-server [--dev-principals COUNT] [--dev-origin ORIGIN]... CONFIG.json";
+    const USAGE: &str = "Usage: commonfabric-row-server [--compile-mode isolated|in-process] [--dev-principals COUNT] [--dev-origin ORIGIN]... CONFIG.json";
 
     #[derive(Deserialize)]
     struct Config {
@@ -32,6 +33,8 @@ mod native {
         principals: Vec<String>,
         #[serde(default)]
         dev_origins: Vec<String>,
+        #[serde(default)]
+        compile: CompileConfig,
         #[serde(flatten)]
         mode: Mode,
     }
@@ -66,12 +69,20 @@ mod native {
         let mut args = env::args_os().skip(1);
         let mut config = None;
         let mut dev = None;
+        let mut compile_mode = None;
         let mut dev_origins = Vec::new();
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--help" | "-h") => {
                     println!("{USAGE}");
                     return Ok(());
+                }
+                Some("--compile-mode") if compile_mode.is_none() => {
+                    compile_mode = Some(match args.next().as_deref().and_then(|v| v.to_str()) {
+                        Some("isolated") => CompileMode::Isolated,
+                        Some("in-process") => CompileMode::InProcess,
+                        _ => return Err(USAGE.into()),
+                    });
                 }
                 Some("--dev-principals") if dev.is_none() => {
                     let count: usize = args
@@ -96,6 +107,10 @@ mod native {
             }
         }
         let mut config: Config = serde_json::from_slice(&fs::read(config.ok_or(USAGE)?)?)?;
+        if let Some(mode) = compile_mode {
+            config.compile.mode = mode;
+        }
+        let compile = config.compile;
         config.dev_origins.extend(dev_origins);
         let dev = dev.unwrap_or_default();
         if dev > 0 && !config.listen.ip().is_loopback() {
@@ -125,7 +140,15 @@ mod native {
                     "Compiled-row server listening on {}",
                     listener.local_addr()?
                 );
-                return serve_multi(listener, static_dir, auth, multi, shutdown()).await;
+                return serve_multi_with_compiler(
+                    listener,
+                    static_dir,
+                    auth,
+                    multi,
+                    compile,
+                    shutdown(),
+                )
+                .await;
             }
             Mode::Single(single) => single,
         };
@@ -163,7 +186,7 @@ mod native {
         if dev > 0 {
             eprintln!("Local development signing enabled for {dev} principals");
         }
-        serve(
+        serve_with_compiler(
             listener,
             HttpConfig {
                 static_dir,
@@ -171,6 +194,7 @@ mod native {
                 auth,
             },
             space,
+            compile,
             shutdown(),
         )
         .await

@@ -177,3 +177,59 @@ fn shape(plan: &ExecutablePlan) -> BTreeMap<u32, (u8, Option<u32>, Option<u32>)>
         })
         .collect()
 }
+
+/// Trusted ownership at the event's durable prefix. The installation's
+/// singleton identity is independent of this principal.
+#[derive(Clone, Copy, Debug)]
+pub struct PatternSpace {
+    pub id: crate::directory::SpaceId,
+    pub owner: PrincipalId,
+}
+
+/// The basis for admitting a save or a lineage upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpgradeAuthority {
+    Owner,
+    /// Reserved for proof of a published successor under LIFE-60.
+    SuccessorVersion,
+}
+
+/// Decides LIFE-59 at execution. LIFE-60 leaves the proof of succession
+/// unspecified, so a matching lineage alone confers no authority.
+pub fn authorize_pattern_upgrade(
+    actor: PrincipalId,
+    space: PatternSpace,
+    _lineage: LineageId,
+    _offered: PlanHash,
+) -> Result<UpgradeAuthority, RefusalReason> {
+    if actor == space.owner {
+        Ok(UpgradeAuthority::Owner)
+    } else {
+        Err(RefusalReason::Refused("Pattern upgrade denied".into()))
+    }
+}
+
+impl PatternSpace {
+    /// Stages a save or upgrade in the event's overlay only after admission.
+    /// An instance made from a reference uses its own write (DATA-72).
+    pub fn stage_upgrade(
+        self,
+        event: &QueuedEvent,
+        offered: &commonfabric_core_verify::InstalledPlan,
+        stage: impl FnOnce(
+            UpgradeAuthority,
+            &commonfabric_core_verify::InstalledPlan,
+        ) -> binding::Result<EventOverlay>,
+    ) -> binding::Result<EventOverlay> {
+        let plan = offered.verified();
+        match authorize_pattern_upgrade(
+            PrincipalId(event.principal),
+            self,
+            plan.executable().header.lineage,
+            plan.hash(),
+        ) {
+            Ok(authority) => stage(authority, offered),
+            Err(reason) => Ok(EventOverlay::new(EventOutcome::Refused(reason))),
+        }
+    }
+}

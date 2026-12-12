@@ -285,6 +285,7 @@ dependencies = [
  "axum",
  "bs58",
  "commonfabric-core-abi",
+ "commonfabric-core-compiler",
  "commonfabric-core-exec",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
