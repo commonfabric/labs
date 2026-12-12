@@ -164,6 +164,9 @@ fn scan(
 
 /// Tokenize storage text, including unpaired UTF-16 surrogates as separators.
 pub fn tokenize(text: &Text, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
+    if let Ok(text) = std::str::from_utf8(text.index_key()) {
+        return utf8(text, fuel);
+    }
     fuel.charge((text.index_key().len() as u64).max(1))?;
     scan(
         char::decode_utf16(text.to_utf16()).map(|point| match point {
@@ -177,6 +180,24 @@ pub fn tokenize(text: &Text, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
 /// Tokenize valid UTF-8 text from SQLite and preserve offsets for its tokenizer.
 pub fn utf8(text: &str, fuel: &mut Fuel) -> Result<Vec<Token>, Fault> {
     fuel.charge((text.len() as u64).max(1))?;
+    if text.is_ascii() {
+        let mut offset = 0;
+        return Ok(text
+            .split(|point: char| !point.is_ascii_alphanumeric())
+            .filter_map(|word| {
+                let start = offset;
+                let end = start + word.len();
+                offset = end + 1;
+                (start != end).then(|| Token {
+                    term: word.to_ascii_lowercase(),
+                    start,
+                    end,
+                    start_byte: start,
+                    end_byte: end,
+                })
+            })
+            .collect());
+    }
     scan(
         text.chars()
             .map(|point| (Some(point), point.len_utf16(), point.len_utf8())),
