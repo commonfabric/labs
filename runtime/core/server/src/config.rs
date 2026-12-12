@@ -66,6 +66,8 @@ pub struct MultiConfig {
     pub workers: usize,
     #[serde(default = "readers")]
     pub readers: usize,
+    #[serde(default = "sync_workers")]
+    pub sync_workers: usize,
     #[serde(default = "idle_ms")]
     pub idle_ms: u64,
     #[serde(default)]
@@ -79,6 +81,9 @@ fn workers() -> usize {
 }
 fn readers() -> usize {
     2
+}
+fn sync_workers() -> usize {
+    4
 }
 fn idle_ms() -> u64 {
     30_000
@@ -185,7 +190,14 @@ impl MultiConfig {
             idle: Duration::from_millis(self.idle_ms),
         };
         Ok((
-            SpaceRuntime::start(directory, core, self.limits, self.workers, self.readers)?,
+            SpaceRuntime::start_with_sync_workers(
+                directory,
+                core,
+                self.limits,
+                self.workers,
+                self.readers,
+                self.sync_workers,
+            )?,
             plans,
         ))
     }

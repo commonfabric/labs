@@ -6,185 +6,29 @@
 #[path = "../../tests/browser/fixture.rs"]
 mod fixture;
 
-use std::{
-    fs,
-    net::SocketAddr,
-    path::Path,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+#[path = "support/socket.rs"]
+mod socket;
+
+use std::fs;
 
 use commonfabric_core_abi::Core;
-use commonfabric_core_exec::{Datum, Value, client::Event};
-use commonfabric_core_ir::plan::{PlanHash, VerbId, encode_executable, executable_hash};
-use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_ir::plan::{PlanHash, encode_executable, executable_hash};
 use commonfabric_core_server::{
-    auth::{Auth, Challenge, PROTOCOL, did},
+    auth::{Auth, did},
     http::serve_multi,
     protocol::*,
 };
 use commonfabric_core_store::binding::Store;
-use ed25519_dalek::SigningKey;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use serde_json::json;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    sync::oneshot,
-    time::timeout,
-};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
+use tokio::{net::TcpListener, sync::oneshot, time::timeout};
+use tokio_tungstenite::tungstenite::Message;
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-const LIMIT: Duration = Duration::from_secs(30);
-
-fn hex(id: &[u8]) -> String {
-    id.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
-}
-
-async fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream
-        .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
-        )
-        .await
-        .unwrap();
-    let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).await.unwrap();
-    let end = bytes.windows(4).position(|p| p == b"\r\n\r\n").unwrap() + 4;
-    (
-        std::str::from_utf8(&bytes[9..12]).unwrap().parse().unwrap(),
-        bytes.split_off(end),
-    )
-}
-
-async fn receive(socket: &mut Socket) -> ServerMessage {
-    let Message::Binary(bytes) = socket.next().await.unwrap().unwrap() else {
-        panic!("Expected binary reply")
-    };
-    ServerMessage::decode(&bytes).unwrap()
-}
-
-async fn connect(
-    addr: SocketAddr,
-    n: u8,
-    hash: PlanHash,
-    signer: u8,
-    paint: bool,
-) -> (Socket, FirstMessage) {
-    let mut request = format!("ws://{addr}/spaces/{}/ws", hex(&[n; 32]))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    let challenge: Challenge =
-        serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-    let proof = challenge
-        .proof(&key(signer), &did(&key(99).verifying_key()))
-        .unwrap();
-    socket.send(Message::Text(proof.into())).await.unwrap();
-    let request = ClientMessage::Subscribe(SubscribeMessage {
-        sub_id: 1,
-        request_id: 42,
-        space: vec![n; 32],
-        instance: hash.0.to_vec(),
-        view: fixture::VIEW.0,
-        parameters: vec![],
-        window: ViewWindow {
-            cursor: vec![],
-            count: 10,
-        },
-        held_plan_hashes: vec![],
-        positions: None,
-        include_changes: paint,
-    });
-    socket
-        .send(Message::Binary(request.encode().unwrap().into()))
-        .await
-        .unwrap();
-    let reply = receive(&mut socket).await;
-    let ServerMessage::First(first) = reply else {
-        panic!("Expected first, got {reply:?}")
-    };
-    assert_eq!(first.request_id, 42);
-    assert!(!first.dictionaries.plans.is_empty());
-    assert!(!first.rows.is_empty());
-    assert_eq!(first.changes.is_some(), paint);
-    (socket, first)
-}
+use socket::*;
 
 async fn submit(socket: &mut Socket, space: u8, hash: PlanHash) -> Outcome {
-    let event = Event {
-        subscription: 1,
-        id: vec![9],
-        space: vec![space; 32],
-        instance: hash.0.to_vec(),
-        verb: VerbId(0),
-        target: None,
-        causes: Default::default(),
-        session_values: Default::default(),
-        created_at: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as f64,
-        owning_row: None,
-        arguments: [(
-            0,
-            Datum::new(Value::Int(7), LabelDictionary::new().public()),
-        )]
-        .into(),
-        dependencies: vec![],
-    };
-    socket
-        .send(Message::Binary(Core::encode_event(&event).unwrap().into()))
-        .await
-        .unwrap();
-    let ServerMessage::Frame(frame) = receive(socket).await else {
-        panic!("Expected frame")
-    };
-    assert_eq!(frame.outcomes.len(), 1);
-    assert_eq!(frame.outcomes[0].client_event_id, [9]);
-    frame.outcomes.into_iter().next().unwrap().kind
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn open_files(root: &Path) -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    let paths = {
-        let out = std::process::Command::new("lsof")
-            .args(["-nP", "-Fn", "-p", &std::process::id().to_string()])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .filter_map(|p| p.strip_prefix('n').map(std::path::PathBuf::from))
-            .collect::<Vec<_>>()
-    };
-    #[cfg(target_os = "linux")]
-    let paths = fs::read_dir("/proc/self/fd")
-        .unwrap()
-        .flatten()
-        .filter_map(|e| e.path().read_link().ok())
-        .collect::<Vec<_>>();
-    let mut files = paths
-        .iter()
-        .filter(|p| p.starts_with(root) && p.extension().is_some_and(|s| s == "sqlite"))
-        .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
-        .collect::<Vec<_>>();
-    files.sort();
-    files.dedup();
-    files
+    send_event(socket, space, hash, &[9]).await;
+    outcome(socket, &[9]).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -44,6 +44,14 @@ pub trait Core: Send + Sync + 'static {
         root: &Self::Root,
     ) -> HostResult<(Event, Option<SystemTime>)>;
 
+    #[cfg(test)]
+    fn transaction_hook(
+        &self,
+        _: SpaceId,
+    ) -> Option<commonfabric_core_store::sequencer::PlaneWriter<'_>> {
+        None
+    }
+
     /// Evaluates one event against the accepted prefix of its batch.
     fn run(
         &self,
@@ -175,8 +183,9 @@ impl Live {
     }
 }
 
-/// Keeps handler panics inside the provisional overlay. The sequencer logs
-/// the fault in the same durable transaction as the other event outcomes.
+/// Runs on a sync worker. The store borrows the writer across handler
+/// evaluation, commit and durable publication. A handler panic becomes a
+/// fault in the same transaction as the other outcomes.
 pub(super) fn commit<C: Core>(
     core: &C,
     id: SpaceId,
@@ -215,6 +224,8 @@ pub(super) fn commit<C: Core>(
         &mut handler,
         BatchOptions {
             coarse_time_ms: *clock,
+            #[cfg(test)]
+            write_plane: core.transaction_hook(id),
             ..Default::default()
         },
     )?;
@@ -229,4 +240,131 @@ pub(super) fn commit<C: Core>(
             completed,
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{directory::SpaceDirectory, runtime::SpaceRuntime};
+    use commonfabric_core_store::{park::ParkSchedule, sequencer::PlaneWriter};
+    use std::{
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    const SLOW: SpaceId = [0; 32];
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    struct Delayed {
+        entered: mpsc::Sender<thread::ThreadId>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl Core for Delayed {
+        type Root = u64;
+
+        fn root(&self, _: SpaceId, space: &OpenSpace<'_>) -> HostResult<u64> {
+            Ok(space.durable().batch)
+        }
+
+        fn scheduled(
+            &self,
+            _: SpaceId,
+            _: SystemTime,
+            _: &u64,
+        ) -> HostResult<(Event, Option<SystemTime>)> {
+            unreachable!()
+        }
+
+        fn run(
+            &self,
+            _: SpaceId,
+            _: &QueuedEvent,
+            _: &mut OverlayView<'_>,
+            _: u64,
+        ) -> binding::Result<EventOverlay> {
+            Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+        }
+
+        fn transaction_hook(&self, id: SpaceId) -> Option<PlaneWriter<'_>> {
+            if id != SLOW {
+                return None;
+            }
+            let release = self.release.lock().unwrap().take()?;
+            // Hold the real SQLite transaction after event writes and before sync.
+            Some(Box::new(move |_, _| {
+                self.entered.send(thread::current().id()).unwrap();
+                release.recv_timeout(LIMIT).unwrap();
+                Ok(())
+            }))
+        }
+    }
+
+    #[test]
+    fn slow_sync_keeps_its_lane_exclusive_and_yields_the_only_space_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut directory = SpaceDirectory::default();
+        for n in 0..3 {
+            directory
+                .register(
+                    [n; 32],
+                    dir.path().join(format!("{n}.sqlite")),
+                    ParkSchedule::default(),
+                )
+                .unwrap();
+        }
+        let (entered, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let core = Delayed {
+            entered,
+            release: Mutex::new(Some(wait)),
+        };
+        let pool =
+            SpaceRuntime::start_with_sync_workers(directory, core, Limits::default(), 1, 1, 2)
+                .unwrap();
+        let submit = |id| {
+            let event = Event::new(
+                PrincipalId([1; 32]),
+                EventTarget {
+                    instance: [1; 32],
+                    verb: 1,
+                    owning_row: None,
+                },
+                EventInput {
+                    plan_hash: [1; 32],
+                    arguments: vec![],
+                    fuel: NonZeroU64::MIN,
+                },
+                None,
+            )
+            .unwrap();
+            pool.submit(id, event).unwrap()
+        };
+        let first = submit(SLOW);
+        let syncing = started.recv_timeout(LIMIT).unwrap();
+        assert!(!pool.workers().any(|id| id == syncing));
+        let second = submit(SLOW);
+        // Both neighbors need the sole space worker for a cold wake.
+        for n in [1, 2] {
+            assert_eq!(
+                submit([n; 32]).recv_timeout(LIMIT).unwrap().unwrap().batch,
+                1
+            );
+        }
+        assert_eq!(
+            pool.read(SLOW, |batch| *batch)
+                .unwrap()
+                .recv_timeout(LIMIT)
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        assert!(matches!(first.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(second.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        release.send(()).unwrap();
+        drop(pool);
+        assert_eq!(first.recv().unwrap().unwrap().batch, 1);
+        assert_eq!(second.recv().unwrap().unwrap().batch, 2);
+    }
 }

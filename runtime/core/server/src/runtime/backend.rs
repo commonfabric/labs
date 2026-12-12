@@ -18,7 +18,10 @@ pub struct Work<'a, R> {
 pub trait Backend: Send + Sync + 'static {
     type Writer: Send;
     type Root: Send + Sync;
-    const AFFINITY: bool = false;
+    /// Freezes the next service turn and selects the durable stage for writes.
+    fn take_service(&self, _: &mut Self::Writer) -> bool {
+        unreachable!()
+    }
     fn open(&self, record: &Record, limits: &Limits) -> HostResult<Self::Writer>;
     fn process(
         &self,
