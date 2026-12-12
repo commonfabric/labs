@@ -495,8 +495,8 @@ describe("LoginView", () => {
 
     describe("importing a key file", () => {
       it("signs in as the file's key, and saves it as a key-file credential", async () => {
-        const pkcs8 = await Identity.generatePkcs8();
-        const did = (await Identity.fromPkcs8(pkcs8)).did();
+        const pkcs8 = await Identity.generateKeyFile();
+        const did = (await Identity.fromKeyFile(pkcs8)).did();
         const { view, keys, signedIn } = mount();
         await click(view, "🔒 Login");
         await click(view, "📁 Import CLI Key");
@@ -673,8 +673,8 @@ describe("LoginView", () => {
       }
 
       it("signs in as the identity a pairing code redeems", async () => {
-        const pkcs8 = await Identity.generatePkcs8();
-        const did = (await Identity.fromPkcs8(pkcs8)).did();
+        const pkcs8 = await Identity.generateKeyFile();
+        const did = (await Identity.fromKeyFile(pkcs8)).did();
         const requests = withLoom(() =>
           new Response(
             JSON.stringify({ pkcs8Base64: encodeBase64(pkcs8), did }),

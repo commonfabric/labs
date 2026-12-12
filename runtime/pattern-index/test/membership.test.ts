@@ -103,7 +103,7 @@ describe("membership", () => {
         to: "did:web:example.test" as `did:key:${string}`,
         held: [],
         nowSeconds: NOW,
-      })).rejects.toThrow("not an ed25519 did:key");
+      })).rejects.toThrow("not a principal's DID");
     });
 
     it("throws for the issuer as its own audience", async () => {

@@ -396,7 +396,7 @@ write on the target branch at the merge seq. In the baseline implementation:
 - If the source branch currently shows a tombstone, the merge transaction emits
   a `delete` on the target branch.
 
-This keeps merge as a regular signed transaction, keeps point-in-time reads
+This keeps merge as a regular transaction, keeps point-in-time reads
 simple, and avoids a separate "adopt existing fact" mutation path. Reusing
 source facts directly can be added later as an optimization if needed.
 

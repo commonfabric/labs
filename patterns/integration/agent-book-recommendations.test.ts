@@ -45,7 +45,7 @@ describe("agent book recommendations", () => {
         await Deno.makeTempDir({ prefix: "agent-book-demo-" });
       await Deno.mkdir(evidence, { recursive: true });
       const identityPath = join(evidence, "identity.key");
-      await Deno.writeFile(identityPath, await Identity.generatePkcs8(), {
+      await Deno.writeFile(identityPath, await Identity.generateKeyFile(), {
         createNew: true,
       });
       const identity = await loadIdentity(identityPath);

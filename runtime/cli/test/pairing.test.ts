@@ -35,8 +35,8 @@ describe("pairing", () => {
 
     beforeEach(async () => {
       directory = await Deno.makeTempDir({ prefix: "cf-pairing-" });
-      const pkcs8 = await Identity.generatePkcs8();
-      served = { pkcs8, did: (await Identity.fromPkcs8(pkcs8)).did() };
+      const pkcs8 = await Identity.generateKeyFile();
+      served = { pkcs8, did: (await Identity.fromKeyFile(pkcs8)).did() };
       sent = [];
       answer = () =>
         Response.json({

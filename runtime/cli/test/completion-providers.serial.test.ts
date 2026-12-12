@@ -1483,7 +1483,7 @@ test("live candidates preserve qualified space, user scope, and nested paths", a
     as: identity,
   });
   const keyPath = await Deno.makeTempFile();
-  await Deno.writeFile(keyPath, identity.toPkcs8());
+  await Deno.writeFile(keyPath, identity.toKeyFile());
   const piece = entityIdFrom(taggedHashStringOf("completion-qualified-piece"));
   const reference = `/@${foreign.did()}/of:${piece.toString()}@user/items/0/`;
   const runtimes: Runtime[] = [];

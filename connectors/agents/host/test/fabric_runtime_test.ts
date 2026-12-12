@@ -47,9 +47,9 @@ describe("fabric-runtime", () => {
 
     beforeEach(async () => {
       identityPath = await Deno.makeTempFile({ suffix: ".key" });
-      const identityBytes = await Identity.generatePkcs8();
+      const identityBytes = await Identity.generateKeyFile();
       await Deno.writeFile(identityPath, identityBytes);
-      ownerDid = (await Identity.fromPkcs8(identityBytes)).did();
+      ownerDid = (await Identity.fromKeyFile(identityBytes)).did();
       realFetch = globalThis.fetch;
     });
 

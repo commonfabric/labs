@@ -1,7 +1,7 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { expect } from "@std/expect";
 
 import { FabricKeyPair } from "@commonfabric/data-model/fabric-primitives";
-import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
 import { decode } from "@commonfabric/text/utf8";
 import { test } from "@commonfabric/test-support/test";
@@ -20,20 +20,21 @@ test("Identity generates mnemonics", async () => {
 });
 
 test("Can generate into/read from PKCS8", async () => {
-  const pkcs8 = await Identity.generatePkcs8();
+  const pkcs8 = await Identity.generateKeyFile();
   assert(/^-----BEGIN PRIVATE KEY-----/.test(decode(pkcs8)));
-  assert(/-----END PRIVATE KEY-----$/.test(decode(pkcs8)));
-  const identity = await Identity.fromPkcs8(pkcs8);
+  assert(/-----END COMMONFABRIC ML-DSA-65 SEED-----$/.test(decode(pkcs8)));
+  const identity = await Identity.fromKeyFile(pkcs8);
   assert(identity.verifier.did());
+  assert(identity.mldsa65Did);
   // Change a byte, should be invalid pkcs8
   pkcs8[1] = 0;
   let throws = false;
   try {
-    await Identity.fromPkcs8(pkcs8);
+    await Identity.fromKeyFile(pkcs8);
   } catch (_) {
     throws = true;
   }
-  assert(throws, "Identity.fromPkcs8() throws with invalid pkcs8");
+  assert(throws, "Identity.fromKeyFile() throws with invalid pkcs8");
 });
 
 test("BIP39 entropy is the raw seed — no KDF between", async () => {
@@ -64,8 +65,10 @@ test("toRaw round-trips an existing key back to its seed", async () => {
   // Closes the loop the pairing flow needs: a key that was NEVER generated from
   // a phrase can still be re-encoded as one, so nobody has to re-key. `toRaw`
   // is the exact inverse of `fromRaw`.
-  const pkcs8 = await Identity.generatePkcs8();
-  const identity = await Identity.fromPkcs8(pkcs8, { implementation: "noble" });
+  const pkcs8 = await Identity.generateKeyFile();
+  const identity = await Identity.fromKeyFile(pkcs8, {
+    implementation: "noble",
+  });
 
   const seed = identity.toRaw();
   assertEquals(seed.length, 32);
@@ -104,9 +107,9 @@ test("a native signer's key pair cannot be used to reach it", async () => {
   // the signer.
   if (!await isNativeEd25519Supported()) return;
 
-  const identity = await Identity.fromRaw(new Uint8Array(32).fill(7), {
-    implementation: "webcrypto",
-  });
+  // An identity made from a seed hands out its seed; only one generated as
+  // handles holds none.
+  const identity = await Identity.generate({ implementation: "webcrypto" });
   const keyPair = identity.keyPair;
 
   assert(Object.isFrozen(keyPair), "the pair must not be reassignable");
@@ -184,25 +187,14 @@ test("two toRaw() callers cannot interfere with each other", async () => {
   assertEquals(second[0], 7, "one caller must not reach another's seed");
 });
 
-test("toRaw throws cleanly for a non-noble implementation", async () => {
-  // On Firefox ≥136 the DEFAULT (native/WebCrypto) implementation is used, and
-  // it cannot export private material. The failure must be an honest error, not
-  // a PKCS8-flavored red herring, and pairing callers pass NOBLE explicitly to
-  // avoid it entirely.
-  const identity = await Identity.generate(); // default implementation
-  let message = "";
-  try {
-    identity.toRaw();
-    throw new Error("expected toRaw to throw for the default implementation");
-  } catch (error) {
-    message = describeFailure(error);
-  }
-  // Only meaningful when the platform actually used native; noble-only
-  // environments (Deno/Chromium in CI) won't throw, and that's fine.
-  if (message) {
-    assert(
-      /raw key material/i.test(message),
-      `error should name raw key material, got: ${message}`,
-    );
-  }
+test("toRaw returns a generated noble identity's seed, which fromRaw reads back as the same identity", async () => {
+  const identity = await Identity.generate({ implementation: "noble" });
+  expect((await Identity.fromRaw(identity.toRaw())).did()).toBe(identity.did());
+});
+
+test("toRaw throws naming the missing seed for an identity held as WebCrypto handles", async () => {
+  if (!await isNativeEd25519Supported()) return;
+  const identity = await Identity.generate({ implementation: "webcrypto" });
+  expect(() => identity.toRaw()).toThrow("holds no seed");
+  expect(identity.mldsa65Did).toBeUndefined();
 });

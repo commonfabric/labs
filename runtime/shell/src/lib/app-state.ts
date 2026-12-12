@@ -97,11 +97,14 @@ export async function resolveIdentity(
 ): Promise<Identity | undefined> {
   if (id === undefined) return undefined;
   if (id instanceof Identity) return id;
-  // From the seed rather than from the pair itself: this page picks its own
-  // ed25519 implementation, as it does for every identity it mints.
-  return await Identity.fromRaw(
-    keyPairFromSerialized(id).privateKeyBytes.slice(),
-  );
+  // An Ed25519 pair is read back from its seed rather than as itself, so this
+  // page picks its own Ed25519 implementation, as it does for every identity it
+  // mints. A pair that also holds an ML-DSA-65 seed, or an ML-DSA-65
+  // principal's, reads back whole.
+  const keyPair = keyPairFromSerialized(id);
+  return keyPair.algorithm === "Ed25519"
+    ? await Identity.fromRaw(keyPair.privateKeyBytes.slice())
+    : await Identity.fromKeyPair(keyPair);
 }
 
 /**

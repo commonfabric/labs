@@ -53,7 +53,7 @@ import {
   profileProof,
 } from "../lib/pattern-named.ts";
 import { type ListedProfile, listProfiles } from "../lib/profile.ts";
-import type { DIDKey } from "@commonfabric/identity";
+import type { PrincipalDID } from "@commonfabric/identity";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import type {
   PatternIndexChannel,
@@ -430,7 +430,7 @@ async function recordedDelegations(
 ): Promise<Uint8Array[]> {
   const pieces = await load(config);
   try {
-    return await pieces.runtime.recordedDelegations(space as DIDKey);
+    return await pieces.runtime.recordedDelegations(space as PrincipalDID);
   } finally {
     await pieces.dispose();
   }

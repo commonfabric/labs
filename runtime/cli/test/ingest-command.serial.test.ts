@@ -144,7 +144,7 @@ function channel(overrides: Record<string, unknown>) {
 beforeAll(async () => {
   tmpRoot = await Deno.makeTempDir({ prefix: "cli-ingest-command-" });
   keyPath = `${tmpRoot}/id.key`;
-  await Deno.writeFile(keyPath, await Identity.generatePkcs8());
+  await Deno.writeFile(keyPath, await Identity.generateKeyFile());
 });
 
 afterAll(async () => {

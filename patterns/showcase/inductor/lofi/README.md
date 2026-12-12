@@ -339,10 +339,10 @@ to flip when top/3175 is fixed.
    name the contributor's core identity (`docs/specs/profile-delegation.md`,
    "Attribution and unlinkability"; the intermediate key is deferred). And the
    release is exact and live: a released rule's count moves the moment a
-   contribution lands, and each contribution is an identity-signed commit, so
-   anyone who reads the pool space can tell which principal's commit moved a
-   released rule's count, and so that they hold it. Missing semantics:
-   unlinkable pseudonymous authorship.
+   contribution lands, and each contribution is a commit attributed to that
+   identity, so anyone who reads the pool space can tell which principal's
+   commit moved a released rule's count, and so that they hold it. Missing
+   semantics: unlinkable pseudonymous authorship.
 
 **Platform limit, not a pattern cut.** Labels are enforced by the client; a
 reader with raw access to the pool space sees confidential contributions. This

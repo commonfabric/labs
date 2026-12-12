@@ -50,6 +50,7 @@ import {
   routedObject,
 } from "../v2/routed-parser.ts";
 import {
+  MAX_ROUTED_FRAME_BYTES,
   readRoutedBase64,
   readRoutedHex,
   readRoutedProof,
@@ -468,7 +469,11 @@ async function fixture(
       .bytes;
   }
   /** A fresh proof by `signer`, for context `ctx` if not the fixture's. */
-  async function proof(signer = principal, seconds = 600, ctx = context) {
+  async function proof(
+    signer: Identity = principal,
+    seconds = 600,
+    ctx = context,
+  ) {
     const challenge = new Uint8Array(32).fill(++challengeNumber % 256);
     challenge[0] = challengeNumber >> 8;
     return await attest(
@@ -6462,7 +6467,7 @@ describe("routed close diagnostics", () => {
             f.host.close();
             break;
           case "control-frame-invalid":
-            f.link.receive(new Uint8Array(4097));
+            f.link.receive(new Uint8Array(MAX_ROUTED_FRAME_BYTES + 1));
             break;
           case "control-queue-limit":
             for (let i = 0; i < 33; i++) f.link.receive(new Uint8Array([0]));

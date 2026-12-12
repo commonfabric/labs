@@ -42,6 +42,7 @@ describe("foreign-spaces", () => {
         "foreign",
         { foreign: "https://foreign.example" },
         { "did:key:": "https://foreign.example" },
+        { "did:peer:3": "https://foreign.example" },
         { "did:key:z Foreign": "https://foreign.example" },
         { [FOREIGN]: 1 },
         { [FOREIGN]: "file:///tmp" },

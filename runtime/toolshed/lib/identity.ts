@@ -21,7 +21,7 @@ export async function loadIdentity(
     console.log(`Using identity at ${identityPath}`);
     try {
       const pkcs8Key = await readFile(identityPath);
-      return await Identity.fromPkcs8(pkcs8Key);
+      return await Identity.fromKeyFile(pkcs8Key);
     } catch (_) {
       throw new Error(`Could not read key at ${identityPath}.`);
     }

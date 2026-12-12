@@ -10,10 +10,10 @@ import {
   decodeDelegationChains,
   type Delegation,
   DelegationError,
-  type DIDKey,
   type Identity,
-  isCanonicalEd25519DID,
+  isPrincipalDID,
   issueDelegation,
+  type PrincipalDID,
 } from "@commonfabric/identity";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { MAX_PROOF_CHAIN_LENGTH } from "@commonfabric/memory/v2/session-open-auth";
@@ -27,10 +27,10 @@ export interface IssueDelegationChainOptions {
   signer: Identity;
 
   /** The space the chain is over. */
-  space: DIDKey;
+  space: PrincipalDID;
 
   /** The key the chain ends at: the one that presents it. */
-  to: DIDKey;
+  to: PrincipalDID;
 
   /**
    * The chain the signer's own sessions present on `space`, root first, or
@@ -67,8 +67,8 @@ export async function issueDelegationChain(
 ): Promise<Uint8Array[]> {
   const { signer, space, to, held, expiresAt } = options;
   const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);
-  if (!isCanonicalEd25519DID(to)) {
-    throw new DelegationError(`"${to}" is not an ed25519 did:key`);
+  if (!isPrincipalDID(to)) {
+    throw new DelegationError(`"${to}" is not a principal's DID`);
   }
   if (to === signer.did()) {
     throw new DelegationError("the audience is the issuing key itself");
@@ -264,7 +264,7 @@ export interface DelegationChainHolder {
 export async function holdDelegationChainFiles(
   holder: DelegationChainHolder,
   paths: readonly string[],
-  principal: DIDKey,
+  principal: PrincipalDID,
   nowSeconds = Math.floor(Date.now() / 1000),
 ): Promise<number> {
   if (paths.length === 0) return 0;

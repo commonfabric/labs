@@ -13,7 +13,7 @@
  * readable by this user only.
  */
 
-import { Identity } from "@commonfabric/identity";
+import { Identity, type PrincipalDID } from "@commonfabric/identity";
 import {
   LoomPairingError,
   normalizePairingCode,
@@ -38,7 +38,7 @@ export interface PairOptions {
 }
 
 export interface Paired {
-  did: `did:key:${string}`;
+  did: PrincipalDID;
   /** False when the keyfile already held this identity, so nothing was written. */
   wrote: boolean;
 }
@@ -81,7 +81,7 @@ export async function pairWithService(options: PairOptions): Promise<Paired> {
     }
     throw error;
   }
-  const identity = await Identity.fromPkcs8(pkcs8).catch(() => undefined);
+  const identity = await Identity.fromKeyFile(pkcs8).catch(() => undefined);
   if (identity === undefined) {
     throw new PairingError("The service answered without a key cf can use.");
   }
@@ -137,7 +137,7 @@ async function preparePlace(keyfile: string): Promise<void> {
  */
 async function existingIdentity(
   keyfile: string,
-): Promise<`did:key:${string}` | undefined> {
+): Promise<PrincipalDID | undefined> {
   try {
     await Deno.lstat(keyfile);
   } catch (error) {
@@ -158,7 +158,7 @@ async function existingIdentity(
     );
   }
   try {
-    return (await Identity.fromPkcs8(bytes)).did();
+    return (await Identity.fromKeyFile(bytes)).did();
   } catch {
     throw new PairingError(
       `${keyfile} exists and holds no key; cf will not write over it.`,

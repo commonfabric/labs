@@ -1,12 +1,17 @@
 import { VerifierIdentity } from "@commonfabric/identity";
-import { DID_PREFIX, isDID, isDIDKey } from "@commonfabric/identity/did";
+import {
+  DID_PREFIX,
+  hasPrincipalMethod,
+  isDID,
+} from "@commonfabric/identity/did";
 
-import type { AsyncResult, DID, DIDKey } from "./interface.ts";
+import type { AsyncResult, DID } from "./interface.ts";
+import type { PrincipalDID } from "@commonfabric/identity/did";
 
 /**
  * Parses a DID string into an Identity
  */
-export const fromDID = async <ID extends DIDKey>(
+export const fromDID = async <ID extends PrincipalDID>(
   id: ID | DID | string,
 ): AsyncResult<VerifierIdentity<ID>, SyntaxError> => {
   if (!isDID(id)) {
@@ -15,10 +20,11 @@ export const fromDID = async <ID extends DIDKey>(
         `Invalid DID "${id}", must start with "${DID_PREFIX}"`,
       ),
     };
-  } else if (!isDIDKey(id)) {
+  } else if (!hasPrincipalMethod(id)) {
     return {
       error: new SyntaxError(
-        `Invalid DID "${id}", only "did:key:" are supported right now`,
+        `Invalid DID "${id}", only a principal's "did:key:" or "did:peer:3" ` +
+          "is supported",
       ),
     };
   } else {
