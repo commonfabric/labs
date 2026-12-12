@@ -483,9 +483,11 @@ the request is encoded for it (`runPatternLifecycle`'s `requires`), refusing it
 unsent with the same code when that connection's server did not advertise the
 flag. A deployment whose processes answer differently, one of them built before
 the flag, cannot have a field read past. The origin `follow` carries is not
-checked there: `follow` and origins arrived together, so a memory server that
-does not advertise `patternLifecycleOrigins` does not know the verb, and refuses
-the request unread.
+checked there: every memory server that serves `follow` advertises
+`patternLifecycleOrigins`, so one that does not advertise it refuses the request
+unread. Should a `setsrc --origin` receipt name no origin all the same, the
+update has committed detached, and the command fails after it, saying the piece
+follows nothing.
 
 `cf piece follow` sends the `follow` verb against a serving deployment, with the
 piece's id, the origin, and the pins and override it was given, and answers as a
