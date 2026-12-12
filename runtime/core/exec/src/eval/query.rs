@@ -26,6 +26,10 @@ use crate::{Datum, Reference, Refusal, RowKey, Value, cfc};
 
 mod aggregate;
 #[cfg(not(target_arch = "wasm32"))]
+mod lookup;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use lookup::LookupCache;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod postings;
 mod search;
 
@@ -170,16 +174,22 @@ impl Read<'_, '_> {
     // Window inputs may exceed the array length limit. Bound intermediate
     // storage as rows are produced, including fan-out from joins and flat maps.
     fn push_row(&mut self, rows: &mut Rows, row: OutputRow) -> Result<(), Refusal> {
+        self.reserve_rows(&row, 1)?;
+        rows.push(row);
+        Ok(())
+    }
+
+    fn reserve_rows(&mut self, row: &OutputRow, count: usize) -> Result<(), Refusal> {
         const ROW_BYTES: usize = 256;
         const _: () = assert!(ROW_BYTES >= core::mem::size_of::<OutputRow>());
-        self.row_bytes = self
-            .row_bytes
-            .saturating_add(ROW_BYTES)
-            .saturating_add(row.record.value.allocation_bytes());
+        self.row_bytes = self.row_bytes.saturating_add(
+            ROW_BYTES
+                .saturating_add(row.record.value.allocation_bytes())
+                .saturating_mul(count),
+        );
         if self.row_bytes > MAX_VALUE_BYTES {
             return Err(Refusal::Limit);
         }
-        rows.push(row);
         Ok(())
     }
 
@@ -337,21 +347,37 @@ impl Read<'_, '_> {
             results.push(vec![]);
             results.push(self.postings(source, site, query, &params)?);
         }
-        for (i, (node, needed)) in query
+        let mut filtered: Option<Rows> = None;
+        for (i, (node, required)) in query
             .nodes
             .iter()
-            .zip(needed)
+            .zip(needed.iter().copied())
             .enumerate()
             .skip(results.len())
         {
-            let rows = if let Some((source, key)) = fused[i].take() {
+            let rows = if let Some(rows) = filtered.take() {
+                rows
+            } else if let Some((source, key)) = fused[i].take() {
                 let Operator::Window { spec, .. } = &node.operator else {
                     unreachable!()
                 };
                 self.charge(2)?;
                 self.window(&results[source], spec, &params, Some(key))?
-            } else if needed {
+            } else if required {
                 self.charge(1)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                if uses[i] == 1
+                    && needed.get(i + 1) == Some(&true)
+                    && let Operator::Scan { relation } = node.operator
+                    && let Some(rows) =
+                        self.indexed_filter(query, i, relation, windowed[i], &params)
+                {
+                    // The lookup charges both nodes and the full scan output.
+                    // The filter output still passes the graph's size checks.
+                    results.push(Vec::new());
+                    filtered = Some(rows);
+                    continue;
+                }
                 self.node(id, query, node, &results, &params)?
             } else {
                 Vec::new()
@@ -453,19 +479,10 @@ impl Read<'_, '_> {
                 let (args, guarded) = self.query_arguments(sources, graph, arguments, params)?;
                 let mut output = Vec::new();
                 for row in rows(from) {
-                    self.charge(args.len() + 1)?;
-                    let mut bound = args.clone();
-                    bound.push(row.record.clone());
-                    let result = self.call(*function, bound, &guarded)?;
-                    let record = if *filter {
-                        self.observe(&result.label)?;
-                        match *result.value {
-                            Value::Bool(false) => continue,
-                            Value::Bool(true) => row.record.clone(),
-                            _ => return Err(Refusal::InvalidInput),
-                        }
-                    } else {
-                        result
+                    let Some(record) =
+                        self.project_row(*function, &args, &guarded, *filter, row)?
+                    else {
+                        continue;
                     };
                     self.push_row(
                         &mut output,
@@ -757,6 +774,31 @@ impl Read<'_, '_> {
                 self.bound_output(provider.project(&node.operator, rows(from))?)
             }
         }
+    }
+
+    fn project_row(
+        &mut self,
+        function: FunctionId,
+        args: &[Datum],
+        guarded: &[usize],
+        filter: bool,
+        row: &OutputRow,
+    ) -> Result<Option<Datum>, Refusal> {
+        self.charge(args.len() + 1)?;
+        let mut bound = args.to_vec();
+        bound.push(row.record.clone());
+        let result = self.call(function, bound, guarded)?;
+        let record = if filter {
+            self.observe(&result.label)?;
+            match *result.value {
+                Value::Bool(false) => return Ok(None),
+                Value::Bool(true) => row.record.clone(),
+                _ => return Err(Refusal::InvalidInput),
+            }
+        } else {
+            result
+        };
+        Ok(Some(record))
     }
 
     /// Preserves the two positional identity schemes for untraced apply output.
@@ -1772,10 +1814,14 @@ impl JoinIndex {
 }
 
 /// Sorts scan positions using the reference merge order and comparison budget.
-/// Permuting the records at the end avoids copying labels at every merge level.
-fn sort_rows(rows: &mut [OutputRow], fuel: &mut Fuel) -> Result<(), Refusal> {
-    fn merge(
-        rows: &[OutputRow],
+fn sorted_positions<T>(
+    rows: &[T],
+    fuel: &mut Fuel,
+    key: fn(&T) -> &QueryOrder,
+) -> Result<Vec<usize>, Refusal> {
+    fn merge<T>(
+        rows: &[T],
+        key: fn(&T) -> &QueryOrder,
         indices: &mut [usize],
         scratch: &mut [usize],
         fuel: &mut Fuel,
@@ -1784,13 +1830,13 @@ fn sort_rows(rows: &mut [OutputRow], fuel: &mut Fuel) -> Result<(), Refusal> {
             return Ok(());
         }
         let (left, right) = indices.split_at_mut(indices.len() / 2);
-        merge(rows, left, scratch, fuel)?;
-        merge(rows, right, scratch, fuel)?;
+        merge(rows, key, left, scratch, fuel)?;
+        merge(rows, key, right, scratch, fuel)?;
         let (mut l, mut r) = (0, 0);
         for slot in &mut scratch[..left.len() + right.len()] {
             if r == right.len()
                 || (l < left.len()
-                    && order::compare(&rows[left[l]].order, &rows[right[r]].order, fuel)?
+                    && order::compare(key(&rows[left[l]]), key(&rows[right[r]]), fuel)?
                         != Ordering::Greater)
             {
                 *slot = left[l];
@@ -1804,8 +1850,14 @@ fn sort_rows(rows: &mut [OutputRow], fuel: &mut Fuel) -> Result<(), Refusal> {
         Ok(())
     }
     let mut indices = (0..rows.len()).collect::<Vec<_>>();
+    merge(rows, key, &mut indices, &mut vec![0; rows.len()], fuel)?;
+    Ok(indices)
+}
+
+/// Permutes records once so labels stay shared throughout the merge.
+fn sort_rows(rows: &mut [OutputRow], fuel: &mut Fuel) -> Result<(), Refusal> {
+    let indices = sorted_positions(rows, fuel, |row| &row.order)?;
     let mut destinations = vec![0; rows.len()];
-    merge(rows, &mut indices, &mut destinations, fuel)?;
     for (to, from) in indices.into_iter().enumerate() {
         destinations[from] = to;
     }

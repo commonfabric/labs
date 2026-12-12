@@ -686,3 +686,49 @@ impl MemoryAccounting {
         Ok(Arc::new(image))
     }
 }
+
+/// Equality postings in scan order. Positions belong to one ordering of a
+/// snapshot. Replacing a row removes its old keys before publishing new ones.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct SecondaryIndex<K> {
+    postings: std::collections::BTreeMap<K, Vec<usize>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<K: Ord> Default for SecondaryIndex<K> {
+    fn default() -> Self {
+        Self {
+            postings: Default::default(),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<K: Ord> SecondaryIndex<K> {
+    /// Returns positions in encounter order, including ties on the indexed key.
+    pub fn positions(&self, key: &K) -> &[usize] {
+        self.postings.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds one source position, coalescing duplicate keys from the same row.
+    pub fn insert(&mut self, key: K, position: usize) {
+        let bucket = self.postings.entry(key).or_default();
+        if bucket.last().is_none_or(|last| *last < position) {
+            bucket.push(position);
+        } else if let Err(at) = bucket.binary_search(&position) {
+            bucket.insert(at, position);
+        }
+    }
+
+    /// Retires a position and releases empty buckets.
+    pub fn remove(&mut self, key: &K, position: usize) {
+        if let Some(bucket) = self.postings.get_mut(key)
+            && let Ok(at) = bucket.binary_search(&position)
+        {
+            bucket.remove(at);
+            if bucket.is_empty() {
+                self.postings.remove(key);
+            }
+        }
+    }
+}
