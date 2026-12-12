@@ -468,12 +468,12 @@ baselines come from runs of the head of the default branch — `ci.event`
 code the tree itself carries. `isMainRun` in
 `@commonfabric/test-support/records` is that rule, given the default branch
 of the repository the records are of, which a repository's `Repository`
-value names as `defaultBranch` (`main` in this one). Both fields are stamped from the trusted event payload. A fork
-run and a same-repository run of a pull request are therefore read
-alike, and what `ci.fork` keeps a run out of is a baseline rather than
-the data. It is set for a payload that did not name both repositories as
-well, so a run the relay could not place is never taken for one of this
-repository's own pushes.
+value names as `defaultBranch` (`main` in this one). Both fields are
+stamped from the trusted event payload. A fork run and a same-repository run of
+a pull request are therefore read alike, and what `ci.fork` keeps a run out of
+is a baseline rather than the data. It is set for a payload that did not name
+both repositories as well, so a run the relay could not place is never taken for
+one of this repository's own pushes.
 
 Two attribution facts worth knowing when reading `local/` prefixes: the
 minting workflow takes a username input, so anyone with repository write

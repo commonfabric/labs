@@ -195,7 +195,13 @@ change:
 deno task ci lane --lane-count --base <ref> [--label <name>]...
 ```
 
-and for the run on the default branch:
+for a push to the default branch, naming the commit before it:
+
+```
+deno task ci lane --lane-count --push --base <before>
+```
+
+and for a run of everything, such as the nightly run:
 
 ```
 deno task ci lane --lane-count --full
@@ -325,8 +331,9 @@ workflow. A run's lanes come from two jobs.
 - **`tests`** runs every lane, once `plan` has succeeded and counted at least
   one. It takes its matrix from `lanes`. Each of its jobs is named
   `Tests (N/M)`, where `M` is `of`. Each runs
-  `deno task ci lane --lane N --of M` with `plan`'s `args`. A lane packs the same plan from the manifest and the tree as every
-  other lane of its run, and runs its own share of it.
+  `deno task ci lane --lane N --of M` with `plan`'s `args`. A lane packs the
+  same plan from the manifest and the tree as every other lane of its run, and
+  runs its own share of it.
 - Each job of `tests` mounts its checkout a second time, at
   `$HOME/checkout 🦆`, and runs the lane from there. A test that turns a file
   URL into a path without decoding it, which works in the workspace's plain
@@ -478,10 +485,11 @@ opened said its coverage cannot be compared with other runs', and the markers
 beside the reports of measured sets the lane saw fail. Each report joins the
 profiles the lane converted to the LCOV reports a suite's runner wrote itself
 into the same directory, such as the authored-pattern reports; a lane that
-converts nothing leaves those runner reports under `lcov/runner/` instead. The
-raw profiles and runner reports stay behind in `coverage-raw/`, outside the
-uploaded directory, because the upload walks every directory under its path.
-`test-records-tests-<lane>-a<attempt>` holds its test records.
+converts nothing copies those runner reports to `lcov/runner/` instead. The
+raw profiles, and the reports as the runners wrote them, stay behind in
+`coverage-raw/`, outside the uploaded directory, because the upload walks every
+directory under its path. `test-records-tests-<lane>-a<attempt>` holds its test
+records.
 
 The lane step is bounded at 60 minutes and its job at 70, by the lane job's own
 pair of timeout anchors, above the full run's thirty-minute lane bound. Those
@@ -645,9 +653,10 @@ the set's member and named for its suite and member, such as `["gate", "memory",
 "coverage-gate workspace-unit/runtime/memory"]`. Naming the member as well as
 the suite keeps apart the gates of two members that record under one scope.
 The gates make up the `coverage-gate` suite of the topology, one unit per set,
-and building that suite throws where two sets would come to one identity. No lane runs a gate. Running one means running
-every unit of its set with coverage turned on, which the lanes do, and judging
-what they measured, which `Status`, the job that joins the lanes, does.
+and building that suite throws where two sets would come to one identity. No
+lane runs a gate. Running one means running every unit of its set with coverage
+turned on, which the lanes do, and judging what they measured, which `Status`,
+the job that joins the lanes, does.
 
 A change that touches a member's tree reaches its set, and that makes the set's
 gate one the plan may choose. It is chosen by its score, in the same passes as
@@ -2488,8 +2497,8 @@ repository's `recordedByHand()` names, which is a step recording outside the
 lanes; this repository's is `workflowRecords` in `tasks/ci-repository.ts`,
 which reads each step under `.github` that wraps a command in
 `deno task run-recorded`; a lane records a command's exit from the identity its
-invocation names in `exitStatus`, so no step needs the wrapper. A unit the run's records never
-reached is reported rather than failed. It also fails a suite a lane runs that names no platform among
-its needs, or more than one. Every run for a pull request or a
-push runs the check in `Status` against that run's records. A run another
-workflow calls has no `Status` job and runs no check.
+invocation names in `exitStatus`, so no step needs the wrapper. A unit the run's
+records never reached is reported rather than failed. It also fails a suite a
+lane runs that names no platform among its needs, or more than one. Every run
+for a pull request or a push runs the check in `Status` against that run's
+records. A run another workflow calls has no `Status` job and runs no check.

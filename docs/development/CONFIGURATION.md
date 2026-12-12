@@ -453,10 +453,10 @@ Additionally, [`tasks/integration.ts`](../../tasks/integration.ts) sets
 `CF_TEST_RECORDS_DIR` for each package to the run's spool, or to a scratch
 directory of its own where the run has none, and `CF_TEST_ROOT` to the
 checkout's root. The package's tests write their results there, naming their
-files relative to that root, and the run's closing summary is read from the results each
-package wrote. Per-package `deno.jsonc` `integration` scripts expand
-`$INTEGRATION_TEST_FLAGS`, which reaches them unchanged from the environment, to
-forward extra `deno test` flags (e.g. `--filter`).
+files relative to that root, and the run's closing summary is read from the
+results each package wrote. Per-package `deno.jsonc` `integration` scripts
+expand `$INTEGRATION_TEST_FLAGS`, which reaches them unchanged from the
+environment, to forward extra `deno test` flags (e.g. `--filter`).
 
 ---
 

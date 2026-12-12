@@ -495,10 +495,11 @@ never share a full name.
   registered by each of them.
 - A failure of the file rather than of any one test in it is a failure of the
   file's own group, a `result` line with `"container": true` whose `name` is the
-  file's path alone, `[file]`. A file that fails to load writes that group, failed
-  and carrying what it threw, and no `registered` line; so does the test module,
-  where it was running when the file stopped. A producer whose own code never ran
-  writes nothing, and the lane fails the file as a unit that ran no test.
+  file's path alone, `[file]`. A file that fails to load writes that group,
+  failed and carrying what it threw, and no `registered` line; so does the test
+  module, where it was running when the file stopped. A producer whose own code
+  never ran writes nothing, and the lane fails the file as a unit that ran no
+  test.
 - As each test or group finishes, one `result` line carries its `name`, its
   `outcome` (`pass`, `fail` or `skip`), and `durationMs`, a non-negative number
   from the runner's own clock. A failure may carry `failure`, what it threw.
@@ -508,12 +509,12 @@ never share a full name.
   with no groups writes none but the file's own.
 
 **Skips.** Where `CF_TEST_SKIP_LIST` names a file, the producer reads it before
-running anything: a JSON object from a test file, relative to the root, to a list
-of names, each the elements of a `name` list joined with ` > `. A listed name
-skips the test it names and every test it encloses. Each test so skipped still
-gets a `result` line, with outcome `skip` and `"listed": true`, which says the
-run's share left it out rather than that the test skipped itself. A listed name
-the file does not hold is passed over, since the test may have been renamed
+running anything: a JSON object from a test file, relative to the root, to a
+list of names, each the elements of a `name` list joined with ` > `. A listed
+name skips the test it names and every test it encloses. Each test so skipped
+still gets a `result` line, with outcome `skip` and `"listed": true`, which says
+the run's share left it out rather than that the test skipped itself. A listed
+name the file does not hold is passed over, since the test may have been renamed
 since the list was made. A list that cannot be read, or is not such an object,
 stops the run, since running everything is not what was asked.
 
