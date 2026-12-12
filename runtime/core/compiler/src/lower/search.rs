@@ -82,6 +82,164 @@ impl<'a> Lower<'a, '_> {
             .unwrap())
     }
 
+    fn direct_columns(&self, file: &str, key: &'a Expression<'a>) -> bool {
+        let Expression::ArrowFunctionExpression(arrow) = key.get_inner_expression() else {
+            return false;
+        };
+        let body = Body::arrow(arrow);
+        let [param] = body.params.items.as_slice() else {
+            return false;
+        };
+        let Some(row) = param
+            .pattern
+            .get_binding_identifier()
+            .and_then(|p| p.symbol_id.get())
+        else {
+            return false;
+        };
+        let Some(Expression::ArrayExpression(fields)) =
+            body.returned().map(Expression::get_inner_expression)
+        else {
+            return false;
+        };
+        body.body.statements.len() == 1
+            && !fields.elements.is_empty()
+            && fields.elements.iter().all(|field| {
+                let Some(Expression::StaticMemberExpression(member)) =
+                    field.as_expression().map(Expression::get_inner_expression)
+                else {
+                    return false;
+                };
+                matches!(member.object.get_inner_expression(),Expression::Identifier(id)
+                if self.graph.sources[file].refs.get(&id.span.start)==Some(&row))
+            })
+    }
+
+    fn set_index(&mut self, f: &mut Frame, local: LocalId, value: ValueId) -> Result<()> {
+        let mut arm = self.branch_frame(f, 0)?;
+        let unit = self.literal(&mut arm, TypeDef::Unit, Literal::Unit);
+        arm.effect(Operation::LocalSet { local, value });
+        f.push(
+            unit.ty,
+            Operation::Block {
+                arm: Box::new(arm.arm(unit.ty, Some(unit.id))),
+            },
+            Trace::new(),
+        );
+        Ok(())
+    }
+
+    // The posting index verifies this map's control flow before substituting
+    // stored keys and spans. Its VM fallback must produce the same records.
+    fn rank_map(
+        &mut self,
+        f: &mut Frame,
+        source: Value,
+        element: TypeId,
+        indexed: bool,
+        mut map: impl FnMut(&mut Self, &mut Frame, Value) -> Result<Value>,
+    ) -> Result<Value> {
+        if !indexed {
+            return self.map_values(f, source, element, map);
+        }
+        let TypeDef::Array { element: input } = self.plan.types[source.ty.0 as usize] else {
+            return Err(f.fail("expected rank inputs"));
+        };
+        let int = self.ty(TypeDef::Int);
+        let unit = self.ty(TypeDef::Unit);
+        let locals = &mut self.plan.functions[f.id.0 as usize].locals;
+        let local = LocalId(locals.len() as u32);
+        locals.push(int);
+        let array = self.ty(TypeDef::Array { element });
+        let mut out = f.push(
+            array,
+            Operation::ArrayNew { elements: vec![] },
+            source.trace.clone(),
+        );
+        let len = f.push(int, Operation::ArrayLen { array: source.id }, Trace::new());
+        let zero = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
+        self.set_index(f, local, zero.id)?;
+        let mut body = self.branch_frame(f, 0)?;
+        body.block.result = Some(unit);
+        let index = body.push(int, Operation::LocalGet { local }, Trace::new());
+        let more = body.push(
+            self.ty(TypeDef::Bool),
+            Operation::IntCompare {
+                op: Comparison::Less,
+                left: index.id,
+                right: len.id,
+            },
+            Trace::new(),
+        );
+        let mut yes = self.branch_frame(&body, 0)?;
+        let item = yes.push(
+            input,
+            Operation::ArrayGet {
+                array: source.id,
+                index: index.id,
+                out_of_range: OutOfRange::Fault,
+            },
+            source.trace,
+        );
+        let one = self.literal(&mut yes, TypeDef::Int, Literal::Int { value: 1 });
+        let next = yes.push(
+            int,
+            Operation::IntArithmetic {
+                op: Arithmetic::Add,
+                left: index.id,
+                right: one.id,
+            },
+            Trace::new(),
+        );
+        self.set_index(&mut yes, local, next.id)?;
+        let value = map(self, &mut yes, item)?;
+        out.trace.extend(value.trace);
+        yes.push(
+            int,
+            Operation::ArrayPush {
+                array: out.id,
+                value: value.id,
+            },
+            Trace::new(),
+        );
+        let done = self.literal(&mut yes, TypeDef::Unit, Literal::Unit);
+        let mut no = self.branch_frame(&body, 1)?;
+        let leave = self.literal(&mut no, TypeDef::Unit, Literal::Unit);
+        no.block.exit = Exit::Branch {
+            target: Branch {
+                kind: BranchKind::Leave,
+                depth: 1,
+                arguments: vec![leave.id],
+            },
+        };
+        body.push(
+            unit,
+            Operation::If {
+                condition: more.id,
+                yes: Box::new(yes.arm(unit, Some(done.id))),
+                no: Box::new(no.arm(unit, None)),
+            },
+            Trace::new(),
+        );
+        let initial = (0..f.types.len() as u32).map(ValueId).collect::<Vec<_>>();
+        body.block.exit = Exit::Branch {
+            target: Branch {
+                kind: BranchKind::Continue,
+                depth: 0,
+                arguments: initial.clone(),
+            },
+        };
+        f.push(
+            unit,
+            Operation::Loop {
+                initial,
+                body: Box::new(body.block),
+            },
+            Trace::new(),
+        );
+        Ok(out)
+    }
+
     pub(super) fn search(
         &mut self,
         f: &mut Frame,
@@ -183,9 +341,43 @@ impl<'a> Lower<'a, '_> {
                 SearchSpec::Vector { metric },
             )
         };
-        let keys = self.map_values(f, rows.clone(), key_ty, |this, inner, v| {
-            this.callback_value(inner, key, v)
-        })?;
+        let TypeDef::Array { element: row } = self.plan.types[rows.ty.0 as usize] else {
+            return Err(f.fail("invalid search source"));
+        };
+        // Computed keys retain the ordinary array map. The postings reader
+        // accepts only direct field reads on the row being ranked.
+        let direct = indexed
+            && self.direct_columns(&f.file, key)
+            && matches!(
+                self.plan.types[row.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::RowRef { .. }
+                }
+            );
+        let keys = if direct {
+            let mut extractor = self.frame(&f.file, true);
+            let param = extractor.param(row);
+            let fields = self.callback_value(&mut extractor, key, param)?;
+            extractor.block.exit = Exit::Return {
+                value: Some(fields.id),
+            };
+            let function = self.finish(extractor, fields.ty, false)?;
+            self.rank_map(f, rows.clone(), key_ty, true, |this, inner, v| {
+                let (_, resolved) = this.resolve_row(inner, v)?;
+                Ok(inner.push(
+                    key_ty,
+                    Operation::Call {
+                        function,
+                        arguments: vec![resolved.id],
+                    },
+                    fields.trace.clone(),
+                ))
+            })?
+        } else {
+            self.map_values(f, rows.clone(), key_ty, |this, inner, v| {
+                this.callback_value(inner, key, v)
+            })?
+        };
         let int = self.ty(TypeDef::Int);
         let number = self.ty(TypeDef::Number);
         let span = self.layout(&[number; 3]);
@@ -210,15 +402,12 @@ impl<'a> Lower<'a, '_> {
         let TypeDef::Array { element: hit } = self.plan.types[result.0 as usize] else {
             return Err(f.fail("invalid search result"));
         };
-        let TypeDef::Array { element: row } = self.plan.types[rows.ty.0 as usize] else {
-            return Err(f.fail("invalid search source"));
-        };
         let entry = if indexed {
             self.layout(&[int, hit, number])
         } else {
             hit
         };
-        self.map_values(f, ranks, entry, |this, inner, item| {
+        self.rank_map(f, ranks, entry, direct, |this, inner, item| {
             let pos = inner.column(&item, 0, int);
             let score = inner.column(&item, 1, number);
             let source = inner.push(
@@ -236,9 +425,17 @@ impl<'a> Lower<'a, '_> {
                     vec!["end".into(), "field".into(), "start".into()],
                     (0..3).map(|i| (i, field_type(number))).collect(),
                 );
-                let coords = this.map_values(inner, raw, actual, |this, body, v| {
-                    let fields = [2, 0, 1].map(|i| body.column(&v, i, number));
-                    Ok(this.value_record(body, actual, &fields))
+                let coords = this.rank_map(inner, raw, actual, direct, |_, body, v| {
+                    // The ranker emits field, start, end. Record slots are alphabetical.
+                    let fields = [1, 2, 0]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, field)| RecordEntry {
+                            field,
+                            value: body.column(&v, i as u32, number).id,
+                        })
+                        .collect();
+                    Ok(body.push(actual, Operation::RecordNew { fields }, v.trace))
                 })?;
                 this.value_record(inner, hit, &[source, score.clone(), coords])
             } else {

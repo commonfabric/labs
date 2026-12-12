@@ -1110,6 +1110,13 @@ impl<'a> Lower<'a, '_> {
                 .ok_or_else(|| f.fail("use positional arguments"))?;
             match self.binding(f, arg) {
                 Some(Binding::State) => values.push(Binding::State),
+                Some(Binding::Field(n))
+                    if !f.pure
+                        && self.state.get(&n).is_some_and(|s| s.field.is_none())
+                        && self.probes_parameter(&key.0, body, values.len(), &c.arguments) =>
+                {
+                    values.push(Binding::Field(n))
+                }
                 Some(Binding::Field(n)) if matches!(self.graph.operation(&f.file,c)?,Ty::Function(ps,_,_) if matches!(ps.get(values.len()),Some(Ty::Writable(_)))) => {
                     values.push(Binding::Field(n))
                 }

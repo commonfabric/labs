@@ -1137,3 +1137,69 @@ fn certification_requires_an_exact_policy_and_preserves_its_identity() {
         refused(&req, "PLAN-50");
     }
 }
+
+#[test]
+fn identity_probes_preserve_additional_predicates() {
+    use commonfabric_core_ir::plan::TypeDef;
+    let src = r#"
+        import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+        interface Item {name:string}
+        interface State {items:Item[]; present:boolean}
+        const check=handler<{target:Item},State>(({target},s)=>{
+            const hit=s.items.find(item=>target===item);
+            s.present=hit!==undefined;
+        });
+        export const List=pattern((s:PatternState<State>)=>({check:check(s),present:s.present}));
+    "#;
+    for (predicate, point) in [
+        ("target===item", true),
+        ("target===item && item.name==='open'", false),
+    ] {
+        let (_, plan) = accepted(&request(&src.replace("target===item", predicate)));
+        let mut instructions = plan.functions.iter().flat_map(|f| &f.body.instructions);
+        assert_eq!(
+            instructions
+                .clone()
+                .any(|i| matches!(i.operation, Operation::RowScan { .. })),
+            !point
+        );
+        assert_eq!(
+            instructions.any(|i| matches!(i.operation, Operation::RowResolve { .. })
+                && matches!(
+                    plan.types[i.result.unwrap().0 as usize],
+                    TypeDef::Optional { .. }
+                )),
+            point
+        );
+    }
+}
+
+#[test]
+fn a_guarded_selection_cannot_narrow_a_second_use_of_the_collection() {
+    use commonfabric_core_ir::plan::Operator;
+    let src = r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        interface Item {code:number}
+        interface State {items:Item[]; current?:number}
+        export const Catalog=pattern((s:PatternState<State>)=>{
+            const {items,current}=s;
+            const chosen=current===undefined ? undefined : items.find(item=>item.code===current);
+            return {chosen, summary:{chosen,count:items.length}};
+        });
+    "#;
+    let (_, plan) = accepted(&request(src));
+    for (id, output) in &plan.interface.outputs {
+        let q = &plan.queries[&plan.views[id].query];
+        let narrowed = q.nodes.iter().any(|n| {
+            matches!(
+                n.operator,
+                Operator::Project {
+                    filter: true,
+                    first: true,
+                    ..
+                }
+            )
+        });
+        assert_eq!(narrowed, output.name.current == "chosen".into());
+    }
+}

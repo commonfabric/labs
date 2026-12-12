@@ -244,3 +244,67 @@ fn differing_fixture_declarations_require_explicit_migration() {
         compile(&req, &result);
     }
 }
+
+#[test]
+fn topics_bounds_lists_before_delivery_and_probes_references_by_identity() {
+    use commonfabric_core_ir::plan::*;
+    let compiled = verified(&request("topics", "ui.tsx"));
+    let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let (mut roots, mut lists, mut searches, mut details) = (0, 0, 0, 0);
+    for q in plan.queries.values() {
+        use Operator::*;
+        let stages = q.nodes.iter().map(|n| &n.operator).collect::<Vec<_>>();
+        match stages.as_slice() {
+            [ApplyWithArguments { sources, .. }] if sources.is_empty() => roots += 1,
+            [
+                Scan { .. },
+                Map { .. },
+                Sort { compare, .. },
+                Window { spec, .. },
+                Project { filter: true, .. },
+                Project { filter: false, .. },
+            ] => {
+                assert!(
+                    commonfabric_core_verify::numeric_window_sort(&plan, *compare, spec).is_some()
+                );
+                lists += 1;
+            }
+            [
+                Scan { .. },
+                RecomputedSearch { function, .. },
+                Window { .. },
+                Project { filter: true, .. },
+                Project { filter: false, .. },
+            ] => {
+                assert_eq!(plan.functions[function.0 as usize].calls.len(), 1);
+                searches += 1;
+            }
+            [
+                Scan { .. },
+                Project {
+                    filter: true,
+                    sources,
+                    arguments,
+                    ..
+                },
+                Window { .. },
+                Project { filter: false, .. },
+            ] if sources.is_empty() && arguments.len() == 1 => details += 1,
+            _ => panic!("Unbounded projection {stages:?}"),
+        }
+    }
+    assert_eq!((roots, lists, searches, details), (1, 1, 1, 4));
+    let lookups = plan
+        .functions
+        .iter()
+        .flat_map(|f| &f.body.instructions)
+        .filter(|i| {
+            matches!(i.operation, Operation::RowResolve { .. })
+                && matches!(
+                    plan.types[i.result.unwrap().0 as usize],
+                    TypeDef::Optional { .. }
+                )
+        })
+        .count();
+    assert_eq!(lookups, 4);
+}
