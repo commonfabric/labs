@@ -19,6 +19,10 @@ import type { Key } from "../lib/view/keys.ts";
 import { bgCode, SAMPLE } from "./view-helpers.ts";
 import { lineBg } from "../lib/view/theme.ts";
 import { describe, it, test } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 function press(session: Session, ...names: string[]): void {
   for (const name of names) {

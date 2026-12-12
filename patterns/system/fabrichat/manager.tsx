@@ -25,7 +25,12 @@
  * someone from the room's own rendering, and the manager never changes it.
  *
  * The room keeps its space's participants itself, and the manager adds its
- * user to them when it creates, accepts, or joins a room.
+ * user to them when it creates a room. Accepting or joining a room lists it
+ * and writes nothing in its space: whoever offers someone a room lists them on
+ * its roster, and a host lists a user missing from it when they open the
+ * room. A room's roster, as the manager reads it, is what the room's
+ * `participants` links to: the roster the room stores, or, for a room that
+ * isn't its space's root, the one that root stores.
  *
  * A new room is offered to each other member whose profile the request names,
  * through each share inbox their profiles point at, once per inbox, in the
@@ -114,6 +119,7 @@ import {
   type ChatRoomActivity,
   type ChatRoomKind,
   type ChatRoomLink,
+  type ChatStartOutcome,
   epochNsecFromMsec,
   isPrincipalDID,
   type ManagerProfileCell,
@@ -220,6 +226,50 @@ export type RequestsCell = Writable<
 export type NoticesCell = Writable<ChatManagerNotice[] | Default<[]>>;
 
 /**
+ * How long the manager keeps a decided request's outcome once it has dated
+ * it, in nanoseconds: fifteen days.
+ */
+export const OUTCOME_RETENTION_NSEC = 15n * 24n * 60n * 60n * 1_000_000_000n;
+
+/**
+ * The most decided outcomes the manager keeps, other than those marking a
+ * catalog entry's adoption (`marksAdoption()`): past it, the earliest dated
+ * are discarded.
+ */
+export const OUTCOME_COUNT_CAP = 200;
+
+/**
+ * Whether `id` is the request id the host's adoption of an entry `entries`
+ * holds, at the entry's current revision, sends its `joinRoom` under:
+ * `JSON.stringify(["adoptCatalogRoom", space, revision])`, as
+ * `adoptionRequestId()` in `runtime/piece/src/ops/adopt-catalog-rooms.ts`
+ * makes one. Its outcome marks the entry tried, so it is not counted against
+ * `OUTCOME_COUNT_CAP`: an account with many entries that declare no room
+ * would otherwise discard its own markers, and every other outcome, at each
+ * bring-up. Only an entry the catalog holds at that revision is marked, so
+ * the outcomes left uncounted are at most one per entry.
+ */
+export const marksAdoption = (
+  id: string,
+  entries: Readonly<Record<string, { revision?: string }>>,
+): boolean => {
+  if (!id.startsWith('["adoptCatalogRoom",')) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(id);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(parsed) || parsed.length !== 3) return false;
+  const [, space, revision] = parsed;
+  return typeof space === "string" && typeof revision === "string" &&
+    Object.hasOwn(entries, space) && entries[space].revision === revision;
+};
+
+/** The most starts a session's `startOutcomes` holds, its latest. */
+export const START_OUTCOMES_KEPT = 16;
+
+/**
  * Every act the manager performs, each bound to one of its streams: a start by
  * `commitStart`, and every other act by `commitManager`.
  */
@@ -300,9 +350,18 @@ export interface ManagerStreamEvent {
   container?: Cell<ChatContainer>;
 
   /**
+   * Whether a `joinRoom` only brings a room this user's chats list up to
+   * date, and leaves any other room, unlisted or forgotten, as it is, as the
+   * join a write in the room sends does. Such a join that names a request
+   * records it done for a room the chats list, and refused for any other.
+   */
+  ifListed?: boolean;
+
+  /**
    * Whether a `joinRoom` comes from a message or a reaction the user sent in
    * the room, which leaves the title the catalog lists an already listed room
-   * under as it is.
+   * under as it is. Such a join is marked `ifListed` as well, whether the
+   * event says so or not.
    */
   messageAct?: boolean;
 
@@ -385,8 +444,8 @@ export interface ManagerActState {
 
   /**
    * The profile of the session acting, which holds no value until it
-   * resolves: a start needs one, and the user joins a room they create or
-   * accept as it. An act reads no more of it than a room does: the profile's
+   * resolves: a start needs one, and the user joins a room they create as
+   * it. An act reads no more of it than a room does: the profile's
    * inbox pointer can carry its inbox's label, which a start's writes into a
    * new room's space would then be held to.
    */
@@ -410,7 +469,10 @@ export interface ManagerActState {
   /** Offers a newly created room to the members a request named profiles of. */
   offerRooms: Stream<OfferRoomEvent>;
 
-  /** Adds this user's profile to a room's participants. */
+  /**
+   * Adds a profile to a room's participants: this user's to a room they
+   * create, and a member's to a room offered to them by that profile.
+   */
   joinRooms: Stream<JoinRoomsEvent>;
 
   /** Lists a newly created room in the user's catalog. */
@@ -431,6 +493,12 @@ export interface ManagerActState {
    * empty when it wasn't refused.
    */
   startRefusal: Writable<string>;
+
+  /** Lists a start's outcome in the session's `startOutcomes`. */
+  listStartOutcome: Stream<ListStartOutcomeEvent>;
+
+  /** Discards the outcomes the manager no longer keeps. */
+  pruneOutcomes: Stream<PruneOutcomesEvent>;
 
   /** Whether this binding creates a group from `draft`. */
   fromDraft?: boolean;
@@ -479,11 +547,175 @@ const otherMembers = (
     [],
   );
 
+/** Removes the outcome `requests` holds under `id`. */
+const discardOutcome = (requests: RequestsCell, id: string): void => {
+  const slot: Writable<ChatRequestOutcome | undefined> = requests.key(id);
+  slot.set(undefined);
+};
+
+/** What `pruneOutcomes` asks: which outcome was just recorded. */
+export interface PruneOutcomesEvent {
+  /** The `requestId` of the outcome just recorded, which is kept. */
+  kept?: string;
+}
+
+/** What `pruneOutcomes` is bound to. */
+interface PruneOutcomesState {
+  /** Each request's outcome. */
+  requests: RequestsCell;
+
+  /** The user's shared-space catalog, whose entries adoption marks tried. */
+  catalog: CatalogCell;
+}
+
 /**
- * Records a request's outcome. A `done` or `refused` outcome is kept for as
- * long as the manager exists. A start's outcome also replaces what the
- * session's rendering says about its latest start: `shown` or the reason for
- * a refusal, and nothing for a start that is done.
+ * Discards the decided outcomes the manager no longer keeps, as each record
+ * of an outcome asks: each dated more than `OUTCOME_RETENTION_NSEC` ago, and,
+ * past the latest `OUTCOME_COUNT_CAP` with the one just recorded among them,
+ * the earliest dated; an outcome marking a catalog entry's adoption is
+ * neither counted nor discarded by count. An outcome it finds undated is dated now, and so kept
+ * for a full retention period from then. The outcome just recorded is kept,
+ * and a `pending` one is neither dated nor discarded. It runs as an event of
+ * its own because it reads every outcome: a label one of them carries then
+ * reaches no write but its own to `requests`, never a start's write into a
+ * new room's space.
+ */
+const pruneOutcomes = handler<PruneOutcomesEvent, PruneOutcomesState>(
+  (event, { requests, catalog }) => {
+    const entries = readSharedSpaceCatalog(catalog).entries;
+    const now = epochNsecFromMsec(Date.now());
+    const oldest = nsecOf(now) - OUTCOME_RETENTION_NSEC;
+    const kept: { id: string; at: bigint }[] = [];
+    const undated: string[] = [];
+    for (const [id, earlier] of Object.entries(requests.get() ?? {})) {
+      if (
+        id === event?.kept || earlier === undefined ||
+        earlier.status === "pending"
+      ) continue;
+      if (earlier.at !== undefined && nsecOf(earlier.at) < oldest) {
+        discardOutcome(requests, id);
+        continue;
+      }
+      if (earlier.at === undefined) undated.push(id);
+      if (!marksAdoption(id, entries)) {
+        kept.push({ id, at: nsecOf(earlier.at ?? now) });
+      }
+    }
+    const places = OUTCOME_COUNT_CAP -
+      (event?.kept === undefined || marksAdoption(event.kept, entries) ? 0 : 1);
+    // Latest first, and among outcomes dated alike, by id, so that which of
+    // them the cap discards doesn't depend on the order `requests` holds
+    // them.
+    kept.sort((a, b) =>
+      a.at === b.at ? (a.id < b.id ? -1 : 1) : a.at > b.at ? -1 : 1
+    );
+    const discarded = new Set(
+      kept.slice(places).map(({ id }) => id),
+    );
+    for (const id of discarded) discardOutcome(requests, id);
+    for (const id of undated) {
+      if (!discarded.has(id)) requests.key(id).key("at").set(now);
+    }
+  },
+);
+
+/**
+ * Records `outcome` in `requests` under `requestId`, dated now, and has
+ * `prune` discard the outcomes the manager no longer keeps. It reads nothing.
+ * Returns the outcome as recorded.
+ */
+const keepOutcome = (
+  requests: RequestsCell,
+  prune: Stream<PruneOutcomesEvent>,
+  requestId: string,
+  outcome: ChatRequestOutcome,
+): ChatRequestOutcome => {
+  const recorded = { ...outcome, at: epochNsecFromMsec(Date.now()) };
+  requests.key(requestId).set(recorded);
+  prune.send({ kept: requestId });
+  return recorded;
+};
+
+/**
+ * A copy of `outcome` holding none of its objects, so that writing it
+ * elsewhere stores the outcome itself rather than a link to where it was
+ * read.
+ */
+const copyOutcome = (outcome: ChatRequestOutcome): ChatRequestOutcome => {
+  if (outcome.status !== "done" || outcome.entry === undefined) {
+    return { ...outcome };
+  }
+  const { activity } = outcome.entry;
+  return {
+    ...outcome,
+    entry: {
+      ...outcome.entry,
+      ...(activity === undefined ? {} : { activity: { ...activity } }),
+    },
+  };
+};
+
+/** What `listStartOutcome` asks: a start's outcome. */
+export interface ListStartOutcomeEvent {
+  /** The `requestId` the start was sent under. */
+  requestId?: string;
+
+  /** The start's outcome. */
+  outcome?: ChatRequestOutcome;
+}
+
+/** What `listStartOutcome` is bound to. */
+interface ListStartOutcomeState {
+  /** The outcomes of the session's latest starts, latest first. */
+  startOutcomes: Writable<ChatStartOutcome[]>;
+}
+
+/**
+ * Puts a start's outcome first in the session's `startOutcomes`, which holds
+ * the latest `START_OUTCOMES_KEPT`. It runs as an event of its own, as the
+ * session that sent the start, because it reads the list: a label an earlier
+ * outcome carries then reaches no write but its own to the list, never a
+ * later start's write into a new room's space.
+ */
+const listStartOutcome = handler<
+  ListStartOutcomeEvent,
+  ListStartOutcomeState
+>((event, { startOutcomes }) => {
+  const requestId = event?.requestId;
+  const outcome = event?.outcome;
+  if (typeof requestId !== "string" || outcome === undefined) return;
+  const earlier = (startOutcomes.get() ?? []).filter((start) =>
+    start.requestId !== requestId
+  );
+  startOutcomes.set(
+    [{ requestId, outcome: copyOutcome(outcome) }, ...earlier].slice(
+      0,
+      START_OUTCOMES_KEPT,
+    ),
+  );
+});
+
+/**
+ * Shows a start's outcome to the session that sent it: lists it in the
+ * session's `startOutcomes`, through `listStartOutcome`, and replaces what
+ * the session's rendering says about its latest start: `shown` or the reason
+ * for a refusal, and nothing for a start that is done.
+ */
+const showStartOutcome = (
+  state: ManagerActState,
+  requestId: string,
+  outcome: ChatRequestOutcome,
+  shown?: string,
+): void => {
+  state.listStartOutcome.send({ requestId, outcome });
+  state.startRefusal.set(
+    outcome.status === "refused" ? shown ?? outcome.reason : "",
+  );
+};
+
+/**
+ * Records a request's outcome, as `keepOutcome()` does. A start's outcome is
+ * also shown to the session that sent it, as `showStartOutcome()` does.
  */
 const recordOutcome = (
   state: ManagerActState,
@@ -491,12 +723,13 @@ const recordOutcome = (
   outcome: ChatRequestOutcome,
   shown?: string,
 ): void => {
-  state.requests.key(requestId).set(outcome);
-  if (isStart(state.act)) {
-    state.startRefusal.set(
-      outcome.status === "refused" ? shown ?? outcome.reason : "",
-    );
-  }
+  const recorded = keepOutcome(
+    state.requests,
+    state.pruneOutcomes,
+    requestId,
+    outcome,
+  );
+  if (isStart(state.act)) showStartOutcome(state, requestId, recorded, shown);
 };
 
 /** The origin of the host serving this pattern, and so the rooms it creates. */
@@ -710,7 +943,7 @@ const dropJoinedNotices = (
   const notices = (state.outgoingNotices.get() ?? []) as ChatManagerNotice[];
   if (!notices.some((notice) => sameRoom(notice.room, room))) return;
   const joined = new Set(
-    (room.key("roster").get() ?? []).flatMap((profile) => {
+    (room.key("participants").get() ?? []).flatMap((profile) => {
       const principal = profileOwnerOf(profile);
       return isPrincipalDID(principal) ? [principal] : [];
     }),
@@ -891,7 +1124,7 @@ const offerRooms = handler<OfferRoomEvent, OfferRoomsState>(
     const from = currentPrincipal();
     if (!isWellFormedDID(space) || from === undefined) return;
     const roster = event.noticeWaiting === true
-      ? event.room.key("roster").get() ?? []
+      ? event.room.key("participants").get() ?? []
       : [];
     const profiles: Cell<ChatManagerProfile>[] = [];
     // The members a re-offer finds on the room's roster, whose notices of the
@@ -990,6 +1223,9 @@ interface OfferMemberState {
   /** Each request's outcome. */
   requests: RequestsCell;
 
+  /** Discards the outcomes the manager no longer keeps. */
+  pruneOutcomes: Stream<PruneOutcomesEvent>;
+
   /** Notices waiting for a client to deliver them. */
   outgoingNotices: NoticesCell;
 
@@ -1007,9 +1243,9 @@ const memberProfilesIn = (
   rooms: readonly Cell<ChatRoomLink>[],
   member: string,
 ): Cell<ChatManagerProfile>[] =>
-  rooms.flatMap((room) => room.key("roster").get() ?? []).filter((profile) =>
-    profileOwnerOf(profile) === member
-  );
+  rooms.flatMap((room) => room.key("participants").get() ?? []).filter((
+    profile,
+  ) => profileOwnerOf(profile) === member);
 
 /**
  * Offers the room an add admitted a member to, for `offerRoom`, which has
@@ -1035,7 +1271,7 @@ const offerMember = handler<OfferMemberEvent, OfferMemberState>(
       state.outgoingNotices.push(
         noticeFor(event.member, requestId, event.room),
       );
-      state.requests.key(requestId).set({
+      keepOutcome(state.requests, state.pruneOutcomes, requestId, {
         status: "done",
         delivery: "noticed",
       });
@@ -1047,7 +1283,7 @@ const offerMember = handler<OfferMemberEvent, OfferMemberState>(
       title: event.title ?? "",
       members: [{ recipient: event.member, profiles }],
     });
-    state.requests.key(requestId).set({
+    keepOutcome(state.requests, state.pruneOutcomes, requestId, {
       status: "done",
       delivery: "offered",
     });
@@ -1093,18 +1329,18 @@ function joinStreamOf(room: Cell<ChatRoomLink>): unknown {
 /**
  * Adds the event's profile to the room's participants, through the room's own
  * `addParticipant`, the one writer its roster admits, so that whoever creates
- * or accepts a room, and each member it is offered to by a profile, is listed
- * in it without a step of their own. It runs as an event of its own, queued by the one that
- * creates, accepts, or offers the room, so that the room's streams exist when
+ * a room, and each member it is offered to by a profile, is listed in it
+ * without a step of their own. It runs as an event of its own, queued by the
+ * act that creates or offers the room, so that the room's streams exist when
  * it sends. A profile that hasn't resolved is added to nothing.
  */
 const joinRooms = handler<JoinRoomsEvent, Record<PropertyKey, never>>(
   (event) => {
-    // TODO(roster-stopgap): A stop-gap. A member named by principal alone,
-    // whose manager neither created nor accepted the room, is never sent here,
-    // so isn't on the room's roster, and is shown among its participants only
-    // as an author, once they write. Add each member once their manager lists
-    // the room without a step of their own.
+    // TODO(roster-stopgap): A stop-gap. A member offered the room by no
+    // profile, such as one named by principal alone, is never sent here, so
+    // isn't on the room's roster until a host lists them as they open the
+    // room. Add each member once their manager lists the room without a step
+    // of their own.
     const profile = event?.profile?.resolveAsCell();
     if (profile === undefined || profile.get() === undefined) return;
     joinStreamOf(event.room).key("addParticipant").send({ profile });
@@ -1396,7 +1632,15 @@ const performManagerAct = (
   const { act, catalog, direct, requests, outgoingNotices } = state;
   const requestId = event?.requestId ?? eventKey();
   const earlier = requests.key(requestId).get();
-  if (earlier !== undefined && earlier.status !== "pending") return;
+  if (earlier !== undefined && earlier.status !== "pending") {
+    // A start sent again under its id is shown its outcome again, which the
+    // session sending it may not hold, with the recorded reason for a
+    // refusal.
+    if (isStart(act)) {
+      showStartOutcome(state, requestId, earlier);
+    }
+    return;
+  }
   const typed = event?.target?.value?.trim();
 
   // A chat is started by someone who can take part in it, and taking part
@@ -1463,8 +1707,9 @@ const performManagerAct = (
     if (!isPrincipalDID(counterpart)) {
       const reason = "The counterpart is not a principal.";
       // The session is shown the text it sent, which says what is wrong
-      // with it. The recorded reason is kept for as long as the manager
-      // exists, so it holds no text a person typed.
+      // with it. The recorded reason outlives the session, and is shown
+      // again to a start sent again under its id, so it holds no text a
+      // person typed.
       recordOutcome(
         state,
         requestId,
@@ -1659,14 +1904,29 @@ const performManagerAct = (
   // records nothing either: a caller may send one each time the person
   // enters the room. A room the catalog lists with no membership, as one
   // listed before memberships were recorded is, gets its membership from the
-  // first such join that no message or reaction sent, as a visit sends; a
-  // message or a reaction leaves it as it is.
+  // first such join not marked `ifListed`, as a visit sends; one marked so
+  // leaves it as it is. A join marked `ifListed`, as a write in the room
+  // sends, or `messageAct`, only ever brings a listed room up to date, with
+  // or without a request, and makes no other room one of this user's chats:
+  // an unlisted room stays unlisted, and a forgotten one stays forgotten.
   const joinedSpace = spaceOf(room);
+  const ifListed = act === "joinRoom" &&
+    (event?.ifListed === true || event?.messageAct === true);
+  const listed = membership?.state === "saved" ||
+    (membership === undefined && ifListed &&
+      listsRoomIn(catalog.get(), joinedSpace));
+  if (ifListed && !listed) {
+    if (event?.requestId !== undefined) {
+      recordOutcome(state, requestId, {
+        status: "refused",
+        reason: "The room isn't among this user's chats.",
+      });
+    }
+    return;
+  }
   if (
-    act === "joinRoom" && event?.requestId === undefined &&
-    (membership?.state === "saved" ||
-      (membership === undefined && event?.messageAct === true &&
-        listsRoomIn(catalog.get(), joinedSpace)))
+    act === "joinRoom" && listed &&
+    (ifListed || event?.requestId === undefined)
   ) {
     // Every message and reaction in the room sends one of these, and none of
     // them changes the room's title, so those leave the room unread: a
@@ -1696,6 +1956,9 @@ const performManagerAct = (
       noteHeard(state.roomMembership, known, room, {
         activity: event.activity,
       });
+    }
+    if (event?.requestId !== undefined) {
+      recordOutcome(state, requestId, { status: "done" });
     }
     return;
   }
@@ -2067,13 +2330,6 @@ const performManagerAct = (
       });
     }
   }
-  // A user whose profile hasn't resolved is listed without joining the
-  // room's participants, which `joinRooms` leaves as they are: an acceptance
-  // the host makes on their behalf can come before the profile resolves, and
-  // the room's sender has joined them to it already.
-  if (state.myProfile !== undefined) {
-    state.joinRooms.send({ room, profile: state.myProfile });
-  }
   dropJoinedNotices(state, room);
   // A held direct room whose space is deleted does not keep a received one
   // out, as it does not for `openDirect`: the first replacement offered to
@@ -2104,10 +2360,9 @@ export const commitStart = handler<ManagerStreamEvent, ManagerActState>(
  * Performs one of the manager's other acts: offering a room to a member added
  * to it, accepting a room, joining one, forgetting one, or reporting a notice
  * delivered. None of them needs a gesture. Each changes only this user's own
- * manager, except that accepting or joining a room also adds this user to its
- * participants, when their profile has resolved, which anyone in its space may
- * do; and that offering one tells someone of a room this user may add people
- * to, which the add that admitted them was the gesture for.
+ * manager, except that offering one tells the member of a room this user may
+ * add people to, and adds them to its participants by a profile found for
+ * them, which the add that admitted them was the gesture for.
  */
 export const commitManager = handler<ManagerStreamEvent, ManagerActState>(
   (event, state) => performManagerAct(event, state),
@@ -2222,8 +2477,20 @@ export interface FabriChatManagerOutput {
   /** The direct room this user shares with each counterpart, by principal. */
   direct: Record<string, ChatIndexEntry>;
 
-  /** The outcome of each request, by the `requestId` its caller chose. */
+  /**
+   * The outcome of each request, by the `requestId` its caller chose, for as
+   * long as the manager keeps it: `OUTCOME_RETENTION_NSEC` from when it was
+   * dated, among the latest `OUTCOME_COUNT_CAP`.
+   */
   requests: Record<string, ChatRequestOutcome>;
+
+  /**
+   * The outcomes of the latest `START_OUTCOMES_KEPT` starts this session
+   * sent, `openDirect` and `createGroup`, latest first: each as `requests`
+   * records it, and again whenever the session sends one under an id already
+   * decided.
+   */
+  startOutcomes: PerSession<ChatStartOutcome[]>;
 
   /**
    * Notices this user's requests have produced that no one has delivered,
@@ -2264,10 +2531,11 @@ export interface FabriChatManagerOutput {
 
   /**
    * Makes a room this user has entered one of their chats: lists it, or
-   * lists it again once forgotten, and adds them to its participants. A room
-   * their chats list already keeps its membership as it is; a join that no
-   * message or reaction sent brings its catalog title up to date with the
-   * room's.
+   * lists it again once forgotten. A room their chats list already keeps its
+   * membership as it is; a join that no message or reaction sent brings its
+   * catalog title up to date with the room's. A join marked `ifListed`, as a
+   * write in the room sends, only brings a listed room up to date, and lists
+   * no other.
    */
   joinRoom: Stream<ManagerStreamEvent>;
 
@@ -2346,7 +2614,7 @@ const rosterProfileOf = (
   room: Cell<ChatRoomLink>,
   principal: string,
 ): Cell<unknown> | undefined =>
-  (room.key("roster").get() ?? []).find((profile) =>
+  (room.key("participants").get() ?? []).find((profile) =>
     profileOwnerOf(profile) === principal
   );
 
@@ -2513,7 +2781,7 @@ const RoomRoster = pattern<RoomRosterInput, RoomRosterOutput>(({ room }) => {
   const linked = linkedRoom(room);
   return {
     roster: computed((): ManagerProfileCell[] | undefined => {
-      const roster = linked.key("roster").get();
+      const roster = linked.key("participants").get();
       return roster === undefined ? undefined : [...roster];
     }),
   };
@@ -2589,7 +2857,7 @@ const NoticeTold = pattern<NoticeToldInput, NoticeToldOutput>(
       id,
       told: computed((): boolean =>
         spaceDeleted(linked) === true ||
-        (linked.key("roster").get() ?? []).some((member) =>
+        (linked.key("participants").get() ?? []).some((member) =>
           profileOwnerOf(member) === recipient
         )
       ),
@@ -2651,6 +2919,9 @@ export const FabriChatManagerCore = pattern<
     const roomMembership = new Writable<RoomMembership[]>([]);
     const draft = new Writable.perSession<GroupDraft>(EMPTY_DRAFT);
     const startRefusal = new Writable.perSession<string>("");
+    // Its binding's name is its cause, the identity of the document that
+    // stores it, so renaming it moves its data.
+    const startOutcomes = new Writable.perSession<ChatStartOutcome[]>([]);
     // The catalog's facts the rooms are listed against, which depend only on
     // the catalog, validated once for every list that reads them.
     const catalogEntries = computed((): Record<string, RoomCatalogEntry> => {
@@ -2739,6 +3010,7 @@ export const FabriChatManagerCore = pattern<
         peopleIn(rostersForSession, profileOwnerOf(myProfile)),
     );
     const joining = joinRooms({});
+    const pruning = pruneOutcomes({ requests, catalog: sharedSpaceCatalog });
     const delivering = deliverOffers({});
     const records = {
       myProfile: sessionProfile,
@@ -2756,6 +3028,8 @@ export const FabriChatManagerCore = pattern<
       listRooms: listRooms({ catalog: sharedSpaceCatalog, roomMembership }),
       draft,
       startRefusal,
+      listStartOutcome: listStartOutcome({ startOutcomes }),
+      pruneOutcomes: pruning,
     };
     // Per user, as `roomsForUser` is: a room's label is the title its entry
     // holds, which a direct room has only once a member sets one. Until then
@@ -2888,6 +3162,7 @@ export const FabriChatManagerCore = pattern<
         ...records,
         offerMember: offerMember({
           requests,
+          pruneOutcomes: pruning,
           outgoingNotices,
           offerRooms: records.offerRooms,
         }),
@@ -2904,6 +3179,7 @@ export const FabriChatManagerCore = pattern<
       roomMembership,
       direct,
       requests,
+      startOutcomes,
       outgoingNotices: noticesForUser,
       people: peopleForSession,
       askedPeople: peopleForSession,
@@ -3092,6 +3368,7 @@ const FabriChatManager = pattern<
     roomMembership: core.roomMembership,
     direct: core.direct,
     requests: core.requests,
+    startOutcomes: core.startOutcomes,
     outgoingNotices: core.outgoingNotices,
     people: core.people,
     askedPeople: core.askedPeople,

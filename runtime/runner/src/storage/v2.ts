@@ -2614,10 +2614,15 @@ export class StorageManager implements IStorageManager {
    * (`servingHomeSpace` set) send it; clients and the toolshed's own
    * non-serving runtimes never do, and the fresh-space BOOTSTRAP
    * session (which signs as the SPACE identity, an implicit owner)
-   * never does either.
+   * never does either. Nor does a session in a space `spaceHostMap` seeds:
+   * that host is not this deployment's memory server, which lists the
+   * serving identity as delegating, so the session there is an ordinary
+   * one signed by the manager's own key (pattern-imports, "Cross-host
+   * references"; serving-loop.md §2, "A space at a host the launch names").
    */
-  #servingActingAs(): { actingAs?: "space-owner" } {
-    return this.#servingHomeSpace !== undefined
+  #servingActingAs(space: MemorySpace): { actingAs?: "space-owner" } {
+    return this.#servingHomeSpace !== undefined &&
+        this.#seedHosts[space] === undefined
       ? { actingAs: "space-owner" }
       : {};
   }
@@ -2637,7 +2642,7 @@ export class StorageManager implements IStorageManager {
     const listed = this.#branches[space];
     const branch = listed ?? this.#forkBranch;
     return {
-      ...this.#servingActingAs(),
+      ...this.#servingActingAs(space),
       ...(this.#sessionReadCeiling !== undefined
         ? { readCeiling: this.#sessionReadCeiling }
         : {}),
@@ -3541,6 +3546,15 @@ export class StorageManager implements IStorageManager {
   /** @inheritDoc */
   spaceSessionError(space: MemorySpace): Error | undefined {
     return this.#providers.get(space)?.replica.sessionError();
+  }
+
+  /** @inheritDoc */
+  spaceHostSeeds(): ReadonlyMap<MemorySpace, string> {
+    const seeds = new Map<MemorySpace, string>();
+    for (const [space, host] of Object.entries(this.#seedHosts)) {
+      if (space.startsWith("did:")) seeds.set(`did:${space.slice(4)}`, host);
+    }
+    return seeds;
   }
 
   /** @inheritDoc */
@@ -14564,6 +14578,12 @@ const toRejectedError = (
   //    writes re-sent stand for the same slots, so the retry allow-list
   //    classifies the name terminal; flattened here, the commit would be
   //    re-sent until its budget ran out.
+  //  - `UnencodableValueError`: the boundary codec refused a value the commit
+  //    holds, either in the memory client as it encoded the request or in a
+  //    store that took the commit in process as it encoded it for its log.
+  //    Classified terminal by `isTerminalRejection`: the same value is
+  //    refused again however often it is sent. Its kind rides as `code`: the
+  //    server's `code`, or the `kind` of the refusal the client threw.
   //
   // The memory server MUST keep emitting the server-side names unchanged
   // (server.ts `transact` catch, and the ACL validation errors it returns
@@ -14571,18 +14591,24 @@ const toRejectedError = (
   if (
     name === "RowLabelCommitError" || name === "ProtocolError" ||
     name === "AuthorizationError" || name === "SessionError" ||
-    name === "InvalidMessageError" || name === "MessageTooLargeError"
+    name === "InvalidMessageError" || name === "MessageTooLargeError" ||
+    name === "UnencodableValueError"
   ) {
     const retriable = (error as { retriable?: unknown })?.retriable === true;
     const permanentEvidence =
       (error as { permanentEvidence?: unknown })?.permanentEvidence === true;
     const aclRevision = (error as { aclRevision?: unknown })?.aclRevision;
+    const code = name === "UnencodableValueError"
+      ? (error as { code?: unknown })?.code ??
+        (error as { kind?: unknown })?.kind
+      : undefined;
     return {
       name,
       message,
       ...(retriable ? { retriable: true } : {}),
       ...(permanentEvidence ? { permanentEvidence: true } : {}),
       ...(typeof aclRevision === "number" ? { aclRevision } : {}),
+      ...(typeof code === "string" ? { code } : {}),
       cause: { name: "SystemError", message, code: 500 },
       transaction: commit,
     } as unknown as TransactionError;

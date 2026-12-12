@@ -39,11 +39,14 @@ The room keeps these `PerSpace` values, shared by everyone the space admits:
   offers one, since its binding to the container's field reads as one whether
   or not it is there.
 
-`participants` is computed from those who joined, the participants the space's
-root lists when the room is not that root (`wish({ query: "#default" })`), and
-the messages' authors, keyed by profile cell. A room with `about`, which only a
-manager creates, is its space's root, and reads only its own roster: its
-`#default` is itself. `roster` is a link to the roster the room stores.
+`participants` is a link to the roster the space's root stores
+(`participantsLink()`, in `patterns/system/social-space/participants.ts`); the
+messages' authors are not among them. A room with `about`, which only a manager
+creates, is its space's root, and offers its own roster: its `#default` is
+itself. A room without `about` keeps no roster: it offers the participants its
+container, the space's root as `wish({ query: "#default" })` finds it, offers,
+and its `addParticipant` sends that root's own, so joining it joins the space.
+The roster such a room stored before is neither read nor written.
 `messages` (its `count`, `oldestAt`, `newestAt`, `latest`, and `threads`) is
 computed from the messages when it's read, and isn't stored.
 
@@ -83,11 +86,21 @@ again.
 
 `members` is computed by `memberSet()`, in the shared social-space code
 (`patterns/system/social-space/member-set.ts`), from the space's access list,
-which `spaceMembers()` reads, and from the profiles `participants` lists ahead
-of the authors. Only a member can read the list, and a profile lives in its
+which `spaceMembers()` reads, and from the profiles `participants` lists.
+Only a member can read the list, and a profile lives in its
 owner's own space, so a reader that space refuses reads no owner from it. So
 `members` is derived per user: each user reads an instance of their own,
 derived under their own access, which every session of theirs shares.
+
+The room's rendering shows its members in a row of chips, one for each member
+the reader's `members` lists, mapped from a `PerUser` list of them, so each
+reader's chips are their own. A chip shows the member's first profile, or, for
+a member with none, their principal, shortened by `shortDid()`
+(`patterns/system/social-space/short-did.ts`), and offers a direct chat with a
+member other than the reader who has a profile. A participant or an author the
+access list doesn't name has no chip. Drawing the row reads the access list
+and the profiles the room lists, which `members` reads already, and nothing of
+the messages.
 
 The contract's derived `PerUser` value is `members`.
 
@@ -227,13 +240,15 @@ its writer and refuses it without a trusted gesture from the named surface. The
 room's own composer sends the text the person submitted, which its handler
 reads as `target.value`.
 
-A successful message or reaction sends `joinRoom` to the viewer's manager
-when one is available and the room is either standalone or its space's root
-explicitly declares it through `chatRoom`. A declared container room includes
-that root as `container`; a standalone room needs no container, including when
-another space declares it. The manager's separate event checks private Home
-membership and lists or restores the conversation. Joining an already listed
-room without a `requestId` changes no membership and records nothing. A join
+A successful message, reaction or retitle sends `joinRoom`, marked
+`ifListed`, to the viewer's manager when one is available and the room is
+either standalone or its space's root explicitly declares it through
+`chatRoom`. A declared container room includes that root as `container`; a
+standalone room needs no container, including when another space declares it.
+The manager's separate event checks private Home membership, and brings a
+conversation the viewer's chats list up to date; it lists no other, and
+restores no forgotten one. Such a join changes no membership and records
+nothing. A join
 from a message or a reaction, marked `messageAct`, leaves the title the
 manager's catalog lists the room under as it is, and any other join brings that
 title up to the room's. A message's join carries the message count and the

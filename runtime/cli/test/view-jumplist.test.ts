@@ -20,6 +20,9 @@ import { overlayBox } from "../lib/view/render.ts";
 import { Session } from "../lib/view/session.ts";
 import { cellOf, drawnRows, gitBlobName, mouseKey } from "./view-helpers.ts";
 import { test } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 function press(s: Session, ...names: string[]): void {
   for (const name of names) {

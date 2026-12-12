@@ -122,7 +122,7 @@ A client that draws natively MUST:
   to offer message controls; handlers authorize the authenticated actor
   against the record's `authored-by` attestation.
 - **Show members from the room's space.** A room's `participants` are its
-  space's participants, as claims, plus its authors. None of them is proof that
+  space's participants, as claims. None of them is proof that
   someone can read the room. A room's membership is its space's, so a client
   asks the space: it shows the member set the space's root offers, which for a
   room in a space of its own is the room's `members`: each principal the

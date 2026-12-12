@@ -708,6 +708,14 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
   spaceAccessError?(space: MemorySpace): Error | undefined;
 
   /**
+   * The spaces this manager's `spaceHostMap` seeds, each with the host it
+   * reads that space at, fixed for the manager's life. A serving manager
+   * reads such a space there in an ordinary session signed by its own key
+   * (serving-loop.md §2, "A space at a host the launch names").
+   */
+  spaceHostSeeds?(): ReadonlyMap<MemorySpace, string>;
+
+  /**
    * Whether the memory server has answered for `space`: `true` once it has
    * admitted this manager's session there or refused it, `false` while it has
    * not, and `undefined` when no memory server answers for the space, as for

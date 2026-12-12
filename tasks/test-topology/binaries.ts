@@ -34,13 +34,14 @@
 import { BINARY_NAMES, type BinaryName } from "../build-binaries.ts";
 import type { CachedBinaryName } from "../ci-capabilities.ts";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
+import { recordedCommand } from "./gates.ts";
 import {
   claimsIdentity,
   type Invocation,
   type Location,
   type Suite,
   type Unit,
-} from "./suite.ts";
+} from "@commonfabric/ci/suite";
 
 /** What a unit's record is named for. */
 const PREFIX = "build-binary";
@@ -55,11 +56,7 @@ function binarySuite(
   options: { variant?: string; env?: Record<string, string> } = {},
 ): Suite {
   const known = new Set<Unit>(binaries);
-  const surfaces = {
-    recordSurfaces: SURFACE,
-    ...(options.variant === undefined ? {} : { variant: options.variant }),
-  };
-  return {
+  const suite: Suite = {
     id,
     recordSurfaces: SURFACE,
     ...(options.variant === undefined ? {} : { variant: options.variant }),
@@ -70,7 +67,7 @@ function binarySuite(
     whole: [...binaries],
 
     locate(record): Location | undefined {
-      if (!claimsIdentity(surfaces, record.test)) return undefined;
+      if (!claimsIdentity(suite, record.test)) return undefined;
       if (!record.test.n.startsWith(`${PREFIX} `)) return undefined;
       const binary = record.test.n.slice(PREFIX.length + 1);
       return known.has(binary) ? { level: "unit", unit: binary } : undefined;
@@ -84,19 +81,11 @@ function binarySuite(
             // One invocation per binary rather than one for all of them:
             // a build that fails takes its own identity down and leaves
             // the others to report for themselves.
-            command: [
-              Deno.execPath(),
-              "task",
-              "run-recorded",
-              "gate",
-              "repo",
-              `${PREFIX} ${request.unit}`,
-              "--",
-              Deno.execPath(),
+            command: recordedCommand("gate", `${PREFIX} ${request.unit}`, [
               "task",
               "build-binaries",
               request.unit,
-            ],
+            ]),
             cwd: context.root,
             // A lane is packed to finish inside `LANE_BOUND_SECONDS`, which
             // the corpus compile a shipped build pays for would take this
@@ -111,6 +100,7 @@ function binarySuite(
       );
     },
   };
+  return suite;
 }
 
 /**

@@ -138,7 +138,7 @@ describe("fabrichat-room-list-derived", () => {
         room = link.space as DID;
         const roster = await member.waits.until(
           "the room's roster listing Fay's profile",
-          link.key("roster").asSchema<Cell<unknown>[]>({
+          link.key("participants").asSchema<Cell<unknown>[]>({
             type: "array",
             items: { asCell: ["cell"] },
           }),

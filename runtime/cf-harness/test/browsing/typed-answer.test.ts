@@ -17,6 +17,7 @@ const resolvers: TypedAnswerResolvers = {
   urlRef: (written) => written === "url-1" ? written : undefined,
   nodeRef: (written) =>
     Promise.resolve(written === "@e3" ? "node-1" : undefined),
+  passage: (text) => `passage-of-${text}`,
 };
 
 const schemaOf = (input: unknown): TypedAnswerSchema => {
@@ -307,6 +308,64 @@ describe("typed-answer", () => {
       );
 
       expect(checked).toEqual({ value: ["blue", "red", "blue"] });
+    });
+  });
+
+  describe("passages", () => {
+    it("returns a reference for each passage the agent selected, and refuses one longer than 500 characters or one no page showed the agent", async () => {
+      const schema = schemaOf({
+        type: "record",
+        fields: { name: { type: "passage" }, km: { type: "number" } },
+      });
+
+      const checked = await checkTypedAnswer(
+        schema,
+        { name: "Dr. Lee, 1 Main St", km: 2 },
+        resolvers,
+      );
+      const long = await checkTypedAnswer(
+        { type: "passage" },
+        "x".repeat(501),
+        resolvers,
+      );
+      const pageless = await checkTypedAnswer(
+        { type: "passage" },
+        "Dr. Lee",
+        { ...resolvers, passage: () => undefined },
+      );
+
+      expect(checked.value).toEqual({
+        name: "passage-of-Dr. Lee, 1 Main St",
+        km: 2,
+      });
+      expect(long.error).toContain("at most 500 characters");
+      expect(pageless.error).toContain("copied exactly from what a page");
+    });
+
+    it("refuses an answer of more than fifty passages", async () => {
+      const schema = schemaOf({
+        type: "list",
+        maxItems: 50,
+        items: {
+          type: "record",
+          fields: { a: { type: "passage" }, b: { type: "passage" } },
+        },
+      });
+      const entry = { a: "x", b: "y" };
+
+      const fifty = await checkTypedAnswer(
+        schema,
+        Array.from({ length: 25 }, () => entry),
+        resolvers,
+      );
+      const more = await checkTypedAnswer(
+        schema,
+        Array.from({ length: 26 }, () => entry),
+        resolvers,
+      );
+
+      expect(fifty.error).toBeUndefined();
+      expect(more.error).toContain("at most 50 passages");
     });
   });
 

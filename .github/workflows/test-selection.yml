@@ -66,12 +66,6 @@ jobs:
     # fold of the whole history after the rules change, which took 75
     # minutes over the two months from 2026-08-19.
     timeout-minutes: 360
-    # Both steps that run the publisher name the store, so it is named
-    # once for the job and the two cannot disagree about where it is.
-    env:
-      TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
-      TEST_RECORDS_PREFIX: ${{ vars.TEST_RECORDS_PREFIX }}
-      TEST_SELECTION_PREFIX: ${{ vars.TEST_SELECTION_PREFIX }}
     steps:
       # Every third-party action in this credentialed workflow is pinned to
       # an immutable commit, so a moved tag cannot alter the one privileged
@@ -93,8 +87,8 @@ jobs:
       # be fetched.
       - name: 📦 Cache publisher dependencies
         run: >-
-          deno cache --frozen tasks/test-selection-publish.ts
-          tasks/step-summary.ts
+          deno cache --frozen tasks/ci-repository.ts
+          base/ci/src/test-selection-publish.ts base/ci/src/step-summary.ts
 
       # The store is public to read, so building the manifest needs no
       # credential, and this step is not given the access token. The
@@ -142,9 +136,9 @@ jobs:
           #
           # Git is what names the checked-out commit, which the manifest
           # records as the commit its topology was read at.
-          deno run --allow-read --allow-env --allow-net --allow-write \
-            --allow-run=git \
-            tasks/test-selection-publish.ts --dry-run --out selection \
+          deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
+            --allow-write --allow-run=git \
+            tasks/ci.ts publish --dry-run --out selection \
             "${args[@]}" 2>&1 | tee publish.log
 
       - name: 🔑 Authenticate to Google Cloud
@@ -162,8 +156,8 @@ jobs:
           TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
         run: |
           set -euo pipefail
-          deno run --allow-read --allow-env --allow-net \
-            tasks/test-selection-publish.ts --create selection \
+          deno run --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
+            tasks/ci.ts publish --create selection \
             2>&1 | tee -a publish.log
 
       # A job summary is taken whole or not at all: GitHub refuses one
@@ -191,7 +185,7 @@ jobs:
               grep -v '^test selection: folded [0-9]* of ' publish.log \
                 > summary.log || [ $? -eq 1 ]
               echo '```'
-              deno run tasks/step-summary.ts --room "$SUMMARY_BYTES" \
+              deno run base/ci/src/step-summary.ts --room "$SUMMARY_BYTES" \
                 < summary.log
               echo '```'
             else

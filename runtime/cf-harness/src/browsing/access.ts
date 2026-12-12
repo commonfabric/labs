@@ -4,6 +4,8 @@
  * tools read this, and nothing a model writes changes it.
  */
 
+import type { CfcConfClause } from "@commonfabric/runner/cfc";
+
 import type {
   BrowserHostPage,
   HarnessBrowserHost,
@@ -25,6 +27,11 @@ export class BrowsingAnswerSlot {
   #answer: { value: unknown } | undefined;
   #sites = new Set<string>();
   #urlTokens = new Set<string>();
+  #texts: {
+    text: string;
+    site: string;
+    confidentiality: readonly CfcConfClause[];
+  }[] = [];
 
   /** Constructs a slot for an answer of `schema`. */
   constructor(schema: TypedAnswerSchema) {
@@ -46,9 +53,43 @@ export class BrowsingAnswerSlot {
     this.#answer = { value };
   }
 
-  /** Records the sites a result on `page` reported. */
+  /**
+   * Records the sites a result on `page` reported.
+   */
   notePage(page: BrowserHostPage): void {
     for (const site of page.sites ?? []) this.#sites.add(site);
+  }
+
+  /**
+   * Records `text`, which a read of `page`'s content showed the agent, under
+   * `confidentiality`, so that a passage the agent selects from it can be
+   * found, when the page is on one site and has no frame of another, so that
+   * the text is that site's.
+   */
+  notePageText(
+    page: BrowserHostPage,
+    text: string,
+    confidentiality: readonly CfcConfClause[],
+  ): void {
+    const { site } = page;
+    if (
+      site !== null && site !== undefined &&
+      (page.sites ?? [site]).every((each) => each === site)
+    ) {
+      this.#texts.push({ text: spaced(text), site, confidentiality });
+    }
+  }
+
+  /**
+   * Where the agent was shown `passage`: the site of the latest page whose
+   * text holds it, white space aside, and the label of that text, or
+   * `undefined` when no page showed it.
+   */
+  passageSource(
+    passage: string,
+  ): { site: string; confidentiality: readonly CfcConfClause[] } | undefined {
+    const wanted = spaced(passage);
+    return this.#texts.findLast(({ text }) => text.includes(wanted));
   }
 
   /** Records that the agent was given the URL reference `token`. */
@@ -122,6 +163,18 @@ export interface MainBrowsingInputs {
   /** The person's standing grants. */
   standingGrants?: readonly BrowsingStandingGrant[];
 
+  /**
+   * Aborted when the standing grant ends while the run goes on: when the
+   * person retires its want or withdraws its stance.
+   */
+  standingGrantEnds?: AbortSignal;
+
+  /**
+   * Aborted when the browsing scope ends while the run goes on: when the want
+   * of its latest job is no longer live.
+   */
+  scopeEnds?: AbortSignal;
+
   /** The person, as a DID: the subject of a locked-down session's label. */
   person?: string;
 
@@ -174,9 +227,18 @@ export const mainBrowsingAccess = (
         intents: authorizedBy !== undefined ? [{ authorizedBy, prompt }] : [],
         standingGrants,
       },
+      ...(inputs.standingGrantEnds !== undefined
+        ? { standingGrantEnds: inputs.standingGrantEnds }
+        : {}),
+      ...(inputs.scopeEnds !== undefined
+        ? { scopeEnds: inputs.scopeEnds }
+        : {}),
       ...(inputs.onReceipt !== undefined
         ? { onReceipt: inputs.onReceipt }
         : {}),
     }),
   };
 };
+
+/** `text` with each run of white space one space, and none at its ends. */
+const spaced = (text: string): string => text.replace(/\s+/g, " ").trim();

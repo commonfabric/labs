@@ -620,6 +620,20 @@ describe("fvj1-conformance", () => {
         TypeError,
       );
     });
+
+    it("throws a plain `Error` from the codec rather than returning a refusal", () => {
+      // The codec refuses with `UnencodableValueError` alone, so a plain
+      // `Error` is a fault too, however much its message reads like a refusal.
+
+      const faulty = {
+        get a(): never {
+          throw new Error("Cannot encode this");
+        },
+      };
+      expect(() => fvj1EncodeOutcomeOfForTestingOnly(faulty)).toThrow(
+        "Cannot encode this",
+      );
+    });
   });
 
   describe("fvj1DecodeOutcomeOfForTestingOnly()", () => {

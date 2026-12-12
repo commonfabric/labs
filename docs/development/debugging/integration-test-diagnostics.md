@@ -54,7 +54,7 @@ What the failure probe contains, and where each piece lives:
 
 Everything above is the test process's account. The server's own is the
 Toolshed log, and which half of the machinery ran the suite decides where it
-comes from. A lane (`tasks/ci-lane.ts`) opens the server as a capability and
+comes from. A lane (`tasks/ci.ts lane`) opens the server as a capability and
 prints the end of that capability's log on its own output when the lane
 fails. A lane inside a job whose tests or capabilities failed, or that excused
 the failure of a test held back as flaky, keeps the work directory the log was

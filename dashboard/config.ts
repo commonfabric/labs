@@ -5,6 +5,10 @@
  * threshold is tuned here rather than in the tile that applies it.
  */
 
+import {
+  commonfabricStore,
+  type RecordStore,
+} from "@commonfabric/ci/record-store";
 import { currentRepoName } from "./repository-names.ts";
 
 export { TRUST_RUNS_MAX } from "./ci-trust-layout.ts";
@@ -48,20 +52,7 @@ export const GREEN_BRANCHES: Readonly<Record<string, string>> = {
   [CFS_REPO]: "main-green",
 };
 
-/**
- * Where one repository's test records and selection manifests are in the
- * public record store: the bucket, and the folder of it holding each.
- */
-export interface RecordStore {
-  /** The bucket, as `cf-ci-metadata`. */
-  bucket: string;
-
-  /** The folder holding the test records, as `labs/test-records`. */
-  records: string;
-
-  /** The folder holding the selection manifests, as `labs/test-selection`. */
-  selection: string;
-}
+export type { RecordStore };
 
 /**
  * Where one repository's continuous integration keeps its test records and
@@ -98,11 +89,7 @@ export interface CiDataset {
 export const LABS_DATASET: CiDataset = {
   name: "labs",
   repo: "commonfabric/labs",
-  store: {
-    bucket: "cf-ci-metadata",
-    records: "labs/test-records",
-    selection: "labs/test-selection",
-  },
+  store: commonfabricStore("commonfabric/labs"),
   coverageWorkflow: CI_WORKFLOW,
   selectionWorkflow: TEST_SELECTION_WORKFLOW,
 };
@@ -111,11 +98,7 @@ export const LABS_DATASET: CiDataset = {
 export const CFS_DATASET: CiDataset = {
   name: "cfs",
   repo: "commonfabric/cfs",
-  store: {
-    bucket: "cf-ci-metadata",
-    records: "cfs/test-records",
-    selection: "cfs/test-selection",
-  },
+  store: commonfabricStore("commonfabric/cfs"),
   coverageWorkflow: CFS_CI_WORKFLOW,
 };
 

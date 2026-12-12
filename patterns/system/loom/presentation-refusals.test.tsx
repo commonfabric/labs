@@ -85,7 +85,8 @@ export default pattern(() => {
       // tells a refused write from an accepted one.
       {
         assertion: assert(() =>
-          loom.participants.length === 1 && loom.participants[0].equals(member)
+          (loom.participants ?? []).length === 1 &&
+          (loom.participants ?? [])[0].equals(member)
         ),
       },
       { action: addFirst },

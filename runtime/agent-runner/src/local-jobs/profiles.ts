@@ -160,8 +160,11 @@ export interface LocalJobProfile extends HarnessModelLimits {
   /**
    * Whether a job may declare a browser host. A job that does browses
    * through it: the lane adds `delegate_task` and the `browser` subagent
-   * profile to that job alone, so a job without a host never gains them. One
-   * that browses in its host's sessions gains the session tools instead.
+   * profile to that job alone, so a job without a host never gains them. A
+   * job in sessions, one whose consent the runner read as it added it, gains
+   * `start_browsing` instead (CFC BD33) where the profile's `taskRole` is
+   * `direct-command` and the job's context names the person, and otherwise
+   * no host.
    * The console's operator flag, `--allow-browser-host`, is the same grant.
    */
   browserHost?: boolean;

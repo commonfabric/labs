@@ -89,14 +89,14 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
       { label: "alice-handed" },
       // The adding session converges to one entry per profile too.
       { await: "tab2-counted" },
-      { assertion: assert(() => setup.loom.participants.length === 3) },
+      { assertion: assert(() => (setup.loom.participants ?? []).length === 3) },
       { await: "bob-joined" },
       // The adding session's own view can briefly hold its optimistic adds
       // on top of the merged roster, so the count is asserted by the other
       // sessions; this one checks it is listed.
       {
         assertion: assert(() =>
-          setup.loom.participants.some((entry) => entry.equals(profile))
+          (setup.loom.participants ?? []).some((entry) => entry.equals(profile))
         ),
       },
     ],
@@ -144,8 +144,8 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
       { await: "alice-joined" },
       {
         assertion: assert(() =>
-          setup.loom.participants.length === 2 &&
-          setup.loom.participants.some((entry) => entry.equals(profile))
+          (setup.loom.participants ?? []).length === 2 &&
+          (setup.loom.participants ?? []).some((entry) => entry.equals(profile))
         ),
       },
       // Bob links a profile another principal created and never added.
@@ -179,7 +179,7 @@ export const aliceTab2 = pattern<{ setup: Setup }>(({ setup }) => {
       { await: "bob-joined" },
       // Alice's own profile once, Bob's, and the one Bob added for Alice.
       { await: "bob-added-other" },
-      { assertion: assert(() => setup.loom.participants.length === 3) },
+      { assertion: assert(() => (setup.loom.participants ?? []).length === 3) },
       { label: "tab2-counted" },
       { render: setup.loom[UI] },
       { assertion: assert(() => hasText(setup.loom[UI], "Stage all")) },

@@ -47,10 +47,10 @@ export interface CreateObjectOptions {
   contentType?: string;
 
   /** Set to "gzip" so plain HTTPS readers receive NDJSON via transcoding. */
-  contentEncoding?: string;
+  contentEncoding?: string | undefined;
 
   /** Injectable for tests. */
-  fetch?: typeof fetch;
+  fetch?: typeof fetch | undefined;
 }
 
 export type CreateObjectResult = "created" | "exists";

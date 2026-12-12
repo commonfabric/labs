@@ -4,6 +4,7 @@ import { dirname, fromFileUrl } from "@std/path";
 import { DOC_DEMOS } from "../check-verb-session-sync.ts";
 import { namedBenchmarkFiles } from "../check-bench-workflow.ts";
 import { CAUSE_ASSIGNMENT_PARTS } from "../check-cause-assignments.ts";
+import { collectGuestBundles } from "../iframe-guest-bundles.ts";
 import { matchesPatternFilter } from "../pattern-files.ts";
 import {
   parseVintagePath,
@@ -13,11 +14,12 @@ import {
 import {
   type Gate,
   HISTORY_GATES,
+  IFRAME_BUNDLE_PATTERNS,
   loadGateSuites,
   REACHED_BY_ABSENT_PATHS,
   WORKING_TREE_GATES,
 } from "./gates.ts";
-import { entryNames, type Suite } from "./suite.ts";
+import { entryNames, type Suite } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const gates: readonly Gate[] = [...WORKING_TREE_GATES, ...HISTORY_GATES];
@@ -165,8 +167,24 @@ describe("the repository's gate suites", () => {
     expect(reached("docs/history/INDEX.md")).toEqual([
       "check-docs-history-index",
     ]);
-    expect(reached("mise.toml")).toEqual(["check-deno-pins"]);
-    expect(reached("deno.lock")).toEqual(["check-single-copy-deps"]);
+    // The pins reach the gate rebuilding the guest bundles, since the
+    // bundler is Deno's and the bundles inline locked modules.
+    expect(reached("mise.toml")).toEqual([
+      "check-deno-pins",
+      "check-iframe-bundles",
+    ]);
+    expect(reached("deno.lock")).toEqual([
+      "check-iframe-bundles",
+      "check-single-copy-deps",
+    ]);
+    // The data model's codec is inlined into every guest bundle, and a
+    // guest's own modules into its bundle.
+    expect(reached("base/data-model/src/codec-json/JsonCodecEngine.ts"))
+      .toEqual(["check-commonfabric-types", "check-iframe-bundles"]);
+    expect(reached("base/iframe-sandbox/deno.jsonc"))
+      .toEqual(["check-iframe-bundles"]);
+    expect(reached("patterns/showcase/iframe-signal-atlas/model.ts"))
+      .toEqual(["check-iframe-bundles", "check-pattern-tiers"]);
     // The compiler a pattern's numbering is built by reaches the gate
     // comparing it with the base revision's, and the patterns it builds do
     // not: an edited pattern is never compared.
@@ -241,6 +259,16 @@ describe("the repository's gate suites", () => {
       );
     }
     expect(over).toEqual([]);
+  });
+
+  it("is reached by every iframe pattern holding a guest bundle", async () => {
+    // The list in the declaration is a second copy of what the tree holds,
+    // so a bundle added in a directory it does not name fails here rather
+    // than leaving that pattern's modules to reach the gate by nothing.
+    const holding = (await collectGuestBundles(`${root}/patterns`))
+      .map(({ bundle }) => `${dirname(bundle).slice(root.length + 1)}/`);
+    expect(holding.length).toBeGreaterThan(0);
+    expect(holding.toSorted()).toEqual(IFRAME_BUNDLE_PATTERNS.toSorted());
   });
 
   it("declares nothing for the gates whose input is most of the tree", () => {
@@ -665,7 +693,7 @@ describe("the repository's gate suites", () => {
     // in a temporary directory, and the record store carries executions
     // under them. An identity a suite claims is one a published manifest
     // carries and the publisher scores on every run, and `departed` in
-    // `tasks/test-selection/build.ts` drops an identity from the
+    // `base/ci/src/test-selection/build.ts` drops an identity from the
     // aggregate only while no suite claims it.
     const vintage = byId("pattern-vintage");
     const stamp = "2026-07-29T12-00-00.000Z";

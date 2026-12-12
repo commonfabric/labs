@@ -5,7 +5,7 @@ import { dispatchArms, loadCliSuites, phaseAnnouncements } from "./cli.ts";
 /** The reader `integration.sh`'s arms are read with. */
 const stepsForTest = (body: string): string[] =>
   [...body.matchAll(/^ {4}cf_test_step_begin (\S+)$/gm)].map((f) => f[1]!);
-import type { Suite } from "./suite.ts";
+import type { Suite } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const root = dirname(dirname(dirname(fromFileUrl(import.meta.url))));

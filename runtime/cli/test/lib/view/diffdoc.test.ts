@@ -12,9 +12,13 @@ import {
 import {
   type Language,
   languageForFile,
+  prepareLanguages,
 } from "../../../lib/view/languages/language.ts";
 import type { Span, ViewMode } from "../../../lib/view/model.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../../../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 const FILES = new Map([
   ["/ws/a.ts", "export function alpha() {\n  return 2;\n}\n"],

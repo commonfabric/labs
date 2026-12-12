@@ -3336,22 +3336,20 @@ export class RuntimeProcessor {
   }
 
   /**
-   * Tells the user's chat manager that the user has joined the FabriChat room
-   * declared by the space `request` names, when it passes vetting, as
-   * `PiecesController.joinVisitedRoom()` says, and returns what was
-   * decided. A user with no Home gets nothing done and no decision: Home is
-   * never created for it, and an existing Home is brought up as any other
-   * bring-up does.
+   * Joins the user to the space `request` names, a space they visit, as
+   * `PiecesController.joinVisitedRoom()` says: Home lists a social space its
+   * catalog holds no entry for, the user is listed on the roster of one it
+   * holds an entry for where none of their profiles is, and the user's chat
+   * manager is told of the room the space declares. Returns what came of it. A user with no Home
+   * gets nothing done and no decision: Home is never created for it, and an
+   * existing Home is brought up as any other bring-up does.
    */
   async handleJoinVisitedRoom(
     request: JoinVisitedRoomRequest,
   ): Promise<JoinVisitedRoomResponse> {
     if (!(await this.#homeExists())) return {};
     await this.#ensureHomePattern();
-    const decision = await this.#homeController().joinVisitedRoom(
-      request.space,
-    );
-    return { decision };
+    return await this.#homeController().joinVisitedRoom(request.space);
   }
 
   /**
@@ -3430,14 +3428,14 @@ export class RuntimeProcessor {
         return undefined;
       },
     );
-    // The adoption reads the rooms it adopts, a few at a time, stopping the
-    // room pieces it started and releasing what it read after each few, and
-    // reads no room once every room the catalog lists has a membership. A
-    // failure is reported unless the processor has been disposed, and the
-    // next bring-up of Home in this worker starts it again.
+    // The adoption reads the rooms it adopts, a few at a time, releasing what
+    // it read after each few, and reads no room once every room the catalog
+    // lists has a membership. A failure is reported unless the processor has
+    // been disposed, and the next bring-up of Home in this worker starts it
+    // again.
     this.#catalogRoomsAdopted ??= homeCC.adoptCatalogRooms(
       this.#disposal.signal,
-    ).then(() => {}, (error) => {
+    ).catch((error) => {
       this.#catalogRoomsAdopted = undefined;
       if (this.#isDisposed) return;
       console.warn("[RuntimeProcessor] Adopting the catalog's rooms:", error);
@@ -4449,7 +4447,8 @@ export class RuntimeProcessor {
    * Returns what the invitation the requested link carries shows before it is
    * redeemed, read as this runtime's principal, which an invitation addressed
    * to a profile admits only that profile's principal to, and whether the
-   * principal holds access to its space already. Redeems nothing.
+   * principal is a member of its space already, through an access-list entry
+   * of its own. Redeems nothing.
    *
    * @throws When the invitation service fails other than by refusing.
    */
@@ -4463,7 +4462,7 @@ export class RuntimeProcessor {
       return {
         space: invite.space,
         preview: await client.preview(credentialsOf(invite)),
-        member: await this.#holdsAccess(invite.space),
+        member: await this.#isMember(invite.space),
       };
     } catch (error) {
       return refusalOf(error);
@@ -4473,11 +4472,12 @@ export class RuntimeProcessor {
   /**
    * Redeems the invitation the requested link carries as this runtime's
    * principal, on the open of a memory session on its space, unless the
-   * principal holds access there already, and then joins the principal's
-   * Home to the space by the kind the invitation's preview names, or as a
-   * Loom's where it names none, as `joinSocialSpaceOf()` does, with the
-   * profile the invitation is addressed to, if it is addressed to one. A
-   * user with no Home is joined to nothing beyond the redemption.
+   * principal is a member there already, through an access-list entry of its
+   * own, and then joins the principal's Home to the space by the kind the
+   * invitation's preview names, or as a Loom's where it names none, as
+   * `joinSocialSpaceOf()` does, with the profile the invitation is addressed
+   * to, if it is addressed to one. A user with no Home is joined to nothing
+   * beyond the redemption.
    *
    * @throws When the invitation service fails other than by refusing, or
    *   what `joinSocialSpaceOf()` throws.
@@ -4492,7 +4492,7 @@ export class RuntimeProcessor {
     let preview: InvitePreview;
     try {
       preview = await client.preview(credentialsOf(invite));
-      if (!await this.#holdsAccess(space)) {
+      if (!await this.#isMember(space)) {
         await client.redeem(credentialsOf(invite));
         await this.#runtime.retrySpaceAccess(space);
       }
@@ -4542,15 +4542,16 @@ export class RuntimeProcessor {
   }
 
   /**
-   * Helper for the invitation requests, which returns whether the access list
-   * of `space` grants this runtime's principal access, through an entry of its
-   * own or the grant to every principal (`"*"`). A space that refuses it
-   * grants it none.
+   * Helper for the invitation requests, which returns whether this runtime's
+   * principal is a member of `space`: whether its access list holds an entry
+   * of the principal's own. The grant to every principal (`"*"`) admits the
+   * principal without making it a member, as `spaceMembers()` lists them. The
+   * principal is a member of no space that refuses it.
    *
    * @throws When reading the access list fails other than by a refusal of
    *   access.
    */
-  async #holdsAccess(space: DID): Promise<boolean> {
+  async #isMember(space: DID): Promise<boolean> {
     let acl;
     try {
       acl = await new ACLManager(this.#runtime, space).get();
@@ -4559,7 +4560,7 @@ export class RuntimeProcessor {
       throw error;
     }
     if (accessRefused(this.#runtime, space)) return false;
-    return (acl?.[this.#identity.did()] ?? acl?.["*"]) !== undefined;
+    return acl?.[this.#identity.did()] !== undefined;
   }
 
   /**

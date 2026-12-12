@@ -6,7 +6,7 @@ import { readPatternTestList } from "../integration.ts";
 import { serverExecutionCiLane } from "../server-execution-ci.ts";
 import { loadPatternSuites } from "./patterns.ts";
 import { loadPackageIntegrationSuites } from "./package-integration.ts";
-import type { CommandContext, Suite } from "./suite.ts";
+import type { CommandContext, Suite } from "@commonfabric/ci/suite";
 
 const root = dirname(dirname(dirname(fromFileUrl(import.meta.url))));
 const suites = [
@@ -28,7 +28,7 @@ function measured(outputDir: string): CommandContext {
     root,
     outputDir,
     coverageDir: "/cov",
-    patternCoverageDir: "/pattern",
+    unscoredCoverageDir: "/pattern",
     spoolDir: "/spool",
   };
 }

@@ -672,6 +672,31 @@ describe("invites", () => {
       await f.close();
     }
   });
+  it("writes an entry of its own for a principal the wildcard admits at the invitation's level, which outlasts the wildcard", async () => {
+    const f = await fixture();
+    try {
+      f.acl({ [f.owner]: "OWNER", [f.second]: "WRITE", "*": "WRITE" });
+      const invite = f.create({ maxUses: 2, access: "WRITE" });
+      expect(f.run({ operation: "redeem", body: invite }, f.guest))
+        .toMatchObject({ outcome: "redeemed", currentAccess: "WRITE" });
+      const own = f.apply({ operation: "redeem", body: invite }, f.second);
+      expect(own).toMatchObject({
+        result: { outcome: "redeemed", currentAccess: "WRITE" },
+      });
+      expect(own.commit).toBeUndefined();
+      expect(Engine.read(f.engine, { id: aclDocId(space) })?.value).toEqual({
+        [f.owner]: "OWNER",
+        [f.second]: "WRITE",
+        [f.guest]: "WRITE",
+        "*": "WRITE",
+      });
+      f.acl({ [f.owner]: "OWNER", [f.guest]: "WRITE" });
+      expect(f.run({ operation: "redeem", body: invite }, f.guest))
+        .toMatchObject({ outcome: "already-redeemed", currentAccess: "WRITE" });
+    } finally {
+      await f.close();
+    }
+  });
   it("rejects expiry, revoked codes, wrong codes, and removed issuers while retaining receipts", async () => {
     const f = await fixture();
     try {

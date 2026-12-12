@@ -28,7 +28,10 @@ import {
 import { diffSource } from "../lib/view/diffedit.ts";
 import { ViewError } from "../lib/view/errors.ts";
 import { sgr, term } from "../lib/view/ansi.ts";
-import { onGrammarLoad } from "../lib/view/languages/language.ts";
+import {
+  onGrammarLoad,
+  prepareLanguages,
+} from "../lib/view/languages/language.ts";
 import { swiftLanguage } from "../lib/view/languages/swift/language.ts";
 import { styleFor, ui } from "../lib/view/theme.ts";
 import { buildView } from "../lib/view/mod.ts";
@@ -42,6 +45,9 @@ import {
   recolorBatch,
 } from "../lib/view/backgroundparse.ts";
 import { test } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 /** A GitHub API that these tests never reach. */
 const noGitHub: GitHubApi = {

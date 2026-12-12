@@ -3117,8 +3117,9 @@ export type V2Error = {
 
   /**
    * Stable name of the reason for a refusal, on an error whose kind
-   * classifies its refusals: a `PatternLifecycleRefusal` or a
-   * `SpaceInviteRefusal`. A client branches on this, never on `message`.
+   * classifies its refusals: a `PatternLifecycleRefusal`, a
+   * `SpaceInviteRefusal`, or an `UnencodableValueError`, whose `code` is the
+   * refusal's `kind`. A client branches on this, never on `message`.
    */
   code?: string;
 

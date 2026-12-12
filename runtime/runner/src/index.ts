@@ -363,6 +363,7 @@ export {
   pushFrameFromCause,
 } from "./builder/pattern.ts";
 export {
+  ACTIVITY,
   AuthSchema,
   type Cell as BuilderCell,
   CHIP_UI,

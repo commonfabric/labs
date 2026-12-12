@@ -29,21 +29,17 @@ interface ChatManagerOutput {
     catalogRevision?: string;
   })[];
 
-  /** The outcome of each request, by the `requestId` its caller chose. */
-  requests: Record<
-    string,
-    | { status: "pending" }
-    | {
-      status: "done";
-      entry?: ChatIndexEntry;
-      delivery?: "offered" | "noticed";
-    }
-    | {
-      status: "refused";
-      reason: string;
-      code?: "space-own-chat" | "shared-inbox";
-    }
-  >;
+  /**
+   * The outcome of each request, by the `requestId` its caller chose, for as
+   * long as the manager keeps it.
+   */
+  requests: Record<string, ChatRequestOutcome>;
+
+  /** The outcomes of the latest starts this session sent, latest first. */
+  startOutcomes: PerSession<{
+    requestId: string;
+    outcome: ChatRequestOutcome;
+  }[]>;
 
   /** Notices this user's requests have produced that no one has delivered. */
   outgoingNotices: PerUser<{
@@ -88,6 +84,7 @@ interface ChatManagerOutput {
     requestId?: string;
     room: Cell<ChatRoomOutput>;
     container?: Cell<{ chatRoom?: Cell<ChatRoomOutput> }>;
+    ifListed?: boolean;
     messageAct?: boolean;
     activity?: { count: number; newestAt?: FabricEpochNsec };
     notice?: { from: string; id: string; sharedAt: number };
@@ -101,6 +98,26 @@ interface ChatManagerOutput {
 
   [VIEWS]: { chats: object };
 }
+```
+
+A request's outcome:
+
+```ts
+// Shown for illustration only.
+type ChatRequestOutcome =
+  | { status: "pending" }
+  | {
+    status: "done";
+    entry?: ChatIndexEntry;
+    delivery?: "offered" | "noticed";
+    at?: FabricEpochNsec;
+  }
+  | {
+    status: "refused";
+    reason: string;
+    code?: "space-own-chat" | "shared-inbox";
+    at?: FabricEpochNsec;
+  };
 ```
 
 Principals are DIDs throughout.
@@ -145,20 +162,24 @@ which the room sends.
 ## Views
 
 The manager offers its facts and streams as a `[VIEWS]` group, `chats`, for
-hosts that draw natively: `rooms`, `direct`, `requests`, `outgoingNotices`,
-`people`, `askedPeople`, `askForPeople`, and every stream below. A native client
-drives the manager through that group as it drives a room through the room's
-`room` group (see [`clients.md`](clients.md#showing-a-room)).
+hosts that draw natively: `rooms`, `direct`, `requests`, `startOutcomes`,
+`outgoingNotices`, `people`, `askedPeople`, `askForPeople`, and every stream
+below. A native client drives the manager through that group as it drives a
+room through the room's `room` group (see
+[`clients.md`](clients.md#showing-a-room)).
 
 ## Scopes
 
-Everything a manager stores is `PerSpace` in the user's home space (see
+Everything a manager stores about the user's rooms and requests is `PerSpace`
+in the user's home space (see
 [scopes](../scoped-cell-instances.md#summary)). A home space admits only its
-user, so `PerSpace` there means one instance for that user, which is why nothing
-it stores needs to be `PerUser` or `PerSession`.
+user, so `PerSpace` there means one instance for that user, which is why none
+of it needs to be `PerUser` or `PerSession`. What a manager keeps about a
+session's own starts, `startOutcomes`, is `PerSession`, as the end of this
+section says.
 
 `outgoingNotices`, which leaves out a notice whose room's roster attests its
-recipient, is `PerUser` all the same, though each room's `roster` is shared by
+recipient, is `PerUser` all the same, though each room's `participants` is shared by
 everyone the room's space admits: a profile lives in its owner's own space, and
 attests no principal to a reader that space refuses, so two readers can key the
 same roster differently. Stored once for every reader, a value readers derive
@@ -181,7 +202,9 @@ hasn't resolved, or which finds none, as a runtime acting as a profile the
 user's home doesn't list does, would otherwise tell the user's other sessions,
 whose profile has resolved, that they can't start a chat. For the same reason a
 start is taken as the profile of the session that sends it, and a start from a
-session that has none is refused.
+session that has none is refused. `startOutcomes` is `PerSession` too: it holds
+the starts the session sent, so a client finds its own starts there among no
+other session's.
 
 ## Facts
 
@@ -263,8 +286,9 @@ session that has none is refused.
   membership's `title` is. A client reads a room's current title from the
   room. Membership checks belong to the manager's Home-space handling. A room
   sends
-  [`joinRoom`](#joinroomrequestid-string-room-cellchatroomoutput) after a
-  successful message or reaction without reading this private catalog.
+  [`joinRoom`](#joinroomrequestid-string-room-cellchatroomoutput), marked
+  `ifListed`, after a successful message, reaction or retitle without reading
+  this private catalog.
 - **`direct`** holds, for each counterpart principal, the entry of the direct
   room this user shares with them. It has at most one entry per counterpart. It
   keeps a direct room's entry even after the room is forgotten, so the
@@ -273,12 +297,30 @@ session that has none is refused.
   with a new room.
 - **`requests`** records each request's outcome under the `requestId` its caller
   chose: `pending`, then `done` or `refused`. `done` carries the entry, except
-  for `forget`, whose entry is no longer in `rooms`. `refused` carries a reason,
+  for `forget`, whose entry is no longer in `rooms`, and for a `joinRoom`
+  marked `ifListed`, which only brings an entry up to date. `refused` carries a reason,
   prose for a person, and a refusal a client can act on carries a `code` as
-  well, which stays the same whatever the reason says. An implementation MAY
-  discard a `done` or `refused` outcome after a retention period it documents. A
-  request sent again after that starts afresh: an `openDirect` still finds the
-  existing room, but a `createGroup` creates another.
+  well, which stays the same whatever the reason says. `at`, where present, is
+  when the implementation dated the outcome: when it recorded it, or, for one
+  recorded undated, when it first found it. An implementation MAY discard a
+  `done` or `refused` outcome after a retention period it documents, and MAY
+  discard the earliest dated past a count it documents; it never discards a
+  `pending` one.
+  [`FabriChatManager`](FabriChatManager.md#how-long-outcomes-are-kept) keeps
+  each for fifteen days, among the latest 200, not counting catalog
+  adoptions'. A request sent again after
+  its outcome is discarded starts afresh: an `openDirect` still finds the
+  existing room, but a `createGroup` creates another. So a reader waiting on a
+  request of its own reads it soon after sending it, and a session waiting on a
+  start of its own reads `startOutcomes`.
+- **`startOutcomes`** holds, for each session, the outcomes of the latest
+  sixteen starts it sent, `openDirect` and `createGroup`, latest first, each
+  under the start's `requestId` and as `requests` records it. A start sent
+  again under an id already decided is put first again, with its outcome, so a
+  client that resends a start whose outcome it never saw learns it there, from
+  whichever of its sessions it resends. The list is the session's own, and
+  holds a copy of each outcome rather than a link into `requests`, so a reader
+  of it reads nothing of `requests`.
 - **`outgoingNotices`** holds each notice this user's requests have produced,
   until a client reports it delivered, the room's roster lists a profile
   attesting its recipient, who then needs no telling, or the room is
@@ -347,6 +389,8 @@ instead, and makes each read load the room's documents.
   long list SHOULD show the row's `activity`.
 - **One request's outcome** is read at `requests.<requestId>`, which delivers
   that outcome alone. `requests` is one document, which the reader holds whole.
+  The outcome of a start of the session's own is also read at `startOutcomes`,
+  which holds no more than a few.
 - **Opening a room** is where a room that is gone, or no longer admits the
   user, shows: the runtime reports that it can't reach the room's space, as
   [`clients.md`](clients.md#opening-a-room) says.
@@ -357,7 +401,8 @@ Each stream is a one-way, asynchronous request to the manager. Sending an event
 finishes when the event is accepted, not when it takes effect, and returns no
 value. So every event carries a `requestId` its sender chooses, and the manager
 records the outcome under that id in `requests`: `pending`, then `done` or
-`refused`. A sender watches for it there. An event a stream does not admit, by
+`refused`. A sender watches for it there, and the sender of a start can watch
+its session's `startOutcomes` instead. An event a stream does not admit, by
 the rules below, is not a request, and records no outcome.
 
 Each stream below is written as a call, with its event's keys as the parameters:
@@ -379,8 +424,9 @@ These rules hold for every stream:
   participants, as `openDirect` can for a direct room it finds, and `offerRoom`,
   which can offer a room to the member it names and add them to its
   participants.
-  `openDirect`, `createGroup`, `accept` and `joinRoom` also add this user to
-  the room's participants, which anyone the room's space admits may do.
+  `openDirect` and `createGroup` also add this user to the participants of a
+  room they create, which anyone the room's space admits may do. `accept` and
+  `joinRoom` write nothing in the room's space.
 
 | Stream | Reviewed surface | Effect |
 | --- | --- | --- |
@@ -484,9 +530,9 @@ first pair of rooms.
 - `joinableByLink?: boolean` — Whether the room admits anyone who has its
   link. When true, the room's space grants every principal WRITE (the `"*"`
   wildcard) besides its members, so the room's address is all that keeps it
-  private: whoever holds it can read and write the room, and joins it, as one
-  of their chats, by writing in it. Absent or false, the room admits its members
-  alone.
+  private: whoever holds it can read and write the room, and has it as one of
+  their chats once they open it in a host that lists the rooms its user visits.
+  Absent or false, the room admits its members alone.
 
 Creates a group room. This is an outward act: it grants other people access.
 
@@ -575,8 +621,7 @@ outcome back as the add's `delivery`.
 Records a room this user has been admitted to.
 
 - **Admitted:** without a reviewed gesture, since it changes only this user's
-  own index, beside adding them to the room's participants, which needs none.
-  Whether to add a room to their index is the user's decision (see
+  own index. Whether to add a room to their index is the user's decision (see
   [`clients.md`](clients.md#finding-conversations)), except for a room offered
   to them, which their host accepts for them once it has vetted and registered
   the offer.
@@ -595,11 +640,11 @@ Records a room this user has been admitted to.
   one, once, as it records the room, and an offer names no profile of its
   sender's. For a direct room, it also records the entry in `direct`, unless
   `direct` already has an entry for `counterpart`, in which case that entry
-  stays, as under [crossing creations](#crossing-creations). Adding this
-  user's profile to the room's participants follows, when the profile has
-  resolved. Without one, the room is recorded all the same, and joins no one:
-  an acceptance this user's host makes on their behalf can come before their
-  profile resolves, and the room's sender has already joined them to it.
+  stays, as under [crossing creations](#crossing-creations). It writes
+  nothing in the room's space and needs no profile of this user's: a sender
+  who offered the room to this user by a profile has put them on its roster,
+  and a host lists a user the roster misses when they open the room
+  ([`private-inbox.md`](../../features/private-inbox.md#joining-a-space-the-user-visits)).
 - **Outcome:** `done` with the entry, or `refused` if the request names no
   room, or this user can't read the room, or a container's chat is named
   without its matching declaration, or if the room is direct and its label names no creator, names this
@@ -622,6 +667,11 @@ matching declaration is refused with `space-own-chat`.
 - `room: Cell<ChatRoomOutput>` — A link to the room this user has joined.
 - `container?: Cell<{ chatRoom?: Cell<ChatRoomOutput> }>` — The root declaring
   a container conversation. Its `chatRoom` must resolve to `room`.
+- `ifListed?: boolean` — Whether the join only brings a room this user's chats
+  list up to date, and makes no other room one of their chats. A room marks
+  the `joinRoom` it sends for each write the user makes in it: a message, a
+  reaction or a retitle. A join marked `messageAct` counts as marked
+  `ifListed`, whether or not it says so.
 - `messageAct?: boolean` — Whether the user joined by sending a message or a
   reaction in the room. A room marks the `joinRoom` it sends with each of
   those; absent, the join came some other way, a retitle or the user opening
@@ -637,10 +687,10 @@ matching declaration is refused with `space-own-chat`.
 
 Makes a room this user has joined one of their chats. The caller says what
 happened, that the user entered the room, and the manager decides what that
-takes. Which act counts as joining a room is the caller's to decide: a room
-counts its viewer writing in it (see
-[`ChatRoomOutput`](ChatRoomOutput.md#streams)), and a host MAY count the user
-opening the room's page.
+takes. Which act counts as joining a room is the caller's to decide: a host
+MAY count the user opening the room's page. A room's own joins, which it sends
+for its viewer's writes (see [`ChatRoomOutput`](ChatRoomOutput.md#streams)),
+are marked `ifListed`, and make no room one of the viewer's chats.
 
 - **Admitted:** without a reviewed gesture, as for `accept`.
 - **Effect:** for a room this user's chats list already, nothing but to bring
@@ -657,11 +707,14 @@ opening the room's page.
   came to, has nothing left to be told, and a notice kept would stay stored
   until a client reports it delivered. A join of a room with no notice reads no
   roster, and the notices are written only when one is dropped.
-  A `messageAct` join of a room the catalog lists with no membership leaves it
-  as it is too; any other join records its membership. Otherwise what
+  An `ifListed` join of a room the catalog lists with no membership leaves it
+  as it is too; any other join records its membership. An `ifListed` join of
+  any other room, one the user's chats don't list or list as forgotten, does
+  nothing: the room stays out of `rooms`, and a forgotten one stays forgotten.
+  Otherwise what
   `accept` does with no `counterpart` and without `keepArchived`: records an
-  entry in `rooms`, putting a forgotten room back, and adds this user's profile
-  to the room's participants once it has resolved. One case differs: a direct
+  entry in `rooms`, putting a forgotten room back, and writes nothing in the
+  room's space. One case differs: a direct
   room this user created, which `accept` refuses, is listed again, and its entry
   in `direct` stays as it is. Sending it again changes nothing, so a caller MAY
   send it each time the user enters the room, without first reading whether
@@ -672,9 +725,11 @@ opening the room's page.
   in the same transaction. For any other room it does nothing: it restores no
   forgotten room, records no membership, and writes no mark.
 - **Outcome:** `done` with the entry, or `refused` for the reasons `accept`
-  gives, other than that this user created a direct room. Without a
-  `requestId`, a join of a room this user's chats list already records no
-  outcome.
+  gives, other than that this user created a direct room. An `ifListed` join
+  that names a `requestId` is `done`, with no entry, for a room this user's
+  chats list, and `refused` for any other; it takes no other branch. Without a `requestId`, a join
+  of a room this user's chats list already records no outcome, and neither
+  does an `ifListed` join of any other room.
 
 ### `forget(requestId: string, room: Cell<ChatRoomOutput>, revision: string)`
 

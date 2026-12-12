@@ -16,7 +16,6 @@ import { test } from "@commonfabric/test-support/test";
 import {
   corpusSeconds,
   FLAKE_WINDOW_FALLBACK_DAYS,
-  generatedAtOf,
   LANE_BUDGET_FALLBACK_SECONDS,
   laneBudgetOf,
   ManifestSchemaError,
@@ -27,7 +26,7 @@ import {
   shareLabel,
   selectionPrefix,
 } from "./test-selection-manifest.ts";
-import { manifestPrefix } from "../tasks/test-selection/store.ts";
+import { manifestPrefix } from "@commonfabric/ci/selection/store";
 import type { TestSelectionSource } from "./test-selection-history.ts";
 import { makeTestFlakes } from "./tiles/test-flakes.ts";
 import { makeTestSelection } from "./tiles/test-selection.ts";
@@ -60,14 +59,6 @@ function storeOf(objects: Record<string, string>): typeof fetch {
     );
   }) as typeof fetch;
 }
-
-test("generatedAtOf reads the time out of a manifest's name", () => {
-  assertEquals(
-    generatedAtOf(`${PREFIX}/manifest-2026-08-20T04:00:00.000Z-a.json.gz`),
-    "2026-08-20T04:00:00.000Z",
-  );
-  assertEquals(generatedAtOf(`${PREFIX}/state/2026-08-20-a.json.gz`), undefined);
-});
 
 test("newestManifest takes the newest object under the prefix", async () => {
   const older = sampleManifest({ generatedAt: "2026-08-20T00:00:00.000Z" });
@@ -115,7 +106,10 @@ test("the reader looks where the publisher writes", () => {
   // Two spellings of the area would part company the first time either
   // moved, and what that produces is a reader listing objects that are
   // all refused: a fault where a figure should be.
-  assertEquals(`${manifestPrefix(() => undefined)}/`, selectionPrefix(LABS_DATASET));
+  assertEquals(
+    `${manifestPrefix(LABS_DATASET.store)}/`,
+    selectionPrefix(LABS_DATASET),
+  );
 });
 
 test("a version ahead is named even where its shape dropped a field", async () => {

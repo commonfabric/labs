@@ -1219,7 +1219,14 @@ A commit header, and the lines after it that are not part of the diff, such as
 the commit's author, date, and message, show the commit's own entry when the
 viewer can find the commit's repository: when the commit was authored, and its
 author. Such a line edited since the view was loaded or last saved shows
-nothing. Removed lines show nothing. The column fills in as git finishes reading
+nothing. A removed line that follows a commit header is blamed as its file
+stands in the commit's parent. For a merge, that is its first parent, or the
+parent that a header from `git log -m` names. A removed line that follows no
+commit header is blamed as its file stands in the checked-out commit. Either
+way, a removed line shows an entry only when the diff's `index` line names that
+version of the file. So in a diff that compares with some other version, such as
+`git diff HEAD~2`, a removed line shows nothing unless its file is the same
+there as in the checked-out commit. The column fills in as git finishes reading
 each file and commit in view. Turning the column on when no line on the screen
 can be blamed says so in the status line. When git cannot blame a file, the
 status line says why, and the viewer does not try that file again.
@@ -2636,24 +2643,25 @@ cf agent runner --identity ./my.key --api-url https://toolshed.example \
   --loom-retrieval-config /etc/loom/retrieval.json
 ```
 
-| Option                      | Meaning                                                                                                                           |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| `--identity`, `CF_IDENTITY` | The keyfile of the user whose requests this runner runs.                                                                          |
-| `--api-url`, `CF_API_URL`   | The toolshed serving that user's home space.                                                                                      |
-| `--local-api-url`           | The toolshed the runner sits beside, recorded as the runner's `host`. Defaults to `--api-url`.                                    |
-| `--loom-retrieval-config`   | The host-owned JSON file backing the read-only Loom tools. Without it the runner offers no `loom_*` tool.                         |
-| `--commands-url`            | The host's command endpoint behind `list_commands` and `run_command` for Fabric runs. Without it the runner offers neither.       |
-| `--commands-actor`          | The actor a Fabric run's commands run as, passed to the host as given. Goes with `--commands-url`.                                |
-| `--tools`                   | Comma-separated tool names the runner offers. Defaults to what its configuration backs.                                           |
-| `--max-concurrent`          | How many runs the process holds at once. Defaults to 1.                                                                           |
-| `--lease-seconds`           | How far a claim's lease reaches past the run's last durable write. Defaults to 300.                                               |
-| `--work-root`               | Where run workspaces and artifacts go. Defaults to `$CF_HARNESS_HOME/agent-runs`, falling back to `$HOME/.cf-harness/agent-runs`. |
-| `--model`                   | The model name passed to `cf-harness`.                                                                                            |
-| `--local-jobs-socket`       | Serve local jobs on this Unix socket (see [Local jobs](#local-jobs)). Off unless named.                                           |
-| `--local-job-profiles`      | The host-owned JSON file naming the profiles local jobs run under. Required with `--local-jobs-socket`.                           |
-| `--local-jobs-store`        | The local job store. Defaults to `jobs.sqlite` beside the socket.                                                                 |
-| `--max-concurrent-local`    | How many local jobs run at once, beside and apart from `--max-concurrent`. Defaults to 2.                                         |
-| `--local-only`              | Serve local jobs and start no Fabric lane; `--identity` and `--api-url` are then not needed.                                      |
+| Option                      | Meaning                                                                                                                                                                                   |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--identity`, `CF_IDENTITY` | The keyfile of the user whose requests this runner runs.                                                                                                                                  |
+| `--api-url`, `CF_API_URL`   | The toolshed serving that user's home space.                                                                                                                                              |
+| `--local-api-url`           | The toolshed the runner sits beside, recorded as the runner's `host`. Defaults to `--api-url`.                                                                                            |
+| `--loom-retrieval-config`   | The host-owned JSON file backing the read-only Loom tools. Without it the runner offers no `loom_*` tool.                                                                                 |
+| `--commands-url`            | The host's command endpoint behind `list_commands` and `run_command` for Fabric runs. Without it the runner offers neither.                                                               |
+| `--commands-actor`          | The actor a Fabric run's commands run as, passed to the host as given. Goes with `--commands-url`.                                                                                        |
+| `--tools`                   | Comma-separated tool names the runner offers. Defaults to what its configuration backs.                                                                                                   |
+| `--max-concurrent`          | How many runs the process holds at once. Defaults to 1.                                                                                                                                   |
+| `--lease-seconds`           | How far a claim's lease reaches past the run's last durable write. Defaults to 300.                                                                                                       |
+| `--work-root`               | Where run workspaces and artifacts go. Defaults to `$CF_HARNESS_HOME/agent-runs`, falling back to `$HOME/.cf-harness/agent-runs`.                                                         |
+| `--model`                   | The model name passed to `cf-harness`.                                                                                                                                                    |
+| `--local-jobs-socket`       | Serve local jobs on this Unix socket (see [Local jobs](#local-jobs)). Off unless named.                                                                                                   |
+| `--local-job-profiles`      | The host-owned JSON file naming the profiles local jobs run under. Required with `--local-jobs-socket`.                                                                                   |
+| `--local-jobs-store`        | The local job store. Defaults to `jobs.sqlite` beside the socket.                                                                                                                         |
+| `--max-concurrent-local`    | How many local jobs run at once, beside and apart from `--max-concurrent`. Defaults to 2.                                                                                                 |
+| `--local-only`              | Serve local jobs and start no Fabric lane; `--identity` and `--api-url` are then not needed.                                                                                              |
+| `--host-sends-wants`        | The command host sends each change to its wants, and `POST /wants/delivered` after each start, which queued jobs that read the person's consent wait for (see [Local jobs](#local-jobs)). |
 
 The model provider is the one `cf-harness` resolves, from
 `CF_HARNESS_MODEL_PROVIDER` and then the persisted preference in its harness
@@ -2752,8 +2760,9 @@ checkpoint. A checkpoint lets waiting messages open a follow-up; without one,
 they drop as `interrupted`. Requests receive 503 until initialization completes.
 
 The door is HTTP on the Unix socket, mode 0600, with a bearer token in
-`<socket>.token`, also 0600 and minted at each start: reaching the socket is the
-authority. A caller enqueues
+`<socket>.token`, also 0600, minted at each start and renamed into place whole,
+which a command host watching the directory takes as the sign that the runner
+started: reaching the socket is the authority. A caller enqueues
 `{caller, profile, idempotencyKey, task,
 instructions?, context?, resultSchema?, tools?, maxModelTurns?, maxInputBytes?,
 maxOutputTokens?, imageAttachments?, depth?, tags?, domains?, reasoningEffort?,
@@ -2763,20 +2772,26 @@ with `GET /jobs/<id>` or the newest with `GET /jobs?limit=n` (narrowed to one
 caller's or one profile's jobs with `caller=` and `profile=`), stops one with
 `POST /jobs/<id>/cancel`, and watches one with
 `GET /jobs/<id>/events?after=<seq>`, a stream of server-sent events that ends
-after the job's terminal state. A request's `depth` (`quick`, `standard` or
-`deep`), `tags` and `domains` say how far to take the task, what kind of work it
-is and where it happens, each of the last two in place of the harness's
-classification. `domains: []` states no domain; `tags` must name at least one
-known tag. They grant nothing. `reasoningEffort` may lower the profile's, never
-raise it. `GET /health` keeps `lanes.local` and `lanes.fabric` as booleans and
-adds `readiness.local` and `readiness.fabric`, each `{state, since, reason}`.
-States are `starting`, `up`, `down`, or `refused`; `since` is an ISO timestamp
-of the last state or reason change. `reason` is null for an up lane. Fabric
-remains `starting` until its first successful queue scan; `--local-only` leaves
-it `down` with that reason, and a failed start leaves it `refused` with the
-error. Observed queue scan or record-follow failures mark it `down`; a
-successful scan marks it `up`. An idle queue is healthy: this does not detect a
-subscription that silently stops delivering changes.
+after the job's terminal state. The command host tells the runner of each change
+to a want that has had a job with `POST /wants/<id>/changed`, exactly
+`{person, live, grant}`, which ends the want's standing grant in the jobs that
+hold it once it no longer covers their words, and, once the want is no longer
+live, the browsing scopes whose latest job runs it, and which ends with
+`POST /wants/delivered` after a start; `docs/specs/agent-browsing-sessions.md`,
+"Hearing that a want changed", says how. A request's `depth` (`quick`,
+`standard` or `deep`), `tags` and `domains` say how far to take the task, what
+kind of work it is and where it happens, each of the last two in place of the
+harness's classification. `domains: []` states no domain; `tags` must name at
+least one known tag. They grant nothing. `reasoningEffort` may lower the
+profile's, never raise it. `GET /health` keeps `lanes.local` and `lanes.fabric`
+as booleans and adds `readiness.local` and `readiness.fabric`, each
+`{state, since, reason}`. States are `starting`, `up`, `down`, or `refused`;
+`since` is an ISO timestamp of the last state or reason change. `reason` is null
+for an up lane. Fabric remains `starting` until its first successful queue scan;
+`--local-only` leaves it `down` with that reason, and a failed start leaves it
+`refused` with the error. Observed queue scan or record-follow failures mark it
+`down`; a successful scan marks it `up`. An idle queue is healthy: this does not
+detect a subscription that silently stops delivering changes.
 
 The listing also accepts `contextKey` and `contextValue` together: a simple
 identifier naming a top-level context field, and the string it equals or its
@@ -2893,9 +2908,12 @@ them in its prompt.
 
 Each root assistant message with nonempty content emits one `text {turn, text}`
 event, whole and without truncation or coalescing, in order with its steps.
-Delegated assistant text is not emitted. Turns start at this job's first model
-call, including on follow-ups. The store keeps these events durably, so a job's
-event history holds its assistant text. Reasoning is not emitted.
+Where the run tracks a label of its model context, each `text`, `step` and
+`command` event also carries `label`, the label of the context it was written
+in: the root loop's, or a child's for a child's event. Delegated assistant text
+is not emitted. Turns start at this job's first model call, including on
+follow-ups. The store keeps these events durably, so a job's event history holds
+its assistant text. Reasoning is not emitted.
 
 After each completed model call, including descendant calls, a
 `usage {usage, coverage}` event reports cumulative usage for this run. Its

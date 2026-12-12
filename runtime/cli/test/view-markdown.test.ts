@@ -11,7 +11,10 @@ import {
   highlightMarkdownLines,
   markdownDocument,
 } from "../lib/view/languages/markdown/markdown.ts";
-import { languageForFile } from "../lib/view/languages/language.ts";
+import {
+  languageForFile,
+  prepareLanguages,
+} from "../lib/view/languages/language.ts";
 import { parseDiff } from "../lib/view/diff.ts";
 import {
   buildDiffDocument,
@@ -21,6 +24,9 @@ import {
 import { createDiffHighlighter } from "../lib/view/diffedit.ts";
 import { spanStyle } from "../lib/view/highlight.ts";
 import { describe, it, test } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 test("markdown: language metadata recognizes markdown extensions", () => {
   assertEquals(languageForFile("README.md").id, "markdown");

@@ -7,9 +7,10 @@
  * `LIVE_PAGE_CLIENT` and keeps everything that changes inside its `<main>`
  * element, apart from the tab's favicon. The page opens an event stream naming
  * itself, `/events?page=<its path and query>`. On every serving tick the server
- * sends a heartbeat down that stream and renders the page again, and whenever
- * the new markup differs from what it sent before, it sends the edits that make
- * the one into the other (`sent-text.ts`). A page that has just connected is
+ * sends a heartbeat down that stream and renders the page again, as it does
+ * whenever a view the page may show changes, and whenever the new markup
+ * differs from what it sent before, it sends the edits that make the one into
+ * the other (`sent-text.ts`). A page that has just connected is
  * sent the whole markup. The page brings its `<main>` up to date with the one
  * in the new markup (`updateMain`). Every page event also names the version the
  * server is serving, and a page built by a different version reloads instead,
@@ -80,6 +81,9 @@ export interface LivePages {
   /** The event stream for the page `url` names in its `page` parameter. */
   open(url: URL): Response;
 
+  /** Renders every open page again, for a change to what it may show. */
+  render(): Promise<void>;
+
   /** Sends a heartbeat to every open page, then renders each again. */
   tick(): Promise<void>;
 }
@@ -135,6 +139,10 @@ export function livePages(
       );
     }
   };
+  const renderAll = async (): Promise<void> => {
+    await Promise.all([...watched].map(([key, page]) => render(key, page)));
+  };
+
 
   return {
     open(url: URL): Response {
@@ -178,10 +186,12 @@ export function livePages(
       });
     },
 
-    async tick(): Promise<void> {
+    render: renderAll,
+
+    tick(): Promise<void> {
       const beat = `event: ping\ndata: ${++beats}\n\n`;
       for (const page of watched.values()) deliver(page.clients, beat);
-      await Promise.all([...watched].map(([key, page]) => render(key, page)));
+      return renderAll();
     },
   };
 }
@@ -249,7 +259,7 @@ export interface LivePageContent {
   /** The styles the page needs beyond those every drill-down page has. */
   styles: string;
   /** The markup beside the name: what the page shows, and its age. */
-  head: string;
+  head?: string;
   /** The markup of the rest of the page. */
   body: string;
   /** The page's own script, as source, run before it follows updates. */
@@ -282,7 +292,7 @@ ${DETAIL_PAGE_STYLES}
 ${LIVE_PAGE_STYLES}
 ${content.styles}
 </style></head><body><main>
-  <div class="top"><a class="back" href="/">← dashboard</a><b>${content.heading ?? content.title}</b>${LIVE_PAGE_BADGE}<span>${content.head}</span></div>
+  <div class="top"><a class="back" href="/">← dashboard</a><b>${content.heading ?? content.title}</b>${LIVE_PAGE_BADGE}<span>${content.head ?? ""}</span></div>
   ${content.body}
 </main>
 ${dashboardThemeToggle()}

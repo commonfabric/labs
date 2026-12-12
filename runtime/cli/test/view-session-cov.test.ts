@@ -20,6 +20,10 @@ import { overlayBox, renderFrame, type ViewState } from "../lib/view/render.ts";
 import type { Document } from "../lib/view/model.ts";
 import { frameTop, maxTop } from "../lib/view/actions.ts";
 import { test } from "@commonfabric/test-support/test";
+import { prepareLanguages } from "../lib/view/languages/language.ts";
+import { typeScriptLanguage } from "../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 //
 // key helpers

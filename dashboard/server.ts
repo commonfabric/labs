@@ -34,7 +34,8 @@ import type { GitHubDelivery } from "@commonfabric/github-webhooks/relay";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { CI_WORKFLOW, PORT, REPO, TICK_MS } from "./config.ts";
-import { latestCiJobs, TILES } from "./registry.ts";
+import { ARRANGEMENTS, latestCiJobs, TILES } from "./registry.ts";
+import { tileCopies } from "./board-fit.ts";
 import { changesRunSource, makeCtx } from "./ctx.ts";
 import { RunLists } from "./github-runs.ts";
 import { type GitHubWebhooks, githubWebhooks } from "./github-webhooks.ts";
@@ -59,6 +60,7 @@ import {
   type TileView,
 } from "./types.ts";
 import { livePages } from "./live-page.ts";
+import { tilePageRoute } from "./tile-page.ts";
 import { dashboardRunnersGitHub, RunnersFeed } from "./runners-feed.ts";
 import { runnersPage } from "./runners-page.ts";
 import {
@@ -74,15 +76,27 @@ import {
   DashboardMessageStore,
 } from "./dashboard-message.ts";
 
+// The tiles the dashboard shows, and the pages of those it leaves to pages of
+// their own, with their labels.
+const DASHBOARD_TILES = TILES.filter((tile) => !tile.page);
+// How many times the page shows each of them at once.
+const TILE_COPIES = tileCopies(ARRANGEMENTS);
+const TILE_PAGES = TILES.flatMap((tile) => tile.page ? [tile.page] : []);
+const PAGE_TILE_LABELS = new Set(
+  TILES.flatMap((tile) => tile.page ? [tile.label] : []),
+);
+
 const ctx = makeCtx(
   greenBranchOf,
   new RunLists(dashboardCacheFile("fabric-wall-run-lists-tiles.json")),
 );
 // The runners page's feed, which `start()` binds to the relay it follows.
+const RUNNERS_RECENT_FILE = dashboardCacheFile("fabric-wall-runners-recent.json");
 let runnersFeed = new RunnersFeed(
   dashboardRunnersGitHub(),
   githubWebhooks,
   SERVING_VERSION,
+  RUNNERS_RECENT_FILE,
 );
 const views = new Map<string, TileView>();
 const lastRun = new Map<string, number>();
@@ -120,7 +134,7 @@ export function nextFaviconRedSince(
 
 function updateFaviconRedSince(now: number, recoveryIsSettled = true): void {
   const status = faviconStatus(
-    TILES.flatMap((tile) => {
+    DASHBOARD_TILES.flatMap((tile) => {
       const view = views.get(tile.label);
       return view ? [activeTileView(tile, view).status] : [];
     }),
@@ -132,7 +146,6 @@ function updateFaviconRedSince(now: number, recoveryIsSettled = true): void {
 
 interface DashboardUpdate {
   gridHtml: string;
-  wideHtml: string;
   ageSeconds: number;
   shellVersion: string;
   faviconStatus: FaviconStatus;
@@ -143,12 +156,13 @@ interface DashboardUpdate {
 
 function dashboardUpdate(currentViews: ReadonlyMap<string, TileView> = views): DashboardUpdate {
   const grid: string[] = [];
-  const wide: string[] = [];
   const statuses: TileView["status"][] = [];
-  for (const t of TILES) {
+  for (const t of DASHBOARD_TILES) {
     const v = activeTileView(t, currentViews.get(t.label) ?? { status: "unknown" });
     statuses.push(v.status);
-    (t.wide ? wide : grid).push(renderTile(t.label, v, t.wide));
+    for (let copy = 0; copy < (TILE_COPIES.get(t.label) ?? 1); copy++) {
+      grid.push(renderTile(t.label, v, copy));
+    }
   }
   const now = Date.now();
   const ageSeconds = lastChange
@@ -156,7 +170,6 @@ function dashboardUpdate(currentViews: ReadonlyMap<string, TileView> = views): D
     : 0;
   return {
     gridHtml: grid.join(""),
-    wideHtml: wide.join(""),
     ageSeconds,
     shellVersion: SERVING_VERSION,
     faviconStatus: faviconStatus(statuses),
@@ -187,9 +200,8 @@ async function refreshDashboardMessage(): Promise<boolean> {
  * A `DashboardUpdate` as the event stream carries it: its markup as the edits
  * from the markup the same stream carried before.
  */
-export interface DashboardEvent extends Omit<DashboardUpdate, "gridHtml" | "wideHtml"> {
+export interface DashboardEvent extends Omit<DashboardUpdate, "gridHtml"> {
   gridHtml: SentText;
-  wideHtml: SentText;
 }
 
 type Client = ReadableStreamDefaultController<Uint8Array>;
@@ -202,7 +214,6 @@ const encodeUpdate = (before: DashboardUpdate | undefined, update: DashboardUpda
   const event: DashboardEvent = {
     ...update,
     gridHtml: textToSend(before?.gridHtml, update.gridHtml),
-    wideHtml: textToSend(before?.wideHtml, update.wideHtml),
   };
   return enc.encode(`event: update\ndata: ${JSON.stringify(event)}\n\n`);
 };
@@ -373,10 +384,12 @@ function activeTileView(tile: Tile, view: TileView): TileView {
 
 function grayStaleTileUpdates(now: number): void {
   const newlyStale: string[] = [];
+  const descriptions: string[] = [];
   for (const [label, active] of activeTileUpdates) {
     if (active.stale || now - active.startedAt < STALE_UPDATE_MS) continue;
     active.stale = true;
-    newlyStale.push(`"${label}" (${Math.max(0, now - active.startedAt)} ms)`);
+    newlyStale.push(label);
+    descriptions.push(`"${label}" (${Math.max(0, now - active.startedAt)} ms)`);
   }
   if (newlyStale.length) {
     const sources = [...activeRunSourceUpdates];
@@ -384,13 +397,11 @@ function grayStaleTileUpdates(now: number): void {
       `${operation.id} ${operation.path} (${operation.stage}, ${operation.elapsedMs} ms)`
     );
     console.error(
-      `dashboard refresh still pending: tiles ${newlyStale.join(", ")}; ` +
+      `dashboard refresh still pending: tiles ${descriptions.join(", ")}; ` +
         `active run sources ${sources.length ? sources.join(", ") : "none"}; ` +
         `active GitHub operations ${github.length ? github.join(", ") : "none"}`,
     );
-    lastChange = now;
-    updateFaviconRedSince(now, false);
-    broadcast(dashboardUpdate());
+    showChanges(newlyStale, now, false);
   }
 }
 
@@ -500,9 +511,23 @@ function publishViews(collected: { tile: Tile; view: TileView }[], recoveryIsSet
     views.set(tile.label, view);
     lastRun.set(tile.label, now);
   }
-  lastChange = now;
+  showChanges(collected.map(({ tile }) => tile.label), now, recoveryIsSettled);
+}
+
+// Shows the tiles labeled `labels`, whose views changed at `now`, where they
+// are shown: on the dashboard, whose freshness counts only its own tiles, and
+// on the live pages, which may show any tile.
+function showChanges(
+  labels: readonly string[],
+  now: number,
+  recoveryIsSettled: boolean,
+): void {
   updateFaviconRedSince(now, recoveryIsSettled);
-  broadcast(dashboardUpdate());
+  if (labels.some((label) => !PAGE_TILE_LABELS.has(label))) {
+    lastChange = now;
+    broadcast(dashboardUpdate());
+  }
+  void pages.render();
 }
 
 // A tile publishes an intermediate view when one part of its data is ready
@@ -520,9 +545,7 @@ function withChartOnTile(previous: TileView | undefined, view: TileView): TileVi
 function publishIntermediateView(tile: Tile, view: TileView): void {
   const now = Date.now();
   views.set(tile.label, withChartOnTile(views.get(tile.label), view));
-  lastChange = now;
-  updateFaviconRedSince(now, false);
-  broadcast(dashboardUpdate());
+  showChanges([tile.label], now, false);
 }
 
 // One ticker collects every tile that is due (respecting each tile's interval).
@@ -603,8 +626,7 @@ export async function tick(tiles: Tile[] = TILES, sourceCtx: Ctx = ctx) {
       lastActivityRun.set(tile.label, Date.now());
     }
     activityBadges.set(tile.label, badge);
-    lastChange = Date.now();
-    broadcast(dashboardUpdate());
+    showChanges([tile.label], Date.now(), false);
   };
 
   // Source fetches and dependent collections run independently. Each tile
@@ -746,8 +768,8 @@ export function resetBoardForTest(): void {
   faviconRedSince = null;
 }
 
-// The drill-down routes the tiles declare, and the repository pages, which
-// read what the board holds now.
+// The drill-down routes the tiles declare, and the pages of tiles shown on
+// their own and of the repositories, which read what the board holds now.
 const board: Board = {
   tiles: TILES,
   view: (tile) => {
@@ -763,7 +785,16 @@ const board: Board = {
     };
   },
 };
-const routes = [...TILES.flatMap((t) => t.routes ?? []), repoPagesRoute(board, latestCiJobs)];
+const routes = [
+  ...TILES.flatMap((t) => t.routes ?? []),
+  ...TILES.flatMap((t) =>
+    t.page
+      ? [tilePageRoute(t.label, t.page, () =>
+        activeTileView(t, views.get(t.label) ?? { status: "unknown" }))]
+      : []
+  ),
+  repoPagesRoute(board, latestCiJobs),
+];
 const pages = livePages(routes);
 
 // How often the page actually updates, which the client colors the "updated"
@@ -772,20 +803,21 @@ const pages = livePages(routes);
 // interval elapses (and collection latency pushes that to the tick after that), so
 // the real cadence for the fastest tile is its interval plus a tick, not the bare
 // interval.
-const REFRESH_MS = minOf(TILES.map((t) => t.intervalMs)) + TICK_MS;
+const REFRESH_MS = minOf(DASHBOARD_TILES.map((t) => t.intervalMs)) + TICK_MS;
 
 export function page(currentViews: ReadonlyMap<string, TileView> = views): string {
   const update = dashboardUpdate(currentViews);
   return shell(
     update.gridHtml,
-    update.wideHtml,
     update.ageSeconds,
     REFRESH_MS,
     SERVING_VERSION,
     update.faviconStatus,
+    ARRANGEMENTS,
     update.faviconRedSince,
     update.faviconRedAgeMs,
     update.message,
+    TILE_PAGES,
   );
 }
 
@@ -924,7 +956,7 @@ export function start(
     onListen: () => console.log(`\n  Dashboard LIVE:  http://localhost:${PORT}\n  ${TILES.length} tiles registered.\n`),
   }, handle);
   if (webhooks !== githubWebhooks) {
-    runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), webhooks, SERVING_VERSION);
+    runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), webhooks, SERVING_VERSION, RUNNERS_RECENT_FILE);
   }
   // Taken in once every other listener, the run lists among them, has taken
   // the delivery in.

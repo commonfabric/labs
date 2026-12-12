@@ -3171,12 +3171,300 @@ describe("stage D seal-into-wave", () => {
       const homeSeqBefore = Engine.serverSeq(engine);
       const outcome = await wave.commitWave(failingSink);
       await wave.settled();
-      expect(outcome.aborted).toBe("foreign-commit-failed");
+      // The refused batch carries the one event's writes, so that event
+      // withdraws whole, and the wave has nothing left to commit.
+      expect(outcome.aborted).toBeUndefined();
       expect(outcome.requeuedEventIds).toEqual(["e-prov"]);
+      expect(outcome.committedEventIds).toEqual([]);
       // The home commit never landed: the event stays unconsequenced and
       // replays (§2b).
       expect(Engine.serverSeq(engine)).toBe(homeSeqBefore);
     }
+  });
+
+  it("isolates a refused foreign batch to the event whose write it refuses, and commits the other event's crossing and home writes", async () => {
+    const foreignSigner = await Identity.fromPassphrase(
+      "wave foreign isolation",
+    );
+    const foreign = foreignSigner.did() as MemorySpace;
+    const foreignEngine = await server.engineForSpace(foreign);
+    seedGenesisAcl(foreignEngine, foreign);
+    const lease = await liveLease();
+    const engines = new Map<MemorySpace, Engine.Engine>([
+      [space, engine],
+      [foreign, foreignEngine],
+    ]);
+
+    const wave = newWave({ lease });
+    runtime.installSealDestination(wave);
+    const crossing = async (eventId: string) => {
+      const foreignCell = runtime.getCell<{ value: number }>(
+        foreign,
+        `isolation-foreign-${eventId}`,
+        undefined,
+      );
+      const homeCell = runtime.getCell<{ value: number }>(
+        space,
+        `isolation-home-${eventId}`,
+        undefined,
+      );
+      const tx = runtime.edit();
+      stampWaveRunContext(tx, {
+        actionId: `provision/${eventId}`,
+        kind: "event-handler",
+        eventId,
+        acting: { user: "did:key:alice", session: "sess-1" },
+        capabilityRef: "cap:test-grant",
+      });
+      tx.enableMultiSpaceWrites?.([foreign, space]);
+      foreignCell.withTx(tx).set({ value: 1 });
+      homeCell.withTx(tx).set({ value: 2 });
+      expect((await tx.commit().settled).error).toBeUndefined();
+      return {
+        foreignId: foreignCell.getAsNormalizedFullLink().id,
+        homeId: homeCell.getAsNormalizedFullLink().id,
+      };
+    };
+    const good = await crossing("e-good");
+    const bad = await crossing("e-bad");
+    runtime.clearSealDestination();
+
+    // The owner refuses, naming no operation, any batch carrying the bad
+    // event's crossing, as a route answers for an owner's refusal.
+    const inner = new EngineWaveCommitSink({
+      engineFor: (s) => engines.get(s)!,
+      sessionId: executionLeaseHolder(`service:${space}`),
+    });
+    const foreignAttempts: number[] = [];
+    const refusingSink: WaveCommitSink = {
+      currentHeads: (s, docs) => inner.currentHeads(s, docs),
+      concurrentWritePaths: (s, doc, since) =>
+        inner.concurrentWritePaths(s, doc, since),
+      commitWave: (
+        batch,
+      ): Promise<Result<{ seq: number }, WaveCommitRejection>> => {
+        if (!batch.home) foreignAttempts.push(batch.operations.length);
+        if (
+          !batch.home &&
+          batch.operations.some((op) => "id" in op && op.id === bad.foreignId)
+        ) {
+          return Promise.resolve({
+            error: {
+              name: "WaveCommitRejected",
+              message: "injected foreign refusal",
+            },
+          });
+        }
+        return inner.commitWave(batch);
+      },
+    };
+    const outcome = await wave.commitWave(refusingSink);
+    await wave.settled();
+
+    expect(outcome.aborted).toBeUndefined();
+    expect(foreignAttempts).toEqual([2, 1]);
+    expect(outcome.committedEventIds).toEqual(["e-good"]);
+    expect(outcome.requeuedEventIds).toEqual(["e-bad"]);
+    expect(outcome.isolatedRejections).toEqual([]);
+    const head = (target: Engine.Engine, id: string) =>
+      Engine.selectDocHead(target, { id, scopeKey: "space" });
+    expect(head(foreignEngine, good.foreignId)).toBeGreaterThan(0);
+    expect(head(engine, good.homeId)).toBeGreaterThan(0);
+    expect(head(foreignEngine, bad.foreignId)).toBe(0);
+    expect(head(engine, bad.homeId)).toBe(0);
+  });
+
+  describe("given a refused foreign batch carrying one event's writes", () => {
+    /**
+     * Seals, into a new wave, a served event that writes into a foreign
+     * space and its home, and a home-only event beside it; commits the wave
+     * to a sink that refuses every foreign batch with `rejection`. Returns
+     * the outcome and the head of each event's home document.
+     */
+    const commitRefusedCrossing = async (rejection: WaveCommitRejection) => {
+      const foreignSigner = await Identity.fromPassphrase(
+        "wave foreign single unit",
+      );
+      const foreign = foreignSigner.did() as MemorySpace;
+      const foreignEngine = await server.engineForSpace(foreign);
+      seedGenesisAcl(foreignEngine, foreign);
+      const lease = await liveLease();
+      const engines = new Map<MemorySpace, Engine.Engine>([
+        [space, engine],
+        [foreign, foreignEngine],
+      ]);
+      const wave = newWave({ lease });
+      runtime.installSealDestination(wave);
+      const streamEntry = {
+        sidecarId: "of:single-unit-sidecar",
+        index: 0,
+        seq: 2,
+      };
+      const crossingHome = runtime.getCell<{ value: number }>(
+        space,
+        "single-unit-crossing-home",
+        undefined,
+      );
+      const crossingTx = runtime.edit();
+      stampWaveRunContext(crossingTx, {
+        actionId: "provision/crossing",
+        kind: "event-handler",
+        eventId: "e-crossing",
+        streamEntry,
+        acting: { user: "did:key:alice", session: "sess-1" },
+        capabilityRef: "cap:test-grant",
+      });
+      crossingTx.enableMultiSpaceWrites?.([foreign, space]);
+      runtime.getCell<{ value: number }>(
+        foreign,
+        "single-unit-crossing-foreign",
+        undefined,
+      ).withTx(crossingTx).set({ value: 1 });
+      crossingHome.withTx(crossingTx).set({ value: 2 });
+      expect((await crossingTx.commit().settled).error).toBeUndefined();
+      const homeOnly = runtime.getCell<{ value: number }>(
+        space,
+        "single-unit-home-only",
+        undefined,
+      );
+      const homeTx = runtime.edit();
+      stampWaveRunContext(homeTx, {
+        actionId: "handle/home-only",
+        kind: "event-handler",
+        eventId: "e-home",
+      });
+      homeOnly.withTx(homeTx).set({ value: 3 });
+      expect((await homeTx.commit().settled).error).toBeUndefined();
+      runtime.clearSealDestination();
+
+      const inner = new EngineWaveCommitSink({
+        engineFor: (s) => engines.get(s)!,
+        sessionId: executionLeaseHolder(`service:${space}`),
+      });
+      const refusingSink: WaveCommitSink = {
+        currentHeads: (s, docs) => inner.currentHeads(s, docs),
+        concurrentWritePaths: (s, doc, since) =>
+          inner.concurrentWritePaths(s, doc, since),
+        commitWave: (
+          batch,
+        ): Promise<Result<{ seq: number }, WaveCommitRejection>> =>
+          batch.home
+            ? inner.commitWave(batch)
+            : Promise.resolve({ error: rejection }),
+      };
+      const outcome = await wave.commitWave(refusingSink);
+      await wave.settled();
+      const head = (cell: typeof homeOnly) =>
+        Engine.selectDocHead(engine, {
+          id: cell.getAsNormalizedFullLink().id,
+          scopeKey: "space",
+        });
+      return {
+        outcome,
+        streamEntry,
+        crossingHead: head(crossingHome),
+        homeOnlyHead: head(homeOnly),
+      };
+    };
+
+    it("withdraws that event, holds it to the failed-state budget, and commits the event beside it, given a refusal naming no operation", async () => {
+      const { outcome, streamEntry, crossingHead, homeOnlyHead } =
+        await commitRefusedCrossing({
+          name: "WaveCommitRejected",
+          message: "injected foreign refusal",
+        });
+
+      expect(outcome.aborted).toBeUndefined();
+      expect(outcome.requeuedEventIds).toEqual(["e-crossing"]);
+      expect(outcome.committedEventIds).toEqual(["e-home"]);
+      expect(outcome.isolatedRejections).toEqual([
+        { eventId: "e-crossing", streamEntry },
+      ]);
+      expect(outcome.provenNoCommitDeliveryFailures).toEqual([]);
+      expect(crossingHead).toBe(0);
+      expect(homeOnlyHead).toBeGreaterThan(0);
+    });
+
+    it("ends that event as a deterministic refusal, given a terminal refusal naming its operation", async () => {
+      const { outcome, streamEntry, homeOnlyHead } =
+        await commitRefusedCrossing({
+          name: "AclDocumentWriteRefused",
+          message: "injected foreign ACL refusal",
+          failedOperation: 0,
+        });
+
+      expect(outcome.aborted).toBeUndefined();
+      expect(outcome.committedEventIds).toEqual(["e-home"]);
+      expect(outcome.isolatedRejections).toEqual([]);
+      expect(outcome.provenNoCommitDeliveryFailures).toEqual([{
+        eventId: "e-crossing",
+        streamEntry,
+        failureClass: "protocol",
+        recoveryEpoch: "acl-document-write",
+        permanentEvidence: true,
+      }]);
+      expect(homeOnlyHead).toBeGreaterThan(0);
+    });
+
+    it("holds that event to the failed-state budget, given a terminal refusal naming an operation the batch does not hold", async () => {
+      const { outcome, streamEntry } = await commitRefusedCrossing({
+        name: "AclDocumentWriteRefused",
+        message: "injected foreign ACL refusal",
+        failedOperation: 99,
+      });
+
+      expect(outcome.provenNoCommitDeliveryFailures).toEqual([]);
+      expect(outcome.isolatedRejections).toEqual([
+        { eventId: "e-crossing", streamEntry },
+      ]);
+    });
+  });
+
+  it("records the served event of a wave whose one unit the sink refuses naming no operation", async () => {
+    const lease = await liveLease();
+    const wave = newWave({ lease });
+    runtime.installSealDestination(wave);
+    const cell = runtime.getCell<{ value: number }>(
+      space,
+      "isolation-alone",
+      undefined,
+    );
+    const streamEntry = { sidecarId: "of:isolation-sidecar", index: 0, seq: 2 };
+    const tx = runtime.edit();
+    stampWaveRunContext(tx, {
+      actionId: "handle-alone",
+      kind: "event-handler",
+      eventId: "e-alone",
+      streamEntry,
+    });
+    cell.withTx(tx).set({ value: 1 });
+    expect((await tx.commit().settled).error).toBeUndefined();
+    runtime.clearSealDestination();
+
+    const inner = newSink();
+    const refusingSink: WaveCommitSink = {
+      currentHeads: (s, docs) => inner.currentHeads(s, docs),
+      concurrentWritePaths: (s, doc, since) =>
+        inner.concurrentWritePaths(s, doc, since),
+      commitWave: (): Promise<Result<{ seq: number }, WaveCommitRejection>> =>
+        Promise.resolve({
+          error: {
+            name: "WaveCommitRejected",
+            message: "injected untyped refusal",
+          },
+        }),
+    };
+    const seqBefore = Engine.serverSeq(engine);
+    const outcome = await wave.commitWave(refusingSink);
+    await wave.settled();
+
+    expect(outcome.aborted).toBe("rejected");
+    expect(outcome.requeuedEventIds).toEqual(["e-alone"]);
+    expect(outcome.isolatedRejections).toEqual([
+      { eventId: "e-alone", streamEntry },
+    ]);
+    expect(outcome.provenNoCommitDeliveryFailures).toEqual([]);
+    expect(Engine.serverSeq(engine)).toBe(seqBefore);
   });
 
   it("an unresolvable foreign space withdraws exactly its own crossings: the handler requeues, the derivation drops, a home-only contribution commits, and no batch reaches the failed space (protocol.md §2b; the F1b fix)", async () => {

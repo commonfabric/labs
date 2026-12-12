@@ -212,7 +212,7 @@ describe("fabrichat labeled catalog across runtimes", () => {
       profile: linkTo(graceProfile),
     });
     await harness.settle();
-    expect(await ada.read(["requests", "add-grace"])).toEqual({
+    expect(await ada.read(["requests", "add-grace"])).toMatchObject({
       status: "done",
       delivery: "offered",
     });

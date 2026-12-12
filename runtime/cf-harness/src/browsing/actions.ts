@@ -71,6 +71,7 @@ import {
   browsingCeilingOf,
   browsingHoldsPersonsState,
   browsingHoldsReleasedValue,
+  browsingInertLabel,
   browsingReleasableToResearch,
   browsingReleasableToSite,
   browsingResultConfidentiality,
@@ -276,10 +277,11 @@ export type SessionOpenOutcome =
     session: BrowsingSessionRecord;
 
     /**
-     * The label of how the session's site was chosen: empty for an address the
-     * main agent wrote, and a URL reference's label, less its address's.
+     * The label of how the session's site was chosen, empty for an address the
+     * main agent wrote and a URL reference's label, less its address's, joined
+     * with what its first load tells by the session's having opened.
      */
-    siteLabel: readonly CfcConfClause[];
+    confidentiality: readonly CfcConfClause[];
   }
   | BrowsingRefusal;
 
@@ -295,7 +297,7 @@ const HOLDS_STATE =
  * Takes `request` through the steps the module header lists, performs it if
  * every one passes, and records a receipt either way.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
 export const performBlindAction = (
   deps: BlindActionDeps,
   request: BlindActionRequest,
@@ -484,6 +486,7 @@ export const performBlindAction = (
       request.session,
       planned.operation,
       deps.signal,
+      consented.grant,
     );
     if (result.status !== "ok") {
       return {
@@ -659,6 +662,7 @@ const performElevated = (
       request.session,
       operation,
       deps.signal,
+      consented.grant,
     );
     const confidentiality = [
       ...deps.sessions.confidentialityOf(current(), result.page),
@@ -744,13 +748,14 @@ export const performSessionOpen = async (
     return refused("code-checks", HOLDS_STATE, siteLabel);
   }
   const name = deps.sessions.newSessionName(request.kind);
-  const open = async (): Promise<SessionOpenOutcome> => {
+  const open = async (grant?: AbortSignal): Promise<SessionOpenOutcome> => {
     deps.sessions.noteScope(sent);
     deps.sessions.noteSent(name, sent);
     const result = await deps.sessions.perform(
       name,
       { action: "session-open", kind: request.kind, url: target },
       deps.signal,
+      grant,
     );
     const opened = deps.sessions.session(name);
     // A session that did not open tells of the page its first load reached,
@@ -778,7 +783,17 @@ export const performSessionOpen = async (
     }
     return opened === undefined
       ? { outcome: "failed", code: "session-ended", confidentiality: siteLabel }
-      : { outcome: "performed", session: opened, siteLabel };
+      : {
+        outcome: "performed",
+        session: opened,
+        // That it opened, a fixed fact, tells of its first load.
+        confidentiality: [
+          ...siteLabel,
+          ...browsingInertLabel(
+            deps.sessions.confidentialityOf(opened, undefined),
+          ).confidentiality ?? [],
+        ],
+      };
   };
   if (request.kind === "read-only") {
     return browsingReleasableToResearch(
@@ -826,12 +841,12 @@ export const performSessionOpen = async (
     if (consented.refusal !== undefined) {
       return consented.refusal;
     }
-    const outcome = await open();
+    const outcome = await open(consented.grant);
     if (outcome.outcome === "performed") {
       receipt.site = outcome.session.site;
     }
     return outcome;
-  });
+  }, siteLabel);
 };
 
 /**
@@ -892,15 +907,21 @@ const noteJudged = (
 
 /**
  * Helper for the pipelines, which runs `steps` with a receipt of `base`,
- * completes the receipt from the outcome, as one that failed when they throw,
- * and records it.
+ * completes the receipt from the outcome, and records it with the label of
+ * what decided it, the outcome's. When they throw, the receipt is recorded as
+ * one that failed, without the verdicts and digests the steps decided from
+ * what they read, under `known`, the label of how the action was chosen,
+ * and of what its session shows.
  */
-const withReceipt = async <T extends { outcome: string }>(
+const withReceipt = async <
+  T extends { outcome: string; confidentiality: readonly CfcConfClause[] },
+>(
   deps: BlindActionDeps,
   base:
     & Pick<BrowsingActionReceipt, "session" | "action" | "goal">
     & Partial<Pick<BrowsingActionReceipt, "from" | "reason" | "tier">>,
   steps: (receipt: BrowsingActionReceipt) => Promise<T | BrowsingRefusal>,
+  known: readonly CfcConfClause[] = [],
 ): Promise<T | BrowsingRefusal> => {
   const receipt: BrowsingActionReceipt = {
     type: "action",
@@ -916,7 +937,21 @@ const withReceipt = async <T extends { outcome: string }>(
   try {
     outcome = await steps(receipt);
   } catch (error) {
-    await deps.sessions.receipt({ ...receipt, outcome: "failed" });
+    const record = deps.sessions.session(base.session);
+    const { proposalDigest: _p, actionDigest: _a, ...decided } = receipt;
+    await deps.sessions.receipt({
+      ...decided,
+      verdicts: [],
+      outcome: "failed",
+      label: {
+        confidentiality: [
+          ...known,
+          ...(record === undefined
+            ? []
+            : deps.sessions.confidentialityOf(record, undefined)),
+        ],
+      },
+    });
     throw error;
   }
   receipt.outcome = outcome.outcome === "performed"
@@ -927,6 +962,7 @@ const withReceipt = async <T extends { outcome: string }>(
   if ("step" in outcome) {
     receipt.refusedAt = outcome.step;
   }
+  receipt.label = { confidentiality: [...outcome.confidentiality] };
   await deps.sessions.receipt(receipt);
   return outcome;
 };
@@ -1002,7 +1038,7 @@ const CARD_NEEDS_TLS =
  * payment card number the person wrote on a page of `session` that did not
  * load over verified TLS.
  */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
 const cardProblem = (
   planned: { card?: boolean },
   session: BrowsingSessionRecord | undefined,
@@ -1159,7 +1195,7 @@ const planOperation = (
       // Code sends it only to a page that loaded over verified TLS, which is
       // checked again once the checkers have run. Those who judge it are told
       // of it by its description and its token.
-      // SPEC-PENDING https://github.com/commonfabric/specs/pull/113
+      // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
       const card = deps.sessions.cardRef(value.token);
       if (card !== undefined) {
         if (deps.sessions.session(request.session)?.verified !== true) {
@@ -1280,7 +1316,9 @@ const digestOf = (value: unknown): string =>
 
 /**
  * Helper for the pipelines: step 2, which returns what the consent checker
- * read, with the refusal unless the run's consent covers `proposal`.
+ * read, with the refusal unless the run's consent covers `proposal`. A verdict
+ * given while the run held a standing grant may rest on it, so it comes with
+ * the grant's end (`grant`), which the operation it allows is sent under.
  */
 const consentStep = async (
   deps: BlindActionDeps,
@@ -1297,8 +1335,15 @@ const consentStep = async (
     shown: readonly CfcConfClause[];
   },
   receipt: BrowsingActionReceipt,
-): Promise<{ refusal?: BrowsingRefusal; read: readonly CfcConfClause[] }> => {
+): Promise<
+  {
+    refusal?: BrowsingRefusal;
+    read: readonly CfcConfClause[];
+    grant?: AbortSignal;
+  }
+> => {
   const { goal, action, site, shown } = proposal;
+  const grant = deps.sessions.standingGrantEnds;
   const answer = await deps.runAgent({
     role: "consent-checker",
     site,
@@ -1311,14 +1356,16 @@ const consentStep = async (
     : null;
   receipt.verdicts.push({ by: "consent", verdict });
   const read = answer.confidentiality;
-  return verdict === true ? { read } : {
-    read,
-    refusal: refused(
-      "consent",
-      "the consent checker found the goal outside the person's consent",
+  return verdict === true
+    ? { read, ...(grant !== undefined ? { grant } : {}) }
+    : {
       read,
-    ),
-  };
+      refusal: refused(
+        "consent",
+        "the consent checker found the goal outside the person's consent",
+        read,
+      ),
+    };
 };
 
 /**

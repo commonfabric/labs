@@ -9,16 +9,17 @@
  *
  * Usage: test-order-tomorrow.ts SEED
  *
- * The commit is `GITHUB_SHA` and the run asking is `GITHUB_RUN_ID`. It
+ * The commit is `GITHUB_SHA`, the run asking is `GITHUB_RUN_ID`, and the
+ * runs are those of the repository hosting it (`hostRepository()`). It
  * prints `true` or `false` to standard output, and why to standard error.
  */
 
 import {
   githubGet,
-  REPO,
-  WORKFLOW_FILE,
+  hostRepository,
   type WorkflowRun,
-} from "./ci-check-lib.ts";
+} from "@commonfabric/ci/github";
+import { CI_WORKFLOW, REPO } from "./test-records-config.ts";
 
 /** What the jobs of a run under a seed are listed under, before `/`. */
 export const ORDER_JOB_NAME = "Tomorrow's order";
@@ -73,14 +74,15 @@ async function listed<T>(
   }
 }
 
-/** Whether a run of the CI workflow for a push of `commit` passed. */
+/** Whether a CI run of the repository `repo` for a push of `commit` passed. */
 export async function commitIsGreen(
+  repo: string,
   commit: string,
   get: Get = githubGet,
 ): Promise<boolean> {
   const runs = await listed<WorkflowRun>(
     get,
-    `/repos/${REPO}/actions/workflows/${WORKFLOW_FILE}/runs`,
+    `/repos/${repo}/actions/workflows/${CI_WORKFLOW}/runs`,
     { event: "push", head_sha: commit },
     "workflow_runs",
   );
@@ -88,13 +90,14 @@ export async function commitIsGreen(
 }
 
 /**
- * Whether a run of this workflow other than `self`, created after
- * `since`, started the suites under `seed`, whatever came of them. The
- * jobs of the called CI workflow, listed under the calling job's name and
- * `/`, exist once the suites have started. A run that skipped every job
- * started nothing, so its jobs are not read.
+ * Whether a run of this workflow of the repository `repo` other than
+ * `self`, created after `since`, started the suites under `seed`, whatever
+ * came of them. The jobs of the called CI workflow, listed under the calling
+ * job's name and `/`, exist once the suites have started. A run that skipped
+ * every job started nothing, so its jobs are not read.
  */
 export async function seedHasRun(
+  repo: string,
   seed: number,
   self: number,
   since: Date,
@@ -102,7 +105,7 @@ export async function seedHasRun(
 ): Promise<boolean> {
   const runs = await listed<WorkflowRun>(
     get,
-    `/repos/${REPO}/actions/workflows/${ORDER_WORKFLOW_FILE}/runs`,
+    `/repos/${repo}/actions/workflows/${ORDER_WORKFLOW_FILE}/runs`,
     { created: `>=${since.toISOString()}` },
     "workflow_runs",
   );
@@ -111,7 +114,7 @@ export async function seedHasRun(
     if (run.id === self || run.conclusion === "skipped") continue;
     const jobs = await listed<Job>(
       get,
-      `/repos/${REPO}/actions/runs/${run.id}/jobs`,
+      `/repos/${repo}/actions/runs/${run.id}/jobs`,
       {},
       "jobs",
     );
@@ -121,27 +124,27 @@ export async function seedHasRun(
 }
 
 /**
- * Whether the run `self` at `now` runs the suites at `commit` under
- * `seed`, and why, in a line. A head CI has not passed on leaves the seed
- * to a later green head.
+ * Whether the run `self` of the repository `repo` at `now` runs the suites
+ * at `commit` under `seed`, and why, in a line. A head CI has not passed on
+ * leaves the seed to a later green head.
  */
 export async function decide(
+  repo: string,
   seed: number,
   commit: string,
   self: number,
   now: Date,
   get: Get = githubGet,
 ): Promise<{ run: boolean; reason: string }> {
-  if (!await commitIsGreen(commit, get)) {
+  if (!await commitIsGreen(repo, commit, get)) {
     return {
       run: false,
       reason: `CI has not passed on the head of main, ${commit}; a later ` +
         `green head runs seed ${seed}.`,
     };
   }
-  if (
-    await seedHasRun(seed, self, new Date(now.getTime() - LOOKBACK_MS), get)
-  ) {
+  const since = new Date(now.getTime() - LOOKBACK_MS);
+  if (await seedHasRun(repo, seed, self, since, get)) {
     return { run: false, reason: `Another run has run seed ${seed}.` };
   }
   return { run: true, reason: `Running seed ${seed} at ${commit}.` };
@@ -172,6 +175,7 @@ export async function main(
     return 2;
   }
   const { run, reason } = await decide(
+    hostRepository(REPO, env),
     Number(args[0]),
     commit,
     Number(self),

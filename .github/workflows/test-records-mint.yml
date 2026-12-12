@@ -64,7 +64,6 @@ jobs:
         id: mint
         env:
           TEST_RECORDS_GCP_TOKEN: ${{ steps.auth.outputs.access_token }}
-          TEST_RECORDS_BUCKET: ${{ vars.TEST_RECORDS_BUCKET }}
           MINT_RECIPIENT: ${{ inputs.recipient }}
           MINT_USERNAME: ${{ inputs.username }}
           DISPATCHER: ${{ github.actor }}

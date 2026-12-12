@@ -169,6 +169,9 @@ export function serveFromPort(
           : { compileClaims: shared.compileClaims }),
         ...(moduleCompiler === undefined ? {} : { moduleCompiler }),
         ...(runBeacon === undefined ? {} : { runBeacon }),
+        ...(init.spaceHostMap === undefined
+          ? {}
+          : { spaceHostMap: init.spaceHostMap }),
       }),
       ...(init.policy === undefined ? {} : { policy: init.policy }),
       ...(init.ensureSpaceRoots === undefined

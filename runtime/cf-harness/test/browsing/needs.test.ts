@@ -19,11 +19,11 @@ import {
   needSchemaHoldsString,
   parseNeed,
   parseNeedSchema,
-  personRelease,
   releaseNeedToSite,
   releaseNeedToTask,
   type TaskRelease,
   validateNeedValue,
+  withoutCardNumbers,
 } from "../../src/browsing/needs.ts";
 import {
   browserTaskAtom,
@@ -562,30 +562,22 @@ describe("releaseNeedToTask()", () => {
       task: TASK,
       intentId: "intent-1",
       basis: "uninfluenced",
-      released: 0,
+      counted: 0,
       ...changes,
     };
   };
 
   it("adds the task beside the person in each clause that names them, keeps caveats, and mints evidence that holds the need", () => {
-    const account: CfcConfClause = {
-      anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)],
-    };
+    const shared: CfcConfClause = { anyOf: [OWNER, OTHER] };
     const released = releaseNeedToTask(
-      release({ confidentiality: [OWNER, CONNECTOR_CAVEAT, account] }),
+      release({ confidentiality: [OWNER, CONNECTOR_CAVEAT, shared] }),
     );
 
     expect(released?.value).toBe("94110");
     expect(released?.confidentiality).toEqual([
       { anyOf: [OWNER, browserTaskAtom(TASK)] },
       CONNECTOR_CAVEAT,
-      {
-        anyOf: [
-          OWNER,
-          webAccountDataAtom(PERSON, CLINIC),
-          browserTaskAtom(TASK),
-        ],
-      },
+      { anyOf: [OWNER, OTHER, browserTaskAtom(TASK)] },
     ]);
     expect(released?.integrity).toEqual([
       {
@@ -627,13 +619,48 @@ describe("releaseNeedToTask()", () => {
     expect(releaseNeedToTask(release({ basis: undefined }))).toBeUndefined();
   });
 
-  it("releases the eighth value of a run and not the ninth", () => {
-    expect(releaseNeedToTask(release({ released: MAX_TASK_RELEASES - 1 })))
-      .toBeDefined();
-    expect(releaseNeedToTask(release({ released: MAX_TASK_RELEASES })))
+  it("releases nothing read in a signed-in session", () => {
+    const account: CfcConfClause = {
+      anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)],
+    };
+
+    expect(releaseNeedToTask(release({ confidentiality: [OWNER, account] })))
       .toBeUndefined();
-    for (const released of [NaN, -1, 0.5]) {
-      expect(releaseNeedToTask(release({ released }))).toBeUndefined();
+    expect(releaseNeedToTask(release({ confidentiality: [OWNER] })))
+      .toBeDefined();
+  });
+
+  it("releases nothing that holds a payment card number, and releases the value with words in its place", () => {
+    const note: JSONSchema = { type: "string", maxLength: 80 };
+    const need: Need = { ...OFFICE, schema: note };
+    const card = "4111 1111 1111 1111";
+    const written = `pay with ${card}`;
+    const withCard = generalizeToLevel(written, need.level, "run-finder", []);
+    const removed = withoutCardNumbers(written);
+    const without = generalizeToLevel(removed, need.level, "run-finder", []);
+
+    expect(removed).not.toContain(card);
+    expect(releaseNeedToTask(release({
+      need,
+      value: withCard.value,
+      generalized: withCard.evidence,
+    }))).toBeUndefined();
+    expect(
+      releaseNeedToTask(release({
+        need,
+        value: without.value,
+        generalized: without.evidence,
+      }))?.value,
+    ).toBe(removed);
+  });
+
+  it("releases the value of a run's eighth counted need and not its ninth", () => {
+    expect(releaseNeedToTask(release({ counted: MAX_TASK_RELEASES - 1 })))
+      .toBeDefined();
+    expect(releaseNeedToTask(release({ counted: MAX_TASK_RELEASES })))
+      .toBeUndefined();
+    for (const counted of [NaN, -1, 0.5]) {
+      expect(releaseNeedToTask(release({ counted }))).toBeUndefined();
     }
   });
 
@@ -677,15 +704,15 @@ describe("releaseNeedToTask()", () => {
     ).toEqual([{ anyOf: [OWNER, OTHER, browserTaskAtom(TASK)] }]);
   });
 
-  it("releases nothing for a need that names where its value is, with from or at, and releases the same need without them", () => {
+  it("releases nothing for a need whose value is read at a site, and releases one a search finds or a starter supplies", () => {
     expect(releaseNeedToTask(release({ need: { ...OFFICE } }))).toBeDefined();
+    expect(
+      releaseNeedToTask(release({ need: { ...OFFICE, from: "ref-1" } })),
+    ).toBeDefined();
     expect(
       releaseNeedToTask(
         release({ need: { ...OFFICE, at: { site: CLINIC } } }),
       ),
-    ).toBeUndefined();
-    expect(
-      releaseNeedToTask(release({ need: { ...OFFICE, from: "ref-1" } })),
     ).toBeUndefined();
   });
 
@@ -719,6 +746,17 @@ describe("releaseNeedToSite()", () => {
     intentId: "intent-1",
   };
 
+  it("releases nothing read in a signed-in session", () => {
+    const account: CfcConfClause = {
+      anyOf: [OWNER, webAccountDataAtom(PERSON, CLINIC)],
+    };
+
+    expect(releaseNeedToSite({ ...release, confidentiality: [account] }))
+      .toBeUndefined();
+    expect(releaseNeedToSite({ ...release, confidentiality: [OWNER] }))
+      .toBeDefined();
+  });
+
   it("adds the site beside the person, keeps caveats, and mints ReleaseDecided for the stated-need declassifier", () => {
     expect(releaseNeedToSite(release)).toEqual({
       value: "M-123456",
@@ -740,7 +778,7 @@ describe("releaseNeedToSite()", () => {
     });
   });
 
-  it("releases nothing to a site for a need that names where its value is, with from or at", () => {
+  it("releases nothing to a site for a need whose value is read at a site, and releases one a starter supplies", () => {
     expect(
       releaseNeedToSite({
         ...release,
@@ -752,7 +790,7 @@ describe("releaseNeedToSite()", () => {
         ...release,
         need: { ...release.need, from: "ref-1" },
       }),
-    ).toBeUndefined();
+    ).toBeDefined();
   });
 
   it("releases nothing for a need for the task, a value outside the schema, or a label that is not the person's to add to", () => {
@@ -777,33 +815,5 @@ describe("digestOfValue()", () => {
       digestOfValue({ b: { d: [3], c: 2 }, a: 1 }),
     );
     expect(digestOfValue({ a: 1 })).not.toBe(digestOfValue({ a: 2 }));
-  });
-});
-
-describe("personRelease()", () => {
-  const SITE = releasedToSiteAtom(PERSON, CLINIC);
-
-  it("adds the alternative once to each clause that names the person, and leaves a clause that holds it", () => {
-    const once = personRelease(
-      [OWNER, { anyOf: [OTHER, OWNER] }],
-      PERSON,
-      SITE,
-    );
-    expect(once).toEqual([
-      { anyOf: [OWNER, SITE] },
-      { anyOf: [OTHER, OWNER, SITE] },
-    ]);
-    expect(personRelease(once ?? [], PERSON, SITE)).toEqual(once);
-    // A value released to one site can be released to a second.
-    const second = releasedToSiteAtom(PERSON, "https://shop.example");
-    expect(personRelease([{ anyOf: [OWNER, SITE] }], PERSON, second)).toEqual([
-      { anyOf: [OWNER, SITE, second] },
-    ]);
-  });
-
-  it("never learns the person from the label", () => {
-    expect(personRelease([OTHER], PERSON, SITE)).toBeUndefined();
-    expect(personRelease([{ anyOf: [OTHER, SITE] }], PERSON, SITE))
-      .toBeUndefined();
   });
 });

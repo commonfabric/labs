@@ -12,14 +12,13 @@
 
 import { siteTableCause, siteTableSchema } from "@commonfabric/home-schemas";
 import type { MemorySpace } from "@commonfabric/memory/interface";
-import { servedRefusal } from "@commonfabric/memory/v2/client";
 import type { Runtime } from "../runtime.ts";
 import {
   type OwnerSpaceHost,
   type OwnerSpaceHosts,
   readHttpOrigin,
 } from "../space-host.ts";
-import type { RoutedScope } from "./routed-plane.ts";
+import { refusingSpaces, type RoutedScope } from "./routed-plane.ts";
 
 export type { OwnerSpaceHost, OwnerSpaceHosts } from "../space-host.ts";
 
@@ -167,18 +166,8 @@ export function refusingOwnerHostedSpaces(
   scope: RoutedScope,
   hosts: OwnerSpaceHosts,
 ): RoutedScope {
-  const refused = (space: MemorySpace): Promise<never> | undefined => {
-    const refusal = ownerHostedWriteRefusal(hosts, space);
-    return refusal === undefined
-      ? undefined
-      : Promise.reject(servedRefusal("refused", refusal));
-  };
-  return {
-    append: (space, entry) => refused(space) ?? scope.append(space, entry),
-    commit: (space, batch) => refused(space) ?? scope.commit(space, batch),
-    acl: (space, change) => refused(space) ?? scope.acl(space, change),
-    watchDocument: (space, id, onChange) =>
-      refused(space) ?? scope.watchDocument(space, id, onChange),
-    dispose: () => scope.dispose(),
-  };
+  return refusingSpaces(
+    scope,
+    (space) => ownerHostedWriteRefusal(hosts, space),
+  );
 }

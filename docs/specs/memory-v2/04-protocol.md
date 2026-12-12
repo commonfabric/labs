@@ -1090,9 +1090,9 @@ interface ResponseMessage<Result> {
     name: string;
     message: string;
     // Stable name of the refusal's reason, on an error whose kind classifies
-    // its refusals: a `PatternLifecycleRefusal` (section 4.3.10) or a
-    // `SpaceInviteRefusal` (section 4.3.11). A client branches on it, never on
-    // `message`.
+    // its refusals: a `PatternLifecycleRefusal` (section 4.3.10), a
+    // `SpaceInviteRefusal` (section 4.3.11), or an `UnencodableValueError`
+    // (section 4.7). A client branches on it, never on `message`.
     code?: string;
     // On an AuthorizationError, present and `true` when the denial is an
     // anti-replay handshake race a fresh reconnect heals (an expired, used, or
@@ -2896,11 +2896,26 @@ interface ServedRequestRefusal extends Error {
   /** Why the crossing was refused (section 4.3.12). */
   code: string;
 }
+
+interface UnencodableValueError extends Error {
+  name: "UnencodableValueError";
+  /**
+   * What kind of value the codec refused: `cycle`, `no-codec`,
+   * `reserved-record-key`, `record-key-too-long` or `unwritable-state`.
+   */
+  code: string;
+}
 ```
 
-A `PatternLifecycleRefusal`, a `SpaceInviteRefusal` and a
-`ServedRequestRefusal` carry `code` in the response's `error`, and a client
-branches on it.
+A `PatternLifecycleRefusal`, a `SpaceInviteRefusal`, a `ServedRequestRefusal`
+and an `UnencodableValueError` carry `code` in the response's `error`, and a
+client branches on it.
+
+A commit holding a value the boundary codec cannot encode, such as a record
+key past the format's length limit, is refused with an `UnencodableValueError`.
+The same commit is refused again however often it is sent, so a client does
+not retry it. Where one operation's value is what the codec refuses, the
+message names that operation by its index in the commit.
 
 ## 4.8 Client Library API
 

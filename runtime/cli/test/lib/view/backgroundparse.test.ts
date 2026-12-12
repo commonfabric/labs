@@ -25,6 +25,7 @@ import { diffSource } from "../../../lib/view/diffedit.ts";
 import {
   type Language,
   languageForName,
+  prepareLanguages,
 } from "../../../lib/view/languages/language.ts";
 import { plainTextLanguage } from "../../../lib/view/languages/plain-text/language.ts";
 import {
@@ -36,6 +37,9 @@ import {
 } from "../../../lib/view/model.ts";
 import { gitBlobName } from "../../view-helpers.ts";
 import { describe, it } from "@commonfabric/test-support/test";
+import { typeScriptLanguage } from "../../../lib/view/languages/typescript/language.ts";
+
+await prepareLanguages([typeScriptLanguage]);
 
 const typescript = languageForName("typescript")!;
 const SOURCE = "export const answer: number = 42; // the answer\n";

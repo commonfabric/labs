@@ -114,7 +114,7 @@ neither the calibration's position nor any other file's can be arranged from
 here.
 
 Benchmark results are not gated, and neither is CI wall time. The counts CI
-gates on include the measured-set coverage gate (`tasks/coverage-gate.ts`, a step
+gates on include the measured-set coverage gate (`tasks/ci.ts coverage-gate`, a step
 of `Status`), the read limits of the headless lunch-poll render fixtures
 ([below](#headless-render-read-limits), tests of the `pattern-unit` suite), and
 the limit on how many documents one Topics topic's row in its board's
@@ -1065,12 +1065,12 @@ browser does. The starter creates the room from their manager's `createGroup`,
 naming every other member by address, and the members write in it with trusted
 `ChatSend` events. Writing is what joins a member to the room's roster. In a
 room of fewer messages than members, a member left with nothing to write joins
-the way a visit joins them in the shell, through `joinVisitedRoomOf()` and their
-manager's `joinRoom`, so every room has all of its members on the roster
-whatever its size.
+through their manager's `joinRoom`, as a visit in the shell tells the manager
+of a room (`joinVisitedRoomOf()`), so every room has all of its members on the
+roster whatever its size.
 
 The profiles are the reason the fixture goes through Home rather than a
-stand-in. Every participant chip and every author badge reads a profile in
+stand-in. Every member chip and every author badge reads a profile in
 another space, so a room of twelve members opens thirteen spaces besides its
 own, and a stand-in profile would leave all of those reads out.
 

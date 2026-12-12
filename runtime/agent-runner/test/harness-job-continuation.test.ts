@@ -9,8 +9,7 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 import type { HarnessJobOptions, HarnessJobSpec } from "../src/harness-job.ts";
-import { canContinueBrowsingRun, runHarnessJob } from "../src/harness-job.ts";
-import { LOCAL_JOB_BROWSING_TOOLS } from "../src/local-jobs/lane.ts";
+import { recordedRunBrowsed, runHarnessJob } from "../src/harness-job.ts";
 import {
   answerReply,
   scriptedJob,
@@ -359,33 +358,15 @@ describe("harness-job continuation", () => {
     });
   }
 
-  describe("canContinueBrowsingRun()", () => {
-    const task = { person: "did:key:zPerson", browsingScope: "want-1" };
-
-    /** Records a run that browsed, whose state `change` rewrites. */
+  describe("recordedRunBrowsed()", () => {
+    /** Records a run, whose state `change` rewrites. */
     const recorded = async (
       change: (state: HarnessRunState) => HarnessRunState = (state) => state,
-      script = scriptedJob(() => ({ role: "assistant", content: "Done." })),
     ): Promise<string> => {
       const result = await run(
-        {
-          task: "Buy me blue socks.",
-          taskRole: "direct-command",
-          tools: [...LOCAL_JOB_BROWSING_TOOLS],
-          commands: {
-            url: "http://127.0.0.1:8080",
-            actor: "agent:agent-runner",
-            runId: "job-1",
-          },
-          model: "scripted",
-          maxModelTurns: 4,
-        },
-        script,
+        spec,
+        scriptedJob(() => answerReply("first")),
         crypto.randomUUID(),
-        {
-          browserHost: { perform: () => Promise.reject(new Error("unused")) },
-          browsing: { authorizedBy: "intent_1", ...task },
-        },
       );
       const runRef = result.report!.runRef!;
       const { runState, runStatePath } = await readHarnessRunArtifacts(runRef);
@@ -393,47 +374,28 @@ describe("harness-job continuation", () => {
       return runRef;
     };
 
-    it("is asked of a run that the harness gave every browsing tool", async () => {
-      const script = scriptedJob(() => ({
-        role: "assistant",
-        content: "Done.",
-      }));
-      await recorded(undefined, script);
-
-      const offered = script.requests[0].tools.map((tool) => tool.toolId);
-      expect(offered).toEqual(
-        expect.arrayContaining([...LOCAL_JOB_BROWSING_TOOLS]),
-      );
-      expect(offered).not.toContain("submit_result");
-    });
-
-    it("returns `true` for a run that browsed for the same person in the same scope", async () => {
-      expect(await canContinueBrowsingRun(await recorded(), task)).toBe(true);
-    });
-
-    it("returns `false` for another person or scope, for one whose transcript is unlabeled, and for no run", async () => {
-      const runRef = await recorded();
-
+    it("returns `true` for a run that browsed in sessions as its job's own main agent", async () => {
       expect(
-        await canContinueBrowsingRun(runRef, {
-          ...task,
-          person: "did:key:zSomeoneElse",
-        }),
-      ).toBe(false);
-      expect(
-        await canContinueBrowsingRun(runRef, {
-          ...task,
-          browsingScope: "want-2",
-        }),
-      ).toBe(false);
-      expect(
-        await canContinueBrowsingRun(
-          await recorded(({ cfcModelContext: _, ...state }) => state),
-          task,
+        await recordedRunBrowsed(
+          await recorded((state) => ({
+            ...state,
+            browses: { person: "did:key:zPerson", browsingScope: "want-1" },
+          })),
         ),
-      ).toBe(false);
-      expect(await canContinueBrowsingRun(join(root, "none"), task))
-        .toBe(false);
+      ).toBe(true);
+    });
+
+    it("returns `false` for a run that did not, and for no run", async () => {
+      expect(await recordedRunBrowsed(await recorded())).toBe(false);
+      expect(await recordedRunBrowsed(join(root, "none"))).toBe(false);
+    });
+
+    it("throws for a run whose state cannot be read", async () => {
+      const runRef = await recorded();
+      const { runStatePath } = await readHarnessRunArtifacts(runRef);
+      await Deno.writeTextFile(runStatePath, "{");
+
+      await expect(recordedRunBrowsed(runRef)).rejects.toThrow(SyntaxError);
     });
   });
 });
