@@ -522,12 +522,11 @@ impl<'a> Schema<'a> {
         required: impl Iterator<Item = u32>,
     ) -> Check {
         require(entries.len() <= count, InvalidConstant)?;
-        let mut seen = std::collections::BTreeSet::new();
         for entry in entries {
             let field = field(entry.field).ok_or(UnknownField(FieldId(entry.field)))?;
-            seen.insert(entry.field);
             self.literal(field.ty, &entry.value)?;
         }
+        let seen: PlanKeys<_> = entries.iter().map(|entry| entry.field).collect();
         require(
             required.into_iter().all(|slot| seen.contains(&slot)),
             InvalidConstant,
@@ -608,7 +607,30 @@ impl<'a> Schema<'a> {
             let slot = relation.fields.get(&id).ok_or(InvalidFieldLayout)?;
             require(slot.ty == *ty, InvalidFieldLayout)?;
         }
-        let mut paths = std::collections::BTreeSet::new();
+        // Compare paths in bulk so descending field order cannot force
+        // quadratic insertion work. Report the duplicate at its original slot.
+        let mut paths: Vec<_> = relation
+            .fields
+            .iter()
+            .filter_map(|(&id, field)| field.nested_path.as_ref().map(|path| (path, id)))
+            .collect();
+        let member = |m: &NestedMember| match m {
+            NestedMember::RecordField { slot } => (0, *slot),
+            NestedMember::UnionCase { tag } => (1, *tag),
+        };
+        stable_sort_by(&mut paths, |(a, _), (b, _)| {
+            a.root.cmp(&b.root).then_with(|| {
+                a.members
+                    .iter()
+                    .map(member)
+                    .cmp(b.members.iter().map(member))
+            })
+        });
+        let duplicate = paths
+            .windows(2)
+            .filter(|p| p[0].0 == p[1].0)
+            .map(|p| p[1].1)
+            .min();
         for (&id, slot) in &relation.fields {
             self.storable(slot.ty.ty)?;
             self.field_type(&slot.ty)?;
@@ -629,27 +651,22 @@ impl<'a> Schema<'a> {
                 require(root.nested_path.is_none(), InvalidNestedPath)?;
                 let mut ty = root.ty.ty;
                 let mut optional = root.ty.optional;
-                let mut key = Vec::new();
                 for member in &path.members {
                     match (member, self.ty(ty)?) {
                         (NestedMember::RecordField { slot }, TypeDef::Record { fields }) => {
                             let field = fields.get(slot).ok_or(InvalidNestedPath)?;
                             ty = field.ty;
                             optional |= field.optional;
-                            key.push((0, *slot));
                         }
                         (NestedMember::UnionCase { tag }, TypeDef::Union { cases }) => {
                             ty = *cases.get(tag).ok_or(InvalidNestedPath)?;
                             optional = true;
-                            key.push((1, *tag));
                         }
                         _ => return Err(InvalidNestedPath),
                     }
                 }
                 require(
-                    ty == slot.ty.ty
-                        && optional == slot.ty.optional
-                        && paths.insert((path.root, key)),
+                    ty == slot.ty.ty && optional == slot.ty.optional && Some(id) != duplicate,
                     InvalidNestedPath,
                 )?;
             } else {

@@ -315,6 +315,7 @@ fn replay(
     plan: &ExecutablePlan,
     case: Case,
     bit: u8,
+    depth: u8,
 ) -> (
     VisibleRun,
     VisibleRun,
@@ -458,6 +459,35 @@ fn replay(
         }
     );
 
+    // Work done after a matched return can make the final fuel label stricter.
+    if case == Case::Read && depth == 2 {
+        let late = Datum::new(
+            Value::Record(
+                [(
+                    KEY.0,
+                    Datum::new(Value::Int(7), world.policies[&BOB].clone()),
+                )]
+                .into(),
+            ),
+            labels.public(),
+        );
+        let limited = Evaluator::new(&verified, &world, &alice, &identity, &bindings, &authority);
+        assert_eq!(
+            limited.run_handler(HANDLER, vec![late.clone()], 1, &mut labels, 128),
+            Err(Refusal::Refused)
+        );
+        let private = evaluator
+            .run_handler(HANDLER, vec![late], 1, &mut labels, 128)
+            .unwrap();
+        assert_ne!(private.fuel_label, run.fuel_label);
+        assert_eq!(
+            counters.function(MAIN),
+            ResultCounts {
+                resolved: resolved + u64::from(bound != LabelExpr::Dynamic),
+                reused
+            }
+        );
+    }
     // The forwarding call observes its argument even when the callee ignores it.
     if case == Case::Read && entry != MAIN && bound == declared(ALICE) {
         arg.label = world.policies[&BOB].clone();
@@ -471,7 +501,7 @@ fn replay(
         assert_eq!(
             counters.function(MAIN),
             ResultCounts {
-                resolved: 3,
+                resolved: if depth == 2 { 4 } else { 3 },
                 reused: 1
             }
         );
@@ -540,12 +570,45 @@ fn paired_worlds_replay_verified_and_dynamic_handlers_and_browser_gestures() {
         Case::Write,
         Case::Order,
     ] {
-        for direct in [false, true] {
+        for depth in [0, 1, 2] {
             let build = |strict| {
                 let mut plan = scenario(case, strict);
-                if direct {
+                if depth == 0 {
                     plan.handlers.get_mut(&HANDLER).unwrap().function = MAIN;
                     plan.functions.pop();
+                } else if depth == 2 {
+                    let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+                    let mut wrapper = plan.functions[handler.function.0 as usize].clone();
+                    wrapper.calls = [handler.function].into();
+                    wrapper.effects.reads.relations.insert(REL);
+                    wrapper.effects.reads.fields.insert(FieldUse {
+                        relation: REL,
+                        field: KEY,
+                    });
+                    handler.effects = wrapper.effects.clone();
+                    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects =
+                        wrapper.effects.clone();
+                    wrapper.body.instructions = vec![
+                        instruction(
+                            Some(INT),
+                            Operation::Call {
+                                function: handler.function,
+                                arguments: vec![ValueId(0)],
+                            },
+                        ),
+                        instruction(
+                            Some(INT),
+                            Operation::RowGet {
+                                row: ValueId(0),
+                                field: KEY,
+                            },
+                        ),
+                    ];
+                    wrapper.body.exit = Exit::Return {
+                        value: Some(ValueId(1)),
+                    };
+                    handler.function = FunctionId(plan.functions.len() as u32);
+                    plan.functions.push(wrapper);
                 }
                 plan
             };
@@ -553,15 +616,15 @@ fn paired_worlds_replay_verified_and_dynamic_handlers_and_browser_gestures() {
             dynamic.functions[1].result_label = LabelExpr::Dynamic;
             dynamic.labels.clear();
             dynamic.views.get_mut(&VIEW).unwrap().label = LabelExpr::Dynamic;
-            let reference = [0, 1].map(|bit| replay(&dynamic, case, bit));
+            let reference = [0, 1].map(|bit| replay(&dynamic, case, bit, depth));
             assert_eq!(reference[0].0, reference[1].0);
             assert_ne!(reference[0].1, reference[1].1);
             for strict in [false, true] {
                 let plan = build(strict);
                 assert_eq!(
-                    [0, 1].map(|bit| replay(&plan, case, bit)),
+                    [0, 1].map(|bit| replay(&plan, case, bit, depth)),
                     reference,
-                    "{case:?}, strict={strict}, direct={direct}"
+                    "{case:?}, strict={strict}, depth={depth}"
                 );
             }
         }
@@ -570,6 +633,15 @@ fn paired_worlds_replay_verified_and_dynamic_handlers_and_browser_gestures() {
 
 #[test]
 fn predicate_reuses_only_an_installed_and_resolved_result() {
+    predicate_replay(false);
+}
+
+#[test]
+fn predicate_reuses_an_exact_nested_result_after_further_computation() {
+    predicate_replay(true);
+}
+
+fn predicate_replay(nested: bool) {
     let mut plan = scenario(Case::Read, false);
     scan_template(&mut plan, REL, ROW);
     let predicate = FunctionId(plan.functions.len() as u32);
@@ -599,14 +671,37 @@ fn predicate_reuses_only_an_installed_and_resolved_result() {
     definition.body.exit = Exit::Return {
         value: Some(ValueId(2)),
     };
-    plan.functions.push(definition);
+    plan.functions.push(definition.clone());
+    let entry = if nested {
+        definition.calls = [predicate].into();
+        definition.result_label = LabelExpr::Dynamic;
+        definition.body.instructions = vec![
+            instruction(
+                Some(BOOL),
+                Operation::Call {
+                    function: predicate,
+                    arguments: vec![ValueId(0)],
+                },
+            ),
+            instruction(Some(BOOL), Operation::Not { value: ValueId(1) }),
+            instruction(Some(BOOL), Operation::Not { value: ValueId(2) }),
+        ];
+        definition.body.exit = Exit::Return {
+            value: Some(ValueId(3)),
+        };
+        let entry = FunctionId(plan.functions.len() as u32);
+        plan.functions.push(definition);
+        entry
+    } else {
+        predicate
+    };
     let query = QueryId(1);
     let filter = plan.queries.get_mut(&query).unwrap();
     filter.nodes.push(QueryNode {
         row_type: ROW,
         operator: Operator::Filter {
             from: filter.output.clone(),
-            predicate,
+            predicate: entry,
         },
     });
     filter.output.node = NodeId(1);
@@ -616,6 +711,15 @@ fn predicate_reuses_only_an_installed_and_resolved_result() {
     let mut data = world(&labels);
     let public = PolicyId(1);
     data.policies.insert(public, labels.public());
+    data.policies.insert(
+        BOB,
+        labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("bob".into())]],
+                integrity: vec![],
+            })
+            .unwrap(),
+    );
     for i in 0..3 {
         insert_ordered(
             &mut data,
@@ -674,6 +778,17 @@ fn predicate_reuses_only_an_installed_and_resolved_result() {
             ResultCounts {
                 resolved: 3,
                 reused: 3
+            }
+        ),
+        dynamic
+    );
+    assert_eq!(
+        evaluate(
+            declared(BOB),
+            true,
+            ResultCounts {
+                resolved: 3,
+                reused: 0
             }
         ),
         dynamic

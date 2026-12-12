@@ -132,7 +132,7 @@ impl InstructionCheck<'_, '_, '_> {
             }
             Operation::OptionalSome { value } => {
                 let value = self.value(*value)?;
-                self.result(&TypeDef::Optional { value: value.ty })?;
+                self.optional_result(value.ty)?;
                 value.provenance.origins
             }
             Operation::OptionalIsSome { value } => {
@@ -185,9 +185,7 @@ impl InstructionCheck<'_, '_, '_> {
                 0
             }
             Operation::ArrayNew { elements } => {
-                let TypeDef::Array { element } = self.outcome()? else {
-                    return Err(ResultType);
-                };
+                let element = self.array_result()?;
                 self.elements(elements, *element)?
             }
             Operation::ArrayLen { array } => {
@@ -204,7 +202,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.index(*index)?;
                 match out_of_range {
                     OutOfRange::Fault => self.exact_result(Some(element))?,
-                    OutOfRange::Absent => self.result(&TypeDef::Optional { value: element })?,
+                    OutOfRange::Absent => self.optional_result(element)?,
                 }
                 self.array_origins(array, element)
             }
@@ -233,9 +231,7 @@ impl InstructionCheck<'_, '_, '_> {
                 self.same_array(*array)?
             }
             Operation::ArrayConcat { arrays } => {
-                let TypeDef::Array { element } = self.outcome()? else {
-                    return Err(ResultType);
-                };
+                let element = self.array_result()?;
                 let ty = self.result.ok_or(ResultType)?;
                 arrays.iter().try_fold(0, |bits, &id| -> Check<_> {
                     Ok(bits | self.array_origins(self.typed(id, ty)?, *element))
@@ -243,7 +239,7 @@ impl InstructionCheck<'_, '_, '_> {
             }
             Operation::ArrayPop { array } => {
                 let (_, element) = self.array(*array)?;
-                self.result(&TypeDef::Optional { value: element })?;
+                self.optional_result(element)?;
                 // Array writes can change which reference the pop returns.
                 0
             }
@@ -309,7 +305,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let key = self.typed(*key, *key_type)?;
                 match operation {
                     Operation::MapGet { .. } => {
-                        self.result(&TypeDef::Optional { value: *value })?;
+                        self.optional_result(*value)?;
                         map.provenance.origins
                     }
                     Operation::MapSet { value: id, .. } => {
@@ -339,9 +335,7 @@ impl InstructionCheck<'_, '_, '_> {
                     Operation::MapSize { .. } => self.result(&TypeDef::Int)?,
                     Operation::MapClear { .. } => self.exact_result(Some(map.ty))?,
                     _ => {
-                        let TypeDef::Array { element } = self.outcome()? else {
-                            return Err(ResultType);
-                        };
+                        let element = self.array_result()?;
                         let TypeDef::Record { fields } = s.ty(*element)? else {
                             return Err(ResultType);
                         };
@@ -456,9 +450,7 @@ impl InstructionCheck<'_, '_, '_> {
                         )?;
                     }
                 }
-                let TypeDef::Array { element } = self.outcome()? else {
-                    return Err(ResultType);
-                };
+                let element = self.array_result()?;
                 let TypeDef::Record { fields } = s.ty(*element)? else {
                     return Err(ResultType);
                 };
@@ -522,9 +514,7 @@ impl InstructionCheck<'_, '_, '_> {
             Operation::ArrayNew { .. }
             | Operation::ArraySlice { .. }
             | Operation::ArrayConcat { .. } => {
-                let TypeDef::Array { element } = self.outcome()? else {
-                    return Err(ResultType);
-                };
+                let element = self.array_result()?;
                 if self.schema().contains_reference(*element)? {
                     let array = self.body.array_writes.borrow_mut().allocate(*element);
                     return Ok(Provenance {
@@ -645,13 +635,7 @@ impl InstructionCheck<'_, '_, '_> {
                 .get(entry.field)
                 .ok_or(UnknownField(FieldId(entry.field)))?;
             require(seen.insert(entry.field), OperandType)?;
-            let value = self.value(entry.value)?;
-            require(
-                value.ty == field.ty
-                    || (field.optional
-                        && matches!(self.schema().ty(value.ty)?, TypeDef::Optional { value } if *value == field.ty)),
-                OperandType,
-            )?;
+            let value = self.field_value(entry.value, field)?;
             origins |= value.provenance.origins;
         }
         require(

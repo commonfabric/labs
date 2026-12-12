@@ -3,11 +3,44 @@
 use std::cmp::Ordering;
 
 use commonfabric_core_ir::plan::{
-    Arithmetic, Comparison, ConversionLoss, Number, NumericType, Rounding,
+    Arithmetic, Comparison, Component, ConversionLoss, Metric, Number, NumericType, Rounding,
+    VectorOrigin,
 };
-use commonfabric_core_oplib::{Fault, Fuel, numeric as ops};
+use commonfabric_core_oplib::{Fault, Fuel, numeric as ops, vector};
 
 use super::{RunFault, Value};
+
+/// Preserves the source identity when preparing a vector for distance or search.
+pub(crate) fn vector(
+    origin: &VectorOrigin,
+    components: &[Component],
+    fuel: &mut Fuel,
+) -> Result<vector::Vector, Fault> {
+    let source = match origin {
+        VectorOrigin::Numbers => "numbers".to_owned(),
+        VectorOrigin::Model { digest } => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut hex = String::with_capacity(2 * digest.len());
+            for &byte in digest {
+                hex.push(HEX[usize::from(byte >> 4)] as char);
+                hex.push(HEX[usize::from(byte & 15)] as char);
+            }
+            hex
+        }
+    };
+    let values = components
+        .iter()
+        .map(|n| f64::from(f32::from_bits(n.bits())))
+        .collect::<Vec<_>>();
+    vector::Vector::new(&source, &values, fuel)
+}
+
+pub(crate) fn metric(metric: &Metric) -> vector::Metric {
+    match metric {
+        Metric::Cosine => vector::Metric::Cosine,
+        Metric::Euclidean => vector::Metric::Euclidean,
+    }
+}
 
 pub(crate) fn fault(error: Fault) -> RunFault {
     match error {

@@ -19,7 +19,7 @@ impl Machine<'_, '_, '_> {
 
     /// Reserves the input-dependent work of a collection instruction.
     fn collection(&mut self, frame: &Frame<'_>, id: ValueId, scan: bool) -> Step<(Slot, Datum)> {
-        let slot = frame.slot(id)?;
+        let slot = frame.slot(id)?.clone();
         let datum = self.datum(&slot)?;
         self.branch_on()?;
         let len = match &*datum.value {
@@ -49,6 +49,7 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn array(
         &mut self,
         frame: &Frame<'_>,
@@ -270,7 +271,7 @@ impl Machine<'_, '_, '_> {
                                 Slot::selected((*a).clone()),
                                 Slot::selected((*b).clone()),
                             ]);
-                            let result = self.evaluate(compare, args, calls)?;
+                            let result = self.nested_call(compare, args, calls, None)?;
                             self.operand(&result.label)?;
                             self.branch_on()?;
                             as_number(&result.value)? > 0.0
@@ -595,8 +596,19 @@ fn array_index(value: f64) -> Option<usize> {
     (value.is_finite() && value >= 0.0 && value.fract() == 0.0).then_some(value as usize)
 }
 
-fn remember_first(index: &mut CollectionIndex, key: ScalarKey, position: usize) {
-    index.positions.entry(key).or_insert(position);
+commonfabric_core_oplib::select_build! {
+    browser {
+        fn remember_first(index: &mut CollectionIndex, key: ScalarKey, position: usize) {
+            if !index.positions.contains_key(&key) {
+                index.positions.insert(key, position);
+            }
+        }
+    }
+    full {
+        fn remember_first(index: &mut CollectionIndex, key: ScalarKey, position: usize) {
+            index.positions.entry(key).or_insert(position);
+        }
+    }
 }
 
 #[cfg(test)]

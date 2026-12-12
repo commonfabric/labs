@@ -2,6 +2,12 @@
 
 use super::{PlanRejection::*, effects::*, query::QueryCheck, *};
 
+#[derive(Clone, Copy)]
+enum LabelParameters<'a> {
+    Positional(usize),
+    Query(&'a [Parameter]),
+}
+
 impl Schema<'_> {
     pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
         let mut editors = editors::Editors::default();
@@ -718,6 +724,7 @@ impl Schema<'_> {
             .map_err(|_| InvalidEventBinding)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn policies_and_labels(&self) -> Check {
         let mut template_sizes = PlanTable::new();
         for (&id, template) in &self.plan.templates {
@@ -754,22 +761,24 @@ impl Schema<'_> {
             }
         }
         for function in &self.plan.functions {
-            self.label(&function.result_label, &|param| {
-                (param.0 as usize) < function.body.parameters.len()
-            })?;
+            self.label(
+                &function.result_label,
+                LabelParameters::Positional(function.body.parameters.len()),
+            )?;
         }
         for effect in self.plan.effects.values() {
             let (params, _) = self.function_signature(effect.request)?;
-            self.label(&effect.request_label, &|param| {
-                (param.0 as usize) < params.len()
-            })?;
+            self.label(
+                &effect.request_label,
+                LabelParameters::Positional(params.len()),
+            )?;
         }
         for (&id, view) in &self.plan.views {
             let query = self.query(view.query)?;
-            let valid = |param| query.parameters.iter().any(|p| p.id == param);
-            self.label(&view.label, &valid)?;
+            let valid = LabelParameters::Query(&query.parameters);
+            self.label(&view.label, valid)?;
             if let Some(out) = self.plan.interface.outputs.get(&id) {
-                self.label(&out.label, &valid)?;
+                self.label(&out.label, valid)?;
             }
         }
         for (target, expr) in &self.plan.labels {
@@ -778,34 +787,28 @@ impl Schema<'_> {
                     let query = self.query(*query)?;
                     let node = query.nodes.get(node.0 as usize).ok_or(InvalidLabelTarget)?;
                     self.row_field(node.row_type, *field)?;
-                    self.label(expr, &|param| {
-                        query.parameters.iter().any(|p| p.id == param)
-                    })?;
+                    self.label(expr, LabelParameters::Query(&query.parameters))?;
                 }
                 LabelTarget::ElementOrder { query, node }
                 | LabelTarget::ElementExistence { query, node } => {
                     let query = self.query(*query)?;
                     require((node.0 as usize) < query.nodes.len(), InvalidLabelTarget)?;
-                    self.label(expr, &|param| {
-                        query.parameters.iter().any(|p| p.id == param)
-                    })?;
+                    self.label(expr, LabelParameters::Query(&query.parameters))?;
                 }
                 LabelTarget::TemplateExistence { template, node } => {
                     let (template, size) =
                         lookup(&template_sizes, *template, UnknownTemplate(*template))?;
                     require((*node as usize) < *size, InvalidLabelTarget)?;
                     let query = self.query(self.view(template.view)?.query)?;
-                    self.label(expr, &|param| {
-                        query.parameters.iter().any(|p| p.id == param)
-                    })?;
+                    self.label(expr, LabelParameters::Query(&query.parameters))?;
                 }
                 LabelTarget::EffectRequest { effect } => {
                     let (params, _) = self.function_signature(self.effect(*effect)?.request)?;
-                    self.label(expr, &|param| (param.0 as usize) < params.len())?;
+                    self.label(expr, LabelParameters::Positional(params.len()))?;
                 }
                 LabelTarget::FunctionResult { function } => {
                     let (params, _) = self.function_signature(*function)?;
-                    self.label(expr, &|param| (param.0 as usize) < params.len())?;
+                    self.label(expr, LabelParameters::Positional(params.len()))?;
                 }
                 LabelTarget::SinkValue { site }
                 | LabelTarget::SinkDestination { site }
@@ -833,9 +836,10 @@ impl Schema<'_> {
                         ),
                         InvalidLabelTarget,
                     )?;
-                    self.label(expr, &|param| {
-                        (param.0 as usize) < function.body.parameters.len()
-                    })?;
+                    self.label(
+                        expr,
+                        LabelParameters::Positional(function.body.parameters.len()),
+                    )?;
                 }
             }
         }
@@ -924,11 +928,15 @@ impl Schema<'_> {
         Ok(())
     }
 
-    fn label(&self, label: &LabelExpr, parameter: &impl Fn(ParameterId) -> bool) -> Check {
+    fn label(&self, label: &LabelExpr, parameters: LabelParameters<'_>) -> Check {
         match label {
             LabelExpr::Declared { policy } => self.policy(*policy)?,
             LabelExpr::Param { parameter: id } => {
-                require(parameter(*id), InvalidLabelParameter(*id))?
+                let valid = match parameters {
+                    LabelParameters::Positional(len) => (id.0 as usize) < len,
+                    LabelParameters::Query(params) => params.iter().any(|p| p.id == *id),
+                };
+                require(valid, InvalidLabelParameter(*id))?
             }
             LabelExpr::Field { field } => {
                 self.field_use(field)?;
@@ -938,7 +946,7 @@ impl Schema<'_> {
             }
             LabelExpr::Join { terms } => {
                 for term in terms {
-                    self.label(term, parameter)?;
+                    self.label(term, parameters)?;
                 }
             }
             LabelExpr::Dynamic | LabelExpr::Context { .. } => {}

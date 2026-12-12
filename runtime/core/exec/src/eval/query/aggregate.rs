@@ -3,6 +3,7 @@
 use super::*;
 
 impl Read<'_, '_> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn group(
         &mut self,
         rows: &[OutputRow],
@@ -15,7 +16,7 @@ impl Read<'_, '_> {
             .keys()
             .find(|field| !aggregates.contains_key(&FieldId(**field)))
             .ok_or(Refusal::InvalidInput)?;
-        let mut positions = BTreeMap::new();
+        let mut positions = HashMap::new();
         let mut groups = Vec::<(_, Datum, Vec<&OutputRow>)>::new();
         for row in rows {
             self.charge(1)?;
@@ -156,13 +157,18 @@ impl Read<'_, '_> {
         row_type: TypeId,
     ) -> Result<Rows, Refusal> {
         let columns = columns(self.evaluator.plan(), row_type)?;
-        let mut keys = BTreeMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut keys = Vec::new();
         for row in rows {
             self.charge(1)?;
             let value = self.function(function, vec![row.record.clone()])?;
             let id = self.derive(site, &value, DerivedKey::Distinct)?;
-            keys.entry(id).or_insert(value);
+            if seen.insert(id) {
+                keys.push((id, value));
+            }
         }
+        // Keep the first source occurrence of each identity in identity order.
+        stable_sort_by(&mut keys, |a, b| a.0.cmp(&b.0));
         let mut output = Vec::with_capacity(keys.len());
         for (id, value) in keys {
             let value = self.canonical_distinct(value)?;

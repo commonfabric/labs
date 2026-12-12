@@ -1,6 +1,6 @@
 //! Structured execution, fuel charging, and monotonic run labels.
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
@@ -105,10 +105,9 @@ impl<'a> Frame<'a> {
         })
     }
 
-    fn slot(&self, value: ValueId) -> Step<Slot> {
+    fn slot(&self, value: ValueId) -> Step<&Slot> {
         self.slots
             .get(value.0 as usize)
-            .cloned()
             .ok_or(RunFault::InvalidPlan.into())
     }
 }
@@ -119,13 +118,14 @@ struct Machine<'p, 'e, 'k> {
     labels: &'k mut LabelDictionary,
     fuel: Fuel,
     fuel_label: Option<TimedLabel>,
+    shared: Option<(FunctionId, TimedLabel)>,
     branch: Option<TimedLabel>,
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
-    represented_rows: BTreeMap<super::RowKey, String>,
+    represented_rows: super::RowTable<String>,
     handler: Option<HandlerId>,
     ingress: u64,
-    ordinals: BTreeMap<SiteId, u64>,
+    ordinals: PlanTable<SiteId, u64>,
     occurrence_ordinal: u64,
     allocated: usize,
     collections: Vec<Rc<RefCell<LocalCollection>>>,
@@ -150,7 +150,7 @@ pub(crate) fn execute(
     origin: ExecutionOrigin,
     labels: &mut LabelDictionary,
     budget: u64,
-) -> Result<Run, PolicyError> {
+) -> Result<(Run, Option<FunctionId>), PolicyError> {
     let environment = Evaluator {
         world,
         ..*evaluator
@@ -173,13 +173,14 @@ pub(crate) fn execute(
         labels,
         fuel: Fuel::new(budget),
         fuel_label: None,
+        shared: None,
         branch,
         operands: None,
         overlay: Default::default(),
         handler,
-        represented_rows: BTreeMap::new(),
+        represented_rows: Default::default(),
         ingress,
-        ordinals: BTreeMap::new(),
+        ordinals: PlanTable::new(),
         occurrence_ordinal: 0,
         allocated: 0,
         collections: Vec::new(),
@@ -208,13 +209,25 @@ pub(crate) fn execute(
             Err(FaultObservation { fault, label })
         }
     };
-    Ok(Run {
+    let fuel_label = vm.fuel_label.unwrap_or_else(|| vm.labels.public());
+    // Freezing, later instructions and commit can add dependencies after
+    // a nested return. Recheck both observations at the admission boundary.
+    let shared = result.as_ref().ok().and_then(|value| {
+        environment
+            .result_bound(function, vm.labels)
+            .map(|bound| (function, bound))
+            .or(vm.shared)
+            .filter(|(_, bound)| *bound == value.label && *bound == fuel_label)
+            .map(|(source, _)| source)
+    });
+    let run = Run {
         result,
         changes: vm.overlay.staged,
         observations: vm.overlay.reads,
         fuel_used: budget - vm.fuel.remaining(),
-        fuel_label: vm.fuel_label.unwrap_or_else(|| vm.labels.public()),
-    })
+        fuel_label,
+    };
+    Ok((run, shared))
 }
 
 impl<'p> Machine<'p, '_, '_> {
@@ -282,7 +295,7 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
-        self.datum(&frame.slot(id)?)
+        self.datum(frame.slot(id)?)
     }
 
     fn args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
@@ -306,7 +319,7 @@ impl<'p> Machine<'p, '_, '_> {
 
     fn branch_arguments(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Slot>> {
         ids.iter()
-            .map(|id| self.transfer(frame.slot(*id)?))
+            .map(|id| self.transfer(frame.slot(*id)?.clone()))
             .collect()
     }
 
@@ -447,6 +460,29 @@ impl<'p> Machine<'p, '_, '_> {
         }
     }
 
+    /// Carries an exact result and work bound out of an executed call.
+    /// The machine still computes all operand, control and fuel labels.
+    fn nested_call(
+        &mut self,
+        function: FunctionId,
+        args: Vec<Slot>,
+        calls: usize,
+        dependencies: Option<TimedLabel>,
+    ) -> Step<Datum> {
+        let mut result = self.evaluate(function, args, calls)?;
+        if let Some(label) = dependencies {
+            self.operand(&label)?;
+            result.label = self.operation_label()?;
+        }
+        if let Some(bound) = self.environment.result_bound(function, self.labels)
+            && result.label == bound
+            && self.fuel_label.as_ref() == Some(&bound)
+        {
+            self.shared = Some((function, bound));
+        }
+        Ok(result)
+    }
+
     fn evaluate(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
         if calls >= MAX_CALLS {
             return Err(RunFault::CallDepth.into());
@@ -519,12 +555,8 @@ impl<'p> Machine<'p, '_, '_> {
                 } = &instruction.operation
                 {
                     let inputs = self.branch_arguments(top, arguments)?;
-                    let dependencies = self.operands.clone();
-                    let mut result = self.evaluate(*callee, inputs, calls + 1)?;
-                    if let Some(label) = dependencies {
-                        self.operand(&label)?;
-                        result.label = self.operation_label()?;
-                    }
+                    let result =
+                        self.nested_call(*callee, inputs, calls + 1, self.operands.clone())?;
                     Some(Slot::selected(result))
                 } else if let Operation::ReasonOf { input } = instruction.operation {
                     let root = stack.first().ok_or(RunFault::InvalidPlan)?;

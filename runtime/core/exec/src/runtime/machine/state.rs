@@ -98,7 +98,7 @@ impl Machine<'_, '_, '_> {
         self.use_read_label(&label)?;
         let world = self.environment.world;
         let mut keys = Vec::new();
-        let mut records = std::collections::BTreeMap::new();
+        let mut records = crate::runtime::RowTable::default();
         let start = RowKey::start(relation);
         let snapshot = world
             .rows
@@ -115,12 +115,12 @@ impl Machine<'_, '_, '_> {
             }
         }
         let mut bound = std::ops::Bound::Included(start);
-        while let Some((key, _)) = self
-            .overlay
-            .rows
-            .range((bound, std::ops::Bound::Unbounded))
-            .next()
-        {
+        while let Some((key, _)) = {
+            self.overlay
+                .rows
+                .range((bound, std::ops::Bound::Unbounded))
+                .next()
+        } {
             if key.relation != relation {
                 break;
             }

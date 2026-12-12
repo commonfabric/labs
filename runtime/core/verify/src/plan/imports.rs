@@ -9,10 +9,11 @@ impl<'a> Schema<'a> {
 
     pub fn import_type(&self, local: TypeId, imported: &ExecutablePlan, remote: TypeId) -> Check {
         let mut pairs = vec![(local, remote)];
-        let mut seen = std::collections::BTreeSet::new();
+        // Share the ordered type-pair cache representation with array reachability.
+        let mut seen = BTreeMap::new();
         while let Some((local, remote)) = pairs.pop() {
             self.charge(1)?;
-            if !seen.insert((local, remote)) {
+            if seen.insert((local, remote), true).is_some() {
                 continue;
             }
             let local = self.ty(local)?;
