@@ -1,0 +1,332 @@
+//! Mints versioned, opaque identities from compiler- and host-provided causes.
+
+use std::{error::Error, fmt, str::FromStr};
+
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+const DOMAIN: &[u8] = b"cf-row-identity/v1\0";
+const TEXT_TAG: &str = "cfrow1:";
+
+/// An opaque, version 1 row identity. Comparison orders its digest bytes.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Id([u8; 32]);
+
+impl Id {
+    /// Decodes a version 1 digest from a binary row identity field.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// Returns the stored digest bytes without their text version prefix.
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl fmt::Display for Id {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(TEXT_TAG)?;
+        for byte in self.0 {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A string outside the version 1 identifier format.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidId;
+
+impl fmt::Display for InvalidId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Expected a canonical compiled-row version 1 identifier")
+    }
+}
+
+impl Error for InvalidId {}
+
+impl FromStr for Id {
+    type Err = InvalidId;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        fn hex(digit: u8) -> Result<u8, InvalidId> {
+            match digit {
+                b'0'..=b'9' => Ok(digit - b'0'),
+                b'a'..=b'f' => Ok(digit - b'a' + 10),
+                _ => Err(InvalidId),
+            }
+        }
+
+        let body = text.strip_prefix(TEXT_TAG).ok_or(InvalidId)?.as_bytes();
+        if body.len() != 64 {
+            return Err(InvalidId);
+        }
+        let mut bytes = [0; 32];
+        for (output, input) in bytes.iter_mut().zip(body.chunks_exact(2)) {
+            *output = (hex(input[0])? << 4) | hex(input[1])?;
+        }
+        Ok(Self(bytes))
+    }
+}
+
+/// A permanent identifier assigned to one allocation site by the compiler.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct SiteId(pub [u8; 32]);
+
+/// A state row's storage partition.
+pub enum Partition<'a> {
+    Space,
+    User(&'a [u16]),
+    Session(&'a [u16]),
+}
+
+/// The comparable scalar and tuple keys supported by this identity codec.
+pub enum IdentityKey<'a> {
+    /// An optional stored field whose value is `undefined`.
+    Absent,
+    Boolean(bool),
+    Integer(i64),
+    Number(f64),
+    String(&'a [u16]),
+    Identifier(Id),
+    Tuple(&'a [IdentityKey<'a>]),
+    Decimal {
+        coefficient: i64,
+        scale: u32,
+    },
+    Principal(&'a [u16]),
+    Bytes(&'a [u8]),
+    Time(i64),
+    Date(i64),
+}
+
+/// The operand that determines a derived row's identity.
+pub enum Derivation<'a> {
+    Input(Id),
+    Join { left: Id, right: Option<Id> },
+    Group(IdentityKey<'a>),
+    Distinct(IdentityKey<'a>),
+    SubKey { input: Id, key: IdentityKey<'a> },
+}
+
+/// One canonical cause assembled by the verifier-approved execution path.
+pub enum Cause<'a> {
+    /// A handler allocation or an instance application.
+    Created {
+        ingress: u64,
+        site: SiteId,
+        ordinal: u64,
+    },
+    State {
+        owner: Id,
+        site: SiteId,
+        partition: Partition<'a>,
+    },
+    Occurrence {
+        collection: Id,
+        ingress: u64,
+        ordinal: u64,
+    },
+    Derived {
+        site: SiteId,
+        from: Derivation<'a>,
+    },
+}
+
+/// The mint for a single space, with its secret key confined to the host.
+pub struct SpaceIdentity(Hmac<Sha256>);
+
+impl SpaceIdentity {
+    /// Initializes the mint from a secret 32-byte key provisioned for the space.
+    pub fn new(secret: &[u8; 32]) -> Self {
+        Self(Hmac::new_from_slice(secret).expect("HMAC accepts every 32-byte key"))
+    }
+
+    /// Checks an opaque identifier against its canonical cause.
+    pub fn verifies(&self, cause: &Cause<'_>, id: &Id) -> bool {
+        self.mac(cause).verify_slice(id.as_bytes()).is_ok()
+    }
+
+    fn mac(&self, cause: &Cause<'_>) -> Hmac<Sha256> {
+        let mut hash = self.0.clone();
+        encode(cause, |bytes| hash.update(bytes));
+        hash
+    }
+}
+
+/// Mints a stable identifier for a cause in one space.
+pub fn mint(space: &SpaceIdentity, cause: &Cause<'_>) -> Id {
+    Id(space.mac(cause).finalize().into_bytes().into())
+}
+
+fn encode(cause: &Cause<'_>, mut out: impl FnMut(&[u8])) {
+    out(DOMAIN);
+    match cause {
+        Cause::Created {
+            ingress,
+            site,
+            ordinal,
+        } => {
+            out(&[0]);
+            out(&ingress.to_be_bytes());
+            out(&site.0);
+            out(&ordinal.to_be_bytes());
+        }
+        Cause::State {
+            owner,
+            site,
+            partition,
+        } => {
+            out(&[1]);
+            out(owner.as_bytes());
+            out(&site.0);
+            match partition {
+                Partition::Space => out(&[0]),
+                Partition::User(key) => {
+                    out(&[1]);
+                    text(key, &mut out);
+                }
+                Partition::Session(key) => {
+                    out(&[2]);
+                    text(key, &mut out);
+                }
+            }
+        }
+        Cause::Occurrence {
+            collection,
+            ingress,
+            ordinal,
+        } => {
+            out(&[2]);
+            out(collection.as_bytes());
+            out(&ingress.to_be_bytes());
+            out(&ordinal.to_be_bytes());
+        }
+        Cause::Derived { site, from } => {
+            out(&[3]);
+            out(&site.0);
+            match from {
+                Derivation::Input(input) => {
+                    out(&[0]);
+                    out(input.as_bytes());
+                }
+                Derivation::Join { left, right } => {
+                    out(&[1]);
+                    out(left.as_bytes());
+                    match right {
+                        Some(right) => {
+                            out(&[1]);
+                            out(right.as_bytes());
+                        }
+                        None => out(&[0]),
+                    }
+                }
+                Derivation::Group(key) => {
+                    out(&[2]);
+                    encode_key(key, &mut out);
+                }
+                Derivation::Distinct(key) => {
+                    out(&[3]);
+                    encode_key(key, &mut out);
+                }
+                Derivation::SubKey { input, key } => {
+                    out(&[4]);
+                    out(input.as_bytes());
+                    encode_key(key, &mut out);
+                }
+            }
+        }
+    }
+}
+
+fn text(units: &[u16], out: &mut impl FnMut(&[u8])) {
+    out(&(units.len() as u64).to_be_bytes());
+    for unit in units {
+        out(&unit.to_be_bytes());
+    }
+}
+
+fn encode_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
+    let IdentityKey::Tuple(keys) = key else {
+        return encode_scalar_key(key, out);
+    };
+    out(&[6]);
+    out(&(keys.len() as u64).to_be_bytes());
+    let mut stack = vec![keys.iter()];
+    while let Some(keys) = stack.last_mut() {
+        match keys.next() {
+            Some(IdentityKey::Tuple(keys)) => {
+                out(&[6]);
+                out(&(keys.len() as u64).to_be_bytes());
+                stack.push(keys.iter());
+            }
+            Some(key) => encode_scalar_key(key, out),
+            None => {
+                stack.pop();
+            }
+        }
+    }
+}
+
+fn encode_scalar_key(key: &IdentityKey<'_>, out: &mut impl FnMut(&[u8])) {
+    match key {
+        IdentityKey::Absent => out(&[0]),
+        IdentityKey::Boolean(b) => out(&[1, u8::from(*b)]),
+        IdentityKey::Integer(i) => {
+            out(&[2]);
+            out(&i.to_be_bytes());
+        }
+        IdentityKey::Number(n) => {
+            out(&[3]);
+            let bits = if *n == 0.0 {
+                0
+            } else {
+                crate::canonical_number_bits(*n)
+            };
+            out(&bits.to_be_bytes());
+        }
+        IdentityKey::String(units) => {
+            out(&[4]);
+            text(units, out);
+        }
+        IdentityKey::Identifier(id) => {
+            out(&[5]);
+            out(id.as_bytes());
+        }
+        IdentityKey::Tuple(_) => unreachable!("tuple keys are traversed by encode_key"),
+        IdentityKey::Decimal { coefficient, scale } => {
+            let (mut coefficient, mut scale) = (*coefficient, *scale);
+            if coefficient == 0 {
+                scale = 0;
+            }
+            while scale > 0 && coefficient % 10 == 0 {
+                coefficient /= 10;
+                scale -= 1;
+            }
+            out(&[7]);
+            out(&coefficient.to_be_bytes());
+            out(&scale.to_be_bytes());
+        }
+        IdentityKey::Principal(units) => {
+            out(&[8]);
+            text(units, out);
+        }
+        IdentityKey::Bytes(bytes) => {
+            out(&[9]);
+            out(&(bytes.len() as u64).to_be_bytes());
+            out(bytes);
+        }
+        IdentityKey::Time(ticks) => {
+            out(&[10]);
+            out(&ticks.to_be_bytes());
+        }
+        IdentityKey::Date(days) => {
+            out(&[11]);
+            out(&days.to_be_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

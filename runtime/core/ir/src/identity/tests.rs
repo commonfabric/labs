@@ -1,0 +1,295 @@
+use super::*;
+use serde_json::Value;
+
+fn fixtures() -> Value {
+    serde_json::from_str(include_str!("../../vectors/identity/v1.json")).unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[test]
+fn matches_independent_canonical_cause_and_digest_vectors() {
+    let key = std::array::from_fn(|i| i as u8);
+    let fixtures = fixtures();
+    assert_eq!(fixtures["secretHex"], hex(&key));
+    let space = SpaceIdentity::new(&key);
+    let site = SiteId([0xa0; 32]);
+    let a = Id([0x11; 32]);
+    let b = Id([0x22; 32]);
+    let partition = [0x61, 0xd800];
+    let distinct = [
+        IdentityKey::Boolean(true),
+        IdentityKey::Integer(-3),
+        IdentityKey::Identifier(b),
+    ];
+    let instance = Cause::Created {
+        ingress: 12,
+        site: SiteId([0xb0; 32]),
+        ordinal: 1,
+    };
+    let per_row = Cause::State {
+        owner: mint(&space, &instance),
+        site: SiteId([0xb1; 32]),
+        partition: Partition::User(&partition),
+    };
+    let nested = Cause::State {
+        owner: mint(&space, &per_row),
+        site: SiteId([0xb2; 32]),
+        partition: Partition::Space,
+    };
+    let inner = [
+        IdentityKey::Principal(&[0x61]),
+        IdentityKey::Bytes(&[0, 255]),
+        IdentityKey::Time(17),
+    ];
+    let outer = [
+        IdentityKey::Decimal {
+            coefficient: -12300,
+            scale: 4,
+        },
+        IdentityKey::Tuple(&inner),
+        IdentityKey::Date(-5),
+    ];
+    let cases = [
+        (
+            "created",
+            Cause::Created {
+                ingress: 12,
+                site,
+                ordinal: 1,
+            },
+        ),
+        (
+            "created-next-ingress",
+            Cause::Created {
+                ingress: 13,
+                site,
+                ordinal: 1,
+            },
+        ),
+        (
+            "created-other-site",
+            Cause::Created {
+                ingress: 12,
+                site: SiteId([0xa1; 32]),
+                ordinal: 1,
+            },
+        ),
+        (
+            "created-next-ordinal",
+            Cause::Created {
+                ingress: 12,
+                site,
+                ordinal: 2,
+            },
+        ),
+        (
+            "state-space",
+            Cause::State {
+                owner: a,
+                site,
+                partition: Partition::Space,
+            },
+        ),
+        (
+            "state-user",
+            Cause::State {
+                owner: a,
+                site,
+                partition: Partition::User(&partition),
+            },
+        ),
+        (
+            "state-session",
+            Cause::State {
+                owner: a,
+                site,
+                partition: Partition::Session(&partition),
+            },
+        ),
+        (
+            "occurrence",
+            Cause::Occurrence {
+                collection: a,
+                ingress: u64::MAX,
+                ordinal: 0,
+            },
+        ),
+        (
+            "derived-input",
+            Cause::Derived {
+                site,
+                from: Derivation::Input(a),
+            },
+        ),
+        (
+            "derived-join",
+            Cause::Derived {
+                site,
+                from: Derivation::Join {
+                    left: a,
+                    right: Some(b),
+                },
+            },
+        ),
+        (
+            "derived-join-unmatched",
+            Cause::Derived {
+                site,
+                from: Derivation::Join {
+                    left: a,
+                    right: None,
+                },
+            },
+        ),
+        (
+            "derived-absent",
+            Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Absent),
+            },
+        ),
+        (
+            "derived-absent-other-site",
+            Cause::Derived {
+                site: SiteId([0xa1; 32]),
+                from: Derivation::Group(IdentityKey::Absent),
+            },
+        ),
+        (
+            "derived-group",
+            Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Number(f64::from_bits(0xfff8_0000_0000_0001))),
+            },
+        ),
+        (
+            "derived-distinct",
+            Cause::Derived {
+                site,
+                from: Derivation::Distinct(IdentityKey::Tuple(&distinct)),
+            },
+        ),
+        (
+            "derived-sub-key",
+            Cause::Derived {
+                site,
+                from: Derivation::SubKey {
+                    input: a,
+                    key: IdentityKey::String(&[0, 0xd83d, 0xde03, 0xdc00]),
+                },
+            },
+        ),
+        ("instance-at-application-site", instance),
+        ("per-row-state-of-instance", per_row),
+        ("nested-state", nested),
+        (
+            "derived-nested-tuple",
+            Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Tuple(&outer)),
+            },
+        ),
+    ];
+    let expected = fixtures["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), expected.len());
+    let mut distinct_ids = std::collections::BTreeSet::new();
+    for ((name, cause), fixture) in cases.into_iter().zip(expected) {
+        assert_eq!(fixture["name"], name);
+        let mut message = Vec::new();
+        encode(&cause, |bytes| message.extend_from_slice(bytes));
+        assert_eq!(fixture["messageHex"], hex(&message), "{name} cause");
+        let id = mint(&space, &cause);
+        assert_eq!(fixture["id"], id.to_string(), "{name} digest");
+        assert_eq!(fixture["id"].as_str().unwrap().parse(), Ok(id));
+        assert!(space.verifies(&cause, &id));
+        assert!(!SpaceIdentity::new(&[0xff; 32]).verifies(&cause, &id));
+        assert!(distinct_ids.insert(id), "{name} overlaps a different cause");
+    }
+}
+
+#[test]
+fn repeats_an_event_cause_under_the_same_space_key() {
+    let cause = Cause::Created {
+        ingress: 91,
+        site: SiteId([0x23; 32]),
+        ordinal: 17,
+    };
+    let key = [0xd1; 32];
+    let original = mint(&SpaceIdentity::new(&key), &cause);
+    assert_eq!(mint(&SpaceIdentity::new(&key), &cause), original);
+    assert_ne!(mint(&SpaceIdentity::new(&[0xd2; 32]), &cause), original);
+}
+
+#[test]
+fn groups_both_signed_zeros_under_the_same_cause() {
+    let site = SiteId([0x42; 32]);
+    let space = SpaceIdentity::new(&[0x81; 32]);
+    let group_number = |value| {
+        mint(
+            &space,
+            &Cause::Derived {
+                site,
+                from: Derivation::Group(IdentityKey::Number(value)),
+            },
+        )
+    };
+    assert_eq!(group_number(-0.0), group_number(0.0));
+    assert_ne!(group_number(-0.0), group_number(1.0));
+}
+
+#[test]
+fn groups_absent_fields_under_the_same_cause() {
+    let site = SiteId([0x42; 32]);
+    let space = SpaceIdentity::new(&[0x81; 32]);
+    let group = |key| {
+        mint(
+            &space,
+            &Cause::Derived {
+                site,
+                from: Derivation::Group(key),
+            },
+        )
+    };
+    assert_eq!(group(IdentityKey::Absent), group(IdentityKey::Absent));
+    assert_ne!(
+        group(IdentityKey::Absent),
+        group(IdentityKey::Boolean(false))
+    );
+}
+
+#[test]
+fn accepts_only_the_new_exact_text_form() {
+    let body = "0123456789abcdef".repeat(4);
+    let id = format!("{TEXT_TAG}{body}");
+    assert_eq!(id.parse::<Id>().unwrap().to_string(), id);
+    for invalid in [
+        body.clone(),
+        format!("cid:{body}"),
+        format!("of:{body}"),
+        format!("urn:uuid:{body}"),
+        format!("cfrow0:{body}"),
+        format!("cfrow2:{body}"),
+        format!("{TEXT_TAG}{}", body.to_ascii_uppercase()),
+        format!("{TEXT_TAG}{body}0"),
+        format!("{TEXT_TAG}{}", &body[1..]),
+        format!(" {id}"),
+        format!("{id}\n"),
+        format!("{TEXT_TAG}ａ{}", &body[3..]),
+    ] {
+        assert_eq!(invalid.parse::<Id>(), Err(InvalidId), "{invalid}");
+    }
+    for invalid in [
+        "fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "of:fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "did:key:z6MkrJCKCmo7BsWL5mGSgbwr1htG7ZLXG6v7qL8NK9BNeMjy",
+        "did:web:example.test",
+        "computed:fid1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "zQmYwAPJzv5CZsnAzt8auVZRnGi2CzFfdfB9DA",
+        "~injected-cell",
+    ] {
+        assert_eq!(invalid.parse::<Id>(), Err(InvalidId), "{invalid}");
+    }
+}

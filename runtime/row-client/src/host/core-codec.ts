@@ -1,0 +1,74 @@
+/** The render and gesture data that crosses the browser core ABI. */
+
+import type { Bytes, EventMessage } from "../protocol/mod.ts";
+import type {
+  Change,
+  RenderEvent,
+  TemplateDef,
+  TemplateKey,
+} from "../render/mod.ts";
+
+/** A decoded template and the plan constants it references. */
+export interface TemplateRegistration {
+  readonly key: TemplateKey;
+  readonly definition: TemplateDef;
+  readonly constants: ReadonlyMap<number, unknown>;
+}
+
+/** A core-produced batch of template registrations and DOM commands. */
+export interface RenderBatch {
+  /** Next stored row deadline, in host clock milliseconds. */
+  readonly deadlineMs?: number;
+
+  readonly templates?: readonly TemplateRegistration[];
+  readonly changes: readonly Change[];
+}
+
+/**
+ * A local render batch and, for a durable action, its outbound event and the
+ * subscription that owns the gesture. The subscription number is host-side
+ * metadata, including for gestures in nested render instances.
+ */
+export type SubmitResult =
+  & RenderBatch
+  & (
+    | { readonly event?: undefined }
+    | { readonly event: EventMessage; readonly subId: number }
+  );
+
+/**
+ * The browser core's representation of gestures and render batches. Reply
+ * decoders receive the success payload after the CRAB header and status.
+ * Use `FrameReader` in payload mode to read its UTF-16 text fields.
+ * `deliver` reconciles confirmed and pending state together and stages server
+ * changes for `tick`. Its reply echoes the applied delivery number and lists
+ * the verified plans currently installed.
+ * A subscription unsubscribe returns the commands that unmount its instances.
+ */
+export interface HostCoreCodec {
+  /** Encodes one gesture as a CRAB request. The bridge adds the host time. */
+  encodeGesture(event: RenderEvent): Bytes;
+
+  /** Decodes a gesture's immediate changes and optional durable event. */
+  decodeSubmit(payload: Bytes): SubmitResult;
+
+  /**
+   * Decodes changes emitted by `tick` or subscription `unsubscribe`,
+   * including registrations for new templates and refusal notices.
+   */
+  decodeChanges(payload: Bytes): RenderBatch;
+
+  /** Stamps an owned transport fragment with its contiguous core ordinal. */
+  encodeDelivery(
+    bytes: Bytes,
+    ordinal: bigint,
+    mode: "live" | "replacement" | "replay" | "windowRefusal",
+  ): Bytes;
+
+  /** Verifies the applied ordinal before returning the installed plans. */
+  decodeDelivery(
+    payload: Bytes,
+    ordinal: bigint,
+    cancel?: (id: string) => void,
+  ): readonly string[];
+}

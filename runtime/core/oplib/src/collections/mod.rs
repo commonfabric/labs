@@ -1,0 +1,239 @@
+//! Deterministic operations on dense local values.
+
+use crate::{Fault, Fuel, value::ScalarValue};
+
+mod array;
+mod callback;
+mod json;
+mod keyed;
+#[cfg(all(feature = "browser", not(feature = "server")))]
+mod order;
+mod prefix;
+pub use prefix::sorted_prefix;
+#[cfg(feature = "text")]
+mod normalization;
+mod record;
+#[cfg(feature = "text")]
+mod regexp;
+mod rows;
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
+mod search;
+mod truth;
+
+#[cfg(all(feature = "browser", not(feature = "server")))]
+pub use order::stable_sort_by;
+
+/// Retains the input order of values that compare equal.
+#[cfg(any(not(feature = "browser"), feature = "server"))]
+pub fn stable_sort_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    values.sort_by(compare);
+}
+
+pub use callback::run_array_with_callback;
+pub use json::parse_json;
+#[cfg(feature = "text")]
+pub use regexp::{RegExpReplacement, replace_regexp_with, validate_regexp};
+
+pub const MAX_VALUE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_ELEMENTS: usize = 4096;
+pub const MAX_DEPTH: usize = 32;
+const VALUE_HEADER: usize = 32;
+
+/// A local data value with the same scalar representation as verified functions.
+/// A record holds entries in creation order before enumeration rules apply.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Data {
+    Scalar(ScalarValue),
+    Null,
+    Array(Vec<Data>),
+    Record(Vec<(Vec<u16>, Data)>),
+}
+
+pub const UNDEFINED: Data = Data::Scalar(ScalarValue::Unit);
+
+#[derive(Clone, Copy)]
+pub enum Family {
+    Boolean,
+    Json,
+    Array,
+    Map,
+    Set,
+    Record,
+    Rows,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Fault(Fault),
+    InvalidOperands,
+    UnknownOperation,
+}
+
+impl From<Fault> for Error {
+    fn from(value: Fault) -> Self {
+        Self::Fault(value)
+    }
+}
+
+type Result<T> = std::result::Result<T, Error>;
+
+impl Data {
+    pub fn text(text: &str) -> Self {
+        Self::Scalar(ScalarValue::String(text.encode_utf16().collect()))
+    }
+
+    pub fn number(value: f64) -> Self {
+        Self::Scalar(ScalarValue::Number(value.to_bits()))
+    }
+
+    /// Bounds recursive values and the total storage represented in an operation.
+    pub fn weight(&self) -> Result<usize> {
+        self.measure(0, &mut |_| Ok(()))
+    }
+
+    fn measure(&self, depth: usize, charge: &mut impl FnMut(u64) -> Result<()>) -> Result<usize> {
+        if depth > MAX_DEPTH {
+            return Err(Fault::Range.into());
+        }
+        charge(VALUE_HEADER as u64)?;
+        let data = match self {
+            Self::Scalar(ScalarValue::String(units)) => {
+                let bytes = units.len().checked_mul(2).ok_or(Fault::Range)?;
+                charge(bytes as u64)?;
+                bytes
+            }
+            Self::Array(values) => {
+                elements(values.len())?;
+                values.iter().try_fold(0, |bytes, value| {
+                    bytes_add(bytes, value.measure(depth + 1, charge)?)
+                })?
+            }
+            Self::Record(fields) => {
+                elements(fields.len())?;
+                fields.iter().try_fold(0, |bytes, (key, value)| {
+                    let key_bytes = key.len().checked_mul(2).ok_or(Fault::Range)?;
+                    charge(key_bytes as u64)?;
+                    let with_key = bytes_add(bytes, key_bytes)?;
+                    bytes_add(with_key, value.measure(depth + 1, charge)?)
+                })?
+            }
+            _ => 0,
+        };
+        bytes_add(VALUE_HEADER, data)
+    }
+}
+
+/// Runs a local operation and charges work before copying counted bytes.
+pub fn run(family: Family, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    checked(op, args, fuel, |op, args, fuel| match family {
+        Family::Boolean => truth::run(op, args),
+        Family::Json => json::run(op, args, fuel),
+        Family::Array => array::run(op, args, fuel),
+        Family::Map => keyed::map(op, args, fuel),
+        Family::Set => keyed::set(op, args, fuel),
+        Family::Record => record::run(op, args, fuel),
+        Family::Rows => rows::run(op, args, fuel),
+    })
+}
+
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
+/// Executes search over a detached value payload.
+pub fn run_search(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    checked(op, args, fuel, search::run)
+}
+
+#[cfg(feature = "text")]
+pub fn run_text(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    checked(op, args, fuel, |op, args, fuel| {
+        match (op, args.as_slice()) {
+            ("normalize", [source, form]) => normalization::run(source, form, fuel),
+            ("normalize", _) => Err(Error::InvalidOperands),
+            ("test" | "exec" | "match" | "search" | "split" | "matchAll", [_, _, _])
+            | ("split" | "replace" | "replaceAll", [_, _, _, _]) => regexp::run(op, &args, fuel),
+            (
+                "test" | "exec" | "match" | "search" | "split" | "matchAll" | "replace"
+                | "replaceAll",
+                _,
+            ) => Err(Error::InvalidOperands),
+            _ => Err(Error::UnknownOperation),
+        }
+    })
+}
+
+fn checked(
+    op: &str,
+    args: Vec<Data>,
+    fuel: &mut Fuel,
+    execute: impl FnOnce(&str, Vec<Data>, &mut Fuel) -> Result<Data>,
+) -> Result<Data> {
+    if args.is_empty() {
+        fuel.charge(1)?;
+    }
+    let mut charge = |bytes| Ok(fuel.charge(bytes)?);
+    args.iter().try_fold(0, |bytes, value| {
+        bytes_add(bytes, value.measure(0, &mut charge)?)
+    })?;
+    let output = execute(op, args, fuel)?;
+    output.weight()?;
+    Ok(output)
+}
+
+fn bytes_add(left: usize, right: usize) -> Result<usize> {
+    left.checked_add(right)
+        .filter(|bytes| *bytes <= MAX_VALUE_BYTES)
+        .ok_or(Fault::Range.into())
+}
+
+fn elements(length: usize) -> Result<()> {
+    if length <= MAX_ELEMENTS {
+        Ok(())
+    } else {
+        Err(Fault::Range.into())
+    }
+}
+
+fn boolean(value: bool) -> Data {
+    Data::Scalar(ScalarValue::Bool(value))
+}
+
+fn record<const N: usize>(entries: [(&str, Data); N]) -> Data {
+    Data::Record(
+        entries
+            .map(|(key, value)| (key.encode_utf16().collect(), value))
+            .into(),
+    )
+}
+
+fn number(value: &Data) -> Result<f64> {
+    match value {
+        Data::Scalar(ScalarValue::Number(bits)) => Ok(f64::from_bits(*bits)),
+        _ => Err(Error::InvalidOperands),
+    }
+}
+
+fn text(value: &Data) -> Result<&[u16]> {
+    match value {
+        Data::Scalar(ScalarValue::String(units)) => Ok(units),
+        _ => Err(Error::InvalidOperands),
+    }
+}
+
+/// Compares two JavaScript numbers with optional SameValueZero NaN equality.
+pub fn number_equal(a: f64, b: f64, nan: bool) -> bool {
+    a == b || nan && a.is_nan() && b.is_nan()
+}
+
+fn scalar_equal(a: &Data, b: &Data, nan: bool) -> bool {
+    match (a, b) {
+        (Data::Scalar(ScalarValue::Number(a)), Data::Scalar(ScalarValue::Number(b))) => {
+            let (a, b) = (f64::from_bits(*a), f64::from_bits(*b));
+            number_equal(a, b, nan)
+        }
+        (Data::Scalar(_), Data::Scalar(_)) | (Data::Null, Data::Null) => a == b,
+        _ => false,
+    }
+}
+
+fn array_with_part(parts: Vec<Data>, result: Data, name: &str) -> Data {
+    record([("result", result), (name, Data::Array(parts))])
+}

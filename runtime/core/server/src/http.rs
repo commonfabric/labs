@@ -1,0 +1,1045 @@
+//! HTTP asset delivery and the authenticated binary session endpoint.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    future::Future,
+    net::SocketAddr,
+    path::PathBuf,
+    pin::pin,
+    sync::Arc,
+    time::Duration,
+};
+
+use axum::{
+    Extension, Json, Router,
+    body::{Body, Bytes},
+    extract::{
+        ConnectInfo, Path, Request, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    serve::Listener,
+};
+use commonfabric_core_ir::plan::{
+    PlanHash, SubPlanTarget, decode_executable, decode_plan, encode_executable, executable_hash,
+};
+use commonfabric_core_store::binding::Store;
+use commonfabric_core_verify::InstalledPlan;
+use hyper::server::conn::http1;
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use serde::Serialize;
+use tokio::{
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc},
+    task::JoinSet,
+    time::{timeout, timeout_at},
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tower_http::services::ServeFile;
+
+use crate::{
+    HostResult,
+    auth::{Auth, Challenge, PROTOCOL, hex},
+    compile::{CompileConfig, CompileError, CompilePool},
+    config::MultiConfig,
+    directory::SpaceId,
+    protocol::{ClientMessage, MAX_FRAME_BYTES},
+    queue::{Queue, Space},
+    runtime::{
+        SpaceRuntime,
+        browser::{Browser, Catalog, Endpoint, Root},
+    },
+    session::{Outbound, Session},
+};
+
+const WRITE_DEADLINE: Duration = Duration::from_secs(10);
+const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Verified plan files supplied by the operator for HTTP delivery.
+#[derive(Default)]
+pub struct PlanAssets {
+    pub(crate) entries: BTreeMap<PlanHash, PlanAsset>,
+    order: Vec<PlanHash>,
+    libraries: BTreeSet<PlanHash>,
+    registered: BTreeSet<PlanHash>,
+}
+
+pub(crate) struct PlanAsset {
+    bytes: Bytes,
+    pub(crate) installed: InstalledPlan,
+}
+
+impl PlanAssets {
+    /// Loads compiled plan files, resolving imports against the supplied files.
+    pub fn load(paths: &[PathBuf]) -> HostResult<Self> {
+        Self::with_libraries(paths, &[])
+    }
+
+    /// Registers library instances without advertising them as browser roots.
+    pub fn with_libraries(paths: &[PathBuf], libraries: &[PathBuf]) -> HostResult<Self> {
+        Self::bundle(
+            paths
+                .iter()
+                .chain(libraries)
+                .cloned()
+                .map(|p| (p, None))
+                .collect(),
+            None,
+            libraries,
+        )
+    }
+
+    pub(crate) fn catalog(
+        dir: &std::path::Path,
+        root: PlanHash,
+        libraries: &[PlanHash],
+    ) -> HostResult<Self> {
+        let paths = std::iter::once(root)
+            .chain(libraries.iter().copied())
+            .map(|hash| (dir.join(format!("{}.plan", hex(&hash.0))), Some(hash)))
+            .collect();
+        let mut assets = Self::bundle(paths, Some(dir), &[])?;
+        assets
+            .libraries
+            .extend(assets.entries.keys().filter(|&&h| h != root));
+        assets.registered.extend(libraries);
+        if assets.libraries.contains(&root) {
+            return Err("Root is an imported library".into());
+        }
+        Ok(assets)
+    }
+
+    fn bundle(
+        mut paths: Vec<(PathBuf, Option<PlanHash>)>,
+        dir: Option<&std::path::Path>,
+        libraries: &[PathBuf],
+    ) -> HostResult<Self> {
+        let mut pending = BTreeMap::new();
+        let mut assets = Self::default();
+        while let Some((path, expected)) = paths.pop() {
+            if expected.is_some_and(|id| pending.contains_key(&id)) {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            let executable = match decode_plan(&bytes) {
+                Ok(plan) => plan.executable,
+                Err(_) => decode_executable(&bytes)?,
+            };
+            let hash = executable_hash(&executable)?;
+            if libraries.contains(&path) {
+                assets.registered.insert(hash);
+                assets.libraries.insert(hash);
+            }
+            if expected.is_some_and(|id| id != hash) {
+                return Err("Configured plan hash mismatch".into());
+            }
+            for sub in executable.sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target
+                    && assets.libraries.insert(hash)
+                    && let Some(dir) = dir
+                {
+                    paths.push((dir.join(format!("{}.plan", hex(&hash.0))), Some(hash)));
+                }
+            }
+            pending.insert(hash, (bytes, executable));
+        }
+        while !pending.is_empty() {
+            let ready = pending
+                .iter()
+                .find(|(_, (_, executable))| {
+                    executable.sub_plans.values().all(|sub| match sub.target {
+                        SubPlanTarget::Plan { hash } => assets.entries.contains_key(&hash),
+                        SubPlanTarget::Reference { .. } => true,
+                    })
+                })
+                .map(|(&hash, _)| hash)
+                .ok_or("An installed plan has an unresolved import")?;
+            let (bytes, executable) = pending.remove(&ready).expect("ready plan exists");
+            let mut imports: Vec<_> = executable
+                .sub_plans
+                .values()
+                .filter_map(|sub| match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { .. } => None,
+                })
+                .collect();
+            imports.sort_unstable();
+            imports.dedup();
+            let imports: Vec<_> = imports
+                .iter()
+                .map(|hash| &assets.entries[hash].installed)
+                .collect();
+            let installed = InstalledPlan::install_with_imports(
+                &encode_executable(&executable)?,
+                ready,
+                &imports,
+            )?;
+            assets.order.push(ready);
+            assets.entries.insert(
+                ready,
+                PlanAsset {
+                    bytes: Bytes::from(bytes),
+                    installed,
+                },
+            );
+        }
+        // A compiler may link an application through a provided interface.
+        // Only a unique provider can serve as a static library at that site.
+        for (&hash, asset) in &assets.entries {
+            for sub in asset.installed.verified().executable().sub_plans.values() {
+                if let SubPlanTarget::Reference { interface } = sub.target
+                    && let Some(provider) = assets.provider(interface)
+                    && provider != hash
+                {
+                    assets.libraries.insert(provider);
+                }
+            }
+        }
+        Ok(assets)
+    }
+
+    pub(crate) fn provider(
+        &self,
+        interface: commonfabric_core_ir::plan::InterfaceId,
+    ) -> Option<PlanHash> {
+        let mut providers = self.entries.iter().filter(|(_, asset)| {
+            asset
+                .installed
+                .verified()
+                .executable()
+                .interface
+                .provides
+                .contains_key(&interface)
+        });
+        let (&hash, _) = providers.next()?;
+        providers.next().is_none().then_some(hash)
+    }
+
+    pub(crate) fn roots(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+        self.entries
+            .iter()
+            .filter(|(id, _)| !self.libraries.contains(id))
+    }
+
+    pub(crate) fn root(&self, id: PlanHash) -> Option<&PlanAsset> {
+        self.entries
+            .get(&id)
+            .filter(|_| !self.libraries.contains(&id))
+    }
+
+    /// An import supplies code. Only an explicit registration also grants the
+    /// plan its own durable state and exported event targets.
+    pub(crate) fn instance(&self, hash: PlanHash) -> Option<&PlanAsset> {
+        self.entries
+            .get(&hash)
+            .filter(|_| !self.libraries.contains(&hash) || self.registered.contains(&hash))
+    }
+
+    pub(crate) fn instances(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+        self.order
+            .iter()
+            .filter_map(|hash| self.instance(*hash).map(|asset| (hash, asset)))
+    }
+
+    pub(crate) fn delivery(
+        &self,
+        roots: impl IntoIterator<Item = PlanHash>,
+        held: &[[u8; 32]],
+    ) -> HostResult<Vec<commonfabric_core_exec::client::PlanBytes>> {
+        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        while let Some(hash) = pending.pop() {
+            if !seen.insert(hash) {
+                continue;
+            }
+            let asset = self.entries.get(&hash).ok_or("Unknown plan dependency")?;
+            for sub in asset.installed.verified().executable().sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target {
+                    pending.push(hash);
+                }
+            }
+        }
+        self.order
+            .iter()
+            .filter(|h| seen.contains(*h) && !held.contains(&h.0))
+            .map(|&hash| {
+                Ok(commonfabric_core_exec::client::PlanBytes {
+                    hash,
+                    bytes: encode_executable(
+                        self.entries[&hash].installed.verified().executable(),
+                    )?,
+                })
+            })
+            .collect()
+    }
+
+    /// Installs the verified executables when the worker opens its store.
+    pub fn install(&self, store: &mut Store) -> HostResult<()> {
+        for (_, asset) in self.instances() {
+            store.install_plan(asset.installed.verified().executable())?;
+        }
+        Ok(())
+    }
+}
+
+/// HTTP settings for one running space.
+pub struct HttpConfig {
+    pub static_dir: PathBuf,
+    pub plans: Arc<PlanAssets>,
+    pub auth: Auth,
+}
+
+enum Routes {
+    Single(Endpoint),
+    Multi {
+        pool: Arc<SpaceRuntime<Browser>>,
+        plans: Arc<Catalog>,
+    },
+}
+
+struct HttpState {
+    // Bound the number of transport lookups queued on the reader pool.
+    lookups: Arc<Semaphore>,
+    compiler: Arc<CompilePool>,
+    compile_slots: Arc<Semaphore>,
+    compile_frame: usize,
+    routes: Routes,
+    address: SocketAddr,
+    static_dir: PathBuf,
+    auth: Auth,
+    connections: TaskTracker,
+    stopping: CancellationToken,
+}
+
+/// Serves the configured assets and WebSockets until the shutdown signal.
+/// A production deployment terminates TLS before forwarding to this listener.
+pub async fn serve(
+    listener: TcpListener,
+    config: HttpConfig,
+    space: Space,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    serve_with_compiler(listener, config, space, CompileConfig::default(), shutdown).await
+}
+
+/// Serves sessions with one compilation budget across all connections.
+pub async fn serve_with_compiler(
+    listener: TcpListener,
+    config: HttpConfig,
+    space: Space,
+    compile: CompileConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    let address = listener.local_addr()?;
+    if config.auth.development_enabled() && !address.ip().is_loopback() {
+        space.shutdown().await?;
+        return Err("Development principals require a loopback listener".into());
+    }
+    let static_dir = match fs::canonicalize(config.static_dir) {
+        Ok(path) => path,
+        Err(error) => {
+            space.shutdown().await?;
+            return Err(error.into());
+        }
+    };
+    if !static_dir.is_dir() {
+        space.shutdown().await?;
+        return Err("The static asset root must be a directory".into());
+    }
+    if space.database.starts_with(&static_dir) {
+        space.shutdown().await?;
+        return Err("The space database must be outside the public asset root".into());
+    }
+    let routes = Routes::Single(Endpoint {
+        queue: space.queue.clone(),
+        plans: config.plans,
+    });
+    listen(
+        listener,
+        static_dir,
+        config.auth,
+        routes,
+        Some(space),
+        compile,
+        shutdown,
+    )
+    .await
+}
+
+/// Serves the same assets and handshake with a space-scoped API and shared workers.
+pub async fn serve_multi(
+    listener: TcpListener,
+    static_dir: PathBuf,
+    auth: Auth,
+    config: MultiConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    serve_multi_with_compiler(
+        listener,
+        static_dir,
+        auth,
+        config,
+        CompileConfig::default(),
+        shutdown,
+    )
+    .await
+}
+
+/// Serves sessions with one compilation budget across all connections.
+pub async fn serve_multi_with_compiler(
+    listener: TcpListener,
+    static_dir: PathBuf,
+    auth: Auth,
+    config: MultiConfig,
+    compile: CompileConfig,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> HostResult<()> {
+    if auth.development_enabled() && !listener.local_addr()?.ip().is_loopback() {
+        return Err("Development principals require a loopback listener".into());
+    }
+    let static_dir = static_dir.canonicalize()?;
+    if !static_dir.is_dir() {
+        return Err("The static asset root must be a directory".into());
+    }
+    let (pool, plans) = config.start(&static_dir, auth.principals())?;
+    let routes = Routes::Multi {
+        pool: Arc::new(pool),
+        plans,
+    };
+    listen(listener, static_dir, auth, routes, None, compile, shutdown).await
+}
+
+async fn listen(
+    mut listener: TcpListener,
+    static_dir: PathBuf,
+    auth: Auth,
+    routes: Routes,
+    space: Option<Space>,
+    compile: CompileConfig,
+    shutdown: impl Future<Output = ()> + Send,
+) -> HostResult<()> {
+    let compile_frame = compile.max_frame_bytes;
+    let slots = compile
+        .workers
+        .saturating_add(compile.queue_capacity)
+        .min(Semaphore::MAX_PERMITS);
+    let compiler = match CompilePool::new(compile, auth.principals()) {
+        Ok(pool) => Arc::new(pool),
+        Err(error) => {
+            if let Some(space) = space {
+                space.shutdown().await?;
+            }
+            return Err(error);
+        }
+    };
+    let connections = TaskTracker::new();
+    let stopping = CancellationToken::new();
+    let scoped = Router::new()
+        .route("/api/bootstrap", get(bootstrap))
+        .route("/health", get(health))
+        .route("/ws", get(websocket));
+    let router = match routes {
+        Routes::Single(_) => scoped,
+        Routes::Multi { .. } => Router::new().nest("/spaces/{space}", scoped),
+    };
+    let state = Arc::new(HttpState {
+        compiler,
+        compile_frame,
+        compile_slots: Arc::new(Semaphore::new(slots)),
+        lookups: Arc::new(Semaphore::new(8)),
+        routes,
+        address: listener.local_addr()?,
+        static_dir,
+        auth,
+        connections: connections.clone(),
+        stopping: stopping.clone(),
+    });
+    let router = router
+        .route("/api/compile", get(compile_socket))
+        .route("/auth/dev/{principal}", post(development))
+        .route(
+            "/dev/sign",
+            post(|state, peer, headers, challenge| {
+                development(state, peer, Path(0), headers, challenge)
+            }),
+        )
+        .route("/plans/{file}", get(plan))
+        .fallback(static_file)
+        .with_state(state.clone());
+    let mut shutdown = pin!(shutdown);
+    let mut http = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            Some(_) = http.join_next() => {},
+            (stream, peer) = Listener::accept(&mut listener) => {
+                let router = router.clone().layer(Extension(ConnectInfo(peer)));
+                http.spawn(serve_connection(stream, router, stopping.clone()));
+            }
+        }
+    }
+    drop(listener);
+    drop(router);
+    stopping.cancel();
+    let drain_http = async {
+        if timeout(HTTP_DRAIN_TIMEOUT, async {
+            while http.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            http.shutdown().await;
+        }
+    };
+    let (parked, ()) = tokio::join!(
+        async {
+            match space {
+                Some(space) => space.shutdown().await,
+                None => Ok(()),
+            }
+        },
+        drain_http
+    );
+    connections.close();
+    connections.wait().await;
+    tokio::task::spawn_blocking(move || drop(state)).await?;
+    parked
+}
+
+/// Serves one HTTP connection with graceful shutdown until its task is aborted.
+async fn serve_connection(stream: TcpStream, router: Router, stopping: CancellationToken) {
+    let service = TowerToHyperService::new(router);
+    let mut builder = http1::Builder::new();
+    builder.timer(TokioTimer::new());
+    let mut connection = pin!(
+        builder
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades()
+    );
+    tokio::select! {
+        _ = &mut connection => {}
+        _ = stopping.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
+        }
+    }
+}
+
+type Route = Path<BTreeMap<String, String>>;
+
+impl HttpState {
+    async fn lookup<T: Send + 'static>(
+        &self,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> HostResult<T> {
+        match &self.routes {
+            Routes::Single(_) => Ok(tokio::task::spawn_blocking(run).await?),
+            Routes::Multi { pool, .. } => {
+                let permit = self.lookups.clone().acquire_owned().await?;
+                pool.lookup(move || {
+                    let _permit = permit;
+                    run()
+                })
+                .await
+            }
+        }
+    }
+
+    fn target(&self, path: &Route) -> Result<Option<SpaceId>, StatusCode> {
+        match &self.routes {
+            Routes::Single(_) => Ok(None),
+            Routes::Multi { pool, .. } => path
+                .get("space")
+                .and_then(|s| crate::auth::decode_hex(s))
+                .filter(|id| pool.has_sessions(*id))
+                .map(Some)
+                .ok_or(StatusCode::NOT_FOUND),
+        }
+    }
+
+    async fn metadata(&self, path: &Route) -> Result<Metadata, StatusCode> {
+        match (&self.routes, self.target(path)?) {
+            (Routes::Single(endpoint), _) => Ok(Metadata::read(endpoint)),
+            (Routes::Multi { pool, .. }, Some(id)) => pool
+                .access(id, |r| r.endpoint().map(Metadata::read))
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .ok_or(StatusCode::NOT_FOUND),
+            _ => Err(StatusCode::NOT_FOUND),
+        }
+    }
+}
+
+/// Capture readiness before the read releases its pin, even with zero idle time.
+struct Metadata {
+    space: String,
+    plans: Arc<PlanAssets>,
+    ready: bool,
+}
+
+impl Metadata {
+    fn read(endpoint: &Endpoint) -> Self {
+        Self {
+            space: hex(&endpoint.queue.id),
+            plans: endpoint.plans.clone(),
+            ready: endpoint.queue.is_ready(),
+        }
+    }
+}
+
+async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response {
+    let endpoint = match state.metadata(&path).await {
+        Ok(e) => e,
+        Err(status) => return status.into_response(),
+    };
+    let instances = endpoint
+        .plans
+        .roots()
+        .filter_map(|(hash, asset)| {
+            let verified = asset.installed.verified();
+            let (&view, _) = verified
+                .executable()
+                .views
+                .iter()
+                .find(|(_, view)| view.template.is_some())?;
+            Some(serde_json::json!({
+                "instanceId": hex(&hash.0),
+                "planHash": hex(&hash.0),
+                "rootViewId": view.0
+            }))
+        })
+        .collect::<Vec<_>>();
+    let body = Json(serde_json::json!({
+        "spaceId": endpoint.space,
+        "instances": instances,
+        "viewers": state.auth.viewers()
+    }));
+    ([(header::CACHE_CONTROL, "no-store")], body).into_response()
+}
+
+#[derive(Serialize)]
+struct Health {
+    status: &'static str,
+    space: String,
+    installed_plan_hashes: Vec<String>,
+}
+
+async fn health(State(state): State<Arc<HttpState>>, path: Route) -> Response {
+    let endpoint = match state.metadata(&path).await {
+        Ok(e) => e,
+        Err(status) => return status.into_response(),
+    };
+    let ready = endpoint.ready;
+    (
+        if ready {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(Health {
+            status: if ready { "ready" } else { "unavailable" },
+            space: endpoint.space,
+            installed_plan_hashes: endpoint
+                .plans
+                .entries
+                .keys()
+                .map(|hash| hex(&hash.0))
+                .collect(),
+        }),
+    )
+        .into_response()
+}
+
+#[derive(Serialize)]
+struct DevelopmentProof {
+    proof: String,
+}
+
+async fn development(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(index): Path<usize>,
+    headers: HeaderMap,
+    Json(challenge): Json<Challenge>,
+) -> Response {
+    if !state.auth.development_enabled() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if !local_origin(&state, peer, &headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    match state.auth.development_proof(index, &challenge) {
+        Some(proof) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(DevelopmentProof { proof }),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Checks the direct peer and binds the browser origin to the listener or
+/// the authority preserved by a loopback proxy.
+fn local_origin(state: &HttpState, peer: SocketAddr, headers: &HeaderMap) -> bool {
+    if !peer.ip().is_loopback() {
+        return false;
+    }
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host = hosts.next();
+    if origins.next().is_some() || hosts.next().is_some() {
+        return false;
+    }
+    let configured = state.auth.dev_origins.get(origin);
+    let Some(host) = host else {
+        return configured.is_some();
+    };
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    let local =
+        host == state.address.to_string() || host == format!("localhost:{}", state.address.port());
+    (local && origin.strip_prefix("http://") == Some(host))
+        || configured.is_some_and(|authority| local || host == authority.as_str())
+}
+
+fn check_socket(
+    state: &HttpState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+) -> Result<(), StatusCode> {
+    if state.auth.development_enabled() && !local_origin(state, peer, headers) {
+        return Err(if state.auth.dev_origins.is_empty() {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::FORBIDDEN
+        });
+    }
+    let has_protocol = headers
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(|header| header.split(','))
+        .any(|protocol| protocol.trim() == PROTOCOL);
+    if !has_protocol {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(())
+}
+
+/// One signed challenge and one binary compiler request per socket. This
+/// route has no space lookup, so even a parked space stays parked.
+async fn compile_socket(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if let Err(status) = check_socket(&state, peer, &headers) {
+        return status.into_response();
+    }
+    let Ok(slot) = state.compile_slots.clone().try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "1")],
+        )
+            .into_response();
+    };
+    let tracked = state.connections.token();
+    let limit = state.compile_frame.max(1024);
+    upgrade
+        .protocols([PROTOCOL])
+        .max_message_size(limit)
+        .max_frame_size(limit)
+        .on_upgrade(move |socket| async move {
+            let _tracked = tracked;
+            tokio::select! {
+                _ = state.stopping.cancelled() => {},
+                _ = compile_once(&state, socket, slot) => {},
+            }
+        })
+}
+
+async fn compile_once(
+    state: &HttpState,
+    mut socket: WebSocket,
+    slot: tokio::sync::OwnedSemaphorePermit,
+) {
+    let Some(principal) = authenticate(&state.auth, &mut socket).await else {
+        return;
+    };
+    let Ok(Some(Ok(Message::Binary(frame)))) = timeout(WRITE_DEADLINE, socket.recv()).await else {
+        return;
+    };
+    // Keep the permit through decode even if the transport shuts down.
+    let compiler = state.compiler.clone();
+    let pending = tokio::task::spawn_blocking(move || {
+        let reply = compiler.submit(principal, &frame);
+        (slot, reply)
+    })
+    .await;
+    let Ok((_slot, reply)) = pending else { return };
+    let result = match reply {
+        Ok(rx) => rx.await.unwrap_or(Err(CompileError::CompilerFailed)),
+        Err(error) => Err(error),
+    };
+    let message = match result {
+        Ok(bytes) => Message::Binary(bytes.into()),
+        Err(error) => Message::Text(serde_json::to_string(&error).expect("compile error").into()),
+    };
+    let _ = timeout(WRITE_DEADLINE, socket.send(message)).await;
+}
+
+async fn websocket(
+    State(state): State<Arc<HttpState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    path: Route,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if let Err(status) = check_socket(&state, peer, &headers) {
+        return status.into_response();
+    }
+    let target = match state.target(&path) {
+        Ok(id) => id,
+        Err(status) => return status.into_response(),
+    };
+    if matches!(&state.routes, Routes::Single(e) if !e.queue.is_ready()) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let tracked = state.connections.token();
+    upgrade
+        .protocols([PROTOCOL])
+        .max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES)
+        .on_upgrade(move |mut socket| async move {
+            let _tracked = tracked;
+            let principal = tokio::select! {
+                _ = state.stopping.cancelled() => return,
+                principal = authenticate(&state.auth, &mut socket) => principal,
+            };
+            let established = match (&state.routes, target, principal) {
+                (Routes::Single(endpoint), _, Some(p)) => endpoint
+                    .queue
+                    .connect(p)
+                    .map(|(s, o)| (endpoint.queue.clone(), s, o, None)),
+                (Routes::Multi { pool, .. }, Some(id), Some(p)) => pool
+                    .access(id, move |root| {
+                        let Root::Sessions(endpoint, connections) = root else {
+                            return None;
+                        };
+                        let (session, output) = endpoint.queue.connect(p)?;
+                        let browser = crate::exec_core::browser(connections, session.acting);
+                        Some((endpoint.queue.clone(), session, output, Some((id, browser))))
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
+                _ => None,
+            };
+            let Some((queue, session, output, target)) = established else {
+                let _ = timeout(WRITE_DEADLINE, socket.send(Message::Close(None))).await;
+                return;
+            };
+            let connection = Connection {
+                queue,
+                session,
+                state,
+                target,
+            };
+            connection.run(socket, output).await;
+        })
+}
+
+/// Completes the connection's text handshake before reading application frames.
+async fn authenticate(
+    auth: &Auth,
+    socket: &mut WebSocket,
+) -> Option<commonfabric_core_store::events::PrincipalId> {
+    let challenge = auth.challenge()?;
+    let deadline = challenge.expires.into();
+    let message = serde_json::to_string(&challenge.message).ok()?;
+    timeout_at(deadline, socket.send(Message::Text(message.into())))
+        .await
+        .ok()?
+        .ok()?;
+    let Message::Text(proof) = timeout_at(deadline, socket.recv()).await.ok()??.ok()? else {
+        return None;
+    };
+    auth.authenticate(challenge, proof.as_str())
+}
+
+struct Connection {
+    state: Arc<HttpState>,
+    target: Option<(SpaceId, commonfabric_core_exec::client::BrowserSession)>,
+    queue: Arc<Queue>,
+    session: Arc<Session>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.queue.disconnect(&self.session);
+        self.notify();
+    }
+}
+
+impl Connection {
+    fn notify(&self) {
+        if let (Routes::Multi { pool, .. }, Some((id, _))) = (&self.state.routes, &self.target) {
+            pool.notify(*id);
+        }
+    }
+
+    async fn run(&self, mut socket: WebSocket, mut output: mpsc::Receiver<Outbound>) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.state.stopping.cancelled(), if self.target.is_some() => break,
+                _ = self.session.closed.cancelled() => break,
+                _ = self.session.finished.cancelled() => {
+                    output.close();
+                    let _ = timeout(WRITE_DEADLINE, async {
+                        while let Some(message) = output.recv().await {
+                            socket.send(Message::Binary(message.bytes.into())).await?;
+                        }
+                        socket.send(Message::Close(None)).await
+                    }).await;
+                    break;
+                }
+                Some(outbound) = output.recv() => {
+                    let send = socket.send(Message::Binary(outbound.bytes.into()));
+                    if !matches!(timeout(WRITE_DEADLINE, send).await, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+                message = socket.recv() => {
+                    match message {
+                        Some(Ok(Message::Binary(bytes))) => {
+                            let Ok(message) = ClientMessage::decode(&bytes) else {
+                                break;
+                            };
+                            if let ClientMessage::Subscribe(request) = &message
+                                && request.space != self.queue.id
+                                && let (Routes::Multi { pool, .. }, Some((id, browser))) = (&self.state.routes, &self.target)
+                            {
+                                let reply = pool.snapshot(
+                                    *id, self.session.acting, browser.clone(), request.clone()
+                                ).await;
+                                self.session.send(reply);
+                                continue;
+                            }
+                            let queue = self.queue.clone();
+                            let session = self.session.clone();
+                            let size = bytes.len();
+                            let result = self.state.lookup(move || queue.request(session, message, size)).await;
+                            self.notify();
+                            match result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    eprintln!("Space admission failed: {error}");
+                                    self.queue.stop();
+                                    self.notify();
+                                    break;
+                                }
+                                Err(error) => {
+                                    eprintln!("Space admission task failed: {error}");
+                                    self.queue.stop();
+                                    self.notify();
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Ok(Message::Ping(bytes))) => {
+                            let send = socket.send(Message::Pong(bytes));
+                            if !matches!(timeout(WRITE_DEADLINE, send).await, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
+                        Some(Ok(Message::Pong(_))) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn plan(State(state): State<Arc<HttpState>>, Path(file): Path<String>) -> Response {
+    let Some(hash) = file
+        .strip_suffix(".plan")
+        .and_then(crate::auth::decode_hex::<32>)
+        .map(PlanHash)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let plans = match &state.routes {
+        Routes::Single(endpoint) => endpoint.plans.clone(),
+        Routes::Multi { plans, .. } => {
+            if !plans.hashes.contains_key(&hash)
+                && !plans.imports.lock().is_ok_and(|m| m.contains_key(&hash))
+            {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let plans = plans.clone();
+            let Ok(Ok(assets)) = state.lookup(move || plans.for_asset(hash)).await else {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            };
+            assets
+        }
+    };
+    let asset = plans.entries.get(&hash);
+    match asset {
+        Some(asset) => (
+            [
+                (header::CONTENT_TYPE, "application/octet-stream"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            asset.bytes.clone(),
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn static_file(State(state): State<Arc<HttpState>>, request: Request) -> Response {
+    if request.method() != axum::http::Method::GET && request.method() != axum::http::Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let target = request.uri().path().trim_start_matches('/');
+    let target = if target.is_empty() {
+        "index.html"
+    } else {
+        target
+    };
+    let Ok(target) = percent_encoding::percent_decode_str(target).decode_utf8() else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(path) = tokio::fs::canonicalize(state.static_dir.join(target.as_ref())).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !path.starts_with(&state.static_dir) || !path.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    match ServeFile::new(path).try_call(request).await {
+        Ok(response) => {
+            let mut response = response.map(Body::new);
+            response.headers_mut().insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                "nosniff".parse().expect("static header"),
+            );
+            response
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}

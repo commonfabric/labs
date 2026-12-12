@@ -1,0 +1,483 @@
+//! Applies one sequenced batch in the binding's durable write transaction.
+
+use std::collections::{BTreeMap, btree_map::Entry};
+
+use commonfabric_core_ir::plan::{ExecutablePlan, decode_executable};
+use rusqlite::params;
+use sha2::{Digest, Sha256};
+
+use crate::{
+    binding::{Database, Error, Result, Store, Writer},
+    log::{
+        BatchRecord, EventOutcome, Header, LoggedEvent, PlaneRecord, RemoteBasisEntry, capture,
+        head_batch, meta, read_batch_header, sql_position,
+    },
+    schema::{RelationKey, Schema},
+};
+
+use super::{
+    BatchMode, BatchReport, OutboxEntry, PlaneWriter, RuleFiring, SpacePositions, change_index,
+    overlay::{BatchRows, RowChange},
+};
+
+#[derive(Default)]
+pub(super) struct PreparedBatch {
+    pub(super) rows: BatchRows,
+    pub(super) handler_row_writes: usize,
+    pub(super) derived_row_writes: usize,
+    pub(super) positions: SpacePositions,
+    pub(super) events: Vec<(LoggedEvent, Option<Vec<u8>>)>,
+    pub(super) coarse_time_ms: i64,
+    pub(super) remote_basis: Vec<RemoteBasisEntry>,
+    pub(super) partition_principals: BTreeMap<u32, [u8; 32]>,
+    pub(super) plane_records: Vec<PlaneRecord>,
+    pub(super) outbox: Vec<OutboxEntry>,
+    pub(super) rule_firings: Vec<RuleFiring>,
+}
+
+pub(super) enum PlaneApplication<'a> {
+    None,
+    All(PlaneWriter<'a>),
+    Replay(PlaneWriter<'a>, Vec<PlaneRecord>),
+}
+
+impl PreparedBatch {
+    /// Requires a transactional writer for authority changes that must apply.
+    pub(super) fn plane_application<'a>(
+        &self,
+        mode: BatchMode<'_>,
+        writer: Option<PlaneWriter<'a>>,
+    ) -> Result<PlaneApplication<'a>> {
+        let missing_writer = Error::Format("Batch plane records require an atomic plane writer");
+        match mode {
+            BatchMode::Live => match writer {
+                Some(writer) => Ok(PlaneApplication::All(writer)),
+                None if self.plane_records.is_empty() => Ok(PlaneApplication::None),
+                None => Err(missing_writer),
+            },
+            BatchMode::Replay(..) => {
+                let records: Vec<_> = self
+                    .plane_records
+                    .iter()
+                    .filter(|record| !matches!(record, PlaneRecord::ConsumedClaim { .. }))
+                    .cloned()
+                    .collect();
+                if records.is_empty() {
+                    Ok(PlaneApplication::None)
+                } else {
+                    Ok(PlaneApplication::Replay(
+                        writer.ok_or(missing_writer)?,
+                        records,
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Writes the data, history, and release records together (STORE-26).
+    pub(super) fn commit(
+        mut self,
+        writer: &Writer<'_>,
+        epoch: u64,
+        plane: PlaneApplication<'_>,
+    ) -> Result<BatchReport> {
+        let batch = sql_position(self.positions.batch)?;
+        self.write_partitions(writer)?;
+        let mut partition_positions = self.positions.partition_positions.clone();
+        partition_positions.insert(0, self.positions.space_position);
+        let mut report = BatchReport {
+            events_processed: self.events.len(),
+            changed: self.rows.changes.keys().copied().collect(),
+            handler_row_writes: self.handler_row_writes,
+            physical_row_writes: self.rows.changes.len() - self.derived_row_writes,
+            derived_row_writes: self.derived_row_writes,
+            ..BatchReport::default()
+        };
+        let mut prior_rows = Vec::with_capacity(self.rows.changes.len());
+        for ((relation, id), RowChange { before, after }) in self.rows.changes {
+            let prior = writer.get(relation, &id)?;
+            if prior != before {
+                return Err(Error::Format("Durable row changed outside the sequencer"));
+            }
+            let schema = match self.rows.schemas.entry(relation) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(load_schema(writer.db(), relation)?),
+            };
+            let old_keys = change_index::keys(relation, schema, prior.as_ref())?;
+            let new_keys = change_index::keys(relation, schema, after.as_ref())?;
+            prior_rows.push(capture(writer, relation, id, prior, after.as_ref())?);
+            if let Some(row) = after {
+                writer.upsert(relation, &row)?;
+            } else {
+                writer.delete(relation, &id)?;
+            }
+            report.change_index_writes +=
+                change_index::write(writer, relation, &id, &old_keys, &new_keys, &self.positions)?;
+        }
+
+        let mut events = Vec::with_capacity(self.events.len());
+        for (event, retry_key) in self.events {
+            write_event(writer, batch, &event, retry_key)?;
+            match event.outcome {
+                EventOutcome::Accepted(_) => report.accepted += 1,
+                EventOutcome::Refused(_) => report.refused += 1,
+            }
+            events.push(event);
+        }
+        write_firings(writer, batch, &self.rule_firings)?;
+        write_outbox(writer, batch, &self.outbox)?;
+
+        match plane {
+            PlaneApplication::None => {}
+            PlaneApplication::All(write) => write(writer, &self.plane_records)?,
+            PlaneApplication::Replay(write, records) => write(writer, &records)?,
+        }
+
+        let record = BatchRecord {
+            header: Header {
+                batch: self.positions.batch,
+                generation: self.positions.generation,
+                space_position: self.positions.space_position,
+                partition_positions,
+                coarse_time_ms: self.coarse_time_ms,
+            },
+            remote_basis: self.remote_basis,
+            events,
+            prior_rows,
+            plane_records: self.plane_records,
+        };
+        let bytes = record.encode()?;
+        writer.write_op(|db| {
+            db.execute("INSERT INTO batch_log VALUES (?, ?)", params![batch, bytes])?;
+            set_meta(db, "complete_log_positions", self.positions.batch)?;
+            set_meta(db, "batch", self.positions.batch)?;
+            set_meta(db, "generation", self.positions.generation)?;
+            set_meta(db, "space_position", self.positions.space_position)?;
+            set_meta(db, "writer_epoch", epoch)
+        })?;
+
+        report.log_record_bytes = bytes.len();
+        report.outcomes = record
+            .events
+            .into_iter()
+            .map(|event| (event.ingress, event.outcome))
+            .collect();
+        report.durable = self.positions;
+        report.outbox = self.outbox;
+        report.rule_firings = self.rule_firings;
+        Ok(report)
+    }
+
+    fn write_partitions(&self, writer: &Writer<'_>) -> Result<()> {
+        writer.write_op(|db| {
+            for (&partition, principal) in &self.rows.touched {
+                if partition == 0 {
+                    continue;
+                }
+                let position = self.positions.partition_positions[&partition];
+                let explicit_owner = self.partition_principals.get(&partition);
+                let mut writes = db.execute(
+                    "UPDATE partitions SET position = ?
+                     WHERE part = ? AND position = ? AND (? IS NULL OR principal = ?)",
+                    params![
+                        sql_position(position)?,
+                        partition,
+                        sql_position(position - 1)?,
+                        explicit_owner,
+                        explicit_owner
+                    ],
+                )?;
+                if writes == 0 && position == 1 {
+                    let owner = explicit_owner
+                        .or(principal.as_ref())
+                        .ok_or(Error::Format("New user partition needs a principal"))?;
+                    writes = db.execute(
+                        "INSERT INTO partitions (part, principal, position) VALUES (?, ?, ?)",
+                        params![partition, owner, sql_position(position)?],
+                    )?;
+                }
+                if writes != 1 {
+                    return Err(Error::Format(
+                        "Partition position or principal changed outside the batch",
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+/// An executable and its original canonical bytes for replay and retention.
+pub(super) struct ReplayPlan {
+    pub(super) executable: ExecutablePlan,
+    bytes: Vec<u8>,
+}
+
+impl ReplayPlan {
+    pub(super) fn load(db: &Database, hash: &[u8; 32]) -> Result<Self> {
+        let mut plans = db.query(
+            "SELECT executable FROM plans WHERE hash = ?",
+            [hash],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        let bytes = plans.pop().ok_or(Error::Format(
+            "Logged plan is missing from the source store",
+        ))?;
+        if Sha256::digest(&bytes).as_slice() != hash {
+            return Err(Error::Format(
+                "Logged plan hash differs from its stored executable",
+            ));
+        }
+        let executable = decode_executable(&bytes)?;
+        Ok(Self { executable, bytes })
+    }
+
+    pub(super) fn persist(&self, db: &Database, hash: &[u8; 32]) -> Result<()> {
+        db.execute(
+            "INSERT OR IGNORE INTO plans (hash, executable) VALUES (?, ?)",
+            params![hash, self.bytes],
+        )?;
+        Ok(())
+    }
+}
+
+/// Claims an epoch atomically with the head it authorizes (STORE-27, STORE-49).
+pub(super) fn claim_epoch(store: &mut Store) -> Result<(u64, SpacePositions, i64)> {
+    store.write(|writer| {
+        writer.write_op(|db| {
+            let (positions, coarse_time_ms) = read_positions(db)?;
+            let epoch = meta(db, "writer_epoch")?
+                .checked_add(1)
+                .ok_or(Error::Format("Writer epoch is exhausted"))?;
+            set_meta(db, "writer_epoch", epoch)?;
+            db.batch(
+                "CREATE TABLE IF NOT EXISTS outbox (
+                idempotency_key BLOB PRIMARY KEY, batch INTEGER NOT NULL, sink BLOB NOT NULL,
+                payload BLOB NOT NULL, digest BLOB NOT NULL, label INTEGER NOT NULL,
+                principal BLOB NOT NULL, expires_at_ms INTEGER NOT NULL,
+                state INTEGER NOT NULL DEFAULT 0
+             ) WITHOUT ROWID;",
+            )?;
+            Ok((epoch, positions, coarse_time_ms))
+        })
+    })
+}
+
+/// Fences a stale writer before it can persist any effects.
+pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions) -> Result<()> {
+    if meta(db, "writer_epoch")? != epoch {
+        return Err(Error::Format("Stale writer epoch"));
+    }
+    if meta(db, "batch")? != positions.batch
+        || meta(db, "generation")? != positions.generation
+        || meta(db, "space_position")? != positions.space_position
+    {
+        return Err(Error::Format(
+            "Durable positions changed outside the sequencer",
+        ));
+    }
+    Ok(())
+}
+
+/// Loads the relation catalog entry shared by row writes and index maintenance.
+pub(super) fn load_schema(db: &Database, relation: RelationKey) -> Result<Schema> {
+    let mut schemas = db.query(
+        "SELECT schema FROM relation_schema WHERE lineage = ? AND relation = ?",
+        params![relation.lineage.0, relation.relation.0],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let bytes = schemas.pop().ok_or(Error::Format(
+        "Relation is absent from the installed catalog",
+    ))?;
+    rmp_serde::from_slice(&bytes).map_err(|_| Error::Format("Invalid catalog bytes"))
+}
+
+pub(super) fn read_positions(db: &Database) -> Result<(SpacePositions, i64)> {
+    let positions = SpacePositions {
+        generation: meta(db, "generation")?,
+        batch: head_batch(db)?,
+        space_position: meta(db, "space_position")?,
+        partition_positions: db
+            .query("SELECT part, position FROM partitions", [], |row| {
+                Ok((row.get::<_, u32>(0)?, row.get::<_, u64>(1)?))
+            })?
+            .into_iter()
+            .collect(),
+    };
+    sql_position(positions.space_position)?;
+    if positions.partition_positions.contains_key(&0) {
+        return Err(Error::Format(
+            "Space partition position belongs in metadata",
+        ));
+    }
+    let coarse_time_ms = if positions.batch > 0 {
+        let mut header = read_batch_header(db, positions.batch)?;
+        let complete_head = meta(db, "complete_log_positions")?;
+        let logged_space = header.partition_positions.remove(&0);
+        let matches = if complete_head == positions.batch {
+            logged_space == Some(positions.space_position)
+                && header.partition_positions == positions.partition_positions
+        } else {
+            logged_space.is_none_or(|position| position == positions.space_position)
+                && complete_head < positions.batch
+                && check_legacy_head(db, &positions, header.partition_positions)?
+        };
+        // A restore may raise the generation before it writes another batch.
+        if header.generation > positions.generation
+            || header.space_position != positions.space_position
+            || !matches
+        {
+            return Err(Error::Format(
+                "Head batch record disagrees with durable positions",
+            ));
+        }
+        header.coarse_time_ms
+    } else {
+        0
+    };
+    Ok((positions, coarse_time_ms))
+}
+
+/// Recovers the last logged position of every partition from sparse headers.
+/// Saves the verified result alongside its head batch for subsequent wakes.
+fn check_legacy_head(
+    db: &Database,
+    positions: &SpacePositions,
+    head_partitions: BTreeMap<u32, u64>,
+) -> Result<bool> {
+    type LegacyHead = (u64, BTreeMap<u32, u64>);
+    let mut saved = db.query(
+        "SELECT v FROM meta WHERE k = 'legacy_head_positions'",
+        [],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    let saved: Option<LegacyHead> = saved
+        .pop()
+        .map(|bytes| {
+            rmp_serde::from_slice(&bytes)
+                .map_err(|_| Error::Format("Invalid legacy head positions"))
+        })
+        .transpose()?;
+    let (recovered, needs_save) = match saved {
+        Some((batch, recovered)) if batch == positions.batch => (recovered, false),
+        _ => {
+            let mut recovered = head_partitions.clone();
+            for batch in (1..positions.batch).rev() {
+                for (part, position) in read_batch_header(db, batch)?.partition_positions {
+                    if part != 0 {
+                        recovered.entry(part).or_insert(position);
+                    }
+                }
+            }
+            (recovered, true)
+        }
+    };
+    // A partition allocated at zero has no log record until its first write.
+    let advanced = positions
+        .partition_positions
+        .iter()
+        .filter(|(_, position)| **position != 0);
+    if recovered.iter().ne(advanced)
+        || head_partitions
+            .iter()
+            .any(|(part, position)| recovered.get(part) != Some(position))
+    {
+        return Ok(false);
+    }
+    if needs_save {
+        let bytes = rmp_serde::to_vec(&(positions.batch, recovered))
+            .map_err(|_| Error::Format("Cannot encode legacy head positions"))?;
+        db.execute(
+            "INSERT INTO meta VALUES ('legacy_head_positions', ?)
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            [bytes],
+        )?;
+    }
+    Ok(true)
+}
+
+fn set_meta(db: &Database, key: &str, value: u64) -> Result<()> {
+    db.execute(
+        "INSERT INTO meta (k, v) VALUES (?, ?)
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v WHERE v <> excluded.v",
+        params![key, value.to_le_bytes()],
+    )?;
+    Ok(())
+}
+
+/// Binds the complete u64 ingress bit pattern to SQLite's signed integer key.
+fn sql_ingress(ingress: u64) -> i64 {
+    i64::from_le_bytes(ingress.to_le_bytes())
+}
+
+fn write_event(
+    writer: &Writer<'_>,
+    batch: i64,
+    event: &LoggedEvent,
+    retry_key: Option<Vec<u8>>,
+) -> Result<()> {
+    let outcome = event.outcome.encode()?;
+    writer.write_op(|db| {
+        let writes = db.execute(
+            "INSERT INTO events (ingress, principal, target, retry_key, batch, outcome)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(ingress) DO UPDATE SET batch = excluded.batch, outcome = excluded.outcome
+             WHERE events.outcome IS NULL AND events.principal = excluded.principal
+                   AND events.target = excluded.target AND events.retry_key IS excluded.retry_key",
+            params![
+                sql_ingress(event.ingress),
+                event.principal,
+                event.target,
+                retry_key,
+                batch,
+                outcome
+            ],
+        )?;
+        if writes != 1 {
+            return Err(Error::Format(
+                "Ingress is already committed or belongs to a different event",
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn write_firings(writer: &Writer<'_>, batch: i64, firings: &[RuleFiring]) -> Result<()> {
+    writer.write_op(|db| {
+        for firing in firings {
+            db.execute(
+                "INSERT INTO events (ingress, principal, target, batch) VALUES (?, ?, ?, ?)",
+                params![
+                    sql_ingress(firing.ingress),
+                    firing.principal,
+                    firing.target,
+                    batch
+                ],
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn write_outbox(writer: &Writer<'_>, batch: i64, entries: &[OutboxEntry]) -> Result<()> {
+    writer.write_op(|db| {
+        for entry in entries {
+            let digest: [u8; 32] = Sha256::digest(&entry.payload).into();
+            db.execute(
+                "INSERT INTO outbox (idempotency_key, batch, sink, payload, digest, label,
+                                     principal, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    entry.idempotency_key,
+                    batch,
+                    entry.sink,
+                    entry.payload,
+                    digest,
+                    entry.label,
+                    entry.principal,
+                    entry.expires_at_ms
+                ],
+            )?;
+        }
+        Ok(())
+    })
+}

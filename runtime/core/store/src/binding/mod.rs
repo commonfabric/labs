@@ -1,0 +1,1606 @@
+//! Opens a space, applies plan schemas atomically, and reads durable snapshots.
+
+pub mod aggregate;
+mod backfill;
+mod checkpoint;
+mod connection;
+mod probe;
+mod read_gate;
+mod retention;
+mod rows;
+mod source;
+
+#[cfg(test)]
+mod event_crash_tests;
+
+use std::{
+    borrow::Cow,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, LineageId, PlanHash, RelationId, encode_executable, executable_hash,
+};
+use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
+
+use crate::park::{lock, wal};
+use crate::schema::{
+    Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout, table,
+};
+use crate::sequencer::SpacePositions;
+
+use self::{
+    checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
+    read_gate::ReadGate,
+};
+
+pub use backfill::Backfill;
+pub use connection::Work;
+pub(crate) use connection::{Database, DatabaseIdentity, ReadOnlyDb};
+pub(crate) use retention::retire_blob;
+pub use retention::{Retention, RetentionProgress};
+pub(crate) use rows::{
+    BLOB_THRESHOLD, BlobCache, column_hash, column_key, external_hash, fetch_blob, load_column,
+    release_blob, retain_blob,
+};
+pub use rows::{ReferenceLabels, Row, RowLabels, Window};
+pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
+
+const WAL_HEADER: u64 = 32;
+const WAL_FRAME_HEADER: u64 = 24;
+const WAL_BATCH_FRAMES: i32 = 512;
+// Plans can name a source bundle and a debug section.
+const FORMAT: &[u8] = b"6";
+
+/// Maximum WAL pages for request-length readers and batches of up to 512 WAL
+/// frames. The writer applies backpressure before beginning at 512 frames.
+pub const WAL_PAGE_BOUND: u64 = 1024;
+
+/// Errors from the store's schema, codec, or SQLite binding.
+#[derive(Debug)]
+pub enum Error {
+    Sqlite(rusqlite::Error),
+    Io(io::Error),
+    Plan(commonfabric_core_ir::plan::CodecError),
+    Packed(crate::schema::packed::InvalidPacked),
+    Key(crate::schema::key::InvalidKey),
+    Format(&'static str),
+
+    /// A failed check and zero-based byte offset for a stored BLOB field.
+    BlobDecode {
+        offset: usize,
+        check: &'static str,
+    },
+
+    MissingContribution(RelationKey),
+    WritePoisoned,
+    WalBudgetExceeded,
+
+    /// A failed commit may be recovered because WAL cleanup was unconfirmed.
+    CommitOutcomeIndeterminate,
+
+    /// Another store holds the space writer lock.
+    SpaceLocked,
+
+    /// A complete WAL header or frame failed validation.
+    WalCorrupt {
+        offset: u64,
+    },
+
+    /// Catch-up requires a fresh snapshot of this partition.
+    BelowChangeFloor {
+        partition: u32,
+        floor: u64,
+    },
+
+    CheckpointBusy,
+    CheckpointClosed,
+    ReadersOpen,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sqlite(error) => error.fmt(formatter),
+            Self::Io(error) => error.fmt(formatter),
+            Self::Plan(error) => error.fmt(formatter),
+            Self::Packed(error) => error.fmt(formatter),
+            Self::Key(error) => error.fmt(formatter),
+            Self::Format(message) => formatter.write_str(message),
+            Self::BlobDecode { offset, check } => write!(formatter, "{check} at byte {offset}"),
+            Self::MissingContribution(key) => write!(formatter, "Missing contribution in {key:?}"),
+            Self::WritePoisoned => {
+                formatter.write_str("A failed row operation aborted the write batch")
+            }
+            Self::WalBudgetExceeded => {
+                formatter.write_str("A write transaction exceeded the 512-frame WAL budget")
+            }
+            Self::CommitOutcomeIndeterminate => {
+                formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
+            }
+            Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
+            Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
+            Self::BelowChangeFloor { partition, floor } => write!(
+                formatter,
+                "Partition {partition} requires a fresh snapshot below position {floor}"
+            ),
+            Self::CheckpointBusy => {
+                formatter.write_str("A read snapshot is holding back the WAL checkpoint")
+            }
+            Self::CheckpointClosed => formatter.write_str("The checkpoint connection has closed"),
+            Self::ReadersOpen => formatter.write_str("Read connections are still open"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+macro_rules! conversions {
+    ($($variant:ident: $ty:ty),+ $(,)?) => {
+        $(impl From<$ty> for Error {
+            fn from(error: $ty) -> Self {
+                Self::$variant(error)
+            }
+        })+
+    };
+}
+
+conversions! {
+    Sqlite: rusqlite::Error,
+    Io: io::Error,
+    Plan: commonfabric_core_ir::plan::CodecError,
+    Packed: crate::schema::packed::InvalidPacked,
+    Key: crate::schema::key::InvalidKey,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Default)]
+struct Catalog {
+    aggregates: BTreeMap<RelationKey, Vec<aggregate::Definition>>,
+    schemas: BTreeMap<RelationKey, Schema>,
+    layouts: BTreeMap<u32, (String, Layout)>,
+}
+
+impl Catalog {
+    fn load(db: &Database) -> Result<Self> {
+        let mut catalog = Self::default();
+        aggregate::load(db, &mut catalog)?;
+        for (lineage, relation, schema) in db.query(
+            "SELECT lineage, relation, schema FROM relation_schema",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, [u8; 32]>(0)?,
+                    row.get(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
+        )? {
+            let key = RelationKey {
+                lineage: LineageId(lineage),
+                relation: RelationId(relation),
+            };
+            catalog.schemas.insert(key, from_bytes(&schema)?);
+        }
+        for (id, relation, fields) in
+            db.query("SELECT layout, relation, fields FROM layouts", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get::<_, Vec<u8>>(2)?))
+            })?
+        {
+            let layout: Layout = from_bytes(&fields)?;
+            if layout.id() != id {
+                return Err(Error::Format(
+                    "Packed layout ID differs from its catalog key",
+                ));
+            }
+            catalog.layouts.insert(id, (relation, layout));
+        }
+        Ok(catalog)
+    }
+
+    fn install(
+        &mut self,
+        db: &Database,
+        plan: &ExecutablePlan,
+        visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+    ) -> Result<PlanHash> {
+        let schemas = Schema::derive(plan).map_err(Error::Format)?;
+        let executable = encode_executable(plan)?;
+        let hash = executable_hash(plan)?;
+        for (relation, mut schema) in schemas {
+            let key = RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            };
+            let table = table(key);
+            let prior = self.schemas.get(&key);
+            let packed = schema
+                .fields
+                .iter()
+                .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
+                .collect();
+            if let Some(previous) = prior
+                && self.layout(&table, previous.layout)?.fields() == &packed
+            {
+                schema.layout = previous.layout;
+            } else {
+                schema.layout = self
+                    .layouts
+                    .last_key_value()
+                    .map_or(Some(1), |(&id, _)| id.checked_add(1))
+                    .ok_or(Error::Format("Packed layout ID exhausted"))?;
+                let layout = Layout::new(schema.layout, packed);
+                db.execute(
+                    "INSERT INTO layouts VALUES (?, ?, ?)",
+                    params![schema.layout, table, to_bytes(&layout)?],
+                )?;
+                self.layouts.insert(schema.layout, (table.clone(), layout));
+            }
+            let cover_windows = || rows::cover_windows(db, plan, key, &schema);
+            if prior == Some(&schema) {
+                cover_windows()?;
+                continue;
+            }
+            if self.aggregates.contains_key(&key) {
+                return Err(Error::Format("Aggregate source changes require a rebuild"));
+            }
+            match prior {
+                None => {
+                    db.batch(&schema.create_table(&table))?;
+                    for ddl in schema.create_indexes(&table) {
+                        db.batch(&ddl)?;
+                    }
+                }
+                Some(previous) => migrate(db, self, &table, key, previous, &schema, visibility)?,
+            }
+            cover_windows()?;
+            db.execute(
+                "INSERT INTO relation_schema VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET schema = excluded.schema",
+                params![key.lineage.0, key.relation.0, to_bytes(&schema)?],
+            )?;
+            self.schemas.insert(key, schema);
+        }
+        for &id in plan.relations.keys() {
+            if let Some(def) = aggregate::Definition::declared(plan, id)
+                && !self
+                    .aggregates
+                    .get(&def.source)
+                    .is_some_and(|defs| defs.contains(&def))
+            {
+                def.install(db, self)?;
+                self.aggregates.entry(def.source).or_default().push(def);
+            }
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO plans (hash, executable) VALUES (?, ?)",
+            params![hash.0, executable],
+        )?;
+        Ok(hash)
+    }
+
+    fn schema(&self, key: RelationKey) -> Result<&Schema> {
+        self.schemas.get(&key).ok_or(Error::Format(
+            "Relation is absent from the installed catalog",
+        ))
+    }
+
+    fn layout(&self, relation: &str, id: u32) -> Result<&Layout> {
+        self.layouts
+            .get(&id)
+            .filter(|(owner, _)| owner == relation)
+            .map(|(_, layout)| layout)
+            .ok_or(Error::Format("Unknown layout for this relation"))
+    }
+}
+
+/// An exclusive cold turn can reuse its lease. Shared reads have their own
+/// page cache and account for all the work of each request independently.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadConnection {
+    Lease,
+    Independent,
+}
+
+enum OpenMode {
+    Standalone,
+    Writer,
+    Read(ReadConnection),
+}
+
+/// A locked space with one primary connection and a separate checkpointer for writes.
+pub struct Store {
+    db: Database,
+    checkpointer: Option<Checkpointer>,
+    catalog: Catalog,
+    path: PathBuf,
+    page_size: u64,
+    readers: Arc<ReadGate>,
+    pub(crate) retry_limits: crate::events::RetryLimits,
+    _lock: lock::SpaceLock,
+}
+
+fn installation_key(lineage: LineageId) -> String {
+    use std::fmt::Write;
+    let mut key = String::from("installation/");
+    for byte in lineage.0 {
+        write!(key, "{byte:02x}").unwrap();
+    }
+    key
+}
+
+impl Store {
+    /// Derives a stable mint from this database's private random instance key.
+    pub fn space_identity(&self) -> Result<commonfabric_core_ir::identity::SpaceIdentity> {
+        Ok(commonfabric_core_ir::identity::SpaceIdentity::new(
+            &self.db.identity()?.instance_id,
+        ))
+    }
+
+    /// Opens a file-backed space and initializes the format if it is new.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let store = Self::open_locked(path.as_ref(), None, false)?;
+        store.take_work();
+        Ok(store)
+    }
+
+    pub(crate) fn open_locked(path: &Path, generation: Option<u64>, managed: bool) -> Result<Self> {
+        let mode = if managed {
+            OpenMode::Writer
+        } else {
+            OpenMode::Standalone
+        };
+        Self::open_with_head(path, generation, mode).map(|(store, _)| store)
+    }
+
+    pub(crate) fn open_lease(
+        path: &Path,
+        generation: Option<u64>,
+        read: ReadConnection,
+    ) -> Result<(Self, SpacePositions)> {
+        Self::open_with_head(path, generation, OpenMode::Read(read))
+    }
+
+    fn open_with_head(
+        path: &Path,
+        generation: Option<u64>,
+        mode: OpenMode,
+    ) -> Result<(Self, SpacePositions)> {
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("lock")?;
+        let (path, lock) = lock::acquire(path)?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("WAL validation")?;
+        let wal_bytes_read = wal::validate(&path)?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("database")?;
+        let managed = !matches!(mode, OpenMode::Standalone);
+        let validate = |db: &Database| {
+            #[cfg(all(test, unix))]
+            crate::park::fault::wake("format and generation")?;
+            let identity = db.identity()?;
+            if generation.is_some_and(|expected| expected != identity.generation) {
+                return Err(Error::Format(
+                    "Requested generation differs from the store generation",
+                ));
+            }
+            crate::sequencer::check_positions(db)
+        };
+        // A current database needs only one SQLite schema parse for validation,
+        // the catalog and the first request. Keep the lock across any upgrade.
+        let lease = if let OpenMode::Read(read) = mode
+            && path.try_exists()?
+        {
+            let db = if matches!(read, ReadConnection::Lease) {
+                Database::open_lease(&path)?
+            } else {
+                // Independent snapshots share SQLite's normal WAL index.
+                Database::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            };
+            db.keep_wal_on_close()?;
+            let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
+            let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
+            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let head = current.then(|| validate(&db)).transpose()?;
+            tx.rollback()?;
+            head.map(|head| (db, head))
+        } else {
+            None
+        };
+        let (db, checkpointer, page_size, head) = if let Some((db, head)) = lease {
+            let page_size = page_size(&db)?;
+            (db, None, page_size, head)
+        } else {
+            let db = Database::open(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            )?;
+            if managed {
+                db.keep_wal_on_close()?;
+            }
+            retention::prepare(&db, generation)?;
+            let (checkpointer, page_size) = Self::configure_writer(&db, &path, managed)?;
+            let head = Self::prepare_metadata(
+                &db,
+                &checkpointer,
+                managed,
+                page_size,
+                wal_bytes_read,
+                validate,
+            )?;
+            (db, Some(checkpointer), page_size, head)
+        };
+        db.record_wal_validation(wal_bytes_read);
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("catalog")?;
+        let catalog = Catalog::load(&db)?;
+        Ok((
+            Self {
+                db,
+                checkpointer,
+                catalog,
+                path,
+                page_size,
+                readers: Arc::default(),
+                retry_limits: Default::default(),
+                _lock: lock,
+            },
+            head,
+        ))
+    }
+
+    fn prepare_metadata(
+        db: &Database,
+        checkpointer: &Checkpointer,
+        managed: bool,
+        page_size: u64,
+        wal_bytes_read: u64,
+        validate: impl FnOnce(&Database) -> Result<SpacePositions>,
+    ) -> Result<SpacePositions> {
+        // A current store with a complete head needs no migration budget.
+        // The exclusive lock covers this check and the subsequent catalog load.
+        if managed && current_metadata(db)? {
+            return validate(db);
+        }
+        if wal_bytes_read >= wal_high_water_bytes(page_size) {
+            checkpointer.truncate()?;
+        }
+        transaction(db, page_size, |db| {
+            db.batch(METADATA)?;
+            db.execute(
+                "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
+                [FORMAT],
+            )?;
+            let versions = db.query("SELECT v FROM meta WHERE k = 'format'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
+            if versions.as_slice() == [b"3"] {
+                migrate_deadline_positions(db)?;
+            }
+            if matches!(
+                versions.first().map(Vec::as_slice),
+                Some(b"3" | b"4" | b"5")
+            ) {
+                source::migrate(db)?;
+                db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
+            } else if versions.as_slice() != [FORMAT] {
+                return Err(Error::Format("Unsupported store format"));
+            }
+            db.batch(
+                "CREATE INDEX IF NOT EXISTS plans_files ON plans(bundle_hash) WHERE has_files = 1",
+            )?;
+            db.batch(LABEL_DEADLINES)?;
+            db.execute(
+                "INSERT OR IGNORE INTO meta (k, v)
+                     VALUES ('store_instance_id', randomblob(32))",
+                [],
+            )?;
+            validate(db)
+        })
+    }
+
+    fn configure_writer(db: &Database, path: &Path, managed: bool) -> Result<(Checkpointer, u64)> {
+        let mode = db.query("PRAGMA journal_mode = WAL", [], |row| {
+            row.get::<_, String>(0)
+        })?;
+        if mode.as_slice() != ["wal"] {
+            return Err(Error::Format(
+                "A file-backed SQLite database in WAL mode is required",
+            ));
+        }
+        let page_size = page_size(db)?;
+        db.run(|connection| {
+            connection.pragma_update(None, "cache_spill", false)?;
+            connection.pragma_update(None, "journal_size_limit", wal_bound_bytes(page_size))?;
+            Ok(())
+        })?;
+        probe::watch_wal(&db.db);
+        let checkpointer = Checkpointer::start(path, managed)?;
+        Ok((checkpointer, page_size))
+    }
+
+    fn ensure_writable_connection(&mut self) -> Result<()> {
+        if self.checkpointer.is_none() {
+            // SQLite shares the WAL index by inode. Release the lease before
+            // the first pragma on the replacement attaches a writable index.
+            let db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.keep_wal_on_close()?;
+            db.include_work(self.db.take_work());
+            self.db = db;
+            self.db.configure()?;
+            let (checkpointer, page_size) = Self::configure_writer(&self.db, &self.path, true)?;
+            self.page_size = page_size;
+            self.checkpointer = Some(checkpointer);
+        }
+        Ok(())
+    }
+
+    /// Returns the physical indexes whose visibility a writer must supply.
+    pub fn indexes(&self, key: crate::schema::RelationKey) -> Result<Vec<crate::schema::Index>> {
+        Ok(self
+            .catalog
+            .schema(key)?
+            .indexes
+            .keys()
+            .map(|s| crate::schema::index_id(s))
+            .collect())
+    }
+
+    /// Supplies the image with exactly the durable visibility and order keys.
+    pub fn image_indexes(
+        &self,
+        key: RelationKey,
+    ) -> Result<BTreeMap<Index, Vec<crate::image::OrderKey>>> {
+        use crate::{
+            image::{OrderColumn, OrderKey},
+            schema::Column,
+        };
+        Ok(self
+            .catalog
+            .schema(key)?
+            .indexes
+            .iter()
+            .map(|(id, access)| {
+                (
+                    index_id(id),
+                    access
+                        .keys
+                        .iter()
+                        .map(|&(column, descending)| OrderKey {
+                            column: match column {
+                                Column::Owner => OrderColumn::Owner,
+                                Column::Field(id) => OrderColumn::Field(id),
+                                Column::Id => OrderColumn::Id,
+                                Column::Occurrence => OrderColumn::Occurrence,
+                            },
+                            descending,
+                        })
+                        .collect(),
+                )
+            })
+            .collect())
+    }
+
+    /// Reads the installation descriptor before any schema or label writes.
+    pub fn installation(&self, lineage: LineageId) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT v FROM meta WHERE k = ?",
+                [installation_key(lineage)],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    /// Returns retained executables for adopting an installation without a descriptor.
+    pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
+        self.db
+            .query("SELECT executable FROM plans", [], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?
+            .into_iter()
+            .map(|bytes| Ok(commonfabric_core_ir::plan::decode_executable(&bytes)?))
+            .collect()
+    }
+
+    /// Checks the stored field shapes independently of plan-local type numbering.
+    pub fn check_layout(&self, plan: &ExecutablePlan) -> Result<()> {
+        let lineage = plan.header.lineage;
+        let schemas = Schema::derive(plan).map_err(Error::Format)?;
+        if self
+            .catalog
+            .schemas
+            .keys()
+            .filter(|key| key.lineage == lineage)
+            .count()
+            != schemas.len()
+        {
+            return Err(Error::Format("Installed relation set differs"));
+        }
+        for (relation, mut schema) in schemas {
+            let prior = self.catalog.schema(RelationKey { lineage, relation })?;
+            schema.layout = prior.layout;
+            if &schema != prior {
+                return Err(Error::Format("Incompatible installed schema"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Saves a stable instance descriptor in the same space as its state.
+    pub fn record_installation(&mut self, lineage: LineageId, descriptor: &[u8]) -> Result<()> {
+        if let Some(existing) = self.installation(lineage)? {
+            if existing != descriptor {
+                return Err(Error::Format("Mismatched installation descriptor"));
+            }
+            return Ok(());
+        }
+        self.transact(|db, _| {
+            db.execute(
+                "INSERT INTO meta VALUES (?, ?)",
+                params![installation_key(lineage), descriptor],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Installs a plan. Existing keys retain their visibility classes.
+    pub fn install_plan(&mut self, plan: &ExecutablePlan) -> Result<()> {
+        self.install_plan_with_source(plan, None)
+    }
+
+    /// Installs a plan, computing visibility for changed indexes on existing rows.
+    /// The callback runs inside the schema transaction.
+    pub fn install_plan_with_visibility(
+        &mut self,
+        plan: &ExecutablePlan,
+        visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+    ) -> Result<()> {
+        self.install(&[SourcePlan::plain(plan)], None, visibility)
+    }
+
+    fn install(
+        &mut self,
+        plans: &[SourcePlan<'_>],
+        source: Option<(&SourceBundleRecord, Option<&SourceFiles>)>,
+        mut visibility: impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+    ) -> Result<()> {
+        let source = source
+            .map(|(record, files)| record.validate(plans, files))
+            .transpose()?;
+        let catalog = self.transact(|db, old| {
+            let mut catalog = old.clone();
+            for item in plans {
+                let hash = catalog.install(db, item.plan, &mut visibility)?;
+                if let Some(source) = &source {
+                    source::link(db, hash, item, source)?;
+                }
+            }
+            // Keep the marker durable across a crash before the next park.
+            // Both kinds of installation leave the same WAL work on wake.
+            db.execute(
+                "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
+                [],
+            )?;
+            Ok(catalog)
+        })?;
+        self.catalog = catalog;
+        Ok(())
+    }
+
+    /// Commits a batch of relation writes atomically.
+    pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        let result = self.transact(|db, catalog| {
+            let writer = Writer {
+                db,
+                catalog,
+                failed: Cell::new(false),
+                enqueued_internal: RefCell::new(BTreeSet::new()),
+            };
+            let value = write(&writer)?;
+            if writer.failed.get() {
+                return Err(Error::WritePoisoned);
+            }
+            Ok(value)
+        });
+        if let Err(Error::MissingContribution(key)) = &result {
+            self.rebuild_aggregate(*key)?;
+        }
+        result
+    }
+
+    /// Opens a separate read-only connection to the same space.
+    pub fn reader(&self) -> Result<Reader> {
+        Reader::open(&self.path, self.readers.clone())
+    }
+
+    /// Returns work observed on the writer connection and resets its counters.
+    pub fn take_work(&self) -> Work {
+        self.db.take_work()
+    }
+
+    /// Returns observed work from the dedicated checkpoint connection and resets its counters.
+    pub fn take_checkpoint_work(&self) -> Result<Work> {
+        self.checkpointer
+            .as_ref()
+            .map_or(Ok(Work::default()), Checkpointer::take_work)
+    }
+
+    /// Returns the current allocated WAL file length.
+    pub fn wal_bytes(&self) -> Result<u64> {
+        match std::fs::metadata(lock::sidecar(&self.path, "-wal")) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Returns the WAL test bound in bytes for this file's SQLite page size.
+    pub fn wal_bound_bytes(&self) -> u64 {
+        wal_bound_bytes(self.page_size)
+    }
+
+    /// Parks the space after checkpointing its WAL. All readers must be dropped first.
+    pub fn park(self) -> Result<()> {
+        self.require_closed_readers()?;
+        self.checkpointer()?.truncate()?;
+        Ok(())
+    }
+
+    fn checkpointer(&self) -> Result<&Checkpointer> {
+        self.checkpointer.as_ref().ok_or(Error::CheckpointClosed)
+    }
+
+    /// Even a lease with no writes may have recovered an uncheckpointed WAL.
+    pub(crate) fn park_lease(&mut self) -> Result<()> {
+        self.ensure_writable_connection()?;
+        self.checkpoint_for_park()
+    }
+
+    /// Checkpoints and releases the writer only after the directory is updated.
+    pub(crate) fn checkpoint_for_park(&self) -> Result<()> {
+        self.require_closed_readers()?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("before park checkpoint");
+        self.checkpointer()?.restart()?;
+        // RESTART leaves every frame for wake to validate until the next
+        // write. Clearing the install marker starts a fresh cycle containing
+        // only metadata, so no source pages remain in the parked WAL.
+        if !self
+            .db
+            .query(
+                "SELECT 1 FROM meta WHERE k='plans_pending_checkpoint'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            transaction(&self.db, self.page_size, |db| {
+                db.execute("DELETE FROM meta WHERE k='plans_pending_checkpoint'", [])?;
+                Ok(())
+            })?;
+            self.checkpointer()?.restart()?;
+        }
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("after park checkpoint");
+        Ok(())
+    }
+
+    /// Uses the lease's read-only connection and its validated catalog.
+    pub(crate) fn read_request<T>(
+        &self,
+        read: ReadConnection,
+        query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
+    ) -> Result<(T, Work)> {
+        if matches!(read, ReadConnection::Independent)
+            || !self.db.db.is_readonly(rusqlite::DatabaseName::Main)?
+            || !self.db.db.is_autocommit()
+        {
+            let mut reader = self.reader()?;
+            let value = reader.read(query)?;
+            return Ok((value, reader.take_work()));
+        }
+        self.db.request_work(|| {
+            let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
+            let result = query(&Snapshot {
+                db: &self.db,
+                catalog: &self.catalog,
+            });
+            tx.rollback()?;
+            result
+        })
+    }
+
+    pub(crate) fn restart_wal_for_wake(&mut self) -> Result<()> {
+        self.ensure_writable_connection()?;
+        // SQLite can rebuild its shared-memory index after close, losing the
+        // old backfill mark. Establish it before the new writer epoch commits
+        // so background checkpointing cannot restart the first request's WAL.
+        self.checkpointer()?.restart()
+    }
+
+    pub(crate) fn finish_wake_accounting(&self) -> Result<()> {
+        self.db.include_work(self.take_checkpoint_work()?);
+        Ok(())
+    }
+
+    pub(crate) fn db(&self) -> ReadOnlyDb<'_> {
+        self.db.read_only()
+    }
+
+    /// Returns the canonical path protected by the space's writer lock.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn require_closed_readers(&self) -> Result<()> {
+        // Only the store and each live reader own references. A reader drops
+        // its connection before releasing its reference.
+        if Arc::strong_count(&self.readers) != 1 {
+            return Err(Error::ReadersOpen);
+        }
+        Ok(())
+    }
+
+    fn wal_at_high_water(&self) -> Result<bool> {
+        Ok(self.wal_bytes()? >= wal_high_water_bytes(self.page_size))
+    }
+
+    fn reset_wal(&self) -> Result<()> {
+        let _pause = self.readers.pause()?;
+        self.checkpointer()?.truncate()
+    }
+
+    fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
+        self.ensure_writable_connection()?;
+        if self.wal_at_high_water()? {
+            self.reset_wal()?;
+        }
+        probe::take_wal_frames();
+        let result = transaction(&self.db, self.page_size, |db| f(db, &self.catalog));
+        if probe::take_wal_frames() >= CHECKPOINT_PAGES {
+            self.checkpointer
+                .as_mut()
+                .expect("writer connection")
+                .passive();
+        }
+        result
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.readers.close();
+    }
+}
+
+fn page_size(db: &Database) -> Result<u64> {
+    let sizes = db.query("PRAGMA page_size", [], |row| row.get(0))?;
+    let [size] = sizes.as_slice() else {
+        return Err(Error::Format("Missing SQLite page size"));
+    };
+    Ok(*size)
+}
+
+fn wal_bound_bytes(page_size: u64) -> u64 {
+    WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
+}
+
+fn wal_high_water_bytes(page_size: u64) -> u64 {
+    WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (page_size + WAL_FRAME_HEADER)
+}
+
+/// Legacy sparse heads can write a verified position during validation.
+fn current_metadata(db: &Database) -> Result<bool> {
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let ready = db.query(
+        "SELECT v FROM meta WHERE k='format'
+         AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')",
+        [],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    Ok(ready.as_slice() == [FORMAT]
+        && db.query("PRAGMA auto_vacuum", [], |row| row.get::<_, i32>(0))? == [2]
+        && crate::log::meta(db, "batch")? == crate::log::meta(db, "complete_log_positions")?)
+}
+
+fn migrate_deadline_positions(db: &Database) -> Result<()> {
+    let tables = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'label_deadlines'",
+        [],
+        |_| Ok(()),
+    )?;
+    if tables.is_empty() {
+        return Ok(());
+    }
+    db.batch("ALTER TABLE label_deadlines RENAME TO legacy_label_deadlines")?;
+    db.batch(LABEL_DEADLINES)?;
+    // Position -1 preserves a binding shared by its class until the row is rewritten.
+    db.batch(
+        "INSERT INTO label_deadlines (lineage, relation, row_id, class, position, binding)
+         SELECT lineage, relation, row_id, class, -1, binding FROM legacy_label_deadlines;
+         DROP TABLE legacy_label_deadlines;",
+    )
+}
+
+/// A batch in progress. A failed row operation aborts the batch even if handled.
+pub struct Writer<'a> {
+    db: &'a Database,
+    catalog: &'a Catalog,
+    failed: Cell<bool>,
+
+    /// Internal events inserted by this transaction and eligible in a later batch.
+    pub(crate) enqueued_internal: RefCell<BTreeSet<u64>>,
+}
+
+impl Writer<'_> {
+    #[allow(dead_code)]
+    pub(crate) fn db(&self) -> &Database {
+        self.db
+    }
+
+    pub(crate) fn write_op<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+        self.row_operation(|| f(self.db))
+    }
+
+    /// Returns all relation keys currently installed in the catalog.
+    pub fn relations(&self) -> Vec<RelationKey> {
+        self.catalog.schemas.keys().copied().collect()
+    }
+
+    fn row_operation<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.failed.get() {
+            return Err(Error::WritePoisoned);
+        }
+        let result = f();
+        self.failed.set(result.is_err());
+        result
+    }
+}
+
+/// A connection that can hold a stable read snapshot for one request.
+pub struct Reader {
+    db: Database,
+    catalog: Option<(i64, Catalog)>,
+    gate: Arc<ReadGate>,
+}
+
+impl Reader {
+    fn open(path: &Path, gate: Arc<ReadGate>) -> Result<Self> {
+        Ok(Self {
+            db: Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            catalog: None,
+            gate,
+        })
+    }
+
+    /// Runs one request inside a read transaction.
+    pub fn read<T>(&mut self, f: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        let _request = self.gate.enter()?;
+        let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
+        let versions = self
+            .db
+            .query("PRAGMA schema_version", [], |row| row.get(0))?;
+        let [version] = versions.as_slice() else {
+            return Err(Error::Format("Missing SQLite schema version"));
+        };
+        if self
+            .catalog
+            .as_ref()
+            .is_none_or(|(previous, _)| previous != version)
+        {
+            self.catalog = Some((*version, Catalog::load(&self.db)?));
+        }
+        let (_, catalog) = self.catalog.as_ref().expect("loaded snapshot catalog");
+        let result = f(&Snapshot {
+            db: &self.db,
+            catalog,
+        });
+        tx.rollback()?;
+        result
+    }
+
+    /// Runs a metadata lookup without loading the relation catalog.
+    pub(crate) fn query_metadata<T>(
+        &self,
+        read: impl FnOnce(ReadOnlyDb<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let _request = self.gate.enter()?;
+        read(self.db.read_only())
+    }
+
+    /// Returns work observed on this reader connection and resets its counters.
+    pub fn take_work(&self) -> Work {
+        self.db.take_work()
+    }
+}
+
+/// The catalog and rows visible inside one read transaction.
+pub struct Snapshot<'a> {
+    db: &'a Database,
+    catalog: &'a Catalog,
+}
+
+impl Snapshot<'_> {
+    pub(crate) fn db(&self) -> &Database {
+        self.db
+    }
+
+    /// Returns all relation keys currently installed in the catalog.
+    pub fn relations(&self) -> Vec<RelationKey> {
+        self.catalog.schemas.keys().copied().collect()
+    }
+}
+
+fn transaction<T>(
+    db: &Database,
+    page_size: u64,
+    f: impl FnOnce(&Database) -> Result<T>,
+) -> Result<T> {
+    let tx = db.run(|connection| {
+        Ok(Transaction::new_unchecked(
+            connection,
+            TransactionBehavior::Immediate,
+        )?)
+    })?;
+    let budget = probe::WalBudget::start(
+        &db.db,
+        i32::try_from(page_size).map_err(|_| Error::Format("Invalid SQLite page size"))?,
+        WAL_BATCH_FRAMES,
+    )?;
+    let result = match f(db) {
+        Ok(output) => {
+            #[cfg(all(test, unix))]
+            crate::park::fault::before_commit();
+            #[cfg(all(test, unix))]
+            let _io = crate::crash_tests::io::Trace::writer(&db.db);
+            db.run(|_| Ok(tx.commit()?)).map(|()| output)
+        }
+        Err(error) => {
+            if !db.db.is_autocommit() {
+                db.run(|_| Ok(tx.rollback()?))?;
+            }
+            Err(error)
+        }
+    };
+    match budget.finish() {
+        probe::WalStatus::AbortUnconfirmed => {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        probe::WalStatus::LimitHit => return Err(Error::WalBudgetExceeded),
+        probe::WalStatus::Ok => {}
+    }
+    if result.is_ok() {
+        db.record_commit();
+    }
+    result
+}
+
+fn migrate(
+    db: &Database,
+    catalog: &Catalog,
+    table: &str,
+    key: RelationKey,
+    previous: &Schema,
+    schema: &Schema,
+    visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+) -> Result<()> {
+    if previous.fields.iter().any(|(id, field)| {
+        schema
+            .fields
+            .get(id)
+            .is_none_or(|next| !next.same_type(field))
+    }) {
+        return Err(Error::Format(
+            "Removing fields or changing their semantic type requires a lifecycle migration",
+        ));
+    }
+    if previous
+        .fields
+        .iter()
+        .any(|(id, field)| schema.fields[id].path != field.path)
+    {
+        return Err(Error::Format(
+            "Changing an existing field path requires a lifecycle migration",
+        ));
+    }
+    // Filling defaults for existing rows requires a lifecycle migration.
+    if schema
+        .fields
+        .iter()
+        .any(|(id, field)| field.requires_top_level_value() && !previous.fields.contains_key(id))
+        && db.query(
+            &format!("SELECT EXISTS (SELECT 1 FROM {table})"),
+            [],
+            |row| row.get::<_, bool>(0),
+        )? == [true]
+    {
+        return Err(Error::Format(
+            "Adding a required field to a populated relation requires a lifecycle migration",
+        ));
+    }
+    let add_only = previous
+        .fields
+        .iter()
+        .all(|(field, def)| schema.fields.get(field) == Some(def))
+        && previous.indexes == schema.indexes
+        && schema
+            .fields
+            .iter()
+            .all(|(id, field)| field.path.is_none() || previous.fields.contains_key(id));
+    if add_only {
+        for (&field, def) in &schema.fields {
+            if previous.fields.contains_key(&field) {
+                continue;
+            }
+            db.batch(&format!("ALTER TABLE {table} ADD COLUMN l_{field} INTEGER"))?;
+            if def.column {
+                db.batch(&format!("ALTER TABLE {table} ADD COLUMN f_{field} BLOB"))?;
+            }
+            if def.reference {
+                db.batch(&format!("ALTER TABLE {table} ADD COLUMN k_{field} BLOB"))?;
+            }
+        }
+        return Ok(());
+    }
+    let staged = format!("{table}_migration");
+    db.batch(&schema.create_table(&staged))?;
+    let select = format!(
+        "SELECT {} FROM {table}",
+        previous.value_columns().join(", ")
+    );
+    for raw in rows::select_rows(db, &select, [], previous)? {
+        let mut row = raw.decode(db, catalog, table, previous)?;
+        row.fields
+            .retain(|field, _| schema.fields.contains_key(field));
+        row.field_labels
+            .retain(|field, _| schema.fields.contains_key(field));
+        row.reference_labels
+            .retain(|field, _| schema.fields.get(field).is_some_and(|def| def.reference));
+        let mut fields = Cow::Owned(std::mem::take(&mut row.fields));
+        schema
+            .normalize_values(&mut fields)
+            .map_err(Error::Format)?;
+        row.fields = fields.into_owned();
+        for (name, index) in &schema.indexes {
+            if previous.indexes.get(name) != Some(index) {
+                row.visibility
+                    .insert(index_id(name), visibility(key, index_id(name), &row)?);
+            }
+        }
+        row.visibility.retain(|index, _| {
+            schema
+                .indexes
+                .contains_key(&crate::schema::index_name(*index))
+        });
+        rows::upsert(db, catalog, table, &staged, schema, &row)?;
+        raw.release_blobs(db, catalog, table, previous)?;
+    }
+    db.batch(&format!(
+        "DROP TABLE {table}; ALTER TABLE {staged} RENAME TO {table}"
+    ))?;
+    for ddl in schema.create_indexes(table) {
+        db.batch(&ddl)?;
+    }
+    Ok(())
+}
+
+fn from_bytes<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid catalog bytes"))
+}
+
+fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+    rmp_serde::to_vec(value).map_err(|_| Error::Format("Catalog encoding failed"))
+}
+
+impl Writer<'_> {
+    /// A removed site must rebuild when its executable returns, even if
+    /// the installation assigns the same ordinal.
+    pub fn retire_text_sites(&self, count: u32) -> Result<()> {
+        self.write_op(|db| {
+            if !db
+                .query(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
+                    [],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                db.execute("DELETE FROM text_sites WHERE idx>=?", [count])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Reserves a posting index for one installed call site. Its definition
+    /// includes the verified executable, so incompatible keys need a rebuild.
+    pub fn prepare_text_site(
+        &self,
+        index: crate::search::Index,
+        definition: &[u8],
+    ) -> Result<bool> {
+        let ready = self.write_op(|db| {
+            db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
+                      CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
+            let existing = db.query(
+                "SELECT definition FROM text_sites WHERE idx=?",
+                [index.id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?;
+            if existing.first().is_some_and(|d| d == definition) {
+                return Ok(true);
+            }
+            db.execute("DELETE FROM text_sites WHERE idx=?", [index.id])?;
+            db.execute("DELETE FROM text_classes WHERE idx=?", [index.id])?;
+            Ok(false)
+        })?;
+        if !ready {
+            self.begin_text_rebuild(index)?;
+        }
+        Ok(!ready)
+    }
+
+    pub fn publish_text_site(&self, index: crate::search::Index, definition: &[u8]) -> Result<()> {
+        self.finish_text_rebuild(index)?;
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO text_sites VALUES (?,?)",
+                params![index.id, definition],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Retains the existence and column classes separately so each read
+    /// can join them in its own label dictionary.
+    pub fn text_class(&self, index: crate::search::Index, components: &[u32]) -> Result<u32> {
+        self.write_op(|db| {
+            let bytes = to_bytes(&components)?;
+            db.execute(
+                "INSERT OR IGNORE INTO text_classes(idx,components) VALUES (?,?)",
+                params![index.id, bytes],
+            )?;
+            db.query(
+                "SELECT n FROM text_classes WHERE idx=? AND components=?",
+                params![index.id, bytes],
+                |r| r.get(0),
+            )?
+            .pop()
+            .ok_or(Error::Format("Missing text class"))
+        })
+    }
+}
+
+impl Snapshot<'_> {
+    /// Classes of the nonempty parts in this snapshot.
+    pub fn text_classes(&self, index: crate::search::Index) -> Result<Vec<(u32, Vec<u32>)>> {
+        let parts = self.db.query(
+            "SELECT DISTINCT c.n,c.components FROM search_parts p
+             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=?",
+            [index.id],
+            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        parts
+            .into_iter()
+            .map(|(n, v)| Ok((n, from_bytes(&v)?)))
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use super::*;
+
+    #[test]
+    fn t_store_7_configures_every_connection_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings");
+        for version in [1_u8, 2] {
+            let mut store = Store::open(&path).unwrap();
+            let mut reader = store.reader().unwrap();
+            // Open another connection through exactly the same path as the worker.
+            let checkpoint = Database::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+            for db in [&store.db, &reader.db, &checkpoint] {
+                let mode = db
+                    .query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                    .unwrap();
+                assert_eq!(mode, ["wal"]);
+                for (pragma, expected) in [
+                    ("synchronous", 2),
+                    ("secure_delete", 1),
+                    ("auto_vacuum", 2),
+                    ("busy_timeout", 2_000),
+                    ("wal_autocheckpoint", 0),
+                    #[cfg(target_os = "macos")]
+                    ("fullfsync", 1),
+                    #[cfg(target_os = "macos")]
+                    ("checkpoint_fullfsync", 1),
+                ] {
+                    assert_eq!(
+                        db.query(&format!("PRAGMA {pragma}"), [], |row| row.get::<_, i64>(0))
+                            .unwrap(),
+                        [expected],
+                        "{pragma}",
+                    );
+                }
+            }
+            if version == 2 {
+                let prior = reader
+                    .read(|snapshot| {
+                        snapshot
+                            .db
+                            .query("SELECT v FROM meta WHERE k = 'durability'", [], |row| {
+                                row.get::<_, [u8; 1]>(0)
+                            })
+                    })
+                    .unwrap();
+                assert_eq!(prior, [[1]]);
+            }
+            drop(reader);
+            drop(checkpoint);
+            store.take_work();
+            store
+                .transact(|db, _| {
+                    db.execute(
+                        "INSERT OR REPLACE INTO meta VALUES ('durability', ?)",
+                        [[version]],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            let work = store.take_work();
+            assert!(work.syncs > 0, "{work:?}");
+            #[cfg(target_os = "macos")]
+            assert_eq!(work.full_syncs, work.syncs, "{work:?}");
+            store.reset_wal().unwrap();
+            let checkpoint_work = store.take_checkpoint_work().unwrap();
+            assert!(checkpoint_work.syncs > 0, "{checkpoint_work:?}");
+            #[cfg(target_os = "macos")]
+            assert!(checkpoint_work.full_syncs > 0, "{checkpoint_work:?}");
+            store.park().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn t_store_7_commit_fails_if_fullfsync_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("failed-fullfsync");
+        let mut store = Store::open(&path).unwrap();
+        let write = |store: &mut Store, value: &str| {
+            store.transact(|db, _| {
+                db.execute(
+                    "INSERT OR REPLACE INTO meta VALUES ('durability', ?)",
+                    [value],
+                )?;
+                Ok(())
+            })
+        };
+        let read = |db: &Database| {
+            db.query("SELECT v FROM meta WHERE k = 'durability'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        write(&mut store, "before").unwrap();
+        store.take_work();
+        let error = probe::with_failed_fullfsync(probe::FullSyncFailure::Commit, || {
+            write(&mut store, "failed")
+        })
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+            if error.extended_code == rusqlite::ffi::SQLITE_IOERR_FSYNC)
+        );
+        let work = store.take_work();
+        assert_eq!(work.syncs, 1, "{work:?}");
+        assert_eq!(work.full_syncs, 1, "{work:?}");
+        assert_eq!(work.transactions, 0, "{work:?}");
+        assert_eq!(read(&store.db), ["before"]);
+
+        // Keep the WAL through close so reopening rebuilds the index from it.
+        let mut reader = store.reader().unwrap();
+        reader
+            .db
+            .db
+            .set_db_config(
+                rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                true,
+            )
+            .unwrap();
+        reader
+            .read(|snapshot| {
+                drop(store);
+                assert_eq!(read(snapshot.db), ["before"]);
+                Ok(())
+            })
+            .unwrap();
+        drop(reader);
+        std::fs::remove_file(dir.path().join("failed-fullfsync-shm")).unwrap();
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(read(&reopened.db), ["before"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn t_store_7_commit_outcome_is_indeterminate_if_wal_cleanup_fails() {
+        for failure in [
+            probe::FullSyncFailure::CommitAndCleanup,
+            probe::FullSyncFailure::CommitAndCleanupSync,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(dir.path().join("unconfirmed-abort")).unwrap();
+            write_position(&mut store, 1).unwrap();
+            store.take_work();
+
+            let error = probe::with_failed_fullfsync(failure, || write_position(&mut store, 2))
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::CommitOutcomeIndeterminate),
+                "{failure:?}: {error:?}"
+            );
+            assert_eq!(store.take_work().transactions, 0, "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn t_store_8_commits_511_pages_and_one_padding_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("padding");
+        // SQLite's unix VFS configures powersafe overwrite from the URI.
+        let uri = format!("file:{}?psow=0", path.display());
+        let db = Database::open(
+            Path::new(&uri),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .unwrap();
+        db.batch(
+            "PRAGMA page_size = 4096;
+             PRAGMA powersafe_overwrite = 0;
+             PRAGMA cache_spill = OFF;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE payload (bytes BLOB);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+        let length = 509 * (4096 - 4) + 1000;
+        transaction(&db, 4096, |db| {
+            // The insertion dirties 509 overflow pages, the table leaf, and
+            // the database header. The final frame is repeated for padding.
+            db.execute("INSERT INTO payload VALUES (zeroblob(?))", [length])?;
+            Ok(())
+        })
+        .unwrap();
+        let wal = std::fs::read(dir.path().join("padding-wal")).unwrap();
+        let frame = 4096 + WAL_FRAME_HEADER as usize;
+        let header = WAL_HEADER as usize;
+        assert_eq!(wal.len(), header + 512 * frame);
+        let commit = header + 510 * frame;
+        let padding = commit + frame;
+        assert_ne!(&wal[commit + 4..commit + 8], &[0; 4]);
+        assert_eq!(&wal[commit..commit + 8], &wal[padding..padding + 8]);
+        assert_eq!(
+            &wal[commit + WAL_FRAME_HEADER as usize..padding],
+            &wal[padding + WAL_FRAME_HEADER as usize..],
+        );
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        assert_eq!(
+            reader
+                .query_row("SELECT length(bytes) FROM payload", [], |row| row
+                    .get::<_, i32>(0))
+                .unwrap(),
+            length
+        );
+    }
+
+    fn write_position(store: &mut Store, position: u64) -> Result<()> {
+        store.transact(|db, _| {
+            db.execute(
+                "INSERT OR REPLACE INTO meta VALUES ('position', ?)",
+                [position.to_le_bytes()],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn read_position(snapshot: &Snapshot<'_>) -> Result<Vec<[u8; 8]>> {
+        snapshot
+            .db
+            .query("SELECT v FROM meta WHERE k = 'position'", [], |row| {
+                row.get(0)
+            })
+    }
+
+    fn cross_high_water(store: &mut Store) {
+        for position in 1..=WAL_PAGE_BOUND {
+            assert!(!store.wal_at_high_water().unwrap());
+            write_position(store, position).unwrap();
+            if store.wal_at_high_water().unwrap() {
+                return;
+            }
+        }
+        panic!("WAL did not cross high water with readers holding snapshots");
+    }
+
+    #[test]
+    fn t_store_8_drains_readers_that_overlap_the_high_water_crossing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("drain")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let (started, ready) = mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                let mut reader = store.reader().unwrap();
+                let gate = reader.gate.clone();
+                let started = started.clone();
+                scope.spawn(move || {
+                    reader
+                        .read(|snapshot| {
+                            assert_eq!(read_position(snapshot)?, [0_u64.to_le_bytes()]);
+                            started.send(()).unwrap();
+                            gate.wait_for_pause();
+                            assert_eq!(read_position(snapshot)?, [0_u64.to_le_bytes()]);
+                            Ok(())
+                        })
+                        .unwrap();
+                });
+            }
+            drop(started);
+            for _ in 0..2 {
+                ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            cross_high_water(&mut store);
+            let before = store.wal_bytes().unwrap();
+            write_position(&mut store, 9000).unwrap();
+            assert!(store.wal_bytes().unwrap() < before);
+        });
+        assert_eq!(
+            store.reader().unwrap().read(read_position).unwrap(),
+            [9000_u64.to_le_bytes()],
+        );
+    }
+
+    #[test]
+    fn t_store_8_a_stuck_reader_returns_checkpoint_busy_and_releases_the_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("stuck")).unwrap();
+        write_position(&mut store, 0).unwrap();
+        let mut stuck = store.reader().unwrap();
+        stuck
+            .read(|snapshot| {
+                cross_high_water(&mut store);
+                let start = Instant::now();
+                let result = write_position(&mut store, 9000);
+                assert!(matches!(result, Err(Error::CheckpointBusy)), "{result:?}");
+                assert!(start.elapsed() < Duration::from_secs(5));
+                assert!(!store.readers.is_paused());
+                assert_eq!(read_position(snapshot)?, [0_u64.to_le_bytes()]);
+                Ok(())
+            })
+            .unwrap();
+        write_position(&mut store, 9001).unwrap();
+        assert_eq!(stuck.read(read_position).unwrap(), [9001_u64.to_le_bytes()]);
+    }
+}

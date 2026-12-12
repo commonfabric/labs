@@ -1,0 +1,235 @@
+//! Binds each installed lineage to its durable owner before seeding state.
+
+use super::*;
+use serde::Serialize;
+
+#[derive(Serialize, Deserialize, PartialEq)]
+struct Installation {
+    owner: [u8; 32],
+    bindings: BTreeSet<[u32; 3]>,
+    #[serde(default)]
+    rows: Vec<SeedRow>,
+    #[serde(default)]
+    members: BTreeMap<u32, MemberInput>,
+    relations: BTreeMap<u32, (u8, Option<u32>, Option<u32>)>,
+}
+
+pub(super) struct State {
+    pub owner: [u8; 32],
+    pub descriptor: Vec<u8>,
+    pub inputs: BTreeMap<InputId, FieldUse>,
+    pub rows: Vec<SeedRow>,
+}
+
+impl BrowserBindings {
+    pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
+        let existing = store.reader()?.read(|s| Ok(s.relations()))?;
+        let mut pending = BTreeMap::new();
+        for row in &self.seed.rows {
+            if !self.assets.roots().any(|(_, asset)| {
+                asset
+                    .installed
+                    .verified()
+                    .executable()
+                    .relations
+                    .contains_key(&RelationId(row.relation))
+            }) {
+                return Err("Unknown seed relation".into());
+            }
+        }
+        for (hash, asset) in self.assets.instances() {
+            let plan = asset.installed.verified().executable();
+            let lineage = plan.header.lineage;
+            let descriptor = store.installation(lineage)?;
+            let previous = descriptor
+                .as_ref()
+                .map(|bytes| serde_json::from_slice::<Installation>(bytes))
+                .transpose()?;
+            let mut owner = [0; 32];
+            if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {
+                store.check_layout(plan)?;
+                if let Some(prior) = &previous {
+                    owner = prior.owner;
+                } else {
+                    // An unregistered database may have singleton IDs minted
+                    // under the sole retained executable. Adopt that owner once.
+                    let mut old = store
+                        .retained_plans()?
+                        .into_iter()
+                        .filter(|p| p.header.lineage == lineage);
+                    let prior = old.next().ok_or("Missing installed plan")?;
+                    if old.next().is_some() || shape(&prior) != shape(plan) {
+                        return Err("Ambiguous or incompatible prior installation".into());
+                    }
+                    owner = executable_hash(&prior)?.0;
+                }
+            } else {
+                getrandom::fill(&mut owner)?;
+            }
+            let root = self.assets.root(*hash).is_some();
+            let current = Installation {
+                owner,
+                bindings: self
+                    .seed
+                    .inputs
+                    .iter()
+                    .copied()
+                    .filter(|[i, _, _]| plan.inputs.contains_key(&InputId(*i)))
+                    .collect(),
+                rows: self
+                    .seed
+                    .rows
+                    .iter()
+                    .filter(|s| root && plan.relations.contains_key(&RelationId(s.relation)))
+                    .cloned()
+                    .collect(),
+                members: self
+                    .seed
+                    .members
+                    .iter()
+                    .filter(|(i, _)| plan.inputs.contains_key(&InputId(**i)))
+                    .map(|(&i, m)| (i, m.clone()))
+                    .collect(),
+                relations: shape(plan),
+            };
+            for (&id, member) in &current.members {
+                let ty = plan.inputs[&InputId(id)].ty;
+                let TypeDef::Reference {
+                    kind: RefKind::Members { interface },
+                } = plan.types[ty.0 as usize]
+                else {
+                    return Err("Invalid member input".into());
+                };
+                if !plan
+                    .interface
+                    .requires
+                    .get(&interface)
+                    .or_else(|| plan.interface.provides.get(&interface))
+                    .ok_or("Unknown member interface")?
+                    .outputs
+                    .contains_key(&ExportFieldId(member.order))
+                {
+                    return Err("Invalid member order".into());
+                }
+            }
+            let mut inputs = BTreeMap::new();
+            for &[input, relation, field] in &current.bindings {
+                let binding = FieldUse {
+                    relation: RelationId(relation),
+                    field: FieldId(field),
+                };
+                let def = plan
+                    .relations
+                    .get(&binding.relation)
+                    .filter(|r| r.fields.contains_key(&binding.field))
+                    .ok_or("Invalid state binding")?;
+                // Parent-supplied arguments have no durable initial value.
+                // A library cannot borrow a root seed with the same relation ID.
+                if !root
+                    && def.scope != Scope::PerSession
+                    && def.fields.values().any(|column| {
+                        column.nested_path.is_none()
+                            && column.default.is_none()
+                            && seed::required(plan, &column.ty)
+                    })
+                {
+                    continue;
+                }
+                if inputs.insert(InputId(input), binding).is_some() {
+                    return Err("Ambiguous state binding".into());
+                }
+            }
+            if previous.as_ref().is_some_and(|old| old != &current) {
+                return Err("Incompatible installed state bindings".into());
+            }
+            if pending
+                .insert(
+                    lineage,
+                    State {
+                        owner,
+                        descriptor: descriptor.unwrap_or(serde_json::to_vec(&current)?),
+                        inputs,
+                        rows: current.rows,
+                    },
+                )
+                .is_some()
+            {
+                return Err("Conflicting instance lineages".into());
+            }
+        }
+        if existing.iter().any(|r| !pending.contains_key(&r.lineage)) {
+            return Err("Missing installed lineage".into());
+        }
+        self.installations = pending;
+        Ok(())
+    }
+}
+
+fn shape(plan: &ExecutablePlan) -> BTreeMap<u32, (u8, Option<u32>, Option<u32>)> {
+    plan.relations
+        .iter()
+        .map(|(id, r)| {
+            let subject = match r.kind {
+                RowKind::Record => None,
+                RowKind::Statement { subject } => Some(subject.0),
+            };
+            (id.0, (r.scope as u8, subject, r.owner_column.map(|f| f.0)))
+        })
+        .collect()
+}
+
+/// Trusted ownership at the event's durable prefix. The installation's
+/// singleton identity is independent of this principal.
+#[derive(Clone, Copy, Debug)]
+pub struct PatternSpace {
+    pub id: crate::directory::SpaceId,
+    pub owner: PrincipalId,
+}
+
+/// The basis for admitting a save or a lineage upgrade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpgradeAuthority {
+    Owner,
+    /// Reserved for proof of a published successor under LIFE-60.
+    SuccessorVersion,
+}
+
+/// Decides LIFE-59 at execution. LIFE-60 leaves the proof of succession
+/// unspecified, so a matching lineage alone confers no authority.
+pub fn authorize_pattern_upgrade(
+    actor: PrincipalId,
+    space: PatternSpace,
+    _lineage: LineageId,
+    _offered: PlanHash,
+) -> Result<UpgradeAuthority, RefusalReason> {
+    if actor == space.owner {
+        Ok(UpgradeAuthority::Owner)
+    } else {
+        Err(RefusalReason::Refused("Pattern upgrade denied".into()))
+    }
+}
+
+impl PatternSpace {
+    /// Stages a save or upgrade in the event's overlay only after admission.
+    /// An instance made from a reference uses its own write (DATA-72).
+    pub fn stage_upgrade(
+        self,
+        event: &QueuedEvent,
+        offered: &commonfabric_core_verify::InstalledPlan,
+        stage: impl FnOnce(
+            UpgradeAuthority,
+            &commonfabric_core_verify::InstalledPlan,
+        ) -> binding::Result<EventOverlay>,
+    ) -> binding::Result<EventOverlay> {
+        let plan = offered.verified();
+        match authorize_pattern_upgrade(
+            PrincipalId(event.principal),
+            self,
+            plan.executable().header.lineage,
+            plan.hash(),
+        ) {
+            Ok(authority) => stage(authority, offered),
+            Err(reason) => Ok(EventOverlay::new(EventOutcome::Refused(reason))),
+        }
+    }
+}

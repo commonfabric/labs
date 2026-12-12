@@ -1,0 +1,48 @@
+[package]
+name = "commonfabric-core-store"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["server"]
+server = [
+    "dep:arc-swap",
+    "commonfabric-core-oplib/server",
+    "dep:libsqlite3-sys",
+    "dep:rmp-serde",
+    "dep:rusqlite",
+    "dep:serde",
+    "dep:serde_bytes",
+    "dep:serde_path_to_error",
+    "dep:sha2",
+]
+
+[dependencies]
+arc-swap = { version = "1.9", optional = true }
+commonfabric-core-ir = { path = "../ir" }
+commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text"] }
+rmp = "0.8"
+serde = { version = "1", features = ["derive"], optional = true }
+serde_bytes = { version = "0.11", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libsqlite3-sys = { version = "0.30.1", features = ["bundled"], optional = true }
+rmp-serde = { version = "1.3", optional = true }
+rusqlite = { version = "0.32.1", features = ["blob", "bundled", "hooks"], optional = true }
+serde_path_to_error = { version = "0.1", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[dev-dependencies]
+rmp-serde = "1.3"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+
+[build-dependencies]
+cc = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+libc = "0.2"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+tempfile = "3"

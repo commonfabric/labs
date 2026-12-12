@@ -1,0 +1,143 @@
+//! Installs the store's SQLite WAL guard and native I/O counters.
+
+#![allow(unsafe_code)]
+
+use std::sync::OnceLock;
+
+use rusqlite::{Connection, ffi};
+
+unsafe extern "C" {
+    fn cf_store_install_probe() -> i32;
+    fn cf_store_probe_counts(counts: *mut u64);
+    fn cf_store_budget_begin(db: *mut ffi::sqlite3, page_size: i32, frames: i32) -> i32;
+    fn cf_store_budget_end(db: *mut ffi::sqlite3) -> i32;
+}
+
+pub(super) const VFS: &str = "cf_store_observed";
+
+pub(super) fn register() -> rusqlite::Result<()> {
+    static RESULT: OnceLock<i32> = OnceLock::new();
+    // The wrapper is registered once, with process-lifetime storage in C.
+    check(*RESULT.get_or_init(|| unsafe { cf_store_install_probe() }))
+}
+
+pub(super) fn io_counts() -> [u64; 4] {
+    let mut counts = [0; 4];
+    // C writes exactly four uint64_t values into this stack array.
+    unsafe { cf_store_probe_counts(counts.as_mut_ptr()) };
+    counts
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[derive(Clone, Copy, Debug)]
+#[repr(i32)]
+// Discriminants match the fault modes passed to `cf_store_fail_fullfsync()`.
+pub(super) enum FullSyncFailure {
+    Commit = 1,
+    CommitAndCleanup = 2,
+    CommitAndCleanupSync = 3,
+}
+
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn with_failed_fullfsync<T>(failure: FullSyncFailure, write: impl FnOnce() -> T) -> T {
+    unsafe extern "C" {
+        fn cf_store_fail_fullfsync(fail: i32);
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            // The C flag belongs to the current thread.
+            unsafe { cf_store_fail_fullfsync(0) };
+        }
+    }
+    let _reset = Reset;
+    // The commit runs on the calling thread.
+    unsafe { cf_store_fail_fullfsync(failure as i32) };
+    write()
+}
+
+/// Outcome of the WAL guard for one write transaction.
+pub(super) enum WalStatus {
+    Ok,
+    LimitHit,
+    AbortUnconfirmed,
+}
+
+pub(super) struct WalBudget<'a> {
+    connection: &'a Connection,
+    active: bool,
+}
+
+impl<'a> WalBudget<'a> {
+    pub(super) fn start(
+        connection: &'a Connection,
+        page_size: i32,
+        frames: i32,
+    ) -> rusqlite::Result<Self> {
+        // SQLite owns the VFS file. C enables the guard on this connection's WAL.
+        check(unsafe { cf_store_budget_begin(connection.handle(), page_size, frames) })?;
+        Ok(Self {
+            connection,
+            active: true,
+        })
+    }
+
+    pub(super) fn finish(mut self) -> WalStatus {
+        self.active = false;
+        // The connection lives through the call and owns its WAL file.
+        match unsafe { cf_store_budget_end(self.connection.handle()) } {
+            0 => WalStatus::Ok,
+            1 => WalStatus::LimitHit,
+            2 => WalStatus::AbortUnconfirmed,
+            status => unreachable!("Unknown WAL guard status {status}"),
+        }
+    }
+}
+
+impl Drop for WalBudget<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            // The connection stays live through the guard's drop.
+            unsafe { cf_store_budget_end(self.connection.handle()) };
+        }
+    }
+}
+
+pub(super) fn take_page_reads(connection: &Connection) -> rusqlite::Result<u64> {
+    let mut current = 0;
+    let mut high_water = 0;
+    // The connection lives through this call and SQLite retains no pointers.
+    check(unsafe {
+        ffi::sqlite3_db_status(
+            connection.handle(),
+            ffi::SQLITE_DBSTATUS_CACHE_MISS,
+            &mut current,
+            &mut high_water,
+            1,
+        )
+    })?;
+    Ok(current as u32 as u64)
+}
+
+fn check(code: i32) -> rusqlite::Result<()> {
+    if code == ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+    }
+}
+
+pub(super) fn watch_wal(connection: &Connection) {
+    // The callback keeps no connection pointer or callback context.
+    unsafe { cf_store_watch_wal(connection.handle()) };
+}
+
+pub(super) fn take_wal_frames() -> u32 {
+    // SQLite reports the last WAL frame count on this writer thread.
+    unsafe { cf_store_take_wal_frames() as u32 }
+}
+
+unsafe extern "C" {
+    fn cf_store_watch_wal(db: *mut ffi::sqlite3);
+    fn cf_store_take_wal_frames() -> i32;
+}

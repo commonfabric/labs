@@ -8,7 +8,7 @@
  * what this public repository commits of it is the spec snapshot at
  * `runtime/runner/src/cfc/kernel/spec-snapshot.json`: the specs commit,
  * every section number, and one hash per pseudocode function. Against that
- * snapshot, and against the manifest beside it, this holds four things:
+ * snapshot, and against the manifest beside it, this holds six things:
  *
  * 1. **The manifest matches the snapshot.** Every manifest row names a
  *    function the snapshot defines in the section the row says, and every
@@ -35,6 +35,11 @@
  * 5. **A `missing` row's runtime symbols are there.** Every symbol a row's
  *    `decidedToday` names is declared at the top level of the file it
  *    names, so a function that moves takes its row with it.
+ *
+ * 6. **Rust kernel decisions have pinned headers and confined imports.**
+ *    Public functions under `runtime/core/kernel/src/decisions/` name the
+ *    same functions and digests as the snapshot. Those modules may import
+ *    the kernel's label data types and use the Rust prelude.
  *
  * What it does not check: that a kernel function's body matches its block,
  * which is equivalence the hash makes reviewable and review decides; that a
@@ -70,6 +75,8 @@ const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
 /** The kernel directory, repository-relative, with its trailing slash. */
 export const KERNEL_DIR = "runtime/runner/src/cfc/kernel/";
 
+const RUST_DECISIONS = /^runtime\/core\/kernel\/src\/decisions\/.*\.rs$/;
+
 /**
  * The files under the kernel directory that are the ledger rather than kernel
  * functions: the manifest, the header format, and the snapshot. They carry no
@@ -98,14 +105,13 @@ const MEMORY_CFC_SOURCE: readonly RegExp[] = [
 ];
 
 /**
- * The source files the CFC rule in `.claude/rules/cfc.md` governs, which is
- * where a `SPEC-PENDING` marker may sit: the runner's CFC sources and their
- * tests, the memory package's CFC sources and the store's test of them, the
- * render boundaries in `html`, the worker's host read gate, the harness's CFC
- * modules, and the harness console's display ceiling. The two lists are kept
- * in step by hand.
+ * Sources governed by the correspondence procedure, including the Rust
+ * kernel and its store, executor, ABI and reference interpreter callers. The TypeScript
+ * paths follow the CFC rule in `.claude/rules/cfc.md`.
  */
 export const GOVERNED_SOURCE: readonly RegExp[] = [
+  /^runtime\/core\/(?:kernel\/src|store\/src\/labels)\/.*\.rs$/,
+  /^runtime\/core\/(?:reference|exec|abi)\/.*\.rs$/,
   /^runtime\/runner\/src\/cfc\/.*\.tsx?$/,
   /^runtime\/runner\/src\/cfc\.ts$/,
   /^runtime\/runner\/test\/cfc[^/]*\.test\.tsx?$/,
@@ -235,6 +241,9 @@ export interface CheckInput {
 
   /** Every TypeScript file under the kernel directory. */
   kernelFiles: readonly SourceFile[];
+
+  /** Rust modules with pinned pure decisions. */
+  rustDecisionFiles?: readonly SourceFile[];
 
   /** Every TypeScript file whose `§` citations are held to the snapshot. */
   citationFiles: readonly SourceFile[];
@@ -509,15 +518,78 @@ function kernelFileFindings(
   return findings;
 }
 
-/**
- * Every finding over `input`. Pure: all reading happens in `gatherInput`.
- */
+/** Check pinned exports and the narrow lexical dependency boundary of Rust decisions. */
+function rustDecisionFindings(
+  files: readonly SourceFile[],
+  byKey: ReadonlyMap<string, SpecHeader>,
+): Finding[] {
+  const findings: Finding[] = [];
+  const dataType =
+    "(?:Atom|Clause|Confidentiality|IntegrityAtom|Label|Principal)";
+  const dataImport = new RegExp(
+    String
+      .raw`^use super::(?:${dataType}|\{\s*${dataType}(?:,\s*${dataType})*,?\s*\});$`,
+  );
+  for (const file of files) {
+    const lines = file.text.split("\n");
+    let doc: string[] = [];
+    for (const [offset, raw] of lines.entries()) {
+      const line = raw.trimStart();
+      if (line.startsWith("///")) {
+        doc.push(line.slice(3).trim());
+        continue;
+      }
+      const code = line.split("//", 1)[0].trimEnd();
+      if (
+        /^(?:pub(?:\([^)]*\))?\s+)?(?:use|extern\s+crate)\b/.test(code)
+          ? !dataImport.test(code)
+          : /\b(?:std|crate)\s*::/.test(code)
+      ) {
+        findings.push({
+          file: file.path,
+          line: offset + 1,
+          message:
+            "A Rust kernel decision reaches outside its allowed data types",
+        });
+      }
+      const declaration = /^pub(?:\([^)]+\))? (?:const )?fn (\w+)/.exec(line);
+      if (declaration) {
+        const [_, name] = declaration;
+        const headers = parseSpecHeaders(doc.join("\n"));
+        const normalize = (name: string) =>
+          name.replaceAll("_", "").toLowerCase();
+        const header = headers[0];
+        if (
+          headers.length !== 1 ||
+          normalize(header.name) !== normalize(name) ||
+          byKey.get(functionKey(header))?.sha256 !== header.sha256
+        ) {
+          findings.push({
+            file: file.path,
+            line: offset + 1,
+            message:
+              `Rust kernel decision \`${name}()\` needs one matching pinned \`@spec\` header`,
+          });
+        }
+      }
+      if (!line.startsWith("#[")) doc = [];
+    }
+  }
+  return findings;
+}
+
+/** Every finding over `input`. Pure: all reading happens in `gatherInput`. */
 export function collectFindings(input: CheckInput): Finding[] {
   const findings: Finding[] = [];
   const byKey = new Map(
     input.snapshot.functions.map((entry) => [functionKey(entry), entry]),
   );
   const sections = new Set(input.snapshot.sections);
+  for (
+    const finding of rustDecisionFindings(input.rustDecisionFiles ?? [], byKey)
+  ) {
+    findings.push(finding);
+  }
 
   // The kernel directory: headers against the snapshot, and imports.
   const exported = new Map<string, KernelExport>();
@@ -814,12 +886,14 @@ export async function gatherInput(
     text: await read(path),
   });
   const kernelFiles: SourceFile[] = [];
+  const rustDecisionFiles: SourceFile[] = [];
   const citationFiles: SourceFile[] = [];
   const markerFiles: SourceFile[] = [];
   for (const path of files) {
     if (path.startsWith(KERNEL_DIR) && SOURCE.test(path)) {
       kernelFiles.push(await source(path));
     }
+    if (RUST_DECISIONS.test(path)) rustDecisionFiles.push(await source(path));
     if (CITATION_SOURCE.some((pattern) => pattern.test(path))) {
       citationFiles.push(await source(path));
     }
@@ -845,6 +919,7 @@ export async function gatherInput(
     companions: COMPANIONS,
     criticalSections: CRITICAL_SECTIONS,
     kernelFiles,
+    rustDecisionFiles,
     citationFiles,
     exemptions: EXEMPTIONS,
     markerFiles,

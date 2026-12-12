@@ -1,14 +1,15 @@
-import type { CellHandle } from "@commonfabric/runtime-client";
 import { css, html, type PropertyValues } from "lit";
 import { property } from "lit/decorators.js";
 
 import { BaseElement } from "../../core/base-element.ts";
 import {
-  createDragPreview,
+  type DragItem,
+  type DragPreview,
+  dragReference,
   endDrag,
   startDrag,
   updateDragPointer,
-} from "../../core/drag-state.ts";
+} from "../../core/drag-channel.ts";
 
 /**
  * CFDragSource - Wraps draggable content and initiates drag operations
@@ -44,6 +45,9 @@ import {
  * </cf-drag-source>
  */
 export class CFDragSource extends BaseElement {
+  /** The cell renderer supplies its own clearance-checked preview. */
+  static preview?: (cell: Exclude<DragItem, string>) => DragPreview;
+
   static override styles = [
     BaseElement.baseStyles,
     css`
@@ -68,7 +72,7 @@ export class CFDragSource extends BaseElement {
   ];
 
   @property({ attribute: false })
-  accessor cell: CellHandle | undefined = undefined;
+  accessor cell: DragItem | undefined = undefined;
 
   @property({ type: String })
   accessor type: string | undefined = undefined;
@@ -77,9 +81,9 @@ export class CFDragSource extends BaseElement {
   accessor disabled: boolean | undefined = undefined;
 
   /** The cell being dragged, from the start of a drag until it ends. */
-  #draggedCell: CellHandle | undefined;
+  #draggedCell: DragItem | undefined;
   /** What `cell` resolved to when the press under way began. */
-  #pressedCell: Promise<CellHandle> | undefined;
+  #pressedCell: Promise<DragItem> | undefined;
   private _isTracking = false;
   private _startX = 0;
   private _startY = 0;
@@ -188,8 +192,10 @@ export class CFDragSource extends BaseElement {
   }
 
   /** Starts resolving `cell` for the press under way. */
-  #resolvePress(cell: CellHandle): void {
-    const pressed = cell.resolveAsCell();
+  #resolvePress(cell: DragItem): void {
+    const pressed = typeof cell === "string"
+      ? Promise.resolve(cell)
+      : cell.resolveAsCell();
     // A drop zone reports a failure, where a drop waits for it; a press that
     // drops nowhere has nothing to report.
     pressed.catch(() => {});
@@ -207,8 +213,8 @@ export class CFDragSource extends BaseElement {
 
   private _startDrag(
     e: PointerEvent,
-    cell: CellHandle,
-    droppedCell: Promise<CellHandle> | undefined,
+    cell: DragItem,
+    droppedCell: Promise<DragItem> | undefined,
   ) {
     // Now that we're actually dragging, capture the pointer and add dragging class
     const body = this.shadowRoot?.querySelector(".drag-body") as HTMLElement;
@@ -220,7 +226,15 @@ export class CFDragSource extends BaseElement {
     }
 
     // Create preview element
-    const { preview, cleanup } = createDragPreview(cell);
+    const { preview, cleanup }: DragPreview =
+      typeof cell !== "string" && CFDragSource.preview
+        ? CFDragSource.preview(cell)
+        : { preview: document.createElement("div") };
+    if (typeof cell === "string") {
+      preview.textContent = this.type ?? "";
+      preview.style.cssText =
+        "position:fixed;pointer-events:none;z-index:10000";
+    }
     this._preview = preview;
     document.body.appendChild(this._preview);
 
@@ -241,10 +255,10 @@ export class CFDragSource extends BaseElement {
     });
 
     // Emit drag start event
-    this.emit("cf-drag-start", { cell: cell.toSigilLink() });
+    this.emit("cf-drag-start", { cell: dragReference(cell) });
   }
 
-  private _endDrag(cell: CellHandle) {
+  private _endDrag(cell: DragItem) {
     // Remove dragging class
     this.shadowRoot?.querySelector(".drag-body")?.classList.remove("dragging");
 
@@ -253,7 +267,7 @@ export class CFDragSource extends BaseElement {
     endDrag();
 
     // Emit drag end event
-    this.emit("cf-drag-end", { cell: cell.toSigilLink() });
+    this.emit("cf-drag-end", { cell: dragReference(cell) });
 
     this._preview = undefined;
   }

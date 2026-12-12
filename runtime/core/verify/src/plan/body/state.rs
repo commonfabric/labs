@@ -1,0 +1,721 @@
+//! Reference operations and their declared reads, writes, and effects.
+
+use super::*;
+
+impl InstructionCheck<'_, '_, '_> {
+    pub(super) fn state(&self, operation: &Operation) -> Check<u128> {
+        let s = self.schema();
+        let effects = &self.body.function.effects;
+        let origins = match operation {
+            Operation::RowGet { row, field } => {
+                let value = self.value(*row)?;
+                let row = self.row_type(value, false)?;
+                self.field_result(s.row_field(row, *field)?)?;
+                self.field_access(value, row, *field, false)?;
+                if matches!(s.ty(value.ty)?, TypeDef::Row { .. }) {
+                    value.provenance.origins
+                } else {
+                    UNBOUND
+                }
+            }
+            Operation::RowExists { row } => {
+                let value = self.value(*row)?;
+                let row = self.row_type(value, false)?;
+                if matches!(s.ty(value.ty)?, TypeDef::Reference { .. })
+                    && s.relations_for(row).is_empty()
+                {
+                    self.binding_read(value, row)?;
+                } else {
+                    self.read_row(row)?;
+                }
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            Operation::FieldGet { reference } | Operation::FieldSet { reference, .. } => {
+                let value = self.value(*reference)?;
+                let (row, field, writable) = match *s.reference(value.ty)? {
+                    RefKind::FieldRef { row_type, field } => (row_type, field, false),
+                    RefKind::Writable { row_type, field } => (row_type, field, true),
+                    _ => return Err(InvalidReferenceKind),
+                };
+                let ty = s.row_field(row, field)?;
+                if let Operation::FieldSet {
+                    value: assigned, ..
+                } = operation
+                {
+                    self.handler_only()?;
+                    require(writable, InvalidReferenceKind)?;
+                    self.field_value(*assigned, ty)?;
+                    self.exact_result(None)?;
+                    self.field_access(value, row, field, true)?;
+                    0
+                } else {
+                    self.field_result(ty)?;
+                    self.field_access(value, row, field, false)?;
+                    0
+                }
+            }
+            Operation::RowCreate {
+                relation, record, ..
+            } => {
+                self.handler_only()?;
+                let rel = s.relation(*relation)?;
+                require(
+                    matches!(rel.source, RelationSource::Stored),
+                    InvalidRelationShape,
+                )?;
+                self.typed(*record, rel.row_type)?;
+                self.result(&TypeDef::Reference {
+                    kind: RefKind::RowRef {
+                        row_type: rel.row_type,
+                    },
+                })?;
+                require(effects.creates.contains(relation), UndeclaredCreation)?;
+                LOCAL
+            }
+            Operation::RowSet { row, field, value } => {
+                self.handler_only()?;
+                let reference = self.value(*row)?;
+                let row = self.row_type(reference, true)?;
+                self.field_value(*value, s.row_field(row, *field)?)?;
+                self.exact_result(None)?;
+                self.field_access(reference, row, *field, true)?;
+                0
+            }
+            Operation::Embedding { sink, text } => {
+                require(
+                    !sink.is_empty() && sink != "numbers" && self.ty(*text)? == &TypeDef::String,
+                    OperandType,
+                )?;
+                let TypeDef::Record { fields } = self.outcome()? else {
+                    return Err(ResultType);
+                };
+                require(fields.len() == 3, ResultType)?;
+                for (index, ty) in [
+                    TypeDef::String,
+                    TypeDef::Bool,
+                    TypeDef::Vector {
+                        source: VectorSource::Embedding {
+                            sink: sink.clone(),
+                            repeatable: true,
+                        },
+                    },
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let field = fields.get(&(index as u32)).ok_or(ResultType)?;
+                    require(
+                        field.optional == (index != 1)
+                            && field.requires_integrity.is_none()
+                            && s.ty(field.ty)? == ty,
+                        ResultType,
+                    )?;
+                }
+                0
+            }
+            Operation::RowScan { relation } | Operation::RowResolve { relation, .. } => {
+                let rel = s.relation(*relation)?;
+                require(
+                    matches!(rel.source, RelationSource::Stored),
+                    InvalidRelationShape,
+                )?;
+                require(effects.reads.relations.contains(relation), UndeclaredRead)?;
+                let reference = TypeDef::Reference {
+                    kind: RefKind::RowRef {
+                        row_type: rel.row_type,
+                    },
+                };
+                if let Operation::RowResolve { row, .. } = operation {
+                    self.operand(*row, &reference)?;
+                    if let TypeDef::Optional { value } = self.outcome()? {
+                        require(s.ty(*value)? == &reference, ResultType)?;
+                    } else {
+                        self.result(&reference)?;
+                    }
+                    // A membership check establishes a local origin for an unbound
+                    // handle. Every input contract on the same value still applies.
+                    let sources = self.value(*row)?.provenance.origins;
+                    let mut resolved = sources & LOCAL;
+                    for parameter in origins(sources) {
+                        // Loop joins conservatively include unrelated reference kinds.
+                        if s.ty(parameter_type(
+                            &self.body.function.body.parameters,
+                            parameter,
+                        )?)? == &reference
+                        {
+                            resolved |= 1 << parameter.0;
+                        }
+                    }
+                    return Ok(if sources & UNBOUND != 0 || resolved == 0 {
+                        resolved | LOCAL
+                    } else {
+                        resolved
+                    });
+                } else {
+                    self.handler_only()?;
+                    require(
+                        matches!(self.outcome()?, TypeDef::Array { element } if s.ty(*element)? == &reference),
+                        ResultType,
+                    )?;
+                }
+                LOCAL
+            }
+            Operation::RowRemove { row } | Operation::RowMoveAfter { row, .. } => {
+                if let Operation::RowMoveAfter { previous, .. } = operation {
+                    let anchor = self.value(*previous)?;
+                    self.require_mutation_origin(anchor)?;
+                    self.typed(*row, anchor.ty)?;
+                }
+                self.handler_only()?;
+                let reference = self.value(*row)?;
+                let row = self.row_type(reference, true)?;
+                self.require_mutation_origin(reference)?;
+                self.exact_result(None)?;
+                let relations = s.relations_for(row);
+                require(
+                    !relations.is_empty()
+                        && relations.iter().all(|id| effects.removes.contains(id)),
+                    UndeclaredRemoval,
+                )?;
+                for &relation in relations {
+                    require(
+                        matches!(
+                            s.relation(relation)?.source,
+                            RelationSource::Stored | RelationSource::Occurrences { .. }
+                        ),
+                        InvalidRelationShape,
+                    )?;
+                }
+                0
+            }
+            Operation::Query {
+                query,
+                arguments,
+                cardinality,
+            } => {
+                self.run_query(*query, arguments, cardinality)?;
+                0
+            }
+            Operation::TextSearch { query, arguments }
+            | Operation::Nearest { query, arguments } => {
+                let def = s.query(*query)?;
+                require(
+                    def.nodes.iter().any(|node| {
+                        matches!(
+                            (operation, &node.operator),
+                            (Operation::TextSearch { .. }, Operator::TextSearch { .. })
+                                | (Operation::Nearest { .. }, Operator::Nearest { .. })
+                        )
+                    }),
+                    QueryOperatorType,
+                )?;
+                self.run_query(*query, arguments, &Cardinality::Many)?;
+                0
+            }
+            Operation::QueryRef {
+                reference,
+                arguments,
+                cardinality,
+            } => {
+                let value = self.value(*reference)?;
+                let RefKind::Query { signature } = s.reference(value.ty)? else {
+                    return Err(InvalidReferenceKind);
+                };
+                let (params, row) = s.signature(*signature)?;
+                self.arguments(arguments, params, FunctionSignature)?;
+                self.binding_read(value, row)?;
+                self.cardinality(row, cardinality)?;
+                0
+            }
+            Operation::OutputRead {
+                output,
+                cardinality,
+            } => {
+                let value = self.value(*output)?;
+                let RefKind::Output { row_type } = s.reference(value.ty)? else {
+                    return Err(InvalidReferenceKind);
+                };
+                self.binding_read(value, *row_type)?;
+                self.cardinality(*row_type, cardinality)?;
+                0
+            }
+            Operation::CollectionRead { collection }
+            | Operation::CollectionPointRead { collection, .. } => {
+                let value = self.value(*collection)?;
+                let row = self.collection(value)?;
+                self.binding_read(value, row)?;
+                if let Operation::CollectionPointRead { reference, .. } = operation {
+                    require(
+                        self.row_type(self.value(*reference)?, true)? == row,
+                        OperandType,
+                    )?;
+                    self.cardinality(row, &Cardinality::OptionalRow)?;
+                } else {
+                    self.cardinality(row, &Cardinality::Many)?;
+                }
+                0
+            }
+            Operation::CollectionAppend { collection, value }
+            | Operation::CollectionInsert {
+                collection, value, ..
+            } => {
+                self.handler_only()?;
+                let collection = self.value(*collection)?;
+                let row = self.mutable_collection(collection)?;
+                self.typed(*value, row)?;
+                require(
+                    self.collection_effect(row, |effects, id, _| effects.creates.contains(&id))?,
+                    UndeclaredCreation,
+                )?;
+                if let Operation::CollectionInsert { before, .. } = operation {
+                    self.occurrence(*before, row)?;
+                }
+                if self.result.is_some() {
+                    self.result(&TypeDef::Reference {
+                        kind: RefKind::RowRef { row_type: row },
+                    })?;
+                }
+                LOCAL
+            }
+            Operation::CollectionMove {
+                collection,
+                occurrence,
+                before,
+            } => {
+                self.handler_only()?;
+                let row = self.mutable_collection(self.value(*collection)?)?;
+                self.occurrence(*occurrence, row)?;
+                if let Some(before) = before {
+                    self.occurrence(*before, row)?;
+                }
+                require(
+                    self.collection_effect(row, |effects, relation, field| {
+                        effects.writes.contains(&FieldUse { relation, field })
+                    })?,
+                    UndeclaredWrite,
+                )?;
+                self.exact_result(None)?;
+                0
+            }
+            Operation::CollectionRemove {
+                collection,
+                occurrence,
+            } => {
+                self.handler_only()?;
+                let row = self.mutable_collection(self.value(*collection)?)?;
+                self.occurrence(*occurrence, row)?;
+                require(
+                    self.collection_effect(row, |effects, id, _| effects.removes.contains(&id))?,
+                    UndeclaredRemoval,
+                )?;
+                self.exact_result(None)?;
+                0
+            }
+            Operation::InstanceCreate { sub_plan, bindings }
+            | Operation::InstanceCreateRef {
+                sub_plan, bindings, ..
+            } => {
+                self.handler_only()?;
+                let sub = s.sub_plan(*sub_plan)?;
+                require(
+                    effects.creates_instances.contains(sub_plan),
+                    UndeclaredCreation,
+                )?;
+                match operation {
+                    Operation::InstanceCreateRef { reference, .. } => {
+                        let SubPlanTarget::Reference { interface } = sub.target else {
+                            return Err(InvalidReferenceKind);
+                        };
+                        self.operand(
+                            *reference,
+                            &TypeDef::Reference {
+                                kind: RefKind::PatternRef { interface },
+                            },
+                        )?;
+                        self.result(&TypeDef::Reference {
+                            kind: RefKind::Instance { interface },
+                        })?;
+                    }
+                    _ => {
+                        require(
+                            matches!(sub.target, SubPlanTarget::Plan { .. }),
+                            InvalidReferenceKind,
+                        )?;
+                        let TypeDef::Reference {
+                            kind: RefKind::Instance { interface },
+                        } = self.outcome()?
+                        else {
+                            return Err(ResultType);
+                        };
+                        s.instance_interface(&sub.target, *interface)?;
+                    }
+                }
+                self.instance_bindings(bindings, sub)?;
+                0
+            }
+            Operation::PatternRef { sub_plan } => {
+                let sub = s.sub_plan(*sub_plan)?;
+                require(
+                    matches!(sub.target, SubPlanTarget::Plan { .. }),
+                    InvalidReferenceOrigin,
+                )?;
+                let TypeDef::Reference {
+                    kind: RefKind::PatternRef { interface },
+                } = self.outcome()?
+                else {
+                    return Err(ResultType);
+                };
+                s.instance_interface(&sub.target, *interface)?;
+                0
+            }
+            Operation::PatternBind {
+                reference,
+                bindings,
+            } => {
+                let value = self.value(*reference)?;
+                let RefKind::PatternRef { interface } = s.reference(value.ty)? else {
+                    return Err(InvalidReferenceKind);
+                };
+                let contract = s.interface(*interface)?;
+                for (&id, &argument) in bindings {
+                    let field = contract
+                        .inputs
+                        .get(&ExportFieldId(id.0))
+                        .ok_or(UnknownInput(id))?;
+                    self.field_value(argument, &field.ty)?;
+                }
+                self.exact_result(Some(value.ty))?;
+                value.provenance.origins
+            }
+            Operation::LabelMeets { value, requirement } => {
+                self.value(*value)?;
+                s.policy(*requirement)?;
+                self.result(&TypeDef::Bool)?;
+                0
+            }
+            Operation::ContextNumber { value } => {
+                let value = self.value(*value)?;
+                require(
+                    matches!(s.ty(value.ty)?, TypeDef::Date | TypeDef::Time),
+                    OperandType,
+                )?;
+                self.result(&TypeDef::Number)?;
+                0
+            }
+            Operation::RequireIntegrity { value, meets } => {
+                let value = self.value(*value)?;
+                self.operand(*meets, &TypeDef::Bool)?;
+                self.exact_result(Some(value.ty))?;
+                value.provenance.origins
+            }
+            Operation::ReasonOf { input } => {
+                let ty = parameter_type(&self.body.function.body.parameters, *input)?;
+                require(
+                    matches!(s.ty(ty)?, TypeDef::Available { .. }),
+                    InvalidAvailability,
+                )?;
+                self.result(&TypeDef::UnavailableReason)?;
+                0
+            }
+            Operation::Send { handler, event } => {
+                self.handler_only()?;
+                self.typed(*event, s.handler(*handler)?.argument_row_type)?;
+                self.exact_result(None)?;
+                require(
+                    effects
+                        .sends
+                        .contains(&EventTarget::Handler { handler: *handler }),
+                    UndeclaredSend,
+                )?;
+                0
+            }
+            Operation::SendMember {
+                member,
+                interface,
+                verb,
+                event,
+            } => {
+                self.handler_only()?;
+                self.operand(
+                    *member,
+                    &TypeDef::Reference {
+                        kind: RefKind::Instance {
+                            interface: *interface,
+                        },
+                    },
+                )?;
+                self.typed(*event, s.verb(*interface, *verb)?.argument_row_type)?;
+                self.exact_result(None)?;
+                require(
+                    effects.sends.contains(&EventTarget::Member {
+                        interface: *interface,
+                        verb: *verb,
+                    }),
+                    UndeclaredSend,
+                )?;
+                0
+            }
+            Operation::SendVerb { reference, event } => {
+                self.handler_only()?;
+                let value = self.value(*reference)?;
+                let RefKind::Verb { signature } = s.reference(value.ty)? else {
+                    return Err(InvalidReferenceKind);
+                };
+                let (params, _) = s.signature(*signature)?;
+                self.arguments(&[*event], params, FunctionSignature)?;
+                self.exact_result(None)?;
+                require(
+                    value.provenance.origins != 0
+                        && value.provenance.origins & UNBOUND == 0
+                        && origins(value.provenance.origins).all(|parameter| {
+                            effects
+                                .sends
+                                .contains(&EventTarget::VerbParameter { parameter })
+                        }),
+                    UndeclaredSend,
+                )?;
+                0
+            }
+            Operation::Enqueue { effect, request } => {
+                self.handler_only()?;
+                self.typed(*request, s.pure(s.effect(*effect)?.request)?.1)?;
+                self.exact_result(None)?;
+                require(effects.effects.contains(effect), UndeclaredEffect)?;
+                0
+            }
+            Operation::Context { value } => {
+                self.handler_only()?;
+                require(effects.context.contains(value), UndeclaredContext)?;
+                match value {
+                    ContextValue::Principal => self.result(&TypeDef::Principal)?,
+                    ContextValue::Time => self.result(&TypeDef::Time)?,
+                    ContextValue::Random => self.result(&TypeDef::Number)?,
+                    ContextValue::Owner => require(
+                        matches!(
+                            self.outcome()?,
+                            TypeDef::Reference {
+                                kind: RefKind::RowRef { .. }
+                            }
+                        ),
+                        ResultType,
+                    )?,
+                }
+                0
+            }
+            // These instructions require access to the enclosing block.
+            Operation::LocalGet { .. }
+            | Operation::LocalSet { .. }
+            | Operation::Block { .. }
+            | Operation::If { .. }
+            | Operation::Switch { .. }
+            | Operation::Loop { .. }
+            | Operation::Call { .. } => return Err(InvalidExit),
+            _ => return Err(OperandType),
+        };
+        Ok(origins)
+    }
+
+    fn handler_only(&self) -> Check {
+        require(
+            self.body.function.kind == FunctionKind::Handler,
+            PureEffects,
+        )
+    }
+
+    fn row_type(&self, value: Value, reference_required: bool) -> Check<TypeId> {
+        match self.schema().ty(value.ty)? {
+            TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } => Ok(*row_type),
+            TypeDef::Row { .. } if !reference_required => Ok(value.ty),
+            _ => Err(InvalidReferenceKind),
+        }
+    }
+
+    fn collection(&self, value: Value) -> Check<TypeId> {
+        let RefKind::Collection { row_type } = self.schema().reference(value.ty)? else {
+            return Err(InvalidReferenceKind);
+        };
+        Ok(*row_type)
+    }
+
+    fn mutable_collection(&self, value: Value) -> Check<TypeId> {
+        let row = self.collection(value)?;
+        self.require_mutation_origin(value)?;
+        Ok(row)
+    }
+
+    fn collection_effect(
+        &self,
+        row: TypeId,
+        covers: fn(&EffectSummary, RelationId, FieldId) -> bool,
+    ) -> Check<bool> {
+        let s = self.schema();
+        let mut found = false;
+        for &id in s.relations_for(row) {
+            if let RelationSource::Occurrences { order, .. } = s.relation(id)?.source {
+                found = true;
+                if !covers(&self.body.function.effects, id, order) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn occurrence(&self, reference: ValueId, row: TypeId) -> Check {
+        let value = self.value(reference)?;
+        require(self.row_type(value, true)? == row, OperandType)?;
+        self.require_mutation_origin(value)
+    }
+
+    fn require_mutation_origin(&self, value: Value) -> Check {
+        let sources = value.provenance.origins;
+        require_reference_origin(sources)?;
+        self.body.mutation_origins.borrow_mut().required[self.body.id.0 as usize] |= sources;
+        Ok(())
+    }
+
+    fn read_row(&self, row: TypeId) -> Check {
+        let reads = &self.body.function.effects.reads;
+        require(
+            self.schema()
+                .relations_for(row)
+                .iter()
+                .all(|id| reads.relations.contains(id)),
+            UndeclaredRead,
+        )
+    }
+
+    fn field_access(&self, value: Value, row: TypeId, field: FieldId, write: bool) -> Check {
+        let effects = &self.body.function.effects;
+        let s = self.schema();
+        let reference = matches!(s.ty(value.ty)?, TypeDef::Reference { .. });
+        if reference {
+            require_reference_origin(value.provenance.origins)?;
+        }
+        let relations = if !reference || value.provenance.origins & LOCAL != 0 {
+            s.relations_for(row)
+        } else {
+            &[]
+        };
+        if write {
+            for parameter in origins(value.provenance.origins) {
+                covers_parameter(
+                    &effects.writes_through_parameters,
+                    parameter,
+                    field,
+                    UndeclaredReferenceWrite,
+                )?;
+            }
+            for &relation in relations {
+                require(
+                    effects.writes.contains(&FieldUse { relation, field }),
+                    UndeclaredWrite,
+                )?;
+                require(
+                    matches!(
+                        s.relation(relation)?.source,
+                        RelationSource::Stored | RelationSource::Occurrences { .. }
+                    ),
+                    InvalidRelationShape,
+                )?;
+            }
+        } else {
+            for &relation in relations {
+                require(
+                    effects.reads.relations.contains(&relation)
+                        && effects.reads.fields.contains(&FieldUse { relation, field }),
+                    UndeclaredRead,
+                )?;
+            }
+            if reference {
+                for parameter in origins(value.provenance.origins) {
+                    covers_parameter(
+                        &effects.reads.through_parameters,
+                        parameter,
+                        field,
+                        UndeclaredRead,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn binding_read(&self, value: Value, row: TypeId) -> Check {
+        let s = self.schema();
+        self.read_row(row)?;
+        require(
+            value.provenance.origins != 0 && value.provenance.origins & UNBOUND == 0,
+            UndeclaredRead,
+        )?;
+        for parameter in origins(value.provenance.origins) {
+            let states = s.states_for(self.body.id);
+            if states.is_empty() {
+                require(
+                    s.parameter_binding(self.body.id, parameter, value.ty)?
+                        .is_some(),
+                    UndeclaredRead,
+                )?;
+            } else {
+                s.charge(states.len())?;
+                for state in states {
+                    let input = state.get(&parameter).ok_or(UnknownParameter(parameter))?;
+                    require(
+                        self.body.function.effects.reads.inputs.contains(input),
+                        UndeclaredRead,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_query(&self, query: QueryId, arguments: &[ValueId], cardinality: &Cardinality) -> Check {
+        let def = self.schema().query(query)?;
+        let params: Vec<_> = def
+            .parameters
+            .iter()
+            .filter(|p| p.source == ParameterSource::Caller)
+            .map(|p| p.ty)
+            .collect();
+        self.arguments(arguments, &params, FunctionSignature)?;
+        require(
+            self.body.function.effects.reads.queries.contains(&query),
+            UndeclaredRead,
+        )?;
+        self.cardinality(def.output.row_type, cardinality)
+    }
+
+    fn cardinality(&self, row: TypeId, cardinality: &Cardinality) -> Check {
+        match cardinality {
+            Cardinality::Many => self.result(&TypeDef::Array { element: row }),
+            Cardinality::OptionalRow => self.optional_result(row),
+        }
+    }
+
+    fn instance_bindings(&self, bindings: &PlanTable<InputId, ValueId>, sub: &SubPlanUse) -> Check {
+        for (&input, &value) in bindings {
+            match sub.target {
+                SubPlanTarget::Reference { interface } => {
+                    let field = self
+                        .schema()
+                        .interface(interface)?
+                        .inputs
+                        .get(&ExportFieldId(input.0))
+                        .ok_or(UnknownInput(input))?;
+                    self.field_value(value, &field.ty)?;
+                }
+                SubPlanTarget::Plan { hash } => {
+                    let remote = self.schema().imported(hash)?;
+                    let expected = remote.inputs.get(&input).ok_or(UnknownInput(input))?;
+                    self.schema()
+                        .import_type(self.value(value)?.ty, remote, expected.ty)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

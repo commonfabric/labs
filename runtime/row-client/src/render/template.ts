@@ -1,0 +1,240 @@
+import type { DomElement, DomHost, DomNode } from "./dom.ts";
+import type {
+  EventBinding,
+  HoleId,
+  SinkClass,
+  TemplateDef,
+  TemplateNode,
+} from "./ir.ts";
+import { isFormDestination, writeAttribute } from "./sinks.ts";
+
+type Path = readonly number[];
+
+interface Target {
+  readonly path: Path;
+  readonly name?: string;
+  readonly sink: SinkClass;
+  readonly component: boolean;
+}
+
+interface ConstantTarget extends Target {
+  readonly value: unknown;
+}
+
+interface EventTarget {
+  readonly path: Path;
+  readonly eventType: string;
+  readonly handles: readonly string[];
+  readonly payload: readonly string[];
+}
+
+interface RegionTarget {
+  readonly path: Path;
+  readonly arms: ReadonlyMap<number, number>;
+  readonly fallback?: number;
+}
+
+interface Blueprint {
+  readonly tree: DomNode;
+  readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
+  readonly constants: readonly ConstantTarget[];
+  readonly rejectedConstants: boolean;
+  readonly regions: readonly RegionTarget[];
+  readonly lists: readonly Path[];
+  readonly slots: readonly Path[];
+  readonly events: readonly EventTarget[];
+  readonly forms: readonly Path[];
+}
+
+const BLOCKED_TAGS = new Set([
+  "applet",
+  "base",
+  "embed",
+  "fencedframe",
+  "frame",
+  "frameset",
+  "iframe",
+  "link",
+  "meta",
+  "object",
+  "portal",
+  "script",
+  "style",
+]);
+
+/** A compilation failure whose message identifies a rejected destination. */
+export class TemplateCompileError extends Error {}
+
+/** Builds a reusable DOM blueprint and records the structural paths it owns. */
+export function compileTemplate(
+  document: DomHost,
+  definition: TemplateDef,
+  constants: ReadonlyMap<number, unknown>,
+): Blueprint {
+  const template = document.createElement("template");
+  const container = childContainer(template);
+  const tree = container === template
+    ? document.createDocumentFragment()
+    : container;
+  const dom = tree.ownerDocument ?? document;
+  const holes = new Map<HoleId, Target[]>();
+  const properties: ConstantTarget[] = [];
+  const regions: RegionTarget[] = [];
+  const lists: Path[] = [];
+  const slots: Path[] = [];
+  const events: EventTarget[] = [];
+  const forms: Path[] = [];
+  let rejectedConstants = false;
+
+  function addHole(hole: HoleId, path: Path, name?: string, component = false) {
+    const declaration = definition.holes.get(hole);
+    if (!declaration) {
+      throw new TemplateCompileError("Template references an undeclared hole");
+    }
+    const targets = holes.get(hole) ?? [];
+    targets.push({ path, name, component, sink: declaration.sink });
+    holes.set(hole, targets);
+  }
+
+  function visit(node: TemplateNode, parent: DomNode, prefix: Path) {
+    const path = [...prefix, parent.childNodes.length];
+    switch (node.kind) {
+      case "Fragment":
+        for (const child of node.children) visit(child, parent, prefix);
+        break;
+      case "Text":
+        parent.insertBefore(dom.createTextNode(node.value), null);
+        break;
+      case "Hole":
+        addHole(node.hole, path);
+        parent.insertBefore(dom.createTextNode(""), null);
+        break;
+      case "Region":
+        regions.push({
+          path,
+          arms: new Map(node.arms),
+          fallback: node.default,
+        });
+        parent.insertBefore(dom.createComment("region"), null);
+        break;
+      case "List":
+        lists.push(path);
+        parent.insertBefore(dom.createComment("list"), null);
+        break;
+      case "Application":
+      case "MemberView":
+        slots.push(path);
+        parent.insertBefore(dom.createComment("slot"), null);
+        break;
+      case "Element":
+      case "Component": {
+        const component = node.kind === "Component";
+        const tag = component ? node.component : node.tag;
+        const lowerTag = tag.toLowerCase();
+        if (BLOCKED_TAGS.has(lowerTag)) {
+          throw new TemplateCompileError(
+            `Template tag <${lowerTag}> is outside the HTML render surface`,
+          );
+        }
+        if (lowerTag === "cf-iframe" && !component) {
+          throw new TemplateCompileError(
+            "Template guest frames require a Component",
+          );
+        }
+        const element = dom.createElement(tag);
+        if (lowerTag === "form") forms.push(path);
+        for (
+          const [name, attribute] of component
+            ? node.properties
+            : node.attributes
+        ) {
+          if (isFormDestination(lowerTag, name.toLowerCase())) {
+            throw new TemplateCompileError(
+              "Template cannot set a native form submission destination",
+            );
+          }
+          if (attribute.kind === "Hole") {
+            addHole(attribute.hole, path, name, component);
+          } else {
+            if (!constants.has(attribute.value)) {
+              throw new TemplateCompileError("Missing template constant");
+            }
+            const value = constants.get(attribute.value);
+            if (component) {
+              properties.push({
+                path,
+                name,
+                component,
+                sink: { kind: "ComponentProperty", property: name },
+                value,
+              });
+            } else if (!writeAttribute(element, name, value)) {
+              rejectedConstants = true;
+            }
+          }
+        }
+        for (const [eventType, binding] of node.events) {
+          events.push({ path, eventType, ...eventInputs(binding) });
+        }
+        parent.insertBefore(element, null);
+        for (const child of node.children) {
+          visit(child, childContainer(element), path);
+        }
+        break;
+      }
+    }
+  }
+
+  visit(definition.root, tree, []);
+  return {
+    tree,
+    holes,
+    constants: properties,
+    rejectedConstants,
+    regions,
+    lists,
+    slots,
+    events,
+    forms,
+  };
+}
+
+/** Resolves a structural target on a fresh clone. */
+export function atPath(root: DomNode, path: Path): DomNode {
+  let node = root;
+  for (const index of path) node = childContainer(node).childNodes[index];
+  return node;
+}
+
+/** Resolves inert children only for an HTML template with a fragment. */
+function childContainer(node: DomNode): DomNode {
+  if (
+    node.nodeType === 1 && "localName" in node && node.localName === "template"
+  ) {
+    const content = (node as DomElement).content;
+    if (
+      typeof content === "object" && content !== null &&
+      "nodeType" in content && content.nodeType === 11 &&
+      "childNodes" in content && content.childNodes != null
+    ) return content as DomNode;
+  }
+  return node;
+}
+
+/** Collects host-supplied arguments for the gesture and its lookups. */
+function eventInputs(binding: EventBinding) {
+  const handles = new Set<string>();
+  const payload = new Set<string>();
+  for (
+    const args of [
+      binding.arguments,
+      ...binding.lookups.map((lookup) => lookup.parameters),
+    ]
+  ) {
+    for (const argument of args.values()) {
+      if (argument.kind === "Handle") handles.add(argument.name);
+      if (argument.kind === "Payload") payload.add(argument.name);
+    }
+  }
+  return { handles: [...handles], payload: [...payload] };
+}

@@ -1,0 +1,519 @@
+//! Accounts image allocations and provides copy-on-write maps and directories.
+
+use std::{
+    alloc::Layout,
+    borrow::Borrow,
+    cmp::Ordering,
+    ops::{Deref, DerefMut},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
+    },
+};
+
+/// Counts the owned allocations of one space's loaded images, including
+/// historical versions. Sizes include buffer capacities and allocation
+/// layouts, excluding allocator bookkeeping and temporary work buffers.
+#[derive(Clone, Default)]
+pub struct MemoryAccounting(Arc<Arena>);
+
+#[derive(Default)]
+struct Arena {
+    bytes: AtomicUsize,
+    tick: AtomicU64,
+}
+
+impl MemoryAccounting {
+    /// Bytes still owned by any image in this space.
+    pub fn total_bytes(&self) -> usize {
+        self.0.bytes.load(Relaxed)
+    }
+
+    pub(super) fn tick(&self) -> u64 {
+        self.0.tick.load(Relaxed)
+    }
+
+    pub(super) fn advance_tick(&self, tick: u64) {
+        self.0.tick.fetch_max(tick, Relaxed);
+    }
+
+    pub(super) fn same_space(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn allocate<T>(&self, value: T, buffers: usize) -> Arc<Allocation<T>> {
+        Arc::new(Allocation::new(self.clone(), value, buffers))
+    }
+}
+
+/// Ties each allocation and its owned buffers to the lifetime of its data.
+pub struct Allocation<T> {
+    data: T,
+    accounting: MemoryAccounting,
+    buffers: usize,
+}
+
+impl<T> Allocation<T> {
+    fn new(accounting: MemoryAccounting, value: T, buffers: usize) -> Self {
+        accounting
+            .0
+            .bytes
+            .fetch_add(Self::arc_bytes() + buffers, Relaxed);
+        Self {
+            data: value,
+            accounting,
+            buffers,
+        }
+    }
+
+    fn arc_bytes() -> usize {
+        arc_bytes::<Self>()
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        Self::arc_bytes() + self.buffers
+    }
+
+    pub(super) fn resize(&mut self, buffers: usize) {
+        if buffers >= self.buffers {
+            self.accounting
+                .0
+                .bytes
+                .fetch_add(buffers - self.buffers, Relaxed);
+        } else {
+            self.accounting
+                .0
+                .bytes
+                .fetch_sub(self.buffers - buffers, Relaxed);
+        }
+        self.buffers = buffers;
+    }
+}
+
+impl<T: Clone> Clone for Allocation<T> {
+    fn clone(&self) -> Self {
+        Self::new(self.accounting.clone(), self.data.clone(), self.buffers)
+    }
+}
+
+impl<T> Drop for Allocation<T> {
+    fn drop(&mut self) {
+        self.accounting.0.bytes.fetch_sub(self.bytes(), Relaxed);
+    }
+}
+
+impl<T> Deref for Allocation<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.data
+    }
+}
+
+impl<T> DerefMut for Allocation<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.data
+    }
+}
+
+const FANOUT: usize = 16;
+
+enum DirectoryNode<T> {
+    Branch(Arc<Allocation<[Option<Self>; FANOUT]>>),
+    Leaf(Arc<Allocation<T>>),
+}
+
+impl<T> Clone for DirectoryNode<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Branch(branch) => Self::Branch(branch.clone()),
+            Self::Leaf(leaf) => Self::Leaf(leaf.clone()),
+        }
+    }
+}
+
+/// Sparse direct indexing with a bounded number of array reads and path copies.
+pub(super) struct Directory<T, const LEVELS: usize>(Option<DirectoryNode<T>>);
+
+impl<T, const LEVELS: usize> Default for Directory<T, LEVELS> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T, const LEVELS: usize> Clone for Directory<T, LEVELS> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T, const LEVELS: usize> Directory<T, LEVELS> {
+    pub(super) fn get(&self, index: u32) -> Option<&Arc<Allocation<T>>> {
+        let mut node = self.0.as_ref()?;
+        for level in (0..LEVELS).rev() {
+            let DirectoryNode::Branch(branch) = node else {
+                unreachable!("Directory depth is fixed")
+            };
+            node = branch[digit(index, level)].as_ref()?;
+        }
+        let DirectoryNode::Leaf(leaf) = node else {
+            unreachable!("Directory depth is fixed")
+        };
+        Some(leaf)
+    }
+
+    pub(super) fn edit(
+        &mut self,
+        index: u32,
+        accounting: &MemoryAccounting,
+        create: impl FnOnce() -> (T, usize),
+    ) -> &mut Allocation<T>
+    where
+        T: Clone,
+    {
+        let mut node = &mut self.0;
+        for level in (0..LEVELS).rev() {
+            let branch = node.get_or_insert_with(|| {
+                DirectoryNode::Branch(accounting.allocate(std::array::from_fn(|_| None), 0))
+            });
+            let DirectoryNode::Branch(branch) = branch else {
+                unreachable!("Directory depth is fixed")
+            };
+            node = &mut Arc::make_mut(branch)[digit(index, level)];
+        }
+        let DirectoryNode::Leaf(leaf) = node.get_or_insert_with(|| {
+            let (value, buffers) = create();
+            DirectoryNode::Leaf(accounting.allocate(value, buffers))
+        }) else {
+            unreachable!("Directory depth is fixed")
+        };
+        Arc::make_mut(leaf)
+    }
+
+    pub(super) fn bytes(&self, children: impl Fn(&T) -> usize) -> usize {
+        fn walk<T>(node: &DirectoryNode<T>, children: &impl Fn(&T) -> usize) -> usize {
+            match node {
+                DirectoryNode::Leaf(leaf) => leaf.bytes() + children(leaf),
+                DirectoryNode::Branch(branch) => {
+                    branch.bytes()
+                        + branch
+                            .iter()
+                            .flatten()
+                            .map(|child| walk(child, children))
+                            .sum::<usize>()
+                }
+            }
+        }
+
+        self.0.as_ref().map_or(0, |node| walk(node, &children))
+    }
+}
+
+fn digit(index: u32, level: usize) -> usize {
+    ((index >> (level * 4)) & 15) as usize
+}
+
+type Link<K, V> = Option<Arc<Allocation<Node<K, V>>>>;
+
+#[derive(Clone)]
+struct Node<K, V> {
+    key: K,
+    value: V,
+    left: Link<K, V>,
+    right: Link<K, V>,
+    height: u8,
+}
+
+/// An AVL tree. Each edit copies only the search path and any rotation nodes.
+pub(super) struct Map<K, V>(Link<K, V>);
+
+impl<K, V> Default for Map<K, V> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<K, V> Clone for Map<K, V> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K, V> Map<K, V> {
+    pub(super) fn shares_root(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn first(&self) -> Option<(&K, &V)> {
+        let mut node = self.0.as_deref()?;
+        while let Some(left) = node.left.as_deref() {
+            node = left;
+        }
+        Some((&node.key, &node.value))
+    }
+
+    pub(super) fn node_bytes() -> usize {
+        Allocation::<Node<K, V>>::arc_bytes()
+    }
+
+    pub(super) fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let mut link = &self.0;
+        while let Some(node) = link {
+            match key.cmp(node.key.borrow()) {
+                Ordering::Less => link = &node.left,
+                Ordering::Greater => link = &node.right,
+                Ordering::Equal => return Some(&node.value),
+            }
+        }
+        None
+    }
+
+    pub(super) fn iter(&self) -> Entries<'_, K, V>
+    where
+        K: Ord,
+    {
+        self.entries::<K>(None)
+    }
+
+    pub(super) fn range_from<Q: Ord + ?Sized>(&self, low: &Q) -> Entries<'_, K, V>
+    where
+        K: Borrow<Q> + Ord,
+    {
+        self.entries(Some(low))
+    }
+
+    fn entries<Q>(&self, low: Option<&Q>) -> Entries<'_, K, V>
+    where
+        K: Borrow<Q>,
+        Q: Ord + ?Sized,
+    {
+        let mut stack = Vec::new();
+        let mut link = &self.0;
+        while let Some(node) = link {
+            if low.is_some_and(|low| node.key.borrow() < low) {
+                link = &node.right;
+            } else {
+                stack.push(&***node);
+                link = &node.left;
+            }
+        }
+        Entries(stack)
+    }
+}
+
+pub(super) struct Entries<'a, K, V>(Vec<&'a Node<K, V>>);
+
+impl<'a, K, V> Iterator for Entries<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let node = self.0.pop()?;
+        let mut link = &node.right;
+        while let Some(node) = link {
+            self.0.push(&***node);
+            link = &node.left;
+        }
+        Some((&node.key, &node.value))
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> Map<K, V> {
+    pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let mut link = &mut self.0;
+        while let Some(node) = link {
+            let node = Arc::make_mut(node);
+            match key.cmp(&node.key) {
+                Ordering::Less => link = &mut node.left,
+                Ordering::Greater => link = &mut node.right,
+                Ordering::Equal => return Some(&mut node.value),
+            }
+        }
+        None
+    }
+
+    pub(super) fn insert(&mut self, accounting: &MemoryAccounting, key: K, value: V) {
+        insert(&mut self.0, accounting, key, value);
+    }
+
+    #[cfg(feature = "server")]
+    pub(super) fn pop_first(&mut self) -> Option<(K, V)> {
+        self.0.as_ref()?;
+        Some(remove_first(&mut self.0))
+    }
+
+    pub(super) fn remove<Q: Ord + ?Sized>(&mut self, key: &Q)
+    where
+        K: Borrow<Q>,
+    {
+        remove(&mut self.0, key);
+    }
+}
+
+fn insert<K: Ord + Clone, V: Clone>(
+    link: &mut Link<K, V>,
+    accounting: &MemoryAccounting,
+    key: K,
+    value: V,
+) {
+    let Some(node) = link else {
+        *link = Some(accounting.allocate(
+            Node {
+                key,
+                value,
+                left: None,
+                right: None,
+                height: 1,
+            },
+            0,
+        ));
+        return;
+    };
+    let node = Arc::make_mut(node);
+    match key.cmp(&node.key) {
+        Ordering::Less => insert(&mut node.left, accounting, key, value),
+        Ordering::Greater => insert(&mut node.right, accounting, key, value),
+        Ordering::Equal => {
+            node.value = value;
+            return;
+        }
+    }
+    balance(link);
+}
+
+fn remove<K, V, Q>(link: &mut Link<K, V>, key: &Q)
+where
+    K: Ord + Clone + Borrow<Q>,
+    V: Clone,
+    Q: Ord + ?Sized,
+{
+    let Some(node) = link else {
+        return;
+    };
+    let node = Arc::make_mut(node);
+    match key.cmp(node.key.borrow()) {
+        Ordering::Less => remove(&mut node.left, key),
+        Ordering::Greater => remove(&mut node.right, key),
+        Ordering::Equal => {
+            if node.left.is_none() {
+                *link = node.right.take();
+                return;
+            }
+            if node.right.is_none() {
+                *link = node.left.take();
+                return;
+            }
+            let (key, value) = remove_first(&mut node.right);
+            node.key = key;
+            node.value = value;
+        }
+    }
+    balance(link);
+}
+
+fn remove_first<K: Clone, V: Clone>(link: &mut Link<K, V>) -> (K, V) {
+    let node = Arc::make_mut(link.as_mut().expect("Subtree is nonempty"));
+    if node.left.is_none() {
+        let result = (node.key.clone(), node.value.clone());
+        *link = node.right.take();
+        return result;
+    }
+    let result = remove_first(&mut node.left);
+    balance(link);
+    result
+}
+
+fn height<K, V>(link: &Link<K, V>) -> u8 {
+    link.as_ref().map_or(0, |node| node.height)
+}
+
+fn balance<K: Clone, V: Clone>(link: &mut Link<K, V>) {
+    let node = Arc::make_mut(link.as_mut().expect("Subtree is nonempty"));
+    let left = height(&node.left);
+    let right = height(&node.right);
+    node.height = 1 + left.max(right);
+    if left > right + 1 {
+        let child = node.left.as_ref().expect("Left subtree is heavier");
+        if height(&child.right) > height(&child.left) {
+            rotate(&mut node.left, false);
+        }
+        rotate(link, true);
+    } else if right > left + 1 {
+        let child = node.right.as_ref().expect("Right subtree is heavier");
+        if height(&child.left) > height(&child.right) {
+            rotate(&mut node.right, true);
+        }
+        rotate(link, false);
+    }
+}
+
+fn rotate<K: Clone, V: Clone>(link: &mut Link<K, V>, right: bool) {
+    let mut lower = link.take().expect("Subtree is nonempty");
+    let node = Arc::make_mut(&mut lower);
+    let mut upper = if right {
+        &mut node.left
+    } else {
+        &mut node.right
+    }
+    .take()
+    .expect("Rotation has a pivot");
+    let pivot = Arc::make_mut(&mut upper);
+    if right {
+        node.left = pivot.right.take();
+    } else {
+        node.right = pivot.left.take();
+    }
+    node.height = 1 + height(&node.left).max(height(&node.right));
+    if right {
+        pivot.right = Some(lower);
+    } else {
+        pivot.left = Some(lower);
+    }
+    pivot.height = 1 + height(&pivot.left).max(height(&pivot.right));
+    *link = Some(upper);
+}
+
+/// Sizes the Arc header and payload together, including their alignment.
+pub(super) fn arc_bytes<T>() -> usize {
+    Layout::new::<[usize; 2]>()
+        .extend(Layout::new::<T>())
+        .expect("Arc layout fits in memory")
+        .0
+        .pad_to_align()
+        .size()
+}
+
+/// An arena charge for a public Arc payload with a fixed allocation layout.
+pub(super) struct Charge {
+    arena: MemoryAccounting,
+    bytes: usize,
+}
+
+impl Charge {
+    pub(super) fn new(accounting: &MemoryAccounting, bytes: usize) -> Self {
+        accounting.0.bytes.fetch_add(bytes, Relaxed);
+        Self {
+            arena: accounting.clone(),
+            bytes,
+        }
+    }
+}
+
+impl Clone for Charge {
+    fn clone(&self) -> Self {
+        Self::new(&self.arena, self.bytes)
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.arena.0.bytes.fetch_sub(self.bytes, Relaxed);
+    }
+}

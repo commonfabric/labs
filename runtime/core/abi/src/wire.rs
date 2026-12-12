@@ -1,0 +1,324 @@
+//! Bounded primitives for the canonical ABI frame.
+
+#[cfg(feature = "tooling")]
+use commonfabric_core_ir::function::Value;
+#[cfg(feature = "tooling")]
+use commonfabric_core_oplib::collections::{Data, MAX_DEPTH, MAX_ELEMENTS};
+#[cfg(feature = "tooling")]
+use commonfabric_core_verify::verify_value;
+#[cfg(feature = "tooling")]
+use serde::{Serialize, de::DeserializeOwned};
+
+use super::{Error, MAX_FRAME_BYTES, Result};
+
+pub(super) const HEADER: &[u8] = b"CRAB\x01";
+pub(super) const MAX_POLICY_BYTES: usize = 4_096;
+const MAX_TEXT_UNITS: usize = 32_768;
+#[cfg(feature = "tooling")]
+const DATA_SLOT_BYTES: usize = 64;
+#[cfg(feature = "tooling")]
+const RECORD_KEY_BYTES: usize = 64;
+
+/// Platform-independent allocation budget for one decoded operation payload.
+#[cfg(feature = "tooling")]
+pub(super) struct DataBudget(usize);
+
+#[cfg(feature = "tooling")]
+impl DataBudget {
+    pub fn with_arguments(count: usize) -> Self {
+        Self(8 * 1024 * 1024 - count * DATA_SLOT_BYTES)
+    }
+
+    fn spend(&mut self, bytes: usize) -> Result<()> {
+        self.0 = self.0.checked_sub(bytes).ok_or(Error::Limit)?;
+        Ok(())
+    }
+}
+
+pub(super) struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<Self> {
+        if bytes.len() > MAX_FRAME_BYTES {
+            return Err(Error::Limit);
+        }
+        Ok(Self(bytes.strip_prefix(HEADER).ok_or(Error::Version)?))
+    }
+
+    pub fn payload(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+        let (bytes, rest) = self.0.split_at_checked(len).ok_or(Error::Encoding)?;
+        self.0 = rest;
+        Ok(bytes)
+    }
+
+    pub fn rest(self) -> &'a [u8] {
+        self.0
+    }
+
+    pub fn finish(self) -> Result<()> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Encoding)
+        }
+    }
+
+    pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+        self.take(N)?.try_into().map_err(|_| Error::Encoding)
+    }
+
+    pub fn byte(&mut self) -> Result<u8> {
+        Ok(self.fixed::<1>()?[0])
+    }
+
+    pub fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.fixed()?))
+    }
+
+    pub fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.fixed()?))
+    }
+
+    pub fn count(&mut self, max: usize, min_item_bytes: usize) -> Result<usize> {
+        let count = self.u32()? as usize;
+        if count > max {
+            return Err(Error::Limit);
+        }
+        if count.saturating_mul(min_item_bytes) > self.0.len() {
+            return Err(Error::Encoding);
+        }
+        Ok(count)
+    }
+
+    pub fn text_bytes(&mut self) -> Result<&'a [u8]> {
+        let count = self.count(MAX_TEXT_UNITS, 2)?;
+        self.take(count * 2)
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn name(&mut self) -> Result<&'a str> {
+        let len = self.count(64, 1)?;
+        std::str::from_utf8(self.take(len)?).map_err(|_| Error::Encoding)
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn policy<T: DeserializeOwned + Serialize>(&mut self) -> Result<(T, usize)> {
+        let len = self.count(MAX_POLICY_BYTES, 1)?;
+        let bytes = self.take(len)?;
+        let value = serde_json::from_slice(bytes).map_err(|_| Error::Encoding)?;
+        if serde_json::to_vec(&value).map_err(|_| Error::Encoding)? != bytes {
+            return Err(Error::Encoding);
+        }
+        Ok((value, len))
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn scalar(&mut self) -> Result<Value> {
+        let tag = self.byte()?;
+        self.scalar_with_tag(tag)
+    }
+
+    #[cfg(feature = "tooling")]
+    fn scalar_with_tag(&mut self, tag: u8) -> Result<Value> {
+        let value = match tag {
+            0 => Value::Unit,
+            1 => match self.byte()? {
+                0 => Value::Bool(false),
+                1 => Value::Bool(true),
+                _ => return Err(Error::Encoding),
+            },
+            2 => Value::Int(i64::from_le_bytes(self.fixed()?)),
+            3 => Value::Number(self.u64()?),
+            4 => Value::String(text(self.text_bytes()?)),
+            _ => return Err(Error::Encoding),
+        };
+        verify_value(&value).map_err(|_| Error::Encoding)?;
+        Ok(value)
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn data(&mut self, depth: usize, budget: &mut DataBudget) -> Result<Data> {
+        if depth > MAX_DEPTH {
+            return Err(Error::Limit);
+        }
+        Ok(match self.byte()? {
+            4 => {
+                let bytes = self.text_bytes()?;
+                budget.spend(bytes.len())?;
+                Data::Scalar(Value::String(text(bytes)))
+            }
+            5 => Data::Null,
+            6 => {
+                let count = self.count(MAX_ELEMENTS, 1)?;
+                budget.spend(count * DATA_SLOT_BYTES)?;
+                Data::Array(
+                    (0..count)
+                        .map(|_| self.data(depth + 1, budget))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            7 => {
+                let count = self.count(MAX_ELEMENTS, 5)?;
+                budget.spend(count * (DATA_SLOT_BYTES + RECORD_KEY_BYTES))?;
+                let mut seen = commonfabric_core_ir::plan::PlanSet::new();
+                let mut fields = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let bytes = self.text_bytes()?;
+                    budget.spend(bytes.len() * 2)?;
+                    let key = text(bytes);
+                    if !seen.insert(key.clone()) {
+                        return Err(Error::Encoding);
+                    }
+                    fields.push((key, self.data(depth + 1, budget)?));
+                }
+                Data::Record(fields)
+            }
+            tag => Data::Scalar(self.scalar_with_tag(tag)?),
+        })
+    }
+}
+
+pub(super) fn text(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect()
+}
+
+pub(super) struct Writer(Vec<u8>);
+
+impl Writer {
+    pub fn payload() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn frame() -> Self {
+        Self(HEADER.to_vec())
+    }
+
+    pub fn success() -> Self {
+        let mut bytes = HEADER.to_vec();
+        bytes.push(0);
+        Self(bytes)
+    }
+
+    pub fn installed(handle: u32, digest: [u8; 32]) -> Self {
+        let mut output = Self::success();
+        output.0.extend_from_slice(&handle.to_le_bytes());
+        output.0.extend_from_slice(&digest);
+        output
+    }
+
+    pub fn error(code: &str, detail: &str) -> Vec<u8> {
+        let mut bytes = HEADER.to_vec();
+        bytes.push(1);
+        for text in [code, detail] {
+            bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        }
+        bytes
+    }
+
+    pub fn finish(self) -> Vec<u8> {
+        self.0
+    }
+
+    pub fn bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_FRAME_BYTES - self.0.len() {
+            return Err(Error::Limit);
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn byte(&mut self, byte: u8) -> Result<()> {
+        self.bytes(&[byte])
+    }
+
+    pub fn u32(&mut self, value: u32) -> Result<()> {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    pub fn u64(&mut self, value: u64) -> Result<()> {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    pub fn len(&mut self, len: usize) -> Result<()> {
+        self.u32(len.try_into().map_err(|_| Error::Limit)?)
+    }
+
+    pub fn text(&mut self, units: &[u16]) -> Result<()> {
+        if units.len() > MAX_TEXT_UNITS {
+            return Err(Error::Limit);
+        }
+        self.len(units.len())?;
+        for unit in units {
+            self.bytes(&unit.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn policy<T: Serialize>(&mut self, value: &T) -> Result<()> {
+        let bytes = serde_json::to_vec(value).map_err(|_| Error::Encoding)?;
+        if bytes.len() > MAX_POLICY_BYTES {
+            return Err(Error::Limit);
+        }
+        self.len(bytes.len())?;
+        self.bytes(&bytes)
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn scalar(&mut self, value: &Value) -> Result<()> {
+        match value {
+            Value::Unit => self.byte(0),
+            Value::Bool(value) => self.bytes(&[1, u8::from(*value)]),
+            Value::Int(value) => {
+                self.byte(2)?;
+                self.bytes(&value.to_le_bytes())
+            }
+            Value::Number(bits) => {
+                self.byte(3)?;
+                let bits = if f64::from_bits(*bits).is_nan() {
+                    0x7ff8_0000_0000_0000
+                } else {
+                    *bits
+                };
+                self.u64(bits)
+            }
+            Value::String(units) => {
+                self.byte(4)?;
+                self.text(units)
+            }
+        }
+    }
+
+    #[cfg(feature = "tooling")]
+    pub fn data(&mut self, value: &Data) -> Result<()> {
+        match value {
+            Data::Scalar(value) => self.scalar(value),
+            Data::Null => self.byte(5),
+            Data::Array(values) => {
+                self.byte(6)?;
+                self.len(values.len())?;
+                for value in values {
+                    self.data(value)?;
+                }
+                Ok(())
+            }
+            Data::Record(fields) => {
+                self.byte(7)?;
+                self.len(fields.len())?;
+                for (key, value) in fields {
+                    self.text(key)?;
+                    self.data(value)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}

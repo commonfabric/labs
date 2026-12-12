@@ -1,0 +1,284 @@
+{
+  "outside_language": [
+    [
+      "Unresolved type",
+      "function f(x:number):number; function f(x:number){return x}"
+    ],
+    [
+      "Unresolved type",
+      "type T={x:string}&{y:number}"
+    ],
+    [
+      "Unresolved type",
+      "type T<X>=X extends number?string:boolean"
+    ],
+    [
+      "Unresolved type",
+      "type T=Record<'k',number>"
+    ],
+    [
+      "Unresolved type",
+      "function f(n:number){return n?f(n-1):0}"
+    ],
+    [
+      "Unresolved type",
+      "function f(x){return x}"
+    ],
+    [
+      "Unresolved type",
+      "const a=[]"
+    ],
+    [
+      "Unresolved type",
+      "enum A { B }"
+    ],
+    [
+      "Unresolved type",
+      "type A=any"
+    ],
+    [
+      "Unresolved type",
+      "type B=keyof { x:number }"
+    ],
+    [
+      "Unresolved type",
+      "type A={ [name:string]:number }"
+    ],
+    [
+      "Unresolved type",
+      "type A=string|number"
+    ],
+    [
+      "Unresolved type",
+      "type A=object"
+    ],
+    [
+      "Unresolved type",
+      "type A=symbol"
+    ],
+    [
+      "Unresolved type",
+      "class A {}"
+    ],
+    [
+      "Unresolved type",
+      "const x=1 as string"
+    ]
+  ],
+  "assignments": [
+    [
+      "Type error",
+      "const a:('a'|'b')[]=['a']; const b:string[]=a"
+    ],
+    [
+      "Type error",
+      "const a:{x:number}={x:1,y:2}"
+    ],
+    [
+      "Type error",
+      "const b:boolean=undefined"
+    ],
+    [
+      "Type error",
+      "const x=1+2n"
+    ],
+    [
+      "Type error",
+      "const b:string=3"
+    ],
+    [
+      "Type error",
+      "const b:Readonly<{n:number}>={n:1}; b.n=2;"
+    ],
+    [
+      "ok",
+      "const a:('a'|'b')[]=['a']; const b:readonly string[]=a"
+    ],
+    [
+      "Type error",
+      "interface Box<T>{item:T} function f(a:Box<number>):Box<string>{return a}"
+    ],
+    [
+      "Type error",
+      "interface Row{n:number} function f(r:Row){Object.assign(r,{n:\"bad\"})}"
+    ],
+    [
+      "Type error",
+      "interface Row{n:number} function f(r:Row){Object.assign(r,{missing:true})}"
+    ],
+    [
+      "ok",
+      "interface Row{n:number} function f(r:Row,p:Partial<Row>){Object.assign(r,p)}"
+    ],
+    [
+      "Unresolved type",
+      "const x=Number(1) as const"
+    ]
+  ],
+  "storage": [
+    [
+      "Type error",
+      "import {handler,pattern} from '@commonfabric/pattern-language'; interface Row { a:{note:string|null} }"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern} from '@commonfabric/pattern-language'; handler<{x:null},{}>(()=>{})"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{f:(n:null)=>number[]},{}>(()=>({}))"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{}, {x:null}>(()=>({x:null}))"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern} from '@commonfabric/pattern-language'; pattern<{rows:(string|undefined)[]},{}>(()=>({}))"
+    ],
+    [
+      "Type error",
+      "import {pattern} from '@commonfabric/pattern-language'; pattern<{}, {x?:number|null}>(()=>({}))"
+    ],
+    [
+      "Type error",
+      "import {pattern} from '@commonfabric/pattern-language'; pattern<{n:number|null},{}>(()=>({}))"
+    ],
+    [
+      "Type error",
+      "import {handler} from '@commonfabric/pattern-language'; handler<{x:{y:(null|string)[]}},{}>(()=>{})"
+    ],
+    [
+      "Type error",
+      "const map=new Map<string,number>()"
+    ],
+    [
+      "ok",
+      "function f(){const m=new Map<string,number>();m.set('x',1);return m.get('x')??0}"
+    ]
+  ],
+  "narrowing": [
+    [
+      "Type error",
+      "interface R {n?:number;x:number} function change(r:R){r.x=0} function relay(r:R){change(r)} function f(r:R){if(r.n===undefined)return 0; r.n=undefined; return r.n+1}"
+    ],
+    [
+      "Type error",
+      "interface R {n?:number;x:number} function change(r:R){r.x=0} function relay(r:R){change(r)} function f(r:R){if(r.n===undefined)return 0; r.x=3; return r.n+1}"
+    ],
+    [
+      "Type error",
+      "interface R {n?:number;x:number} function change(r:R){r.x=0} function relay(r:R){change(r)} function f(r:R){if(r.n===undefined)return 0; change(r); return r.n+1}"
+    ],
+    [
+      "Type error",
+      "interface R {n?:number;x:number} function change(r:R){r.x=0} function relay(r:R){change(r)} function f(r:R){if(r.n===undefined)return 0; relay(r); return r.n+1}"
+    ],
+    [
+      "ok",
+      "interface R {n?:number;x:number} function pure(r:R){return r.x} function f(r:R){if(r.n===undefined)return 0; pure(r); return r.n+1}"
+    ],
+    [
+      "Type error",
+      "interface R{a?:number;b:number} function f(r:R){if(r.a===undefined)return 0;Object.assign(r,{b:1});return r.a+1}"
+    ]
+  ],
+  "written_types_and_inference": [
+    [
+      "ok",
+      "interface Box<T>{v:T} interface R extends Box<string>{n:number} type P=Pick<R,'v'>; const a:P={v:'yes'}; const b:Omit<R,'n'>=a; const c:Partial<R>={}; const d:Required<P>=a; const v:typeof a=a; const s:R['v']=v.v; const t:[number,string]=[2,s]"
+    ],
+    [
+      "ok",
+      "function fact(n:number):number{return n===0?1:n*fact(n-1)}"
+    ],
+    [
+      "ok",
+      "function id<T extends number>(x:T):T{return x} const a:number=id(1); const b:number=id<number>(2)"
+    ],
+    [
+      "ok",
+      "type Shape={kind:'a';x:string}|{kind:'b';y:number};function read(s:Shape){switch(s.kind){case 'a':return s.x.length;case 'b':return s.y;}}"
+    ],
+    [
+      "ok",
+      "interface R{next?:R;x:number} function read(r:R){return r.next?.x??0}"
+    ],
+    [
+      "ok",
+      "function decode(raw:string){const x:{price:number|null}=JSON.parse(raw);return x.price??undefined}"
+    ],
+    [
+      "Unresolved type",
+      "function a(n:number){return b(n)}function b(n:number){return a(n)}"
+    ],
+    [
+      "Unresolved type",
+      "function pick<T>(n:number){return n}const v=pick(3)"
+    ],
+    [
+      "Type error",
+      "function id<T extends number>(x:T){return x}const v=id('x')"
+    ],
+    [
+      "Type error",
+      "function read(x?:string){ if(x!==undefined){x=undefined;return x.trim()} }"
+    ]
+  ],
+  "rows_references_handlers_and_templates": [
+    [
+      "ok",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language'; interface R extends Statement{label:string} interface State{rows:R[]; count:Writable<number>} const add=handler<string,State>((label,s)=>{s.rows.push({label});s.count.set(s.count.get()+1)}); export const App=pattern<State,{add:Verb<string>;labels:string[]}>(s=>({add:add(s),labels:s.rows.map(r=>r.label),[UI]:<cf-button disabled={false}>Add</cf-button>}))"
+    ],
+    [
+      "ok",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language'; interface Row{n:number} const Child=pattern<{q:(x:number)=>Row[]},{v:number}>(s=>({v:s.q(1).length})); const Parent=pattern<{rows:Row[]}>(s=>({[UI]:<Child q={x=>s.rows.filter(r=>r.n===x)}/>}));"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';const v=<cf-button disabled='false'/>"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';const v=<cf-missing/>"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';const P=pattern<{n:number}>(s=>({n:s.n}));const x=<P n='bad'/>"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';handler<number,{r:Writable<string>}>((n,s)=>{s.r.set(n)})"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';handler<number,{rows:{n:number}[]}>((n,s)=>{s.rows.push({n:'bad'})})"
+    ],
+    [
+      "Type error",
+      "import {handler,pattern,UI,type Writable,type Verb,type Statement} from '@commonfabric/pattern-language';pattern<{n:number}>((s)=>{s.n=2;return {}})"
+    ]
+  ],
+  "substitutions_and_guards": [
+    [
+      "ok",
+      "function f<T,U>(a:T[],g:(x:T)=>U):U{return g(a[0])}const n:number=f(['x'],x=>x.length);"
+    ],
+    [
+      "ok",
+      "const f=(n:number):number=>n?f(n-1):0;"
+    ],
+    [
+      "Unresolved type",
+      "function a(n:number):number{return b(n)}function b(n:number){return a(n)}"
+    ],
+    [
+      "ok",
+      "import {hasError,isReady,type Available} from '@commonfabric/pattern-language'; function f(x:Available<number>):number{if(hasError(x))return x.message.length; if(isReady(x)) return x; return 0}"
+    ],
+    [
+      "Unresolved type",
+      "import type {handler} from '@commonfabric/pattern-language';const f=handler<void,{}>(()=>{});"
+    ]
+  ]
+}

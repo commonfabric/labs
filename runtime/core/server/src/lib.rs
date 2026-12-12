@@ -1,0 +1,27 @@
+//! Authenticated transport and fair scheduling for a compiled-row core.
+
+#![forbid(unsafe_code)]
+
+pub mod plans;
+pub mod protocol;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod auth;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod compile;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod config;
+pub mod directory;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod exec_core;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod http;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod queue;
+pub mod runtime;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod session;
+
+/// A failure reported to the host operator.
+#[cfg(not(target_arch = "wasm32"))]
+pub type HostResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;

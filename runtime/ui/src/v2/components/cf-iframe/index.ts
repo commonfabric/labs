@@ -1,5 +1,7 @@
+import * as legacy from "../../core/legacy-iframe.ts";
 import { CFIframe } from "./cf-iframe.ts";
 
+CFIframe.legacy = legacy;
 if (!customElements.get("cf-iframe")) {
   customElements.define("cf-iframe", CFIframe);
 }

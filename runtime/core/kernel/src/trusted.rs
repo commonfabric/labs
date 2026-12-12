@@ -1,0 +1,309 @@
+//! Review checks for CLIENT-65 through CLIENT-73 and CLIENT-80.
+//!
+//! CFC correspondence: the host retains the review snapshot (§6.3, §18.4)
+//! and supplies the current authorization and write context (§8.10). The
+//! guest adapter uses the pinned join_labels (§3.1.7) and can_write (§8.12.4)
+//! decisions. Session cryptography and transactional storage are host services.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Label, can_write, join_labels};
+
+// RULING-PENDING(LABEL-97).
+mod succession;
+pub use succession::{Endorsement, PlanTrust, SuccessionEvidence, VerifiedSigner};
+
+pub type Values = BTreeMap<String, String>;
+pub type Positions = BTreeMap<String, u64>;
+
+/// The only client-controlled data the decoder accepts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedGesture {
+    pub payload: String,
+    pub signature: Vec<u8>,
+}
+
+/// Decoded only from the signed UTF-8 payload.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    pub plan_hash: String,
+    pub template_hash: String,
+    pub action_node: String,
+    pub instance: String,
+    pub owning_row: String,
+    pub positions: Positions,
+    pub disclosed_digest: String,
+    pub user_inputs: Values,
+    pub nonce: String,
+    pub gesture_time: u64,
+}
+
+/// Server-owned snapshot, scoped to the session that requested the review.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NonceRecord {
+    pub session: String,
+    pub principal_key: [u8; 32],
+    pub claim_class: u32,
+    pub nonce: String,
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub instance: String,
+    pub owning_row: String,
+    pub plan_hash: String,
+    pub template_hash: String,
+    pub action_node: String,
+    pub positions: Positions,
+    pub disclosed_bindings: Values,
+}
+
+/// Current declarations and state loaded for the stored instance and row.
+pub struct ReviewState {
+    pub plan_hash: String,
+    pub template_hash: String,
+    pub action_node: String,
+    pub positions: Positions,
+    pub disclosed_bindings: Values,
+    pub inputs: BTreeSet<String>,
+    pub arguments: BTreeMap<String, Binding>,
+    pub endorsements: BTreeSet<String>,
+    pub requires_presence: bool,
+    pub purpose: String,
+    pub write_position: u64,
+}
+
+/// The template decides which arguments a person can supply.
+pub enum Binding {
+    Disclosed(String),
+    Input(String),
+}
+
+/// The boundary validates this exact intent, entity, content and write.
+#[derive(Serialize)]
+pub struct Action<'a> {
+    pub purpose: &'a str,
+    pub intent_id: &'a str,
+    pub instance: &'a str,
+    pub entity: &'a str,
+    pub position: u64,
+    pub digest: &'a str,
+    pub arguments: Values,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub enum Refusal {
+    Missing,
+    Signature,
+    Session,
+    Target,
+    Position,
+    Time,
+    Digest,
+    Endorsement,
+    Presence,
+    Authorization,
+    Stale(Values),
+    Binding,
+    Replay,
+    Commit,
+}
+
+/// The native host implements this with Ed25519 strict verification and SHA-256.
+/// The signed bytes are the sole input to the evidence decoder.
+pub trait SessionCrypto {
+    fn verify_ed25519(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8; 64]) -> bool;
+    fn decode(&self, payload: &str) -> Option<Evidence>;
+    fn disclosure_digest(&self, values: &Values) -> String;
+}
+
+/// All reads and the claim plus handler write share the same transaction.
+/// The host looks up the review by nonce under the authenticated session.
+pub trait Transaction {
+    fn review(&self, nonce: &str) -> Option<NonceRecord>;
+    fn current(&self, record: &NonceRecord) -> Option<ReviewState>;
+
+    /// RULING-PENDING(LABEL-97). Loads the policy, live statements and
+    /// succession evidence under the same write lock as `current`.
+    fn plan_trust(&self, _record: &NonceRecord) -> PlanTrust<'_> {
+        PlanTrust::default()
+    }
+
+    fn authorize(&self, action: &Action<'_>, state: &ReviewState) -> bool;
+    fn consume_and_apply(&mut self, action: &Action<'_>) -> Result<(), Refusal>;
+}
+
+/// The authenticated identity and the event's claimed routing handles.
+pub struct Request<'a> {
+    pub session: &'a str,
+    pub key: &'a [u8; 32],
+    pub instance: &'a str,
+    pub owning_row: &'a str,
+    pub action_node: &'a str,
+    pub now: u64,
+    pub gesture: Option<&'a SignedGesture>,
+    pub presence: Option<&'a dyn Fn(&Evidence) -> bool>,
+}
+
+/// Commits the server-constructed action once or returns a refusal. Only an
+/// authorized reader can receive a replacement disclosure.
+pub fn commit(
+    crypto: &impl SessionCrypto,
+    tx: &mut impl Transaction,
+    request: Request<'_>,
+) -> Result<(), Refusal> {
+    let signed = request.gesture.ok_or(Refusal::Missing)?;
+    let signature = signed
+        .signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| Refusal::Signature)?;
+    let bytes = [b"cf-gesture\n".as_slice(), signed.payload.as_bytes()].concat();
+    if !crypto.verify_ed25519(request.key, &bytes, signature) {
+        return Err(Refusal::Signature);
+    }
+    let e = crypto.decode(&signed.payload).ok_or(Refusal::Missing)?;
+    let r = tx.review(&e.nonce).ok_or(Refusal::Session)?;
+    if r.nonce.is_empty()
+        || e.nonce != r.nonce
+        || r.session != request.session
+        || &r.principal_key != request.key
+    {
+        return Err(Refusal::Session);
+    }
+    if e.gesture_time < r.issued_at || e.gesture_time > request.now || request.now > r.expires_at {
+        return Err(Refusal::Time);
+    }
+    if e.instance != r.instance
+        || request.instance != r.instance
+        || e.owning_row != r.owning_row
+        || request.owning_row != r.owning_row
+        || e.action_node != r.action_node
+        || request.action_node != r.action_node
+        || e.plan_hash != r.plan_hash
+        || e.template_hash != r.template_hash
+    {
+        return Err(Refusal::Target);
+    }
+    let state = tx.current(&r).ok_or(Refusal::Authorization)?;
+    if state.plan_hash != r.plan_hash
+        || state.template_hash != r.template_hash
+        || state.action_node != r.action_node
+    {
+        return Err(Refusal::Target);
+    }
+    if r.positions.is_empty()
+        || e.positions != r.positions
+        || r.positions
+            .iter()
+            .any(|(key, pos)| state.positions.get(key).is_none_or(|now| pos > now))
+    {
+        return Err(Refusal::Position);
+    }
+    // RULING-PENDING(LABEL-97). Only endorsement can follow succession.
+    // The gesture, nonce and current target still name the same exact plan.
+    if !state.endorsements.contains(&r.plan_hash)
+        && !succession::review_hash(&r.plan_hash)
+            .is_some_and(|hash| tx.plan_trust(&r).endorses(crypto, hash))
+    {
+        return Err(Refusal::Endorsement);
+    }
+    if state.requires_presence && !request.presence.is_some_and(|verify| verify(&e)) {
+        return Err(Refusal::Presence);
+    }
+    if crypto.disclosure_digest(&r.disclosed_bindings) != e.disclosed_digest {
+        return Err(Refusal::Digest);
+    }
+    if !e.user_inputs.keys().eq(state.inputs.iter()) {
+        return Err(Refusal::Binding);
+    }
+    let mut arguments = Values::new();
+    for (name, source) in &state.arguments {
+        let value = match source {
+            Binding::Disclosed(field) => state.disclosed_bindings.get(field),
+            Binding::Input(field) => e.user_inputs.get(field),
+        }
+        .ok_or(Refusal::Binding)?;
+        arguments.insert(name.clone(), value.clone());
+    }
+    let action = Action {
+        purpose: &state.purpose,
+        intent_id: &r.nonce,
+        instance: &r.instance,
+        entity: &r.owning_row,
+        position: state.write_position,
+        digest: &e.disclosed_digest,
+        arguments,
+    };
+    if !tx.authorize(&action, &state) {
+        return Err(Refusal::Authorization);
+    }
+    if state.disclosed_bindings != r.disclosed_bindings {
+        return Err(Refusal::Stale(state.disclosed_bindings));
+    }
+    tx.consume_and_apply(&action)
+}
+
+/// Rate and output label for one opaque guest. Guest input carries no
+/// integrity witnesses from the embedding pattern.
+pub struct Guest {
+    label: Label,
+    cap: usize,
+    events: VecDeque<u64>,
+}
+
+impl Guest {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            label: Label::default(),
+            cap,
+            events: VecDeque::new(),
+        }
+    }
+
+    pub fn deliver(&mut self, label: &Label) {
+        self.label = join_labels(&self.label, label);
+        self.label.confidentiality.sort();
+        self.label.confidentiality.dedup();
+    }
+
+    /// Returns the output label for a permitted event at the host's clock.
+    pub fn send(&mut self, now_ms: u64, destination: &Label) -> Option<&Label> {
+        while self
+            .events
+            .front()
+            .is_some_and(|start| now_ms.saturating_sub(*start) >= 1000)
+        {
+            self.events.pop_front();
+        }
+        if self.events.len() >= self.cap {
+            return None;
+        }
+        self.events.push_back(now_ms);
+        can_write(&self.label, destination).then_some(&self.label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Atom;
+
+    #[test]
+    fn guest_retains_every_delivery_and_charges_refused_events() {
+        let mut guest = Guest::new(2);
+        let secret = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            integrity: vec![],
+        };
+        guest.deliver(&secret);
+        guest.deliver(&Label::default());
+        assert_eq!(guest.send(1, &Label::default()), None);
+        assert_eq!(guest.send(2, &secret), Some(&secret));
+        assert_eq!(guest.send(1000, &secret), None);
+        assert_eq!(guest.send(1001, &secret), Some(&secret));
+    }
+}

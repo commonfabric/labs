@@ -1,0 +1,1072 @@
+//! Interfaces, bindings, templates, and portable label references.
+
+use super::{PlanRejection::*, effects::*, query::QueryCheck, *};
+
+#[derive(Clone, Copy)]
+enum LabelParameters<'a> {
+    Positional(usize),
+    Query(&'a [Parameter]),
+}
+
+impl Schema<'_> {
+    pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
+        let mut editors = editors::Editors::default();
+        self.exports()?;
+        for sub in self.plan.sub_plans.values() {
+            let row = match sub.mode {
+                SubPlanMode::Once => None,
+                SubPlanMode::PerRow { query } => {
+                    let query = self.query(query)?;
+                    require(query.identity != ElementIdentity::Untraced, QueryIdentity)?;
+                    Some(query.output.row_type)
+                }
+            };
+            self.sub_bindings(sub, &sub.bindings, row)?;
+        }
+        for template in self.plan.templates.values() {
+            let view = self.view(template.view)?;
+            for hole in template.holes.values() {
+                let ty = self.row_field(view.row_type, hole.field)?;
+                self.binding_type(hole.ty, ty)?;
+                if let SinkClass::Trusted { policy } = hole.sink {
+                    self.policy(policy)?;
+                }
+            }
+            self.template_node(template, &template.root, view.row_type, &mut editors)?;
+        }
+        editors.finish();
+        Ok(editors)
+    }
+
+    fn exports(&self) -> Check {
+        let interface = &self.plan.interface;
+        for (&id, output) in &interface.outputs {
+            let view = self.view(id)?;
+            require(view.row_type == output.row_type, ViewType)?;
+            for field in output.fields.values() {
+                require(
+                    self.row_field(output.row_type, field.field)? == &field.ty,
+                    ViewType,
+                )?;
+            }
+        }
+        for export in interface.queries.values() {
+            let query = self.query(export.query)?;
+            require(
+                export.row_type == query.output.row_type && export.parameters == query.parameters,
+                ViewType,
+            )?;
+            self.work(&export.work)?;
+        }
+        for (&id, verb) in &interface.verbs {
+            let handler = self.handler(verb.handler)?;
+            require(
+                handler.exported_verb == Some(id)
+                    && handler.argument_row_type == verb.argument_row_type
+                    && handler.result == verb.result,
+                FunctionSignature,
+            )?;
+            let (params, _) = self.function_signature(handler.function)?;
+            self.effect_summary(&verb.effects, params, false)?;
+            cover(self, &verb.effects, &handler.effects, params, |param| {
+                Ok((1_u128 << param.0, None))
+            })?;
+            self.optional_policy(verb.caller_requirements)?;
+            self.work(&verb.work)?;
+        }
+        for contract in interface
+            .provides
+            .values()
+            .chain(interface.requires.values())
+        {
+            for field in contract.inputs.values().chain(contract.outputs.values()) {
+                self.field_type(&field.ty)?;
+                self.storable(field.ty.ty)?;
+            }
+            for query in contract.queries.values() {
+                self.storable(query.row_type)?;
+                self.parameters(&query.parameters)?;
+            }
+            for verb in contract.verbs.values() {
+                self.row(verb.argument_row_type)?;
+                self.storable(verb.argument_row_type)?;
+                self.storable(verb.result)?;
+                self.optional_policy(verb.caller_requirements)?;
+            }
+        }
+        for (&id, work) in &interface.relation_work {
+            self.relation(id)?;
+            self.work(work)?;
+        }
+        for work in interface.relation_work_sites.values() {
+            self.work(work)?;
+        }
+        for (&site, read) in &interface.collection_read_sites {
+            if let CollectionRead::TextSearch { relations, .. }
+            | CollectionRead::VectorSearch { relations, .. } = read
+            {
+                require(
+                    interface.relation_work_sites.contains_key(&site),
+                    UndeclaredRead,
+                )?;
+                for &relation in relations {
+                    self.relation(relation)?;
+                }
+            }
+        }
+        for (&handler, reads) in &interface.collection_reads {
+            let handler = self.handler(handler)?;
+            for &input in reads.keys() {
+                require(
+                    matches!(
+                        self.reference(self.input(input)?.ty)?,
+                        RefKind::Collection { .. }
+                            | RefKind::Members { .. }
+                            | RefKind::Output { .. }
+                            | RefKind::Query { .. }
+                    ),
+                    InvalidReferenceKind,
+                )?;
+                require(
+                    handler.effects.reads.inputs.contains(&input)
+                        || reads[&input] == CollectionRead::None,
+                    UndeclaredRead,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn work(&self, work: &WorkCounts) -> Check {
+        for &relation in &work.relations_scanned {
+            self.relation(relation)?;
+        }
+        Ok(())
+    }
+
+    fn binding_type(&self, actual: TypeId, expected: &FieldType) -> Check {
+        require(
+            actual == expected.ty
+                || (expected.optional
+                    && matches!(self.ty(actual)?, TypeDef::Optional { value } if *value == expected.ty)),
+            InvalidBinding,
+        )
+    }
+
+    fn sub_bindings(
+        &self,
+        sub: &SubPlanUse,
+        bindings: &PlanTable<InputId, Binding>,
+        row: Option<TypeId>,
+    ) -> Check {
+        match sub.target {
+            SubPlanTarget::Reference { interface } => {
+                let contract = self.interface(interface)?;
+                for (&id, binding) in bindings {
+                    let expected = &contract
+                        .inputs
+                        .get(&ExportFieldId(id.0))
+                        .ok_or(UnknownInput(id))?
+                        .ty;
+                    self.binding_type(self.binding(binding, row)?, expected)?;
+                }
+            }
+            SubPlanTarget::Plan { hash } => {
+                let remote = self.imported(hash)?;
+                for (&id, binding) in bindings {
+                    let expected = remote.inputs.get(&id).ok_or(UnknownInput(id))?;
+                    self.import_type(self.binding(binding, row)?, remote, expected.ty)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn binding(&self, binding: &Binding, row: Option<TypeId>) -> Check<TypeId> {
+        let ty = match binding {
+            Binding::Input { input } => self.input(*input)?.ty,
+            Binding::Constant { constant } => self.value_constant(*constant)?,
+            Binding::Compute { function } => {
+                let (parameters, result) = self.pure(*function)?;
+                require(parameters == row.as_slice(), FunctionSignature)?;
+                result
+            }
+            Binding::Column { field } => {
+                let field = self.row_field(row.ok_or(InvalidBinding)?, *field)?;
+                if field.optional {
+                    self.find_type(|ty| *ty == TypeDef::Optional { value: field.ty })?
+                } else {
+                    field.ty
+                }
+            }
+            Binding::FieldRef {
+                row: field,
+                field: id,
+            } => {
+                let field = self.row_field(row.ok_or(InvalidBinding)?, *field)?;
+                let RefKind::RowRef { row_type } = self.reference(field.ty)? else {
+                    return Err(InvalidReferenceKind);
+                };
+                require(!field.optional, InvalidBinding)?;
+                self.row_field(*row_type, *id)?;
+                self.find_type(|ty| matches!(ty, TypeDef::Reference { kind: RefKind::FieldRef { row_type: row, field } | RefKind::Writable { row_type: row, field } }
+                    if row == row_type && field == id))?
+            }
+            Binding::Collection { relation } => {
+                let row_type = self.relation(*relation)?.row_type;
+                self.find_type(|ty| {
+                    *ty == TypeDef::Reference {
+                        kind: RefKind::Collection { row_type },
+                    }
+                })?
+            }
+            Binding::Query { query, captured } => {
+                let query = self.query(*query)?;
+                let mut unbound = Vec::new();
+                for parameter in &query.parameters {
+                    if let Some(binding) = captured.get(&parameter.id) {
+                        require(
+                            parameter.source == ParameterSource::Caller
+                                && self.binding(binding, row)? == parameter.ty,
+                            InvalidBinding,
+                        )?;
+                    } else if parameter.source == ParameterSource::Caller {
+                        unbound.push(parameter.ty);
+                    }
+                }
+                for id in captured.keys() {
+                    require(
+                        query.parameters.iter().any(|parameter| &parameter.id == id),
+                        UnknownParameter(*id),
+                    )?;
+                }
+                self.signature_ref(&unbound, query.output.row_type, false)?
+            }
+            Binding::Verb { handler, state } => {
+                let handler = self.handler(*handler)?;
+                require(state.len() == handler.state.len(), InvalidBinding)?;
+                for (&parameter, binding) in state {
+                    let input = *handler
+                        .state
+                        .get(&parameter)
+                        .ok_or(UnknownParameter(parameter))?;
+                    require(
+                        self.binding(binding, row)? == self.input(input)?.ty,
+                        InvalidBinding,
+                    )?;
+                }
+                self.signature_ref(&[handler.argument_row_type], handler.result, true)?
+            }
+            Binding::Output { instance, view } => {
+                let sub = self.sub_plan(*instance)?;
+                match sub.target {
+                    SubPlanTarget::Reference { interface } => {
+                        let query = self
+                            .interface(interface)?
+                            .queries
+                            .get(&ExportQueryId(view.0))
+                            .ok_or(UnknownView(*view))?;
+                        self.find_type(|ty| {
+                            *ty == TypeDef::Reference {
+                                kind: RefKind::Output {
+                                    row_type: query.row_type,
+                                },
+                            }
+                        })?
+                    }
+                    SubPlanTarget::Plan { hash } => {
+                        let imported = self.imported(hash)?;
+                        let output = imported
+                            .interface
+                            .outputs
+                            .get(view)
+                            .ok_or(UnknownView(*view))?;
+                        self.imported_output_type(imported, output.row_type)?
+                    }
+                }
+            }
+        };
+        self.storable(ty)?;
+        Ok(ty)
+    }
+
+    fn imported_output_type(&self, imported: &ExecutablePlan, remote: TypeId) -> Check<TypeId> {
+        for (index, ty) in self.plan.types.iter().enumerate() {
+            let TypeDef::Reference {
+                kind: RefKind::Output { row_type },
+            } = ty
+            else {
+                continue;
+            };
+            match self.import_type(*row_type, imported, remote) {
+                Ok(()) => return Ok(TypeId(index as u32)),
+                Err(InvalidBinding) => {}
+                Err(rejection) => return Err(rejection),
+            }
+        }
+        Err(InvalidBinding)
+    }
+
+    fn find_type(&self, has: impl Fn(&TypeDef) -> bool) -> Check<TypeId> {
+        self.plan
+            .types
+            .iter()
+            .position(has)
+            .map(|index| TypeId(index as u32))
+            .ok_or(InvalidBinding)
+    }
+
+    fn signature_ref(&self, params: &[TypeId], result: TypeId, verb: bool) -> Check<TypeId> {
+        self.find_type(|ty| match ty {
+            TypeDef::Reference {
+                kind: RefKind::Verb { signature },
+            } if verb => self
+                .signature(*signature)
+                .is_ok_and(|shape| shape == (params, result)),
+            TypeDef::Reference {
+                kind: RefKind::Query { signature },
+            } if !verb => self
+                .signature(*signature)
+                .is_ok_and(|shape| shape == (params, result)),
+            _ => false,
+        })
+    }
+
+    fn template_node(
+        &self,
+        template: &TemplateDef,
+        node: &TemplateNode,
+        row: TypeId,
+        editors: &mut editors::Editors,
+    ) -> Check {
+        match node {
+            TemplateNode::Element {
+                attributes,
+                children,
+                events,
+                ..
+            }
+            | TemplateNode::Component {
+                properties: attributes,
+                children,
+                events,
+                ..
+            } => {
+                let tag = match node {
+                    TemplateNode::Element { tag, .. } => tag,
+                    TemplateNode::Component { component, .. } => component,
+                    _ => unreachable!(),
+                };
+                for event in events.values() {
+                    self.event_binding(template, event, row)?;
+                }
+                let editor = self.editor(node);
+                let native = node.uses_native_properties();
+                for (name, attribute) in attributes {
+                    match attribute {
+                        Attribute::Constant { value } => {
+                            self.value_constant(*value)?;
+                        }
+                        Attribute::Hole { hole } => {
+                            let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                            require(
+                                attribute_sink(tag, name, &hole.sink, native),
+                                InvalidTemplate,
+                            )?;
+                            if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
+                            {
+                                let mut ty = hole.ty;
+                                while let TypeDef::Optional { value } = self.ty(ty)? {
+                                    ty = *value;
+                                }
+                                editors.record(
+                                    hole,
+                                    editor.filter(|_| {
+                                        self.plan.types[ty.0 as usize] == TypeDef::String
+                                    }),
+                                );
+                            }
+                            if native && matches!(hole.sink, SinkClass::ComponentProperty { .. }) {
+                                require(self.native_property_type(hole.ty)?, InvalidTemplate)?;
+                            }
+                        }
+                    }
+                }
+                for child in children {
+                    self.template_node(template, child, row, editors)?;
+                }
+            }
+            TemplateNode::Fragment { children } => {
+                for child in children {
+                    self.template_node(template, child, row, editors)?;
+                }
+            }
+            TemplateNode::Text { .. } => {}
+            TemplateNode::Hole { hole } => {
+                let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
+                require(
+                    matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
+                    InvalidTemplate,
+                )?;
+            }
+            TemplateNode::Region {
+                selector,
+                arms,
+                default,
+            } => {
+                let hole = template.holes.get(selector).ok_or(UnknownHole(*selector))?;
+                let tag_shape = self.ty(hole.ty)?;
+                let (count, valid): (usize, bool) = match tag_shape {
+                    TypeDef::Enum { cases } => {
+                        (cases.len(), arms.keys().all(|key| cases.contains_key(key)))
+                    }
+                    TypeDef::Union { cases } => {
+                        (cases.len(), arms.keys().all(|key| cases.contains_key(key)))
+                    }
+                    TypeDef::Optional { .. } | TypeDef::Available { .. } | TypeDef::Bool => {
+                        (2, arms.keys().all(|key| *key < 2))
+                    }
+                    _ => return Err(InvalidTemplate),
+                };
+                require(
+                    valid && (default.is_some() || arms.len() == count),
+                    InvalidTemplate,
+                )?;
+                for &id in arms.values().chain(default) {
+                    self.template(id)?;
+                }
+            }
+            TemplateNode::List {
+                view,
+                window,
+                item,
+                key,
+            } => {
+                let view = self.view(*view)?;
+                require(
+                    self.view(self.template(*item)?.view)?.row_type == view.row_type,
+                    InvalidTemplate,
+                )?;
+                let check = QueryCheck {
+                    schema: self,
+                    query: self.query(view.query)?,
+                };
+                check.window(view.row_type, window)?;
+                check.identity(key)?;
+                require(*key != ElementIdentity::Untraced, QueryIdentity)?;
+            }
+            TemplateNode::Application { sub_plan, bindings } => {
+                self.sub_bindings(self.sub_plan(*sub_plan)?, bindings, Some(row))?
+            }
+            TemplateNode::MemberView {
+                member,
+                interface,
+                view,
+            } => {
+                let member = template.holes.get(member).ok_or(UnknownHole(*member))?;
+                require(
+                    matches!(self.reference(member.ty)?, RefKind::Instance { interface: id } if id == interface),
+                    InvalidReferenceKind,
+                )?;
+                self.interface(*interface)?
+                    .queries
+                    .get(&ExportQueryId(view.0))
+                    .ok_or(UnknownView(*view))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks whether every value of the hole type decodes to a browser scalar.
+    fn native_property_type(&self, mut id: TypeId) -> Check<bool> {
+        loop {
+            match self.ty(id)? {
+                TypeDef::Optional { value } | TypeDef::Available { value } => id = *value,
+                ty => {
+                    return Ok(matches!(
+                        ty,
+                        TypeDef::Unit
+                            | TypeDef::Bool
+                            | TypeDef::Int
+                            | TypeDef::Number
+                            | TypeDef::String
+                            | TypeDef::Principal
+                            | TypeDef::Time
+                            | TypeDef::Date
+                            | TypeDef::Enum { .. }
+                            | TypeDef::UnavailableReason
+                    ));
+                }
+            }
+        }
+    }
+
+    fn event_binding(&self, template: &TemplateDef, event: &EventBinding, row: TypeId) -> Check {
+        let argument = self.row(event.argument_row_type)?;
+        let handler = match &event.target {
+            EventBindingTarget::Handler { handler } => {
+                let handler = self.handler(*handler)?;
+                require(
+                    handler.argument_row_type == event.argument_row_type,
+                    InvalidEventBinding,
+                )?;
+                Some(handler)
+            }
+            EventBindingTarget::VerbRef { reference } => {
+                let RefKind::Verb { signature } =
+                    self.reference(self.binding(reference, Some(row))?)?
+                else {
+                    return Err(InvalidReferenceKind);
+                };
+                require(
+                    self.signature(*signature)?.0 == [event.argument_row_type],
+                    InvalidEventBinding,
+                )?;
+                match reference {
+                    Binding::Verb { handler, .. } => Some(self.handler(*handler)?),
+                    _ => None,
+                }
+            }
+            EventBindingTarget::FieldRef { reference } => {
+                let RefKind::Writable { row_type, field } =
+                    self.reference(self.binding(reference, Some(row))?)?
+                else {
+                    return Err(InvalidReferenceKind);
+                };
+                require(
+                    argument.len() == 1
+                        && argument.values().next() == Some(self.row_field(*row_type, *field)?),
+                    InvalidEventBinding,
+                )?;
+                None
+            }
+        };
+        for (&field, binding) in &event.arguments {
+            self.event_argument(
+                binding,
+                row,
+                self.row_field(event.argument_row_type, field)?,
+            )?;
+        }
+        require(
+            argument
+                .iter()
+                .all(|(field, ty)| ty.optional || event.arguments.contains_key(field)),
+            InvalidEventBinding,
+        )?;
+
+        let mut lookups = PlanKeys::new();
+        for lookup_entry in &event.lookups {
+            let query = self.query(lookup_entry.query)?;
+            lookups.insert(lookup_entry.query);
+            let mut count = 0;
+            for p in query
+                .parameters
+                .iter()
+                .filter(|p| p.source == ParameterSource::Caller)
+            {
+                let binding = lookup_entry
+                    .parameters
+                    .get(&p.id)
+                    .ok_or(UnknownParameter(p.id))?;
+                let expected = FieldType {
+                    ty: p.ty,
+                    optional: false,
+                    requires_integrity: None,
+                };
+                self.event_argument(binding, row, &expected)?;
+                count += 1;
+            }
+            require(lookup_entry.parameters.len() == count, InvalidEventBinding)?;
+        }
+        for field in &event.session_reads {
+            self.field_use(field)?;
+            require(
+                self.relation(field.relation)?.scope == Scope::PerSession,
+                EventSessionReads,
+            )?;
+        }
+        if let Some(handler) = handler {
+            let effects = &self.function(handler.function)?.effects;
+            require(lookups == effects.reads.queries, EventLookups)?;
+            let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+            let mut expected = effects
+                .reads
+                .fields
+                .iter()
+                .filter(|field| session(&field.relation))
+                .cloned()
+                .collect::<PlanKeys<_>>();
+            // A captured writable singleton is a field even when the handler
+            // accesses it through a parameter instead of a row instruction.
+            let params = &self.function(handler.function)?.body.parameters;
+            for (&parameter, fields) in &effects.reads.through_parameters {
+                if let RefKind::Writable { row_type, field } =
+                    self.reference(parameter_type(params, parameter)?)?
+                    && fields.contains(field)
+                {
+                    for &relation in self.relations_for(*row_type) {
+                        self.charge(1)?;
+                        if session(&relation) {
+                            expected.insert(FieldUse {
+                                relation,
+                                field: *field,
+                            });
+                        }
+                    }
+                }
+            }
+            require(expected == event.session_reads, EventSessionReads)?;
+            match &event.prediction {
+                Prediction::ConfirmedOnly => {}
+                Prediction::Predict { holes } => {
+                    for &hole in holes {
+                        template.holes.get(&hole).ok_or(UnknownHole(hole))?;
+                    }
+                    require(
+                        effects.effects.is_empty()
+                            && effects.sends.is_empty()
+                            && effects.creates_instances.is_empty()
+                            && !effects.context.contains(&ContextValue::Random)
+                            && !effects.context.contains(&ContextValue::Time),
+                        EventPrediction,
+                    )?;
+                }
+                Prediction::SessionLocal => {
+                    for &parameter in effects.writes_through_parameters.keys() {
+                        let RefKind::Writable { row_type, .. } =
+                            self.reference(parameter_type(params, parameter)?)?
+                        else {
+                            return Err(EventPrediction);
+                        };
+                        let targets = self.relations_for(*row_type);
+                        self.charge(targets.len())?;
+                        require(
+                            !targets.is_empty() && targets.iter().all(session),
+                            EventPrediction,
+                        )?;
+                    }
+                    require(
+                        effects.effects.is_empty()
+                            && effects.sends.is_empty()
+                            && effects.creates_instances.is_empty()
+                            && effects
+                                .writes
+                                .iter()
+                                .map(|f| &f.relation)
+                                .chain(&effects.creates)
+                                .chain(&effects.removes)
+                                .all(|id| self.plan.relations[id].scope == Scope::PerSession),
+                        EventPrediction,
+                    )?;
+                }
+            }
+        } else {
+            require(lookups.is_empty(), EventLookups)?;
+            require(event.session_reads.is_empty(), EventSessionReads)?;
+            require(
+                event.prediction == Prediction::ConfirmedOnly,
+                EventPrediction,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn payload_safe(&self, ty: TypeId) -> Check<bool> {
+        self.charge(1)?;
+        match self.ty(ty)? {
+            TypeDef::String | TypeDef::Bool | TypeDef::Number | TypeDef::Int => Ok(true),
+            TypeDef::Record { fields } => {
+                for field in fields.values() {
+                    if field.requires_integrity.is_some() || !self.payload_safe(field.ty)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn event_argument(&self, binding: &EventArgument, row: TypeId, expected: &FieldType) -> Check {
+        let actual = match binding {
+            EventArgument::Column { field } => {
+                let field = self.row_field(row, *field)?;
+                require(!field.optional || expected.optional, InvalidEventBinding)?;
+                field.ty
+            }
+            EventArgument::Compute { function } => {
+                let (params, result) = self.pure(*function)?;
+                require(params == [row], FunctionSignature)?;
+                result
+            }
+            EventArgument::Constant { value } => self.value_constant(*value)?,
+            EventArgument::Handle { name } => {
+                require(
+                    !name.to_utf16().is_empty()
+                        && matches!(self.ty(expected.ty)?, TypeDef::Reference { .. }),
+                    InvalidReferenceOrigin,
+                )?;
+                expected.ty
+            }
+            EventArgument::Payload { name } => {
+                require(
+                    !name.to_utf16().is_empty()
+                        && self.payload_safe(expected.ty)?
+                        && expected.requires_integrity.is_none(),
+                    InvalidEventBinding,
+                )?;
+                expected.ty
+            }
+        };
+        self.storable(actual)?;
+        self.binding_type(actual, expected)
+            .map_err(|_| InvalidEventBinding)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub fn policies_and_labels(&self) -> Check {
+        let mut template_sizes = PlanTable::new();
+        for (&id, template) in &self.plan.templates {
+            template_sizes.insert(id, (template, node_count(&template.root)));
+        }
+        for policy in self.plan.policies.values() {
+            self.confidentiality(&policy.confidentiality)?;
+            self.integrity(&policy.integrity)?;
+            require(
+                policy
+                    .authorship
+                    .as_ref()
+                    .is_none_or(|atom| atom.kind == atom_kind::AUTHORED_BY)
+                    && policy
+                        .represented_principal
+                        .as_ref()
+                        .is_none_or(|atom| atom.kind == atom_kind::REPRESENTS_PRINCIPAL),
+                InvalidPolicy,
+            )?;
+            for atom in policy
+                .authorship
+                .iter()
+                .chain(&policy.represented_principal)
+            {
+                self.atom(atom)?;
+            }
+            if let Some(writers) = &policy.authorized_writers {
+                self.confidentiality(writers)?;
+            }
+        }
+        for rule in self.plan.rules.values() {
+            if let RulePrincipal::Declared { principal } = &rule.principal {
+                self.atom(principal)?;
+            }
+        }
+        for function in &self.plan.functions {
+            self.label(
+                &function.result_label,
+                LabelParameters::Positional(function.body.parameters.len()),
+            )?;
+        }
+        for effect in self.plan.effects.values() {
+            let (params, _) = self.function_signature(effect.request)?;
+            self.label(
+                &effect.request_label,
+                LabelParameters::Positional(params.len()),
+            )?;
+        }
+        for (&id, view) in &self.plan.views {
+            let query = self.query(view.query)?;
+            let valid = LabelParameters::Query(&query.parameters);
+            self.label(&view.label, valid)?;
+            if let Some(out) = self.plan.interface.outputs.get(&id) {
+                self.label(&out.label, valid)?;
+            }
+        }
+        for (target, expr) in &self.plan.labels {
+            match target {
+                LabelTarget::OperatorColumn { query, node, field } => {
+                    let query = self.query(*query)?;
+                    let node = query.nodes.get(node.0 as usize).ok_or(InvalidLabelTarget)?;
+                    self.row_field(node.row_type, *field)?;
+                    self.label(expr, LabelParameters::Query(&query.parameters))?;
+                }
+                LabelTarget::ElementOrder { query, node }
+                | LabelTarget::ElementExistence { query, node } => {
+                    let query = self.query(*query)?;
+                    require((node.0 as usize) < query.nodes.len(), InvalidLabelTarget)?;
+                    self.label(expr, LabelParameters::Query(&query.parameters))?;
+                }
+                LabelTarget::TemplateExistence { template, node } => {
+                    let (template, size) =
+                        lookup(&template_sizes, *template, UnknownTemplate(*template))?;
+                    require((*node as usize) < *size, InvalidLabelTarget)?;
+                    let query = self.query(self.view(template.view)?.query)?;
+                    self.label(expr, LabelParameters::Query(&query.parameters))?;
+                }
+                LabelTarget::EffectRequest { effect } => {
+                    let (params, _) = self.function_signature(self.effect(*effect)?.request)?;
+                    self.label(expr, LabelParameters::Positional(params.len()))?;
+                }
+                LabelTarget::FunctionResult { function } => {
+                    let (params, _) = self.function_signature(*function)?;
+                    self.label(expr, LabelParameters::Positional(params.len()))?;
+                }
+                LabelTarget::SinkValue { site }
+                | LabelTarget::SinkDestination { site }
+                | LabelTarget::SinkBranch { site } => {
+                    let function = self.function(site.function)?;
+                    let op = instruction_site(&function.body, site)?;
+                    require(
+                        matches!(
+                            op,
+                            Operation::RowCreate { .. }
+                                | Operation::RowSet { .. }
+                                | Operation::RowMoveAfter { .. }
+                                | Operation::RowRemove { .. }
+                                | Operation::FieldSet { .. }
+                                | Operation::CollectionAppend { .. }
+                                | Operation::CollectionInsert { .. }
+                                | Operation::CollectionMove { .. }
+                                | Operation::CollectionRemove { .. }
+                                | Operation::InstanceCreate { .. }
+                                | Operation::InstanceCreateRef { .. }
+                                | Operation::Send { .. }
+                                | Operation::SendMember { .. }
+                                | Operation::SendVerb { .. }
+                                | Operation::Enqueue { .. }
+                        ),
+                        InvalidLabelTarget,
+                    )?;
+                    self.label(
+                        expr,
+                        LabelParameters::Positional(function.body.parameters.len()),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn confidentiality(&self, value: &Confidentiality) -> Check {
+        for clause in &value.clauses {
+            for atom in &clause.alternatives {
+                self.atom(atom)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn integrity(&self, value: &IntegrityExpr) -> Check {
+        match value {
+            IntegrityExpr::None => Ok(()),
+            IntegrityExpr::Atom { atom } => self.atom(atom),
+            IntegrityExpr::All { terms } | IntegrityExpr::Any { terms } => {
+                require(!terms.is_empty(), InvalidPolicy)?;
+                for term in terms {
+                    self.integrity(term)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn atom(&self, atom: &PolicyAtom) -> Check {
+        if atom.kind == atom_kind::HANDLER {
+            let [AtomParameter::Int { value }] = atom.parameters.as_slice() else {
+                return Err(InvalidPolicy);
+            };
+            let handler = HandlerId(u32::try_from(*value).map_err(|_| InvalidPolicy)?);
+            require(
+                atom.guards.is_empty()
+                    && atom.evidence.is_empty()
+                    && self.plan.handlers.contains_key(&handler),
+                InvalidPolicy,
+            )?;
+        }
+        if matches!(
+            atom.kind,
+            atom_kind::AUTHORED_BY | atom_kind::REPRESENTS_PRINCIPAL
+        ) {
+            require(
+                atom.evidence.is_empty()
+                    && atom.guards.is_empty()
+                    && matches!(
+                        atom.parameters.as_slice(),
+                        [AtomParameter::Principal { .. }
+                            | AtomParameter::Context {
+                                value: ContextValue::Principal
+                            }]
+                    ),
+                InvalidPolicy,
+            )?;
+        }
+        for parameter in atom.parameters.iter().chain(atom.guards.values()).chain(
+            atom.evidence
+                .values()
+                .flat_map(|entry| entry.bindings.values()),
+        ) {
+            self.atom_parameter(parameter)?;
+        }
+        Ok(())
+    }
+
+    fn atom_parameter(&self, parameter: &AtomParameter) -> Check {
+        match parameter {
+            AtomParameter::Field { field } => {
+                self.field_use(field)?;
+            }
+            AtomParameter::Input { input } => {
+                self.input(*input)?;
+            }
+            AtomParameter::Policy { policy } => self.policy(*policy)?,
+            AtomParameter::Tuple { values } => {
+                for value in values {
+                    self.atom_parameter(value)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn label(&self, label: &LabelExpr, parameters: LabelParameters<'_>) -> Check {
+        match label {
+            LabelExpr::Declared { policy } => self.policy(*policy)?,
+            LabelExpr::Param { parameter: id } => {
+                let valid = match parameters {
+                    LabelParameters::Positional(len) => (id.0 as usize) < len,
+                    LabelParameters::Query(params) => params.iter().any(|p| p.id == *id),
+                };
+                require(valid, InvalidLabelParameter(*id))?
+            }
+            LabelExpr::Field { field } => {
+                self.field_use(field)?;
+            }
+            LabelExpr::Existence { relation } => {
+                self.relation(*relation)?;
+            }
+            LabelExpr::Join { terms } => {
+                for term in terms {
+                    self.label(term, parameters)?;
+                }
+            }
+            LabelExpr::Dynamic | LabelExpr::Context { .. } => {}
+        }
+        Ok(())
+    }
+}
+
+fn node_count(node: &TemplateNode) -> usize {
+    1 + match node {
+        TemplateNode::Fragment { children }
+        | TemplateNode::Element { children, .. }
+        | TemplateNode::Component { children, .. } => {
+            children.iter().map(node_count).sum::<usize>()
+        }
+        _ => 0,
+    }
+}
+
+pub(super) fn instruction_site<'a>(
+    mut block: &'a Block,
+    site: &InstructionSite,
+) -> Check<&'a Operation> {
+    let mut path = site.block_path.chunks_exact(2);
+    for pair in &mut path {
+        let op = &block
+            .instructions
+            .get(pair[0] as usize)
+            .ok_or(InvalidLabelTarget)?
+            .operation;
+        block = match (op, pair[1]) {
+            (Operation::Block { arm }, 0) => &arm.body,
+            (Operation::If { yes, .. }, 0) => &yes.body,
+            (Operation::If { no, .. }, 1) => &no.body,
+            (Operation::Loop { body, .. }, 0) => body,
+            (
+                Operation::Switch {
+                    default: Some(arm), ..
+                },
+                u32::MAX,
+            ) => &arm.body,
+            (Operation::Switch { arms, .. }, tag) => {
+                &arms.get(&tag).ok_or(InvalidLabelTarget)?.body
+            }
+            _ => return Err(InvalidLabelTarget),
+        };
+    }
+    require(path.remainder().is_empty(), InvalidLabelTarget)?;
+    Ok(&block
+        .instructions
+        .get(site.instruction as usize)
+        .ok_or(InvalidLabelTarget)?
+        .operation)
+}
+
+/// Matches the browser renderer's restrictions on named component properties.
+pub fn safe_property(name: &Text) -> bool {
+    matches!(destination(name), Some(SinkClass::Attribute))
+}
+
+fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bool {
+    let Some(expected) = destination(name) else {
+        return false;
+    };
+    if (tag.index_key().eq_ignore_ascii_case(b"form")
+        && name.index_key().eq_ignore_ascii_case(b"action"))
+        || ([b"input".as_slice(), b"button"]
+            .iter()
+            .any(|t| tag.index_key().eq_ignore_ascii_case(t))
+            && name.index_key().eq_ignore_ascii_case(b"formaction"))
+    {
+        return false;
+    }
+    if let SinkClass::ComponentProperty { property } = sink {
+        if !safe_property(property) {
+            return false;
+        }
+        if native {
+            // These are the native control properties admitted by the row renderer.
+            return matches!(
+                property.index_key(),
+                b"checked"
+                    | b"defaultChecked"
+                    | b"defaultValue"
+                    | b"disabled"
+                    | b"indeterminate"
+                    | b"multiple"
+                    | b"readOnly"
+                    | b"required"
+                    | b"selected"
+                    | b"value"
+            ) && name.index_key().eq_ignore_ascii_case(property.index_key());
+        }
+        return property == name;
+    }
+    *sink == expected
+        || (expected == SinkClass::Attribute && matches!(sink, SinkClass::Trusted { .. }))
+}
+
+fn destination(name: &Text) -> Option<SinkClass> {
+    let name = std::str::from_utf8(name.index_key())
+        .ok()?
+        .to_ascii_lowercase();
+    if name.starts_with("on")
+        || !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+    {
+        return None;
+    }
+    match name.as_str() {
+        "__proto__" | "archive" | "attributionsrc" | "codebase" | "constructor" | "http-equiv"
+        | "imagesrcset" | "innerhtml" | "innertext" | "is" | "outerhtml" | "outertext" | "ping"
+        | "prototype" | "srcdoc" | "srcset" | "textcontent" | "form" => None,
+        "action" | "background" | "cite" | "data" | "formaction" | "href" | "longdesc"
+        | "manifest" | "poster" | "profile" | "src" | "usemap" | "xlink:href" => {
+            Some(SinkClass::Url)
+        }
+        "style" => Some(SinkClass::Style),
+        _ => Some(SinkClass::Attribute),
+    }
+}

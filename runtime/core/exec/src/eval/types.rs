@@ -1,0 +1,146 @@
+//! Checks runtime values against verified input types at execution boundaries.
+
+use commonfabric_core_ir::plan::*;
+
+use crate::{Datum, Reference, Refusal, Value};
+
+pub(super) const MAX_INPUT_NODES: usize = 65_536;
+
+pub(crate) fn check(plan: &ExecutablePlan, ty: TypeId, value: &Datum) -> Result<(), Refusal> {
+    let mut nodes = MAX_INPUT_NODES;
+    if matches(plan, ty, value, 0, &mut nodes) {
+        Ok(())
+    } else {
+        Err(Refusal::InvalidInput)
+    }
+}
+
+fn matches(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    value: &Datum,
+    depth: usize,
+    nodes: &mut usize,
+) -> bool {
+    if depth >= 32 || *nodes == 0 {
+        return false;
+    }
+    *nodes -= 1;
+    let Some(ty) = plan.types.get(ty.0 as usize) else {
+        return false;
+    };
+    let mut child = |ty, value: &Datum| matches(plan, ty, value, depth + 1, nodes);
+    let mut field = |ty: &FieldType, datum: Option<&Datum>| match datum {
+        Some(value) if *value.value != Value::Undefined => child(ty.ty, value),
+        Some(value) => ty.optional || child(ty.ty, value),
+        None => ty.optional,
+    };
+    match (ty, &*value.value) {
+        (TypeDef::Unit, Value::Undefined)
+        | (TypeDef::Bool, Value::Bool(_))
+        | (TypeDef::Number, Value::Number(_))
+        | (TypeDef::Int, Value::Int(_))
+        | (TypeDef::String, Value::Text(_))
+        | (TypeDef::Bytes, Value::Bytes(_))
+        | (TypeDef::Opaque, Value::Opaque(_))
+        | (TypeDef::Principal, Value::Principal(_))
+        | (TypeDef::Time, Value::Time(_))
+        | (TypeDef::Date, Value::Date(_))
+        | (TypeDef::UnavailableReason | TypeDef::Available { .. }, Value::Reason(_))
+        | (TypeDef::Optional { .. }, Value::Undefined)
+        | (
+            TypeDef::FunctionLocal {
+                ty: FunctionType::Null,
+            },
+            Value::Null,
+        ) => true,
+        (TypeDef::Optional { value }, Value::Some(payload))
+        | (TypeDef::Available { value }, Value::Some(payload)) => child(*value, payload),
+        (TypeDef::Decimal { scale: l }, Value::Decimal { scale: r, .. }) => l == r,
+        (TypeDef::Enum { cases }, Value::Enum(tag)) => cases.contains_key(tag),
+        (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
+            cases.get(tag).is_some_and(|ty| child(*ty, payload))
+        }
+        (TypeDef::Array { element }, Value::Array(values))
+        | (TypeDef::Set { element }, Value::Set(values)) => {
+            values.iter().all(|value| child(*element, value))
+        }
+        (TypeDef::Map { key, value }, Value::Map(entries)) => entries
+            .iter()
+            .all(|(k, v)| child(*key, k) && child(*value, v)),
+        (TypeDef::Row { fields }, Value::Record(values)) => {
+            values.keys().all(|id| fields.contains_key(&FieldId(*id)))
+                && fields.iter().all(|(id, ty)| field(ty, values.get(&id.0)))
+        }
+        (TypeDef::Record { fields }, Value::Record(values)) => {
+            values.keys().all(|id| fields.contains_key(id))
+                && fields.iter().all(|(id, ty)| field(ty, values.get(id)))
+        }
+        (
+            TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            },
+            Value::Reference(Reference::Row(row)),
+        ) => plan
+            .relations
+            .get(&row.relation)
+            .is_some_and(|def| def.row_type == *row_type),
+        (
+            TypeDef::Reference {
+                kind: RefKind::FieldRef { row_type, field } | RefKind::Writable { row_type, field },
+            },
+            Value::Reference(Reference::Field {
+                row,
+                field: actual,
+                writable,
+            }),
+        ) => {
+            (!matches!(
+                ty,
+                TypeDef::Reference {
+                    kind: RefKind::Writable { .. }
+                }
+            ) || *writable)
+                && field == actual
+                && plan
+                    .relations
+                    .get(&row.relation)
+                    .is_some_and(|def| def.row_type == *row_type)
+        }
+        (
+            TypeDef::Reference {
+                kind: RefKind::PatternRef { .. },
+            },
+            Value::Reference(Reference::Pattern { use_id, .. }),
+        ) => plan.sub_plans.contains_key(use_id),
+        (TypeDef::Reference { kind }, Value::Reference(Reference::Handle(_))) => matches!(
+            kind,
+            RefKind::Collection { .. }
+                | RefKind::Output { .. }
+                | RefKind::Query { .. }
+                | RefKind::Members { .. }
+                | RefKind::PerRowRef { .. }
+                | RefKind::Verb { .. }
+                | RefKind::Instance { .. }
+        ),
+        (
+            TypeDef::Vector {
+                source: VectorSource::Numbers,
+            },
+            Value::Vector {
+                origin: VectorOrigin::Numbers,
+                ..
+            },
+        )
+        | (
+            TypeDef::Vector {
+                source: VectorSource::Effect { .. },
+            },
+            Value::Vector {
+                origin: VectorOrigin::Model { .. },
+                ..
+            },
+        ) => true,
+        _ => false,
+    }
+}

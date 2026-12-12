@@ -1,0 +1,365 @@
+//! Canonical dictionary representation of confidentiality and integrity.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::{
+    Atom, Clause, Confidentiality, IntegrityAtom, KernelFault, Label, Principal, can_access,
+    can_write, is_more_restrictive_cnf, join_labels,
+};
+
+/// LABEL-62's atomic factor: default ceiling OR (lower ceiling AND release
+/// condition). Each component is a resolved confidentiality expression.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ExchangeUnit {
+    parts: Arc<ExchangeParts>,
+}
+
+#[derive(Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct ExchangeParts {
+    default_ceiling: Label,
+    lower_ceiling: Label,
+    release_condition: Label,
+}
+
+impl ExchangeUnit {
+    /// Validates each component before keeping it in its own role in the factor.
+    pub fn new(
+        default_ceiling: Confidentiality,
+        lower_ceiling: Confidentiality,
+        release_condition: Confidentiality,
+    ) -> Result<Self, KernelFault> {
+        validate_expiry_clauses(&default_ceiling)?;
+        validate_expiry_clauses(&lower_ceiling)?;
+        validate_expiry_clauses(&release_condition)?;
+        Ok(Self::canonicalize(
+            default_ceiling,
+            lower_ceiling,
+            release_condition,
+        ))
+    }
+
+    /// Returns the confidentiality expressions in default, lower, and release order.
+    pub fn components(&self) -> [&[Clause]; 3] {
+        [
+            &self.parts.default_ceiling.confidentiality,
+            &self.parts.lower_ceiling.confidentiality,
+            &self.parts.release_condition.confidentiality,
+        ]
+    }
+
+    fn canonicalize(
+        default_ceiling: Confidentiality,
+        lower_ceiling: Confidentiality,
+        release_condition: Confidentiality,
+    ) -> Self {
+        let component = |confidentiality| Label {
+            confidentiality: normalize_confidentiality(confidentiality),
+            integrity: Vec::new(),
+        };
+        Self {
+            parts: Arc::new(ExchangeParts {
+                default_ceiling: component(default_ceiling),
+                lower_ceiling: component(lower_ceiling),
+                release_condition: component(release_condition),
+            }),
+        }
+    }
+
+    fn allows(&self, principal: &Principal<'_>) -> bool {
+        can_access(principal, &self.parts.default_ceiling)
+            || (can_access(principal, &self.parts.lower_ceiling)
+                && can_access(principal, &self.parts.release_condition))
+    }
+
+    fn class_shape(&self) -> Self {
+        let parts = &self.parts;
+        Self::canonicalize(
+            mask_deadlines(&parts.default_ceiling.confidentiality),
+            mask_deadlines(&parts.lower_ceiling.confidentiality),
+            mask_deadlines(&parts.release_condition.confidentiality),
+        )
+    }
+
+    fn has_deadlines(&self) -> bool {
+        let parts = &self.parts;
+        [
+            &parts.default_ceiling,
+            &parts.lower_ceiling,
+            &parts.release_condition,
+        ]
+        .into_iter()
+        .any(|label| has_deadlines(&label.confidentiality))
+    }
+
+    /// Enumerates the factor's logical clauses one at a time for writer-fit.
+    fn clauses(&self) -> impl Iterator<Item = Clause> + '_ {
+        self.parts
+            .default_ceiling
+            .confidentiality
+            .iter()
+            .flat_map(|default| {
+                self.parts
+                    .lower_ceiling
+                    .confidentiality
+                    .iter()
+                    .chain(&self.parts.release_condition.confidentiality)
+                    .map(move |released| default.iter().chain(released).cloned().collect())
+            })
+    }
+}
+
+/// An immutable canonical label with exchange units conjoined as atomic factors.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct FactoredLabel {
+    plain: Label,
+    exchange_units: Vec<ExchangeUnit>,
+}
+
+impl FactoredLabel {
+    /// Validates and canonicalizes the plain part and keeps exchange units intact.
+    pub fn new(plain: Label, exchange_units: Vec<ExchangeUnit>) -> Result<Self, KernelFault> {
+        validate_expiry_clauses(&plain.confidentiality)?;
+        Ok(Self::canonicalize(plain, exchange_units))
+    }
+
+    fn canonicalize(mut plain: Label, mut exchange_units: Vec<ExchangeUnit>) -> Self {
+        plain.confidentiality = normalize_confidentiality(plain.confidentiality);
+        plain.integrity.sort_unstable();
+        plain.integrity.dedup();
+        exchange_units.sort_unstable();
+        exchange_units.dedup();
+        Self {
+            plain,
+            exchange_units,
+        }
+    }
+
+    /// Returns the clauses outside the exchange units.
+    pub fn confidentiality(&self) -> &[Clause] {
+        &self.plain.confidentiality
+    }
+
+    /// Returns the immutable integrity witnesses of the label.
+    pub fn integrity(&self) -> &[IntegrityAtom] {
+        &self.plain.integrity
+    }
+
+    /// Returns the atomic factors in canonical order.
+    pub fn exchange_units(&self) -> &[ExchangeUnit] {
+        &self.exchange_units
+    }
+
+    pub(crate) fn has_deadlines(&self) -> bool {
+        has_deadlines(self.confidentiality())
+            || self.exchange_units.iter().any(ExchangeUnit::has_deadlines)
+    }
+
+    /// Returns the canonical class with each absolute deadline replaced by a slot.
+    pub fn class_shape(&self) -> Self {
+        Self::canonicalize(
+            Label {
+                confidentiality: mask_deadlines(self.confidentiality()),
+                integrity: self.integrity().to_vec(),
+            },
+            self.exchange_units
+                .iter()
+                .map(ExchangeUnit::class_shape)
+                .collect(),
+        )
+    }
+
+    /// Shares each whole unit across the labels installed in one dictionary.
+    pub(crate) fn intern_exchange_units(&mut self, units: &mut HashSet<ExchangeUnit>) {
+        for unit in &mut self.exchange_units {
+            if let Some(stored) = units.get(unit) {
+                *unit = stored.clone();
+            } else {
+                units.insert(unit.clone());
+            }
+        }
+    }
+
+    pub(crate) fn static_label(&self) -> Option<&Label> {
+        (self.exchange_units.is_empty() && !needs_time(self.confidentiality()))
+            .then_some(&self.plain)
+    }
+
+    pub(crate) fn join(&self, other: &Self) -> Self {
+        Self::canonicalize(
+            join_labels(&self.plain, &other.plain),
+            self.exchange_units
+                .iter()
+                .chain(&other.exchange_units)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub(crate) fn allows(&self, principal: &Principal<'_>) -> bool {
+        can_access(principal, &self.plain)
+            && self
+                .exchange_units
+                .iter()
+                .all(|unit| unit.allows(principal))
+    }
+
+    /// Tests whether the two confidentiality expressions flow in both directions.
+    pub fn confidentiality_equivalent(&self, other: &Self) -> bool {
+        self == other || (self.fits(other) && other.fits(self))
+    }
+
+    pub(crate) fn fits(&self, destination: &Self) -> bool {
+        if self.exchange_units.is_empty() && destination.exchange_units.is_empty() {
+            return can_write(&self.plain, &destination.plain);
+        }
+        // Lift the pinned clause comparison to the logical CNF without
+        // storing a distributed copy or changing how empty clauses compare.
+        self.clauses().all(|source| {
+            destination
+                .clauses()
+                .any(|target| clause_entails(&target, &source))
+        })
+    }
+
+    fn clauses(&self) -> impl Iterator<Item = Cow<'_, Clause>> {
+        self.plain.confidentiality.iter().map(Cow::Borrowed).chain(
+            self.exchange_units
+                .iter()
+                .flat_map(ExchangeUnit::clauses)
+                .map(Cow::Owned),
+        )
+    }
+}
+
+impl TryFrom<Label> for FactoredLabel {
+    type Error = KernelFault;
+
+    fn try_from(label: Label) -> Result<Self, Self::Error> {
+        Self::new(label, Vec::new())
+    }
+}
+
+/// Requires expiry to be a separate conjunct as specified by §3.1.8.
+fn validate_expiry_clauses(clauses: &[Clause]) -> Result<(), KernelFault> {
+    if clauses.iter().any(|clause| {
+        clause.len() > 1 && clause.iter().any(|atom| matches!(atom, Atom::Expires(_)))
+    }) {
+        return Err(KernelFault::InvalidExpiryClause);
+    }
+    Ok(())
+}
+
+pub(crate) fn needs_time(clauses: &[Clause]) -> bool {
+    clauses
+        .iter()
+        .flatten()
+        .any(|atom| matches!(atom, Atom::Expires(_) | Atom::Ttl(_)))
+}
+
+fn has_deadlines(clauses: &[Clause]) -> bool {
+    clauses
+        .iter()
+        .flatten()
+        .any(|atom| matches!(atom, Atom::Expires(_)))
+}
+
+// This shape is used only for identity. Every expiry has the same marker.
+fn mask_deadlines(clauses: &[Clause]) -> Confidentiality {
+    clauses
+        .iter()
+        .map(|clause| {
+            clause
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Expires(_) => Atom::Expires(0),
+                    other => other.clone(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn clause_entails(stronger: &Clause, weaker: &Clause) -> bool {
+    is_more_restrictive_cnf(std::slice::from_ref(weaker), std::slice::from_ref(stronger))
+}
+
+/// Applies §3.1.8's clause-granular deduplication and subset absorption to
+/// resolved clauses. Ordered alternatives keep their original atom identities.
+fn normalize_confidentiality(mut clauses: Confidentiality) -> Confidentiality {
+    for clause in &mut clauses {
+        clause.sort_unstable();
+        clause.dedup();
+    }
+    clauses.sort_unstable();
+    clauses.dedup();
+    let mut index = 0;
+    while index < clauses.len() {
+        let current = &clauses[index];
+        if clauses.iter().any(|clause| {
+            clause.len() < current.len()
+                && clause
+                    .iter()
+                    .all(|atom| current.binary_search(atom).is_ok())
+        }) {
+            clauses.remove(index);
+        } else {
+            index += 1;
+        }
+    }
+    clauses
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::LabelDictionary;
+
+    #[test]
+    fn rejects_disjunctive_expiry_in_each_exchange_component() {
+        let mixed = vec![vec![Atom::User("did:key:alice".into()), Atom::Expires(30)]];
+        for unit in [
+            ExchangeUnit::new(mixed.clone(), vec![], vec![]),
+            ExchangeUnit::new(vec![], mixed.clone(), vec![]),
+            ExchangeUnit::new(vec![], vec![], mixed),
+        ] {
+            assert_eq!(unit, Err(KernelFault::InvalidExpiryClause));
+        }
+    }
+
+    #[test]
+    fn interns_one_exchange_unit_across_different_labels() {
+        let unit = || {
+            ExchangeUnit::new(
+                vec![vec![Atom::User("did:key:alice".into())]],
+                vec![vec![Atom::User("did:key:bob".into())]],
+                vec![vec![Atom::Expires(100)]],
+            )
+            .unwrap()
+        };
+        let mut dictionary = LabelDictionary::new();
+        let unit_only = dictionary
+            .intern(FactoredLabel::new(Label::default(), vec![unit()]).unwrap())
+            .unwrap();
+        let with_clause = dictionary
+            .intern(
+                FactoredLabel::new(
+                    Label {
+                        confidentiality: vec![vec![Atom::User("did:key:carol".into())]],
+                        integrity: Vec::new(),
+                    },
+                    vec![unit()],
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        assert_ne!(unit_only.class_id(), with_clause.class_id());
+        let first = dictionary.get(unit_only.class_id()).unwrap();
+        let second = dictionary.get(with_clause.class_id()).unwrap();
+        assert!(Arc::ptr_eq(
+            &first.0.exchange_units()[0].parts,
+            &second.0.exchange_units()[0].parts,
+        ));
+    }
+}

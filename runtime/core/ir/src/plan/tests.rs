@@ -1,0 +1,1553 @@
+use super::*;
+
+const ROW: TypeId = TypeId(7);
+const RELATION: RelationId = RelationId(1);
+const FIELD: FieldId = FieldId(1);
+const QUERY: QueryId = QueryId(0);
+const VIEW: ViewId = ViewId(0);
+const HANDLER: HandlerId = HandlerId(0);
+const EFFECT: EffectId = EffectId(0);
+const POLICY: PolicyId = PolicyId(0);
+const SITE: SiteId = SiteId([5; 32]);
+
+fn empty_plan() -> Plan {
+    Plan {
+        executable: ExecutablePlan {
+            header: Header {
+                format_version: 1,
+                language_version: 1,
+                execution_profile: ProfileHash([0; 32]),
+                lineage: LineageId([0; 32]),
+            },
+            types: Vec::new(),
+            relations: PlanTable::new(),
+            inputs: PlanTable::new(),
+            queries: PlanTable::new(),
+            views: PlanTable::new(),
+            constants: Vec::new(),
+            functions: Vec::new(),
+            handlers: PlanTable::new(),
+            rules: PlanTable::new(),
+            effects: PlanTable::new(),
+            templates: PlanTable::new(),
+            sub_plans: PlanTable::new(),
+            policies: PlanTable::new(),
+            labels: PlanTable::new(),
+            interface: InterfaceDef::default(),
+        },
+        debug: None,
+    }
+}
+
+fn typed(ty: u32) -> FieldType {
+    FieldType {
+        ty: TypeId(ty),
+        optional: false,
+        requires_integrity: None,
+    }
+}
+
+fn edge(node: u32) -> QueryEdge {
+    QueryEdge {
+        node: NodeId(node),
+        row_type: ROW,
+    }
+}
+
+fn use_field() -> FieldUse {
+    FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    }
+}
+
+fn window() -> Window {
+    Window {
+        order: vec![
+            OrderKey {
+                column: OrderColumn::InputOrder,
+                direction: Direction::Ascending,
+            },
+            OrderKey {
+                column: OrderColumn::RowIdentity,
+                direction: Direction::Ascending,
+            },
+        ],
+        anchor: WindowAnchor::Start,
+        direction: Direction::Ascending,
+        offset: None,
+        count: QueryArgument::Parameter { id: ParameterId(2) },
+    }
+}
+
+fn export_name() -> ExportName {
+    ExportName {
+        current: "entry".into(),
+        former: PlanKeys::from(["item".into()]),
+    }
+}
+
+fn debug_info() -> DebugInfo {
+    DebugInfo {
+        compiler_version: "1.0".into(),
+        files: vec!["source.tsx".into()],
+        spans: vec![SourceSpan {
+            file: 0,
+            start: 7,
+            length: 6,
+        }],
+        diagnostics: vec![Diagnostic {
+            severity: DiagnosticSeverity::Notice,
+            message: "Possible scan".into(),
+            span: Some(0),
+            related: vec![],
+        }],
+        author_names: PlanMap::from([(
+            DebugEntity::Function {
+                function: FunctionId(0),
+            },
+            "reduce".into(),
+        )]),
+        influences: PlanMap::from([(
+            InstructionSite {
+                function: FunctionId(0),
+                block_path: vec![1],
+                instruction: 0,
+            },
+            vec![Influence {
+                span: 0,
+                kind: InfluenceKind::Branch,
+                call_chain: vec![],
+            }],
+        )]),
+    }
+}
+
+fn generated_plan(seed: u32) -> Plan {
+    let mut plan = empty_plan();
+    let executable = &mut plan.executable;
+    let parameter = Parameter {
+        id: ParameterId(2),
+        ty: TypeId(2),
+        source: ParameterSource::Caller,
+    };
+    let effects = EffectSummary {
+        reads: ReadSummary {
+            relations: PlanKeys::from([RELATION]),
+            fields: PlanKeys::from([use_field()]),
+            ..ReadSummary::default()
+        },
+        writes: PlanKeys::from([use_field()]),
+        writes_through_parameters: PlanTable::from([(ParameterId(1), PlanKeys::from([FIELD]))]),
+        creates: PlanKeys::from([RELATION]),
+        creates_instances: PlanKeys::from([SubPlanUseId(0)]),
+        removes: PlanKeys::from([RELATION]),
+        effects: PlanKeys::from([EFFECT]),
+        sends: PlanKeys::from([EventTarget::Handler { handler: HANDLER }]),
+        context: PlanKeys::from([ContextValue::Time]),
+    };
+    let work = WorkCounts {
+        rows_returned: true,
+        changes_since_read: true,
+        relations_scanned: PlanKeys::new(),
+        reference_hops: 1,
+        other_spaces: 0,
+        first_result_round_trips: 1,
+    };
+    let label = LabelExpr::Field { field: use_field() };
+    executable.types = vec![
+        TypeDef::Unit,
+        TypeDef::Bool,
+        TypeDef::Number,
+        TypeDef::String,
+        TypeDef::Array { element: TypeId(3) },
+        TypeDef::Union {
+            cases: PlanTable::from([(0, TypeId(0)), (1, TypeId(4))]),
+        },
+        TypeDef::Record {
+            fields: PlanTable::from([(0, typed(5))]),
+        },
+        TypeDef::Row {
+            fields: PlanTable::from([(FIELD, typed(6)), (FieldId(2), typed(5))]),
+        },
+        TypeDef::Signature {
+            parameters: vec![ROW],
+            result: TypeId(0),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field: FIELD,
+            },
+        },
+        TypeDef::Reference {
+            kind: RefKind::Members {
+                interface: InterfaceId(0),
+            },
+        },
+        TypeDef::Available { value: TypeId(3) },
+    ];
+    executable.constants = vec![
+        Constant::Value {
+            ty: TypeId(6),
+            value: Literal::Record {
+                fields: vec![LiteralField {
+                    field: 0,
+                    value: Literal::Union {
+                        tag: 1,
+                        payload: Box::new(Literal::Array {
+                            elements: vec![Literal::String {
+                                value: Text::from_utf16(&[seed as u16, 0xd800, 0x61]),
+                            }],
+                        }),
+                    },
+                }],
+            },
+        },
+        Constant::Value {
+            ty: TypeId(2),
+            value: Literal::Number {
+                value: Number::new(match seed % 4 {
+                    0 => f64::NAN,
+                    1 => -0.0,
+                    2 => f64::INFINITY,
+                    _ => f64::from(seed),
+                }),
+            },
+        },
+        Constant::Regex {
+            source: "a+".into(),
+            global: false,
+            ignore_case: true,
+            multiline: false,
+            dot_all: false,
+            unicode: true,
+        },
+    ];
+    let relation = RelationDef {
+        row_type: ROW,
+        kind: RowKind::Record,
+        scope: match seed % 3 {
+            0 => Scope::PerSpace,
+            1 => Scope::PerUser,
+            _ => Scope::PerSession,
+        },
+        fields: PlanTable::from([
+            (
+                FIELD,
+                FieldDef {
+                    ty: typed(6),
+                    nested_path: None,
+                    storage: StorageClass::Packed,
+                    default: Some(ConstantId(0)),
+                    floor: None,
+                    write_ceiling: None,
+                },
+            ),
+            (
+                FieldId(2),
+                FieldDef {
+                    ty: typed(5),
+                    nested_path: Some(NestedPath {
+                        root: FIELD,
+                        members: vec![NestedMember::RecordField { slot: 0 }],
+                    }),
+                    storage: StorageClass::Column,
+                    default: None,
+                    floor: Some(POLICY),
+                    write_ceiling: Some(POLICY),
+                },
+            ),
+        ]),
+        owner_column: None,
+        policies: RelationPolicies::default(),
+        allow_skip: seed.is_multiple_of(2),
+        indexes: PlanTable::from([
+            (
+                SearchIndexId(0),
+                IndexDef::Text {
+                    site: SITE,
+                    fields: vec![TextSearchField {
+                        column: FIELD,
+                        weight: Number::new(1.0),
+                    }],
+                    filter: None,
+                },
+            ),
+            (
+                SearchIndexId(1),
+                IndexDef::Vector {
+                    site: SiteId([6; 32]),
+                    key: FIELD,
+                    metric: Metric::Cosine,
+                    filter: None,
+                },
+            ),
+        ]),
+        source: RelationSource::Stored,
+    };
+    executable.relations.insert(RELATION, relation.clone());
+    executable.relations.insert(
+        RelationId(2),
+        RelationDef {
+            source: RelationSource::Interface {
+                collection: CollectionSource::Binding { input: InputId(1) },
+                interface: InterfaceId(0),
+                fields: PlanMap::from([(FIELD, ExportFieldId(0))]),
+            },
+            ..relation.clone()
+        },
+    );
+    executable.relations.insert(
+        RelationId(3),
+        RelationDef {
+            source: RelationSource::Derived {
+                query: QUERY,
+                key: vec![FIELD],
+                kind: DerivedKind::Kept,
+            },
+            ..relation
+        },
+    );
+    executable.inputs.insert(
+        InputId(1),
+        InputDef {
+            ty: TypeId(10),
+            kind: InputKind::Reference {
+                reads: PlanKeys::from([FIELD]),
+                writes: PlanKeys::new(),
+            },
+            default: None,
+            requires_integrity: Some(POLICY),
+        },
+    );
+    executable.queries.insert(
+        QUERY,
+        QueryDef {
+            parameters: vec![
+                parameter.clone(),
+                Parameter {
+                    id: ParameterId(3),
+                    ty: TypeId(3),
+                    source: ParameterSource::Viewer,
+                },
+            ],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: RELATION },
+                },
+                QueryNode {
+                    row_type: ROW,
+                    operator: if seed.is_multiple_of(2) {
+                        Operator::TextSearch {
+                            from: edge(0),
+                            index: SearchIndexId(0),
+                            text: QueryArgument::Parameter { id: ParameterId(2) },
+                            mode: TextMatch::All,
+                            prefix: true,
+                        }
+                    } else {
+                        Operator::Nearest {
+                            from: edge(0),
+                            index: SearchIndexId(1),
+                            target: QueryArgument::Parameter { id: ParameterId(2) },
+                        }
+                    },
+                },
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Window {
+                        from: edge(1),
+                        spec: window(),
+                    },
+                },
+            ],
+            output: edge(2),
+            viewer_dependent: true,
+            inputs: PlanKeys::from([
+                ViewInput::Relation { relation: RELATION },
+                ViewInput::Viewer,
+            ]),
+            identity: ElementIdentity::Input { from: NodeId(0) },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Incremental,
+            guards: vec![GuardedInput {
+                parameter: ParameterId(2),
+                path: vec![FIELD],
+                consumer: FunctionId(1),
+            }],
+        },
+    );
+    executable.views.insert(
+        VIEW,
+        ViewDef {
+            query: QUERY,
+            row_type: ROW,
+            demand: match seed % 3 {
+                0 => Demand::Maintained,
+                1 => Demand::Parked,
+                _ => Demand::Cold,
+            },
+            inputs: executable.queries[&QUERY].inputs.clone(),
+            kept: Some(RelationId(3)),
+            template: Some(TemplateId(0)),
+            label: label.clone(),
+        },
+    );
+    let unit_block = Block {
+        parameters: vec![],
+        result: None,
+        instructions: vec![],
+        exit: Exit::Yield { value: None },
+    };
+    let arm = Arm {
+        arguments: vec![],
+        body: unit_block.clone(),
+    };
+    executable.functions = vec![
+        Function {
+            signature: TypeId(8),
+            kind: FunctionKind::Handler,
+            locals: vec![TypeId(2)],
+            body: Block {
+                parameters: vec![ROW],
+                result: None,
+                instructions: vec![
+                    Instruction {
+                        result: Some(TypeId(2)),
+                        operation: Operation::Constant {
+                            constant: ConstantId(1),
+                        },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::LocalSet {
+                            local: LocalId(0),
+                            value: ValueId(1),
+                        },
+                    },
+                    Instruction {
+                        result: Some(TypeId(1)),
+                        operation: Operation::RowExists { row: ValueId(0) },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::If {
+                            condition: ValueId(2),
+                            yes: Box::new(arm.clone()),
+                            no: Box::new(arm),
+                        },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::Loop {
+                            initial: vec![],
+                            body: Box::new(unit_block),
+                        },
+                    },
+                    Instruction {
+                        result: None,
+                        operation: Operation::Call {
+                            function: FunctionId(1),
+                            arguments: vec![ValueId(0)],
+                        },
+                    },
+                ],
+                exit: Exit::Return { value: None },
+            },
+            effects: effects.clone(),
+            calls: PlanKeys::from([FunctionId(1)]),
+            result_label: label.clone(),
+        },
+        Function {
+            signature: TypeId(8),
+            kind: FunctionKind::Pure,
+            locals: vec![],
+            body: Block {
+                parameters: vec![ROW],
+                result: None,
+                instructions: vec![Instruction {
+                    result: Some(TypeId(6)),
+                    operation: Operation::RowGet {
+                        row: ValueId(0),
+                        field: FIELD,
+                    },
+                }],
+                exit: Exit::Return { value: None },
+            },
+            effects: EffectSummary {
+                reads: effects.reads.clone(),
+                ..EffectSummary::default()
+            },
+            calls: PlanKeys::new(),
+            result_label: label.clone(),
+        },
+    ];
+    executable.handlers.insert(
+        HANDLER,
+        HandlerDef {
+            function: FunctionId(0),
+            argument_row_type: ROW,
+            result: TypeId(0),
+            state: PlanTable::from([(ParameterId(1), InputId(1))]),
+            exported_verb: Some(VerbId(0)),
+            effects: effects.clone(),
+        },
+    );
+    executable.rules.insert(
+        RuleId(0),
+        RuleDef {
+            query: QUERY,
+            trigger: RuleTrigger::Change,
+            handler: HANDLER,
+            principal: RulePrincipal::InstanceOwner,
+            mode: RuleMode::LatestState,
+            budget: RuleBudget {
+                fuel: u64::from(seed) + 500,
+                effects: 1,
+                interval_seconds: 30,
+            },
+        },
+    );
+    executable.effects.insert(
+        EFFECT,
+        EffectDef {
+            sink: "registry-key".into(),
+            request: FunctionId(1),
+            response: TypeId(3),
+            repeatable: false,
+            receiver: HANDLER,
+            request_label: label.clone(),
+        },
+    );
+    executable.templates.insert(
+        TemplateId(0),
+        TemplateDef {
+            view: VIEW,
+            root: TemplateNode::Element {
+                tag: "button".into(),
+                attributes: PlanTable::new(),
+                children: vec![TemplateNode::Hole { hole: HoleId(0) }],
+                events: PlanTable::from([(
+                    "click".into(),
+                    EventBinding {
+                        target: EventBindingTarget::Handler { handler: HANDLER },
+                        argument_row_type: ROW,
+                        arguments: PlanTable::from([(
+                            FIELD,
+                            EventArgument::Column { field: FIELD },
+                        )]),
+                        lookups: vec![],
+                        session_reads: PlanKeys::from([use_field()]),
+                        prediction: Prediction::Predict {
+                            holes: PlanKeys::from([HoleId(0)]),
+                        },
+                    },
+                )]),
+            },
+            holes: PlanTable::from([(
+                HoleId(0),
+                Hole {
+                    field: FIELD,
+                    ty: TypeId(3),
+                    sink: SinkClass::Text,
+                },
+            )]),
+        },
+    );
+    executable.sub_plans.insert(
+        SubPlanUseId(0),
+        SubPlanUse {
+            site: SITE,
+            target: SubPlanTarget::Reference {
+                interface: InterfaceId(0),
+            },
+            bindings: PlanTable::from([(InputId(1), Binding::Column { field: FIELD })]),
+            mode: SubPlanMode::PerRow { query: QUERY },
+        },
+    );
+    let atom = |kind, value: &'static str| PolicyAtom {
+        kind,
+        parameters: vec![AtomParameter::Principal {
+            value: value.into(),
+        }],
+        guards: PlanTable::from([(0, AtomParameter::Field { field: use_field() })]),
+        evidence: PlanTable::new(),
+    };
+    executable.policies.insert(
+        POLICY,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: PlanKeys::from([PolicyClause {
+                    alternatives: PlanKeys::from([atom(0, "first"), atom(0, "second")]),
+                }]),
+            },
+            integrity: IntegrityExpr::Atom {
+                atom: atom(1, "source"),
+            },
+            authorship: Some(atom(0, "author")),
+            represented_principal: Some(atom(0, "subject")),
+            authorized_writers: None,
+        },
+    );
+    executable.labels.insert(
+        LabelTarget::ElementExistence {
+            query: QUERY,
+            node: NodeId(2),
+        },
+        label.clone(),
+    );
+    executable.interface.outputs.insert(
+        VIEW,
+        ExportOutput {
+            name: export_name(),
+            row_type: ROW,
+            fields: PlanTable::from([(
+                ExportFieldId(0),
+                ExportField {
+                    name: export_name(),
+                    field: FIELD,
+                    ty: typed(6),
+                },
+            )]),
+            label,
+        },
+    );
+    executable.interface.queries.insert(
+        ExportQueryId(0),
+        ExportQuery {
+            name: export_name(),
+            query: QUERY,
+            parameters: vec![parameter],
+            row_type: ROW,
+            work: work.clone(),
+        },
+    );
+    executable.interface.verbs.insert(
+        VerbId(0),
+        ExportVerb {
+            name: export_name(),
+            handler: HANDLER,
+            argument_row_type: ROW,
+            result: TypeId(0),
+            effects,
+            caller_requirements: Some(POLICY),
+            work,
+        },
+    );
+    executable.interface.requires.insert(
+        InterfaceId(0),
+        MinimumInterface {
+            inputs: PlanTable::new(),
+            outputs: PlanTable::from([(
+                ExportFieldId(0),
+                ContractField {
+                    name: export_name(),
+                    ty: typed(11),
+                },
+            )]),
+            queries: PlanTable::new(),
+            verbs: PlanTable::new(),
+            allow_skip: false,
+        },
+    );
+    if seed.is_multiple_of(2) {
+        plan.debug = Some(debug_info());
+    }
+    plan
+}
+
+#[test]
+fn generated_plans_round_trip_each_section() {
+    for seed in 0..64 {
+        let plan = generated_plan(seed);
+        let bytes = encode_plan(&plan).unwrap();
+        assert_eq!(encode_plan(&plan).unwrap(), bytes);
+        let decoded = decode_plan(&bytes).unwrap();
+        assert_eq!(decoded, plan);
+        assert_eq!(encode_plan(&decoded).unwrap(), bytes);
+        let executable = encode_executable(&plan.executable).unwrap();
+        assert!(bytes.starts_with(&executable));
+        assert_eq!(decode_executable(&executable).unwrap(), plan.executable);
+    }
+}
+
+#[test]
+fn derived_operators_and_output_traces_encode_permanent_sites() {
+    let site = SiteId(std::array::from_fn(|i| 0xa0 + i as u8));
+    let key = FunctionId(1);
+    for (operator, identity, operator_prefix, trace_prefix) in [
+        (
+            Operator::Join {
+                left: edge(0),
+                right: edge(1),
+                on: vec![],
+                kind: JoinKind::Inner,
+                site,
+            },
+            ElementIdentity::Join {
+                left: NodeId(0),
+                right: NodeId(1),
+                site,
+            },
+            &[5, 0, 7, 1, 7, 0, 0][..],
+            &[2, 0, 1][..],
+        ),
+        (
+            Operator::Group {
+                from: edge(1),
+                key,
+                aggregates: PlanTable::new(),
+                site,
+            },
+            ElementIdentity::Group { key, site },
+            &[6, 1, 7, 1, 0],
+            &[3, 1],
+        ),
+        (
+            Operator::Distinct {
+                from: edge(1),
+                key,
+                site,
+            },
+            ElementIdentity::Distinct { key, site },
+            &[13, 1, 7, 1],
+            &[4, 1],
+        ),
+        (
+            Operator::Map {
+                from: edge(1),
+                function: FunctionId(0),
+                sub_key: Some(SubKey { key, site }),
+            },
+            ElementIdentity::SubKey {
+                from: NodeId(1),
+                key,
+                site,
+            },
+            &[4, 1, 7, 0, 1, 1],
+            &[5, 1, 1],
+        ),
+    ] {
+        let mut plan = generated_plan(1);
+        let query = plan.executable.queries.get_mut(&QUERY).unwrap();
+        query.nodes[2].operator = operator;
+        query.identity = identity;
+
+        let bytes = encode_plan(&plan).unwrap();
+        for prefix in [operator_prefix, trace_prefix] {
+            let expected = [prefix, site.0.as_slice()].concat();
+            assert!(
+                bytes
+                    .windows(expected.len())
+                    .any(|window| window == expected)
+            );
+        }
+        assert_eq!(decode_plan(&bytes).unwrap(), plan);
+    }
+}
+
+#[test]
+fn template_events_encode_local_handlers_and_passed_references() {
+    let verb = InputId(130);
+    let writable_column = FieldId(3);
+    let mut plan = generated_plan(1);
+    let verb_type = TypeId(plan.executable.types.len() as u32);
+    plan.executable.types.push(TypeDef::Reference {
+        kind: RefKind::Verb {
+            signature: TypeId(8),
+        },
+    });
+    plan.executable.inputs.insert(
+        verb,
+        InputDef {
+            ty: verb_type,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let TypeDef::Row { fields } = &mut plan.executable.types[ROW.0 as usize] else {
+        panic!("expected a row");
+    };
+    fields.insert(writable_column, typed(9));
+
+    for (target, prefix) in [
+        (
+            EventBindingTarget::Handler { handler: HANDLER },
+            &[0, 0][..],
+        ),
+        (
+            EventBindingTarget::VerbRef {
+                reference: Binding::Input { input: verb },
+            },
+            &[1, 0, 130, 1],
+        ),
+        (
+            EventBindingTarget::FieldRef {
+                reference: Binding::Column {
+                    field: writable_column,
+                },
+            },
+            &[2, 4, 3],
+        ),
+    ] {
+        let template = plan.executable.templates.get_mut(&TemplateId(0)).unwrap();
+        let TemplateNode::Element { events, .. } = &mut template.root else {
+            panic!("expected an element");
+        };
+        events.values_mut().next().unwrap().target = target;
+        let bytes = encode_plan(&plan).unwrap();
+        let expected = [b"\x05click".as_slice(), prefix, &[ROW.0 as u8]].concat();
+        assert!(
+            bytes
+                .windows(expected.len())
+                .any(|window| window == expected)
+        );
+        assert_eq!(decode_plan(&bytes).unwrap(), plan);
+    }
+}
+
+#[test]
+fn plan_hash_excludes_the_entire_debug_frame() {
+    let mut plan = generated_plan(0);
+    let original_hash = plan_hash(&plan).unwrap();
+    let original_bytes = encode_plan(&plan).unwrap();
+    let debug = plan.debug.as_mut().unwrap();
+    debug.files[0] = "elsewhere.ts".into();
+    debug.spans[0].start = 13;
+    debug.diagnostics[0].message = "Other diagnostic".into();
+    debug.author_names.clear();
+    debug.influences.clear();
+    debug.compiler_version = "2.0".into();
+    let revised_bytes = encode_plan(&plan).unwrap();
+    assert_ne!(revised_bytes, original_bytes);
+    assert_ne!(
+        revised_bytes[revised_bytes.len() - 32..],
+        original_bytes[original_bytes.len() - 32..]
+    );
+    assert_eq!(plan_hash(&plan).unwrap(), original_hash);
+    plan.debug = None;
+    assert_eq!(plan_hash(&plan).unwrap(), original_hash);
+}
+
+#[test]
+fn plan_hash_changes_when_an_executable_section_changes() {
+    let plan = generated_plan(0);
+    let original = plan_hash(&plan).unwrap();
+    let mutations: [fn(&mut ExecutablePlan); 16] = [
+        |p| p.header.language_version += 1,
+        |p| p.types.push(TypeDef::Unit),
+        |p| p.relations.get_mut(&RELATION).unwrap().allow_skip = false,
+        |p| p.inputs.clear(),
+        |p| p.queries.get_mut(&QUERY).unwrap().output.row_type = TypeId(2),
+        |p| p.views.get_mut(&VIEW).unwrap().demand = Demand::Cold,
+        |p| {
+            p.constants.pop();
+        },
+        |p| {
+            p.functions[0].body.instructions[0].operation = Operation::Constant {
+                constant: ConstantId(0),
+            }
+        },
+        |p| {
+            p.handlers
+                .get_mut(&HANDLER)
+                .unwrap()
+                .effects
+                .context
+                .remove(&ContextValue::Time);
+        },
+        |p| p.rules.clear(),
+        |p| p.effects.get_mut(&EFFECT).unwrap().repeatable = true,
+        |p| p.templates.clear(),
+        |p| p.sub_plans.clear(),
+        |p| p.policies.get_mut(&POLICY).unwrap().authorship = None,
+        |p| p.labels.clear(),
+        |p| p.interface.verbs.clear(),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = plan.clone();
+        mutate(&mut changed.executable);
+        assert_ne!(plan_hash(&changed).unwrap(), original, "section {index}");
+    }
+}
+
+#[test]
+fn rejects_truncation_trailing_bytes_unknown_tags_and_padded_integers() {
+    let mut plan = generated_plan(0);
+    let mut bytes = encode_plan(&plan).unwrap();
+    for end in 0..bytes.len() {
+        assert!(
+            decode_plan(&bytes[..end]).is_err(),
+            "prefix of length {end}"
+        );
+    }
+    bytes.push(0);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::TrailingBytes));
+
+    plan.debug = None;
+    let mut bytes = encode_plan(&plan).unwrap();
+    *bytes.last_mut().unwrap() = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(2)));
+
+    bytes.splice(5..6, [0x81, 0x00]);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidInteger));
+
+    let mut bytes = encode_plan(&plan).unwrap();
+    bytes[5] = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnsupportedFormat));
+}
+
+#[test]
+fn debug_hash_binds_the_attachment_to_the_executable() {
+    let mut bytes = encode_plan(&generated_plan(0)).unwrap();
+    bytes[6] = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidDebugHash));
+
+    let mut bytes = encode_plan(&generated_plan(0)).unwrap();
+    let last = bytes.last_mut().unwrap();
+    *last ^= 1;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidDebugHash));
+}
+
+#[test]
+fn rejects_noncanonical_sets_maps_and_over_limit_counts() {
+    // IDs 256 and 255 sort in this order by the encoded bytes, unlike Rust Ord.
+    let mut plan = empty_plan();
+    plan.executable.interface.collection_reads.insert(
+        HandlerId(0),
+        PlanMap::from([
+            (InputId(255), CollectionRead::Point),
+            (InputId(256), CollectionRead::Set),
+        ]),
+    );
+    let bytes = encode_plan(&plan).unwrap();
+    let start = bytes.len() - 7;
+    assert_eq!(&bytes[start..], &[128, 2, 2, 255, 1, 1, 0]);
+    let decoded = decode_plan(&bytes).unwrap();
+    let reads = &decoded.executable.interface.collection_reads[&HandlerId(0)];
+    assert_eq!(reads[&InputId(255)], CollectionRead::Point);
+    assert_eq!(reads[&InputId(256)], CollectionRead::Set);
+    assert_eq!(encode_plan(&decoded).unwrap(), bytes);
+    let mut reversed = bytes.clone();
+    reversed[start..start + 6].rotate_left(3);
+    assert_eq!(decode_plan(&reversed), Err(CodecError::UnorderedKey));
+    let mut duplicate = bytes;
+    duplicate[start + 3..start + 5].copy_from_slice(&[128, 2]);
+    assert_eq!(decode_plan(&duplicate), Err(CodecError::UnorderedKey));
+
+    plan.executable.interface.collection_reads.clear();
+    plan.executable.interface.relation_work.insert(
+        RELATION,
+        WorkCounts {
+            rows_returned: false,
+            changes_since_read: false,
+            relations_scanned: PlanKeys::from([RelationId(255), RelationId(256)]),
+            reference_hops: 0,
+            other_spaces: 0,
+            first_result_round_trips: 1,
+        },
+    );
+    let mut bytes = encode_plan(&plan).unwrap();
+    let position = bytes
+        .windows(5)
+        .position(|window| window == [2, 128, 2, 255, 1])
+        .unwrap();
+    bytes[position + 1..position + 5].rotate_left(2);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnorderedKey));
+
+    let mut bytes = encode_plan(&empty_plan()).unwrap();
+    bytes.splice(71..72, [0x81, 0x80, 0x04]); // Types count of 65,537.
+    assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
+}
+
+fn literal_plan(ty: TypeDef, value: Literal) -> Plan {
+    let mut plan = empty_plan();
+    plan.executable.types.push(ty);
+    plan.executable.constants.push(Constant::Value {
+        ty: TypeId(0),
+        value,
+    });
+    plan
+}
+
+#[test]
+fn optional_stored_fields_encode_undefined_and_reject_null_defaults() {
+    let mut plan = empty_plan();
+    plan.executable.types = vec![
+        TypeDef::Bool,
+        TypeDef::Optional { value: TypeId(0) },
+        TypeDef::Row {
+            fields: PlanTable::from([(FIELD, typed(1))]),
+        },
+    ];
+    plan.executable.relations.insert(
+        RELATION,
+        RelationDef {
+            row_type: TypeId(2),
+            kind: RowKind::Record,
+            scope: Scope::PerSpace,
+            fields: PlanTable::from([(
+                FIELD,
+                FieldDef {
+                    ty: typed(1),
+                    nested_path: None,
+                    storage: StorageClass::Packed,
+                    default: Some(ConstantId(0)),
+                    floor: None,
+                    write_ceiling: None,
+                },
+            )]),
+            owner_column: None,
+            policies: RelationPolicies::default(),
+            allow_skip: false,
+            indexes: PlanTable::new(),
+            source: RelationSource::Stored,
+        },
+    );
+    let empty = encode_plan(&empty_plan()).unwrap();
+    let mut prefix = empty[..71].to_vec();
+    prefix.extend([
+        3, 1, 15, 0, 16, 1, 1, 1, 0, 0, // Types
+        1, 1, 2, 0, 0, 1, // Relation up to its one field
+        1, 1, 0, 0, 0, 0, 1, 0, 0, 0, // Field with default constant 0
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // Remaining relation properties
+        0, 0, 0, // Inputs, queries, views
+        1, 0, 1, // One value constant of the optional type
+    ]);
+
+    for (value, literal) in [
+        (Literal::None, &[15][..]),
+        (
+            Literal::Some {
+                value: Box::new(Literal::Bool { value: false }),
+            },
+            &[16, 1, 0],
+        ),
+    ] {
+        plan.executable.constants = vec![Constant::Value {
+            ty: TypeId(1),
+            value,
+        }];
+        let mut expected = prefix.clone();
+        expected.extend(literal);
+        expected.extend(&empty[77..]); // Functions through the debug flag.
+        assert_eq!(encode_plan(&plan).unwrap(), expected);
+        assert_eq!(decode_plan(&expected).unwrap(), plan);
+    }
+
+    for removed_literal in [&[18][..], &[16, 18]] {
+        let mut bytes = prefix.clone();
+        bytes.extend(removed_literal);
+        bytes.extend(&empty[77..]);
+        assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(18)));
+    }
+
+    let mut bytes = encode_plan(&plan).unwrap();
+    bytes[72] = 24; // The retired null type tag inside the optional field type.
+    assert_eq!(decode_plan(&bytes), Err(CodecError::UnknownTag(24)));
+}
+
+#[test]
+fn rejects_function_local_null_in_stored_schemas() {
+    type SchemaCase = (&'static str, fn(&mut ExecutablePlan, TypeId));
+    let cases: [SchemaCase; 8] = [
+        ("row field", |plan, ty| {
+            let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+                panic!("expected a row type");
+            };
+            fields.get_mut(&FIELD).unwrap().ty = ty;
+        }),
+        ("stored field", |plan, ty| {
+            plan.relations
+                .get_mut(&RELATION)
+                .unwrap()
+                .fields
+                .get_mut(&FIELD)
+                .unwrap()
+                .ty
+                .ty = ty;
+        }),
+        ("relation default", |plan, ty| {
+            let Constant::Value {
+                ty: default_type, ..
+            } = &mut plan.constants[0]
+            else {
+                panic!("expected a default constant");
+            };
+            *default_type = ty;
+        }),
+        ("input", |plan, ty| {
+            plan.inputs.get_mut(&InputId(1)).unwrap().ty = ty;
+        }),
+        ("query parameter", |plan, ty| {
+            plan.queries.get_mut(&QUERY).unwrap().parameters[0].ty = ty;
+        }),
+        ("output", |plan, ty| {
+            plan.interface
+                .outputs
+                .get_mut(&VIEW)
+                .unwrap()
+                .fields
+                .get_mut(&ExportFieldId(0))
+                .unwrap()
+                .ty
+                .ty = ty;
+        }),
+        ("event", |plan, ty| {
+            plan.handlers.get_mut(&HANDLER).unwrap().argument_row_type = ty;
+        }),
+        ("template event", |plan, ty| {
+            let TemplateNode::Element { events, .. } =
+                &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+            else {
+                panic!("expected an element with a binding");
+            };
+            events.values_mut().next().unwrap().argument_row_type = ty;
+        }),
+    ];
+
+    for (name, declare_type) in cases {
+        let mut plan = generated_plan(1);
+        let optional = TypeId(plan.executable.types.len() as u32);
+        let union = TypeId(optional.0 + 1);
+        let leaf = TypeId(1);
+        plan.executable.types.extend([
+            TypeDef::Optional { value: union },
+            TypeDef::Union {
+                cases: PlanTable::from([(0, TypeId(3)), (1, leaf)]),
+            },
+        ]);
+        declare_type(&mut plan.executable, optional);
+        assert_rejects_stored_null(plan, leaf, name);
+    }
+}
+
+#[test]
+fn rejects_function_local_null_on_internal_query_edges() {
+    let mut plan = generated_plan(1);
+    let leaf = TypeId(1);
+    let optional = TypeId(plan.executable.types.len() as u32);
+    let nested = TypeId(optional.0 + 1);
+    plan.executable.types.extend([
+        TypeDef::Optional { value: leaf },
+        TypeDef::Array { element: optional },
+    ]);
+    let invalid = QueryEdge {
+        row_type: nested,
+        ..edge(1)
+    };
+    let join = |left, right| Operator::Join {
+        left,
+        right,
+        on: vec![],
+        kind: JoinKind::Inner,
+        site: SITE,
+    };
+
+    for (name, operator) in [
+        (
+            "window input",
+            Operator::Window {
+                from: QueryEdge {
+                    row_type: optional,
+                    ..edge(1)
+                },
+                spec: window(),
+            },
+        ),
+        (
+            "join left input",
+            join(
+                QueryEdge {
+                    row_type: nested,
+                    ..edge(0)
+                },
+                edge(1),
+            ),
+        ),
+        ("join right input", join(edge(0), invalid.clone())),
+        (
+            "union second input",
+            Operator::Union {
+                sources: vec![edge(0), invalid.clone()],
+            },
+        ),
+        (
+            "apply second input",
+            Operator::Apply {
+                sources: vec![edge(0), invalid],
+                function: FunctionId(0),
+            },
+        ),
+    ] {
+        let mut plan = plan.clone();
+        plan.executable.queries.get_mut(&QUERY).unwrap().nodes[2].operator = operator;
+        assert_rejects_stored_null(plan, leaf, name);
+    }
+}
+
+/// Checks both frame formats using the generated plan's Bool type as a wire fixture.
+fn assert_rejects_stored_null(mut plan: Plan, leaf: TypeId, name: &str) {
+    let mut bytes = encode_plan(&plan).unwrap();
+    let mut executable_bytes = encode_executable(&plan.executable).unwrap();
+
+    plan.executable.types[leaf.0 as usize] = TypeDef::FunctionLocal {
+        ty: FunctionType::Null,
+    };
+    let error = CodecError::FunctionLocalType(leaf);
+    assert_eq!(encode_plan(&plan), Err(error), "{name}");
+    assert_eq!(encode_executable(&plan.executable), Err(error), "{name}");
+
+    // Replace the encoded Bool leaf with the function-local type.
+    assert_eq!(bytes[73], 1);
+    bytes.splice(73..74, [25, 0]);
+    executable_bytes.splice(73..74, [25, 0]);
+    assert_eq!(decode_plan(&bytes), Err(error), "{name}");
+    assert_eq!(decode_executable(&executable_bytes), Err(error), "{name}");
+}
+
+#[test]
+fn function_local_null_and_undefined_round_trip_as_distinct_values() {
+    let mut plan = empty_plan();
+    let null = TypeId(0);
+    let string = TypeId(1);
+    let optional = TypeId(2);
+    let nullable = TypeId(3);
+    let signature = TypeId(4);
+    plan.executable.types = vec![
+        TypeDef::FunctionLocal {
+            ty: FunctionType::Null,
+        },
+        TypeDef::String,
+        TypeDef::Optional { value: string },
+        TypeDef::Union {
+            cases: PlanTable::from([(0, null), (1, string)]),
+        },
+        TypeDef::Signature {
+            parameters: vec![nullable],
+            result: optional,
+        },
+    ];
+    plan.executable.functions.push(Function {
+        signature,
+        kind: FunctionKind::Pure,
+        locals: vec![null],
+        body: Block {
+            parameters: vec![nullable],
+            result: Some(optional),
+            instructions: vec![
+                Instruction {
+                    result: Some(null),
+                    operation: Operation::Null,
+                },
+                Instruction {
+                    result: Some(optional),
+                    operation: Operation::OptionalNone,
+                },
+            ],
+            exit: Exit::Return {
+                value: Some(ValueId(2)),
+            },
+        },
+        effects: EffectSummary::default(),
+        calls: PlanKeys::new(),
+        result_label: LabelExpr::Join { terms: vec![] },
+    });
+
+    let bytes = encode_plan(&plan).unwrap();
+    assert_eq!(decode_plan(&bytes).unwrap(), plan);
+    assert_eq!(&bytes[71..74], &[5, 25, 0]); // Function-local null type.
+    assert!(bytes.windows(6).any(|bytes| bytes == [1, 0, 94, 1, 2, 17]));
+}
+
+#[test]
+fn record_literals_preserve_field_order_and_reject_duplicate_ids() {
+    let record = |last_field| {
+        literal_plan(
+            TypeDef::Record {
+                fields: PlanTable::from([(1, typed(1)), (2, typed(1)), (3, typed(1))]),
+            },
+            Literal::Record {
+                fields: vec![
+                    LiteralField {
+                        field: 2,
+                        value: Literal::Bool { value: true },
+                    },
+                    LiteralField {
+                        field: 1,
+                        value: Literal::Bool { value: false },
+                    },
+                    LiteralField {
+                        field: last_field,
+                        value: Literal::Bool { value: false },
+                    },
+                ],
+            },
+        )
+    };
+    let mut plan = record(3);
+    plan.executable.types.push(TypeDef::Bool);
+    let mut bytes = encode_plan(&plan).unwrap();
+    let record_bytes = [12, 3, 2, 1, 1, 1, 1, 0, 3, 1, 0];
+    let start = bytes
+        .windows(record_bytes.len())
+        .position(|window| window == record_bytes)
+        .unwrap();
+    assert_eq!(decode_plan(&bytes).unwrap(), plan);
+
+    let mut duplicate = record(2);
+    duplicate.executable.types.push(TypeDef::Bool);
+    assert_eq!(encode_plan(&duplicate), Err(CodecError::DuplicateField(2)));
+    bytes[start + 8] = 2;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::DuplicateField(2)));
+}
+
+#[test]
+fn rejects_noncanonical_floats_and_preserves_signed_zero() {
+    let number_plan = |value| {
+        literal_plan(
+            TypeDef::Number,
+            Literal::Number {
+                value: Number::new(value),
+            },
+        )
+    };
+    let nan = number_plan(f64::NAN);
+    let mut bytes = encode_plan(&nan).unwrap();
+    let canonical_nan = 0x7ff8_0000_0000_0000_u64.to_be_bytes();
+    let start = bytes
+        .windows(8)
+        .position(|window| window == canonical_nan)
+        .unwrap();
+    for bits in [
+        0x7ff8_0000_0000_0001_u64,
+        0x7ff0_0000_0000_0001,
+        0xfff8_0000_0000_0000,
+    ] {
+        bytes[start..start + 8].copy_from_slice(&bits.to_be_bytes());
+        assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidFloat));
+    }
+    let negative = number_plan(-0.0);
+    assert_ne!(plan_hash(&negative), plan_hash(&number_plan(0.0)));
+    assert_eq!(
+        decode_plan(&encode_plan(&negative).unwrap()).unwrap(),
+        negative
+    );
+}
+
+#[test]
+fn t_plan_23_extended_utf8_round_trips_distinct_strings() {
+    let string_plan = |units: &[u16]| {
+        literal_plan(
+            TypeDef::String,
+            Literal::String {
+                value: Text::from_utf16(units),
+            },
+        )
+    };
+    let cases = [
+        (
+            [0xd800],
+            [0xed, 0xa0, 0x80],
+            "306591cf57384be52a064d2467319d351d4acaf2e89e31b88e391e68d4a5d4b1",
+        ),
+        (
+            [0xfffd],
+            [0xef, 0xbf, 0xbd],
+            "a59050fe94e6237f24769f0db2370d8226c658708f25f2b89e8aa1455b43ece3",
+        ),
+    ];
+    for (units, wire_text, expected_hash) in cases {
+        let plan = string_plan(&units);
+        let bytes = encode_plan(&plan).unwrap();
+        assert!(
+            bytes
+                .windows(4)
+                .any(|window| window == [3, wire_text[0], wire_text[1], wire_text[2]])
+        );
+        let digest = plan_hash(&plan)
+            .unwrap()
+            .0
+            .map(|byte| format!("{byte:02x}"))
+            .concat();
+        assert_eq!(digest, expected_hash);
+        let decoded = decode_plan(&bytes).unwrap();
+        assert_eq!(decoded, plan);
+    }
+    assert_ne!(
+        plan_hash(&string_plan(&[0xd800])),
+        plan_hash(&string_plan(&[0xfffd]))
+    );
+
+    let plan = string_plan(&[0xd83d, 0xde03]);
+    let bytes = encode_plan(&plan).unwrap();
+    let start = bytes
+        .windows(5)
+        .position(|window| window == [4, 0xf0, 0x9f, 0x98, 0x83])
+        .unwrap();
+    for invalid in [
+        &[6, 0xed, 0xa0, 0xbd, 0xed, 0xb8, 0x83][..], // Non-canonical surrogate pair.
+        &[2, 0xc0, 0x80],                             // Overlong NUL.
+        &[2, 0xed, 0xa0],                             // Incomplete surrogate.
+        &[4, 0xf4, 0x90, 0x80, 0x80],                 // Above Unicode.
+    ] {
+        let mut malformed = bytes.clone();
+        malformed.splice(start..start + 5, invalid.iter().copied());
+        assert_eq!(decode_plan(&malformed), Err(CodecError::InvalidText));
+    }
+}
+
+#[test]
+fn rejects_integer_overflow_and_unknown_section_tags() {
+    let bytes = encode_plan(&empty_plan()).unwrap();
+    for malformed in [
+        &[0xff, 0xff, 0xff, 0xff, 0x10][..], // Greater than u32::MAX.
+        &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02], // Greater than u64::MAX.
+    ] {
+        let mut invalid = bytes.clone();
+        invalid.splice(6..7, malformed.iter().copied());
+        assert_eq!(decode_plan(&invalid), Err(CodecError::InvalidInteger));
+    }
+
+    let mut invalid = bytes;
+    invalid.splice(71..72, [1, 255]);
+    assert_eq!(decode_plan(&invalid), Err(CodecError::UnknownTag(255)));
+}
+
+#[test]
+fn rejects_nonfinite_vector_components_and_invalid_debug_utf8() {
+    let plan = literal_plan(
+        TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+        Literal::Vector {
+            origin: VectorOrigin::Numbers,
+            components: vec![Component::new(1.0).unwrap()],
+        },
+    );
+    let mut bytes = encode_plan(&plan).unwrap();
+    let finite = 1.0_f32.to_be_bytes();
+    let start = bytes
+        .windows(4)
+        .position(|window| window == finite)
+        .unwrap();
+    bytes[start..start + 4].copy_from_slice(&f32::INFINITY.to_be_bytes());
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidFloat));
+
+    let mut plan = empty_plan();
+    plan.debug = Some(debug_info());
+    let mut bytes = encode_plan(&plan).unwrap();
+    let debug_start = encode_executable(&plan.executable).unwrap().len() + 1;
+    bytes[debug_start + 1] = 0xff;
+    assert_eq!(decode_plan(&bytes), Err(CodecError::InvalidText));
+}
+
+#[test]
+fn enforces_depth_and_total_entry_limits_on_both_paths() {
+    let mut value = Literal::Unit;
+    for _ in 0..64 {
+        value = Literal::Some {
+            value: Box::new(value),
+        };
+    }
+    let plan = literal_plan(TypeDef::Unit, value);
+    assert_eq!(encode_plan(&plan), Err(CodecError::LimitExceeded));
+
+    let plan = literal_plan(TypeDef::Unit, Literal::Unit);
+    let mut bytes = encode_plan(&plan).unwrap();
+    const LITERAL: usize = 80;
+    assert_eq!(bytes[LITERAL], 0);
+    bytes.splice(LITERAL..LITERAL, [16; 64]);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
+
+    let mut plan = empty_plan();
+    let full_list = vec![Literal::Unit; 65_536];
+    plan.executable.constants = (0..4)
+        .map(|_| Constant::Value {
+            ty: TypeId(0),
+            value: Literal::Array {
+                elements: full_list.clone(),
+            },
+        })
+        .collect();
+    assert_eq!(encode_plan(&plan), Err(CodecError::LimitExceeded));
+
+    let mut bytes = encode_plan(&empty_plan()).unwrap();
+    const CONSTANTS: usize = 76;
+    assert_eq!(bytes[CONSTANTS], 0);
+    let mut section = vec![4];
+    for _ in 0..4 {
+        section.extend([0, 0, 14, 128, 128, 4]);
+        section.extend([0; 65_536]);
+    }
+    bytes.splice(CONSTANTS..CONSTANTS + 1, section);
+    assert_eq!(decode_plan(&bytes), Err(CodecError::LimitExceeded));
+}
+
+// T-LIFE-15. RULING-PENDING(LABEL-97).
+fn succession(bundle_hash: Option<[u8; 32]>) -> Succession {
+    Succession {
+        lineage: LineageId([1; 32]),
+        predecessor_plan_hash: PlanHash([2; 32]),
+        successor_plan_hash: PlanHash([3; 32]),
+        bundle_hash,
+        signer: [5; 32],
+    }
+}
+
+#[test]
+fn t_life_15_succession_frames_pin_the_signed_bytes_for_both_bundle_cases() {
+    for bundle in [None, Some([4; 32])] {
+        let mut expected = b"cf-succession\n".to_vec();
+        expected.extend([1; 32]);
+        expected.extend([2; 32]);
+        expected.extend([3; 32]);
+        if bundle.is_some() {
+            expected.push(1);
+            expected.extend([4; 32]);
+        } else {
+            expected.push(0);
+        }
+        expected.extend([5; 32]);
+        let statement = succession(bundle)
+            .sign(|message| {
+                assert_eq!(message, expected);
+                [6; 64]
+            })
+            .unwrap();
+        expected.extend([6; 64]);
+        assert_eq!(statement.encode().unwrap(), expected);
+        assert_eq!(SuccessionStatement::decode(&expected).unwrap(), statement);
+    }
+}
+
+#[test]
+fn t_life_15_succession_rejects_noncanonical_frames() {
+    let mut frame = succession(None)
+        .sign(|_| [0; 64])
+        .unwrap()
+        .encode()
+        .unwrap();
+    for end in 0..frame.len() {
+        assert!(SuccessionStatement::decode(&frame[..end]).is_err());
+    }
+    frame.push(0);
+    assert_eq!(
+        SuccessionStatement::decode(&frame),
+        Err(CodecError::TrailingBytes)
+    );
+    frame.pop();
+    frame[b"cf-succession\n".len() + 96] = 2;
+    assert_eq!(
+        SuccessionStatement::decode(&frame),
+        Err(CodecError::UnknownTag(2))
+    );
+    frame[0] ^= 1;
+    assert_eq!(
+        SuccessionStatement::decode(&frame),
+        Err(CodecError::InvalidMagic)
+    );
+}

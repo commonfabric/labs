@@ -1,0 +1,502 @@
+//! Exercises compiled survey modules through the deployed execution binding.
+#![cfg(not(target_arch = "wasm32"))]
+
+#[path = "production/harness.rs"]
+mod harness;
+use commonfabric_core_exec::client::AllocationCause;
+use commonfabric_core_ir::{
+    identity::Id,
+    plan::{FieldId, SiteId},
+};
+use commonfabric_core_server::protocol::*;
+use commonfabric_core_store::schema::Value as Stored;
+use harness::*;
+
+#[tokio::test]
+async fn nested_authors_survive_reopen_and_subsequent_edits() {
+    let module = Module::compile("topics/main.ts");
+    let mut service = module.start().await;
+    let mut socket = service.socket(1).await;
+    socket.subscribe(1).await;
+    let signature = |agent| {
+        if agent {
+            union(0, record([text("agent"), text("Archive")]))
+        } else {
+            union(1, record([text("profile")]))
+        }
+    };
+    let mut ids = Vec::new();
+    for (i, agent) in [true, false].into_iter().enumerate() {
+        let file = module.event(
+            i as u64 + 1,
+            "file",
+            [text("body"), signature(agent), text("title")],
+        );
+        ids.push(created(&socket.commit(file).await));
+    }
+    drop(socket);
+    service.stop().await;
+    service = module.start().await;
+    let mut socket = service.socket(1).await;
+    socket.subscribe(1).await;
+    for (i, agent) in [true, false].into_iter().enumerate() {
+        let target = module.reference("topics", ids[i]);
+        let update = module.event(
+            3 + i as u64,
+            "updateTopic",
+            [
+                union(0, record([text("title"), text("edited")])),
+                signature(agent),
+                target.clone(),
+            ],
+        );
+        socket.commit(update).await;
+        let comment = module.event(
+            5 + i as u64,
+            "comment",
+            [
+                union(0, record([text("add"), text("reply")])),
+                signature(agent),
+                target,
+            ],
+        );
+        socket.commit(comment).await;
+    }
+    drop(socket);
+    service.stop().await;
+    for (name, column) in [
+        ("topics", "filed"),
+        ("topics", "titleEdit"),
+        ("comments", "posted"),
+    ] {
+        let rows = module.rows(name);
+        assert_eq!(rows.len(), 2);
+        let mut tags = Vec::new();
+        for row in rows {
+            let Stored::Record(audit) = &row.fields[&module.field(name, column)] else {
+                panic!("missing audit")
+            };
+            let Stored::Union(tag, Some(payload)) = &audit[&1] else {
+                panic!("missing author")
+            };
+            tags.push(*tag);
+            let Stored::Record(author) = payload.as_ref() else {
+                panic!("missing author fields")
+            };
+            let principal = Stored::Opaque(
+                commonfabric_core_ir::plan::Text::from(subject(1).as_str())
+                    .index_key()
+                    .to_vec(),
+            );
+            if *tag == 0 {
+                assert_eq!(author[&2], principal);
+            } else {
+                assert_eq!(author[&1], principal);
+                let Stored::Record(profile) = &author[&2] else {
+                    panic!("missing profile")
+                };
+                assert_eq!(profile[&1], principal);
+            }
+        }
+        tags.sort();
+        assert_eq!(tags, [0, 1]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compiled_ballot_converges_recomputes_and_upgrades() {
+    let mut module = Module::compile("lunch-poll/main.tsx");
+    let service = module.start().await;
+    let mut host = service.socket(1).await;
+    let mut guest = service.socket(2).await;
+    let mut viewer = service.socket(3).await;
+    host.subscribe(1).await;
+    host.send(ClientMessage::Window(WindowMessage {
+        sub_id: 1,
+        request_id: 2,
+        window: ViewWindow {
+            cursor: vec![],
+            count: 50,
+        },
+    }))
+    .await;
+    assert_eq!(host.frame().await.deltas[0].request_id, Some(2));
+    guest.subscribe(1).await;
+    viewer.subscribe(1).await;
+    host.commit(module.event(1, "join", [])).await;
+    guest.frame().await;
+    viewer.frame().await;
+    guest.commit(module.event(2, "join", [])).await;
+    host.frame().await;
+    viewer.frame().await;
+    assert!(matches!(
+        guest.outcome(module.add(3, "forbidden")).await,
+        Outcome::Refused { .. }
+    ));
+    let spoof = module.event(4, "join", [text(&subject(1))]);
+    assert!(matches!(
+        guest.outcome(spoof).await,
+        Outcome::Refused { .. }
+    ));
+    let receipt = host.commit(module.add(5, "Noodles")).await;
+    let option = created(&receipt);
+    guest.frame().await;
+    viewer.frame().await;
+    let mut checks = Vec::new();
+    for (id, color, tally) in [
+        (6, 0, "1 green, 0 yellow, 0 red"),
+        (7, 2, "0 green, 1 yellow, 0 red"),
+        (8, 2, "0 green, 0 yellow, 0 red"),
+        (9, 0, "1 green, 0 yellow, 0 red"),
+        (10, 0, "0 green, 0 yellow, 0 red"),
+        (11, 0, "1 green, 0 yellow, 0 red"),
+    ] {
+        let event = if id == 10 {
+            module.event(id, "clear", [module.reference("options", option)])
+        } else {
+            module.cast(id, option, color)
+        };
+        host.commit(event).await;
+        guest.frame().await;
+        viewer.frame().await;
+        checks.push((host.frames.len() - 1, tally));
+    }
+    guest.commit(module.cast(12, option, 2)).await;
+    host.frame().await;
+    viewer.frame().await;
+    let mut fresh = service.socket(1).await;
+    fresh.subscribe(1).await;
+    let before = host.frames.clone();
+    let guests = guest.frames.clone();
+    let views = viewer.frames.clone();
+    let baseline = fresh.frames.clone();
+    drop((host, guest, viewer, fresh));
+    service.stop().await;
+    let saved = |m: &Module| {
+        [
+            "options",
+            "people",
+            "votes",
+            "/PerSpace",
+            "/PerUser",
+            "people.profile/row",
+        ]
+        .map(|r| m.rows(r))
+    };
+    let original = saved(&module);
+    assert_eq!(original.each_ref().map(Vec::len), [1, 2, 2, 1, 3, 3]);
+    assert!(matches!(
+        original[3][0].fields[&module.field("/PerSpace", "host")],
+        Stored::Ref(_)
+    ));
+    let serial_db = module.dir.path().join("serial.sqlite");
+    std::fs::copy(module.database(), &serial_db).unwrap();
+    let turns = || (0..100).map(|n| module.cast(100 + n, option, if n % 2 == 0 { 1 } else { 0 }));
+    let service = module.start().await;
+    let mut again = service.socket(1).await;
+    again.subscribe(3).await;
+    assert_eq!(again.commit(module.add(5, "Noodles")).await, receipt);
+    let (frame, work) = service
+        .batch(&mut again, module.event(13, "join", []), turns().collect())
+        .await;
+    assert!(
+        frame
+            .outcomes
+            .iter()
+            .all(|o| matches!(o.kind, Outcome::Committed { .. }))
+    );
+    assert_eq!((work.transactions, work.syncs), (1, 1));
+
+    let last_before_restart = before.len() - 1;
+    let mut deliveries = before;
+    deliveries.extend(again.frames.clone());
+    drop(again);
+    service.stop().await;
+    let after_batch = saved(&module);
+    assert_eq!(after_batch[0], original[0]);
+    assert_eq!(after_batch[1], original[1]);
+    let serial = module.start_at(serial_db).await;
+    let mut actor = serial.socket(1).await;
+    actor.commit(module.event(13, "join", [])).await;
+    for (event, expected) in turns().zip(&frame.outcomes) {
+        assert_eq!(actor.commit(event).await, expected.kind);
+    }
+    let mut recomputed = serial.socket(1).await;
+    recomputed.subscribe(1).await;
+    let replay = recomputed.frames.clone();
+    drop((actor, recomputed));
+    serial.stop().await;
+    let rendered = module.wasm(&deliveries);
+    for (index, tally) in checks {
+        assert!(rendered[index].contains(tally), "{}", rendered[index]);
+    }
+    let final_view = rendered.last().unwrap();
+    assert_eq!(&rendered[last_before_restart], final_view);
+    assert_eq!(module.wasm(&baseline).last().unwrap(), final_view);
+    assert_eq!(module.wasm(&replay).last().unwrap(), final_view);
+    for frames in [&deliveries, &guests, &views] {
+        let output = module.wasm(frames);
+        let view = output.last().unwrap();
+        assert!(view.contains("Noodles: 1 green, 1 yellow, 0 red"), "{view}");
+        assert!(view.contains("Top choice: Noodles"));
+        assert!(!view.contains("forbidden"));
+    }
+    module.recompile(
+        "Only the host can change the poll.",
+        "Host access required.",
+    );
+    module.assert_incompatible();
+    assert_eq!(saved(&module), after_batch);
+    let service = module.start().await;
+    let mut upgraded = service.socket(1).await;
+    upgraded.subscribe(1).await;
+    assert_eq!(module.wasm(&upgraded.frames).last().unwrap(), final_view);
+    drop(upgraded);
+    service.stop().await;
+    assert_eq!(saved(&module), after_batch);
+    let service = module.start().await;
+    let mut upgraded = service.socket(1).await;
+    upgraded.commit(module.add(210, "Soup")).await;
+    upgraded.commit(module.cast(211, option, 1)).await;
+    drop(upgraded);
+    service.stop().await;
+    assert_eq!(module.rows("options").len(), 2);
+    assert_eq!(module.rows("votes").len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations() {
+    let m = Module::compile("lunch-poll/main.tsx");
+    let service = m.start().await;
+    let mut actor = service.socket(1).await;
+    actor.subscribe(1).await;
+    actor.commit(m.event(1, "join", [])).await;
+    let Outcome::Committed { allocations } = actor.commit(m.add(2, "First")).await else {
+        unreachable!()
+    };
+    let provisional = [44; 32];
+    let follow = |mut event: commonfabric_core_exec::client::Event| {
+        let cause = AllocationCause {
+            event: 4u64.to_le_bytes().to_vec(),
+            site: SiteId(allocations[4..36].try_into().unwrap()),
+            ordinal: u64::from_le_bytes(allocations[36..44].try_into().unwrap()),
+        };
+        event.dependencies.push(cause.event.clone());
+        event.causes.insert(Id::from_bytes(provisional), cause);
+        event.owning_row = Some(provisional);
+        event
+    };
+    let edit = || {
+        follow(m.event(
+            5,
+            "saveImage",
+            [
+                m.reference("options", provisional),
+                text("https://example.org/a"),
+            ],
+        ))
+    };
+    let remove = || follow(m.event(6, "removeOption", [m.reference("options", provisional)]));
+    let create = || m.add(4, "Transient");
+    let (frame, _) = service
+        .batch(
+            &mut actor,
+            m.event(3, "join", []),
+            vec![create(), edit(), remove()],
+        )
+        .await;
+    let live = &frame.outcomes[0].kind;
+    created(live);
+    assert!(
+        frame
+            .outcomes
+            .iter()
+            .all(|o| matches!(o.kind, Outcome::Committed { .. })),
+        "{:?}",
+        frame.outcomes
+    );
+    assert_eq!(actor.commit(create()).await, *live);
+    let mut dependent = m.add(8, "forbidden");
+    dependent.dependencies.push(7u64.to_le_bytes().to_vec());
+    let mut transitive = m.add(9, "forbidden");
+    transitive.dependencies.push(dependent.id.clone());
+    let mut unknown = m.add(10, "forbidden");
+    unknown.dependencies.push(vec![42]);
+    let (refusals, _) = service
+        .batch(
+            &mut actor,
+            m.event(11, "join", []),
+            vec![
+                m.event(7, "join", [text("spoof")]),
+                dependent,
+                transitive,
+                unknown,
+            ],
+        )
+        .await;
+    for outcome in &refusals.outcomes[1..] {
+        let Outcome::Refused { reason } = &outcome.kind else {
+            panic!("dependent ran")
+        };
+        assert!(String::from_utf16(reason).unwrap().contains("dependency"));
+    }
+    drop(actor);
+    service.stop().await;
+    assert_eq!(m.rows("options").len(), 1);
+    let service = m.start().await;
+    let mut actor = service.socket(1).await;
+    actor.subscribe(1).await;
+    assert_eq!(actor.commit(create()).await, *live);
+    assert_eq!(actor.commit(edit()).await, frame.outcomes[1].kind);
+    assert_eq!(actor.commit(remove()).await, frame.outcomes[2].kind);
+    let mut dependent = m.add(12, "forbidden");
+    dependent.dependencies.push(7u64.to_le_bytes().to_vec());
+    assert!(matches!(
+        actor.outcome(dependent).await,
+        Outcome::Refused { .. }
+    ));
+    let mut update = edit();
+    update.id = 13u64.to_le_bytes().to_vec();
+    update.dependencies[0] = 2u64.to_le_bytes().to_vec();
+    update.causes.values_mut().next().unwrap().event = update.dependencies[0].clone();
+    actor.commit(update).await;
+    drop(actor);
+    service.stop().await;
+    let options = m.rows("options");
+    assert_eq!(options.len(), 1);
+    assert_eq!(
+        options[0].fields[&m.field("options", "imageUrl")],
+        Stored::text(&"https://example.org/a".into())
+    );
+}
+
+#[tokio::test]
+async fn a_failed_predecessor_read_aborts_without_poisoning_retry() {
+    use futures_util::StreamExt;
+    use rusqlite::Connection;
+    let module = Module::compile("lunch-poll/main.tsx");
+    let s = module.start().await;
+    let mut actor = s.socket(1).await;
+    actor.commit(module.event(1, "join", [])).await;
+    drop(actor);
+    s.stop().await;
+    let retry = || {
+        let mut event = module.add(2, "recovered");
+        event.dependencies.push(1u64.to_le_bytes().to_vec());
+        event
+    };
+    let original: Vec<u8> = {
+        let db = Connection::open(module.database()).unwrap();
+        let original = db
+            .query_row("SELECT outcome FROM events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            db.execute("UPDATE events SET outcome=x'00'", []).unwrap(),
+            1
+        );
+        original
+    };
+    let s = module.start().await;
+    let mut actor = s.socket(1).await;
+    actor.submit(retry()).await;
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(10), actor.socket.next())
+        .await
+        .unwrap();
+    assert!(!matches!(
+        closed,
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))
+    ));
+    drop(actor);
+    assert!(s.finish().await.is_err());
+    {
+        let db = Connection::open(module.database()).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM events WHERE retry_key=?",
+                [2u64.to_le_bytes()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.execute("UPDATE events SET outcome=?", [original])
+                .unwrap(),
+            1
+        );
+    }
+    let s = module.start().await;
+    let mut actor = s.socket(1).await;
+    actor.commit(retry()).await;
+    drop(actor);
+    s.stop().await;
+    assert_eq!(module.rows("options").len(), 1);
+}
+
+#[tokio::test]
+async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.tsx");
+    let mixed = include_str!("../../../../base/pattern-language/survey/lunch-poll/main.tsx")
+        .replace("Private<Default<string, \"\">>", "Default<string, \"\">")
+        .replacen(
+            "Administration & Pick<Poll, \"options\">",
+            "Administration & Pick<Poll, \"options\" | \"optionDraft\">",
+            1,
+        )
+        .replace(
+            "const name = value.trim();",
+            "const name = state.optionDraft.trim();",
+        );
+    std::fs::write(&path, mixed).unwrap();
+    let m = Module::compile(path.to_str().unwrap());
+    let s = m.start().await;
+    let mut actor = s.socket(1).await;
+    actor.commit(m.event(1, "join", [])).await;
+    let draft = FieldId(m.field("/PerSession", "optionDraft"));
+    let mut event = m.add(2, "ignored");
+    event
+        .session_values
+        .insert((m.session_row(1), draft), text("from draft"));
+    actor.commit(event).await;
+    let mut wrong = m.add(3, "ignored");
+    wrong
+        .session_values
+        .insert((m.session_row(2), draft), text("foreign"));
+    assert!(matches!(
+        actor.outcome(wrong).await,
+        Outcome::Refused { .. }
+    ));
+    assert!(matches!(
+        actor.outcome(m.add(4, "ignored")).await,
+        Outcome::Refused { .. }
+    ));
+    drop(actor);
+    s.stop().await;
+    let options = m.rows("options");
+    assert_eq!(options.len(), 1);
+    assert_eq!(
+        options[0].fields[&m.field("options", "title")],
+        Stored::text(&"from draft".into())
+    );
+    assert!(m.rows("/PerSession").is_empty());
+}
+
+#[tokio::test]
+async fn deliveries_skip_an_unaffected_view_on_the_same_connection() {
+    let module = Module::compile("lunch-poll/main.tsx");
+    let service = module.start().await;
+    let mut actor = service.socket(1).await;
+    let mut observer = service.socket(2).await;
+    observer.subscribe(1).await;
+    observer.subscribe_view(2, 2, module.output("joined")).await;
+    actor.commit(module.event(1, "join", [])).await;
+    let ids = |f: FrameMessage| f.deltas.into_iter().map(|d| d.sub_id).collect::<Vec<_>>();
+    assert_eq!(ids(observer.frame().await), [1, 2]);
+    let option = created(&actor.commit(module.add(2, "A")).await);
+    observer.frame().await;
+    actor.commit(module.cast(3, option, 0)).await;
+    assert_eq!(ids(observer.frame().await), [1]);
+    drop((actor, observer));
+    service.stop().await;
+}

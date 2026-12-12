@@ -1,0 +1,4830 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use commonfabric_core_exec::runtime::{Destination, WritePolicy};
+use commonfabric_core_exec::{
+    Datum, Refusal, Row, RowKey, Value, World,
+    cfc::Session,
+    client::*,
+    eval::{EvalCounters, Evaluator},
+    render::{Change, InstanceRef},
+    subs::{Delta, FrameSnapshot, Subscription, SubscriptionManager, ViewWindow},
+};
+use commonfabric_core_ir::{
+    identity::{Cause, SpaceIdentity, mint},
+    plan::*,
+};
+use commonfabric_core_kernel::{
+    Atom, Clearance, Label, LabelDictionary, MemoPosition, make_principal,
+};
+use commonfabric_core_reference::plan_exec::{self as oracle, Environment, interpret};
+
+fn oracle_world(world: &World) -> oracle::World {
+    let mut result = oracle::World {
+        existence: world.existence.clone(),
+        field_labels: world.field_labels.clone(),
+        integrity: world.integrity.clone(),
+        query_parameters: world
+            .query_parameters
+            .iter()
+            .map(|(key, value)| (*key, oracle_value(value)))
+            .collect(),
+        ..Default::default()
+    };
+    result
+        .row_order
+        .extend(world.row_order.iter().map(|(key, value)| {
+            (
+                oracle::RowKey {
+                    relation: key.relation,
+                    id: key.id,
+                },
+                value.clone(),
+            )
+        }));
+    for (key, row) in &world.rows {
+        result.rows.insert(
+            oracle::RowKey {
+                relation: key.relation,
+                id: key.id,
+            },
+            oracle::Row {
+                existence: row.existence.clone(),
+                fields: row
+                    .fields
+                    .iter()
+                    .map(|(field, datum)| (*field, oracle_value(datum)))
+                    .collect(),
+            },
+        );
+    }
+    result
+}
+use commonfabric_core_verify::verify_plan;
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+use fixture::*;
+
+fn session(labels: &LabelDictionary, name: &str, partition: u8) -> Session {
+    let facts = [Atom::User(name.into())];
+    Session::authenticated(
+        name.into(),
+        labels.public(),
+        Clearance::new(&make_principal(0, &facts), &[], MemoPosition::default()),
+        vec![partition],
+        Vec::new(),
+        0,
+    )
+}
+
+fn world(labels: &LabelDictionary) -> World {
+    let public = labels.public();
+    let write = WritePolicy {
+        ceiling: public.clone(),
+        integrity: None,
+    };
+    World {
+        existence: [(REL, public.clone())].into(),
+        field_labels: [((REL, KEY), public)].into(),
+        destinations: [
+            (Destination::Membership(REL), write.clone()),
+            (Destination::Field(REL, KEY), write),
+        ]
+        .into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn recomputation_matches_reference_for_generated_groups_and_exact_read_counts() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    for size in 0..32 {
+        let mut world = world(&labels);
+        for index in 0..size {
+            let id = mint(
+                &identity,
+                &Cause::Created {
+                    ingress: index,
+                    ordinal: 0,
+                    site: SiteId([4; 32]),
+                },
+            );
+            world.rows.insert(
+                RowKey { relation: REL, id },
+                Row {
+                    existence: labels.public(),
+                    fields: [(
+                        KEY,
+                        Datum::new(Value::Int((index % 5) as i64), labels.public()),
+                    )]
+                    .into(),
+                },
+            );
+        }
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let mut counters = EvalCounters::default();
+        let output = evaluator
+            .query(QUERY, &[], &mut labels, 65_536, &mut counters)
+            .unwrap();
+        let reference = interpret(
+            &plan,
+            FunctionId(2),
+            Vec::new(),
+            &Environment {
+                world: &oracle_world(&world),
+                clearance: viewer.clearance(),
+                reader: None,
+                library: &BTreeMap::new(),
+                identity: &identity,
+                ingress: 0,
+            },
+            &mut labels,
+            65_536,
+        )
+        .unwrap();
+        let actual = Datum::new(
+            Value::Array(output.rows.into_iter().map(|row| row.record).collect()),
+            output.existence,
+        );
+        assert_eq!(
+            format!("{:?}", reference.result.unwrap()),
+            format!("{actual:?}")
+        );
+        assert_eq!(counters.rows_scanned, size);
+        assert_eq!(counters.rows_returned, size.min(5));
+    }
+}
+
+#[test]
+fn one_frame_shares_recomputation_within_a_viewer_class() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[8; 32]);
+    let mut world = world(&labels);
+    let mut subscriptions = SubscriptionManager::default();
+    let mut counters = EvalCounters::default();
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    for (id, name, partition) in [(1, "a", 1), (2, "b", 1), (3, "c", 2)] {
+        let viewer = session(&labels, name, partition);
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let delivery = subscriptions
+            .subscribe(
+                id,
+                Subscription {
+                    space: vec![1],
+                    instance: vec![2],
+                    plan: verified.hash(),
+                    view: VIEW,
+                    session: viewer.clone(),
+                    display: viewer.clearance().clone(),
+                    parameters: vec![],
+                    window: ViewWindow::default(),
+                },
+                &evaluator,
+                &mut labels,
+                &mut counters,
+                65_536,
+            )
+            .unwrap();
+        assert!(delivery.deltas.is_empty());
+    }
+    for version in 1..=4 {
+        let id = mint(
+            &identity,
+            &Cause::Created {
+                ingress: version,
+                site: SiteId([4; 32]),
+                ordinal: 0,
+            },
+        );
+        world.rows.insert(
+            RowKey { id, relation: REL },
+            Row {
+                existence: labels.public(),
+                fields: [(KEY, Datum::new(Value::Int(7), labels.public()))].into(),
+            },
+        );
+        counters = EvalCounters::default();
+        let deliveries = subscriptions
+            .tick(
+                FrameSnapshot {
+                    audit: None,
+                    time: 0,
+                    position: Default::default(),
+                    access: &|_| Ok(Default::default()),
+                    plan: verify_plan(&plan).unwrap(),
+                    world: &world,
+                    space: &[1],
+                    instance: &[2],
+                    identity: &identity,
+                    bindings: None,
+                    policies: None,
+                },
+                &mut labels,
+                &mut counters,
+                65_536,
+            )
+            .unwrap();
+        assert_eq!(counters.query_evaluations, 2);
+        assert_eq!(deliveries.len(), 3);
+        for delivery in deliveries.values() {
+            let [delta] = delivery.deltas.as_slice() else {
+                panic!("one changed aggregate");
+            };
+            let count = match delta {
+                Delta::Insert { record, .. } => {
+                    let Value::Record(fields) = &*record.value else {
+                        panic!("record");
+                    };
+                    &fields[&COUNT.0]
+                }
+                Delta::Update { fields, .. } => fields[&COUNT.0].as_ref().unwrap(),
+                other => panic!("unexpected delta {other:?}"),
+            };
+            assert_eq!(*count.value, Value::Int(version as i64));
+        }
+    }
+}
+
+fn hole(batch: &commonfabric_core_exec::render::RenderBatch, expected: i64) -> u32 {
+    batch
+        .changes
+        .iter()
+        .find_map(|change| match change {
+            Change::SetHole {
+                instance: InstanceRef::Explicit(id),
+                value,
+                ..
+            } if *value.value == Value::Int(expected) => Some(*id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no value {expected} in {batch:?}"))
+}
+
+#[test]
+fn browser_predicts_commits_and_rolls_back_refused_events() {
+    let plan = fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let mut core = BrowserCore::default();
+    core.first(First {
+        policy: Default::default(),
+        request_id: 1,
+        sequence: 1,
+        session: BrowserSession {
+            id: vec![1],
+            principal: "reader".into(),
+        },
+        subscription: BrowserSubscription {
+            id: 7,
+            space: vec![1],
+            instance: vec![2],
+            plan: hash,
+            view: VIEW,
+            params: vec![],
+            window: ViewWindow::default(),
+        },
+        space_position: 1,
+        user_position: None,
+        rows: vec![confirmed(1, 1)],
+        plans: vec![PlanBytes {
+            hash,
+            bytes: encode_executable(&plan).unwrap(),
+        }],
+    })
+    .unwrap();
+    let initial = core.tick(1000.0).unwrap();
+    let instance = hole(&initial, 1);
+    assert_eq!(initial.templates.len(), 1);
+    let gesture = || Gesture {
+        instance: InstanceRef::Explicit(instance),
+        binding: 0,
+        event_type: "click".into(),
+        handles: BTreeMap::new(),
+        payload: BTreeMap::new(),
+    };
+    let prediction = core.submit(gesture(), 1500.0).unwrap();
+    assert_eq!(hole(&prediction.render, 2), instance);
+    let event = prediction.event.unwrap();
+    core.frame(Frame {
+        sequence: 2,
+        plans: vec![],
+        settlements: vec![Settlement {
+            id: event.id,
+            outcome: Outcome::Committed,
+            allocations: vec![],
+        }],
+        deltas: vec![ConfirmedDelta {
+            window: None,
+            policy: None,
+            request_id: None,
+            subscription: 7,
+            space_position: 2,
+            user_position: None,
+            edits: vec![RowEdit::Put(Box::new(confirmed(2, 2)))],
+        }],
+    })
+    .unwrap();
+    assert!(core.tick(1600.0).unwrap().changes.is_empty());
+    let prediction = core.submit(gesture(), 1700.0).unwrap();
+    assert_eq!(hole(&prediction.render, 3), instance);
+    let event = prediction.event.unwrap();
+    core.frame(Frame {
+        sequence: 3,
+        plans: vec![],
+        deltas: vec![],
+        settlements: vec![Settlement {
+            id: event.id.clone(),
+            outcome: Outcome::Refused,
+            allocations: vec![],
+        }],
+    })
+    .unwrap();
+    let rollback = core.tick(1800.0).unwrap();
+    assert_eq!(hole(&rollback, 2), instance);
+    assert!(rollback.changes.contains(&Change::Refused {
+        event: Some(event.id)
+    }));
+    assert_eq!(
+        core.unsubscribe(7).changes,
+        vec![Change::Unmount {
+            instance: InstanceRef::Explicit(instance)
+        }]
+    );
+}
+
+#[test]
+fn withheld_group_contributions_produce_the_same_refusal() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let hidden = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let identity = SpaceIdentity::new(&[0; 32]);
+    let mut world = world(&labels);
+    let id = mint(
+        &identity,
+        &Cause::Created {
+            ingress: 0,
+            ordinal: 0,
+            site: SiteId([4; 32]),
+        },
+    );
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    for value in [17, 29] {
+        world.rows.insert(
+            RowKey { relation: REL, id },
+            Row {
+                existence: labels.public(),
+                fields: [(KEY, Datum::new(Value::Int(value), hidden.clone()))].into(),
+            },
+        );
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let result = evaluator.query(
+            QUERY,
+            &[],
+            &mut labels,
+            65_536,
+            &mut EvalCounters::default(),
+        );
+        assert!(matches!(result, Err(Refusal::Refused)));
+    }
+}
+
+#[test]
+fn branching_on_withheld_data_cannot_expose_outcome_writes_or_fuel() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let hidden = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let identity = SpaceIdentity::new(&[0; 32]);
+    let world = world(&labels);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    for variant in 0..4 {
+        let mut plan = fixture();
+        let boolean = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::Bool);
+        let text = TypeId(plan.types.len() as u32);
+        plan.types.push(TypeDef::String);
+        plan.constants.push(Constant::Value {
+            ty: text,
+            value: Literal::String {
+                value: "declined".into(),
+            },
+        });
+        let function = &mut plan.functions[1];
+        function.effects.reads.relations.insert(REL);
+        function.effects.reads.fields.insert(FieldUse {
+            relation: REL,
+            field: KEY,
+        });
+        plan.handlers.get_mut(&HANDLER).unwrap().effects = function.effects.clone();
+        plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
+        let arm = |instructions, exit| {
+            Box::new(Arm {
+                arguments: vec![],
+                body: Block {
+                    parameters: vec![],
+                    result: None,
+                    instructions,
+                    exit,
+                },
+            })
+        };
+        let yield_ = || Exit::Yield { value: None };
+        let yes = match variant {
+            0 => arm(vec![], Exit::Return { value: None }),
+            1 => {
+                function.locals.push(INT);
+                arm(
+                    vec![
+                        instruction(
+                            Some(INT),
+                            Operation::Constant {
+                                constant: ConstantId(0),
+                            },
+                        ),
+                        instruction(
+                            None,
+                            Operation::LocalSet {
+                                local: LocalId(0),
+                                value: ValueId(0),
+                            },
+                        ),
+                    ],
+                    yield_(),
+                )
+            }
+            2 => arm(
+                vec![instruction(
+                    Some(text),
+                    Operation::Constant {
+                        constant: ConstantId(1),
+                    },
+                )],
+                Exit::Fault { reason: ValueId(0) },
+            ),
+            _ => arm(
+                vec![instruction(
+                    None,
+                    Operation::Loop {
+                        initial: vec![],
+                        body: Box::new(Block {
+                            parameters: vec![],
+                            result: None,
+                            instructions: vec![],
+                            exit: Exit::Branch {
+                                target: Branch {
+                                    depth: 0,
+                                    kind: BranchKind::Continue,
+                                    arguments: vec![],
+                                },
+                            },
+                        }),
+                    },
+                )],
+                yield_(),
+            ),
+        };
+        let mut instructions = vec![
+            instruction(
+                Some(INT),
+                Operation::RowGet {
+                    row: ValueId(0),
+                    field: KEY,
+                },
+            ),
+            instruction(
+                Some(INT),
+                Operation::Constant {
+                    constant: ConstantId(0),
+                },
+            ),
+            instruction(
+                Some(boolean),
+                Operation::IntCompare {
+                    op: Comparison::Equal,
+                    left: ValueId(1),
+                    right: ValueId(2),
+                },
+            ),
+            instruction(
+                None,
+                Operation::If {
+                    condition: ValueId(3),
+                    yes,
+                    no: arm(vec![], yield_()),
+                },
+            ),
+        ];
+        instructions.append(&mut function.body.instructions);
+        function.body.instructions = instructions;
+        let verified = verify_plan(&plan).unwrap();
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        for secret in [7, 8] {
+            let event = Datum::new(
+                Value::Record([(KEY.0, Datum::new(Value::Int(secret), hidden.clone()))].into()),
+                labels.public(),
+            );
+            assert_eq!(
+                evaluator.handler(HANDLER, vec![event], 1, &mut labels, 256),
+                Err(Refusal::Refused),
+                "variant {variant}"
+            );
+            assert!(world.rows.is_empty());
+        }
+    }
+}
+
+#[test]
+fn viewer_parameters_isolate_own_rows_inside_the_same_class() {
+    use commonfabric_core_exec::eval::{OutputRow, QueryBindings, QueryOutput};
+    use commonfabric_core_exec::runtime::QueryOrder;
+    use std::rc::Rc;
+
+    struct OwnMarks {
+        rows: BTreeMap<Text, OutputRow>,
+        label: commonfabric_core_kernel::TimedLabel,
+    }
+
+    impl QueryBindings for OwnMarks {
+        fn input(
+            &self,
+            _: InputId,
+            params: &BTreeMap<ParameterId, Datum>,
+        ) -> Result<QueryOutput, Refusal> {
+            let Value::Principal(principal) = &*params[&ParameterId(0)].value else {
+                return Err(Refusal::InvalidInput);
+            };
+            Ok(QueryOutput {
+                rows: vec![self.rows.get(principal).ok_or(Refusal::Missing)?.clone()],
+                existence: self.label.clone(),
+                cursors: BTreeMap::new(),
+            })
+        }
+
+        fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
+            Err(Refusal::Missing)
+        }
+
+        fn project(&self, _: &Operator, _: &[OutputRow]) -> Result<QueryOutput, Refusal> {
+            Err(Refusal::Missing)
+        }
+    }
+
+    let mut plan = fixture();
+    let principal = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Principal);
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![principal],
+        result: GROUP,
+    });
+    let binding = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Query { signature },
+    });
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: binding,
+            kind: InputKind::Query {
+                parameters: vec![Parameter {
+                    id: ParameterId(0),
+                    ty: principal,
+                    source: ParameterSource::Caller,
+                }],
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let view = ViewId(1);
+    let query = QueryId(1);
+    let inputs = BTreeSet::from([ViewInput::Viewer, ViewInput::Binding { input }]);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![Parameter {
+                id: ParameterId(0),
+                ty: principal,
+                source: ParameterSource::Viewer,
+            }],
+            nodes: vec![QueryNode {
+                row_type: GROUP,
+                operator: Operator::Input {
+                    input,
+                    arguments: [(
+                        ParameterId(0),
+                        QueryArgument::Parameter { id: ParameterId(0) },
+                    )]
+                    .into(),
+                },
+            }],
+            output: QueryEdge {
+                node: NodeId(0),
+                row_type: GROUP,
+            },
+            viewer_dependent: true,
+            inputs: inputs.clone(),
+            identity: ElementIdentity::Untraced,
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![],
+        },
+    );
+    plan.views.insert(
+        view,
+        ViewDef {
+            query,
+            row_type: GROUP,
+            demand: Demand::Maintained,
+            inputs,
+            kept: None,
+            template: None,
+            label: LabelExpr::Dynamic,
+        },
+    );
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let mut counters = EvalCounters::default();
+    let world = world(&labels);
+    let identity = SpaceIdentity::new(&[9; 32]);
+    let row = |mark| {
+        let id = mint(
+            &identity,
+            &Cause::Created {
+                ingress: mark,
+                ordinal: 0,
+                site: SiteId([1; 32]),
+            },
+        );
+        OutputRow {
+            id,
+            order: Rc::new(QueryOrder::Identity(id)),
+            record: Datum::new(
+                Value::Record(
+                    [
+                        (KEY.0, Datum::new(Value::Int(7), labels.public())),
+                        (
+                            COUNT.0,
+                            Datum::new(Value::Int(mark as i64), labels.public()),
+                        ),
+                    ]
+                    .into(),
+                ),
+                labels.public(),
+            ),
+        }
+    };
+    let mut marks = OwnMarks {
+        rows: [
+            ("a".into(), row(1)),
+            ("b".into(), row(2)),
+            ("c".into(), row(3)),
+        ]
+        .into(),
+        label: labels.public(),
+    };
+    let revisions = [row(4), row(5), row(6)];
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let mut subscriptions = SubscriptionManager::default();
+    for (id, principal) in [(1, "a"), (2, "b"), (3, "c")] {
+        let viewer = session(&labels, principal, 0);
+        let mut evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        evaluator.query_bindings = Some(&marks);
+        subscriptions
+            .subscribe(
+                id + 10,
+                Subscription {
+                    space: vec![1],
+                    instance: vec![1],
+                    plan: verified.hash(),
+                    view: VIEW,
+                    session: viewer.clone(),
+                    display: viewer.clearance().clone(),
+                    parameters: vec![],
+                    window: Default::default(),
+                },
+                &evaluator,
+                &mut labels,
+                &mut counters,
+                65_536,
+            )
+            .unwrap();
+        let result = subscriptions
+            .subscribe(
+                id,
+                Subscription {
+                    space: vec![1],
+                    instance: vec![1],
+                    plan: verified.hash(),
+                    view,
+                    session: viewer.clone(),
+                    display: viewer.clearance().clone(),
+                    parameters: Vec::new(),
+                    window: ViewWindow::default(),
+                },
+                &evaluator,
+                &mut labels,
+                &mut counters,
+                65_536,
+            )
+            .unwrap();
+        let [Delta::Insert { record, .. }] = result.deltas.as_slice() else {
+            panic!("one own row");
+        };
+        let Value::Record(fields) = &*record.value else {
+            panic!("record");
+        };
+        assert_eq!(*fields[&COUNT.0].value, Value::Int(i64::from(id)));
+    }
+    for (row, revision) in marks.rows.values_mut().zip(revisions) {
+        row.record = revision.record;
+    }
+    counters = EvalCounters::default();
+    let updates = subscriptions
+        .tick(
+            FrameSnapshot {
+                audit: None,
+                time: 0,
+                position: Default::default(),
+                access: &|_| Ok(Default::default()),
+                plan: verified,
+                world: &world,
+                space: &[1],
+                instance: &[1],
+                identity: &identity,
+                bindings: Some(&marks),
+                policies: None,
+            },
+            &mut labels,
+            &mut counters,
+            65_536,
+        )
+        .unwrap();
+    assert_eq!(counters.query_evaluations, 4);
+    assert_eq!(updates.len(), 3);
+    for (id, delivery) in updates {
+        let [Delta::Update { fields, .. }] = delivery.deltas.as_slice() else {
+            panic!("one own-row update");
+        };
+        assert_eq!(
+            *fields[&COUNT.0].as_ref().unwrap().value,
+            Value::Int(i64::from(id) + 3)
+        );
+    }
+}
+
+#[test]
+fn ordered_windows_match_reference_with_ties_and_offset() {
+    let mut plan = fixture();
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    let limit = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 3 },
+    });
+    let offset = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 1 },
+    });
+    query.nodes.push(QueryNode {
+        row_type: GROUP,
+        operator: Operator::Window {
+            from: query.output.clone(),
+            spec: Window {
+                order: vec![
+                    OrderKey {
+                        column: OrderColumn::Field { field: COUNT },
+                        direction: Direction::Descending,
+                    },
+                    OrderKey {
+                        column: OrderColumn::InputOrder,
+                        direction: Direction::Ascending,
+                    },
+                    OrderKey {
+                        column: OrderColumn::RowIdentity,
+                        direction: Direction::Ascending,
+                    },
+                ],
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: Some(QueryArgument::Constant { id: offset }),
+                count: QueryArgument::Constant { id: limit },
+            },
+        },
+    });
+    query.output = QueryEdge {
+        node: NodeId(2),
+        row_type: GROUP,
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut world = world(&labels);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    for index in 0..24 {
+        let id = mint(
+            &identity,
+            &Cause::Created {
+                ingress: index,
+                ordinal: 0,
+                site: SiteId([5; 32]),
+            },
+        );
+        world.rows.insert(
+            RowKey { relation: REL, id },
+            Row {
+                existence: labels.public(),
+                fields: [(
+                    KEY,
+                    Datum::new(Value::Int((index % 6) as i64), labels.public()),
+                )]
+                .into(),
+            },
+        );
+        let evaluator =
+            Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+        let mut counters = EvalCounters::default();
+        let output = evaluator
+            .query(QUERY, &[], &mut labels, 65_536, &mut counters)
+            .unwrap();
+        let reference = interpret(
+            &plan,
+            FunctionId(2),
+            Vec::new(),
+            &Environment {
+                world: &oracle_world(&world),
+                clearance: viewer.clearance(),
+                reader: None,
+                library: &BTreeMap::new(),
+                identity: &identity,
+                ingress: 0,
+            },
+            &mut labels,
+            65_536,
+        )
+        .unwrap();
+        assert_eq!(output.cursors.len(), output.rows.len());
+        let actual = Datum::new(
+            Value::Array(output.rows.into_iter().map(|row| row.record).collect()),
+            output.existence,
+        );
+        assert_eq!(
+            format!("{:?}", reference.result.unwrap()),
+            format!("{actual:?}")
+        );
+        assert_eq!(counters.rows_scanned, index + 1);
+        assert_eq!(counters.rows_returned, index.min(3));
+    }
+}
+
+#[test]
+fn a_reply_encoding_failure_preserves_pending_and_rendered_state() {
+    let plan = fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let mut core = BrowserCore::default();
+    core.first(First {
+        policy: Default::default(),
+        request_id: 1,
+        sequence: 1,
+        session: BrowserSession {
+            id: vec![1],
+            principal: "reader".into(),
+        },
+        subscription: BrowserSubscription {
+            id: 7,
+            space: vec![1],
+            instance: vec![2],
+            plan: hash,
+            view: VIEW,
+            params: vec![],
+            window: ViewWindow::default(),
+        },
+        space_position: 1,
+        user_position: None,
+        rows: vec![confirmed(1, 1)],
+        plans: vec![PlanBytes {
+            hash,
+            bytes: encode_executable(&plan).unwrap(),
+        }],
+    })
+    .unwrap();
+    assert_eq!(
+        core.tick_with(1000.0, |_| Err::<(), _>(Refusal::Limit)),
+        Err(Refusal::Limit)
+    );
+    let instance = hole(&core.tick(1000.0).unwrap(), 1);
+    let gesture = || Gesture {
+        instance: InstanceRef::Explicit(instance),
+        binding: 0,
+        event_type: "click".into(),
+        handles: BTreeMap::new(),
+        payload: BTreeMap::new(),
+    };
+    assert_eq!(
+        core.submit_with(gesture(), 1200.0, |_| Err::<(), _>(Refusal::Limit)),
+        Err(Refusal::Limit)
+    );
+    assert!(core.tick(1250.0).unwrap().changes.is_empty());
+    let accepted = core.submit(gesture(), 1300.0).unwrap();
+    assert_eq!(hole(&accepted.render, 2), instance);
+    assert!(accepted.event.unwrap().dependencies.is_empty());
+}
+
+fn click(instance: u32) -> Gesture {
+    Gesture {
+        instance: InstanceRef::Explicit(instance),
+        binding: 0,
+        event_type: "click".into(),
+        handles: Default::default(),
+        payload: Default::default(),
+    }
+}
+
+#[test]
+fn independent_creates_and_empty_prediction_masks() {
+    for masked in [false, true] {
+        let mut plan = fixture();
+        if masked {
+            let TemplateNode::Element { events, .. } =
+                &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+            else {
+                unreachable!()
+            };
+            events.get_mut(&"click".into()).unwrap().prediction = Prediction::Predict {
+                holes: Default::default(),
+            };
+        }
+        let mut core = BrowserCore::default();
+        core.first(baseline(&plan)).unwrap();
+        let instance = hole(&core.tick(0.).unwrap(), 1);
+        let one = core.submit(click(instance), 1.).unwrap();
+        let two = core.submit(click(instance), 2.).unwrap();
+        assert!(two.event.unwrap().dependencies.is_empty());
+        if masked {
+            assert!(two.render.changes.is_empty());
+        } else {
+            hole(&two.render, 3);
+        }
+        core.frame(Frame {
+            sequence: 2,
+            plans: vec![],
+            settlements: vec![Settlement {
+                id: one.event.unwrap().id,
+                outcome: Outcome::Refused,
+                allocations: vec![],
+            }],
+            deltas: vec![],
+        })
+        .unwrap();
+        let batch = core.tick(3.).unwrap();
+        if masked {
+            assert!(
+                !batch
+                    .changes
+                    .iter()
+                    .any(|c| matches!(c, Change::SetHole { .. }))
+            );
+        } else {
+            hole(&batch, 2);
+        }
+    }
+}
+
+#[test]
+fn declared_writer_policy_controls_atomic_admission_and_replay() {
+    let mut plan = fixture();
+    let policy = PolicyId(0);
+    plan.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::SERVICE,
+                        parameters: vec![AtomParameter::Principal {
+                            value: "writer".into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .policies
+        .authorized_writers = Some(policy);
+    let verified = verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    first
+        .policy
+        .access
+        .facts
+        .push(Atom::Service("writer".into()));
+    let denied = BrowserPolicy {
+        position: MemoPosition {
+            policy: 0,
+            grants: 1,
+        },
+        ..Default::default()
+    };
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[0; 32]);
+    for (policy, allowed) in [(&first.policy, true), (&denied, false)] {
+        labels.advance_positions(policy.position).unwrap();
+        let (viewer, _) = policy.session(&first.session, 0, &labels).unwrap();
+        let world = materialize(
+            policy,
+            &plan,
+            first.rows.clone(),
+            &mut labels,
+            &Default::default(),
+        )
+        .unwrap();
+        let argument = Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+            labels.public(),
+        );
+        let result = Evaluator::new(
+            &verified,
+            &world,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .handler(HANDLER, vec![argument], 1, &mut labels, 65536);
+        if allowed {
+            assert!(!result.unwrap().is_empty());
+        } else {
+            assert_eq!(result, Err(Refusal::Refused));
+        }
+        assert_eq!(world.rows.len(), 1);
+    }
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 1);
+    hole(&core.submit(click(instance), 1.).unwrap().render, 2);
+    core.frame(Frame {
+        sequence: 2,
+        plans: vec![],
+        settlements: vec![],
+        deltas: vec![ConfirmedDelta {
+            window: None,
+            policy: Some(denied),
+            request_id: None,
+            subscription: 1,
+            space_position: 2,
+            user_position: None,
+            edits: vec![],
+        }],
+    })
+    .unwrap();
+    hole(&core.tick(2.).unwrap(), 1);
+    assert!(matches!(
+        core.submit(click(instance), 3.),
+        Err(Refusal::Refused)
+    ));
+    assert!(core.tick(4.).unwrap().changes.is_empty());
+}
+
+#[test]
+fn release_checks_both_images_and_expiry_against_authenticated_access() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    for atom in [Atom::User("other".into()), Atom::Expires(30)] {
+        let mut first = baseline(&plan);
+        first.policy.time = 31;
+        let mut support = confirmed(2, 1);
+        support.row.labels.existence = 1;
+        let table = [(
+            1,
+            Label {
+                confidentiality: vec![vec![atom]],
+                ..Default::default()
+            },
+        )];
+        let release = release::Release {
+            plan: &verified,
+            policy: &first.policy,
+            session: &first.session,
+        };
+        assert!(
+            release
+                .first(&first, std::slice::from_ref(&support), &table, false)
+                .is_err()
+        );
+        let mut recipient = release::Recipient::new(first.session.clone());
+        recipient
+            .admit(&release.first(&first, &[], &[], false).unwrap())
+            .unwrap();
+        first.rows.push(support);
+        assert!(release.first(&first, &[], &table, false).is_err());
+        let frame = Frame {
+            sequence: 2,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![ConfirmedDelta {
+                window: None,
+                subscription: 1,
+                space_position: 2,
+                user_position: None,
+                request_id: None,
+                policy: Some(first.policy.clone()),
+                edits: vec![RowEdit::Put(Box::new(first.rows[1].clone()))],
+            }],
+        };
+        assert!(
+            release::CheckedFrame::check(&frame, &table, &recipient, &[(1, release)].into())
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn only_value_producing_instructions_extend_the_block_slots() {
+    let mut plan = fixture();
+    let function = &mut plan.functions[0];
+    function.locals.push(ROW);
+    function.body.instructions.insert(
+        0,
+        instruction(
+            None,
+            Operation::LocalSet {
+                local: LocalId(0),
+                value: ValueId(0),
+            },
+        ),
+    );
+    function.body.exit = Exit::Return {
+        value: Some(ValueId(2)),
+    };
+    assert!(verify_plan(&plan).is_err());
+    plan.functions[0].body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let args = vec![Datum::new(
+        Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+        labels.public(),
+    )];
+    let run = Evaluator::new(
+        &verified,
+        &world,
+        &viewer,
+        &identity,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+    .function(FunctionId(0), args, &mut labels, 64)
+    .unwrap();
+    assert_eq!(*run.result.unwrap().value, Value::Int(7));
+    let env = Environment {
+        world: &oracle_world(&world),
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 0,
+    };
+    let args = vec![oracle::Datum::new(
+        oracle::Value::Record(
+            [(
+                KEY.0,
+                oracle::Datum::new(oracle::Value::Int(7), labels.public()),
+            )]
+            .into(),
+        ),
+        labels.public(),
+    )];
+    let run = interpret(&plan, FunctionId(0), args, &env, &mut labels, 64).unwrap();
+    assert_eq!(*run.result.unwrap().value, oracle::Value::Int(7));
+}
+
+#[test]
+fn generated_integer_functions_and_staged_identity_match_the_oracle() {
+    let mut plan = fixture();
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![INT, INT],
+        result: INT,
+    });
+    for op in [
+        Arithmetic::Add,
+        Arithmetic::Subtract,
+        Arithmetic::Multiply,
+        Arithmetic::Divide,
+        Arithmetic::Remainder,
+    ] {
+        plan.functions.push(Function {
+            signature,
+            kind: FunctionKind::Pure,
+            locals: vec![],
+            calls: Default::default(),
+            effects: Default::default(),
+            result_label: LabelExpr::Dynamic,
+            body: Block {
+                parameters: vec![INT, INT],
+                result: None,
+                instructions: vec![instruction(
+                    Some(INT),
+                    Operation::IntArithmetic {
+                        op,
+                        left: ValueId(0),
+                        right: ValueId(1),
+                    },
+                )],
+                exit: Exit::Return {
+                    value: Some(ValueId(2)),
+                },
+            },
+        });
+    }
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let mut reference = oracle_world(&world);
+    for key in [
+        oracle::Destination::Membership(REL),
+        oracle::Destination::Field(REL, KEY),
+    ] {
+        reference.destinations.insert(
+            key,
+            oracle::WritePolicy {
+                ceiling: labels.public(),
+                integrity: None,
+            },
+        );
+    }
+    let identity = SpaceIdentity::new(&[42; 32]);
+    let bindings = Default::default();
+    let writers = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let mut env = Environment {
+        world: &reference,
+        clearance: viewer.clearance(),
+        reader: None,
+        library: &BTreeMap::new(),
+        identity: &identity,
+        ingress: 0,
+    };
+    let compare = |actual: commonfabric_core_exec::runtime::Run, expected: oracle::Run| {
+        assert_eq!(actual.fuel_used, expected.fuel_used);
+        assert_eq!(actual.fuel_label, expected.fuel_label);
+        assert_eq!(
+            format!("{:?}", actual.result),
+            format!("{:?}", expected.result)
+        );
+        assert_eq!(
+            format!("{:?}", actual.changes),
+            format!("{:?}", expected.changes)
+        );
+    };
+    for (ingress, left) in [i64::MIN, -31, -1, 0, 1, 19, i64::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        env.ingress = ingress as u64;
+        for right in [-1, 0, 2, 37] {
+            for index in 3..plan.functions.len() {
+                let id = FunctionId(index as u32);
+                for fuel in [0, 1, 2, 64] {
+                    let args = vec![
+                        Datum::new(Value::Int(left), private.clone()),
+                        Datum::new(Value::Int(right), labels.public()),
+                    ];
+                    let expected = vec![
+                        oracle::Datum::new(oracle::Value::Int(left), private.clone()),
+                        oracle::Datum::new(oracle::Value::Int(right), labels.public()),
+                    ];
+                    compare(
+                        evaluator.function(id, args, &mut labels, fuel).unwrap(),
+                        interpret(&plan, id, expected, &env, &mut labels, fuel).unwrap(),
+                    );
+                }
+            }
+        }
+        let args = vec![Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Int(left), labels.public()))].into()),
+            labels.public(),
+        )];
+        let expected = vec![oracle::Datum::new(
+            oracle::Value::Record(
+                [(
+                    KEY.0,
+                    oracle::Datum::new(oracle::Value::Int(left), labels.public()),
+                )]
+                .into(),
+            ),
+            labels.public(),
+        )];
+        compare(
+            evaluator
+                .run_handler(HANDLER, args, env.ingress, &mut labels, 64)
+                .unwrap(),
+            oracle::interpret_handler(&plan, HANDLER, expected, &env, &mut labels, 64).unwrap(),
+        );
+    }
+}
+
+fn request(verified: &commonfabric_core_exec::VerifiedPlan, viewer: Session) -> Subscription {
+    Subscription {
+        space: vec![1],
+        instance: vec![2],
+        plan: verified.hash(),
+        view: VIEW,
+        display: viewer.clearance().clone(),
+        session: viewer,
+        parameters: vec![],
+        window: Default::default(),
+    }
+}
+
+fn key(identity: &SpaceIdentity, ingress: u64) -> RowKey {
+    RowKey {
+        relation: REL,
+        id: mint(
+            identity,
+            &Cause::Created {
+                ingress,
+                ordinal: 0,
+                site: SiteId([4; 32]),
+            },
+        ),
+    }
+}
+
+#[test]
+fn public_rows_in_distinct_user_partitions_and_release_time_clearance() {
+    let mut plan = fixture();
+    plan.relations.get_mut(&REL).unwrap().scope = Scope::PerUser;
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let mut world = world(&labels);
+    let mut subscriptions = SubscriptionManager::default();
+    let mut counters = EvalCounters::default();
+    for i in 1..=3 {
+        let key = key(&identity, i);
+        world.partitions.insert(key.clone(), vec![i as u8]);
+        world.rows.insert(
+            key,
+            Row {
+                existence: labels.public(),
+                fields: [(KEY, Datum::new(Value::Int(i as i64), labels.public()))].into(),
+            },
+        );
+    }
+    for i in 1..=3 {
+        let viewer = session(&labels, "reader", i as u8);
+        let result = subscriptions
+            .subscribe(
+                i,
+                request(&verified, viewer.clone()),
+                &Evaluator::new(
+                    &verified,
+                    &world,
+                    &viewer,
+                    &identity,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                &mut labels,
+                &mut counters,
+                65536,
+            )
+            .unwrap();
+        let [Delta::Insert { record, .. }] = result.deltas.as_slice() else {
+            panic!("{:?}", result.deltas)
+        };
+        let Value::Record(fields) = &*record.value else {
+            panic!()
+        };
+        assert_eq!(*fields[&KEY.0].value, Value::Int(i as i64));
+    }
+    for (i, atom) in [(1, Atom::Service("reader".into())), (2, Atom::Expires(20))] {
+        world.rows.get_mut(&key(&identity, i)).unwrap().existence = labels
+            .intern(Label {
+                confidentiality: vec![vec![atom]],
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    for time in [10, 21] {
+        let facts = if time == 10 {
+            vec![Atom::Service("reader".into())]
+        } else {
+            vec![]
+        };
+        let updates = subscriptions
+            .tick(
+                FrameSnapshot {
+                    audit: None,
+                    time,
+                    position: MemoPosition {
+                        policy: 1,
+                        grants: time,
+                    },
+                    access: &|_| {
+                        Ok(commonfabric_core_exec::cfc::Access {
+                            facts: facts.clone(),
+                            display: facts.clone(),
+                            ..Default::default()
+                        })
+                    },
+                    plan: verify_plan(&plan).unwrap(),
+                    world: &world,
+                    space: &[1],
+                    instance: &[2],
+                    identity: &identity,
+                    bindings: None,
+                    policies: None,
+                },
+                &mut labels,
+                &mut counters,
+                65536,
+            )
+            .unwrap();
+        assert!(!updates.contains_key(&3));
+        for id in [1, 2] {
+            let changes = &updates[&id].deltas;
+            assert!(
+                matches!(changes.as_slice(), [Delta::Remove { .. }, Delta::Refused])
+                    == (time == 21),
+                "{changes:?}"
+            );
+            if time == 21 {
+                assert!(matches!(
+                    updates[&id].render.changes.first(),
+                    Some(Change::Unmount { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Replica {
+    rows: Vec<(commonfabric_core_ir::identity::Id, Datum)>,
+    mount: Option<u32>,
+    count: Option<Datum>,
+}
+
+impl Replica {
+    fn deliver(&mut self, delivery: commonfabric_core_exec::subs::Delivery) {
+        for delta in delivery.deltas {
+            let at = |id| self.rows.iter().position(|(row, _)| *row == id).unwrap();
+            match delta {
+                Delta::Remove { row } => {
+                    self.rows.remove(at(row));
+                }
+                Delta::Insert {
+                    row,
+                    before,
+                    record,
+                } => self
+                    .rows
+                    .insert(before.map_or(self.rows.len(), at), (row, record)),
+                Delta::Move { row, before } => {
+                    let item = self.rows.remove(at(row));
+                    let pos = before.map_or(self.rows.len(), |id| {
+                        self.rows.iter().position(|(key, _)| *key == id).unwrap()
+                    });
+                    self.rows.insert(pos, item);
+                }
+                Delta::Update { row, fields } => {
+                    let index = at(row);
+                    let Value::Record(previous) =
+                        std::rc::Rc::make_mut(&mut self.rows[index].1.value)
+                    else {
+                        panic!()
+                    };
+                    for (id, change) in fields {
+                        if let Some(value) = change {
+                            previous.insert(id, value);
+                        } else {
+                            previous.remove(&id);
+                        }
+                    }
+                }
+                Delta::Refused => panic!(),
+            }
+        }
+        for command in delivery.render.changes {
+            match command {
+                Change::Mount { instance, .. } => assert!(self.mount.replace(instance).is_none()),
+                Change::SetHole {
+                    instance: InstanceRef::Explicit(instance),
+                    hole: HoleId(0),
+                    value,
+                } => {
+                    assert_eq!(self.mount, Some(instance));
+                    self.count = (*value.value != Value::Undefined).then_some(value);
+                }
+                Change::Unmount {
+                    instance: InstanceRef::Explicit(instance),
+                } => {
+                    assert_eq!(self.mount.take(), Some(instance));
+                    self.count = None;
+                }
+                command => panic!("unexpected {command:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn every_delta_and_paint_reconstructs_three_fresh_reads() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let mut world = world(&labels);
+    let mut subscriptions = SubscriptionManager::default();
+    let mut counters = EvalCounters::default();
+    let mut replicas = BTreeMap::new();
+    for id in 1..=3 {
+        let viewer = session(&labels, &id.to_string(), 0);
+        let initial = subscriptions
+            .subscribe(
+                id,
+                request(&verified, viewer.clone()),
+                &Evaluator::new(
+                    &verified,
+                    &world,
+                    &viewer,
+                    &identity,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                &mut labels,
+                &mut counters,
+                65536,
+            )
+            .unwrap();
+        let mut replica = Replica::default();
+        replica.deliver(initial);
+        replicas.insert(id, (viewer, replica));
+    }
+    for step in 0..48 {
+        let key = key(&identity, step % 12);
+        if step >= 36 || step % 7 == 6 {
+            world.rows.remove(&key);
+        } else {
+            world.rows.insert(
+                key,
+                Row {
+                    existence: labels.public(),
+                    fields: [(
+                        KEY,
+                        Datum::new(
+                            Value::Int(((step * 7 + step / 12) % 5) as i64),
+                            labels.public(),
+                        ),
+                    )]
+                    .into(),
+                },
+            );
+        }
+        let mut deliveries = subscriptions
+            .tick(
+                FrameSnapshot {
+                    audit: None,
+                    time: step,
+                    position: Default::default(),
+                    access: &|_| Ok(Default::default()),
+                    plan: verify_plan(&plan).unwrap(),
+                    world: &world,
+                    space: &[1],
+                    instance: &[2],
+                    identity: &identity,
+                    bindings: None,
+                    policies: None,
+                },
+                &mut labels,
+                &mut counters,
+                65536,
+            )
+            .unwrap();
+        for (id, (viewer, replica)) in &mut replicas {
+            if let Some(delivery) = deliveries.remove(id) {
+                replica.deliver(delivery);
+            }
+            let read = Evaluator::new(
+                &verified,
+                &world,
+                viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .query(QUERY, &[], &mut labels, 65536, &mut Default::default())
+            .unwrap();
+            assert_eq!(
+                replica.count.as_ref(),
+                read.rows.first().map(|row| row.field(COUNT).unwrap())
+            );
+            assert_eq!(
+                replica.rows,
+                read.rows
+                    .into_iter()
+                    .map(|row| (row.id, row.record))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn point_absence_and_caller_argument_clearance_match_fresh_reads() {
+    let mut plan = fixture();
+    let query = QueryId(1);
+    let view = ViewId(1);
+    let point = point_query();
+    plan.views.insert(
+        view,
+        ViewDef {
+            query,
+            row_type: ROW,
+            demand: Demand::Maintained,
+            inputs: point.inputs.clone(),
+            kept: None,
+            template: None,
+            label: LabelExpr::Dynamic,
+        },
+    );
+    plan.queries.insert(query, point);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut world = world(&labels);
+    let mut subscriptions = SubscriptionManager::default();
+    let target = key(&identity, 1);
+    let grant = Atom::Service("read".into());
+    let label = labels
+        .intern(Label {
+            confidentiality: vec![vec![grant.clone()]],
+            ..Default::default()
+        })
+        .unwrap();
+    let args = [Datum::new(
+        Value::Reference(commonfabric_core_exec::Reference::Row(target.clone())),
+        label,
+    )];
+    for id in 1..=3 {
+        let viewer = session(&labels, "a", 0);
+        let mut sub = request(&verified, viewer.clone());
+        sub.view = view;
+        sub.parameters = args.to_vec();
+        subscriptions
+            .subscribe(
+                id,
+                sub,
+                &Evaluator::new(
+                    &verified,
+                    &world,
+                    &viewer,
+                    &identity,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                &mut labels,
+                &mut Default::default(),
+                65536,
+            )
+            .unwrap();
+    }
+    for present in [false, true] {
+        if present {
+            world.rows.insert(
+                target.clone(),
+                Row {
+                    existence: labels.public(),
+                    fields: [(KEY, Datum::new(Value::Int(17), labels.public()))].into(),
+                },
+            );
+        }
+        let access = |id| {
+            let facts = if id == 2 { vec![] } else { vec![grant.clone()] };
+            Ok(commonfabric_core_exec::cfc::Access {
+                facts: facts.clone(),
+                display: facts,
+                ..Default::default()
+            })
+        };
+        let mut counts = EvalCounters::default();
+        let updates = subscriptions
+            .tick(
+                FrameSnapshot {
+                    audit: None,
+                    time: 0,
+                    position: Default::default(),
+                    access: &access,
+                    plan: verify_plan(&plan).unwrap(),
+                    world: &world,
+                    space: &[1],
+                    instance: &[2],
+                    identity: &identity,
+                    bindings: None,
+                    policies: None,
+                },
+                &mut labels,
+                &mut counts,
+                65536,
+            )
+            .unwrap();
+        assert_eq!(counts.query_evaluations, 2);
+        for id in 1..=3 {
+            let (clearance, _) = access(id).unwrap().clearances(0, Default::default());
+            let viewer =
+                Session::authenticated("a".into(), labels.public(), clearance, vec![0], vec![], 0);
+            let read = Evaluator::new(
+                &verified,
+                &world,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            )
+            .query(query, &args, &mut labels, 65536, &mut Default::default());
+            if id == 2 {
+                assert!(matches!(read, Err(Refusal::Refused)));
+                assert!(!updates.contains_key(&id));
+            } else {
+                let read = read.unwrap();
+                let Some(Delta::Insert { row, record, .. }) = updates[&id].deltas.last() else {
+                    panic!()
+                };
+                assert_eq!(*row, target.id);
+                assert_eq!(*record, read.rows[0].record);
+                assert_eq!(*record.value == Value::Undefined, !present);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_lookup_retains_the_source_on_a_miss_and_skip_audits_withheld_rows() {
+    let mut plan = fixture();
+    let source = RelationId(1);
+    let ty = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(KEY, field(REF))].into(),
+    });
+    let mut def = plan.relations[&REL].clone();
+    def.row_type = ty;
+    def.fields.get_mut(&KEY).unwrap().ty.ty = REF;
+    plan.relations.insert(source, def);
+    let lookup = QueryId(1);
+    plan.queries.insert(
+        lookup,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: ty,
+                    operator: Operator::Scan { relation: source },
+                },
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Lookup {
+                        from: QueryEdge {
+                            node: NodeId(0),
+                            row_type: ty,
+                        },
+                        field: KEY,
+                    },
+                },
+            ],
+            output: QueryEdge {
+                node: NodeId(1),
+                row_type: ROW,
+            },
+            inputs: [
+                ViewInput::Relation { relation: source },
+                ViewInput::ThroughField {
+                    field: FieldUse {
+                        relation: source,
+                        field: KEY,
+                    },
+                    target: REL,
+                },
+            ]
+            .into(),
+            ..point_query()
+        },
+    );
+    plan.relations.get_mut(&REL).unwrap().allow_skip = true;
+    plan.queries.get_mut(&QUERY).unwrap().row_set_mode = RowSetMode::Skip;
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[55; 32]);
+    let mut world = world(&labels);
+    world.existence.insert(source, labels.public());
+    world.field_labels.insert((source, KEY), labels.public());
+    let target = key(&identity, 1);
+    let owner = RowKey {
+        relation: source,
+        ..key(&identity, 2)
+    };
+    let link = Datum::new(
+        Value::Reference(commonfabric_core_exec::Reference::Row(target)),
+        labels.public(),
+    );
+    world.rows.insert(
+        owner.clone(),
+        Row {
+            existence: labels.public(),
+            fields: [(KEY, link)].into(),
+        },
+    );
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("b".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    for i in 3..=4 {
+        world.rows.insert(
+            key(&identity, i),
+            Row {
+                existence: labels.public(),
+                fields: [(
+                    KEY,
+                    Datum::new(
+                        Value::Int(1),
+                        if i == 3 {
+                            secret.clone()
+                        } else {
+                            labels.public()
+                        },
+                    ),
+                )]
+                .into(),
+            },
+        );
+    }
+    let viewer = session(&labels, "a", 0);
+    let bindings = Default::default();
+    let writers = Default::default();
+    let mut evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let result = evaluator
+        .query(lookup, &[], &mut labels, 65536, &mut Default::default())
+        .unwrap();
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0].id, owner.id);
+    assert_eq!(*result.rows[0].record.value, Value::Undefined);
+    let skipped = std::cell::RefCell::new(Vec::new());
+    let audit = |row: &RowKey| {
+        skipped.borrow_mut().push(row.clone());
+        Ok(())
+    };
+    evaluator.audit = Some(&audit);
+    let result = evaluator
+        .query(QUERY, &[], &mut labels, 65536, &mut Default::default())
+        .unwrap();
+    assert_eq!(*result.rows[0].field(COUNT).unwrap().value, Value::Int(1));
+    assert_eq!(skipped.into_inner(), vec![key(&identity, 3)]);
+}
+
+#[test]
+fn guarded_input_exposes_only_the_reason_at_the_verified_path() {
+    use commonfabric_core_exec::{eval::OutputRow, runtime::QueryOrder};
+    let mut plan = fixture();
+    let available = TypeId(9);
+    let reason = TypeId(10);
+    let parameter = TypeId(11);
+    plan.types.extend([
+        TypeDef::Available { value: INT },
+        TypeDef::UnavailableReason,
+        TypeDef::Row {
+            fields: [(KEY, field(available)), (COUNT, field(available))].into(),
+        },
+        TypeDef::Array { element: available },
+        TypeDef::Signature {
+            parameters: vec![available],
+            result: reason,
+        },
+    ]);
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: TypeId(12),
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let consumer = FunctionId(3);
+    plan.functions.push(Function {
+        signature: TypeId(13),
+        kind: FunctionKind::Pure,
+        locals: vec![],
+        calls: Default::default(),
+        effects: Default::default(),
+        result_label: LabelExpr::Dynamic,
+        body: Block {
+            parameters: vec![available],
+            result: None,
+            instructions: vec![instruction(
+                Some(reason),
+                Operation::ReasonOf {
+                    input: ParameterId(0),
+                },
+            )],
+            exit: Exit::Return {
+                value: Some(ValueId(1)),
+            },
+        },
+    });
+    let query = QueryId(1);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![Parameter {
+                id: ParameterId(0),
+                ty: parameter,
+                source: ParameterSource::Caller,
+            }],
+            nodes: vec![
+                QueryNode {
+                    row_type: available,
+                    operator: Operator::Input {
+                        input,
+                        arguments: Default::default(),
+                    },
+                },
+                QueryNode {
+                    row_type: reason,
+                    operator: Operator::Map {
+                        from: QueryEdge {
+                            node: NodeId(0),
+                            row_type: available,
+                        },
+                        function: consumer,
+                        sub_key: None,
+                    },
+                },
+            ],
+            output: QueryEdge {
+                node: NodeId(1),
+                row_type: reason,
+            },
+            inputs: [ViewInput::Binding { input }].into(),
+            guards: vec![GuardedInput {
+                parameter: ParameterId(0),
+                path: vec![KEY],
+                consumer,
+            }],
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "a", 0);
+    let identity = SpaceIdentity::new(&[5; 32]);
+    let world = world(&labels);
+    let id = key(&identity, 1).id;
+    let pending = Datum::new(Value::Reason(UnavailableReason::Pending), labels.public());
+    let held = Datum::new(
+        Value::Some(Datum::new(Value::Int(1), labels.public())),
+        labels.public(),
+    );
+    let bindings = [(
+        input,
+        vec![OutputRow {
+            id,
+            order: std::rc::Rc::new(QueryOrder::Identity(id)),
+            record: pending.clone(),
+        }],
+    )]
+    .into();
+    let authority = Default::default();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    for guarded in [true, false] {
+        let mut fields = [pending.clone(), held.clone()];
+        if !guarded {
+            fields.reverse();
+        }
+        let [a, b] = fields;
+        let arg = Datum::new(
+            Value::Record([(KEY.0, a), (COUNT.0, b)].into()),
+            labels.public(),
+        );
+        let result = evaluator.query(query, &[arg], &mut labels, 65536, &mut Default::default());
+        if guarded {
+            assert_eq!(result.unwrap().rows[0].record, pending);
+        } else {
+            assert!(matches!(result, Err(Refusal::Refused)));
+        }
+    }
+}
+
+#[test]
+fn sink_checks_require_the_destination_and_the_grammar() {
+    use commonfabric_core_exec::cfc::sink_allowed;
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let secret = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut world = world(&labels);
+    world.policies.insert(PolicyId(0), secret.clone());
+    let trusted = SinkClass::Trusted {
+        policy: PolicyId(0),
+    };
+    for (sink, text, private, expected) in [
+        (SinkClass::Url, "https://example.org/path", false, true),
+        (SinkClass::Url, "https://example.org/path", true, false),
+        (SinkClass::Url, "https://", false, false),
+        (SinkClass::Style, "color: red", false, true),
+        (SinkClass::Style, "color: url(x)", false, false),
+        (
+            SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+            "example",
+            false,
+            true,
+        ),
+        (
+            SinkClass::ComponentProperty {
+                property: "innerHTML".into(),
+            },
+            "example",
+            false,
+            false,
+        ),
+        (trusted, "example", true, true),
+        (
+            SinkClass::Trusted {
+                policy: PolicyId(1),
+            },
+            "example",
+            false,
+            false,
+        ),
+    ] {
+        let value = Datum::new(
+            Value::Text(text.into()),
+            if private {
+                secret.clone()
+            } else {
+                labels.public()
+            },
+        );
+        assert_eq!(
+            sink_allowed(&sink, true, &value, &world, viewer.clearance(), &mut labels).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn native_property_sinks_accept_only_browser_scalars() {
+    use commonfabric_core_exec::cfc::sink_allowed;
+
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let public = labels.public();
+    let scalar = Datum::new(Value::Int(7), public.clone());
+    let array = Datum::new(Value::Array(vec![scalar.clone()]), public.clone());
+    for (property, value, expected) in [
+        ("value", Value::Text("abc".into()), true),
+        ("checked", Value::Bool(true), true),
+        ("value", Value::Undefined, true),
+        ("value", Value::Null, true),
+        ("value", Value::Some(scalar.clone()), true),
+        ("value", (*array.value).clone(), false),
+        ("value", Value::Some(array), false),
+        ("value", Value::Record([(0, scalar.clone())].into()), false),
+        (
+            "value",
+            Value::Object(vec![("x".into(), scalar.clone())]),
+            false,
+        ),
+        (
+            "value",
+            Value::Map(vec![(scalar.clone(), scalar.clone())]),
+            false,
+        ),
+        ("value", Value::Set(vec![scalar]), false),
+        (
+            "value",
+            Value::Decimal {
+                coefficient: 1,
+                scale: 2,
+            },
+            false,
+        ),
+    ] {
+        let sink = SinkClass::ComponentProperty {
+            property: property.into(),
+        };
+        let datum = Datum::new(value, public.clone());
+        assert_eq!(
+            sink_allowed(&sink, true, &datum, &world, viewer.clearance(), &mut labels).unwrap(),
+            expected,
+            "{property}: {:?}",
+            datum.value
+        );
+        assert!(
+            sink_allowed(
+                &sink,
+                false,
+                &datum,
+                &world,
+                viewer.clearance(),
+                &mut labels
+            )
+            .unwrap()
+        );
+    }
+}
+
+#[test]
+fn native_property_values_are_checked_in_rows_and_render_commands() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    template.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::ComponentProperty {
+        property: "value".into(),
+    };
+    let attributes = BTreeMap::from([("value".into(), Attribute::Hole { hole: HoleId(0) })]);
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::Element {
+                tag: "input".into(),
+                attributes: attributes.clone(),
+                children: vec![],
+                events: BTreeMap::new(),
+            },
+            TemplateNode::Component {
+                component: "cf-input".into(),
+                properties: attributes,
+                children: vec![],
+                events: BTreeMap::new(),
+            },
+        ],
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[47; 32]);
+    for (stored, expected) in [
+        (Value::Int(7), Some(Value::Int(7))),
+        (Value::Array(vec![]), None),
+    ] {
+        let mut world = world(&labels);
+        insert_ordered(&mut world, REL, &identity, &labels, 0, [(KEY, stored)]);
+        let delivery = SubscriptionManager::default()
+            .subscribe(
+                0,
+                request(&verified, viewer.clone()),
+                &Evaluator::new(
+                    &verified,
+                    &world,
+                    &viewer,
+                    &identity,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                ),
+                &mut labels,
+                &mut EvalCounters::default(),
+                65_536,
+            )
+            .unwrap();
+        let [Delta::Insert { record, .. }] = delivery.deltas.as_slice() else {
+            panic!("expected an inserted row");
+        };
+        let Value::Record(fields) = &*record.value else {
+            panic!("expected row fields");
+        };
+        assert_eq!(
+            fields.get(&KEY.0).map(|datum| &*datum.value),
+            expected.as_ref()
+        );
+        let rendered = delivery
+            .render
+            .changes
+            .iter()
+            .find_map(|change| match change {
+                Change::SetHole {
+                    hole: HoleId(0),
+                    value,
+                    ..
+                } => Some(&*value.value),
+                _ => None,
+            });
+        assert_eq!(rendered, expected.as_ref());
+    }
+}
+
+#[test]
+fn mounted_references_route_both_field_and_verb_gestures() {
+    use commonfabric_core_store::schema::Value as Stored;
+    for verb in [true, false] {
+        let mut plan = fixture();
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Verb {
+                signature: TypeId(6),
+            },
+        });
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: ROW,
+                field: KEY,
+            },
+        });
+        let ty = TypeId(plan.types.len() as u32);
+        let link = if verb { TypeId(9) } else { REF };
+        plan.types.push(TypeDef::Row {
+            fields: [(KEY, field(INT)), (COUNT, field(link))].into(),
+        });
+        let rel = RelationId(1);
+        let mut def = plan.relations[&REL].clone();
+        def.row_type = ty;
+        let mut second = def.fields[&KEY].clone();
+        second.ty = field(link);
+        def.fields.insert(COUNT, second);
+        plan.relations.insert(rel, def);
+        let binding = scan_template(&mut plan, rel, ty);
+        binding.prediction = Prediction::ConfirmedOnly;
+        binding.target = if verb {
+            EventBindingTarget::VerbRef {
+                reference: Binding::Column { field: COUNT },
+            }
+        } else {
+            EventBindingTarget::FieldRef {
+                reference: Binding::FieldRef {
+                    row: COUNT,
+                    field: KEY,
+                },
+            }
+        };
+        verify_plan(&plan).unwrap();
+        let mut first = baseline(&plan);
+        let mut row = confirmed(2, 1);
+        row.relation = rel;
+        row.row.fields.insert(COUNT.0, Stored::Ref([1; 32]));
+        first.rows.push(row);
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let instance = hole(&core.tick(0.).unwrap(), 7);
+        let event = core.submit(click(instance), 1.).unwrap().event.unwrap();
+        match event.target.unwrap() {
+            Target::Verb(id) if verb => assert_eq!(*id.as_bytes(), [1; 32]),
+            Target::Field(key, KEY) if !verb => {
+                assert_eq!(key.relation, REL);
+                assert_eq!(*key.id.as_bytes(), [1; 32]);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn predicted_owner_uses_site_and_ordinal_and_missing_allocations_cancel_dependents() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    for allocated in [false, true] {
+        let mut first = baseline(&plan);
+        first.rows.clear();
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
+            panic!()
+        };
+        let create = core.submit(click(instance), 1.).unwrap().event.unwrap();
+        let follow = core.submit(click(instance), 2.).unwrap().event.unwrap();
+        assert_eq!(follow.dependencies, vec![create.id.clone()]);
+        assert_eq!(follow.causes.len(), 1);
+        let (provisional, cause) = follow.causes.iter().next().unwrap();
+        assert_eq!(follow.owning_row, Some(*provisional.as_bytes()));
+        assert_eq!(
+            cause,
+            &AllocationCause {
+                event: create.id.clone(),
+                site: SiteId([3; 32]),
+                ordinal: 0
+            }
+        );
+        let mut allocations = vec![Allocation {
+            site: SiteId([4; 32]),
+            ordinal: 0,
+            confirmed: [9; 32],
+        }];
+        if allocated {
+            allocations.push(Allocation {
+                site: SiteId([3; 32]),
+                ordinal: 0,
+                confirmed: [8; 32],
+            });
+        }
+        let settlement = Settlement {
+            id: create.id,
+            outcome: Outcome::Committed,
+            allocations,
+        };
+        for sequence in 2..=3 {
+            core.frame(Frame {
+                sequence,
+                plans: vec![],
+                deltas: vec![],
+                settlements: vec![settlement.clone()],
+            })
+            .unwrap();
+            let batch = core.tick(3.).unwrap();
+            assert_eq!(
+                batch.changes.iter().any(
+                    |change| matches!(change,Change::Refused{event:Some(id)} if id==&follow.id)
+                ),
+                !allocated && sequence == 2
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_scope_commits_finalize_session_rows_and_refusals_discard_them() {
+    let mut plan = fixture();
+    let local = RelationId(1);
+    let mut def = plan.relations[&REL].clone();
+    def.scope = Scope::PerSession;
+    plan.relations.insert(local, def);
+    plan.functions[0].effects.reads.relations.insert(local);
+    plan.functions[0].effects.reads.fields.insert(FieldUse {
+        relation: local,
+        field: KEY,
+    });
+    plan.queries
+        .get_mut(&QUERY)
+        .unwrap()
+        .inputs
+        .insert(ViewInput::Relation { relation: local });
+    plan.functions[2].effects.reads.relations.insert(local);
+    let handler = &mut plan.functions[1];
+    handler.body.instructions.push(instruction(
+        Some(REF),
+        Operation::RowCreate {
+            relation: local,
+            site: SiteId([4; 32]),
+            record: ValueId(0),
+        },
+    ));
+    handler.effects.creates.insert(local);
+    plan.handlers.get_mut(&HANDLER).unwrap().effects = handler.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = handler.effects.clone();
+    scan_template(&mut plan, local, ROW);
+    verify_plan(&plan).unwrap();
+    for outcome in [Outcome::Refused, Outcome::Committed] {
+        let mut core = BrowserCore::default();
+        core.first(baseline(&plan)).unwrap();
+        let [Change::Mount { instance, .. }] = core.tick(0.).unwrap().changes[..] else {
+            panic!()
+        };
+        let result = core.submit(click(instance), 1.).unwrap();
+        hole(&result.render, 7);
+        core.frame(Frame {
+            sequence: 2,
+            plans: vec![],
+            deltas: vec![],
+            settlements: vec![Settlement {
+                id: result.event.unwrap().id,
+                outcome,
+                allocations: vec![],
+            }],
+        })
+        .unwrap();
+        let batch = core.tick(2.).unwrap();
+        assert_eq!(batch.changes.iter().any(|change|matches!(change,Change::SetHole{value,..} if *value.value==Value::Undefined)),outcome==Outcome::Refused);
+        let mut sibling = baseline(&plan);
+        sibling.subscription.id = 2;
+        sibling.sequence = 3;
+        core.first(sibling).unwrap();
+        let sibling = core.tick(3.).unwrap();
+        assert_eq!(
+            sibling.changes.iter().any(
+                |change| matches!(change,Change::SetHole{value,..} if *value.value==Value::Int(7))
+            ),
+            outcome == Outcome::Committed
+        );
+        core.unsubscribe(1);
+        assert!(core.tick(4.).unwrap().changes.is_empty());
+    }
+}
+
+fn delta(sequence: u64, edits: Vec<RowEdit>) -> Frame {
+    Frame {
+        sequence,
+        plans: vec![],
+        settlements: vec![],
+        deltas: vec![ConfirmedDelta {
+            window: None,
+            subscription: 1,
+            space_position: sequence,
+            user_position: None,
+            request_id: None,
+            policy: Some(Default::default()),
+            edits,
+        }],
+    }
+}
+
+fn settled(sequence: u64, id: Vec<u8>, outcome: Outcome) -> Frame {
+    Frame {
+        sequence,
+        plans: vec![],
+        settlements: vec![Settlement {
+            id,
+            outcome,
+            allocations: vec![],
+        }],
+        deltas: vec![],
+    }
+}
+
+#[test]
+fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
+    let plan = fixture();
+    for grants in [true, false] {
+        let mut core = BrowserCore::default();
+        core.first(baseline(&plan)).unwrap();
+        let old = hole(&core.tick(0.).unwrap(), 1);
+        let mut newer = baseline(&plan);
+        newer.sequence = 2;
+        newer.subscription.id = 2;
+        core.first(newer).unwrap();
+        core.tick(0.).unwrap();
+        let mut frame = delta(3, vec![]);
+        frame.deltas[0].subscription = 2;
+        let position = &mut frame.deltas[0].policy.as_mut().unwrap().position;
+        if grants {
+            position.grants = 1;
+        } else {
+            position.policy = 1;
+        }
+        core.frame(frame).unwrap();
+        assert!(
+            core.tick(1.).unwrap().changes.iter().any(
+                |c| matches!(c,Change::Unmount{instance:InstanceRef::Explicit(id)} if *id==old)
+            )
+        );
+        core.unsubscribe(2);
+        assert!(core.tick(2.).unwrap().changes.is_empty());
+        assert!(core.submit(click(old), 2.).is_err());
+        let mut independent = baseline(&plan);
+        independent.subscription.id = 3;
+        independent.subscription.space = vec![2];
+        independent.sequence = 4;
+        core.first(independent).unwrap();
+        let batch = core.tick(3.).unwrap();
+        assert_eq!(
+            batch
+                .changes
+                .iter()
+                .filter(|c| matches!(c, Change::Mount { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn stored_expiry_is_exclusive_and_support_never_contributes_to_a_group() {
+    let plan = fixture();
+    let mut first = baseline(&plan);
+    first.rows[0].row.expiry = Some(2);
+    let verified = verify_plan(&plan).unwrap();
+    first.policy.time = 2;
+    let release = release::Release {
+        plan: &verified,
+        policy: &first.policy,
+        session: &first.session,
+    };
+    assert!(release.first(&first, &[], &[], false).is_err());
+    first.policy.time = 1;
+    let mut core = BrowserCore::default();
+    core.first_with_support(first, vec![confirmed(2, 1)], vec![])
+        .unwrap();
+    hole(&core.tick(1000.).unwrap(), 1);
+    assert_eq!(core.next_deadline(1000.), Some(2));
+    assert!(core.tick(1999.).unwrap().changes.is_empty());
+    let batch = core.tick(2000.).unwrap();
+    assert!(
+        batch
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::SetHole{value,..} if *value.value==Value::Undefined))
+    );
+    assert_eq!(core.next_deadline(2000.), None);
+}
+
+#[test]
+fn release_checks_the_subscribed_projection_even_when_its_field_is_derived() {
+    let mut plan = fixture();
+    let mut unrelated = plan.templates[&TemplateId(0)].clone();
+    unrelated.holes.get_mut(&HoleId(0)).unwrap().sink = SinkClass::Url;
+    unrelated.root = TemplateNode::Element {
+        tag: "a".into(),
+        attributes: [("href".into(), Attribute::Hole { hole: HoleId(0) })].into(),
+        children: vec![],
+        events: BTreeMap::new(),
+    };
+    plan.templates.insert(TemplateId(1), unrelated);
+    for active in [false, true] {
+        // The inactive template collides with a stored column. The active
+        // template routes the derived count, which has no stored column.
+        plan.templates
+            .get_mut(&TemplateId(1))
+            .unwrap()
+            .holes
+            .get_mut(&HoleId(0))
+            .unwrap()
+            .field = if active { COUNT } else { KEY };
+        plan.views.get_mut(&VIEW).unwrap().template = Some(TemplateId(active as u32));
+        let verified = verify_plan(&plan).unwrap();
+        let first = baseline(&plan);
+        let release = release::Release {
+            plan: &verified,
+            policy: &first.policy,
+            session: &first.session,
+        };
+        assert_eq!(release.first(&first, &[], &[], false).is_ok(), !active);
+        let mut only_support = first.clone();
+        only_support.rows.clear();
+        assert_eq!(
+            release
+                .first(&only_support, &first.rows, &[], false)
+                .is_ok(),
+            !active
+        );
+    }
+}
+
+fn linked_plan() -> ExecutablePlan {
+    let mut plan = fixture();
+    let ty = TypeId(9);
+    plan.types.extend([
+        TypeDef::Row {
+            fields: [(KEY, field(INT)), (COUNT, field(TypeId(10)))].into(),
+        },
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type: ty },
+        },
+    ]);
+    let mut relation = plan.relations[&REL].clone();
+    relation.row_type = ty;
+    let mut link = relation.fields[&KEY].clone();
+    link.ty = field(TypeId(10));
+    relation.fields.insert(COUNT, link);
+    plan.relations.insert(RelationId(1), relation);
+    scan_template(&mut plan, RelationId(1), ty);
+    plan
+}
+
+fn linked(id: u8, target: u8) -> ConfirmedRow {
+    let mut row = confirmed(id, 1);
+    row.relation = RelationId(1);
+    row.row.fields.insert(
+        COUNT.0,
+        commonfabric_core_store::schema::Value::Ref([target; 32]),
+    );
+    row
+}
+
+#[test]
+fn checked_frames_require_this_recipients_prior_rows_and_event() {
+    use release::*;
+    let plan = linked_plan();
+    let verified = verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    first.rows = vec![linked(1, 1)];
+    let release = Release {
+        plan: &verified,
+        policy: &first.policy,
+        session: &first.session,
+    };
+    let mut state = Recipient::new(first.session.clone());
+    state
+        .admit(&release.first(&first, &[], &[], false).unwrap())
+        .unwrap();
+    state.pending(1, vec![1]).unwrap();
+    let other = BrowserSession {
+        id: vec![2],
+        principal: "someone else".into(),
+    };
+    let foreign = [(
+        1,
+        Release {
+            plan: &verified,
+            policy: &first.policy,
+            session: &other,
+        },
+    )]
+    .into();
+    let releases = [(1, release)].into();
+    let valid = delta(2, vec![RowEdit::Put(Box::new(linked(2, 1)))]);
+    assert!(CheckedFrame::check(&valid, &[], &state, &foreign).is_err());
+    let state = CheckedFrame::check(&valid, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    for edit in [
+        RowEdit::Remove {
+            relation: REL,
+            id: [2; 32],
+        },
+        RowEdit::Remove {
+            relation: RelationId(1),
+            id: [3; 32],
+        },
+        RowEdit::Put(Box::new(linked(2, 3))),
+    ] {
+        assert!(CheckedFrame::check(&delta(3, vec![edit]), &[], &state, &releases).is_err());
+    }
+    let remove = delta(
+        3,
+        vec![RowEdit::Remove {
+            relation: RelationId(1),
+            id: [2; 32],
+        }],
+    );
+    let removed = CheckedFrame::check(&remove, &[], &state, &releases)
+        .unwrap()
+        .into_recipient();
+    let mut commit = settled(4, vec![1], Outcome::Committed);
+    commit.settlements[0].allocations.push(Allocation {
+        site: SiteId([3; 32]),
+        ordinal: 0,
+        confirmed: [2; 32],
+    });
+    assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_ok());
+    assert!(CheckedFrame::check(&commit, &[], &removed, &releases).is_err());
+    commit.settlements[0].id = vec![2];
+    assert!(CheckedFrame::check(&commit, &[], &state, &releases).is_err());
+}
+
+#[test]
+fn the_author_represented_principal_and_writer_have_independent_requirements() {
+    let mut plan = fixture();
+    let roles = ["author", "subject", "writer"];
+    for (i, role) in roles.iter().enumerate() {
+        plan.policies.insert(
+            PolicyId(i as u32),
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: [PolicyClause {
+                        alternatives: [PolicyAtom {
+                            kind: atom_kind::SERVICE,
+                            parameters: vec![AtomParameter::Principal {
+                                value: (*role).into(),
+                            }],
+                            guards: Default::default(),
+                            evidence: Default::default(),
+                        }]
+                        .into(),
+                    }]
+                    .into(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        );
+    }
+    let policies = &mut plan.relations.get_mut(&REL).unwrap().policies;
+    policies.authorship = Some(PolicyId(0));
+    policies.represented_principal = Some(PolicyId(1));
+    policies.authorized_writers = Some(PolicyId(2));
+    for omit in 0..=roles.len() {
+        let mut core = BrowserCore::default();
+        let mut first = baseline(&plan);
+        for (i, role) in roles.iter().enumerate() {
+            if i != omit {
+                first
+                    .policy
+                    .access
+                    .facts
+                    .push(Atom::Service((*role).into()));
+            }
+        }
+        core.first(first).unwrap();
+        let instance = hole(&core.tick(0.).unwrap(), 1);
+        assert_eq!(
+            core.submit(click(instance), 1.).is_ok(),
+            omit == roles.len()
+        );
+    }
+}
+
+// The visible row supplies a scalar argument and a reference to the session
+// row to edit. The handler also creates a durable row in the same transaction.
+fn mixed_editor() -> ExecutablePlan {
+    let mut plan = linked_plan();
+    let local = RelationId(1);
+    plan.relations.get_mut(&local).unwrap().scope = Scope::PerSession;
+    let param = ParameterId(1);
+    let input = InputId(0);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: TypeId(10),
+            kind: InputKind::Reference {
+                reads: [KEY].into(),
+                writes: [KEY].into(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    plan.types.extend([
+        TypeDef::Signature {
+            parameters: vec![ROW, TypeId(10)],
+            result: UNIT,
+        },
+        TypeDef::Reference {
+            kind: RefKind::Verb {
+                signature: TypeId(6),
+            },
+        },
+    ]);
+    let function = &mut plan.functions[1];
+    function.signature = TypeId(11);
+    function.body.parameters.push(TypeId(10));
+    function
+        .effects
+        .writes_through_parameters
+        .insert(param, [KEY].into());
+    function.effects.writes.insert(FieldUse {
+        relation: local,
+        field: KEY,
+    });
+    function.body.instructions.extend([
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(
+            None,
+            Operation::RowSet {
+                row: ValueId(1),
+                field: KEY,
+                value: ValueId(3),
+            },
+        ),
+    ]);
+    let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+    handler.state.insert(param, input);
+    handler.effects = function.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
+    let binding = scan_template(&mut plan, local, TypeId(9));
+    binding
+        .arguments
+        .insert(KEY, EventArgument::Column { field: KEY });
+    binding.target = EventBindingTarget::VerbRef {
+        reference: Binding::Verb {
+            handler: HANDLER,
+            state: [(param, Binding::Column { field: COUNT })].into(),
+        },
+    };
+    binding.prediction = Prediction::ConfirmedOnly;
+    plan
+}
+
+#[test]
+fn refusing_a_scalar_source_cancels_follow_up_gestures() {
+    let plan = mixed_editor();
+    verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    first.rows = vec![linked(1, 1)];
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let a = core.submit(click(instance), 1.).unwrap().event.unwrap();
+    let b = core.submit(click(instance), 2.).unwrap().event.unwrap();
+    assert_eq!(b.dependencies, vec![a.id.clone()]);
+    core.frame(settled(2, a.id, Outcome::Refused)).unwrap();
+    assert!(
+        core.tick(3.)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::Refused{event:Some(id)} if *id==b.id))
+    );
+}
+
+#[test]
+fn a_missing_support_row_sends_the_event_without_partial_prediction() {
+    let plan = mixed_editor();
+    let mut first = baseline(&plan);
+    first.rows = vec![linked(1, 2)];
+    let mut support = linked(2, 2);
+    support.row.expiry = Some(1);
+    let mut core = BrowserCore::default();
+    core.first_with_support(first, vec![support], vec![])
+        .unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let submission = core.submit(click(instance), 1000.).unwrap();
+    let event = submission.event.unwrap();
+    assert!(submission.render.changes.is_empty());
+    assert!(event.causes.is_empty());
+    assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
+    core.frame(settled(2, event.id, Outcome::Committed))
+        .unwrap();
+    assert!(core.tick(1001.).unwrap().changes.is_empty());
+}
+
+#[test]
+fn repeatedly_finalizing_one_session_field_does_not_consume_pending_capacity() {
+    let plan = mixed_editor();
+    let mut first = baseline(&plan);
+    let mut row = linked(1, 1);
+    row.row
+        .fields
+        .insert(KEY.0, commonfabric_core_store::schema::Value::Int(4));
+    first.rows = vec![row];
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 4);
+    for i in 1..=1026 {
+        let event = core
+            .submit(click(instance), i as f64)
+            .unwrap()
+            .event
+            .unwrap();
+        assert_eq!(
+            *event.arguments[&0].value,
+            Value::Int(if i == 1 { 4 } else { 7 })
+        );
+        core.frame(settled(i + 1, event.id, Outcome::Committed))
+            .unwrap();
+        let batch = core.tick(i as f64).unwrap();
+        if i == 1 {
+            hole(&batch, 7);
+        } else {
+            assert!(batch.changes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_new_allocation_on_replay_can_be_named_then_settled() {
+    let mut plan = fixture();
+    let binding = scan_template(&mut plan, REL, ROW);
+    binding.lookups.push(EventLookup {
+        query: QUERY,
+        parameters: Default::default(),
+    });
+    plan.types.push(TypeDef::Bool);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
+    let function = &mut plan.functions[1];
+    function.effects.reads.queries.insert(QUERY);
+    function.effects.reads.relations.insert(REL);
+    let arm = |exit| {
+        Box::new(Arm {
+            arguments: vec![],
+            body: Block {
+                parameters: vec![],
+                result: None,
+                instructions: vec![],
+                exit,
+            },
+        })
+    };
+    function.body.instructions.splice(
+        0..0,
+        [
+            instruction(
+                Some(TypeId(7)),
+                Operation::Query {
+                    query: QUERY,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+            ),
+            instruction(Some(INT), Operation::ArrayLen { array: ValueId(1) }),
+            instruction(
+                Some(INT),
+                Operation::Constant {
+                    constant: ConstantId(1),
+                },
+            ),
+            instruction(
+                Some(TypeId(9)),
+                Operation::IntCompare {
+                    op: Comparison::Equal,
+                    left: ValueId(2),
+                    right: ValueId(3),
+                },
+            ),
+            instruction(
+                None,
+                Operation::If {
+                    condition: ValueId(4),
+                    yes: arm(Exit::Yield { value: None }),
+                    no: arm(Exit::Return { value: None }),
+                },
+            ),
+        ],
+    );
+    plan.handlers.get_mut(&HANDLER).unwrap().effects = function.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
+    verify_plan(&plan).unwrap();
+    let mut core = BrowserCore::default();
+    core.first(baseline(&plan)).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let creator = core.submit(click(instance), 1.).unwrap().event.unwrap();
+    core.frame(delta(
+        2,
+        vec![RowEdit::Remove {
+            relation: REL,
+            id: [1; 32],
+        }],
+    ))
+    .unwrap();
+    core.tick(2.).unwrap();
+    let follow = core.submit(click(instance), 3.).unwrap().event.unwrap();
+    assert_eq!(follow.dependencies, vec![creator.id.clone()]);
+    assert_eq!(follow.causes.len(), 1);
+    let mut commit = settled(3, creator.id, Outcome::Committed);
+    commit.settlements[0].allocations.push(Allocation {
+        site: SiteId([3; 32]),
+        ordinal: 0,
+        confirmed: [8; 32],
+    });
+    core.frame(commit).unwrap();
+    assert!(
+        !core
+            .tick(4.)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::Refused { .. }))
+    );
+    core.frame(settled(4, follow.id.clone(), Outcome::Refused))
+        .unwrap();
+    assert!(
+        core.tick(5.)
+            .unwrap()
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::Refused{event:Some(id)} if *id==follow.id))
+    );
+}
+
+#[test]
+fn a_commit_between_paints_finalizes_the_replayed_value_at_the_original_event_time() {
+    let mut plan = mixed_editor();
+    let stamp = FieldId(2);
+    let time = TypeId(13);
+    plan.types.push(TypeDef::Time);
+    let TypeDef::Row { fields } = &mut plan.types[9] else {
+        unreachable!()
+    };
+    fields.insert(stamp, field(time));
+    let local = RelationId(1);
+    let def = plan.relations.get_mut(&local).unwrap();
+    let mut column = def.fields[&KEY].clone();
+    column.ty = field(time);
+    def.fields.insert(stamp, column);
+    let InputKind::Reference { writes, .. } = &mut plan.inputs.get_mut(&InputId(0)).unwrap().kind
+    else {
+        unreachable!()
+    };
+    writes.insert(stamp);
+    let function = &mut plan.functions[1];
+    function
+        .effects
+        .reads
+        .through_parameters
+        .insert(ParameterId(1), [KEY].into());
+    function
+        .effects
+        .writes_through_parameters
+        .get_mut(&ParameterId(1))
+        .unwrap()
+        .insert(stamp);
+    function.effects.context.insert(ContextValue::Time);
+    function.body.instructions[1] = instruction(
+        Some(INT),
+        Operation::RowGet {
+            row: ValueId(1),
+            field: KEY,
+        },
+    );
+    function.body.instructions.extend([
+        instruction(
+            Some(time),
+            Operation::Context {
+                value: ContextValue::Time,
+            },
+        ),
+        instruction(
+            None,
+            Operation::RowSet {
+                row: ValueId(1),
+                field: stamp,
+                value: ValueId(4),
+            },
+        ),
+    ]);
+    plan.handlers.get_mut(&HANDLER).unwrap().effects = function.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = function.effects.clone();
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    template.holes.insert(
+        HoleId(1),
+        Hole {
+            field: stamp,
+            ty: time,
+            sink: SinkClass::Text,
+        },
+    );
+    let TemplateNode::Element { children, .. } = &mut template.root else {
+        unreachable!()
+    };
+    children.push(TemplateNode::Hole { hole: HoleId(1) });
+    verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    let mut row = linked(1, 1);
+    row.row
+        .fields
+        .insert(stamp.0, commonfabric_core_store::schema::Value::Int(0));
+    first.rows = vec![row.clone()];
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let instance = hole(&core.tick(0.).unwrap(), 7);
+    let event = core.submit(click(instance), 3000.).unwrap().event.unwrap();
+    row.row.version = 2;
+    row.row
+        .fields
+        .insert(KEY.0, commonfabric_core_store::schema::Value::Int(11));
+    let mut update = delta(2, vec![RowEdit::Put(Box::new(row))]);
+    update.deltas[0].policy.as_mut().unwrap().time = 10;
+    core.frame(update).unwrap();
+    core.frame(settled(3, event.id, Outcome::Committed))
+        .unwrap();
+    let batch = core.tick(12000.).unwrap();
+    hole(&batch, 11);
+    assert!(
+        batch
+            .changes
+            .iter()
+            .any(|c| matches!(c,Change::SetHole{value,..} if *value.value==Value::Time(3)))
+    );
+}
+
+fn plan_type(plan: &mut ExecutablePlan, ty: TypeDef) -> TypeId {
+    if let Some(index) = plan.types.iter().position(|existing| *existing == ty) {
+        return TypeId(index as u32);
+    }
+    let id = TypeId(plan.types.len() as u32);
+    plan.types.push(ty);
+    id
+}
+
+struct PureBody {
+    parameters: Vec<TypeId>,
+    instructions: Vec<Instruction>,
+}
+
+impl PureBody {
+    fn new(parameters: Vec<TypeId>) -> Self {
+        Self {
+            parameters,
+            instructions: vec![],
+        }
+    }
+
+    fn add(&mut self, ty: TypeId, operation: Operation) -> ValueId {
+        let id = ValueId((self.parameters.len() + self.instructions.len()) as u32);
+        self.instructions.push(instruction(Some(ty), operation));
+        id
+    }
+
+    fn finish(self, plan: &mut ExecutablePlan, ty: TypeId, value: ValueId) -> FunctionId {
+        let signature = plan_type(
+            plan,
+            TypeDef::Signature {
+                parameters: self.parameters.clone(),
+                result: ty,
+            },
+        );
+        let id = FunctionId(plan.functions.len() as u32);
+        plan.functions.push(Function {
+            signature,
+            kind: FunctionKind::Pure,
+            locals: vec![],
+            calls: Default::default(),
+            effects: Default::default(),
+            result_label: LabelExpr::Dynamic,
+            body: Block {
+                parameters: self.parameters,
+                instructions: self.instructions,
+                result: None,
+                exit: Exit::Return { value: Some(value) },
+            },
+        });
+        id
+    }
+}
+
+fn plan_constant(plan: &mut ExecutablePlan, ty: TypeId, value: Literal) -> ConstantId {
+    let id = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value { ty, value });
+    id
+}
+
+fn edge(node: u32, row_type: TypeId) -> QueryEdge {
+    QueryEdge {
+        node: NodeId(node),
+        row_type,
+    }
+}
+
+fn query_reader(plan: &mut ExecutablePlan, query: QueryId) -> FunctionId {
+    let definition = &plan.queries[&query];
+    let parameters = definition
+        .parameters
+        .iter()
+        .filter_map(|p| (p.source == ParameterSource::Caller).then_some(p.ty))
+        .collect::<Vec<_>>();
+    let relations = definition
+        .inputs
+        .iter()
+        .filter_map(|input| match input {
+            ViewInput::Relation { relation } => Some(*relation),
+            _ => None,
+        })
+        .collect();
+    let output = definition.output.row_type;
+    let result = plan_type(plan, TypeDef::Array { element: output });
+    let mut body = PureBody::new(parameters);
+    let value = body.add(
+        result,
+        Operation::Query {
+            query,
+            arguments: (0..body.parameters.len() as u32).map(ValueId).collect(),
+            cardinality: Cardinality::Many,
+        },
+    );
+    let function = body.finish(plan, result, value);
+    plan.functions[function.0 as usize].effects.reads = ReadSummary {
+        queries: [query].into(),
+        relations,
+        ..Default::default()
+    };
+    function
+}
+
+fn oracle_value(datum: &Datum) -> oracle::Datum {
+    let value = match &*datum.value {
+        Value::Undefined => oracle::Value::Undefined,
+        Value::Int(value) => oracle::Value::Int(*value),
+        Value::Bool(value) => oracle::Value::Bool(*value),
+        Value::Number(value) => oracle::Value::Number(*value),
+        Value::Date(value) => oracle::Value::Date(*value),
+        Value::Time(value) => oracle::Value::Time(*value),
+        Value::Text(value) => oracle::Value::Text(value.clone()),
+        Value::Array(values) => oracle::Value::Array(values.iter().map(oracle_value).collect()),
+        Value::Record(fields) => oracle::Value::Record(
+            fields
+                .iter()
+                .map(|(id, value)| (*id, oracle_value(value)))
+                .collect(),
+        ),
+        Value::Some(value) => oracle::Value::Some(oracle_value(value)),
+        Value::Reason(reason) => oracle::Value::Reason(*reason),
+        Value::Vector { origin, components } => oracle::Value::Vector {
+            origin: origin.clone(),
+            components: components.clone(),
+        },
+        value => panic!("unexpected differential fixture value {value:?}"),
+    };
+    oracle::Datum::new(value, datum.label.clone())
+}
+
+fn oracle_run(
+    evaluator: &Evaluator<'_>,
+    function: FunctionId,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+) -> oracle::Run {
+    interpret(
+        evaluator.plan(),
+        function,
+        args.iter().map(oracle_value).collect(),
+        &Environment {
+            world: &oracle_world(evaluator.world),
+            clearance: evaluator.session.clearance(),
+            reader: None,
+            library: &BTreeMap::new(),
+            identity: evaluator.identity,
+            ingress: 0,
+        },
+        labels,
+        1_000_000,
+    )
+    .unwrap()
+}
+
+fn assert_query_matches(
+    evaluator: &Evaluator<'_>,
+    query: QueryId,
+    reader: FunctionId,
+    args: &[Datum],
+    labels: &mut LabelDictionary,
+) -> Vec<commonfabric_core_exec::eval::OutputRow> {
+    let output = evaluator
+        .query(query, args, labels, 1_000_000, &mut Default::default())
+        .unwrap();
+    let expected = oracle_run(evaluator, reader, args, labels).result.unwrap();
+    let actual = Datum::new(
+        Value::Array(output.rows.iter().map(|row| row.record.clone()).collect()),
+        output.existence,
+    );
+    assert_eq!(oracle_value(&actual), expected);
+    output.rows
+}
+
+fn insert_ordered(
+    world: &mut World,
+    relation: RelationId,
+    identity: &SpaceIdentity,
+    labels: &LabelDictionary,
+    order: u64,
+    fields: impl IntoIterator<Item = (FieldId, Value)>,
+) -> RowKey {
+    let key = RowKey {
+        relation,
+        ..key(identity, order)
+    };
+    world
+        .existence
+        .entry(relation)
+        .or_insert_with(|| labels.public());
+    world
+        .row_order
+        .insert(key.clone(), (order, labels.public()));
+    let fields = fields
+        .into_iter()
+        .map(|(field, value)| {
+            world
+                .field_labels
+                .insert((relation, field), labels.public());
+            (field, Datum::new(value, labels.public()))
+        })
+        .collect();
+    world.rows.insert(
+        key.clone(),
+        Row {
+            existence: labels.public(),
+            fields,
+        },
+    );
+    key
+}
+
+#[test]
+fn query_under_a_private_branch_matches_reference_nested_labels() {
+    let mut plan = fixture();
+    let query = QueryId(1);
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let rows = plan_type(&mut plan, TypeDef::Array { element: ROW });
+    let group = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: [(KEY, field(INT)), (COUNT, field(rows))].into(),
+        },
+    );
+    let groups = plan_type(&mut plan, TypeDef::Array { element: group });
+    let output = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(INT)), (COUNT.0, field(groups))].into(),
+        },
+    );
+    let outputs = plan_type(&mut plan, TypeDef::Array { element: output });
+    let mut apply = PureBody::new(vec![groups, INT]);
+    let record = apply.add(
+        output,
+        Operation::RecordNew {
+            fields: vec![
+                RecordEntry {
+                    field: KEY.0,
+                    value: ValueId(1),
+                },
+                RecordEntry {
+                    field: COUNT.0,
+                    value: ValueId(0),
+                },
+            ],
+        },
+    );
+    let result = apply.add(
+        outputs,
+        Operation::ArrayNew {
+            elements: vec![record],
+        },
+    );
+    let apply = apply.finish(&mut plan, outputs, result);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: REL },
+                },
+                QueryNode {
+                    row_type: group,
+                    operator: Operator::Group {
+                        from: edge(0, ROW),
+                        key: FunctionId(0),
+                        aggregates: [(
+                            COUNT,
+                            Aggregate {
+                                kind: AggregateKind::Collect,
+                                value: None,
+                                predicate: None,
+                                empty: None,
+                            },
+                        )]
+                        .into(),
+                        site: SiteId([35; 32]),
+                    },
+                },
+                QueryNode {
+                    row_type: output,
+                    operator: Operator::ApplyWithArguments {
+                        sources: vec![edge(1, group)],
+                        arguments: vec![QueryArgument::Constant { id: ConstantId(0) }],
+                        function: apply,
+                        site: SiteId([36; 32]),
+                    },
+                },
+            ],
+            output: edge(2, output),
+            identity: ElementIdentity::Untraced,
+            ..point_query()
+        },
+    );
+    let arm = |operation| {
+        Box::new(Arm {
+            arguments: vec![],
+            body: Block {
+                parameters: vec![],
+                result: Some(outputs),
+                instructions: vec![instruction(Some(outputs), operation)],
+                exit: Exit::Yield {
+                    value: Some(ValueId(0)),
+                },
+            },
+        })
+    };
+    let mut body = PureBody::new(vec![boolean]);
+    let value = body.add(
+        outputs,
+        Operation::If {
+            condition: ValueId(0),
+            yes: arm(Operation::Query {
+                query,
+                arguments: vec![],
+                cardinality: Cardinality::Many,
+            }),
+            no: arm(Operation::ArrayNew { elements: vec![] }),
+        },
+    );
+    let reader = body.finish(&mut plan, outputs, value);
+    plan.functions[reader.0 as usize].effects.reads = ReadSummary {
+        queries: [query].into(),
+        relations: [REL].into(),
+        ..Default::default()
+    };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[46; 32]);
+    let mut world = world(&labels);
+    insert_ordered(
+        &mut world,
+        REL,
+        &identity,
+        &labels,
+        0,
+        [(KEY, Value::Int(7))],
+    );
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let args = [Datum::new(Value::Bool(true), private.clone())];
+    let expected = oracle_run(&evaluator, reader, &args, &mut labels)
+        .result
+        .unwrap();
+    let actual = evaluator
+        .function(reader, args.to_vec(), &mut labels, 1_000_000)
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(oracle_value(&actual), expected);
+    let Value::Array(output) = &*actual.value else {
+        panic!("expected query output rows");
+    };
+    let Value::Record(fields) = &*output[0].value else {
+        panic!("expected apply result fields");
+    };
+    assert_eq!(fields[&KEY.0].label, private);
+    let Value::Array(groups) = &*fields[&COUNT.0].value else {
+        panic!("expected group rows");
+    };
+    let Value::Record(group) = &*groups[0].value else {
+        panic!("expected group fields");
+    };
+    let collected = &group[&COUNT.0];
+    assert_eq!(collected.label, private);
+    let Value::Array(members) = &*collected.value else {
+        panic!("expected collected rows");
+    };
+    assert_eq!(members[0].label, private);
+}
+
+#[test]
+fn collect_tallies_keep_vote_order_through_group_and_left_join() {
+    let mut plan = fixture();
+    let votes = RelationId(1);
+    let query = QueryId(1);
+    let group_key = FieldId(4);
+    let collected = FieldId(5);
+    let count = FieldId(6);
+    let matched = FieldId(7);
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let vote_fields = [(KEY, field(INT)), (COUNT, field(INT))];
+    let vote = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: vote_fields.clone().into(),
+        },
+    );
+    let vote_array = plan_type(&mut plan, TypeDef::Array { element: vote });
+    let tally_fields = [
+        (group_key, field(INT)),
+        (collected, field(vote_array)),
+        (count, field(INT)),
+    ];
+    let tally = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: tally_fields.clone().into(),
+        },
+    );
+    let joined_fields = [(KEY, field(INT)), (matched, field(boolean))]
+        .into_iter()
+        .chain(tally_fields.into_iter().map(|(id, field)| {
+            (
+                id,
+                FieldType {
+                    optional: true,
+                    ..field
+                },
+            )
+        }))
+        .collect();
+    let joined = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: joined_fields,
+        },
+    );
+    let original = plan.relations[&REL].clone();
+    plan.relations.insert(
+        votes,
+        RelationDef {
+            row_type: vote,
+            fields: vote_fields
+                .into_iter()
+                .map(|(id, ty)| {
+                    (
+                        id,
+                        FieldDef {
+                            ty,
+                            ..original.fields[&KEY].clone()
+                        },
+                    )
+                })
+                .collect(),
+            ..original
+        },
+    );
+    let mut project = PureBody::new(vec![vote]);
+    let option = project.add(
+        INT,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: KEY,
+        },
+    );
+    let project = project.finish(&mut plan, INT, option);
+    field_read(&mut plan, project, votes, KEY);
+    let zero = plan_constant(&mut plan, INT, Literal::Int { value: 0 });
+    let mut predicate = PureBody::new(vec![vote]);
+    let rating = predicate.add(
+        INT,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: COUNT,
+        },
+    );
+    let zero = predicate.add(INT, Operation::Constant { constant: zero });
+    let positive = predicate.add(
+        boolean,
+        Operation::IntCompare {
+            op: Comparison::Greater,
+            left: rating,
+            right: zero,
+        },
+    );
+    let predicate = predicate.finish(&mut plan, boolean, positive);
+    field_read(&mut plan, predicate, votes, COUNT);
+    let site = SiteId([31; 32]);
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: REL },
+                },
+                QueryNode {
+                    row_type: vote,
+                    operator: Operator::Scan { relation: votes },
+                },
+                QueryNode {
+                    row_type: tally,
+                    operator: Operator::Group {
+                        from: edge(1, vote),
+                        key: project,
+                        aggregates: [
+                            (
+                                collected,
+                                Aggregate {
+                                    kind: AggregateKind::Collect,
+                                    value: None,
+                                    predicate: Some(predicate),
+                                    empty: None,
+                                },
+                            ),
+                            (
+                                count,
+                                Aggregate {
+                                    kind: AggregateKind::Count,
+                                    value: None,
+                                    predicate: None,
+                                    empty: None,
+                                },
+                            ),
+                        ]
+                        .into(),
+                        site: SiteId([30; 32]),
+                    },
+                },
+                QueryNode {
+                    row_type: joined,
+                    operator: Operator::Join {
+                        left: edge(0, ROW),
+                        right: edge(2, tally),
+                        on: vec![JoinKey {
+                            left: KEY,
+                            right: group_key,
+                        }],
+                        kind: JoinKind::Left { matched },
+                        site,
+                    },
+                },
+            ],
+            output: edge(3, joined),
+            viewer_dependent: false,
+            inputs: [
+                ViewInput::Relation { relation: REL },
+                ViewInput::Relation { relation: votes },
+            ]
+            .into(),
+            identity: ElementIdentity::Join {
+                left: NodeId(0),
+                right: NodeId(2),
+                site,
+            },
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![],
+        },
+    );
+    let reader = query_reader(&mut plan, query);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[43; 32]);
+    let mut world = world(&labels);
+    for option in 1..=3 {
+        insert_ordered(
+            &mut world,
+            REL,
+            &identity,
+            &labels,
+            option as u64,
+            [(KEY, Value::Int(option))],
+        );
+    }
+    for (order, (option, rating)) in [(1, 5), (2, -1), (1, 2), (1, 5), (1, -1)]
+        .into_iter()
+        .enumerate()
+    {
+        insert_ordered(
+            &mut world,
+            votes,
+            &identity,
+            &labels,
+            order as u64,
+            [(KEY, Value::Int(option)), (COUNT, Value::Int(rating))],
+        );
+    }
+    let bindings = BTreeMap::new();
+    let writers = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let rows = assert_query_matches(&evaluator, query, reader, &[], &mut labels);
+    let Value::Array(contributions) = &*rows[0].field(collected).unwrap().value else {
+        panic!("expected tally");
+    };
+    let ratings = contributions
+        .iter()
+        .map(|datum| {
+            let Value::Record(fields) = &*datum.value else {
+                panic!("expected vote");
+            };
+            (*fields[&COUNT.0].value).clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ratings, [Value::Int(5), Value::Int(2), Value::Int(5)]);
+    assert_eq!(*rows[0].field(count).unwrap().value, Value::Int(4));
+    assert_eq!(
+        *rows[1].field(collected).unwrap().value,
+        Value::Array(vec![])
+    );
+    assert_eq!(*rows[2].field(matched).unwrap().value, Value::Bool(false));
+    assert_eq!(*rows[2].field(collected).unwrap().value, Value::Undefined);
+}
+
+#[test]
+fn apply_projects_guarded_paths_and_computes_arguments_after_source_arrays() {
+    use commonfabric_core_kernel::{IntegrityAtom, IntegrityPattern};
+    let mut plan = fixture();
+    let query = QueryId(1);
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let date = plan_type(&mut plan, TypeDef::Date);
+    let reason = plan_type(&mut plan, TypeDef::UnavailableReason);
+    let available = plan_type(&mut plan, TypeDef::Available { value: INT });
+    let floor = PolicyId(0);
+    plan.policies.insert(
+        floor,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: Default::default(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let nested = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(
+                COUNT.0,
+                FieldType {
+                    optional: true,
+                    requires_integrity: Some(floor),
+                    ..field(INT)
+                },
+            )]
+            .into(),
+        },
+    );
+    let argument = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(KEY.0, field(nested))].into(),
+        },
+    );
+    let result = plan_type(
+        &mut plan,
+        TypeDef::Record {
+            fields: [(0, field(INT)), (1, field(boolean)), (2, field(number))].into(),
+        },
+    );
+    let result_array = plan_type(&mut plan, TypeDef::Array { element: result });
+    let rows = plan_type(&mut plan, TypeDef::Array { element: ROW });
+    let mut compute = PureBody::new(vec![date]);
+    let numeric_date = compute.add(number, Operation::ContextNumber { value: ValueId(0) });
+    let compute = compute.finish(&mut plan, number, numeric_date);
+    let mut apply = PureBody::new(vec![rows, available, number]);
+    let count = apply.add(INT, Operation::ArrayLen { array: ValueId(0) });
+    let unavailable = apply.add(
+        reason,
+        Operation::ReasonOf {
+            input: ParameterId(1),
+        },
+    );
+    let refused = apply.add(
+        boolean,
+        Operation::ReasonIs {
+            value: unavailable,
+            reason: UnavailableReason::Refused,
+        },
+    );
+    let record = apply.add(
+        result,
+        Operation::RecordNew {
+            fields: [count, refused, ValueId(2)]
+                .into_iter()
+                .enumerate()
+                .map(|(field, value)| RecordEntry {
+                    field: field as u32,
+                    value,
+                })
+                .collect(),
+        },
+    );
+    let output = apply.add(
+        result_array,
+        Operation::ArrayNew {
+            elements: vec![record],
+        },
+    );
+    let apply = apply.finish(&mut plan, result_array, output);
+    let site = SiteId([32; 32]);
+    let path = vec![KEY, COUNT];
+    plan.queries.insert(
+        query,
+        QueryDef {
+            parameters: vec![
+                Parameter {
+                    id: ParameterId(1),
+                    ty: argument,
+                    source: ParameterSource::Caller,
+                },
+                Parameter {
+                    id: ParameterId(2),
+                    ty: date,
+                    source: ParameterSource::Caller,
+                },
+            ],
+            nodes: vec![
+                QueryNode {
+                    row_type: ROW,
+                    operator: Operator::Scan { relation: REL },
+                },
+                QueryNode {
+                    row_type: result,
+                    operator: Operator::ApplyWithArguments {
+                        sources: vec![edge(0, ROW)],
+                        arguments: vec![
+                            QueryArgument::GuardedParameter {
+                                id: ParameterId(1),
+                                path: path.clone(),
+                                available: true,
+                            },
+                            QueryArgument::ComputeWithParameter {
+                                id: ParameterId(2),
+                                function: compute,
+                            },
+                        ],
+                        function: apply,
+                        site,
+                    },
+                },
+            ],
+            output: edge(1, result),
+            viewer_dependent: false,
+            inputs: [ViewInput::Relation { relation: REL }].into(),
+            identity: ElementIdentity::Untraced,
+            row_set_mode: RowSetMode::Strict,
+            evaluation: Evaluation::Recompute,
+            guards: vec![GuardedInput {
+                parameter: ParameterId(1),
+                path,
+                consumer: apply,
+            }],
+        },
+    );
+    let reader = query_reader(&mut plan, query);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[44; 32]);
+    let mut world = world(&labels);
+    let receipt = IntegrityAtom::PolicyCertified {
+        policy_id: "settings".into(),
+        enforcer: None,
+    };
+    let trusted = labels
+        .intern(Label {
+            integrity: vec![receipt],
+            ..Default::default()
+        })
+        .unwrap();
+    let required = [IntegrityPattern::PolicyCertified {
+        policy_id: Some("settings".into()),
+        enforcer: None,
+    }];
+    world.integrity.insert(
+        floor,
+        Clearance::new(&make_principal(0, &[]), &required, MemoPosition::default()),
+    );
+    world.existence.insert(
+        REL,
+        labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User("reader".into())]],
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    for order in 0..2 {
+        insert_ordered(
+            &mut world,
+            REL,
+            &identity,
+            &labels,
+            order,
+            [(KEY, Value::Int(9))],
+        );
+    }
+    let bindings = BTreeMap::new();
+    let writers = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    for (label, refused) in [
+        (Some(trusted), false),
+        (Some(labels.public()), true),
+        (None, true),
+    ] {
+        let public = labels.public();
+        let fields = label
+            .into_iter()
+            .map(|label| (COUNT.0, Datum::new(Value::Int(17), label)))
+            .collect();
+        let settings = Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Record(fields), public.clone()))].into()),
+            public.clone(),
+        );
+        let args = [settings, Datum::new(Value::Date(-17), public)];
+        let output = assert_query_matches(&evaluator, query, reader, &args, &mut labels);
+        assert_eq!(output.len(), 1);
+        assert_eq!(*output[0].field(KEY).unwrap().value, Value::Int(2));
+        assert_eq!(*output[0].field(COUNT).unwrap().value, Value::Bool(refused));
+        assert_eq!(
+            *output[0].field(FieldId(2)).unwrap().value,
+            Value::Number(Number::new(-17.0))
+        );
+        assert_eq!(
+            output[0].id,
+            mint(
+                &identity,
+                &Cause::Derived {
+                    site,
+                    from: commonfabric_core_ir::identity::Derivation::Distinct(
+                        commonfabric_core_ir::identity::IdentityKey::Integer(0),
+                    ),
+                }
+            )
+        );
+    }
+    let outsider = session(&labels, "outsider", 0);
+    let evaluator = Evaluator::new(&verified, &world, &outsider, &identity, &bindings, &writers);
+    let public = labels.public();
+    let args = [
+        Datum::new(
+            Value::Record(
+                [(
+                    KEY.0,
+                    Datum::new(Value::Record(BTreeMap::new()), public.clone()),
+                )]
+                .into(),
+            ),
+            public.clone(),
+        ),
+        Datum::new(Value::Date(0), public),
+    ];
+    let expected = oracle_run(&evaluator, reader, &args, &mut labels)
+        .result
+        .unwrap_err();
+    let actual = evaluator
+        .function(reader, args.to_vec(), &mut labels, 1_000_000)
+        .unwrap()
+        .result
+        .unwrap_err();
+    assert_eq!(
+        actual.fault,
+        commonfabric_core_exec::runtime::RunFault::ReadRefused
+    );
+    assert_eq!(expected.fault, oracle::RunFault::ReadRefused);
+    assert_eq!(actual.label, expected.label);
+    assert_eq!(actual.label, world.existence[&REL]);
+}
+
+fn field_read(
+    plan: &mut ExecutablePlan,
+    function: FunctionId,
+    relation: RelationId,
+    field: FieldId,
+) {
+    let reads = &mut plan.functions[function.0 as usize].effects.reads;
+    reads.relations.insert(relation);
+    reads.fields.insert(FieldUse { relation, field });
+}
+
+fn record_type(plan: &mut ExecutablePlan, types: &[TypeId]) -> TypeId {
+    plan_type(
+        plan,
+        TypeDef::Record {
+            fields: types
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| (index as u32, field(*ty)))
+                .collect(),
+        },
+    )
+}
+
+impl PureBody {
+    fn record(&mut self, ty: TypeId, fields: &[ValueId]) -> ValueId {
+        self.add(
+            ty,
+            Operation::RecordNew {
+                fields: fields
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| RecordEntry {
+                        field: index as u32,
+                        value: *value,
+                    })
+                    .collect(),
+            },
+        )
+    }
+
+    fn constant(&mut self, ty: TypeId, constant: ConstantId) -> ValueId {
+        self.add(ty, Operation::Constant { constant })
+    }
+
+    fn array_get(&mut self, ty: TypeId, array: ValueId, index: ValueId) -> ValueId {
+        self.add(
+            ty,
+            Operation::ArrayGet {
+                array,
+                index,
+                out_of_range: OutOfRange::Fault,
+            },
+        )
+    }
+}
+
+#[test]
+fn search_windows_slice_the_ranked_order_with_dynamic_and_literal_bounds() {
+    let mut plan = fixture();
+    let indexed = QueryId(1);
+    let recomputed = QueryId(2);
+    let relation = RelationId(1);
+    let route = FieldId(0);
+    let document = FieldId(1);
+    let content = FieldId(2);
+    let index = SearchIndexId(0);
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let text = plan_type(&mut plan, TypeDef::String);
+    let row_fields = [
+        (route, field(INT)),
+        (document, field(text)),
+        (content, field(INT)),
+    ];
+    let row = plan_type(
+        &mut plan,
+        TypeDef::Row {
+            fields: row_fields.clone().into(),
+        },
+    );
+    let text_fields = plan_type(&mut plan, TypeDef::Array { element: text });
+    let keys = plan_type(
+        &mut plan,
+        TypeDef::Array {
+            element: text_fields,
+        },
+    );
+    let rows = plan_type(&mut plan, TypeDef::Array { element: row });
+    let projected = plan_type(&mut plan, TypeDef::Array { element: INT });
+    let span = record_type(&mut plan, &[number; 3]);
+    let spans = plan_type(&mut plan, TypeDef::Array { element: span });
+    let text_rank = record_type(&mut plan, &[INT, number, spans]);
+    let text_ranks = plan_type(&mut plan, TypeDef::Array { element: text_rank });
+    let hit = record_type(&mut plan, &[INT, INT, number]);
+    let hits = plan_type(&mut plan, TypeDef::Array { element: hit });
+    let bound = plan_type(&mut plan, TypeDef::Optional { value: number });
+    let spec = SearchSpec::Text {
+        weights: Some(vec![Number::new(2.0)]),
+        any: false,
+        prefix: true,
+    };
+    let mut text_ranker = PureBody::new(vec![keys, text]);
+    let ranks = text_ranker.add(
+        text_ranks,
+        Operation::SearchRanks {
+            keys: ValueId(0),
+            target: ValueId(1),
+            spec: spec.clone(),
+        },
+    );
+    let text_ranker = text_ranker.finish(&mut plan, text_ranks, ranks);
+    let positions = [0, 1, 2].map(|value| plan_constant(&mut plan, INT, Literal::Int { value }));
+    let mut key = PureBody::new(vec![row]);
+    let text_value = key.add(
+        text,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: document,
+        },
+    );
+    let key_array = key.add(
+        text_fields,
+        Operation::ArrayNew {
+            elements: vec![text_value],
+        },
+    );
+    let key = key.finish(&mut plan, text_fields, key_array);
+    field_read(&mut plan, key, relation, document);
+
+    let mut read_field = |id| {
+        let mut body = PureBody::new(vec![row]);
+        let result = body.add(
+            INT,
+            Operation::RowGet {
+                row: ValueId(0),
+                field: id,
+            },
+        );
+        let function = body.finish(&mut plan, INT, result);
+        field_read(&mut plan, function, relation, id);
+        function
+    };
+    let partition = read_field(route);
+    let project = read_field(content);
+    let mut filter = PureBody::new(vec![row]);
+    let id = filter.add(
+        INT,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: content,
+        },
+    );
+    let zero = filter.constant(INT, positions[0]);
+    let positive = filter.add(
+        boolean,
+        Operation::IntCompare {
+            op: Comparison::Greater,
+            left: id,
+            right: zero,
+        },
+    );
+    let filter = filter.finish(&mut plan, boolean, positive);
+    field_read(&mut plan, filter, relation, content);
+    let original = plan.relations[&REL].clone();
+    plan.relations.insert(
+        relation,
+        RelationDef {
+            row_type: row,
+            fields: row_fields
+                .into_iter()
+                .map(|(id, ty)| {
+                    (
+                        id,
+                        FieldDef {
+                            ty,
+                            ..original.fields[&KEY].clone()
+                        },
+                    )
+                })
+                .collect(),
+            indexes: [(
+                index,
+                IndexDef::Search {
+                    site: SiteId([33; 32]),
+                    key,
+                    filter: Some(filter),
+                    parts: vec![partition],
+                    spec: spec.clone(),
+                },
+            )]
+            .into(),
+            ..original
+        },
+    );
+
+    let mut ranker = PureBody::new(vec![projected, keys, text]);
+    let ranks = ranker.add(
+        text_ranks,
+        Operation::SearchRanks {
+            keys: ValueId(1),
+            target: ValueId(2),
+            spec,
+        },
+    );
+    let mut ranked = Vec::new();
+    for position in positions {
+        let ordinal = ranker.constant(INT, position);
+        let rank = ranker.array_get(text_rank, ranks, ordinal);
+        let position = ranker.add(
+            INT,
+            Operation::RecordGet {
+                record: rank,
+                field: 0,
+            },
+        );
+        let score = ranker.add(
+            number,
+            Operation::RecordGet {
+                record: rank,
+                field: 1,
+            },
+        );
+        let value = ranker.array_get(INT, ValueId(0), position);
+        ranked.push(ranker.record(hit, &[position, value, score]));
+    }
+    let output = ranker.add(hits, Operation::ArrayNew { elements: ranked });
+    let indexed_ranker = ranker.finish(&mut plan, hits, output);
+
+    let mut ranker = PureBody::new(vec![rows, text]);
+    let mut ranked = Vec::new();
+    for (position, score) in [(2, 3.0), (1, 1.0), (0, 1.0)] {
+        let position = ranker.constant(INT, positions[position]);
+        let source = ranker.array_get(row, ValueId(0), position);
+        let value = ranker.add(
+            INT,
+            Operation::RowGet {
+                row: source,
+                field: content,
+            },
+        );
+        let score = plan_constant(
+            &mut plan,
+            number,
+            Literal::Number {
+                value: Number::new(score),
+            },
+        );
+        let score = ranker.constant(number, score);
+        ranked.push(ranker.record(hit, &[position, value, score]));
+    }
+    let output = ranker.add(hits, Operation::ArrayNew { elements: ranked });
+    let recomputed_ranker = ranker.finish(&mut plan, hits, output);
+    field_read(&mut plan, recomputed_ranker, relation, content);
+
+    let scan = QueryNode {
+        row_type: row,
+        operator: Operator::Scan { relation },
+    };
+    let value_arg = |id| QueryArgument::Parameter {
+        id: ParameterId(id),
+    };
+    let mut readers = Vec::new();
+    for query in [indexed, recomputed] {
+        let indexed_query = query == indexed;
+        let operator = if indexed_query {
+            Operator::IndexedSearch {
+                sources: [positions[2], positions[1]]
+                    .into_iter()
+                    .map(|id| IndexedSearchSource {
+                        from: edge(0, row),
+                        index,
+                        parts: vec![QueryArgument::Constant { id }],
+                        project: Some(project),
+                    })
+                    .collect(),
+                target: value_arg(0),
+                rows: INT,
+                function: indexed_ranker,
+                site: SiteId([34; 32]),
+            }
+        } else {
+            Operator::RecomputedSearch {
+                from: edge(0, row),
+                target: value_arg(0),
+                function: recomputed_ranker,
+                direction: Direction::Ascending,
+            }
+        };
+        let end = if indexed_query {
+            value_arg(2)
+        } else {
+            QueryArgument::Constant { id: positions[2] }
+        };
+        let mut parameters = vec![
+            Parameter {
+                id: ParameterId(0),
+                ty: text,
+                source: ParameterSource::Caller,
+            },
+            Parameter {
+                id: ParameterId(1),
+                ty: number,
+                source: ParameterSource::Caller,
+            },
+        ];
+        if indexed_query {
+            parameters.push(Parameter {
+                id: ParameterId(2),
+                ty: bound,
+                source: ParameterSource::Caller,
+            });
+        }
+        plan.queries.insert(
+            query,
+            QueryDef {
+                parameters,
+                nodes: vec![
+                    scan.clone(),
+                    QueryNode {
+                        row_type: INT,
+                        operator,
+                    },
+                    QueryNode {
+                        row_type: INT,
+                        operator: Operator::Window {
+                            from: edge(1, INT),
+                            spec: Window {
+                                order: vec![
+                                    OrderKey {
+                                        column: OrderColumn::InputOrder,
+                                        direction: Direction::Ascending,
+                                    },
+                                    OrderKey {
+                                        column: OrderColumn::RowIdentity,
+                                        direction: Direction::Ascending,
+                                    },
+                                ],
+                                anchor: WindowAnchor::Slice,
+                                direction: Direction::Ascending,
+                                offset: Some(value_arg(1)),
+                                count: end,
+                            },
+                        },
+                    },
+                ],
+                output: edge(2, INT),
+                viewer_dependent: false,
+                inputs: [ViewInput::Relation { relation }].into(),
+                identity: if indexed_query {
+                    ElementIdentity::Untraced
+                } else {
+                    ElementIdentity::Input { from: NodeId(0) }
+                },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+        readers.push(query_reader(&mut plan, query));
+    }
+
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[45; 32]);
+    let mut world = world(&labels);
+    let mut source_ids = BTreeMap::new();
+    for (order, (part, content_id, title)) in [
+        (1, 11, "café"),
+        (2, 21, "café"),
+        (1, 12, "café café"),
+        (2, -22, "café"),
+        (3, 31, "café"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = insert_ordered(
+            &mut world,
+            relation,
+            &identity,
+            &labels,
+            order as u64,
+            [
+                (route, Value::Int(part)),
+                (document, Value::Text(title.into())),
+                (content, Value::Int(content_id)),
+            ],
+        );
+        source_ids.insert(content_id, id.id);
+    }
+    let bindings = BTreeMap::new();
+    let writers = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let public = labels.public();
+    let target = Datum::new(Value::Text("caf".into()), public.clone());
+    let text_key = Datum::new(
+        Value::Array(vec![Datum::new(
+            Value::Text("🍽 café".into()),
+            public.clone(),
+        )]),
+        public.clone(),
+    );
+    let text_args = [
+        Datum::new(Value::Array(vec![text_key]), public.clone()),
+        target.clone(),
+    ];
+    let actual = evaluator
+        .function(text_ranker, text_args.to_vec(), &mut labels, 1_000_000)
+        .unwrap()
+        .result
+        .unwrap();
+    let expected = oracle_run(&evaluator, text_ranker, &text_args, &mut labels)
+        .result
+        .unwrap();
+    assert_eq!(oracle_value(&actual), expected);
+    let Value::Array(ranks) = &*actual.value else {
+        panic!("expected text ranks");
+    };
+    let Value::Record(rank) = &*ranks[0].value else {
+        panic!("expected a text rank");
+    };
+    let Value::Array(spans) = &*rank[&2].value else {
+        panic!("expected match spans");
+    };
+    let Value::Record(span) = &*spans[0].value else {
+        panic!("expected a match span");
+    };
+    assert_eq!(*span[&1].value, Value::Number(Number::new(3.0)));
+    assert_eq!(*span[&2].value, Value::Number(Number::new(7.0)));
+    for (start, end, expected) in [
+        (0.0, None, vec![12, 21, 11]),
+        (-2.8, Some(f64::INFINITY), vec![21, 11]),
+        (f64::NAN, Some(-1.0), vec![12, 21]),
+        (2.0, Some(1.0), vec![]),
+    ] {
+        let end = end.map_or(Value::Undefined, |end| {
+            Value::Some(Datum::new(Value::Number(Number::new(end)), public.clone()))
+        });
+        let args = [
+            target.clone(),
+            Datum::new(Value::Number(Number::new(start)), public.clone()),
+            Datum::new(end, public.clone()),
+        ];
+        let output = assert_query_matches(&evaluator, indexed, readers[0], &args, &mut labels);
+        let expected = expected
+            .into_iter()
+            .map(|id| (source_ids[&id], Value::Int(id)))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            output
+                .into_iter()
+                .map(|row| (row.id, (*row.record.value).clone()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let output = assert_query_matches(
+        &evaluator,
+        recomputed,
+        readers[1],
+        &[target, Datum::new(Value::Number(Number::new(0.0)), public)],
+        &mut labels,
+    );
+    assert_eq!(
+        output
+            .into_iter()
+            .map(|row| (row.id, (*row.record.value).clone()))
+            .collect::<Vec<_>>(),
+        [
+            (source_ids[&11], Value::Int(11)),
+            (source_ids[&21], Value::Int(21)),
+        ]
+    );
+}
+
+#[test]
+fn context_number_and_integrity_refusal_match_labeled_oracle_results() {
+    let mut plan = fixture();
+    let time = plan_type(&mut plan, TypeDef::Time);
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let boolean = plan_type(&mut plan, TypeDef::Bool);
+    let mut body = PureBody::new(vec![time, boolean]);
+    let value = body.add(
+        time,
+        Operation::RequireIntegrity {
+            value: ValueId(0),
+            meets: ValueId(1),
+        },
+    );
+    let value = body.add(number, Operation::ContextNumber { value });
+    let function = body.finish(&mut plan, number, value);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[46; 32]);
+    let world = world(&labels);
+    let bindings = BTreeMap::new();
+    let writers = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    for meets in [false, true] {
+        let ticks = (1_i64 << 53) + 1;
+        let args = [
+            Datum::new(Value::Time(ticks), labels.public()),
+            Datum::new(Value::Bool(meets), private.clone()),
+        ];
+        let actual = evaluator
+            .function(function, args.to_vec(), &mut labels, 1_000_000)
+            .unwrap();
+        let expected = oracle_run(&evaluator, function, &args, &mut labels);
+        if meets {
+            let actual = actual.result.unwrap();
+            assert_eq!(oracle_value(&actual), expected.result.unwrap());
+            assert_eq!(*actual.value, Value::Number(Number::new(ticks as f64)));
+            assert_eq!(actual.label, private);
+        } else {
+            let actual = actual.result.unwrap_err();
+            let expected = expected.result.unwrap_err();
+            assert_eq!(
+                actual.fault,
+                commonfabric_core_exec::runtime::RunFault::ReadRefused
+            );
+            assert_eq!(expected.fault, oracle::RunFault::ReadRefused);
+            assert_eq!(actual.label, expected.label);
+            assert_eq!(actual.label, private);
+        }
+    }
+}
+
+#[test]
+fn vector_search_ranks_match_the_oracle_for_optional_keys_and_ties() {
+    let mut plan = fixture();
+    let number = plan_type(&mut plan, TypeDef::Number);
+    let vector = plan_type(
+        &mut plan,
+        TypeDef::Vector {
+            source: VectorSource::Numbers,
+        },
+    );
+    let key = plan_type(&mut plan, TypeDef::Optional { value: vector });
+    let keys = plan_type(&mut plan, TypeDef::Array { element: key });
+    let rank = record_type(&mut plan, &[INT, number]);
+    let ranks = plan_type(&mut plan, TypeDef::Array { element: rank });
+    let functions = [Metric::Euclidean, Metric::Cosine].map(|metric| {
+        let mut body = PureBody::new(vec![keys, key]);
+        let value = body.add(
+            ranks,
+            Operation::SearchRanks {
+                keys: ValueId(0),
+                target: ValueId(1),
+                spec: SearchSpec::Vector { metric },
+            },
+        );
+        body.finish(&mut plan, ranks, value)
+    });
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[47; 32]);
+    let world = world(&labels);
+    let bindings = BTreeMap::new();
+    let writers = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &writers);
+    let public = labels.public();
+    let vector = |components: [f32; 2]| {
+        Datum::new(
+            Value::Some(Datum::new(
+                Value::Vector {
+                    origin: VectorOrigin::Numbers,
+                    components: components
+                        .map(|value| Component::new(value).unwrap())
+                        .to_vec(),
+                },
+                public.clone(),
+            )),
+            public.clone(),
+        )
+    };
+    let absent = Datum::new(Value::Undefined, public.clone());
+    let documents = Datum::new(
+        Value::Array(vec![
+            vector([1.0, 1.0]),
+            absent.clone(),
+            vector([1.0, -1.0]),
+            vector([1.0, 0.0]),
+        ]),
+        public.clone(),
+    );
+    for function in functions {
+        for target in [vector([1.0, 0.0]), absent.clone()] {
+            let expected_positions = if *target.value == Value::Undefined {
+                vec![]
+            } else {
+                vec![3, 0, 2]
+            };
+            let args = [documents.clone(), target];
+            let actual = evaluator
+                .function(function, args.to_vec(), &mut labels, 1_000_000)
+                .unwrap()
+                .result
+                .unwrap();
+            let expected = oracle_run(&evaluator, function, &args, &mut labels)
+                .result
+                .unwrap();
+            assert_eq!(oracle_value(&actual), expected);
+            let Value::Array(ranks) = &*actual.value else {
+                panic!("expected an array of ranks");
+            };
+            let positions = ranks
+                .iter()
+                .map(|rank| {
+                    let Value::Record(fields) = &*rank.value else {
+                        panic!("expected a rank");
+                    };
+                    let Value::Int(position) = *fields[&0].value else {
+                        panic!("expected a source position");
+                    };
+                    position
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(positions, expected_positions);
+        }
+    }
+}
+
+#[test]
+fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let mut first = baseline(&plan);
+    let mut second = confirmed(2, 1);
+    second
+        .row
+        .fields
+        .insert(KEY.0, commonfabric_core_store::schema::Value::Int(12));
+    first.rows.push(second);
+    first.subscription.window = ViewWindow {
+        after: Some(commonfabric_core_ir::identity::Id::from_bytes([1; 32])),
+        count: Some(1),
+    };
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    hole(&core.tick(1000.).unwrap(), 12);
+    core.frame(Frame {
+        sequence: 2,
+        plans: vec![],
+        settlements: vec![],
+        deltas: vec![ConfirmedDelta {
+            subscription: 1,
+            request_id: Some(2),
+            policy: None,
+            window: Some(ViewWindow {
+                after: None,
+                count: Some(1),
+            }),
+            edits: vec![],
+            space_position: 1,
+            user_position: None,
+        }],
+    })
+    .unwrap();
+    hole(&core.tick(1100.).unwrap(), 7);
+}
+
+#[path = "execution/static_derivations.rs"]
+mod static_derivations;
+
+#[path = "execution/slots.rs"]
+mod slots;
+
+#[test]
+fn registered_text_controls_require_the_bound_session_field_and_all_destinations() {
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[6; 32]);
+    for (tag, bound, shared, shown) in [
+        ("cf-input", true, false, true),
+        ("cf-textarea", true, false, true),
+        ("cf-select", true, false, false),
+        ("cf-input", false, false, false),
+        ("cf-textarea", true, true, false),
+    ] {
+        let mut plan = fixture();
+        let text = TypeId(9);
+        let draft = TypeId(10);
+        let writable = TypeId(11);
+        let relation = RelationId(1);
+        let input = InputId(1);
+        plan.types.extend([
+            TypeDef::String,
+            TypeDef::Row {
+                fields: [(KEY, field(text))].into(),
+            },
+            TypeDef::Reference {
+                kind: RefKind::Writable {
+                    row_type: draft,
+                    field: KEY,
+                },
+            },
+        ]);
+        let mut state = plan.relations[&REL].clone();
+        state.scope = Scope::PerSession;
+        state.row_type = draft;
+        state.fields.get_mut(&KEY).unwrap().ty = field(text);
+        plan.relations.insert(relation, state);
+        plan.inputs.insert(
+            input,
+            InputDef {
+                ty: writable,
+                kind: InputKind::Reference {
+                    reads: [KEY].into(),
+                    writes: [KEY].into(),
+                },
+                default: None,
+                requires_integrity: None,
+            },
+        );
+        scan_template(&mut plan, relation, draft);
+        let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        template.holes.insert(
+            HoleId(0),
+            Hole {
+                field: KEY,
+                ty: text,
+                sink: SinkClass::ComponentProperty {
+                    property: "value".into(),
+                },
+            },
+        );
+        let component = |name: &str| TemplateNode::Component {
+            component: name.into(),
+            properties: [("value".into(), Attribute::Hole { hole: HoleId(0) })].into(),
+            events: [(
+                "cf-input".into(),
+                EventBinding {
+                    target: EventBindingTarget::FieldRef {
+                        reference: Binding::Input { input },
+                    },
+                    argument_row_type: draft,
+                    arguments: [(
+                        KEY,
+                        EventArgument::Payload {
+                            name: "value".into(),
+                        },
+                    )]
+                    .into(),
+                    lookups: vec![],
+                    session_reads: Default::default(),
+                    prediction: Prediction::ConfirmedOnly,
+                },
+            )]
+            .into(),
+            children: vec![],
+        };
+        let mut children = vec![component(tag)];
+        if shared {
+            children.push(component("cf-select"));
+        }
+        template.root = TemplateNode::Fragment { children };
+        let verified = verify_plan(&plan).unwrap();
+        let mut data = world(&labels);
+        let key = insert_ordered(
+            &mut data,
+            relation,
+            &identity,
+            &labels,
+            0,
+            [(KEY, Value::Text("draft".into()))],
+        );
+        data.partitions.insert(key.clone(), vec![0]);
+        data.field_labels.insert((relation, KEY), private.clone());
+        data.rows
+            .get_mut(&key)
+            .unwrap()
+            .fields
+            .get_mut(&KEY)
+            .unwrap()
+            .label = private.clone();
+        if bound {
+            data.inputs.insert(input, (key, KEY));
+        }
+        let delivery = SubscriptionManager::default()
+            .subscribe(
+                0,
+                request(&verified, viewer.clone()),
+                &Evaluator::new(
+                    &verified,
+                    &data,
+                    &viewer,
+                    &identity,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                &mut labels,
+                &mut Default::default(),
+                65536,
+            )
+            .unwrap();
+        let [Delta::Insert { record, .. }] = delivery.deltas.as_slice() else {
+            panic!("missing row")
+        };
+        let Value::Record(fields) = &*record.value else {
+            unreachable!()
+        };
+        assert_eq!(fields.contains_key(&KEY.0), shown, "{tag} {bound} {shared}");
+        assert_eq!(
+            delivery
+                .render
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::SetHole { .. })),
+            shown
+        );
+    }
+}

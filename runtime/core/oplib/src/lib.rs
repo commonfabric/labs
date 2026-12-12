@@ -1,0 +1,93 @@
+//! Pure compiled-row operations and their explicit fuel charges.
+
+#![forbid(unsafe_code)]
+
+/// Selects the startup representation only for a browser-only build.
+/// Cargo unifies the features of every consumer of the operation library.
+#[cfg(all(feature = "browser", not(feature = "server")))]
+#[macro_export]
+macro_rules! select_build {
+    (browser { $($browser:item)* } full { $($full:item)* }) => { $($browser)* };
+}
+
+/// Selects the full representation for tooling and shared builds.
+#[cfg(any(not(feature = "browser"), feature = "server"))]
+#[macro_export]
+macro_rules! select_build {
+    (browser { $($browser:item)* } full { $($full:item)* }) => { $($full)* };
+}
+
+pub mod collections;
+#[cfg(all(feature = "browser", feature = "text", not(feature = "server")))]
+mod compact;
+pub mod numeric;
+pub mod profile;
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
+pub mod search;
+#[path = "search/types.rs"]
+mod search_types;
+
+#[cfg(not(all(feature = "search", any(not(feature = "browser"), feature = "server"))))]
+pub mod search {
+    pub use super::search_types::*;
+    use super::{Fault, Fuel, text::Text};
+
+    /// Refuses a local scan. Confirmed windows supply the results (SEARCH-35).
+    pub fn search_text(
+        _rows: &[Vec<Text>],
+        _query: &Text,
+        _options: &Options,
+        _fuel: &mut Fuel,
+    ) -> Result<Vec<Hit>, Fault> {
+        Err(Fault::Range)
+    }
+}
+
+pub mod text;
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
+pub mod tokenize;
+pub mod value;
+pub mod vector;
+
+#[cfg(feature = "text")]
+pub use collections::validate_regexp;
+
+/// An operation failed before producing a value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fault {
+    Fuel,
+    Range,
+    Syntax,
+}
+
+/// The remaining work budget for a single execution.
+pub struct Fuel(u64);
+
+impl Fuel {
+    /// Starts an execution with the given budget.
+    pub fn new(units: u64) -> Self {
+        Self(units)
+    }
+
+    /// Returns the unspent work budget.
+    pub fn remaining(&self) -> u64 {
+        self.0
+    }
+
+    /// Reserves fuel for an operation before it runs.
+    pub fn charge(&mut self, units: u64) -> Result<(), Fault> {
+        match self.0.checked_sub(units) {
+            Some(remaining) => {
+                self.0 = remaining;
+                Ok(())
+            }
+            None => {
+                self.0 = 0;
+                Err(Fault::Fuel)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

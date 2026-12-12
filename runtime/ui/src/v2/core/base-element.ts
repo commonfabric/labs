@@ -3,6 +3,7 @@
  * Provides the emit() helper for consistent custom events
  */
 
+import { componentHost, services } from "@commonfabric/ui-handles";
 import {
   css,
   CSSResult,
@@ -121,6 +122,11 @@ const shelfMarkHostStyles = css`
 `;
 
 export abstract class BaseElement extends LitElement {
+  /** Exposes component subscriptions without putting services on a string property. */
+  get [services]() {
+    return componentHost(this);
+  }
+
   static override properties: PropertyDeclarations = {
     shelfMark: { type: Boolean, attribute: "shelf-mark", reflect: true },
   };

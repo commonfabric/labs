@@ -1,0 +1,656 @@
+//! Confirmed rows in the portable memory image.
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::{identity::Id, plan::*};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_store::{
+    image,
+    schema::{self, RelationKey, Value as Stored},
+};
+
+use crate::{Datum, Reference, Refusal, Row, RowKey, Value, World};
+
+/// One confirmed row in a plan-local stored relation.
+#[derive(Clone, Debug)]
+pub struct ConfirmedRow {
+    pub relation: RelationId,
+    pub row: image::Row,
+}
+
+/// Checks a session field supplied by a client against its declared type.
+pub fn valid_input(plan: &ExecutablePlan, field: &FieldType, value: &Datum) -> bool {
+    (field.optional && matches!(*value.value, Value::Undefined))
+        || crate::eval::types::check(plan, field.ty, value).is_ok()
+}
+
+/// Encodes a value using the verified field type and the durable storage tags.
+pub fn encode_field(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Stored, Refusal> {
+    let datum = match &*datum.value {
+        Value::Some(inner)
+            if !matches!(
+                plan.types.get(ty.0 as usize),
+                Some(TypeDef::Optional { .. })
+            ) =>
+        {
+            inner
+        }
+        _ => datum,
+    };
+    crate::eval::types::check(plan, ty, datum)?;
+    stored(plan, ty, datum)?.ok_or(Refusal::InvalidInput)
+}
+
+// An absent optional has no storage tag. Its parent carries the absence as
+// a missing record member, array slot or union payload.
+fn stored(plan: &ExecutablePlan, ty: TypeId, datum: &Datum) -> Result<Option<Stored>, Refusal> {
+    let child = |ty, value| stored(plan, ty, value);
+    let ty = &plan.types[ty.0 as usize];
+    Ok(Some(match (ty, &*datum.value) {
+        (TypeDef::Unit, Value::Undefined) => Stored::Unit,
+        (TypeDef::Optional { .. }, Value::Undefined) => return Ok(None),
+        (TypeDef::Optional { value }, Value::Some(inner)) => return child(*value, inner),
+        (TypeDef::Bool, Value::Bool(v)) => Stored::Bool(*v),
+        (TypeDef::Int, Value::Int(v))
+        | (TypeDef::Time, Value::Time(v))
+        | (TypeDef::Date, Value::Date(v)) => Stored::Int(*v),
+        (TypeDef::Number, Value::Number(v)) => Stored::Number(v.bits()),
+        (TypeDef::Decimal { .. }, Value::Decimal { coefficient, scale }) => Stored::Decimal {
+            coefficient: *coefficient,
+            scale: *scale,
+        },
+        (TypeDef::Principal, Value::Principal(v)) => Stored::Opaque(v.index_key().to_vec()),
+        (TypeDef::String, Value::Text(v)) => Stored::text(v),
+        (TypeDef::Enum { .. }, Value::Enum(v)) => Stored::Enum(*v),
+        (TypeDef::Reference { .. }, Value::Reference(r)) => Stored::Ref(*match r {
+            Reference::Row(key) | Reference::Field { row: key, .. } => key.id.as_bytes(),
+            Reference::Handle(id) => id.as_bytes(),
+            _ => return Err(Refusal::InvalidInput),
+        }),
+        (TypeDef::Record { fields }, Value::Record(values)) => {
+            let mut record = BTreeMap::new();
+            for (&id, value) in values {
+                let field = &fields[&id];
+                if field.optional && matches!(*value.value, Value::Undefined) {
+                    continue;
+                }
+                if let Some(v) = child(field.ty, value)? {
+                    record.insert(id, v);
+                }
+            }
+            Stored::Record(record)
+        }
+        (TypeDef::Array { element }, Value::Array(items)) => Stored::Array(
+            items
+                .iter()
+                .map(|v| child(*element, v))
+                .collect::<Result<_, _>>()?,
+        ),
+        (TypeDef::Bytes, Value::Bytes(v)) => Stored::Bytes(v.0.clone()),
+        (TypeDef::Opaque, Value::Opaque(v)) => Stored::Opaque(v.0.clone()),
+        (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
+            Stored::Union(*tag, child(cases[tag], payload)?.map(Box::new))
+        }
+        (
+            TypeDef::Vector { .. },
+            Value::Vector {
+                origin: VectorOrigin::Numbers,
+                components,
+            },
+        ) => Stored::Vector(components.iter().map(|c| c.bits()).collect()),
+        _ => return Err(Refusal::InvalidInput),
+    }))
+}
+
+/// Column layout for an installed durable relation.
+pub fn storage_columns(
+    plan: &ExecutablePlan,
+    relation: RelationId,
+) -> Result<image::RelationColumnSpec, Refusal> {
+    let mut spec = image::RelationColumnSpec::default();
+    let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
+    for (&field, def) in &definition.fields {
+        let kind = column(plan, def.ty.ty);
+        spec.fields.insert(field.0, kind);
+    }
+    Ok(spec)
+}
+
+/// Replacement or removal of one confirmed row.
+#[derive(Clone, Debug)]
+pub enum RowEdit {
+    Put(Box<ConfirmedRow>),
+    PutSupport(Box<ConfirmedRow>),
+    Remove { relation: RelationId, id: [u8; 32] },
+}
+
+pub(super) struct Confirmed {
+    image: image::MemoryImage,
+    relations: Vec<RelationId>,
+    principals: PlanSet<(RelationId, u32)>,
+    lineage: LineageId,
+}
+
+impl Confirmed {
+    pub fn new(
+        plan: &ExecutablePlan,
+        rows: impl IntoIterator<Item = ConfirmedRow>,
+    ) -> Result<Self, Refusal> {
+        let positions = image::Positions::default();
+        let mut image = image::MemoryImage::new(positions.clone());
+        let mut grouped = PlanMap::<_, Vec<_>>::new();
+        let mut principals = PlanSet::new();
+        for ConfirmedRow { relation, row } in rows {
+            if !plan.relations.contains_key(&relation) {
+                return Err(Refusal::InvalidInput);
+            }
+            grouped.entry(relation).or_default().push(row);
+        }
+        let relations = plan.relations.keys().copied().collect();
+        for (&relation, definition) in &plan.relations {
+            let relation_key = RelationKey {
+                relation,
+                lineage: plan.header.lineage,
+            };
+            let spec = storage_columns(plan, relation)?;
+            for (field, def) in &definition.fields {
+                let mut ty = def.ty.ty;
+                while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+                    ty = value;
+                }
+                if matches!(plan.types[ty.0 as usize], TypeDef::Principal) {
+                    principals.insert((relation, field.0));
+                }
+            }
+            let mut rows = grouped.remove(&relation).unwrap_or_default();
+            for row in &mut rows {
+                pack_principals(&principals, relation, row);
+            }
+            let relation_image = image
+                .accounting()
+                .build_relation(relation_key, &spec, rows)
+                .map_err(|_| Refusal::InvalidInput)?;
+            image
+                .install_relation(relation_image, &positions, &[])
+                .map_err(|_| Refusal::InvalidInput)?;
+        }
+        Ok(Self {
+            image,
+            relations,
+            principals,
+            lineage: plan.header.lineage,
+        })
+    }
+
+    pub fn stage(&mut self, edits: Vec<RowEdit>) -> Result<(), Refusal> {
+        let positions = self.image.sequenced().positions();
+        let changes = edits
+            .into_iter()
+            .map(|edit| match edit {
+                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+                    let ConfirmedRow { relation, mut row } = *row;
+                    pack_principals(&self.principals, relation, &mut row);
+                    image::RowChange::Upsert {
+                        relation: RelationKey {
+                            relation,
+                            lineage: self.lineage,
+                        },
+                        row: Box::new(row),
+                    }
+                }
+                RowEdit::Remove { relation, id } => image::RowChange::Delete {
+                    relation: RelationKey {
+                        relation,
+                        lineage: self.lineage,
+                    },
+                    id,
+                },
+            })
+            .collect();
+        self.image
+            .sequence(image::DeltaBatch {
+                positions: image::PositionDelta {
+                    generation: positions.generation,
+                    batch: positions.batch.checked_add(1).ok_or(Refusal::Limit)?,
+                    space_position: positions.space_position,
+                    partitions: Default::default(),
+                },
+                changes,
+            })
+            .map_err(|_| Refusal::InvalidInput)
+    }
+
+    pub fn finish(&mut self, committed: bool) {
+        if committed {
+            self.image.publish_durable();
+        } else {
+            self.image.abort_sequenced();
+        }
+    }
+
+    pub fn rows(&self, edits: Vec<RowEdit>) -> Vec<ConfirmedRow> {
+        let mut rows = Vec::new();
+        for &relation in &self.relations {
+            let key = RelationKey {
+                relation,
+                lineage: self.lineage,
+            };
+            if let Some(image) = self.image.sequenced().relation(key) {
+                for slot in image.slots() {
+                    if let Some(row) = image.row(slot) {
+                        rows.push(((relation, row.id), Some(ConfirmedRow { relation, row })));
+                    }
+                }
+            }
+        }
+        for edit in edits {
+            match edit {
+                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+                    rows.push(((row.relation, row.row.id), Some(*row)));
+                }
+                RowEdit::Remove { relation, id } => {
+                    rows.push(((relation, id), None));
+                }
+            }
+        }
+        // Stable key ordering keeps the final edit for each row, including
+        // a removal, without shifting the entire window on each edit.
+        rows.into_iter()
+            .collect::<PlanMap<_, _>>()
+            .into_values()
+            .flatten()
+            .collect()
+    }
+}
+
+// Older baselines represent principal columns with the text storage tag.
+fn pack_principals(
+    principals: &PlanSet<(RelationId, u32)>,
+    relation: RelationId,
+    row: &mut image::Row,
+) {
+    for (&field, value) in row.fields.iter_mut() {
+        if principals.contains(&(relation, field))
+            && let schema::Value::Text(bytes) = value
+        {
+            *value = schema::Value::Opaque(std::mem::take(bytes));
+        }
+    }
+}
+
+fn column(plan: &ExecutablePlan, ty: TypeId) -> image::FieldKind {
+    use schema::key::Kind as K;
+    image::FieldKind::Value(match &plan.types[ty.0 as usize] {
+        TypeDef::Unit => K::Unit,
+        TypeDef::Bool => K::Bool,
+        TypeDef::Number => K::Number,
+        TypeDef::Int | TypeDef::Time | TypeDef::Date => K::Int,
+        TypeDef::Decimal { scale } => K::Decimal(*scale),
+        TypeDef::String => K::Text,
+        TypeDef::Principal => K::Opaque,
+        TypeDef::Bytes => K::Bytes,
+        TypeDef::Reference {
+            kind:
+                RefKind::RowRef { row_type }
+                | RefKind::Writable { row_type, .. }
+                | RefKind::FieldRef { row_type, .. },
+        } => {
+            // The store's reference column requires a single target relation.
+            let mut targets = plan
+                .relations
+                .iter()
+                .filter(|(_, def)| def.row_type == *row_type);
+            if let Some((&relation, _)) = targets.next()
+                && targets.next().is_none()
+            {
+                return image::FieldKind::Ref(RelationKey {
+                    relation,
+                    lineage: plan.header.lineage,
+                });
+            }
+            return image::FieldKind::Handle;
+        }
+        TypeDef::Reference { .. } => return image::FieldKind::Handle,
+        TypeDef::Enum { .. } => K::Enum,
+        TypeDef::Opaque => K::Opaque,
+        TypeDef::Optional { value } => return column(plan, *value),
+        _ => K::Compound,
+    })
+}
+
+pub fn materialize(
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: impl IntoIterator<Item = ConfirmedRow>,
+    dictionary: &mut LabelDictionary,
+    classes: &BTreeMap<u32, TimedLabel>,
+) -> Result<World, Refusal> {
+    let mut world = World::default();
+    let public = dictionary.public();
+    crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
+    let rows: Vec<_> = rows.into_iter().collect();
+    let references: PlanTable<_, _> = rows.iter().map(|r| (r.row.id, r.relation)).collect();
+    if references.len() != rows.len() {
+        return Err(Refusal::InvalidInput);
+    }
+    update_rows(
+        &mut world,
+        policy,
+        plan,
+        rows,
+        classes,
+        &public,
+        &references,
+    )?;
+    bind_inputs(&mut world, policy, plan, &public)?;
+    Ok(world)
+}
+
+/// Decodes only the rows changed at a sequenced position. The reference map
+/// includes new targets created in the same turn.
+pub fn update_rows(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    rows: Vec<ConfirmedRow>,
+    classes: &BTreeMap<u32, TimedLabel>,
+    public: &TimedLabel,
+    references: &PlanTable<[u8; 32], RelationId>,
+) -> Result<(), Refusal> {
+    let label = |class: u32| {
+        if class == 0 {
+            Ok(public.clone())
+        } else {
+            classes.get(&class).cloned().ok_or(Refusal::Refused)
+        }
+    };
+    for ConfirmedRow { relation, row } in rows {
+        if row
+            .expiry
+            .is_some_and(|end| end <= 0 || end as u64 <= policy.time)
+        {
+            continue;
+        }
+        let definition = plan.relations.get(&relation).ok_or(Refusal::InvalidInput)?;
+        let existence = label(row.labels.existence)?;
+        let key = RowKey {
+            relation,
+            id: parse_id(&row.id),
+        };
+        if definition.scope != Scope::PerSpace {
+            world
+                .partitions
+                .insert(key.clone(), policy.partition.to_le_bytes().to_vec());
+        }
+        if let Some(occurrence) = &row.occurrence {
+            let bytes = occurrence
+                .as_slice()
+                .try_into()
+                .map_err(|_| Refusal::InvalidInput)?;
+            world
+                .row_order
+                .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
+        }
+        let mut fields = Vec::new();
+        for (id, value) in row.fields {
+            let id = FieldId(id);
+            let field = definition.fields.get(&id).ok_or(Refusal::InvalidInput)?;
+            let field_label = label(
+                row.field_labels
+                    .get(&id.0)
+                    .copied()
+                    .unwrap_or(row.labels.derived),
+            )?;
+            fields.push((
+                id,
+                decode(plan, field.ty.ty, value, &field_label, references, 0)?,
+            ));
+        }
+        // The populated prefix is in field order. Append absent slots and
+        // merge once, even when all of their IDs precede the populated ones.
+        let populated = fields.len();
+        for (id, class) in row.field_labels {
+            if !definition.fields.contains_key(&FieldId(id)) {
+                return Err(Refusal::InvalidInput);
+            }
+            if fields[..populated]
+                .binary_search_by_key(&FieldId(id), |(key, _)| *key)
+                .is_err()
+            {
+                fields.push((FieldId(id), Datum::new(Value::Undefined, label(class)?)));
+            }
+        }
+        world.rows.insert(
+            key,
+            Row {
+                existence,
+                fields: fields.into_iter().collect(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Returns the synthetic singleton key shared by session reads and replay.
+pub fn session_key(plan: &ExecutablePlan, relation: RelationId, partition: u32) -> RowKey {
+    use commonfabric_core_ir::identity::{Cause, Partition, SpaceIdentity, mint};
+    // These IDs are local to one browser image and never confer authority.
+    let mut site = plan.header.lineage.0;
+    site[..4].copy_from_slice(&relation.0.to_le_bytes());
+    let partition = partition.to_string().encode_utf16().collect::<Vec<_>>();
+    RowKey {
+        relation,
+        id: mint(
+            &SpaceIdentity::new(&plan.header.lineage.0),
+            &Cause::State {
+                owner: Id::from_bytes(plan.header.lineage.0),
+                site: SiteId(site),
+                partition: Partition::Session(&partition),
+            },
+        ),
+    }
+}
+
+fn bind_inputs(
+    world: &mut World,
+    policy: &super::BrowserPolicy,
+    plan: &ExecutablePlan,
+    public: &TimedLabel,
+) -> Result<(), Refusal> {
+    for (&input, field) in &policy.inputs {
+        let relation = plan
+            .relations
+            .get(&field.relation)
+            .ok_or(Refusal::Missing)?;
+        if !relation.fields.contains_key(&field.field) || !plan.inputs.contains_key(&input) {
+            return Err(Refusal::InvalidInput);
+        }
+        if relation.scope == Scope::PerSession
+            && !world.rows.keys().any(|key| key.relation == field.relation)
+        {
+            // Session state starts at its declared defaults and never travels in a release.
+            let key = session_key(plan, field.relation, policy.partition);
+            let mut fields = PlanTable::new();
+            for (&column, def) in &relation.fields {
+                if let Some(c) = def.default {
+                    let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
+                        return Err(Refusal::InvalidInput);
+                    };
+                    fields.insert(
+                        column,
+                        crate::eval::constant_datum(
+                            value,
+                            &world.field_labels[&(field.relation, column)],
+                        ),
+                    );
+                }
+            }
+            world.rows.insert(
+                key.clone(),
+                Row {
+                    existence: public.clone(),
+                    fields,
+                },
+            );
+            world
+                .partitions
+                .insert(key, policy.partition.to_le_bytes().to_vec());
+        }
+        let mut rows = world.rows.keys().filter(|k| k.relation == field.relation);
+        let row = rows.next().ok_or(Refusal::Missing)?;
+        if rows.next().is_some() {
+            return Err(Refusal::InvalidInput);
+        }
+        world.inputs.insert(input, (row.clone(), field.field));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_id(bytes: &[u8; 32]) -> Id {
+    Id::from_bytes(*bytes)
+}
+
+pub(super) fn decode(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    value: schema::Value,
+    label: &TimedLabel,
+    references: &PlanTable<[u8; 32], RelationId>,
+    depth: usize,
+) -> Result<Datum, Refusal> {
+    if depth >= 32 {
+        return Err(Refusal::Limit);
+    }
+    use schema::Value as S;
+    let ty = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
+    let child = |ty, value| decode(plan, ty, value, label, references, depth + 1);
+    let value = match (ty, value) {
+        (TypeDef::Unit, S::Unit) => Value::Undefined,
+        (TypeDef::Bool, S::Bool(value)) => Value::Bool(value),
+        (TypeDef::Int, S::Int(value)) => Value::Int(value),
+        (TypeDef::Number, S::Number(value)) => Value::Number(Number::new(f64::from_bits(value))),
+        (TypeDef::Decimal { scale: expected }, S::Decimal { coefficient, scale })
+            if expected == &scale =>
+        {
+            Value::Decimal { coefficient, scale }
+        }
+        (TypeDef::Time, S::Int(value)) => Value::Time(value),
+        (TypeDef::Date, S::Int(value)) => Value::Date(value),
+        (TypeDef::String, S::Text(value)) => {
+            Value::Text(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
+        }
+        (TypeDef::Principal, S::Text(value) | S::Opaque(value)) => {
+            Value::Principal(Text::from_index_key(&value).map_err(|_| Refusal::InvalidInput)?)
+        }
+        (TypeDef::Bytes, S::Bytes(value)) => Value::Bytes(Bytes(value)),
+        (TypeDef::Opaque, S::Opaque(value)) => Value::Opaque(Bytes(value)),
+        (TypeDef::Enum { cases }, S::Enum(value)) if cases.contains_key(&value) => {
+            Value::Enum(value)
+        }
+        (
+            TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            },
+            S::Ref(id),
+        ) => {
+            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            if plan
+                .relations
+                .get(&relation)
+                .is_none_or(|def| def.row_type != *row_type)
+            {
+                return Err(Refusal::Refused);
+            }
+            Value::Reference(Reference::Row(RowKey {
+                relation,
+                id: parse_id(&id),
+            }))
+        }
+        (
+            TypeDef::Reference {
+                kind: RefKind::Verb { .. } | RefKind::Instance { .. },
+            },
+            S::Ref(id),
+        ) => Value::Reference(Reference::Handle(parse_id(&id))),
+        (TypeDef::Reference { kind }, S::Ref(id)) => {
+            let (RefKind::Writable { field, row_type } | RefKind::FieldRef { field, row_type }) =
+                kind
+            else {
+                return Err(Refusal::Refused);
+            };
+            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            if plan
+                .relations
+                .get(&relation)
+                .is_none_or(|def| def.row_type != *row_type)
+            {
+                return Err(Refusal::Refused);
+            }
+            Value::Reference(Reference::Field {
+                row: RowKey {
+                    relation,
+                    id: parse_id(&id),
+                },
+                field: *field,
+                writable: matches!(kind, RefKind::Writable { .. }),
+            })
+        }
+        (TypeDef::Array { element }, S::Array(items)) => Value::Array(
+            items
+                .into_iter()
+                .map(|item| {
+                    item.map(|item| child(*element, item))
+                        .unwrap_or_else(|| Ok(Datum::new(Value::Undefined, label.clone())))
+                })
+                .collect::<Result<_, Refusal>>()?,
+        ),
+        (TypeDef::Record { fields }, S::Record(values)) => {
+            let mut record = values
+                .into_iter()
+                .map(|(id, value)| {
+                    Ok((
+                        id,
+                        child(fields.get(&id).ok_or(Refusal::InvalidInput)?.ty, value)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, Refusal>>()?;
+            let populated = record.len();
+            for (&id, field) in fields {
+                if !field.optional
+                    && matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
+                    && record[..populated]
+                        .binary_search_by_key(&id, |(key, _)| *key)
+                        .is_err()
+                {
+                    record.push((id, Datum::new(Value::Undefined, label.clone())));
+                }
+            }
+            Value::Record(record.into_iter().collect())
+        }
+        (TypeDef::Optional { value: inner }, value) => Value::Some(child(*inner, value)?),
+        (TypeDef::Union { cases }, S::Union(tag, value)) => {
+            let ty = *cases.get(&tag).ok_or(Refusal::InvalidInput)?;
+            let payload = value
+                .map(|value| child(ty, *value))
+                .transpose()?
+                .unwrap_or_else(|| Datum::new(Value::Undefined, label.clone()));
+            Value::Union { tag, payload }
+        }
+        (
+            TypeDef::Vector {
+                source: VectorSource::Numbers,
+            },
+            S::Vector(values),
+        ) => Value::Vector {
+            origin: VectorOrigin::Numbers,
+            components: values
+                .into_iter()
+                .map(|value| {
+                    Component::new(f32::from_bits(value)).map_err(|_| Refusal::InvalidInput)
+                })
+                .collect::<Result<_, _>>()?,
+        },
+        _ => return Err(Refusal::InvalidInput),
+    };
+    Ok(Datum::new(value, label.clone()))
+}

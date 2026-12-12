@@ -1,0 +1,120 @@
+import type { HoleId, TemplateKey } from "./ir.ts";
+
+/** The ID assigned by the core to an explicit mount. */
+export type InstanceId = number;
+
+/** An explicit instance or the active template of a region on an instance. */
+export type InstanceRef =
+  | InstanceId
+  | { readonly instance: InstanceRef; readonly region: number };
+
+/** A list occurrence within a mounted template. */
+export interface ListRef {
+  readonly instance: InstanceRef;
+  readonly list: number;
+}
+
+/** The opaque identity of a list item. */
+export type ListKey = string | number | bigint;
+
+/** The destination of a mount. List items are staged until `ListInsert`. */
+export type MountParent =
+  | { readonly kind: "root" }
+  | {
+    readonly kind: "region";
+    readonly instance: InstanceRef;
+    readonly region: number;
+  }
+  | { readonly kind: "list-item"; readonly list: ListRef }
+  | {
+    readonly kind: "slot";
+    readonly instance: InstanceRef;
+    readonly slot: number;
+  };
+
+/** A decoded command from the core. */
+export type Change =
+  | {
+    readonly kind: "Mount";
+    readonly instance: InstanceId;
+    readonly templateKey: TemplateKey;
+    readonly parent: MountParent;
+  }
+  | {
+    readonly kind: "Minimum";
+    readonly instance: InstanceRef;
+    readonly slot: number;
+    readonly text?: string;
+  }
+  | { readonly kind: "Unmount"; readonly instance: InstanceRef }
+  | {
+    readonly kind: "SetHole";
+    readonly instance: InstanceRef;
+    readonly hole: HoleId;
+    readonly value: unknown;
+  }
+  | {
+    readonly kind: "SetRegion";
+    readonly instance: InstanceRef;
+    readonly region: number;
+    readonly arm: number | undefined;
+  }
+  | {
+    readonly kind: "ListInsert";
+    readonly list: ListRef;
+    readonly key: ListKey;
+    readonly before?: ListKey;
+    readonly item: InstanceId;
+  }
+  | {
+    readonly kind: "ListMove";
+    readonly list: ListRef;
+    readonly key: ListKey;
+    readonly before?: ListKey;
+  }
+  | {
+    readonly kind: "ListRemove";
+    readonly list: ListRef;
+    readonly key: ListKey;
+  }
+  | {
+    readonly kind: "Rekey";
+    readonly list: ListRef;
+    readonly from: ListKey;
+    readonly to: ListKey;
+  }
+  | {
+    readonly kind: "Refused";
+    readonly event: unknown;
+    readonly reason: unknown;
+  };
+
+/** The declared handles and scalar payload produced by one DOM event. */
+export interface RenderEvent {
+  readonly instance: InstanceRef;
+  readonly bindingIndex: number;
+  readonly eventType: string;
+  readonly handles: Readonly<Record<string, unknown>>;
+  readonly payload?: Readonly<
+    Record<string, string | boolean | number | bigint | Uint8Array>
+  >;
+}
+
+/** A rejected command or sink write, with addresses in place of data values. */
+export type RenderIssue =
+  | {
+    readonly kind: "unknown-target" | "invalid-change";
+    readonly changeIndex: number;
+  }
+  | {
+    readonly kind: "invalid-template";
+    readonly changeIndex: number;
+    readonly templateKey: TemplateKey;
+    readonly message: string;
+  }
+  | {
+    readonly kind: "sink-violation";
+    readonly changeIndex: number;
+    readonly templateKey: TemplateKey;
+    readonly hole?: HoleId;
+  };

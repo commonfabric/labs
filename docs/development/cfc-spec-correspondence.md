@@ -280,8 +280,7 @@ it. The procedure still applies; what changes is who completes which step.
 
 ## What checks what
 
-`deno task check-cfc-correspondence` runs in CI as a repository gate and fails
-on five things, each read against the committed snapshot:
+`deno task check-cfc-correspondence` runs in CI as a repository gate and checks the following against the committed snapshot:
 
 - A manifest row in `runtime/runner/src/cfc/kernel/manifest.ts` naming a
   function the snapshot does not define in the section the row says, or a
@@ -299,6 +298,14 @@ on five things, each read against the committed snapshot:
   packages that hold such constants also export behavior. The manifest and the
   header module are the ledger: they carry no header and are held to the
   import rule.
+- A public decision under `runtime/core/kernel/src/decisions/` without a
+  matching `@spec` header and pseudocode digest in the same snapshot. The Rust
+  function uses the specification name in snake case. Those decision modules
+  may import the kernel's label data types and use Rust prelude operations.
+  Standard-library and host imports fail the lexical gate. Body equivalence
+  and purity still rely on review. The Rust kernel and persistent label
+  sources count toward the shared marker budget.
+
 - A row marked `missing` whose `decidedToday` names a symbol the file it
   names does not declare at top level, or a file that does not exist. The
   file is written relative to `runtime/runner/src/`, so a decision that
@@ -318,7 +325,8 @@ on five things, each read against the committed snapshot:
 - More than forty `SPEC-PENDING` markers across the files the CFC rule
   governs, which `GOVERNED_SOURCE` in the task lists: the runner's CFC
   sources and their tests, the memory package's CFC sources and their tests,
-  the render boundaries `reconciler.ts`,
+  Rust sources under `runtime/core/kernel/src/` and
+  `runtime/core/store/src/labels/`, the render boundaries `reconciler.ts`,
   `display-fit.ts` and `display-fit-atoms.ts` in `runtime/html`, the host read
   gate `host-read-gate.ts` in `runtime/runtime-client`, the harness's `cfc-*.ts`,
   `contracts/cfc-*.ts` and `sandbox/runsc-cfc-result.ts`, and the harness

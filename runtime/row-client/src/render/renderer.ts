@@ -1,0 +1,922 @@
+import type {
+  Change,
+  InstanceId,
+  InstanceRef,
+  ListKey,
+  ListRef,
+  MountParent,
+  RenderEvent,
+  RenderIssue,
+} from "./change.ts";
+import type {
+  DomContainer,
+  DomElement,
+  DomHost,
+  DomNode,
+  DomSelection,
+} from "./dom.ts";
+import type { HoleId, TemplateDef, TemplateKey } from "./ir.ts";
+import { type ComponentBindingRegistry, makeWriter } from "./sinks.ts";
+import { atPath, compileTemplate, TemplateCompileError } from "./template.ts";
+
+type Blueprint = ReturnType<typeof compileTemplate>;
+type SinkIssue = Extract<RenderIssue, { kind: "sink-violation" }>;
+type Report = (
+  issue:
+    | Omit<SinkIssue, "changeIndex">
+    | Omit<Extract<RenderIssue, { kind: "invalid-template" }>, "changeIndex">,
+) => void;
+type Fault = "unknown-target" | "invalid-change";
+
+const EDITING_EVENTS = new Set([
+  "beforeinput",
+  "cf-change",
+  "cf-input",
+  "cf-keydown",
+  "cf-keypress",
+  "cf-submit",
+  "change",
+  "input",
+  "keydown",
+  "keypress",
+  "submit",
+]);
+
+interface TemplateEntry {
+  readonly definition: TemplateDef;
+  readonly constants: ReadonlyMap<number, unknown>;
+  blueprint?: Blueprint | string;
+}
+
+interface MountSlot {
+  readonly anchor: DomNode;
+  child?: Mounted;
+}
+
+interface Slot extends MountSlot {
+  minimum?: DomNode;
+  readonly kind: "slot";
+}
+
+interface Region extends MountSlot {
+  readonly kind: "region";
+  readonly arms: ReadonlyMap<number, number>;
+  readonly fallback?: number;
+  selection?: { readonly arm: number | undefined };
+}
+
+interface List {
+  readonly anchor: DomNode;
+  readonly items: Map<ListKey, Mounted>;
+}
+
+interface Mounted {
+  readonly instance: InstanceRef;
+  readonly templateKey: TemplateKey;
+  readonly first: DomNode;
+  readonly last: DomNode;
+  readonly holes: Map<HoleId, readonly HoleWriter[]>;
+  readonly regions: readonly Region[];
+  readonly slots: readonly Slot[];
+  readonly lists: readonly List[];
+  readonly cleanups: readonly (() => void)[];
+  readonly children: Set<Mounted>;
+  owner?: Mounted;
+  slot?: Slot | Region;
+  list?: List;
+  item?: { key: ListKey };
+}
+
+interface HoleWriter {
+  readonly node: DomNode;
+  readonly editingValue: boolean;
+  readonly write: (value: unknown) => boolean;
+}
+
+/** A write suspended until the editing control finishes composing. */
+interface DeferredWrite {
+  /** Latest core value for the writer, including resets. */
+  readonly value: unknown;
+
+  /** Address of the command that supplied the deferred value. */
+  readonly issue: SinkIssue;
+}
+
+/** A bound instance whose nodes are still staged in a fragment. */
+interface Prepared {
+  /** The instance to link into the renderer's mount tree. */
+  readonly mounted: Mounted;
+
+  /** The detached range to insert. */
+  readonly fragment: DomNode;
+}
+
+interface Destination {
+  readonly owner?: Mounted;
+  readonly slot?: Slot | Region;
+  readonly list?: List;
+}
+
+/** Browser callbacks for declared gestures and core-side refusals. */
+export interface RendererOptions {
+  readonly onEvent?: (event: RenderEvent) => void;
+  readonly onRefused?: (refusal: Extract<Change, { kind: "Refused" }>) => void;
+  /** Receives rejected writes flushed after an IME composition ends. */
+  readonly onDeferredIssue?: (issue: SinkIssue) => void;
+
+  readonly components?: ComponentBindingRegistry;
+}
+
+/** Applies decoded changes to reusable templates under a single DOM root. */
+export class Renderer {
+  readonly #document: DomHost;
+  readonly #root: DomContainer;
+  readonly #options: RendererOptions;
+  readonly #templates = new Map<string, Map<number, TemplateEntry>>();
+  readonly #instances = new Map<InstanceId, Mounted>();
+  readonly #roots = new Set<Mounted>();
+  readonly #deferredWrites = new Map<HoleWriter, DeferredWrite>();
+  readonly #startComposition: EventListener;
+  readonly #endComposition: EventListener;
+  #composing: DomNode | null = null;
+  #applying = false;
+  #disposed = false;
+
+  constructor(
+    document: DomHost,
+    root: DomContainer,
+    options: RendererOptions = {},
+  ) {
+    this.#document = document;
+    this.#root = root;
+    this.#options = options;
+    this.#startComposition = (event) => {
+      this.#composing = event.target as DomNode | null;
+    };
+    this.#endComposition = (event) => {
+      if (event.target === this.#composing) this.#finishComposition();
+    };
+    root.addEventListener("compositionstart", this.#startComposition, true);
+    root.addEventListener("compositionend", this.#endComposition, true);
+  }
+
+  /** Registers an immutable decoded template and its plan's constant table. */
+  registerTemplate(
+    key: TemplateKey,
+    definition: TemplateDef,
+    constants: ReadonlyMap<number, unknown> = new Map(),
+  ): void {
+    this.#assertOpen();
+    let plan = this.#templates.get(key.planHash);
+    if (!plan) this.#templates.set(key.planHash, plan = new Map());
+    if (!plan.has(key.templateId)) {
+      plan.set(key.templateId, { definition, constants });
+    }
+  }
+
+  /** Applies commands in order and returns the addresses of refused writes. */
+  apply(changes: readonly Change[]): RenderIssue[] {
+    this.#assertOpen();
+    if (this.#applying) {
+      throw new Error(
+        "Renderer changes must be applied outside an active batch",
+      );
+    }
+    const issues: RenderIssue[] = [];
+    this.#applying = true;
+    try {
+      for (const [changeIndex, change] of changes.entries()) {
+        const fault = this.#apply(
+          change,
+          changeIndex,
+          (issue) => issues.push({ ...issue, changeIndex }),
+        );
+        if (fault) issues.push({ kind: fault, changeIndex });
+      }
+    } finally {
+      this.#applying = false;
+    }
+    return issues;
+  }
+
+  /** Releases mounted content, event registrations, and template blueprints. */
+  dispose(): void {
+    if (this.#disposed) return;
+    if (this.#applying) {
+      throw new Error("Cannot dispose the renderer during a batch");
+    }
+    this.#disposed = true;
+    this.#composing = null;
+    this.#deferredWrites.clear();
+    for (const root of this.#roots) this.#unmount(root);
+    this.#root.removeEventListener(
+      "compositionstart",
+      this.#startComposition,
+      true,
+    );
+    this.#root.removeEventListener(
+      "compositionend",
+      this.#endComposition,
+      true,
+    );
+    this.#templates.clear();
+  }
+
+  #assertOpen(): void {
+    if (this.#disposed) throw new Error("The renderer is disposed");
+  }
+
+  #apply(
+    change: Change,
+    changeIndex: number,
+    report: Report,
+  ): Fault | undefined {
+    switch (change.kind) {
+      case "Mount":
+        return this.#mount(change, report);
+      case "Minimum": {
+        const slot = this.#instance(change.instance)?.slots[change.slot];
+        if (!slot?.anchor.parentNode) return "unknown-target";
+        if (slot.child) return "invalid-change";
+        slot.minimum?.parentNode?.removeChild(slot.minimum);
+        slot.minimum = change.text === undefined
+          ? undefined
+          : this.#document.createTextNode(change.text);
+        if (slot.minimum) {
+          slot.anchor.parentNode.insertBefore(slot.minimum, slot.anchor);
+        }
+        return;
+      }
+      case "Refused":
+        this.#options.onRefused?.(change);
+        return;
+      case "Unmount":
+      case "SetHole":
+      case "SetRegion": {
+        const mounted = this.#instance(change.instance);
+        if (!mounted) return "unknown-target";
+        if (change.kind === "Unmount") {
+          this.#unmount(mounted);
+          return;
+        }
+        if (change.kind === "SetRegion") {
+          return this.#setRegion(mounted, change, report);
+        }
+        return this.#setHole(
+          mounted,
+          change.hole,
+          change.value,
+          changeIndex,
+          report,
+        );
+      }
+      case "ListInsert":
+      case "ListMove":
+      case "ListRemove":
+      case "Rekey":
+        return this.#changeList(change, report);
+    }
+  }
+
+  #instance(ref: InstanceRef): Mounted | undefined {
+    if (typeof ref === "number") return this.#instances.get(ref);
+    return this.#instance(ref.instance)?.regions[ref.region]?.child;
+  }
+
+  #list(ref: ListRef): List | undefined {
+    return this.#instance(ref.instance)?.lists[ref.list];
+  }
+
+  #destination(parent: MountParent): Destination | undefined {
+    if (parent.kind === "root") return {};
+    if (parent.kind === "list-item") {
+      const owner = this.#instance(parent.list.instance);
+      const list = owner?.lists[parent.list.list];
+      if (list) return { owner, list };
+      return;
+    }
+    const owner = this.#instance(parent.instance);
+    const slot = parent.kind === "region"
+      ? owner?.regions[parent.region]
+      : owner?.slots[parent.slot];
+    if (slot) return { owner, slot };
+  }
+
+  #mount(
+    change: Extract<Change, { kind: "Mount" }>,
+    report: Report,
+  ): Fault | undefined {
+    if (this.#instances.has(change.instance)) return "invalid-change";
+    const destination = this.#destination(change.parent);
+    if (!destination) return "unknown-target";
+    if (
+      destination.slot?.child ||
+      (destination.slot?.kind === "slot" && destination.slot.minimum)
+    ) {
+      return "invalid-change";
+    }
+    const prepared = this.#prepare(change.instance, change.templateKey, report);
+    if (typeof prepared === "string") return prepared;
+    if (prepared) this.#attach(prepared, destination, report);
+  }
+
+  /** Clones a blueprint and binds instance-local targets before insertion. */
+  #prepare(
+    instance: InstanceRef,
+    templateKey: TemplateKey,
+    report: Report,
+  ): Prepared | Fault | undefined {
+    const entry = this.#templates.get(templateKey.planHash)?.get(
+      templateKey.templateId,
+    );
+    if (!entry) return "unknown-target";
+    if (entry.blueprint === undefined) {
+      try {
+        entry.blueprint = compileTemplate(
+          this.#document,
+          entry.definition,
+          entry.constants,
+        );
+      } catch (error) {
+        entry.blueprint = error instanceof TemplateCompileError
+          ? error.message
+          : "Could not compile template";
+      }
+    }
+    const blueprint = entry.blueprint;
+    if (typeof blueprint === "string") {
+      report({ kind: "invalid-template", templateKey, message: blueprint });
+      return;
+    }
+    const cleanups: (() => void)[] = [];
+    try {
+      return this.#bindTemplate(
+        blueprint,
+        instance,
+        templateKey,
+        cleanups,
+        report,
+      );
+    } catch {
+      runCleanups(cleanups);
+      report({
+        kind: "invalid-template",
+        templateKey,
+        message: "Could not bind template",
+      });
+    }
+  }
+
+  /** Binds the clone and records each resource as soon as it is acquired. */
+  #bindTemplate(
+    blueprint: Blueprint,
+    instance: InstanceRef,
+    templateKey: TemplateKey,
+    cleanups: (() => void)[],
+    report: Report,
+  ): Prepared {
+    const fragment = this.#document.importNode?.(blueprint.tree, true) ??
+      blueprint.tree.cloneNode(true);
+    const holes = new Map<HoleId, readonly HoleWriter[]>();
+    const components = this.#options.components;
+    for (const [hole, targets] of blueprint.holes) {
+      holes.set(
+        hole,
+        targets.map(({ path, name, sink, component }) => {
+          const node = atPath(fragment, path);
+          const { write, dispose } = makeWriter(
+            node,
+            name,
+            sink,
+            components,
+            component,
+          );
+          if (dispose) cleanups.push(dispose);
+          return {
+            node,
+            editingValue: sink.kind === "ComponentProperty"
+              ? sink.property === "value"
+              : name?.toLowerCase() === "value",
+            write,
+          };
+        }),
+      );
+    }
+    const regions = blueprint.regions.map((
+      { path, arms, fallback },
+    ): Region => ({
+      kind: "region",
+      anchor: atPath(fragment, path),
+      arms,
+      fallback,
+    }));
+    const lists = blueprint.lists.map((path) => ({
+      anchor: atPath(fragment, path),
+      items: new Map<ListKey, Mounted>(),
+    }));
+    const slots = blueprint.slots.map((path): Slot => ({
+      kind: "slot",
+      anchor: atPath(fragment, path),
+    }));
+    for (
+      const [bindingIndex, { path, eventType, handles, payload }] of blueprint
+        .events
+        .entries()
+    ) {
+      const element = atPath(fragment, path) as DomElement;
+      const listener: EventListener = (event) => {
+        this.#dispatch(
+          instance,
+          element,
+          bindingIndex,
+          event,
+          handles,
+          payload,
+        );
+      };
+      element.addEventListener(eventType, listener);
+      cleanups.push(() => element.removeEventListener(eventType, listener));
+    }
+    for (const path of blueprint.forms) {
+      const form = atPath(fragment, path) as DomElement;
+      const preventSubmit: EventListener = (event) => event.preventDefault();
+      form.addEventListener("submit", preventSubmit);
+      cleanups.push(() => form.removeEventListener("submit", preventSubmit));
+    }
+    for (const { path, name, sink, component, value } of blueprint.constants) {
+      const { write, dispose } = makeWriter(
+        atPath(fragment, path),
+        name,
+        sink,
+        components,
+        component,
+      );
+      if (dispose) cleanups.push(dispose);
+      if (!write(value)) report({ kind: "sink-violation", templateKey });
+    }
+    if (blueprint.rejectedConstants) {
+      report({ kind: "sink-violation", templateKey });
+    }
+
+    const first = this.#document.createComment("");
+    const last = this.#document.createComment("");
+    fragment.insertBefore(first, fragment.childNodes[0] ?? null);
+    fragment.insertBefore(last, null);
+    const mounted = {
+      instance,
+      templateKey,
+      first,
+      last,
+      holes,
+      regions,
+      slots,
+      lists,
+      cleanups,
+      children: new Set<Mounted>(),
+    };
+    return { mounted, fragment };
+  }
+
+  #attach(
+    { mounted, fragment }: Prepared,
+    { owner, slot, list }: Destination,
+    report: Report,
+  ): boolean {
+    if (!list) {
+      const anchor = slot?.anchor ?? null;
+      const parent = anchor ? anchor.parentNode! : this.#root;
+      const nodes = Array.from(fragment.childNodes);
+      try {
+        parent.insertBefore(fragment, anchor);
+      } catch {
+        runCleanups(mounted.cleanups);
+        for (const node of nodes) node.parentNode?.removeChild(node);
+        report({
+          kind: "invalid-template",
+          templateKey: mounted.templateKey,
+          message: "Could not insert template",
+        });
+        return false;
+      }
+    }
+
+    if (slot?.child) this.#unmount(slot.child);
+    mounted.owner = owner;
+    mounted.slot = slot;
+    mounted.list = list;
+    (owner?.children ?? this.#roots).add(mounted);
+    if (slot) slot.child = mounted;
+    if (typeof mounted.instance === "number") {
+      this.#instances.set(mounted.instance, mounted);
+    }
+    return true;
+  }
+
+  /** Unlinks an instance and releases its listeners, bindings, and children. */
+  #unmount(mounted: Mounted, rollbackNodes?: readonly DomNode[]): void {
+    if (typeof mounted.instance === "number") {
+      this.#instances.delete(mounted.instance);
+    }
+    (mounted.owner?.children ?? this.#roots).delete(mounted);
+    if (mounted.slot) {
+      mounted.slot.child = undefined;
+      if (mounted.slot.kind === "region") mounted.slot.selection = undefined;
+    }
+    if (mounted.item) mounted.list!.items.delete(mounted.item.key);
+    runCleanups(mounted.cleanups);
+    for (const writers of mounted.holes.values()) {
+      for (const writer of writers) this.#deferredWrites.delete(writer);
+    }
+    for (const child of mounted.children) this.#unmount(child, rollbackNodes);
+    // A failed placement can leave sibling ranges split between two parents.
+    const first = rollbackNodes?.indexOf(mounted.first) ?? -1;
+    const nodes = rollbackNodes && first >= 0
+      ? rollbackNodes.slice(first, rollbackNodes.indexOf(mounted.last) + 1)
+      : range(mounted);
+    for (const node of nodes) {
+      if (this.#composing && node.contains(this.#composing)) {
+        this.#composing = null;
+      }
+      node.parentNode?.removeChild(node);
+    }
+  }
+
+  #setHole(
+    mounted: Mounted,
+    hole: HoleId,
+    value: unknown,
+    changeIndex: number,
+    report: Report,
+  ): Fault | undefined {
+    const writers = mounted.holes.get(hole);
+    if (!writers) return "unknown-target";
+    const issue = {
+      kind: "sink-violation",
+      templateKey: mounted.templateKey,
+      hole,
+    } as const;
+    const deferredIssue = { ...issue, changeIndex };
+    let accepted = true;
+    for (const writer of writers) {
+      const { node, editingValue, write } = writer;
+      if (editingValue && this.#composing && node.contains(this.#composing)) {
+        this.#deferredWrites.set(writer, { value, issue: deferredIssue });
+        continue;
+      }
+      if (!write(value)) accepted = false;
+    }
+    if (!accepted) report(issue);
+  }
+
+  /** Applies the latest suspended value for each editing destination. */
+  #finishComposition(): void {
+    this.#composing = null;
+    const writes = [...this.#deferredWrites];
+    this.#deferredWrites.clear();
+    const rejected = new Set<SinkIssue>();
+    const wasApplying = this.#applying;
+    this.#applying = true;
+    try {
+      for (const [writer, { value, issue }] of writes) {
+        if (!writer.write(value)) rejected.add(issue);
+      }
+    } finally {
+      this.#applying = wasApplying;
+    }
+    for (const issue of rejected) this.#options.onDeferredIssue?.(issue);
+  }
+
+  #setRegion(
+    mounted: Mounted,
+    change: Extract<Change, { kind: "SetRegion" }>,
+    report: Report,
+  ): Fault | undefined {
+    const region = mounted.regions[change.region];
+    if (!region) return "unknown-target";
+    const arm = change.arm !== undefined && region.arms.has(change.arm)
+      ? change.arm
+      : undefined;
+    if (region.selection && region.selection.arm === arm) return;
+    const templateId = arm === undefined
+      ? region.fallback
+      : region.arms.get(arm);
+    if (templateId === undefined) {
+      if (region.child) this.#unmount(region.child);
+    } else {
+      const prepared = this.#prepare(
+        { instance: mounted.instance, region: change.region },
+        { planHash: mounted.templateKey.planHash, templateId },
+        report,
+      );
+      if (typeof prepared === "string") return prepared;
+      if (
+        !prepared ||
+        !this.#attach(prepared, { owner: mounted, slot: region }, report)
+      ) {
+        return;
+      }
+    }
+    region.selection = { arm };
+  }
+
+  #changeList(
+    change: Extract<
+      Change,
+      { kind: "ListInsert" | "ListMove" | "ListRemove" | "Rekey" }
+    >,
+    report: Report,
+  ): Fault | undefined {
+    const list = this.#list(change.list);
+    if (!list) return "unknown-target";
+    if (change.kind === "Rekey") {
+      const item = list.items.get(change.from);
+      if (!item) return "unknown-target";
+      const target = list.items.get(change.to);
+      if (item === target) return;
+      if (target) return "invalid-change";
+      list.items.delete(change.from);
+      item.item!.key = change.to;
+      list.items.set(change.to, item);
+      return;
+    }
+    if (change.kind === "ListRemove") {
+      const item = list.items.get(change.key);
+      if (!item) return "unknown-target";
+      this.#unmount(item);
+      return;
+    }
+
+    const before = change.before === undefined
+      ? list.anchor
+      : list.items.get(change.before)?.first;
+    if (!before) return "unknown-target";
+    if (change.kind === "ListInsert") {
+      const item = this.#instances.get(change.item);
+      if (!item) return "unknown-target";
+      if (item.list !== list || item.item || list.items.has(change.key)) {
+        return "invalid-change";
+      }
+      const fragment = item.first.parentNode!;
+      const nodes = Array.from(fragment.childNodes);
+      try {
+        before.parentNode!.insertBefore(fragment, before);
+      } catch {
+        this.#unmount(item, nodes);
+        report({
+          kind: "invalid-template",
+          templateKey: item.templateKey,
+          message: "Could not insert list item",
+        });
+        return;
+      }
+      list.items.set(change.key, item);
+      item.item = { key: change.key };
+      return;
+    }
+    const item = list.items.get(change.key);
+    if (!item) return "unknown-target";
+    this.#move(item, before, list.anchor);
+  }
+
+  /** Moves a range while retaining focus, IME state, and live selection. */
+  #move(item: Mounted, before: DomNode, anchor: DomNode): void {
+    const after = item.last.nextSibling!;
+    if (before === item.first || before === after) return;
+    const parent = before.parentNode!;
+    const root = this.#root.getRootNode?.();
+    let nodes = range(item);
+    // Lifecycle-sensitive custom elements opt into state-preserving moves
+    // with `connectedMoveCallback`. See the package README.
+    if (!parent.moveBefore) {
+      // Rotate the siblings around an edited item to keep it connected.
+      const active = root?.activeElement ?? this.#document.activeElement;
+      if (
+        nodes.some((node) =>
+          node.contains(active) || node.contains(this.#composing)
+        )
+      ) {
+        const following: DomNode[] = [];
+        let cursor = after;
+        while (cursor !== before && cursor !== anchor) {
+          following.push(cursor);
+          cursor = cursor.nextSibling!;
+        }
+        if (cursor === before) {
+          nodes = following;
+          before = item.first;
+        } else {
+          nodes = siblings(before, item.first);
+          before = after;
+        }
+      }
+    }
+
+    const selection = root?.getSelection?.() ?? this.#document.getSelection?.();
+    const restore = selection ? preserveSelection(selection, nodes) : undefined;
+    for (let index = nodes.length - 1; index >= 0; index--) {
+      const node = nodes[index];
+      if (node.nextSibling !== before) {
+        if (parent.moveBefore) parent.moveBefore(node, before);
+        else parent.insertBefore(node, before);
+      }
+      before = node;
+    }
+    restore?.();
+  }
+
+  #dispatch(
+    instance: InstanceRef,
+    element: DomElement,
+    bindingIndex: number,
+    event: Event,
+    handleNames: readonly string[],
+    payloadNames: readonly string[],
+  ): void {
+    if (this.#disposed || this.#applying || !this.#root.contains(element)) {
+      return;
+    }
+    if (event.type === "submit") event.preventDefault();
+    if (
+      Reflect.get(event, "isComposing") === true ||
+      (this.#composing && (EDITING_EVENTS.has(event.type) ||
+        ((handleNames.includes("value") || payloadNames.includes("value")) &&
+          element.contains(this.#composing))))
+    ) {
+      if (event.type === "cf-submit") event.preventDefault();
+      return;
+    }
+
+    const handles = Object.fromEntries(handleNames.map((name) => {
+      const result = this.#options.components?.readHandle?.(
+        element,
+        event,
+        name,
+      );
+      return [
+        name,
+        result?.handled ? result.value : handleValue(element, event, name),
+      ];
+    }));
+    const detail: unknown = payloadNames.length
+      ? Reflect.get(event, "detail")
+      : undefined;
+    const payload = Object.fromEntries(payloadNames.flatMap((name) => {
+      const property = detail !== null && typeof detail === "object"
+        ? Object.getOwnPropertyDescriptor(detail, name)
+        : undefined;
+      const value =
+        name === "detail" && detail !== null && typeof detail === "object"
+          ? scalarEventValue(
+            Object.getOwnPropertyDescriptor(detail, "value")?.value,
+          )
+          : property
+          ? scalarEventValue(property.value)
+          : handleValue(element, event, name);
+      return value === undefined ? [] : [[name, value] as const];
+    }));
+    this.#options.onEvent?.({
+      instance,
+      bindingIndex,
+      eventType: event.type,
+      handles,
+      ...(payloadNames.length > 0 ? { payload } : {}),
+    });
+  }
+}
+
+/** Captures the inclusive DOM range of an instance, including nested mounts. */
+function range(mounted: Mounted): DomNode[] {
+  return siblings(mounted.first, mounted.last.nextSibling);
+}
+
+/** Collects siblings up to the exclusive boundary. */
+function siblings(start: DomNode, end: DomNode | null): DomNode[] {
+  const nodes: DomNode[] = [];
+  for (let node = start; node !== end; node = node.nextSibling!) {
+    nodes.push(node);
+  }
+  return nodes;
+}
+
+/** Saves boundary points that the DOM can relocate when a node moves. */
+function preserveSelection(
+  selection: DomSelection,
+  nodes: readonly DomNode[],
+): () => void {
+  const restorers: (() => void)[] = [];
+  for (let index = 0; index < selection.rangeCount; index++) {
+    const range = selection.getRangeAt(index);
+    const { startContainer, startOffset, endContainer, endOffset } = range;
+    const restoreStart = nodes.some((node) => node.contains(startContainer));
+    const restoreEnd = nodes.some((node) => node.contains(endContainer));
+    if (!restoreStart && !restoreEnd) continue;
+    const backwards = selection.anchorNode === endContainer &&
+      selection.anchorOffset === endOffset &&
+      (startContainer !== endContainer || startOffset !== endOffset);
+    restorers.push(() => {
+      // A component's move callback can replace the current selection.
+      if (
+        index >= selection.rangeCount || selection.getRangeAt(index) !== range
+      ) {
+        return;
+      }
+      const start = restoreStart ? startContainer : range.startContainer;
+      const from = restoreStart ? startOffset : range.startOffset;
+      const end = restoreEnd ? endContainer : range.endContainer;
+      const to = restoreEnd ? endOffset : range.endOffset;
+      try {
+        const [rangeStart, rangeStartOffset, rangeEnd, rangeEndOffset] =
+          pointFollows(start, from, end, to)
+            ? [end, to, start, from] as const
+            : [start, from, end, to] as const;
+        if (
+          rangeStart !== range.startContainer ||
+          rangeStartOffset !== range.startOffset ||
+          rangeEnd !== range.endContainer || rangeEndOffset !== range.endOffset
+        ) {
+          // Directional selection APIs can replace the selected range.
+          range.setStart(rangeStart, rangeStartOffset);
+          range.setEnd(rangeEnd, rangeEndOffset);
+        }
+
+        if (selection.rangeCount !== 1) return;
+        const anchor = backwards ? end : start;
+        const anchorOffset = backwards ? to : from;
+        const focus = backwards ? start : end;
+        const focusOffset = backwards ? from : to;
+        if (
+          selection.anchorNode === anchor &&
+          selection.anchorOffset === anchorOffset &&
+          selection.focusNode === focus &&
+          selection.focusOffset === focusOffset
+        ) {
+          return;
+        }
+
+        if (selection.setBaseAndExtent) {
+          selection.setBaseAndExtent(anchor, anchorOffset, focus, focusOffset);
+        } else if (selection.collapse && selection.extend) {
+          selection.collapse(anchor, anchorOffset);
+          selection.extend(focus, focusOffset);
+        }
+      } catch {
+        // A component's lifecycle callback can also replace the selected text.
+      }
+    });
+  }
+  return () => {
+    for (const restore of restorers) restore();
+  };
+}
+
+/** Compares live boundary points, including offsets into ancestor containers. */
+function pointFollows(
+  node: DomNode,
+  offset: number,
+  other: DomNode,
+  otherOffset: number,
+): boolean {
+  if (node === other) return offset > otherOffset;
+  if (node.contains(other)) {
+    let child = other;
+    while (child.parentNode !== node) child = child.parentNode!;
+    return Array.from(node.childNodes).indexOf(child) < offset;
+  }
+  if (other.contains(node)) {
+    return !pointFollows(other, otherOffset, node, offset);
+  }
+  const DOCUMENT_POSITION_PRECEDING = 2;
+  return (node.compareDocumentPosition(other) & DOCUMENT_POSITION_PRECEDING) !==
+    0;
+}
+
+/** Runs each teardown even if another host callback throws. */
+function runCleanups(cleanups: readonly (() => void)[]): void {
+  for (const cleanup of cleanups) {
+    try {
+      cleanup();
+    } catch (error) {
+      globalThis.reportError(error);
+    }
+  }
+}
+
+/** Reads a declared value from the event or its bound element. */
+function handleValue(element: DomElement, event: Event, name: string) {
+  for (const source of [event, element]) {
+    const value = scalarEventValue(Reflect.get(source, name));
+    if (value !== undefined) return value;
+  }
+}
+
+/** Copies only scalar data into an event argument. */
+function scalarEventValue(value: unknown) {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  switch (typeof value) {
+    case "string":
+    case "boolean":
+    case "number":
+    case "bigint":
+      return value;
+  }
+}

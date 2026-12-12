@@ -1,0 +1,15 @@
+[package]
+name = "commonfabric-core-wasm"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["tooling"]
+tooling = ["commonfabric-core-abi/tooling"]
+
+[dependencies]
+commonfabric-core-abi = { path = "../abi", default-features = false }

@@ -1,0 +1,229 @@
+//! Runs compiled-row spaces with operator-configured public assets.
+
+#![forbid(unsafe_code)]
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::{env, fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+
+    use commonfabric_core_server::{
+        HostResult,
+        auth::{Auth, parse_did, random_key},
+        compile::{CompileConfig, CompileMode},
+        config::MultiConfig,
+        exec_core::{Bootstrap, ExecSpaceCore},
+        http::{HttpConfig, PlanAssets, serve_multi_with_compiler, serve_with_compiler},
+        queue::{Limits, Space, SpaceConfig},
+    };
+    use serde::Deserialize;
+    use tokio::{net::TcpListener, signal};
+
+    const USAGE: &str = "Usage: commonfabric-row-server [--compile-mode isolated|in-process] [--dev-principals COUNT] [--dev-origin ORIGIN]... CONFIG.json";
+
+    #[derive(Deserialize)]
+    struct Config {
+        #[serde(default = "local_address")]
+        listen: SocketAddr,
+        static_dir: PathBuf,
+        server: Option<String>,
+        #[serde(default)]
+        principals: Vec<String>,
+        #[serde(default)]
+        dev_origins: Vec<String>,
+        #[serde(default)]
+        compile: CompileConfig,
+        #[serde(flatten)]
+        mode: Mode,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Mode {
+        Single(Single),
+        Multi(MultiConfig),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Single {
+        database: PathBuf,
+        space: String,
+        #[serde(default)]
+        plans: Vec<PathBuf>,
+        #[serde(default)]
+        libraries: Vec<PathBuf>,
+        #[serde(default)]
+        limits: Limits,
+        #[serde(default)]
+        bootstrap: Bootstrap,
+    }
+
+    fn local_address() -> SocketAddr {
+        ([127, 0, 0, 1], 8090).into()
+    }
+
+    pub async fn run() -> HostResult<()> {
+        let mut args = env::args_os().skip(1);
+        let mut config = None;
+        let mut dev = None;
+        let mut compile_mode = None;
+        let mut dev_origins = Vec::new();
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--help" | "-h") => {
+                    println!("{USAGE}");
+                    return Ok(());
+                }
+                Some("--compile-mode") if compile_mode.is_none() => {
+                    compile_mode = Some(match args.next().as_deref().and_then(|v| v.to_str()) {
+                        Some("isolated") => CompileMode::Isolated,
+                        Some("in-process") => CompileMode::InProcess,
+                        _ => return Err(USAGE.into()),
+                    });
+                }
+                Some("--dev-principals") if dev.is_none() => {
+                    let count: usize = args
+                        .next()
+                        .and_then(|arg| arg.into_string().ok())
+                        .and_then(|count| count.parse().ok())
+                        .filter(|count| (1..=64).contains(count))
+                        .ok_or("--dev-principals requires a count from 1 to 64")?;
+                    dev = Some(count);
+                }
+                Some("--dev-origin") => {
+                    let origin = args
+                        .next()
+                        .and_then(|arg| arg.into_string().ok())
+                        .filter(|arg| !arg.starts_with('-'))
+                        .ok_or("--dev-origin requires an HTTP or HTTPS origin")?;
+                    dev_origins.push(origin);
+                }
+                Some(flag) if flag.starts_with('-') => return Err(USAGE.into()),
+                _ if config.is_none() => config = Some(PathBuf::from(arg)),
+                _ => return Err(USAGE.into()),
+            }
+        }
+        let mut config: Config = serde_json::from_slice(&fs::read(config.ok_or(USAGE)?)?)?;
+        if let Some(mode) = compile_mode {
+            config.compile.mode = mode;
+        }
+        let compile = config.compile;
+        config.dev_origins.extend(dev_origins);
+        let dev = dev.unwrap_or_default();
+        if dev > 0 && !config.listen.ip().is_loopback() {
+            return Err("Development principals require a loopback listener".into());
+        }
+        let server = match config.server {
+            Some(server) => parse_did(&server).ok_or("Invalid server did:key")?,
+            None if dev > 0 => random_key().map_err(std::io::Error::other)?.verifying_key(),
+            None => return Err("A server did:key is required".into()),
+        };
+        let principals = config
+            .principals
+            .iter()
+            .map(|value| parse_did(value).ok_or("Invalid principal did:key"))
+            .collect::<Result<Vec<_>, _>>()?;
+        if principals.is_empty() && dev == 0 {
+            return Err("Configure at least one authorized principal".into());
+        }
+        let auth = Auth::new(server, principals, dev, Duration::from_secs(30), 1_024)
+            .map_err(std::io::Error::other)?
+            .with_dev_origins(config.dev_origins)?;
+        let static_dir = config.static_dir.canonicalize()?;
+        let listener = TcpListener::bind(config.listen).await?;
+        let config = match config.mode {
+            Mode::Multi(multi) => {
+                eprintln!(
+                    "Compiled-row server listening on {}",
+                    listener.local_addr()?
+                );
+                return serve_multi_with_compiler(
+                    listener,
+                    static_dir,
+                    auth,
+                    multi,
+                    compile,
+                    shutdown(),
+                )
+                .await;
+            }
+            Mode::Single(single) => single,
+        };
+        let space_id = config
+            .space
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| {
+                let part = std::str::from_utf8(pair).ok()?;
+                (part.len() == 2
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+                .then(|| u8::from_str_radix(part, 16).ok())
+                .flatten()
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("The space identifier must be lowercase hex")?;
+        let plans = Arc::new(PlanAssets::with_libraries(
+            &config.plans,
+            &config.libraries,
+        )?);
+        let space = Space::start(
+            SpaceConfig {
+                id: space_id,
+                database: config.database,
+                limits: config.limits,
+            },
+            ExecSpaceCore::new(plans.clone(), auth.principals(), config.bootstrap),
+        )?;
+        eprintln!(
+            "Compiled-row server listening on {}",
+            listener.local_addr()?
+        );
+        if dev > 0 {
+            eprintln!("Local development signing enabled for {dev} principals");
+        }
+        serve_with_compiler(
+            listener,
+            HttpConfig {
+                static_dir,
+                plans,
+                auth,
+            },
+            space,
+            compile,
+            shutdown(),
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    async fn shutdown() {
+        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
+            .expect("register SIGTERM handler");
+        tokio::select! {
+            _ = signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn shutdown() {
+        let _ = signal::ctrl_c().await;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match native::run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

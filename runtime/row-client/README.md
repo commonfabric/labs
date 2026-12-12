@@ -1,0 +1,227 @@
+# Row client
+
+## Standalone development build
+
+Run from the repository root with the Rust WebAssembly target and Chrome
+installed. The build compiles the source module, builds the native server and
+release WebAssembly core, bundles the browser entry, and prints the command that
+serves the output. Keep the database, descriptor and lock outside the public
+subdirectory.
+
+```sh
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/lunch-poll.json
+deno run -A runtime/row-client/scripts/two-browser.ts
+deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify
+deno run -A runtime/row-client/scripts/home-browser.ts --verify
+```
+
+The server descriptor lists root executables in `plans` and dependencies in
+`libraries`. The optional `--bootstrap` file supplies plan-typed `rows` with
+numeric relation and field IDs. A supplied `inputs` array replaces the singleton
+bindings derived from the compiler lock.
+
+The development shell selects a signer with `?viewer=0` or `?viewer=1` and
+includes the first delivery, registered components and worker assets in the
+navigation response. The worker verifies the first paint before adopting it.
+Development signers last for one server process.
+
+Both survey launchers compile the source module and start a loopback server. The
+fixture loader resolves signer indices and loads ordered rows and tagged values
+against the compiled schema. With `--verify`, Chrome checks two viewers,
+including message windows, quotes and thread children in FabriChat, and owner
+tabs, the overview child and visitor redaction in Home. Add `--extended` to also
+exercise the private conversation editor or favorite removal. These checks fail
+if the server refuses the corresponding projection or write.
+
+## Live FabriChat and Home demos
+
+Run each launcher from the repository root in its own terminal. The examples use
+`bernis-macbook-pro.saga-castor.ts.net`. Substitute your machine's full tailnet
+name when running elsewhere.
+
+```sh
+deno run -A runtime/row-client/scripts/fabrichat-browser.ts --serve --port 8092 \
+  --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8092
+deno run -A runtime/row-client/scripts/home-browser.ts --serve --port 8093 \
+  --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8093
+```
+
+Open `http://127.0.0.1:8092/` for the Garden club conversation or
+`http://127.0.0.1:8093/` for the Home owner's overview, spaces and favorites.
+Append `?viewer=1` for a second participant or the Home visitor. Each launcher
+keeps its seeded database and signers alive until you stop it with Ctrl+C.
+Restarting creates a fresh fixture.
+
+Restrict the proxy to trusted tailnet users. Anyone who can reach a demo can
+select either development signer. To enable HTTPS, run these commands in another
+terminal and open the HTTPS URLs given to `--dev-origin`.
+
+```sh
+tailscale serve --bg --https=8092 http://127.0.0.1:8092
+tailscale serve --bg --https=8093 http://127.0.0.1:8093
+```
+
+The background proxies outlive the launchers. Remove these routes with
+`tailscale serve --https=8092 off` and `tailscale serve --https=8093 off`.
+
+The shell binds only to `127.0.0.1`. Each `--dev-origin ORIGIN` adds to the
+optional `dev_origins` array in `server.json`. Supply an exact HTTP or HTTPS
+origin with a host and optional port. Credentials, wildcards, paths (including a
+trailing slash), queries and fragments fail startup. A proxy can preserve the
+configured authority in `Host` or rewrite it to the loopback listener. The
+browser opens the relative live path using `ws` over HTTP or `wss` over HTTPS.
+Each socket requires the matching origin and the navigation's one-use cookie.
+
+## Compiler fixture
+
+The compiler test compares the current executable's handler and query traces
+with the reference. To replay the 97,704-byte compiler fixture under its
+matching verifier, run `bash runtime/core/tests/compiler/historical.sh` in a
+checkout containing compiler revision `1d950d26e3`. The replay builds in a
+temporary directory. Production admission always uses the workspace verifier.
+
+## Browser host and wire contract
+
+`RowClientHost` connects an authenticated row transport, a browser core, and the
+renderer. The TypeScript CRAB v1 envelope in
+[`src/protocol/codec.ts`](src/protocol/codec.ts) defines the browser-host wire
+contract. The [browser adapter](../core/abi/browser-codec.ts) translates between
+the host and the four Wasm exports. The host integration test builds release
+Wasm and replays messages from the Rust server encoder.
+
+After a sequence gap, the host delivers a space's frame deltas and outcomes
+together once all its recovering subscriptions install replacement baselines.
+Each baseline covers earlier deltas for its view. Frames for spaces with
+installed baselines continue to reach the core during recovery. The host checks
+transport sequence numbers before splitting frames, and deferred fragments
+retain their original frame numbers in the queue. The host numbers each delivery
+to the core separately and checks the applied number in its reply. Paint and
+event replay resume after all recovering subscriptions are resolved and deferred
+frames are drained. If the connection drops during the drain, replacement
+baselines and replay supersede the remaining deltas and committed outcomes
+together. A plan reload pauses event sends and retries for the affected space
+until its replacement baselines arrive. Unmounting a subscription cancels its
+sends and retries. Disconnecting expires unanswered sends. Replies retained
+during recovery can settle after recovery, and a `plan-changed` outcome can
+still reload mounted views in the same space.
+
+Queued deliveries and deferred frames share a limit of 256 messages and a
+default byte budget of two maximum-size CRAB frames. Set
+`maxQueuedDeliveryBytes` to change the byte budget. Overflow closes the session
+and reports the error through `onError`. When using `openWorkerCore()`, pass its
+`close` callback as `releaseCore`. The host terminates an owned worker
+immediately if a core call is outstanding. When the core is idle, it gives the
+session unsubscribe up to `shutdownTimeoutMs` (100 ms by default) before
+terminating the worker. For a caller-owned core with a call still running, the
+host closes the transport and disposes the renderer immediately, then calls
+session unsubscribe when that call settles.
+
+## Renderer
+
+`@commonfabric/row-client/render` applies decoded core change lists to HTML
+under a browser root. Pass a browser `Document` and root container to
+`new Renderer(document, root, options)`. Tests can supply the same structural
+DOM interface. The renderer owns the nodes it mounts under the root. Call
+`dispose()` to release the mounts, listeners, and blueprint cache.
+
+## Templates and addresses
+
+Register each decoded `TemplateDef` with
+`registerTemplate({ planHash, templateId }, definition, constants)`. The
+constant table is keyed by plan constant ID. The first mount compiles the
+blueprint and subsequent mounts clone it. Template node variants and IDs follow
+[`template.rs`](../core/ir/src/plan/template.rs). Query, row, lookup, and
+prediction metadata stay opaque to the renderer.
+
+- Hole IDs come from the template. A hole may have more than one declared
+  destination. Each write touches only those destinations.
+- Regions, lists, application and member-view slots, and event bindings each
+  have a zero-based index space. The compiler walks the template in preorder,
+  visiting fragment children in their declared order. Applications and member
+  views share the slot index space. On an element, bindings follow the canonical
+  event map's iteration order.
+- `Mount` assigns a core instance ID. Mount a list item with a `list-item`
+  parent referring to its list, then place it with `ListInsert`. Items can
+  receive hole updates and submounts while staged. Use stable primitive keys for
+  decoded identities. A range includes the item's top-level siblings and any
+  nested mounts between them.
+- `SetRegion` selects an arm by its map key and uses the default for an
+  unmatched or absent key. It mounts an arm in the same plan. Address this
+  automatic instance as `{ instance: parent, region: index }`; that address
+  refers to the current arm. Explicit mounts into a region or slot use their
+  assigned instance ID.
+
+A slot mount names its parent instance and slot number. The worker resolves
+application sites and member handles against the installed plans, including
+plans arriving with a later frame. A member without the requested exported view
+receives a `Minimum` command carrying the reader's text field. The renderer
+inserts a text node at the anchor. List moves preserve the mounted subtree.
+Removal retires its listeners and event targets. Child handlers can update
+session state and their own bound user fields in the browser session. The host
+does not persist library writes.
+
+## Applying changes
+
+`apply(changes)` processes a batch in order and returns diagnostics with the
+command index. Invalid templates include the template key and a diagnostic
+message. Sink violations include the template key and the hole ID when
+available. A rejected sink write leaves the rest of the batch running. The shell
+can receive core refusals through `onRefused`. If DOM placement fails during
+`ListInsert`, the renderer removes any placed nodes, disposes the staged item
+and its descendants, and reports the failure before continuing the batch.
+
+`ListMove` moves existing node ranges with the DOM's state-preserving move
+operation, `moveBefore()`, where available. It restores live selection ranges in
+place and uses directional selection APIs if the anchor or focus still needs to
+be restored. Lifecycle-sensitive `cf-*` components must implement
+`connectedMoveCallback()` to preserve component state during `moveBefore()`. On
+hosts with `insertBefore()` alone, the renderer rotates intervening siblings
+around a focused or composing item that needs to move. Other items can move past
+an edited item while it stays connected. An ordinary insertion can run
+disconnect and reconnect callbacks on the nodes it relocates. `Rekey` changes
+the list's key lookup.
+[Custom element move behavior](https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-conformance)
+
+`onEvent` receives the instance reference, binding index, event type, and
+declared handle values. When the binding declares scalar payload fields,
+`onEvent` also receives `payload`. The renderer reads those fields from the
+event's own detail data and falls back to scalar event or element fields when
+the detail field is absent. During IME composition the renderer suppresses
+editing and submit events, including `cf-submit`, `keydown`, `keypress`,
+`cf-keydown`, and `cf-keypress`. It keeps the latest core value write for each
+composing control's destination and applies it on `compositionend`. The optional
+`onDeferredIssue` callback receives sink violations from these deferred writes.
+
+`ComponentBindingRegistry` can bind component properties and supply handle
+values. A property writer receives `undefined` for a reset. Bindings can manage
+component-owned DOM while leaving template-owned children in place. Bindings
+with subscriptions or other resources can return `{ write, dispose }`. The
+renderer calls `dispose` when it removes the instance or rolls back a failed
+mount. A handle reader returns `{ handled: true, value }` to supply a value,
+including `undefined`, or `{ handled: false }` to use the default DOM reader.
+
+Text writes use `textContent`. URL writes accept HTTP, HTTPS, mailto, and
+explicit relative paths or fragments, including the empty string. Style writes
+accept checked CSS declarations and individual properties from the same safe
+subset. A trusted sink checks the policy on a `TrustedValue` before writing its
+string to a text or checked attribute destination. Only the core ABI or boundary
+decoder may mint a `TrustedValue`, after verifying kernel clearance. Host and
+user code must pass those markers through unchanged and leave arbitrary values
+unwrapped.
+
+Template compilation rejects document-wide configuration, script, stylesheet,
+plugin, and raw frame tags, including `base`, `meta`, `script`, `style`, `link`,
+`embed`, `object`, and `iframe`. Guest frames use a `cf-iframe` component. Forms
+use event bindings for submission. The renderer cancels native submission and
+rejects template-defined `action` and `formaction` destinations as well as the
+`form` attribute on every element.
+
+## Tests
+
+Run these commands from the repository root.
+
+```sh
+deno task --cwd runtime/row-client test
+deno test -A runtime/row-client/integration/serve.test.ts
+deno check runtime/row-client/src/mod.ts runtime/row-client/test/*.test.ts
+```

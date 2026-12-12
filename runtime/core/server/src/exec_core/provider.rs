@@ -1,0 +1,409 @@
+//! Resolves verified application sites and durable member projections at the
+//! same snapshot as their parent query.
+
+use super::*;
+use commonfabric_core_exec::{
+    Datum, Reference, Refusal,
+    eval::{OutputRow, QueryBindings, QueryOutput},
+    runtime::QueryOrder,
+};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_store::instances::InterfaceCell;
+use std::rc::Rc;
+
+pub(super) struct Provider<'a> {
+    plan: &'a ExecutablePlan,
+    assets: &'a PlanAssets,
+    identity: &'a SpaceIdentity,
+    public: TimedLabel,
+    inputs: BTreeMap<InputId, QueryOutput>,
+    members: BTreeMap<(InterfaceId, Id, Id), Datum>,
+    mounted: BTreeMap<Id, PlanHash>,
+}
+
+impl<'a> Provider<'a> {
+    pub fn load(
+        read: &'a projection::Read,
+        evaluator: &Evaluator<'a>,
+        demand: &Demand,
+        snapshot: &binding::Snapshot,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Self> {
+        let plan = evaluator.plan();
+        let mut provider = Self {
+            plan,
+            assets: read.assets,
+            identity: read.identity,
+            public: labels.public(),
+            inputs: BTreeMap::new(),
+            members: BTreeMap::new(),
+            mounted: Default::default(),
+        };
+        let inputs = demand
+            .mounted
+            .iter()
+            .flat_map(|view| &plan.views[view].inputs)
+            .filter_map(|i| match i {
+                ViewInput::Binding { input }
+                | ViewInput::Members {
+                    collection: CollectionSource::Binding { input },
+                    ..
+                } => Some(*input),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
+        for input in inputs {
+            if let Some(binding) = read.members.get(&input.0) {
+                let TypeDef::Reference {
+                    kind: RefKind::Members { interface },
+                } = plan.types[plan.inputs[&input].ty.0 as usize]
+                else {
+                    return Err("Expected member input".into());
+                };
+                let contract = plan
+                    .interface
+                    .requires
+                    .get(&interface)
+                    .or_else(|| plan.interface.provides.get(&interface))
+                    .ok_or("Unknown member contract")?;
+                let mut existence = labels.public();
+                let mut rows = Vec::new();
+                let collection = Id::from_bytes(binding.collection);
+                let order = FieldId(binding.order);
+                for (row, field, _) in snapshot.interface_classes(collection, order)? {
+                    for class in [row, field] {
+                        let mark = labels.intern(portable_class(read.labels, class)?)?;
+                        existence = labels.join_ids(&existence, &mark)?;
+                    }
+                }
+                if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
+                    return Err("Member order unavailable".into());
+                }
+                let mut entries = Vec::new();
+                snapshot.scan_interface(collection, order, false, |id, row| {
+                    if entries.len() >= 65_536 {
+                        return Err(binding::Error::Format("Member input limit exceeded"));
+                    }
+                    entries.push((id, row));
+                    Ok(true)
+                })?;
+                for (id, row) in entries {
+                    let hash = PlanHash(row.plan);
+                    if let Some(asset) = read.assets.entries.get(&hash) {
+                        if !asset
+                            .installed
+                            .verified()
+                            .executable()
+                            .interface
+                            .provides
+                            .contains_key(&interface)
+                        {
+                            return Err("Incompatible member interface".into());
+                        }
+                        let child = asset.installed.verified().executable();
+                        if demand.member_views.get(&interface).is_some_and(|views| {
+                            views.iter().any(|id| child.views.contains_key(id))
+                        }) {
+                            provider.mounted.insert(id, hash);
+                        }
+                    }
+                    let instance = Id::from_bytes(row.instance);
+                    let label = labels.intern(portable_class(read.labels, row.existence)?)?;
+                    let mut fields = BTreeMap::new();
+                    for (field, column) in &contract.outputs {
+                        let Some(InterfaceCell::Value(cell)) = row.fields.get(&field.0) else {
+                            return Err("Unavailable member column".into());
+                        };
+                        let packed = views::Field {
+                            wrapped: false,
+                            value: Some(cell.value.clone()),
+                            labels: vec![portable_class(read.labels, cell.label)?],
+                            references: Default::default(),
+                        };
+                        fields.insert(field.0, checked(packed.restore(plan, &column.ty, labels))?);
+                    }
+                    provider.members.insert(
+                        (interface, id, instance),
+                        Datum::new(Value::Record(fields), label.clone()),
+                    );
+                    rows.push(OutputRow {
+                        id,
+                        record: Datum::new(Value::Reference(Reference::Handle(instance)), label),
+                        order: Rc::new(QueryOrder::Ordinal(rows.len() as u64)),
+                    });
+                }
+                provider.inputs.insert(
+                    input,
+                    QueryOutput {
+                        rows,
+                        existence,
+                        cursors: Default::default(),
+                    },
+                );
+            } else if matches!(
+                plan.types[plan.inputs[&input].ty.0 as usize],
+                TypeDef::Array { .. }
+            ) {
+                let array = checked(evaluator.input(input, labels))?;
+                let Value::Array(items) = &*array.value else {
+                    return Err("Expected collection input".into());
+                };
+                let rows = items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, record)| {
+                        let ordinal = index as u64;
+                        let id = mint(
+                            read.identity,
+                            &Cause::Occurrence {
+                                collection: Id::from_bytes(demand.subscription.plan.0),
+                                ingress: u64::from(input.0),
+                                ordinal,
+                            },
+                        );
+                        OutputRow {
+                            id,
+                            record: record.clone(),
+                            order: Rc::new(QueryOrder::Ordinal(ordinal)),
+                        }
+                    })
+                    .collect();
+                provider.inputs.insert(
+                    input,
+                    QueryOutput {
+                        rows,
+                        existence: array.label,
+                        cursors: Default::default(),
+                    },
+                );
+            }
+        }
+        Ok(provider)
+    }
+
+    pub fn dependencies(&self, image: &views::Image) -> BTreeSet<PlanHash> {
+        image
+            .values()
+            .flat_map(|output| &output.rows)
+            .filter_map(|row| self.mounted.get(&row.id).copied())
+            .collect()
+    }
+
+    fn target(&self, id: SubPlanUseId) -> Result<PlanHash, Refusal> {
+        let sub = self.plan.sub_plans.get(&id).ok_or(Refusal::InvalidInput)?;
+        let hash = match sub.target {
+            SubPlanTarget::Plan { hash } => hash,
+            SubPlanTarget::Reference { interface } => {
+                self.assets.provider(interface).ok_or(Refusal::Refused)?
+            }
+        };
+        self.assets.entries.get(&hash).ok_or(Refusal::Refused)?;
+        Ok(hash)
+    }
+
+    fn apply(&self, operator: &Operator, row: &OutputRow) -> Result<Datum, Refusal> {
+        let (site, hash, label) = match *operator {
+            Operator::PerRow { sub_plan, .. } => {
+                (sub_plan, self.target(sub_plan)?, &row.record.label)
+            }
+            Operator::PerRowRef {
+                sub_plan, pattern, ..
+            } => {
+                let reference = row.field(pattern)?;
+                let Value::Reference(Reference::Pattern { use_id, .. }) = &*reference.value else {
+                    return Err(Refusal::InvalidInput);
+                };
+                let hash = self.target(*use_id)?;
+                let SubPlanTarget::Reference { interface } = self.plan.sub_plans[&sub_plan].target
+                else {
+                    return Err(Refusal::InvalidInput);
+                };
+                if !self.assets.entries[&hash]
+                    .installed
+                    .verified()
+                    .executable()
+                    .interface
+                    .provides
+                    .contains_key(&interface)
+                {
+                    return Err(Refusal::Refused);
+                }
+                (sub_plan, hash, &reference.label)
+            }
+            Operator::Members { interface, .. } => {
+                let Value::Reference(Reference::Handle(instance)) = &*row.record.value else {
+                    return Err(Refusal::InvalidInput);
+                };
+                return self
+                    .members
+                    .get(&(interface, row.id, *instance))
+                    .cloned()
+                    .ok_or(Refusal::Refused);
+            }
+            _ => return Err(Refusal::InvalidInput),
+        };
+        let lineage = self.assets.entries[&hash]
+            .installed
+            .verified()
+            .executable()
+            .header
+            .lineage;
+        let owner = mint(
+            self.identity,
+            &Cause::State {
+                owner: row.id,
+                site: self.plan.sub_plans[&site].site,
+                partition: Partition::Space,
+            },
+        );
+        let id = mint(
+            self.identity,
+            &Cause::State {
+                owner,
+                site: SiteId(lineage.0),
+                partition: Partition::Space,
+            },
+        );
+        Ok(Datum::new(
+            Value::Reference(Reference::Handle(id)),
+            label.clone(),
+        ))
+    }
+}
+
+impl QueryBindings for Provider<'_> {
+    fn input(
+        &self,
+        input: InputId,
+        params: &BTreeMap<ParameterId, Datum>,
+    ) -> Result<QueryOutput, Refusal> {
+        if !params.is_empty() {
+            return Err(Refusal::InvalidInput);
+        }
+        self.inputs.get(&input).cloned().ok_or(Refusal::Refused)
+    }
+    fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
+        Err(Refusal::Refused)
+    }
+    fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal> {
+        let rows = rows
+            .iter()
+            .map(|row| {
+                Ok(OutputRow {
+                    record: self.apply(operator, row)?,
+                    ..row.clone()
+                })
+            })
+            .collect::<Result<_, Refusal>>()?;
+        Ok(QueryOutput {
+            rows,
+            existence: self.public.clone(),
+            cursors: Default::default(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec_core::fixture::*;
+
+    #[test]
+    fn static_and_reference_sites_project_stable_distinct_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = fixture();
+        let interface = InterfaceId(5);
+        child.interface.provides.insert(
+            interface,
+            MinimumInterface {
+                inputs: Default::default(),
+                outputs: Default::default(),
+                queries: Default::default(),
+                verbs: Default::default(),
+                allow_skip: false,
+            },
+        );
+        let hash = executable_hash(&child).unwrap();
+        let path = dir.path().join("library.plan");
+        std::fs::write(&path, encode_executable(&child).unwrap()).unwrap();
+        let assets = PlanAssets::with_libraries(&[], &[path]).unwrap();
+        let mut plan = fixture();
+        let fixed = SubPlanUseId(6);
+        let dynamic = SubPlanUseId(7);
+        for (id, target) in [
+            (fixed, SubPlanTarget::Plan { hash }),
+            (dynamic, SubPlanTarget::Reference { interface }),
+        ] {
+            plan.sub_plans.insert(
+                id,
+                SubPlanUse {
+                    site: SiteId([id.0 as u8; 32]),
+                    target,
+                    mode: SubPlanMode::PerRow { query: QUERY },
+                    bindings: Default::default(),
+                },
+            );
+        }
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let public = LabelDictionary::default().public();
+        let provider = Provider {
+            plan: &plan,
+            assets: &assets,
+            identity: &identity,
+            public: public.clone(),
+            inputs: Default::default(),
+            members: Default::default(),
+            mounted: Default::default(),
+        };
+        let reference = Datum::new(
+            Value::Reference(Reference::Pattern {
+                use_id: fixed,
+                bindings: Default::default(),
+            }),
+            public.clone(),
+        );
+        let rows = [8, 3].map(|n| OutputRow {
+            id: Id::from_bytes([n; 32]),
+            order: Rc::new(QueryOrder::Ordinal(n.into())),
+            record: Datum::new(
+                Value::Record([(KEY.0, reference.clone())].into()),
+                public.clone(),
+            ),
+        });
+        let from = QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        };
+        let project = |operator| {
+            let output = provider.project(&operator, &rows).unwrap();
+            assert_eq!(output.rows.len(), 2);
+            output
+                .rows
+                .iter()
+                .zip(&rows)
+                .map(|(row, source)| {
+                    assert_eq!(row.id, source.id);
+                    let Value::Reference(Reference::Handle(handle)) = &*row.record.value else {
+                        panic!("Missing instance")
+                    };
+                    *handle
+                })
+                .collect::<Vec<_>>()
+        };
+        let op = Operator::PerRow {
+            sub_plan: fixed,
+            from: from.clone(),
+        };
+        let handles = project(op.clone());
+        assert_ne!(handles[0], handles[1]);
+        assert_eq!(handles, project(op));
+        assert_ne!(
+            handles,
+            project(Operator::PerRowRef {
+                sub_plan: dynamic,
+                pattern: KEY,
+                from
+            })
+        );
+    }
+}

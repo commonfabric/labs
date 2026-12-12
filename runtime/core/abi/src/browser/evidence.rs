@@ -1,0 +1,290 @@
+//! Length-bounded kernel evidence with stable CRAB tags.
+
+use super::{Error, Reader, Result, Writer, blob, blob_out, count, list, optional, wire};
+use commonfabric_core_kernel::*;
+
+pub(super) trait Binary: Sized {
+    fn read(input: &mut Reader) -> Result<Self>;
+    fn write(&self, out: &mut Writer) -> Result<()>;
+}
+
+pub(super) fn decode<T: Binary>(read: &mut Reader) -> Result<T> {
+    let bytes = blob(read)?;
+    if bytes.len() > wire::MAX_POLICY_BYTES {
+        return Err(Error::Limit);
+    }
+    let mut input = Reader::payload(bytes);
+    let value = T::read(&mut input)?;
+    input.finish()?;
+    Ok(value)
+}
+
+pub(super) fn encode(out: &mut Writer, value: &impl Binary) -> Result<()> {
+    let mut body = Writer::payload();
+    value.write(&mut body)?;
+    let bytes = body.finish();
+    if bytes.len() > wire::MAX_POLICY_BYTES {
+        return Err(Error::Limit);
+    }
+    blob_out(out, &bytes)
+}
+
+impl Binary for String {
+    fn read(input: &mut Reader) -> Result<Self> {
+        String::from_utf16(&wire::text(input.text_bytes()?)).map_err(|_| Error::Encoding)
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        out.text(&self.encode_utf16().collect::<Vec<_>>())
+    }
+}
+
+impl Binary for u64 {
+    fn read(input: &mut Reader) -> Result<Self> {
+        input.u64()
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        out.u64(*self)
+    }
+}
+
+impl<T: Binary> Binary for Vec<T> {
+    fn read(input: &mut Reader) -> Result<Self> {
+        list(input, T::read)
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        count(out, self.len())?;
+        self.iter().try_for_each(|v| v.write(out))
+    }
+}
+
+impl<T: Binary> Binary for Option<T> {
+    fn read(input: &mut Reader) -> Result<Self> {
+        optional(input, T::read)
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        out.byte(u8::from(self.is_some()))?;
+        if let Some(value) = self {
+            value.write(out)?;
+        }
+        Ok(())
+    }
+}
+
+macro_rules! fields {
+    ($ty:ty { $($field:ident),+ }) => {
+        impl Binary for $ty {
+            fn read(input:&mut Reader)->Result<Self>{
+                Ok(Self{$($field:Binary::read(input)?),+})
+            }
+            fn write(&self,out:&mut Writer)->Result<()>{
+                $(self.$field.write(out)?;)+
+                Ok(())
+            }
+        }
+    }
+}
+
+macro_rules! variants {
+    ($ty:ty { $($tag:literal => $variant:ident { $($field:ident),+ }),+ }) => {
+        impl Binary for $ty {
+            fn read(input:&mut Reader)->Result<Self>{
+                match input.byte()? {
+                    $($tag=>Ok(Self::$variant{$($field:Binary::read(input)?),+}),)+
+                    _=>Err(Error::Encoding),
+                }
+            }
+            fn write(&self,out:&mut Writer)->Result<()>{
+                match self {
+                    $(Self::$variant{$($field),+}=>{
+                        out.byte($tag)?;
+                        $($field.write(out)?;)+
+                    })+
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fields!(Label {
+    confidentiality,
+    integrity
+});
+fields!(PinnedSource { url, commit_sha });
+fields!(PinnedSourcePattern { url, commit_sha });
+fields!(commonfabric_core_exec::cfc::Access {
+    facts,
+    display,
+    required
+});
+variants!(RuntimeEnvironment{
+    0=>Local{device_id,platform,app_id,attestation},
+    1=>Confidential{tee,provider,image_hash,attestation},
+    2=>Server{operator,image_hash,attestation}
+});
+variants!(ExternalIngest{
+    0=>Channel{channel,audience,received_at,value_digest},
+    1=>Fetch{kind,pinned_source,received_at,value_digest}
+});
+variants!(IntegrityPattern{
+    0=>PolicyCertified{policy_id,enforcer},
+    1=>AuthoredBy{sender,message_id},
+    2=>ExternalIngest{channel,audience,kind,pinned_source,received_at,value_digest},
+    3=>RuntimeImage{image_hash},
+    4=>Concept{uri},
+    5=>RepresentsPrincipal{subject}
+});
+
+impl Binary for IngestKind {
+    fn read(input: &mut Reader) -> Result<Self> {
+        match input.byte()? {
+            0 => Ok(Self::Fetch),
+            _ => Err(Error::Encoding),
+        }
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        match self {
+            Self::Fetch => out.byte(0),
+        }
+    }
+}
+
+impl Binary for Atom {
+    fn read(input: &mut Reader) -> Result<Self> {
+        Ok(match input.byte()? {
+            0 => Self::User(String::read(input)?),
+            1 => Self::Service(String::read(input)?),
+            2 => Self::DisplayableToUser(String::read(input)?),
+            3 => Self::Expires(input.u64()?),
+            4 => Self::Ttl(input.u64()?),
+            5 => Self::Runtime {
+                environment: Binary::read(input)?,
+            },
+            _ => return Err(Error::Encoding),
+        })
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        match self {
+            Self::User(s) => {
+                out.byte(0)?;
+                s.write(out)
+            }
+            Self::Service(s) => {
+                out.byte(1)?;
+                s.write(out)
+            }
+            Self::DisplayableToUser(s) => {
+                out.byte(2)?;
+                s.write(out)
+            }
+            Self::Expires(t) => {
+                out.byte(3)?;
+                out.u64(*t)
+            }
+            Self::Ttl(t) => {
+                out.byte(4)?;
+                out.u64(*t)
+            }
+            Self::Runtime { environment } => {
+                out.byte(5)?;
+                environment.write(out)
+            }
+        }
+    }
+}
+
+impl Binary for IntegrityAtom {
+    fn read(input: &mut Reader) -> Result<Self> {
+        Ok(match input.byte()? {
+            0 => Self::PolicyCertified {
+                policy_id: Binary::read(input)?,
+                enforcer: Binary::read(input)?,
+            },
+            1 => Self::AuthoredBy {
+                sender: Binary::read(input)?,
+                message_id: Binary::read(input)?,
+            },
+            2 => Self::ExternalIngest(Binary::read(input)?),
+            4 => Self::RepresentsPrincipal {
+                subject: Binary::read(input)?,
+            },
+            3 => Self::RuntimeImage {
+                image_hash: Binary::read(input)?,
+            },
+            _ => return Err(Error::Encoding),
+        })
+    }
+    fn write(&self, out: &mut Writer) -> Result<()> {
+        match self {
+            Self::PolicyCertified {
+                policy_id,
+                enforcer,
+            } => {
+                out.byte(0)?;
+                policy_id.write(out)?;
+                enforcer.write(out)
+            }
+            Self::AuthoredBy { sender, message_id } => {
+                out.byte(1)?;
+                sender.write(out)?;
+                message_id.write(out)
+            }
+            Self::ExternalIngest(ingest) => {
+                out.byte(2)?;
+                ingest.write(out)
+            }
+            Self::RepresentsPrincipal { subject } => {
+                out.byte(4)?;
+                subject.write(out)
+            }
+            Self::RuntimeImage { image_hash } => {
+                out.byte(3)?;
+                image_hash.write(out)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_evidence_and_rejects_trailing_bytes() {
+        let label = Label {
+            confidentiality: vec![
+                vec![
+                    Atom::User("a😀".into()),
+                    Atom::Runtime {
+                        environment: RuntimeEnvironment::Server {
+                            operator: "operator".into(),
+                            image_hash: None,
+                            attestation: Some("measurement".into()),
+                        },
+                    },
+                ],
+                vec![Atom::Expires(123)],
+            ],
+            integrity: vec![IntegrityAtom::ExternalIngest(ExternalIngest::Fetch {
+                kind: IngestKind::Fetch,
+                pinned_source: PinnedSource {
+                    url: "https://example.org".into(),
+                    commit_sha: "commit".into(),
+                },
+                received_at: "t".into(),
+                value_digest: "digest".into(),
+            })],
+        };
+        let mut output = Writer::payload();
+        encode(&mut output, &label).unwrap();
+        let mut bytes = output.finish();
+        assert_eq!(
+            decode::<Label>(&mut Reader::payload(&bytes)).unwrap(),
+            label
+        );
+        bytes.push(0);
+        let len = bytes.len() as u32 - 4;
+        bytes[..4].copy_from_slice(&len.to_le_bytes());
+        assert!(decode::<Label>(&mut Reader::payload(&bytes)).is_err());
+    }
+}

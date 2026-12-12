@@ -1,0 +1,16 @@
+{
+  "name": "@commonfabric/row-client",
+  "imports": { "playwright-core": "npm:playwright-core@1.56.1" },
+  "exports": {
+    ".": "./src/mod.ts",
+    "./host": "./src/host/mod.ts",
+    "./protocol": "./src/protocol/mod.ts",
+    "./render": "./src/render/mod.ts",
+    "./worker": "./src/worker/mod.ts"
+  },
+  "tasks": {
+    "test": "deno run --config=../../deno.jsonc --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
+    "deno-test": "deno test --config=../../deno.jsonc --shuffle=$(deno task -q test-seed) --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_SKIP_LIST --allow-read --allow-run=cargo --no-check",
+    "test-seed": "deno task --config=../../deno.jsonc -q test-seed"
+  }
+}
