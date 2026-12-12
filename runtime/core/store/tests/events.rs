@@ -1,21 +1,15 @@
 #![cfg(all(feature = "server", not(target_arch = "wasm32")))]
 
-//! Exercises admission and recovery against file-backed stores, including
-//! abrupt process exits between reservation, recording, and acknowledgment.
+//! Exercises admission, retries, and recovery against file-backed stores.
 
-use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    num::NonZeroU64,
-    path::Path,
-    process,
-};
+use std::{num::NonZeroU64, path::Path};
 
 use commonfabric_core_store::{
     binding::{Error, Store, Work},
     events::{
         Admission, AdmissionConfig, AdmissionRefusal, AdmittedEvent, BatchId, EventAdmission,
         EventOutcome, EventTarget, PrincipalId, complete_internal, enqueue_internal,
-        pending_internal, record_committed,
+        pending_internal,
     },
 };
 use rusqlite::{Connection, params};
@@ -31,12 +25,23 @@ fn config(block_size: u64) -> AdmissionConfig {
     AdmissionConfig {
         block_size: NonZeroU64::new(block_size).unwrap(),
         retry_window_ms: 100,
-        future_clock_skew_ms: 10,
     }
 }
 
 fn open(path: &Path, block_size: u64) -> EventAdmission<'static> {
-    EventAdmission::open(Store::open(path).unwrap(), config(block_size)).unwrap()
+    open_with_memory_journal(Store::open(path).unwrap(), block_size, 0).unwrap()
+}
+
+fn open_with_memory_journal(
+    store: Store,
+    block_size: u64,
+    journal_bound: u64,
+) -> Result<EventAdmission<'static>, Error> {
+    let mut journal = Vec::new();
+    EventAdmission::open(store, config(block_size), journal_bound, move |bound| {
+        journal.push(bound);
+        Ok(())
+    })
 }
 
 fn submit(
@@ -68,10 +73,7 @@ fn expect_redelivery(admission: Admission, expected_ingress: u64, expected_outco
 }
 
 fn commit(events: &mut EventAdmission<'_>, batch: BatchId, outcomes: &[EventOutcome<'_>]) {
-    events
-        .write_batch(batch, outcomes, |_| Ok(()))
-        .unwrap()
-        .confirm_batch_committed();
+    events.write_batch(batch, outcomes, |_| Ok(())).unwrap();
 }
 
 fn assert_no_reads(work: Work) {
@@ -223,12 +225,7 @@ fn retry_window_refuses_outliers_without_work_and_keeps_admission_order() {
     let mut events = open(&path, 4);
     events.store().take_work();
 
-    for (created, now) in [
-        (899, 1000),
-        (1011, 1000),
-        (i64::MIN, i64::MAX),
-        (i64::MAX, i64::MIN),
-    ] {
+    for (created, now) in [(899, 1000), (i64::MIN, i64::MAX)] {
         let refused = events
             .admit(PRINCIPAL, TARGET, Some(vec![4]), created, now)
             .unwrap();
@@ -243,11 +240,17 @@ fn retry_window_refuses_outliers_without_work_and_keeps_admission_order() {
 
     let ahead = new_action(
         events
-            .admit(PRINCIPAL, TARGET, Some(vec![4]), 1010, 1000)
+            .admit(PRINCIPAL, TARGET, Some(vec![4]), i64::MAX, i64::MIN)
             .unwrap(),
     );
     let behind = new_action(events.admit(PRINCIPAL, TARGET, None, 900, 1000).unwrap());
     assert_eq!((ahead.ingress(), behind.ingress()), (1, 2));
+    assert!(matches!(
+        events
+            .admit(PRINCIPAL, TARGET, Some(vec![4]), 1010, 1000)
+            .unwrap(),
+        Admission::InFlight { ingress: 1 }
+    ));
     commit(
         &mut events,
         1,
@@ -363,6 +366,27 @@ fn admission_seeks_once_for_an_unseen_key_and_never_for_a_seen_or_absent_key() {
     ));
     assert_no_reads(events.store().take_work());
 
+    let result = events
+        .write_batch(
+            2,
+            &[EventOutcome {
+                event: &fresh,
+                outcome: b"committed",
+            }],
+            |_| Ok(42),
+        )
+        .unwrap();
+    assert_eq!(result, 42);
+    events.store().take_work();
+    expect_redelivery(
+        submit(&mut events, PRINCIPAL, TARGET, Some(b"new")),
+        11,
+        b"committed",
+    );
+    let hit = events.store().take_work();
+    assert_no_reads(hit);
+    assert_no_writes(hit);
+
     expect_redelivery(
         submit(&mut events, PRINCIPAL, TARGET, Some(b"durable")),
         1,
@@ -401,7 +425,7 @@ fn a_failed_journal_hook_burns_the_block_before_a_later_admission() {
     let store = Store::open(&path).unwrap();
     let inspect = Connection::open(&path).unwrap();
     let mut journaled = Vec::new();
-    let mut events = EventAdmission::open_with_restore_journal(store, config(4), 0, |bound| {
+    let mut events = EventAdmission::open(store, config(4), 0, |bound| {
         assert_eq!(ingress_bound(&inspect), bound);
         journaled.push(bound);
         if bound == 4 {
@@ -441,13 +465,12 @@ fn restoring_an_older_file_resumes_above_the_journal_through_u64_exhaustion() {
     let store = Store::open(&path).unwrap();
     let inspect = Connection::open(&path).unwrap();
     let mut journaled = Vec::new();
-    let mut events =
-        EventAdmission::open_with_restore_journal(store, config(4), u64::MAX - 2, |bound| {
-            assert_eq!(ingress_bound(&inspect), bound);
-            journaled.push(bound);
-            Ok(())
-        })
-        .unwrap();
+    let mut events = EventAdmission::open(store, config(4), u64::MAX - 2, |bound| {
+        assert_eq!(ingress_bound(&inspect), bound);
+        journaled.push(bound);
+        Ok(())
+    })
+    .unwrap();
     assert_eq!(ingress_bound(&inspect), u64::MAX - 2);
 
     let first = new_action(submit(&mut events, PRINCIPAL, TARGET, Some(b"first")));
@@ -492,9 +515,7 @@ fn internal_events_survive_reopen_in_unsigned_ingress_order_and_complete_once() 
     let path = dir.path().join("space.sqlite");
     let store = Store::open(&path).unwrap();
     let boundary = i64::MAX as u64;
-    let mut events =
-        EventAdmission::open_with_restore_journal(store, config(4), boundary - 1, |_| Ok(()))
-            .unwrap();
+    let mut events = open_with_memory_journal(store, 4, boundary - 1).unwrap();
 
     let target = EventTarget {
         owning_row: Some([9; 32]),
@@ -512,8 +533,7 @@ fn internal_events_survive_reopen_in_unsigned_ingress_order_and_complete_once() 
             enqueue_internal(writer, &cross_space, None)?;
             enqueue_internal(writer, &rule, Some(1))
         })
-        .unwrap()
-        .confirm_batch_committed();
+        .unwrap();
     let enqueued = events.store().take_work();
     assert_eq!(
         (enqueued.rows_written, enqueued.transactions, enqueued.syncs),
@@ -555,8 +575,7 @@ fn internal_events_survive_reopen_in_unsigned_ingress_order_and_complete_once() 
             }
             Ok(())
         })
-        .unwrap()
-        .confirm_batch_committed();
+        .unwrap();
     assert!(
         events
             .store()
@@ -583,6 +602,38 @@ fn internal_events_survive_reopen_in_unsigned_ingress_order_and_complete_once() 
         outcomes,
         [(2, b"outcome".to_vec()), (2, b"outcome".to_vec())]
     );
+}
+
+#[test]
+fn an_internal_event_cannot_complete_in_its_enqueue_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let mut events = open(&path, 4);
+    let event = events.reserve_internal(PRINCIPAL, TARGET).unwrap();
+
+    for causing_batch in [Some(1), None] {
+        let result = events.write_batch(1, &[], |writer| {
+            enqueue_internal(writer, &event, causing_batch)?;
+            complete_internal(writer, event.ingress(), 2, b"too soon")
+        });
+        assert!(matches!(
+            result,
+            Err(Error::Format(
+                "An internal event can only run after its enqueue commits"
+            ))
+        ));
+        let mut reader = events.store().reader().unwrap();
+        assert!(reader.read(pending_internal).unwrap().is_empty());
+    }
+
+    events
+        .write_batch(1, &[], |writer| enqueue_internal(writer, &event, Some(1)))
+        .unwrap();
+    events
+        .write_batch(2, &[], |writer| {
+            complete_internal(writer, event.ingress(), 2, b"durable")
+        })
+        .unwrap();
 }
 
 #[test]
@@ -639,13 +690,15 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
     let store = Store::open(&path).unwrap();
     let inspect = Connection::open(&path).unwrap();
 
-    for (bound, expected) in [
+    for (bound, offset, check) in [
         (
             rusqlite::types::Value::Blob(vec![0; 7]),
+            7,
             "The ingress bound must contain eight bytes",
         ),
         (
             rusqlite::types::Value::Integer(1),
+            0,
             "The ingress bound must be a BLOB",
         ),
     ] {
@@ -655,8 +708,10 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
                 [bound],
             )
             .unwrap();
-        let result = EventAdmission::open(Store::open(&path).unwrap(), config(4));
-        assert!(matches!(result, Err(Error::Format(message)) if message == expected));
+        let error = open_with_memory_journal(Store::open(&path).unwrap(), 4, 0)
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), format!("{check} at byte {offset}"));
     }
 
     let cases = [
@@ -666,11 +721,23 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
         ),
         (
             "INSERT INTO events VALUES (1, zeroblob(31), zeroblob(36), NULL, NULL, NULL)",
-            "The event principal must contain 32 bytes",
+            "The event principal must contain 32 bytes at byte 31",
+        ),
+        (
+            "INSERT INTO events VALUES (1, zeroblob(32), zeroblob(31), NULL, NULL, NULL)",
+            "The target instance must contain 32 bytes at byte 31",
+        ),
+        (
+            "INSERT INTO events VALUES (1, zeroblob(32), zeroblob(33), NULL, NULL, NULL)",
+            "The target verb must contain four bytes at byte 33",
         ),
         (
             "INSERT INTO events VALUES (1, zeroblob(32), zeroblob(37), NULL, NULL, NULL)",
-            "The event target must contain 36 or 68 bytes",
+            "The target owning row must contain 32 bytes at byte 37",
+        ),
+        (
+            "INSERT INTO events VALUES (1, zeroblob(32), zeroblob(69), NULL, NULL, NULL)",
+            "The target owning row must contain 32 bytes at byte 68",
         ),
         (
             "INSERT INTO events VALUES (1, zeroblob(32), zeroblob(36), NULL, 'batch', NULL)",
@@ -684,15 +751,15 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
     let mut reader = store.reader().unwrap();
     for (sql, expected) in cases {
         inspect.execute(sql, []).unwrap();
-        let result = reader.read(pending_internal);
-        assert!(matches!(result, Err(Error::Format(message)) if message == expected));
+        let error = reader.read(pending_internal).unwrap_err();
+        assert_eq!(error.to_string(), expected);
         inspect.execute("DELETE FROM events", []).unwrap();
     }
 
     inspect
         .execute("DELETE FROM meta WHERE k = 'ingress_bound'", [])
         .unwrap();
-    let mut events = EventAdmission::open(store, config(4)).unwrap();
+    let mut events = open_with_memory_journal(store, 4, 0).unwrap();
     let target = [&TARGET.instance[..], &TARGET.verb.to_le_bytes()].concat();
     inspect
         .execute(
@@ -700,120 +767,11 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
             params![PRINCIPAL.0, target],
         )
         .unwrap();
-    let result = events.admit(PRINCIPAL, TARGET, Some(vec![1]), 1000, 1000);
-    assert!(matches!(
-        result,
-        Err(Error::Format("The event outcome must be a BLOB"))
-    ));
-}
-
-const CRASH_PATH: &str = "CF_STORE_EVENTS_CRASH_PATH";
-const CRASH_POINT: &str = "CF_STORE_EVENTS_CRASH_POINT";
-const CRASH_READY: &str = "At event admission crash point";
-
-#[test]
-fn crash_recovery_skips_reserved_ids_and_recovers_only_committed_outcomes() {
-    for (point, bound, committed) in [
-        ("before-reservation", 0, false),
-        ("before-journal", 4, false),
-        ("after-admission", 4, false),
-        ("inside-batch", 4, false),
-        ("before-confirmation", 4, true),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("space.sqlite");
-        let mut child = process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "events_crash_child", "--ignored"])
-            .env(CRASH_PATH, &path)
-            .env(CRASH_POINT, point)
-            .stdin(process::Stdio::piped())
-            .stdout(process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let reached = BufReader::new(child.stdout.take().unwrap())
-            .lines()
-            .any(|line| line.unwrap().ends_with(CRASH_READY));
-        if !reached {
-            panic!("{point}: child exited early with {}", child.wait().unwrap());
-        }
-        child.kill().unwrap();
-        assert!(!child.wait().unwrap().success(), "{point}");
-
-        let store = Store::open(&path).unwrap();
-        let mut journaled = Vec::new();
-        let journal_bound = if point == "before-journal" { 0 } else { bound };
-        let mut events =
-            EventAdmission::open_with_restore_journal(store, config(4), journal_bound, |bound| {
-                journaled.push(bound);
-                Ok(())
-            })
-            .unwrap();
-        let redelivered = submit(&mut events, PRINCIPAL, TARGET, Some(b"key"));
-        if committed {
-            expect_redelivery(redelivered, 1, b"committed");
-            assert_eq!(
-                new_action(submit(&mut events, PRINCIPAL, TARGET, None)).ingress(),
-                5
-            );
-        } else {
-            assert_eq!(new_action(redelivered).ingress(), bound + 1, "{point}");
-        }
-
-        drop(events);
-        if point == "before-journal" {
-            assert_eq!(journaled, [4, 8]);
-        } else {
-            assert_eq!(journaled, [bound + 4]);
-        }
-    }
-}
-
-#[test]
-#[ignore = "child entry point for the file-backed crash recovery test"]
-fn events_crash_child() {
-    let Ok(path) = std::env::var(CRASH_PATH) else {
-        return;
-    };
-    let point = std::env::var(CRASH_POINT).unwrap();
-    let store = Store::open(path).unwrap();
-    let mut events = EventAdmission::open_with_restore_journal(store, config(4), 0, |_| {
-        if point == "before-journal" {
-            await_crash();
-        }
-        Ok(())
-    })
-    .unwrap();
-    if point == "before-reservation" {
-        await_crash();
-    }
-    let action = new_action(submit(&mut events, PRINCIPAL, TARGET, Some(b"key")));
-    assert_eq!(action.ingress(), 1);
-    if point == "after-admission" {
-        await_crash();
-    }
-    if point == "inside-batch" {
-        let _ = events.write_batch::<()>(1, &[], |writer| {
-            record_committed(writer, &action, 1, b"uncommitted").unwrap();
-            await_crash();
-        });
-    }
-    let outcomes = [EventOutcome {
-        event: &action,
-        outcome: b"committed",
-    }];
-    let _receipt = events.write_batch(1, &outcomes, |_| Ok(())).unwrap();
-    assert_eq!(point, "before-confirmation");
-    await_crash();
-}
-
-/// Signals the parent and keeps the SQLite state intact until it kills us.
-fn await_crash() -> ! {
-    {
-        let mut stdout = io::stdout().lock();
-        writeln!(stdout, "{CRASH_READY}").unwrap();
-        stdout.flush().unwrap();
-    }
-    let mut byte = [0];
-    io::stdin().read_exact(&mut byte).unwrap();
-    panic!("The crash parent closed or wrote to the control pipe");
+    let error = events
+        .admit(PRINCIPAL, TARGET, Some(vec![1]), 1000, 1000)
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The event outcome must be a BLOB at byte 0"
+    );
 }

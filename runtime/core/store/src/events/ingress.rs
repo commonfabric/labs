@@ -8,16 +8,11 @@ use crate::binding::{Error, Result, Store};
 
 use super::IngressId;
 
-pub(super) struct RestoreJournal<'a> {
-    pub(super) bound: IngressId,
-    pub(super) append: Box<dyn FnMut(IngressId) -> Result<()> + 'a>,
-}
-
 pub(super) struct Ingress<'a> {
     cursor: IngressId,
     bound: IngressId,
     block_size: NonZeroU64,
-    journal: Option<RestoreJournal<'a>>,
+    append_to_journal: Box<dyn FnMut(IngressId) -> Result<()> + 'a>,
     indeterminate: bool,
 }
 
@@ -26,34 +21,37 @@ impl<'a> Ingress<'a> {
     pub(super) fn load(
         store: &mut Store,
         block_size: NonZeroU64,
-        mut journal: Option<RestoreJournal<'a>>,
+        journal_bound: IngressId,
+        mut append_to_journal: impl FnMut(IngressId) -> Result<()> + 'a,
     ) -> Result<Self> {
         let mut bound = 0;
         store
             .db()
             .scan("SELECT v FROM meta WHERE k = 'ingress_bound'", [], |row| {
                 let ValueRef::Blob(bytes) = row.get_ref(0)? else {
-                    return Err(Error::Format("The ingress bound must be a BLOB"));
+                    return Err(Error::BlobDecode {
+                        offset: 0,
+                        check: "The ingress bound must be a BLOB",
+                    });
                 };
-                let bytes = bytes
-                    .try_into()
-                    .map_err(|_| Error::Format("The ingress bound must contain eight bytes"))?;
+                let bytes = bytes.try_into().map_err(|_| Error::BlobDecode {
+                    offset: bytes.len().min(8),
+                    check: "The ingress bound must contain eight bytes",
+                })?;
                 bound = u64::from_le_bytes(bytes);
                 Ok(false)
             })?;
-        if let Some(journal) = &mut journal {
-            if journal.bound > bound {
-                persist_bound(store, journal.bound)?;
-                bound = journal.bound;
-            } else if bound > journal.bound {
-                (journal.append)(bound)?;
-            }
+        if journal_bound > bound {
+            persist_bound(store, journal_bound)?;
+            bound = journal_bound;
+        } else if bound > journal_bound {
+            append_to_journal(bound)?;
         }
         Ok(Self {
             cursor: bound,
             bound,
             block_size,
-            journal,
+            append_to_journal: Box::new(append_to_journal),
             indeterminate: false,
         })
     }
@@ -85,9 +83,7 @@ impl<'a> Ingress<'a> {
         // Burn the block unless the journal confirms its bound is durable.
         self.bound = bound;
         self.cursor = bound;
-        if let Some(journal) = &mut self.journal {
-            (journal.append)(bound)?;
-        }
+        (self.append_to_journal)(bound)?;
         self.cursor = previous;
         Ok(())
     }

@@ -32,7 +32,12 @@ pub(super) fn find_retry(
                 ValueRef::Null => {
                     return Err(Error::Format("A committed retry must have an outcome"));
                 }
-                _ => return Err(Error::Format("The event outcome must be a BLOB")),
+                _ => {
+                    return Err(Error::BlobDecode {
+                        offset: 0,
+                        check: "The event outcome must be a BLOB",
+                    });
+                }
             };
             recorded = Some((ingress, outcome));
             Ok(false)
@@ -41,9 +46,8 @@ pub(super) fn find_retry(
     Ok(recorded)
 }
 
-/// Records an external event's outcome in the transaction of the batch that
-/// executed it. Use EventAdmission::write_batch to publish outcomes afterward.
-pub fn record_committed(
+/// Records an external outcome in the transaction managed by `write_batch`.
+pub(super) fn record_committed(
     writer: &Writer<'_>,
     event: &AdmittedEvent,
     batch: BatchId,
@@ -83,6 +87,7 @@ pub fn enqueue_internal(
                 causing_batch.map(sql_integer),
             ],
         )?;
+        writer.enqueued_internal.borrow_mut().insert(event.ingress);
         Ok(())
     })
 }
@@ -116,7 +121,7 @@ pub fn pending_internal(snapshot: &Snapshot<'_>) -> Result<Vec<PendingInternal>>
     Ok(pending)
 }
 
-/// Records the outcome of a queued internal event in its execution batch.
+/// Records the outcome of an internal event made durable by an earlier batch.
 pub fn complete_internal(
     writer: &Writer<'_>,
     ingress: IngressId,
@@ -124,6 +129,11 @@ pub fn complete_internal(
     outcome: &[u8],
 ) -> Result<()> {
     writer.write_op(|db| {
+        if writer.enqueued_internal.borrow().contains(&ingress) {
+            return Err(Error::Format(
+                "An internal event can only run after its enqueue commits",
+            ));
+        }
         let updated = db.execute(
             "UPDATE events SET batch = ?2, outcome = ?3
              WHERE ingress = ?1 AND outcome IS NULL AND retry_key IS NULL",
@@ -154,25 +164,29 @@ impl EventTarget {
     /// Recovers an invocation site from either canonical target length.
     fn decode(value: ValueRef<'_>) -> Result<Self> {
         let ValueRef::Blob(bytes) = value else {
-            return Err(Error::Format("The event target must be a BLOB"));
+            return Err(Error::BlobDecode {
+                offset: 0,
+                check: "The event target must be a BLOB",
+            });
         };
         let Some((instance, rest)) = bytes.split_first_chunk::<32>() else {
-            return Err(Error::Format(
-                "The event target must contain 36 or 68 bytes",
-            ));
+            return Err(Error::BlobDecode {
+                offset: bytes.len(),
+                check: "The target instance must contain 32 bytes",
+            });
         };
         let Some((verb, rest)) = rest.split_first_chunk::<4>() else {
-            return Err(Error::Format(
-                "The event target must contain 36 or 68 bytes",
-            ));
+            return Err(Error::BlobDecode {
+                offset: bytes.len(),
+                check: "The target verb must contain four bytes",
+            });
         };
         let owning_row = match rest {
             [] => None,
-            owner => Some(
-                owner
-                    .try_into()
-                    .map_err(|_| Error::Format("The event target must contain 36 or 68 bytes"))?,
-            ),
+            owner => Some(owner.try_into().map_err(|_| Error::BlobDecode {
+                offset: bytes.len().min(68),
+                check: "The target owning row must contain 32 bytes",
+            })?),
         };
         Ok(Self {
             instance: *instance,
@@ -212,11 +226,15 @@ fn decode_batch(row: &Row<'_>, index: usize) -> Result<Option<BatchId>> {
 /// Recovers the principal from its opaque 32-byte identifier.
 fn decode_principal(row: &Row<'_>) -> Result<PrincipalId> {
     let ValueRef::Blob(bytes) = row.get_ref(1)? else {
-        return Err(Error::Format("The event principal must be a BLOB"));
+        return Err(Error::BlobDecode {
+            offset: 0,
+            check: "The event principal must be a BLOB",
+        });
     };
-    let bytes = bytes
-        .try_into()
-        .map_err(|_| Error::Format("The event principal must contain 32 bytes"))?;
+    let bytes = bytes.try_into().map_err(|_| Error::BlobDecode {
+        offset: bytes.len().min(32),
+        check: "The event principal must contain 32 bytes",
+    })?;
     Ok(PrincipalId(bytes))
 }
 

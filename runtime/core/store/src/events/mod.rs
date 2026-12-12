@@ -12,9 +12,9 @@ use std::{
 
 use crate::binding::{Result, Store, Writer};
 
-use self::ingress::{Ingress, RestoreJournal};
-use self::rows::find_retry;
-pub use self::rows::{complete_internal, enqueue_internal, pending_internal, record_committed};
+use self::ingress::Ingress;
+pub use self::rows::{complete_internal, enqueue_internal, pending_internal};
+use self::rows::{find_retry, record_committed};
 
 /// A space-local event identifier, in admission order.
 pub type IngressId = u64;
@@ -42,9 +42,6 @@ pub struct AdmissionConfig {
 
     /// Maximum age of a client event, inclusive, in milliseconds.
     pub retry_window_ms: u64,
-
-    /// Maximum time a client clock may be ahead, inclusive, in milliseconds.
-    pub future_clock_skew_ms: u64,
 }
 
 impl Default for AdmissionConfig {
@@ -52,7 +49,6 @@ impl Default for AdmissionConfig {
         Self {
             block_size: NonZeroU64::new(1024).unwrap(),
             retry_window_ms: 24 * 60 * 60 * 1000,
-            future_clock_skew_ms: 5 * 60 * 1000,
         }
     }
 }
@@ -105,7 +101,7 @@ pub enum Admission {
 /// A rejection made before the event enters the sequencer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionRefusal {
-    /// The timestamp falls outside the permitted age or future clock skew.
+    /// The event is older than the permitted retry window.
     OutsideRetryWindow,
 }
 
@@ -173,35 +169,16 @@ pub struct EventAdmission<'journal> {
 }
 
 impl<'journal> EventAdmission<'journal> {
-    /// Opens admission on a store and resumes above its last reserved bound.
-    pub fn open(store: Store, config: AdmissionConfig) -> Result<Self> {
-        Self::load(store, config, None)
-    }
-
     /// Opens admission with the latest durable restore-journal bound and a hook
-    /// that appends and syncs new bounds. An empty journal has bound zero.
-    pub fn open_with_restore_journal(
-        store: Store,
+    /// that must append and sync each new bound before returning `Ok(())`.
+    /// An empty journal has bound zero.
+    pub fn open(
+        mut store: Store,
         config: AdmissionConfig,
         journal_bound: IngressId,
         journal: impl FnMut(IngressId) -> Result<()> + 'journal,
     ) -> Result<Self> {
-        Self::load(
-            store,
-            config,
-            Some(RestoreJournal {
-                bound: journal_bound,
-                append: Box::new(journal),
-            }),
-        )
-    }
-
-    fn load(
-        mut store: Store,
-        config: AdmissionConfig,
-        journal: Option<RestoreJournal<'journal>>,
-    ) -> Result<Self> {
-        let ingress = Ingress::load(&mut store, config.block_size, journal)?;
+        let ingress = Ingress::load(&mut store, config.block_size, journal_bound, journal)?;
         Ok(Self {
             store,
             ingress,
@@ -231,9 +208,7 @@ impl<'journal> EventAdmission<'journal> {
         now_ms: i64,
     ) -> Result<Admission> {
         let age = i128::from(now_ms) - i128::from(client_created_at_ms);
-        if age > i128::from(self.config.retry_window_ms)
-            || age < -i128::from(self.config.future_clock_skew_ms)
-        {
+        if age > i128::from(self.config.retry_window_ms) {
             return Ok(Admission::Refused(AdmissionRefusal::OutsideRetryWindow));
         }
 
@@ -294,13 +269,14 @@ impl<'journal> EventAdmission<'journal> {
     }
 
     /// Writes the batch and its external outcomes in the same synced
-    /// transaction. After a failed batch, reopen the space per STORE-28.
-    pub fn write_batch<'batch, T>(
-        &'batch mut self,
+    /// transaction and publishes them to the retry cache before returning.
+    /// After a failed batch, reopen the space per STORE-28.
+    pub fn write_batch<T>(
+        &mut self,
         batch: BatchId,
-        outcomes: &'batch [EventOutcome<'batch>],
+        outcomes: &[EventOutcome<'_>],
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
-    ) -> Result<CommittedBatch<'batch, T>> {
+    ) -> Result<T> {
         let value = self.store.write(|writer| {
             let value = write(writer)?;
             for completed in outcomes {
@@ -308,27 +284,7 @@ impl<'journal> EventAdmission<'journal> {
             }
             Ok(value)
         })?;
-        Ok(CommittedBatch {
-            value,
-            retries: &mut self.retries,
-            outcomes,
-        })
-    }
-}
-
-/// Proof that the binding synced a batch. Confirmation publishes its outcomes
-/// to this space's retry cache before the sequencer releases the batch.
-#[must_use = "Confirm the committed batch before resuming admission"]
-pub struct CommittedBatch<'batch, T> {
-    value: T,
-    retries: &'batch mut HashMap<RetryScope, RetryState>,
-    outcomes: &'batch [EventOutcome<'batch>],
-}
-
-impl<T> CommittedBatch<'_, T> {
-    /// Publishes the durable outcomes to retries and returns the batch result.
-    pub fn confirm_batch_committed(self) -> T {
-        for completed in self.outcomes {
+        for completed in outcomes {
             let event = completed.event;
             if let Some(key) = &event.retry_key {
                 let scope = RetryScope {
@@ -345,6 +301,6 @@ impl<T> CommittedBatch<'_, T> {
                 );
             }
         }
-        self.value
+        Ok(value)
     }
 }
