@@ -31,7 +31,7 @@ use commonfabric_core_server::{
     source::{NativeEmitter, PatternService, PlanEmitter, SaveError},
 };
 use commonfabric_core_store::{
-    binding::{SourceBundleRecord, Store},
+    binding::{SourceBundleRecord, SourceFiles, SourcePlan, Store},
     events::PrincipalId,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -53,13 +53,35 @@ fn bundle() -> SourceBundle {
     }
 }
 
-fn record(bundle: &SourceBundle) -> SourceBundleRecord {
-    SourceBundleRecord {
-        bundle_hash: bundle.hash().unwrap(),
-        bytes: bundle.encode().unwrap(),
+fn install_with_bundle(
+    store: &mut Store,
+    plan: &commonfabric_core_ir::plan::ExecutablePlan,
+    bundle: &SourceBundle,
+) -> SourceBundleRecord {
+    let files = SourceFiles {
         entry: bundle.entry.clone(),
-        compiler_version: "compiler-1".into(),
-    }
+        modules: bundle
+            .modules
+            .iter()
+            .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
+            .collect(),
+        lock: bundle
+            .lock
+            .as_ref()
+            .map(|l| l.to_json().unwrap().into_bytes())
+            .unwrap_or_default(),
+    };
+    let record = files.record("compiler-1").unwrap();
+    let item = SourcePlan {
+        plan,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    };
+    store
+        .install_plans_with_source(&[item], &record, Some(&files))
+        .unwrap();
+    record
 }
 
 async fn token(socket: &mut Socket) -> String {
@@ -147,23 +169,24 @@ async fn source_visibility() {
         large.modules.values().map(String::len).sum::<usize>(),
         512 * 1024
     );
-    let source = record(&large);
+    let mut source = None;
     let mut spaces = vec![];
     for (n, p) in [(1, &plan), (2, &plan), (3, &parent)] {
         let path = root.join(format!("{n}.sqlite"));
         let mut store = Store::open(&path).unwrap();
-        store
-            .install_plan_with_source(p, (n == 1).then_some(&source))
-            .unwrap();
+        if n == 1 {
+            source = Some(install_with_bundle(&mut store, p, &large));
+        } else {
+            store.install_plan_with_source(p, None).unwrap();
+        }
         if n != 2 {
-            store
-                .install_plan_with_source(&child, Some(&record(&bundle())))
-                .unwrap();
+            install_with_bundle(&mut store, &child, &bundle());
         }
         store.park().unwrap();
         spaces.push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,
             "plan_hash":hex(&executable_hash(p).unwrap().0)}));
     }
+    let source = source.unwrap();
     let config = serde_json::from_value(json!({
         "spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0
     }))
@@ -387,7 +410,16 @@ async fn owner_save_and_explicit_recompile_share_one_bundle_across_parks() {
     let path = dir.path().join("space.sqlite");
     let store = Store::open(&path).unwrap();
     let stored = store.source_bundle(hash).unwrap().unwrap();
-    assert_eq!(stored.bytes, bundle().encode().unwrap());
+    let stored_files = stored.files.clone().expect("file-backed manifest");
+    assert_eq!(stored_files.entry, "main.ts");
+    assert_eq!(
+        stored_files
+            .modules
+            .into_iter()
+            .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        bundle().modules
+    );
     assert_eq!(stored.bundle_hash, saved.source.bundle_hash);
     assert_eq!(stored.entry, "main.ts");
     assert_eq!(stored.compiler_version, "compiler-1");
@@ -693,8 +725,8 @@ async fn save_and_recompile_a_real_pattern_with_a_compiler_generated_lock() {
     let space = start(dir.path());
     let owner = principal(1);
     let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
-    let text = r#"import {pattern, UI} from "@commonfabric/pattern-language";
-export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}));"#;
+    let text = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));"#;
     let request = CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), text.into())].into(),
@@ -719,9 +751,21 @@ export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}))
         .source_bundle(saved.source.plan_hash)
         .unwrap()
         .unwrap();
-    let bundle = SourceBundle::decode(&stored.bytes, saved.source.bundle_hash).unwrap();
-    assert_eq!(bundle.modules, request.modules);
-    assert_eq!(bundle.lock, Some(saved.lock));
+    let files = stored.files.expect("file-backed manifest");
+    assert_eq!(stored.bundle_hash, saved.source.bundle_hash);
+    assert_eq!(files.entry, request.entry);
+    assert_eq!(
+        files
+            .modules
+            .into_iter()
+            .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        request.modules
+    );
+    assert_eq!(
+        PlanLock::parse(std::str::from_utf8(&files.lock).unwrap()).unwrap(),
+        saved.lock
+    );
 }
 
 async fn exchange(socket: &mut Socket, request: SourceMessage) -> SourceMessage {
@@ -781,18 +825,21 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
             large.modules.values().map(String::len).sum::<usize>(),
             1 << 20
         );
-        let source = record(&large);
+        let mut source = None;
         let mut spaces = vec![];
         for n in [1, 2] {
             let path = root.join(format!("{n}.sqlite"));
             let mut store = Store::open(&path).unwrap();
-            store
-                .install_plan_with_source(&plan, (n == 1).then_some(&source))
-                .unwrap();
+            if n == 1 {
+                source = Some(install_with_bundle(&mut store, &plan, &large));
+            } else {
+                store.install_plan_with_source(&plan, None).unwrap();
+            }
             store.park().unwrap();
             spaces
                 .push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}));
         }
+        let source = source.unwrap();
         let config = serde_json::from_value(json!({
             "spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0
         }))
@@ -962,8 +1009,8 @@ async fn websocket_save(executable: Option<std::path::PathBuf>) {
             let _ = done.await;
         },
     ));
-    let text = r#"import {pattern, UI} from "@commonfabric/pattern-language";
-export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}));"#;
+    let text = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));"#;
     let save = |request_id, source: &str, expected_plan_hash| SourceMessage::SavePattern {
         request_id,
         space: vec![1; 32],
@@ -1049,10 +1096,19 @@ export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}))
     let store = Store::open(&path).unwrap();
     assert!(store.source_bundle(PlanHash(declined)).unwrap().is_none());
     let saved = store.source_bundle(PlanHash(plan_hash)).unwrap().unwrap();
-    let decoded = SourceBundle::decode(&saved.bytes, saved.bundle_hash).unwrap();
-    assert_eq!(decoded.modules["main.tsx"], text);
-    let saved_lock = decoded.lock.unwrap();
-    assert_eq!(saved_lock.to_json().unwrap().as_bytes(), lock);
+    let files = saved.files.expect("file-backed manifest");
+    assert_eq!(
+        std::str::from_utf8(&files.modules["main.tsx"]).unwrap(),
+        text
+    );
+    assert_eq!(files.lock, lock);
+    let saved_lock = PlanLock::parse(std::str::from_utf8(&files.lock).unwrap()).unwrap();
+    let decoded_modules = files
+        .modules
+        .into_iter()
+        .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
+        .collect();
+    let decoded_entry = files.entry;
     assert_eq!(saved.compiler_version, "commonfabric-core-compiler");
     let plan = store
         .retained_plans()
@@ -1080,8 +1136,8 @@ export const App = pattern<{title: string}>(s => ({[UI]: <div>{s.title}</div>}))
     let expected = SourceResult::Found {
         bundle_hash: saved.bundle_hash,
         bundle: crab::SourceBundle {
-            entry: decoded.entry,
-            modules: decoded.modules,
+            entry: decoded_entry,
+            modules: decoded_modules,
             lock: Some(lock),
         },
         compiler_version: saved.compiler_version,

@@ -14,7 +14,7 @@ use commonfabric_core_compiler::{
 };
 use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable, executable_hash};
 use commonfabric_core_store::{
-    binding::{self, SourceBundleRecord, SourcePlan, Store, StoredSourceBundle},
+    binding::{self, SourceBundleRecord, SourceFiles, SourcePlan, Store, StoredSourceBundle},
     events::PrincipalId,
 };
 use commonfabric_core_verify::{succession::PlanSource, verify_plan};
@@ -281,6 +281,7 @@ pub(crate) fn decode_bundle(stored: &StoredSourceBundle) -> Result<SourceBundle,
 pub(crate) struct Offer {
     plan: ExecutablePlan,
     source: SourceBundleRecord,
+    files: SourceFiles,
     saved: Saved,
     size: usize,
 }
@@ -323,13 +324,24 @@ impl Offer {
         {
             return Err(SaveError::LockConflict);
         }
-        let bundle = SourceBundle {
+        let lock_bytes = lock
+            .to_json()
+            .map(String::into_bytes)
+            .map_err(|_| SaveError::InvalidOutput)?;
+        let files = SourceFiles {
             entry: request.entry,
-            modules: request.modules,
-            lock: Some(lock.clone()),
+            modules: request
+                .modules
+                .into_iter()
+                .map(|(path, text)| (path, text.into_bytes()))
+                .collect(),
+            lock: lock_bytes,
         };
-        let bytes = bundle.encode().map_err(|_| SaveError::InvalidOutput)?;
-        let bundle_hash = bundle.hash().map_err(|_| SaveError::InvalidOutput)?;
+        let source = files
+            .record(emitter.version())
+            .map_err(|_| SaveError::InvalidOutput)?;
+        let bundle_hash = source.bundle_hash;
+        let module_bytes: usize = files.modules.values().map(Vec::len).sum();
         // Recompilation reads an immutable input with LockMode::Check. Its
         // original store manifest may use a different codec from the compiler.
         let saved = Saved {
@@ -338,15 +350,11 @@ impl Offer {
             lock,
         };
         Ok(Self {
-            size: artifact.bytes.len() + bytes.len(),
+            size: artifact.bytes.len() + source.bytes.len() + module_bytes + files.lock.len(),
             plan,
             saved,
-            source: SourceBundleRecord {
-                entry: bundle.entry,
-                bundle_hash,
-                bytes,
-                compiler_version: emitter.version().to_owned(),
-            },
+            source,
+            files,
         })
     }
 
@@ -412,7 +420,13 @@ impl Offer {
                 return Err(SaveError::SourceChanged);
             }
         }
-        store.install_plan_with_source(&self.plan, Some(&self.source))?;
+        let item = SourcePlan {
+            plan: &self.plan,
+            entry: &self.files.entry,
+            export: "default",
+            debug: None,
+        };
+        store.install_plans_with_source(&[item], &self.source, Some(&self.files))?;
         Ok(self.saved)
     }
 }
