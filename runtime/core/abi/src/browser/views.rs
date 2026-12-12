@@ -35,12 +35,16 @@ pub(super) fn write(out: &mut Writer, views: &Changes) -> Result<()> {
                     out.u32(*at)?;
                 }
                 Edit::Update {
+                    support,
                     id,
                     label: row,
                     fields,
                 } => {
-                    out.byte(2)?;
+                    out.byte(if support.is_some() { 4 } else { 2 })?;
                     out.bytes(id.as_bytes())?;
+                    if let Some(relation) = support {
+                        out.u32(relation.0)?;
+                    }
                     out.byte(u8::from(row.is_some()))?;
                     if let Some(v) = row {
                         label(out, v)?;
@@ -90,7 +94,12 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
             Ok(match tag {
                 0 => Edit::Remove(id),
                 1 => Edit::Place { id, at: r.u32()? },
-                2 => {
+                2 | 4 => {
+                    let support = if tag == 4 {
+                        Some(RelationId(r.u32()?))
+                    } else {
+                        None
+                    };
                     let row = optional(r, &mut label)?;
                     let fields = table(r, 5, |r| {
                         let key = r.u32()?;
@@ -115,6 +124,7 @@ pub(super) fn read(input: &mut Reader) -> Result<Changes> {
                         Ok((key, value))
                     })?;
                     Edit::Update {
+                        support,
                         id,
                         label: row,
                         fields,

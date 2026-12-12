@@ -55,7 +55,7 @@ impl Core {
                 .submit_with(gesture, now_ms, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
-                        render::batch(&mut output, &result.render)?;
+                        render::commands(&mut output, &result.render, &result.children)?;
                         output.byte(u8::from(result.event.is_some()))?;
                         if let Some(event) = result.event {
                             output.u32(event.subscription)?;
@@ -71,7 +71,7 @@ impl Core {
                         batch
                             .changes
                             .push(commonfabric_core_exec::render::Change::Refused { event: None });
-                        render::batch(&mut output, &batch)?;
+                        render::plain(&mut output, &batch)?;
                         output.byte(0)?;
                         Ok(output)
                     }
@@ -120,7 +120,7 @@ impl Core {
                 _ => return Err(Error::Encoding),
             };
             let mut output = Writer::success();
-            render::batch(&mut output, &batch)?;
+            render::plain(&mut output, &batch)?;
             Ok(output)
         })())
     }
@@ -178,8 +178,13 @@ impl Core {
                 let params = list(&mut metadata, |read| literal(read, 0))?;
                 let after = optional(&mut metadata, |read| read.fixed::<32>())?;
                 let count = optional(&mut metadata, |read| read.u32())?;
-                let policy = read_policy(&mut metadata)?;
-                metadata.finish()?;
+                let mut policy = read_policy(&mut metadata)?;
+                let extension = metadata.rest();
+                if !extension.is_empty() {
+                    let mut extra = Reader::payload(extension);
+                    read_slots(&mut extra, &mut policy)?;
+                    extra.finish()?;
+                }
                 let after = after.as_ref().map(id_from_bytes);
                 let first = First {
                     policy,
@@ -219,7 +224,9 @@ impl Core {
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;
                 if adopt {
-                    self.browser.tick(time as f64 * 1000.).map_err(refusal)?;
+                    self.browser
+                        .tick_composed(time as f64 * 1000.)
+                        .map_err(refusal)?;
                 }
             }
             5 => {
@@ -229,9 +236,16 @@ impl Core {
                 let mut policies = if table.is_empty() {
                     PlanTable::new()
                 } else {
-                    let entries =
+                    let mut entries =
                         list(&mut identifiers, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
-                    identifiers.finish()?;
+                    let extension = identifiers.rest();
+                    if !extension.is_empty() {
+                        let mut extra = Reader::payload(extension);
+                        for (_, policy) in &mut entries {
+                            read_slots(&mut extra, policy.as_mut().ok_or(Error::Encoding)?)?;
+                        }
+                        extra.finish()?;
+                    }
                     unique(entries)?
                 };
                 let label_bytes = blob(&mut read)?;
@@ -519,6 +533,26 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 
 use evidence::decode as decode_binary;
 
+fn read_slots(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {
+    policy.children = table(extra, 36, |r| {
+        let hash = PlanHash(r.fixed()?);
+        let inputs = table(r, 12, |r| {
+            Ok((
+                InputId(r.u32()?),
+                FieldUse {
+                    relation: RelationId(r.u32()?),
+                    field: FieldId(r.u32()?),
+                },
+            ))
+        })?;
+        Ok((hash, inputs))
+    })?;
+    policy.members = table(extra, 64, |r| {
+        Ok((id_from_bytes(&r.fixed()?), PlanHash(r.fixed()?)))
+    })?;
+    Ok(())
+}
+
 fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let position = commonfabric_core_kernel::MemoPosition {
         policy: read.u64()?,
@@ -546,6 +580,7 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
         access,
         bindings,
         floors,
+        ..Default::default()
     })
 }
 

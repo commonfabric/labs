@@ -17,7 +17,7 @@ pub struct CheckedFirst<'a> {
     message: &'a First,
     support: &'a [ConfirmedRow],
     labels: &'a [(u32, Label)],
-    changes: Option<RenderBatch>,
+    changes: Option<BrowserBatch>,
     views: views::Image,
 }
 
@@ -25,7 +25,7 @@ type FirstParts<'a> = (
     &'a First,
     &'a [ConfirmedRow],
     &'a [(u32, Label)],
-    Option<&'a RenderBatch>,
+    Option<&'a BrowserBatch>,
 );
 
 impl CheckedFirst<'_> {
@@ -507,6 +507,7 @@ impl Release<'_> {
         };
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
+        views::restore_support(plan, views, &sub, &mut dictionary)?;
         let delivered = views::restore(plan, views, &mut dictionary)?;
         for output in delivered.values() {
             for clearance in [sub.session.clearance(), &sub.display] {
@@ -550,7 +551,7 @@ impl Release<'_> {
 
 impl First {
     /// Computes the portable first paint in a fresh mount namespace.
-    pub fn initial_render(&self, labels: &[(u32, Label)]) -> Result<RenderBatch, Refusal> {
+    pub fn initial_render(&self, labels: &[(u32, Label)]) -> Result<BrowserBatch, Refusal> {
         self.initial_render_with_support(labels, &[])
     }
 
@@ -558,7 +559,7 @@ impl First {
         &self,
         labels: &[(u32, Label)],
         support: &[ConfirmedRow],
-    ) -> Result<RenderBatch, Refusal> {
+    ) -> Result<BrowserBatch, Refusal> {
         self.initial_render_with_views(labels, support, Default::default())
     }
 
@@ -567,11 +568,11 @@ impl First {
         labels: &[(u32, Label)],
         support: &[ConfirmedRow],
         changes: views::Changes,
-    ) -> Result<RenderBatch, Refusal> {
+    ) -> Result<BrowserBatch, Refusal> {
         let mut baseline = self.clone();
         baseline.sequence = 1;
         let mut core = BrowserCore::default();
         core.first_with_views(baseline, support.to_vec(), labels.to_vec(), changes)?;
-        core.tick(self.policy.time as f64 * 1000.)
+        core.tick_composed(self.policy.time as f64 * 1000.)
     }
 }

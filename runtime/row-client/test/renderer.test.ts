@@ -568,6 +568,73 @@ describe("Renderer", () => {
   });
 
   describe("region and slot lifecycle", () => {
+    it("moves member controls with their keys and replaces minimum text at the same anchor", () => {
+      const events: RenderEvent[] = [];
+      const { root, renderer } = fixture({
+        onEvent: (event) => events.push(event),
+      });
+      renderer.registerTemplate(key(1), template(listNode));
+      renderer.registerTemplate(
+        key(2),
+        template({
+          kind: "MemberView",
+          member: 0,
+          interface: 0,
+          view: 0,
+        }),
+      );
+      for (const [index, value] of ["red", "blue"].entries()) {
+        renderer.registerTemplate(
+          key(index + 3),
+          template(
+            element("button", [{ kind: "Text", value }], [], [[
+              "click",
+              binding(),
+            ]]),
+          ),
+        );
+      }
+      const slot = (
+        instance: number,
+      ) => ({ kind: "slot", instance, slot: 0 } as const);
+      const minimum = (text?: string): Change => ({
+        kind: "Minimum",
+        instance: 4,
+        slot: 0,
+        text,
+      });
+      expect(renderer.apply([
+        mount(1, 1),
+        ...insert(list, 2, "a"),
+        ...insert(list, 3, "b"),
+        ...insert(list, 4, "c"),
+        mount(5, 3, slot(2)),
+        mount(6, 4, slot(3)),
+        minimum("title"),
+      ])).toEqual([]);
+      const [red] = root.elements("button");
+      red.dispatch(new Event("click"));
+      expect(renderer.apply([
+        { kind: "ListMove", list, key: "a" },
+        minimum("<b>text</b>"),
+      ])).toEqual([]);
+      expect(root.textContent).toBe("blue<b>text</b>red");
+      expect(root.elements("b")).toHaveLength(0);
+      expect(root.elements("button")[1]).toBe(red);
+      red.dispatch(new Event("click"));
+      expect(renderer.apply([mount(7, 4, slot(4))])).toEqual([
+        { kind: "invalid-change", changeIndex: 0 },
+      ]);
+      expect(renderer.apply([
+        minimum(),
+        mount(7, 4, slot(4)),
+        { kind: "ListRemove", list, key: "a" },
+      ])).toEqual([]);
+      red.dispatch(new Event("click"));
+      expect(events.map((event) => event.instance)).toEqual([5, 5]);
+      expect(root.textContent).toBe("blueblue");
+    });
+
     it("disposes constant and hole subscriptions on ListRemove, SetRegion, and Unmount", () => {
       const callbacks = new Set<() => void>();
       const calls: string[] = [];

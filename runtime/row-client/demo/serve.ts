@@ -6,7 +6,11 @@ import { dirname, join } from "@std/path";
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
 import { resolveFirst, shellResponse } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
-import { encodeMessage } from "../src/protocol/mod.ts";
+import {
+  decodeServerMessage,
+  encodeMessage,
+  FrameWriter,
+} from "../src/protocol/mod.ts";
 import { openSession } from "./session.ts";
 
 // Deno supplies origin headers through its extended socket constructor.
@@ -99,6 +103,23 @@ async function handler(native: string, dir: string) {
       (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
       headers,
     );
+    const first = decodeServerMessage(frame);
+    if (first.kind !== "first") throw new Error("Expected first delivery");
+    // Instance columns are compiler lock metadata, outside executable bytes.
+    const metadata = new FrameWriter("payload");
+    metadata.bytes(first.identifiers);
+    const libraries: { hash: string; inputs: number[][] }[] = plans.slice(1);
+    if (libraries.length) {
+      metadata.list(libraries, ({ hash, inputs }) => {
+        metadata.bytes(Uint8Array.fromHex(hash));
+        metadata.list(inputs, (entry) => entry.forEach((n) => metadata.u32(n)));
+      });
+      metadata.u32(0);
+    }
+    const initial = encodeMessage({
+      ...first,
+      identifiers: metadata.finish(),
+    });
     const generation = crypto.randomUUID();
     const live = "/live/" + generation;
     const session = relay(socket, () => sessions.delete(live));
@@ -109,7 +130,7 @@ async function handler(native: string, dir: string) {
         window.document as unknown as Document,
         generation,
         encodeMessage({ ...sub, includeChanges: true }),
-        await resolveFirst(frame, module),
+        await resolveFirst(initial, module),
       );
       const response = shellResponse(screen, {
         generation,
@@ -146,7 +167,11 @@ async function serve() {
     JSON.stringify({ ...config, listen: "127.0.0.1:0" }),
   );
   const child = new Deno.Command(
-    new URL("../../core/target/debug/commonfabric-row-server", import.meta.url),
+    Deno.env.get("ROW_FIXTURE_SERVER") ??
+      new URL(
+        "../../core/target/debug/commonfabric-row-server",
+        import.meta.url,
+      ),
     {
       args: [...Deno.args.slice(0, -1), local],
       stderr: "piped",

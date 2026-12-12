@@ -109,7 +109,7 @@ async function writePlans(entry: string, output: string) {
     resolve(output, "instance.lock"),
     serializePlanLock(result.lock),
   );
-  return { lock: result.lock, plans };
+  return { lock: result.lock, plans, compiled: result };
 }
 
 /** Compiles a module and maps its permanent input IDs to state columns. */
@@ -117,14 +117,16 @@ export async function build(
   entry: string,
   directory: string,
   listen = "127.0.0.1:8090",
-  bootstrapPath?: string,
+  bootstrapPath?: string | ((compiled: CompiledPattern) => object),
 ) {
   const output = resolve(directory);
   const assets = resolve(output, "public");
   await Deno.mkdir(assets, { recursive: true });
-  const { lock, plans } = await writePlans(entry, output);
+  const { lock, plans, compiled } = await writePlans(entry, output);
   const inputs = plans.flatMap((plan) => plan.inputs);
-  const descriptor: unknown = bootstrapPath
+  const descriptor: unknown = typeof bootstrapPath === "function"
+    ? bootstrapPath(compiled)
+    : bootstrapPath
     ? JSON.parse(await Deno.readTextFile(bootstrapPath))
     : {};
   if (

@@ -9,144 +9,13 @@ import { fromFileUrl, join } from "@std/path";
 
 import { chromium, type Page } from "playwright-core";
 
-import {
-  type CompiledPattern,
-  compilePatternSource,
-} from "@commonfabric/pattern-compiler";
+import type { CompiledPattern } from "@commonfabric/pattern-compiler";
+
+import { decodeServerMessage } from "../src/protocol/mod.ts";
+import { build } from "./build-browser.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
 const core = join(root, "runtime/core");
-
-/**
- * Populates a fresh store before the server loads the sequenced image. The
- * installer reads numeric columns and typed fixture data on stdin. Only the
- * server owns the database once a listener opens.
- */
-const installer = String.raw`
-use commonfabric_core_ir::{
-    identity::{Cause, Id, Partition, mint},
-    plan::*,
-};
-use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_server::auth::{did, random_key};
-use commonfabric_core_store::{
-    binding::{Row, Store},
-    labels::LabelStore,
-    schema::{RelationKey, Value},
-};
-use commonfabric_core_verify::verify_plan;
-use serde_json::Value as Json;
-use std::collections::BTreeMap;
-
-fn fields(data: &Json, ids: &BTreeMap<String, [u8; 32]>, subject: &str) -> BTreeMap<u32, Value> {
-    data.as_object()
-        .unwrap()
-        .iter()
-        .map(|(key, v)| (key.parse().unwrap(), value(v, ids, subject)))
-        .collect()
-}
-
-fn value(v: &Json, ids: &BTreeMap<String, [u8; 32]>, subject: &str) -> Value {
-    match v {
-        Json::String(s) => Value::text(&Text::from(s.as_str())),
-        Json::Number(n) => Value::number(n.as_f64().unwrap()),
-        Json::Bool(b) => Value::Bool(*b),
-        Json::Array(a) => Value::Array(a.iter().map(|x| Some(value(x, ids, subject))).collect()),
-        _ if v["principal"] == true => Value::Opaque(Text::from(subject).index_key().to_vec()),
-        _ if v["ref"].is_string() => Value::Ref(ids[v["ref"].as_str().unwrap()]),
-        _ if v["enum"].is_u64() => Value::Enum(v["enum"].as_u64().unwrap().try_into().unwrap()),
-        _ if v["tag"].is_u64() => Value::Union(
-            v["tag"].as_u64().unwrap().try_into().unwrap(),
-            Some(Box::new(value(&v["payload"], ids, subject))),
-        ),
-        _ => Value::Record(fields(v, ids, subject)),
-    }
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let request: Json = serde_json::from_reader(std::io::stdin())?;
-    let mut args = std::env::args().skip(1);
-    let path = args.next().unwrap();
-    let plan = decode_executable(&std::fs::read(args.next().unwrap())?)?;
-    verify_plan(&plan)?;
-    for child in args {
-        verify_plan(&decode_executable(&std::fs::read(child)?)?)?;
-    }
-    let mut db = Store::open(path)?;
-    db.install_plan(&plan)?;
-    let identity = db.space_identity()?;
-    let lineage = plan.header.lineage;
-    let owner = executable_hash(&plan)?.0;
-    let subject = did(&random_key()?.verifying_key());
-    let mut labels = LabelStore::open(&db)?;
-    let private = labels.write(&mut db, |tx| {
-        tx.intern_class(Label::default())?;
-        tx.intern_class(Label {
-            confidentiality: vec![vec![Atom::User(subject.clone())]],
-            ..Default::default()
-        })
-    })?;
-    let mut ids = BTreeMap::new();
-    let mut rows = Vec::new();
-    for (index, item) in request.as_array().unwrap().iter().enumerate() {
-        let relation = RelationId(item["relation"].as_u64().unwrap().try_into()?);
-        let key = RelationKey { lineage, relation };
-        let mut site = lineage.0;
-        site[..4].copy_from_slice(&relation.0.to_le_bytes());
-        let state = mint(
-            &identity,
-            &Cause::State {
-                owner: Id::from_bytes(owner),
-                site: SiteId(site),
-                partition: Partition::Space,
-            },
-        );
-        let ordinal = index as u64;
-        let mut id = state;
-        let mut occurrence = None;
-        if item["singleton"] != true {
-            id = mint(
-                &identity,
-                &Cause::Occurrence {
-                    collection: state,
-                    ingress: 0,
-                    ordinal,
-                },
-            );
-            occurrence = Some(ordinal.to_be_bytes().to_vec());
-        }
-        if let Some(name) = item["id"].as_str() {
-            assert!(ids.insert(name.to_owned(), *id.as_bytes()).is_none());
-        }
-        let class = if item["private"] == true { private } else { 0 };
-        let fields = fields(&item["fields"], &ids, &subject);
-        let mut row = Row {
-            id: *id.as_bytes(),
-            partition: 0,
-            owner,
-            issuer: None,
-            expiry: None,
-            version: 0,
-            occurrence,
-            labels: Default::default(),
-            reference_labels: Default::default(),
-            field_labels: fields.keys().map(|&f| (f, class)).collect(),
-            fields,
-            visibility: db.indexes(key)?.into_iter().map(|i| (i, class)).collect(),
-        };
-        row.labels.existence = class;
-        rows.push((key, row));
-    }
-    labels.write(&mut db, |tx| {
-        for (key, row) in &rows {
-            tx.upsert_row(*key, row)?;
-        }
-        Ok(())
-    })?;
-    println!("{subject}");
-    Ok(())
-}
-`;
 
 /** Fixture values named by the source fields in the compiler lock. */
 export interface SeedRow {
@@ -156,24 +25,20 @@ export interface SeedRow {
   id?: string;
   /** Whether membership and values carry the owner's user label. */
   private?: boolean;
+  /** Index of the development signer for a principal context field. */
+  subject?: number;
   /** Payload using the compiled record and union layouts. */
   fields: Record<string, unknown>;
 }
 
 /** Runs a build step and propagates a failed exit status. */
-async function run(cmd: string, args: string[], input?: string) {
+async function run(cmd: string, args: string[]) {
   const child = new Deno.Command(cmd, {
     args,
     cwd: core,
-    stdin: input === undefined ? "null" : "piped",
     stdout: "piped",
     stderr: "inherit",
   }).spawn();
-  if (input !== undefined) {
-    const writer = child.stdin.getWriter();
-    await writer.write(new TextEncoder().encode(input));
-    await writer.close();
-  }
   const output = await child.output();
   if (!output.success) {
     throw new Error("Build or installation failed in " + cmd);
@@ -181,8 +46,8 @@ async function run(cmd: string, args: string[], input?: string) {
   return new TextDecoder().decode(output.stdout).trim();
 }
 
-/** Builds the unchanged server and links the offline loader against the same crates. */
-async function build(dir: string) {
+/** Links the loopback fixture loader against the server build. */
+async function fixtureServer(dir: string) {
   const output = await run("cargo", [
     "build",
     "--locked",
@@ -190,7 +55,12 @@ async function build(dir: string) {
     "-p",
     "commonfabric-core-server",
   ]);
-  const args = ["--edition=2024", "-o", join(dir, "seed"), "-"];
+  const args = [
+    "--edition=2024",
+    "-o",
+    join(dir, "fixture-server"),
+    join(root, "runtime/row-client/demo/fixtures.rs"),
+  ];
   let server = "";
   for (const line of output.split("\n")) {
     const artifact = JSON.parse(line);
@@ -204,7 +74,8 @@ async function build(dir: string) {
         "commonfabric_core_store",
         "commonfabric_core_server",
         "commonfabric_core_kernel",
-        "commonfabric_core_verify",
+        "commonfabric_core_exec",
+        "tokio",
         "serde_json",
       ].includes(name)
     ) {
@@ -216,109 +87,43 @@ async function build(dir: string) {
   }
   if (!server) throw new Error("Missing row server.");
   args.push("-L", "dependency=" + join(server, "../deps"));
-  await run("rustc", args, installer);
-  const assets = join(dir, "public");
-  await Deno.mkdir(assets);
-  await run("bash", [
-    "wasm/build-browser.sh",
-    join(assets, "commonfabric_core_wasm.wasm"),
-  ]);
-  await run(Deno.execPath(), [
-    "bundle",
-    "--platform",
-    "browser",
-    join(root, "runtime/row-client/demo/main.ts"),
-    "-o",
-    join(assets, "main.js"),
-  ]);
-  await Deno.writeTextFile(
-    join(assets, "index.html"),
-    '<!doctype html><meta charset=utf-8><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',
-  );
-  return { server, assets };
+  await run("rustc", args);
+  return join(dir, "fixture-server");
 }
 
-/** Resolves only the installed entry's singleton columns in a shared lock. */
-export function bindings({ lock, name, plan }: CompiledPattern) {
-  const inputs: number[][] = [];
-  for (const [path, id] of Object.entries(lock.relations.active)) {
-    const relation = plan.relations.get(id);
-    if (!relation || path !== "entry#" + name + "/" + relation.scope.variant) {
-      continue;
-    }
-    for (const [key, field] of Object.entries(lock.fields[id].active)) {
-      for (const kind of ["state", "input"]) {
-        const input = lock.exports.active[kind + ":entry#" + name + "." + key];
-        if (plan.inputs.has(input)) inputs.push([input, id, field]);
+/** Resolves fixture field and relation names against the executable lock. */
+function bootstrap({ lock, name }: CompiledPattern, rows: SeedRow[]) {
+  const relationId = (path: string) => {
+    const key = "entry#" + name + (path.startsWith("/") ? "" : ".") + path;
+    const id = lock.relations.active[key];
+    if (id === undefined) throw new Error("Unknown relation " + path);
+    return id;
+  };
+  return {
+    rows: rows.map(({ relation: path, fields: values, ...row }) => {
+      const relation = relationId(path);
+      const fields: Record<number, unknown> = {};
+      for (const [column, value] of Object.entries(values)) {
+        const id = lock.fields[relation].active[column];
+        if (id === undefined) throw new Error("Unknown field " + column);
+        fields[id] = typeof value === "object" && value && "row" in value &&
+            typeof value.row === "string"
+          ? { row: relationId(value.row) }
+          : value;
       }
-    }
-  }
-  return inputs;
-}
-
-/** Installs the verified entry and keeps fixture values out of public assets. */
-async function install(
-  dir: string,
-  survey: string,
-  rows: SeedRow[],
-  port: number,
-) {
-  const entry = join(root, "base/pattern-language/survey", survey, "main.tsx");
-  const compiled = compilePatternSource({
-    [entry]: await Deno.readTextFile(entry),
-  }, entry);
-  if (!compiled.accepted) throw new Error(JSON.stringify(compiled.diagnostics));
-  const { lock, name } = compiled;
-  const plans = [];
-  for (const artifact of [compiled, ...compiled.children.values()]) {
-    const path = join(dir, artifact.planHash.toHex() + ".plan");
-    await Deno.writeFile(path, artifact.planBytes);
-    plans.push(path);
-  }
-  const data = rows.map((row) => {
-    const singleton = row.relation.startsWith("/");
-    const key = "entry#" + name + (singleton ? "" : ".") + row.relation;
-    const relation = lock.relations.active[key];
-    const fields: Record<number, unknown> = {};
-    for (const [name, value] of Object.entries(row.fields)) {
-      const field = lock.fields[relation].active[name];
-      if (field === undefined) throw new Error("Unknown field " + name);
-      fields[field] = value;
-    }
-    return {
-      ...row,
-      relation,
-      singleton,
-      fields,
-    };
-  });
-  const { server, assets } = await build(dir);
-  const database = join(dir, "space.sqlite");
-  const owner = await run(
-    join(dir, "seed"),
-    [database, ...plans],
-    JSON.stringify(data),
-  );
-  console.log(name, compiled.planHash.toHex(), {
-    verified: plans.length,
-    seeded: rows.length,
-    handlers: compiled.plan.handlers.size,
-    verbs: compiled.plan.interface.verbs.size,
-  });
-  const config = join(dir, "server.json");
-  await Deno.writeTextFile(
-    config,
-    JSON.stringify({
-      listen: "127.0.0.1:" + port,
-      space: lock.lineage,
-      database,
-      static_dir: assets,
-      principals: [owner],
-      plans: [plans[0]],
-      bootstrap: { inputs: bindings(compiled) },
+      return {
+        ...row,
+        relation,
+        fields,
+        ...(row.id || row.private ||
+            Object.values(values).some((v) =>
+              typeof v === "object" && v && "enum" in v
+            )
+          ? { singleton: path.startsWith("/") }
+          : {}),
+      };
     }),
-  );
-  return { server, config, owner, compiled };
+  };
 }
 
 /** Observations of two distinct authenticated browser sessions. */
@@ -327,10 +132,6 @@ export interface Sessions {
   pages: Page[];
   /** Received socket frames in arrival order for each tab. */
   frames: Uint8Array[][];
-  /** The subject of private fixture rows. */
-  owner: string;
-  /** Root plan and its child declarations. */
-  compiled: CompiledPattern;
 }
 
 /** Checks a private string against the DOM, form values and binary deliveries. */
@@ -370,8 +171,6 @@ export async function absent(
 /** Requires a first delivery to each tab and propagates browser faults immediately. */
 async function verify(
   origin: string,
-  owner: string,
-  compiled: CompiledPattern,
   exercise: (sessions: Sessions) => Promise<void>,
 ) {
   const browser = await chromium.launch({
@@ -398,6 +197,16 @@ async function verify(
           () => failed.reject(new Error("Disconnected viewer " + i)),
         );
         socket.on("framereceived", ({ payload }) => {
+          if (typeof payload !== "string") {
+            const msg = decodeServerMessage(new Uint8Array(payload));
+            if (msg.kind === "frame") {
+              for (const outcome of msg.outcomes) {
+                if (outcome.kind !== "committed") {
+                  failed.reject(new Error(JSON.stringify(outcome)));
+                }
+              }
+            }
+          }
           frames[i].push(
             typeof payload === "string"
               ? new TextEncoder().encode(payload)
@@ -406,7 +215,9 @@ async function verify(
         });
       });
       await page.goto(origin + "/?viewer=" + i);
-      await page.locator("#app > *").first().waitFor();
+      await page.locator('body[data-ready="true"]').waitFor();
+      const first = await page.locator("#first").textContent();
+      frames[i].unshift(Uint8Array.fromBase64(JSON.parse(first!).state.first));
       return page.locator("select").inputValue();
     });
     const viewers = await Promise.race([Promise.all(open), failed.promise]);
@@ -417,7 +228,7 @@ async function verify(
       expect(received.some((bytes) => bytes[5] === 4)).toBe(true);
     }
     await Promise.race([
-      exercise({ pages, frames, owner, compiled }),
+      exercise({ pages, frames }),
       failed.promise,
     ]);
     console.log("Chrome verification passed.");
@@ -438,7 +249,7 @@ export async function launch(
   exercise: (sessions: Sessions) => Promise<void>,
 ) {
   const args = parseArgs(Deno.args, {
-    boolean: ["serve", "verify"],
+    boolean: ["serve", "verify", "extended"],
     string: ["port"],
   });
   const port = Number(args.port ?? (args.serve ? defaultPort : 0));
@@ -450,19 +261,15 @@ export async function launch(
   }
   const dir = await Deno.makeTempDir();
   try {
-    const { server, config, owner, compiled } = await install(
+    const [server, ...params] = await build(
+      join(root, "base/pattern-language/survey", survey, "main.tsx"),
       dir,
-      survey,
-      rows,
-      port,
+      "127.0.0.1:" + port,
+      (compiled) => bootstrap(compiled, rows),
     );
-    if (args.serve && rows.some((row) => row.private)) {
-      console.log(
-        "The fixture owner is a separate principal. Both generated development identities are visitors.",
-      );
-    }
     const child = new Deno.Command(server, {
-      args: ["--dev-principals", "2", config],
+      args: params,
+      env: { ROW_FIXTURE_SERVER: await fixtureServer(dir) },
       stderr: "piped",
     }).spawn();
     const ready = Promise.withResolvers<string>();
@@ -508,7 +315,7 @@ export async function launch(
         ) {
           throw new Error("Row server exited.");
         }
-      } else await verify(origin, owner, compiled, exercise);
+      } else await verify(origin, exercise);
     } finally {
       Deno.removeSignalListener("SIGINT", stop);
       Deno.removeSignalListener("SIGTERM", stop);
@@ -557,7 +364,11 @@ function room(): SeedRow[] {
       tag: 0,
       payload: { 1: { ref: "root" }, 2: { enum: 1 } },
     }),
-    { relation: "titles", fields: { root: { ref: "root" }, text: thread } },
+    {
+      relation: "titles",
+      id: "title",
+      fields: { root: { ref: "root" }, text: thread },
+    },
   ];
 }
 
@@ -601,6 +412,16 @@ async function exercise(sessions: Sessions) {
   await alice.locator("aside").getByText(thread).waitFor();
   await alice.locator("aside").getByText(reply).waitFor();
   expect(await bob.locator("aside").count()).toBe(0);
+  await alice.locator("aside cf-textarea").waitFor({ state: "attached" });
+  await button(alice, "Close thread").click();
+  await alice.locator("aside").waitFor({ state: "detached" });
+  expect(await bob.locator("article").count()).toBe(30);
+  await absent(sessions, 1, reply);
+  console.log(
+    "Quote toggle, thread messages, composer mount and close passed.",
+  );
+  // Exercise the separate private component-property release when requested.
+  if (!Deno.args.includes("--extended")) return;
   const draft = (page: Page) =>
     page.locator('cf-textarea[aria-label="Conversation draft"] textarea');
   for (const page of sessions.pages) await button(page, "Show draft").click();

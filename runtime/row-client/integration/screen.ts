@@ -10,9 +10,15 @@ import {
 } from "@commonfabric/pattern-compiler";
 
 import { build } from "../scripts/build-browser.ts";
-import { checkBudget, networkSample } from "../src/boot/mod.ts";
-import { decodeServerMessage } from "../src/protocol/mod.ts";
-import { chrome, root } from "./browser.ts";
+import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
+import { buildShell, shellResponse } from "../src/boot/assets.ts";
+import { checkBudget, firstScreen, networkSample } from "../src/boot/mod.ts";
+import {
+  decodeServerMessage,
+  encodeMessage,
+  FrameReader,
+} from "../src/protocol/mod.ts";
+import { chrome, root, run, serve } from "./browser.ts";
 
 const workloads = {
   "Lunch Poll": [
@@ -292,5 +298,106 @@ function stop(server: Deno.ChildProcess) {
     server.kill();
   } catch (e) {
     if (!(e instanceof Deno.errors.NotFound)) throw e;
+  }
+}
+
+/** Sends checked member deliveries through the prefilled shell and its worker. */
+export async function childSlots() {
+  const dir = await Deno.makeTempDir();
+  const core = new URL("runtime/core/", root);
+  const window = prerenderWindow();
+  try {
+    const wasm = dir + "/test.wasm";
+    await run("bash", ["wasm/build-browser.sh", wasm], core);
+    const vectors = await new Deno.Command("cargo", {
+      cwd: core,
+      args: [
+        "run",
+        "--locked",
+        "-p",
+        "commonfabric-core-abi",
+        "--example",
+        "browser_vectors",
+        "--",
+        "--slots",
+      ],
+    }).output();
+    if (!vectors.success) {
+      throw new Error(new TextDecoder().decode(vectors.stderr));
+    }
+    const frames = new FrameReader(vectors.stdout, "payload");
+    const request = encodeMessage({
+      kind: "subscribe",
+      subId: 1,
+      requestId: 1,
+      space: "01",
+      instance: "02",
+      view: 0,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 65536 },
+      heldPlanHashes: [],
+      includeChanges: true,
+    });
+    const generation = crypto.randomUUID();
+    const initial = await firstScreen(
+      window.document as unknown as Document,
+      generation,
+      request,
+      frames.blob(),
+    );
+    const { js, worker } = await buildShell();
+    const config = {
+      generation,
+      live: "/live",
+      viewer: 0,
+      viewers: ["reader"],
+      wasm: (await Deno.readFile(wasm)).toBase64(),
+      worker: worker.toBase64(),
+    };
+    const connected = Promise.withResolvers<WebSocket>();
+    await serve((req) => {
+      if (new URL(req.url).pathname !== "/live") {
+        return shellResponse(initial, config, new TextDecoder().decode(js));
+      }
+      const { socket, response } = Deno.upgradeWebSocket(req);
+      socket.onopen = () => connected.resolve(socket);
+      return response;
+    }, (origin) =>
+      chrome(async (page) => {
+        await page.goto(origin);
+        await page.locator('body[data-ready="true"]').waitFor();
+        const socket = await connected.promise;
+        const buttons = page.locator("main button");
+        expect(await buttons.allTextContents()).toEqual(["red", "blue"]);
+        expect(await page.locator("main").textContent()).toContain(
+          "plain <b>title</b>",
+        );
+        expect(await page.locator("main b").count()).toBe(0);
+        const red = await buttons.first().elementHandle();
+        if (!red) throw new Error("Missing first child");
+        await red.click();
+        await page.getByRole("button", { name: "red1" }).waitFor();
+        socket.send(frames.blob());
+        await page.locator("main button").nth(1).filter({ hasText: "red1" })
+          .waitFor();
+        expect(await red.evaluate((node) => node.isConnected)).toBe(true);
+        await red.click();
+        await page.getByRole("button", { name: "red2" }).waitFor();
+        socket.send(frames.blob());
+        await page.getByRole("button", { name: "red2" }).waitFor({
+          state: "detached",
+        });
+        expect(await buttons.allTextContents()).toEqual(["blue"]);
+        expect(await red.evaluate((node) => node.isConnected)).toBe(false);
+        socket.send(frames.blob());
+        await page.getByRole("button", { name: "green" }).click();
+        await page.getByRole("button", { name: "green1" }).waitFor();
+        expect(await buttons.allTextContents()).toEqual(["blue", "green1"]);
+        frames.end();
+        socket.close();
+      }));
+  } finally {
+    await window.happyDOM.close();
+    await Deno.remove(dir, { recursive: true });
   }
 }
