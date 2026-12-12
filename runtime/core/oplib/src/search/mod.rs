@@ -11,6 +11,7 @@ pub struct Options {
     pub prefix: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub struct Span {
     pub field: usize,
     pub start: usize,
@@ -97,6 +98,57 @@ struct Frequencies {
     spans: Vec<Span>,
 }
 
+/// One exact or prefix term in normalized query order.
+#[derive(PartialEq, Eq)]
+pub struct Term {
+    pub text: String,
+    pub prefix: bool,
+}
+
+impl Term {
+    /// Tests one normalized document token against this term.
+    pub fn matches(&self, token: &str) -> bool {
+        if self.prefix {
+            token.starts_with(&self.text)
+        } else {
+            token == self.text
+        }
+    }
+}
+
+/// Tokenizes and deduplicates exact terms, preserving the trailing prefix.
+pub fn query_terms(query: &Text, prefix: bool, fuel: &mut Fuel) -> Result<Vec<Term>, Fault> {
+    collect_terms(tokenize::tokenize(query, fuel)?, prefix, fuel)
+}
+
+fn collect_terms(
+    query: Vec<tokenize::Token>,
+    prefix: bool,
+    fuel: &mut Fuel,
+) -> Result<Vec<Term>, Fault> {
+    let last = query.len().saturating_sub(1);
+    let mut terms = Vec::new();
+    for (index, token) in query.into_iter().enumerate() {
+        let term = Term {
+            text: token.term,
+            prefix: prefix && index == last,
+        };
+        let mut seen = false;
+        for existing in &terms {
+            fuel.charge(term.text.len().max(1) as u64)?;
+            if term == *existing {
+                seen = true;
+                break;
+            }
+        }
+        if !seen {
+            fuel.charge(1)?;
+            terms.push(term);
+        }
+    }
+    Ok(terms)
+}
+
 /// Scan visible rows in input order. The caller supplies only authorized rows.
 pub fn search_text(
     rows: &[Vec<Text>],
@@ -108,25 +160,7 @@ pub fn search_text(
     if query.is_empty() || rows.is_empty() {
         return Ok(Vec::new());
     }
-    let mut terms = Vec::new();
-    for (index, token) in query.iter().enumerate() {
-        let term = (
-            token.term.as_str(),
-            options.prefix && index == query.len() - 1,
-        );
-        let mut seen = false;
-        for existing in &terms {
-            fuel.charge(token.term.len().max(1) as u64)?;
-            if term == *existing {
-                seen = true;
-                break;
-            }
-        }
-        if !seen {
-            fuel.charge(1)?;
-            terms.push(term);
-        }
-    }
+    let terms = collect_terms(query, options.prefix, fuel)?;
     let fields = rows[0].len();
     let field_work = (fields as u64).saturating_add(rows.len() as u64).max(1);
     fuel.charge(field_work)?;
@@ -166,14 +200,9 @@ pub fn search_text(
             totals[field] += count;
             for token in tokens {
                 let mut matched = false;
-                for (index, (term, prefix)) in terms.iter().copied().enumerate() {
-                    fuel.charge((term.len() as u64).saturating_mul(2).max(1))?;
-                    let found = if prefix {
-                        token.term.starts_with(term)
-                    } else {
-                        token.term == term
-                    };
-                    if found {
+                for (index, term) in terms.iter().enumerate() {
+                    fuel.charge((term.text.len() as u64).saturating_mul(2).max(1))?;
+                    if term.matches(&token.term) {
                         counts[index][field] += 1;
                         matched = true;
                     }

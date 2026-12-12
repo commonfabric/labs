@@ -1,0 +1,363 @@
+//! Keeps the search tables in the same transaction as their source rows.
+
+use commonfabric_core_oplib::{Fuel, tokenize};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
+
+use crate::binding::{Error, Result, Writer};
+
+use super::{Document, Index, fts5, sqlite_version};
+
+const FORMAT: i64 = 1;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS search_rows (
+    n INTEGER PRIMARY KEY, relation INTEGER NOT NULL, id BLOB NOT NULL,
+    UNIQUE (relation, id)
+);
+CREATE TABLE IF NOT EXISTS search_parts (
+    part INTEGER PRIMARY KEY, idx INTEGER NOT NULL, conf INTEGER NOT NULL,
+    vals BLOB NOT NULL, UNIQUE (idx, conf, vals)
+);
+CREATE TABLE IF NOT EXISTS search_stats (
+    part INTEGER NOT NULL, field INTEGER NOT NULL, n_rows INTEGER NOT NULL,
+    n_tokens INTEGER NOT NULL, PRIMARY KEY (part, field)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS search_members (
+    idx INTEGER NOT NULL, n INTEGER NOT NULL, part INTEGER NOT NULL,
+    existence INTEGER NOT NULL, position BLOB NOT NULL, PRIMARY KEY (idx, n)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS search_member_row ON search_members (n);
+CREATE TABLE IF NOT EXISTS search_presence (
+    idx INTEGER NOT NULL, vals BLOB NOT NULL, existence INTEGER NOT NULL,
+    conf INTEGER NOT NULL, n_rows INTEGER NOT NULL,
+    PRIMARY KEY (idx, vals, existence, conf)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS search_formats (
+    idx INTEGER PRIMARY KEY, fields INTEGER NOT NULL, format INTEGER NOT NULL,
+    sqlite TEXT NOT NULL, ready INTEGER NOT NULL
+);";
+
+impl Writer<'_> {
+    /// Creates an empty ready index in the current batch.
+    pub fn create_text_index(&self, index: Index) -> Result<()> {
+        self.write_op(|db| db.run(|connection| index.create(connection, true)))
+    }
+
+    /// Starts rebuilding an index. Until finished, the caller uses the scan
+    /// evaluator. The caller can populate it through multiple bounded batches.
+    pub fn begin_text_rebuild(&self, index: Index) -> Result<()> {
+        self.write_op(|db| {
+            db.run(|connection| {
+                fts5::register(connection)?;
+                connection.execute_batch(SCHEMA)?;
+                index.clear(connection)?;
+                index.create(connection, false)
+            })
+        })
+    }
+
+    /// Publishes an index after its rebuild and any catch-up writes finish.
+    pub fn finish_text_rebuild(&self, index: Index) -> Result<()> {
+        self.write_op(|db| {
+            db.run(|connection| {
+                let changed = connection.execute(
+                    "UPDATE search_formats SET ready = 1
+                     WHERE idx = ? AND fields = ? AND format = ? AND sqlite = ? AND ready = 0",
+                    params![index.id, index.fields, FORMAT, sqlite_version()],
+                )?;
+                if changed != 1 {
+                    return Err(Error::Format(
+                        "Text search rebuild is absent or out of date",
+                    ));
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Compacts posting segments in a separate maintenance batch. Run this
+    /// periodically during backfill and while the index is active.
+    pub fn merge_text_index(&self, index: Index) -> Result<()> {
+        self.write_op(|db| {
+            db.run(|connection| {
+                if index.format(connection)?.is_none() {
+                    return Err(Error::Format("Text search index needs a rebuild"));
+                }
+                fts5::register(connection)?;
+                connection.pragma_update(None, "secure_delete", true)?;
+                let table = index.table();
+                connection.execute(
+                    &format!("INSERT INTO {table}({table}, rank) VALUES('merge', 32)"),
+                    [],
+                )?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Applies a projected source-row transition (None means filtered out or absent).
+    pub fn change_text_index(
+        &self,
+        index: Index,
+        old: Option<&Document<'_>>,
+        new: Option<&Document<'_>>,
+    ) -> Result<()> {
+        self.write_op(|db| db.run(|connection| index.change(connection, old, new)))
+    }
+}
+
+impl Index {
+    fn create(self, db: &Connection, ready: bool) -> Result<()> {
+        self.validate()?;
+        fts5::register(db)?;
+        db.pragma_update(None, "secure_delete", true)?;
+        db.execute_batch(SCHEMA)?;
+        let table = self.table();
+        let fields = (1..=self.fields)
+            .map(|n| format!("f_{n}"))
+            .collect::<Vec<_>>();
+        db.execute(
+            "INSERT INTO search_formats VALUES (?, ?, ?, ?, ?)",
+            params![self.id, self.fields, FORMAT, sqlite_version(), ready],
+        )?;
+        // FTS5's automatic merge work grows with segment levels and can
+        // exceed the store's fixed WAL budget. Maintenance merges use their
+        // own batches with an explicit page target.
+        db.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE {table} USING fts5(
+                {}, content = '', detail = 'full', tokenize = 'core'
+            );
+            INSERT INTO {table}({table}, rank) VALUES('automerge', 0);
+            INSERT INTO {table}({table}, rank) VALUES('crisismerge', 1999);
+            INSERT INTO {table}({table}, rank) VALUES('secure-delete', 1);",
+            fields.join(", ")
+        ))?;
+        Ok(())
+    }
+
+    fn clear(self, db: &Connection) -> Result<()> {
+        db.pragma_update(None, "secure_delete", true)?;
+        db.execute_batch(&format!("DROP TABLE IF EXISTS {};", self.table()))?;
+        db.execute(
+            "DELETE FROM search_rows AS r WHERE r.n IN (
+                 SELECT n FROM search_members WHERE idx = ?1
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM search_members WHERE n = r.n AND idx <> ?1
+             )",
+            [self.id],
+        )?;
+        db.execute("DELETE FROM search_members WHERE idx = ?", [self.id])?;
+        db.execute(
+            "DELETE FROM search_stats WHERE part IN (SELECT part FROM search_parts WHERE idx = ?)",
+            [self.id],
+        )?;
+        db.execute("DELETE FROM search_parts WHERE idx = ?", [self.id])?;
+        db.execute("DELETE FROM search_presence WHERE idx = ?", [self.id])?;
+        db.execute("DELETE FROM search_formats WHERE idx = ?", [self.id])?;
+        Ok(())
+    }
+
+    pub(super) fn format(self, db: &Connection) -> rusqlite::Result<Option<bool>> {
+        db.query_row(
+            "SELECT ready FROM search_formats
+             WHERE idx = ? AND fields = ? AND format = ? AND sqlite = ?",
+            params![self.id, self.fields, FORMAT, sqlite_version()],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    fn change(
+        self,
+        db: &Connection,
+        old: Option<&Document<'_>>,
+        new: Option<&Document<'_>>,
+    ) -> Result<()> {
+        let Some(key) = old.or(new).map(|row| row.key) else {
+            return Ok(());
+        };
+        self.validate()?;
+        if old
+            .into_iter()
+            .chain(new)
+            .any(|row| row.key != key || row.fields.len() != self.fields)
+        {
+            return Err(Error::Format(
+                "Text search row has a mismatched identity or field count",
+            ));
+        }
+        if self.format(db)?.is_none() {
+            return Err(Error::Format("Text search index needs a rebuild"));
+        }
+        let number = if old.is_some() {
+            db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
+                .query_row(params![key.relation, key.id], |row| row.get(0))?
+        } else {
+            db.prepare_cached("INSERT OR IGNORE INTO search_rows(relation, id) VALUES (?, ?)")?
+                .execute(params![key.relation, key.id])?;
+            db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
+                .query_row(params![key.relation, key.id], |row| row.get(0))?
+        };
+        if let (Some(old), Some(new)) = (old, new)
+            && old.contribution == new.contribution
+            && old.existence == new.existence
+            && old.equality == new.equality
+            && old.fields == new.fields
+        {
+            if old.position != new.position {
+                let part = self.part(db, old)?;
+                let changed = db
+                    .prepare_cached(
+                        "UPDATE search_members SET position = ?1
+                     WHERE idx = ?2 AND n = ?3 AND part = ?4 AND existence = ?5 AND position = ?6",
+                    )?
+                    .execute(params![
+                        new.position.to_be_bytes(),
+                        self.id,
+                        number,
+                        part,
+                        old.existence,
+                        old.position.to_be_bytes()
+                    ])?;
+                if changed != 1 {
+                    return Err(Error::Format("Prior text search membership does not match"));
+                }
+            }
+            return Ok(());
+        }
+
+        fts5::register(db)?;
+        db.pragma_update(None, "secure_delete", true)?;
+        if let Some(old) = old {
+            let part = self.part(db, old)?;
+            let removed = db
+                .prepare_cached(
+                    "DELETE FROM search_members
+                 WHERE idx = ? AND n = ? AND part = ? AND existence = ? AND position = ?",
+                )?
+                .execute(params![
+                    self.id,
+                    number,
+                    part,
+                    old.existence,
+                    old.position.to_be_bytes()
+                ])?;
+            if removed != 1 {
+                return Err(Error::Format("Prior text search membership does not match"));
+            }
+            self.postings(db, part, number, old, -1)?;
+            db.prepare_cached("DELETE FROM search_stats WHERE part = ? AND n_rows = 0")?
+                .execute([part])?;
+            db.prepare_cached(
+                "DELETE FROM search_parts WHERE part = ?
+                 AND NOT EXISTS (SELECT 1 FROM search_stats WHERE part = ?)",
+            )?
+            .execute([part, part])?;
+        }
+        if let Some(new) = new {
+            db.prepare_cached(
+                "INSERT OR IGNORE INTO search_parts(idx, conf, vals) VALUES (?, ?, ?)",
+            )?
+            .execute(params![self.id, new.contribution, new.equality])?;
+            let part = self.part(db, new)?;
+            db.prepare_cached("INSERT INTO search_members VALUES (?, ?, ?, ?, ?)")?
+                .execute(params![
+                    self.id,
+                    number,
+                    part,
+                    new.existence,
+                    new.position.to_be_bytes()
+                ])?;
+            self.postings(db, part, number, new, 1)?;
+        } else {
+            db.prepare_cached(
+                "DELETE FROM search_rows WHERE n = ?1
+                 AND NOT EXISTS (SELECT 1 FROM search_members WHERE n = ?1)",
+            )?
+            .execute([number])?;
+        }
+        Ok(())
+    }
+
+    fn part(self, db: &Connection, row: &Document<'_>) -> rusqlite::Result<i64> {
+        db.prepare_cached("SELECT part FROM search_parts WHERE idx = ? AND conf = ? AND vals = ?")?
+            .query_row(params![self.id, row.contribution, row.equality], |row| {
+                row.get(0)
+            })
+    }
+
+    fn postings(
+        self,
+        db: &Connection,
+        part: i64,
+        number: i64,
+        row: &Document<'_>,
+        direction: i64,
+    ) -> Result<()> {
+        let table = self.table();
+        let columns = (1..=self.fields)
+            .map(|index| format!("f_{index}"))
+            .collect::<Vec<_>>();
+        let arguments = vec!["CAST(? AS TEXT)"; self.fields].join(", ");
+        let (command, prefix) = if direction == 1 {
+            (String::new(), "")
+        } else {
+            (format!("{table}, "), "'delete', ")
+        };
+        let sql = format!(
+            "INSERT INTO {table}({command}rowid, {}) VALUES ({prefix}?, {arguments})",
+            columns.join(", ")
+        );
+        let header = fts5::header(part);
+        let mut values = vec![Value::Integer(number)];
+        let mut stats = db.prepare_cached(
+            "INSERT INTO search_stats VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (part, field) DO UPDATE SET n_rows = n_rows + ?3, n_tokens = n_tokens + ?4
+             RETURNING n_rows >= 0 AND n_tokens >= 0 AND (n_rows > 0 OR n_tokens = 0)",
+        )?;
+        for (field, text) in row.fields.iter().enumerate() {
+            let tokens = tokenize::tokenize(text, &mut Fuel::new(u64::MAX))
+                .map_err(|_| Error::Format("Cannot tokenize text search field"))?;
+            let length = i64::try_from(tokens.len())
+                .map_err(|_| Error::Format("Text search field is too large"))?;
+            if !stats.query_row(params![part, field, direction, direction * length], |row| {
+                row.get::<_, bool>(0)
+            })? {
+                return Err(Error::Format(
+                    "Text search statistics do not match the prior row",
+                ));
+            }
+            let mut bytes = Vec::with_capacity(header.len() + text.index_key().len());
+            bytes.extend_from_slice(header.as_bytes());
+            bytes.extend_from_slice(text.index_key());
+            values.push(Value::Blob(bytes));
+        }
+        db.prepare_cached(&sql)?
+            .execute(params_from_iter(&values))?;
+        db.prepare_cached(
+            "INSERT INTO search_presence VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (idx, vals, existence, conf)
+             DO UPDATE SET n_rows = n_rows + ?5",
+        )?
+        .execute(params![
+            self.id,
+            row.equality,
+            row.existence,
+            row.contribution,
+            direction
+        ])?;
+        if direction < 0 {
+            db.prepare_cached(
+                "DELETE FROM search_presence WHERE idx = ? AND vals = ? AND existence = ?
+                 AND conf = ? AND n_rows = 0",
+            )?
+            .execute(params![
+                self.id,
+                row.equality,
+                row.existence,
+                row.contribution
+            ])?;
+        }
+        Ok(())
+    }
+}

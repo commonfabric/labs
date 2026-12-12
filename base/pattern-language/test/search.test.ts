@@ -11,10 +11,76 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { expect } from "@std/expect";
 
+import vectors from "../../../runtime/core/oplib/vectors/search.json" with {
+  type: "json",
+};
 import { searchLog } from "../src/search-log.ts";
 import { tokenize } from "../src/tokenizer.ts";
 
+function vectorText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (
+    value && typeof value === "object" && "utf16" in value &&
+    Array.isArray(value.utf16)
+  ) {
+    return value.utf16.map((unit: number) => String.fromCharCode(unit)).join(
+      "",
+    );
+  }
+  throw new TypeError("Expected a shared text vector");
+}
+
+function binary64(number: number): { f64: string } {
+  const bits = new DataView(new ArrayBuffer(8));
+  bits.setFloat64(0, number);
+  return { f64: bits.getBigUint64(0).toString(16).padStart(16, "0") };
+}
+
 describe("Search reference", () => {
+  it("matches the operation library's tokenizer and BM25 vectors bit for bit", () => {
+    for (const { operation, inputs, output } of vectors.cases) {
+      if (operation === "tokenize") {
+        expect(
+          tokenize(vectorText(inputs[0])).map(({ term, start, end }) => ({
+            term,
+            start: binary64(start),
+            end: binary64(end),
+          })),
+        ).toEqual(output);
+      }
+      if (operation === "searchText") {
+        const [rows, query, options] = inputs as [
+          { id: string; fields: string[] }[],
+          string,
+          {
+            match?: "any" | "all";
+            prefix?: boolean;
+            weights?: { f64: string }[];
+          },
+        ];
+        const weights = options.weights?.map(({ f64 }) => {
+          const bits = new DataView(new ArrayBuffer(8));
+          bits.setBigUint64(0, BigInt(`0x${f64}`));
+          return bits.getFloat64(0);
+        });
+        const hits = searchText(rows, query, {
+          ...options,
+          fields: (row) => row.fields,
+          weights,
+        });
+        expect(hits.map(({ row, score, spans }) => ({
+          row: row.id,
+          score: binary64(score),
+          spans: spans.map(({ field, start, end }) => ({
+            field: binary64(field),
+            start: binary64(start),
+            end: binary64(end),
+          })),
+        }))).toEqual(output);
+      }
+    }
+  });
+
   describe("searchLog()", () => {
     it("computes the logarithm of exact powers of two", () => {
       expect([1, 2, 8].map(searchLog)).toEqual([

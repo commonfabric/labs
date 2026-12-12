@@ -1,0 +1,1121 @@
+#![cfg(all(feature = "server", not(target_arch = "wasm32")))]
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use commonfabric_core_ir::plan::{
+    ExecutablePlan, FieldDef, FieldId, FieldType, Header, LineageId, ProfileHash, RelationDef,
+    RelationId, RelationSource, RowKind, Scope, StorageClass, TypeDef, TypeId,
+};
+use commonfabric_core_kernel::{Atom, FactoredLabel, Label, LabelDictionary, TimedLabel};
+use commonfabric_core_oplib::{Fuel, search as reference, text::Text};
+use commonfabric_core_store::{
+    binding::{self, Reader, Row, RowLabels, Snapshot, Store, Writer},
+    schema::{RelationKey, Value},
+    search::{
+        self, Access, Document, Index, Results, RowKey, RowMode, SearchError, Source, Window,
+    },
+};
+use rusqlite::Connection;
+
+const FIRST: Index = Index { id: 1, fields: 2 };
+const SECOND: Index = Index { id: 2, fields: 2 };
+const LINEAGE: LineageId = LineageId([42; 32]);
+const NOTES: RelationKey = RelationKey {
+    lineage: LINEAGE,
+    relation: RelationId(1),
+};
+const OTHER: RelationKey = RelationKey {
+    lineage: LINEAGE,
+    relation: RelationId(2),
+};
+
+fn plan() -> ExecutablePlan {
+    let ty = FieldType {
+        ty: TypeId(0),
+        optional: false,
+        requires_integrity: None,
+    };
+    let fields = (0..2)
+        .map(|number| {
+            (
+                FieldId(number),
+                FieldDef {
+                    ty: ty.clone(),
+                    nested_path: None,
+                    storage: StorageClass::Column,
+                    default: None,
+                    floor: None,
+                    write_ceiling: None,
+                },
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let relation = RelationDef {
+        row_type: TypeId(1),
+        kind: RowKind::Record,
+        scope: Scope::PerSpace,
+        fields,
+        owner_column: None,
+        policies: Default::default(),
+        allow_skip: true,
+        indexes: BTreeMap::new(),
+        source: RelationSource::Stored,
+    };
+    ExecutablePlan {
+        header: Header {
+            format_version: 1,
+            language_version: 1,
+            execution_profile: ProfileHash([0; 32]),
+            lineage: LINEAGE,
+        },
+        types: vec![
+            TypeDef::String,
+            TypeDef::Row {
+                fields: relation
+                    .fields
+                    .iter()
+                    .map(|(field, def)| (*field, def.ty.clone()))
+                    .collect(),
+            },
+        ],
+        relations: BTreeMap::from([
+            (NOTES.relation, relation.clone()),
+            (OTHER.relation, relation),
+        ]),
+        inputs: BTreeMap::new(),
+        queries: BTreeMap::new(),
+        views: BTreeMap::new(),
+        constants: Vec::new(),
+        functions: Vec::new(),
+        handlers: BTreeMap::new(),
+        rules: BTreeMap::new(),
+        effects: BTreeMap::new(),
+        templates: BTreeMap::new(),
+        sub_plans: BTreeMap::new(),
+        policies: BTreeMap::new(),
+        labels: BTreeMap::new(),
+        interface: Default::default(),
+    }
+}
+
+#[derive(Clone)]
+struct Note {
+    key: RowKey,
+    position: u64,
+    existence: u32,
+    contribution: u32,
+    room: Vec<u8>,
+    active: bool,
+    fields: Vec<Text>,
+}
+
+impl Note {
+    fn new(id: u64, title: &str, body: &str) -> Self {
+        let mut key = vec![0; 32];
+        key[24..].copy_from_slice(&id.to_be_bytes());
+        Self {
+            key: RowKey {
+                relation: NOTES.relation.0,
+                id: key,
+            },
+            position: id,
+            existence: 0,
+            contribution: 0,
+            room: Vec::new(),
+            active: true,
+            fields: vec![Text::from(title), Text::from(body)],
+        }
+    }
+
+    fn project(&self) -> Option<Document<'_>> {
+        self.active.then_some(Document {
+            key: &self.key,
+            position: self.position,
+            existence: self.existence,
+            contribution: self.contribution,
+            equality: &self.room,
+            fields: &self.fields,
+        })
+    }
+
+    fn relation(&self) -> RelationKey {
+        RelationKey {
+            lineage: LINEAGE,
+            relation: RelationId(self.key.relation),
+        }
+    }
+
+    fn write(&self, writer: &Writer<'_>) -> binding::Result<()> {
+        writer.upsert(
+            self.relation(),
+            &Row {
+                id: self.key.id.as_slice().try_into().unwrap(),
+                partition: 0,
+                owner: [0; 32],
+                issuer: None,
+                labels: RowLabels {
+                    existence: self.existence,
+                    ..RowLabels::default()
+                },
+                expiry: None,
+                version: 0,
+                occurrence: None,
+                fields: self
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(number, text)| (number as u32, Value::text(text)))
+                    .collect(),
+                field_labels: BTreeMap::new(),
+                reference_labels: BTreeMap::new(),
+                visibility: BTreeMap::from([(
+                    commonfabric_core_store::schema::Index::Owner,
+                    self.existence,
+                )]),
+            },
+        )
+    }
+}
+
+fn store(path: &Path) -> Store {
+    let mut store = Store::open(path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    store
+}
+
+fn create(store: &mut Store, index: Index) {
+    store
+        .write(|writer| writer.create_text_index(index))
+        .unwrap();
+}
+
+fn change(
+    writer: &Writer<'_>,
+    index: Index,
+    old: Option<&Note>,
+    new: Option<&Note>,
+) -> binding::Result<()> {
+    writer.change_text_index(
+        index,
+        old.and_then(Note::project).as_ref(),
+        new.and_then(Note::project).as_ref(),
+    )?;
+    if let Some(new) = new {
+        new.write(writer)?;
+    } else if let Some(old) = old {
+        writer.delete(old.relation(), old.key.id.as_slice().try_into().unwrap())?;
+    }
+    Ok(())
+}
+
+fn seed(store: &mut Store, index: Index, notes: &[Note]) {
+    for batch in notes.chunks(256) {
+        store
+            .write(|writer| {
+                for note in batch {
+                    change(writer, index, None, Some(note))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+struct Viewer {
+    dictionary: LabelDictionary,
+    existence: BTreeSet<u32>,
+    readable: BTreeMap<u32, TimedLabel>,
+}
+
+impl Viewer {
+    fn new(readable: &[u32]) -> Self {
+        let mut dictionary = LabelDictionary::new();
+        let labels = readable
+            .iter()
+            .map(|class| {
+                let label = if *class == 0 {
+                    dictionary.public()
+                } else {
+                    dictionary
+                        .intern(
+                            FactoredLabel::new(
+                                Label {
+                                    confidentiality: vec![vec![Atom::User(format!(
+                                        "did:key:{class}"
+                                    ))]],
+                                    integrity: Vec::new(),
+                                },
+                                Vec::new(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap()
+                };
+                (*class, label)
+            })
+            .collect();
+        Self {
+            dictionary,
+            existence: readable.iter().copied().collect(),
+            readable: labels,
+        }
+    }
+}
+
+fn search(
+    reader: &mut Reader,
+    sources: &[Source<'_>],
+    viewer: &mut Viewer,
+    query: &str,
+    options: &reference::Options,
+    window: Window<'_>,
+    mode: RowMode,
+) -> Result<Results, SearchError> {
+    let mut access = Access {
+        known_existence: &viewer.existence,
+        readable: &viewer.readable,
+        dictionary: &mut viewer.dictionary,
+        mode,
+    };
+    reader.read(|snapshot| {
+        Ok(snapshot.search_text(
+            sources,
+            &mut access,
+            &Text::from(query),
+            options,
+            window,
+            |snapshot, _, key| stored_fields(snapshot, key),
+        ))
+    })?
+}
+
+fn stored_fields(snapshot: &Snapshot<'_>, key: &RowKey) -> binding::Result<Vec<Text>> {
+    let relation = RelationKey {
+        lineage: LINEAGE,
+        relation: RelationId(key.relation),
+    };
+    let row = snapshot
+        .get(relation, key.id.as_slice().try_into().unwrap())?
+        .ok_or(binding::Error::Format("Missing indexed row"))?;
+    (0..2)
+        .map(|field| match &row.fields[&field] {
+            Value::Text(text) => {
+                Text::from_index_key(text).map_err(|_| binding::Error::Format("Invalid note text"))
+            }
+            _ => Err(binding::Error::Format("Expected note text")),
+        })
+        .collect()
+}
+
+fn window(limit: usize) -> Window<'static> {
+    Window {
+        offset: 0,
+        limit,
+        after: None,
+    }
+}
+
+fn source(index: Index) -> [Source<'static>; 1] {
+    [Source {
+        index,
+        equality: b"",
+    }]
+}
+
+fn result_bits(result: &Results) -> Vec<(&RowKey, u64, &[reference::Span])> {
+    result
+        .hits
+        .iter()
+        .map(|hit| {
+            (
+                &hit.cursor.row,
+                hit.cursor.score.to_bits(),
+                hit.spans.as_slice(),
+            )
+        })
+        .collect()
+}
+
+fn assert_reference(
+    result: &Results,
+    notes: &[&Note],
+    query: &str,
+    options: &reference::Options,
+    offset: usize,
+    limit: usize,
+) {
+    let rows = notes
+        .iter()
+        .map(|note| note.fields.clone())
+        .collect::<Vec<_>>();
+    let expected =
+        reference::search_text(&rows, &Text::from(query), options, &mut Fuel::new(u64::MAX))
+            .unwrap();
+    assert_eq!(
+        result_bits(result),
+        expected
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(|hit| {
+                (
+                    &notes[hit.position].key,
+                    hit.score.to_bits(),
+                    hit.spans.as_slice(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        "query {query:?}"
+    );
+    assert_eq!(result.work.documents_read, result.hits.len());
+}
+
+#[test]
+fn indexed_windows_agree_with_reference_and_keep_cursor_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let mut notes = (0..95)
+        .map(|n| {
+            let words = [
+                "",
+                "café",
+                "cafe\u{301}",
+                "tea teapot",
+                "teapot",
+                "春季",
+                "c",
+                "tea tea",
+            ];
+            let mut note = Note::new(
+                n,
+                words[(n % 8) as usize],
+                words[((n * 7 + 11) % 8) as usize],
+            );
+            note.existence = (n % 3) as u32;
+            note.contribution = note.existence;
+            note
+        })
+        .collect::<Vec<_>>();
+    notes[5].fields[0] =
+        Text::from_utf16(&[b'c' as u16, 0xd800, b't' as u16, b'e' as u16, b'a' as u16]);
+    seed(&mut store, FIRST, &notes);
+    let old = notes.remove(7);
+    let moved = notes[12].clone();
+    notes[12].position = 200;
+    store
+        .write(|writer| {
+            change(writer, FIRST, Some(&old), None)?;
+            change(writer, FIRST, Some(&moved), Some(&notes[12]))
+        })
+        .unwrap();
+    notes.sort_by_key(|note| note.position);
+
+    let mut reader = store.reader().unwrap();
+    for classes in [&[0][..], &[0, 2], &[0, 1, 2]] {
+        let mut viewer = Viewer::new(classes);
+        let readable = notes
+            .iter()
+            .filter(|note| classes.contains(&note.contribution))
+            .collect::<Vec<_>>();
+        for query in ["", "c", "cafe", "tea tea", "tea cafe", "春", "te"] {
+            for (any, prefix) in [(false, false), (true, false), (false, true), (true, true)] {
+                let options = reference::Options {
+                    weights: Some(vec![2.0, 0.75]),
+                    any,
+                    prefix,
+                };
+                let first = search(
+                    &mut reader,
+                    &source(FIRST),
+                    &mut viewer,
+                    query,
+                    &options,
+                    window(7),
+                    RowMode::Strict,
+                )
+                .unwrap();
+                assert_reference(&first, &readable, query, &options, 0, 7);
+                if let Some(hit) = first.hits.last() {
+                    let second = search(
+                        &mut reader,
+                        &source(FIRST),
+                        &mut viewer,
+                        query,
+                        &options,
+                        Window {
+                            offset: 1,
+                            limit: 6,
+                            after: Some(&hit.cursor),
+                        },
+                        RowMode::Strict,
+                    )
+                    .unwrap();
+                    assert_reference(&second, &readable, query, &options, first.hits.len() + 1, 6);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn query_punctuation_is_never_fts_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let notes = [
+        Note::new(0, "NEAR AND OR NOT", "f_1 secret"),
+        Note::new(1, "secret", "f_1 OR"),
+        Note::new(2, "unbalanced", "and"),
+    ];
+    seed(&mut store, FIRST, &notes);
+    let readable = notes.iter().collect::<Vec<_>>();
+    let mut viewer = Viewer::new(&[0]);
+    let mut reader = store.reader().unwrap();
+    for query in [
+        "\"",
+        "*",
+        "()",
+        "^",
+        "NEAR",
+        "AND",
+        "OR",
+        "NOT",
+        "f_1:secret",
+        "\"unbalanced",
+        "NEAR(secret OR AND)*",
+    ] {
+        let options = reference::Options {
+            any: true,
+            ..Default::default()
+        };
+        let indexed = search(
+            &mut reader,
+            &source(FIRST),
+            &mut viewer,
+            query,
+            &options,
+            window(10),
+            RowMode::Strict,
+        )
+        .unwrap();
+        assert_reference(&indexed, &readable, query, &options, 0, 10);
+    }
+}
+
+#[test]
+fn withheld_part_postings_and_rows_are_never_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    seed(
+        &mut store,
+        FIRST,
+        &[
+            Note::new(0, "match matching match", "match"),
+            Note::new(1, "other", ""),
+        ],
+    );
+    let mut viewer = Viewer::new(&[0]);
+    let options = reference::Options {
+        prefix: true,
+        ..Default::default()
+    };
+    let run = |store: &Store, viewer: &mut Viewer| {
+        search(
+            &mut store.reader().unwrap(),
+            &source(FIRST),
+            viewer,
+            "match match",
+            &options,
+            window(10),
+            RowMode::Strict,
+        )
+        .unwrap()
+    };
+    let baseline = run(&store, &mut viewer);
+    assert_eq!(
+        baseline.work,
+        search::Work {
+            parts_read: 1,
+            postings_read: 7,
+            candidates_read: 1,
+            documents_read: 1
+        }
+    );
+    for first in (2..100_002).step_by(256) {
+        let hidden = (first..(first + 256).min(100_002))
+            .map(|n| {
+                let mut note = Note::new(n, "match matching match", "match");
+                note.existence = 8;
+                note.contribution = 8;
+                note
+            })
+            .collect::<Vec<_>>();
+        seed(&mut store, FIRST, &hidden);
+        store
+            .write(|writer| writer.merge_text_index(FIRST))
+            .unwrap();
+    }
+    let after = run(&store, &mut viewer);
+    assert_eq!(result_bits(&baseline), result_bits(&after));
+    assert_eq!(baseline.work, after.work);
+    assert_eq!(baseline.label, after.label);
+    assert_eq!(baseline.audit_required, after.audit_required);
+
+    let mut unrelated = Note::new(1, "match", "");
+    unrelated.key.relation = OTHER.relation.0;
+    let inspect = Connection::open(&path).unwrap();
+    inspect
+        .execute_batch(
+            "CREATE TRIGGER reject_search_member_insert BEFORE INSERT ON search_members BEGIN
+            SELECT RAISE(ABORT, 'unexpected search update');
+         END;",
+        )
+        .unwrap();
+    store.write(|writer| unrelated.write(writer)).unwrap();
+    let after_unrelated = run(&store, &mut viewer);
+    assert_eq!(result_bits(&baseline), result_bits(&after_unrelated));
+    assert_eq!(baseline.work, after_unrelated.work);
+}
+
+#[test]
+fn index_and_statistics_match_rebuild_through_changes_recovery_and_parking() {
+    use commonfabric_core_store::park::{ParkSchedule, ParkedSpace, SpaceLifecycle};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let mut notes = BTreeMap::<u64, Note>::new();
+    let mut viewer = Viewer::new(&[0, 1]);
+    let options = reference::Options {
+        prefix: true,
+        any: true,
+        ..Default::default()
+    };
+
+    for step in 0..36 {
+        let key = step * 7 % 13;
+        let prior = notes.get(&key).cloned();
+        let mut next = Note::new(
+            key,
+            ["blue", "black", "brown blå"][(step % 3) as usize],
+            "blue black",
+        );
+        next.position = step;
+        next.contribution = (step % 2) as u32;
+        let new = (step % 5 != 4 || prior.is_none()).then_some(next);
+        store
+            .write(|writer| change(writer, FIRST, prior.as_ref(), new.as_ref()))
+            .unwrap();
+        if let Some(new) = new {
+            notes.insert(key, new);
+        } else {
+            notes.remove(&key);
+        }
+
+        if step == 20 {
+            drop(store);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "leaves_a_search_write_uncommitted"])
+                .env("CF_CRASH_TEXT_SEARCH_DB", &path)
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(71));
+            store = Store::open(&path).unwrap();
+        }
+
+        // Rebuild in separate transactions as an index added by a plan upgrade.
+        store
+            .write(|writer| writer.begin_text_rebuild(SECOND))
+            .unwrap();
+        assert!(matches!(
+            search(
+                &mut store.reader().unwrap(),
+                &source(SECOND),
+                &mut viewer,
+                "bl",
+                &options,
+                window(30),
+                RowMode::Strict,
+            ),
+            Err(SearchError::NeedsRebuild)
+        ));
+        for group in notes.values().collect::<Vec<_>>().chunks(7) {
+            store
+                .write(|writer| {
+                    for note in group {
+                        let projection = note.project().unwrap();
+                        writer.change_text_index(SECOND, None, Some(&projection))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        store
+            .write(|writer| writer.finish_text_rebuild(SECOND))
+            .unwrap();
+        let mut reader = store.reader().unwrap();
+        let original = search(
+            &mut reader,
+            &source(FIRST),
+            &mut viewer,
+            "bl",
+            &options,
+            window(30),
+            RowMode::Strict,
+        )
+        .unwrap();
+        let rebuilt = search(
+            &mut reader,
+            &source(SECOND),
+            &mut viewer,
+            "bl",
+            &options,
+            window(30),
+            RowMode::Strict,
+        )
+        .unwrap();
+        let mut ordered = notes.values().collect::<Vec<_>>();
+        ordered.sort_by_key(|note| note.position);
+        assert_reference(&original, &ordered, "bl", &options, 0, 30);
+        assert_eq!(result_bits(&original), result_bits(&rebuilt));
+        assert_eq!(original.work, rebuilt.work);
+
+        let inspect = Connection::open(&path).unwrap();
+        let statistics = |index: Index| {
+            let mut statement = inspect
+                .prepare(
+                    "SELECT conf, field, n_rows, n_tokens FROM search_parts
+                 JOIN search_stats USING (part) WHERE idx = ? ORDER BY conf, field",
+                )
+                .unwrap();
+            statement
+                .query_map([index.id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(statistics(FIRST), statistics(SECOND));
+    }
+
+    // Undo a committed move, then verify it survives each park and wake.
+    let prior = notes.get(&0).unwrap().clone();
+    let mut moved = prior.clone();
+    moved.position += 1000;
+    store
+        .write(|writer| change(writer, FIRST, Some(&prior), Some(&moved)))
+        .unwrap();
+    store
+        .write(|writer| change(writer, FIRST, Some(&moved), Some(&prior)))
+        .unwrap();
+    store.park().unwrap();
+
+    let mut lifecycle = SpaceLifecycle::new(ParkedSpace::new(path));
+    for _ in 0..2 {
+        let mut ordered = notes.values().collect::<Vec<_>>();
+        ordered.sort_by_key(|note| note.position);
+        let (actual, _) = lifecycle
+            .open_space(0, |_| Ok(()))
+            .unwrap()
+            .read(|snapshot| {
+                let mut access = Access {
+                    known_existence: &viewer.existence,
+                    readable: &viewer.readable,
+                    dictionary: &mut viewer.dictionary,
+                    mode: RowMode::Strict,
+                };
+                Ok(snapshot
+                    .search_text(
+                        &source(FIRST),
+                        &mut access,
+                        &Text::from("bl"),
+                        &options,
+                        window(30),
+                        |snapshot, _, key| stored_fields(snapshot, key),
+                    )
+                    .unwrap())
+            })
+            .unwrap();
+        assert_reference(&actual, &ordered, "bl", &options, 0, 30);
+        lifecycle
+            .park(&ParkSchedule::default(), |_| Ok(()))
+            .unwrap();
+        assert!(lifecycle.is_parked());
+    }
+}
+
+#[test]
+#[ignore = "child process entry point for text search crash recovery"]
+fn leaves_a_search_write_uncommitted() {
+    let Some(path) = std::env::var_os("CF_CRASH_TEXT_SEARCH_DB") else {
+        return;
+    };
+    let mut store = Store::open(path).unwrap();
+    store
+        .write::<()>(|writer| {
+            let note = Note::new(2000, "blue", "blow");
+            change(writer, FIRST, None, Some(&note))?;
+            std::process::exit(71);
+        })
+        .unwrap();
+}
+
+#[test]
+fn removal_erases_old_tokens_from_database_and_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let setup = Connection::open(&path).unwrap();
+    setup
+        .execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+        .unwrap();
+    drop(setup);
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    const FIRST_TOKEN: &str = "orchidplainswoodpeckerjanuary";
+    const NEXT_TOKEN: &str = "basaltmountainsalamanderseptember";
+    let first = Note::new(1, FIRST_TOKEN, "");
+    let second = Note::new(1, NEXT_TOKEN, "");
+    store
+        .write(|writer| change(writer, FIRST, None, Some(&first)))
+        .unwrap();
+
+    let db = Connection::open(&path).unwrap();
+    let uses_secure_delete: i64 = db
+        .query_row(
+            "SELECT v FROM search_00000001_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(uses_secure_delete, 1);
+    let wal = path.with_extension("sqlite-wal");
+    let contains = |path: &Path, needle: &str| {
+        std::fs::read(path)
+            .unwrap_or_default()
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+    };
+    assert!(contains(&path, FIRST_TOKEN) || contains(&wal, FIRST_TOKEN));
+    store
+        .write(|writer| change(writer, FIRST, Some(&first), Some(&second)))
+        .unwrap();
+    assert!(contains(&path, NEXT_TOKEN) || contains(&wal, NEXT_TOKEN));
+    store
+        .write(|writer| change(writer, FIRST, Some(&second), None))
+        .unwrap();
+
+    db.execute_batch("PRAGMA incremental_vacuum; PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    for token in [FIRST_TOKEN, NEXT_TOKEN] {
+        assert!(!contains(&path, token), "{token} remains in SQLite");
+        assert!(!contains(&wal, token), "{token} remains in WAL");
+    }
+}
+
+#[test]
+fn score_and_existence_labels_join_all_counted_classes_and_skip_requires_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let mut labeled = Note::new(1, "other words", "");
+    labeled.contribution = 1;
+    let mut blocked = Note::new(2, "match match", "");
+    blocked.contribution = 2;
+    let mut hit = Note::new(0, "match", "");
+    hit.contribution = 3;
+    seed(&mut store, FIRST, &[hit.clone(), labeled, blocked]);
+    let mut reader = store.reader().unwrap();
+    let mut viewer = Viewer::new(&[0, 1, 3]);
+    let options = reference::Options::default();
+    assert!(matches!(
+        search(
+            &mut reader,
+            &source(FIRST),
+            &mut viewer,
+            "match",
+            &options,
+            window(10),
+            RowMode::Strict
+        ),
+        Err(SearchError::Withheld)
+    ));
+    let skipped = search(
+        &mut reader,
+        &source(FIRST),
+        &mut viewer,
+        "match",
+        &options,
+        window(10),
+        RowMode::Skip,
+    )
+    .unwrap();
+    let expected = viewer
+        .dictionary
+        .join_ids(&viewer.readable[&1], &viewer.readable[&3])
+        .unwrap();
+    assert_eq!(skipped.label, expected);
+    assert!(skipped.audit_required);
+    assert_eq!(skipped.work.candidates_read, 1);
+    assert_eq!(skipped.work.postings_read, 1);
+    assert_eq!(skipped.work.parts_read, 2);
+    assert_eq!(skipped.hits[0].cursor.row, hit.key);
+}
+
+#[test]
+fn union_scores_composed_maps_and_filter_parts_as_one_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    create(&mut store, SECOND);
+
+    // Compose a row-local mapping with field extraction, and a fixed
+    // predicate with one parameter comparison. Each branch has its own index.
+    let map_fields = |mut fields: Vec<Text>| {
+        let title = String::from_utf16(&fields[0].to_utf16()).unwrap();
+        fields[0] = Text::from(format!("{} {}", title.to_uppercase(), title).as_str());
+        fields
+    };
+    let map = |note: &Note| {
+        let mut mapped = note.clone();
+        mapped.fields = map_fields(mapped.fields);
+        mapped
+    };
+    let mut notes = (0..40)
+        .map(|number| {
+            let mut note = Note::new(
+                number,
+                if number % 3 == 0 { "news" } else { "newspaper" },
+                "new notes",
+            );
+            note.room = vec![(number % 2) as u8];
+            note.active = number % 5 != 4;
+            if number % 7 < 3 {
+                note.key.relation = OTHER.relation.0;
+            }
+            note
+        })
+        .collect::<Vec<_>>();
+    let index = |note: &Note| {
+        if note.key.relation == NOTES.relation.0 {
+            FIRST
+        } else {
+            SECOND
+        }
+    };
+    let apply = |writer: &Writer<'_>, old: Option<&Note>, new: &Note| {
+        let old_map = old.map(map);
+        let projected = map(new);
+        writer.change_text_index(
+            index(new),
+            old_map.as_ref().and_then(Note::project).as_ref(),
+            projected.project().as_ref(),
+        )?;
+        new.write(writer)
+    };
+    store
+        .write(|writer| {
+            for note in &notes {
+                apply(writer, None, note)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut viewer = Viewer::new(&[0]);
+    let mut reader = store.reader().unwrap();
+    let options = reference::Options {
+        prefix: true,
+        ..Default::default()
+    };
+    let inspect = Connection::open(&path).unwrap();
+    let version = || {
+        inspect
+            .query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    for step in 0..12 {
+        let previous = notes[step].clone();
+        notes[step].active = !previous.active;
+        notes[step].room[0] ^= 1;
+        store
+            .write(|writer| apply(writer, Some(&previous), &notes[step]))
+            .unwrap();
+        let before = version();
+        for room in [0, 1] {
+            let equality = [room];
+            let sources = [
+                Source {
+                    index: FIRST,
+                    equality: &equality,
+                },
+                Source {
+                    index: SECOND,
+                    equality: &equality,
+                },
+            ];
+            let mapped = [FIRST, SECOND]
+                .into_iter()
+                .flat_map(|branch| {
+                    notes
+                        .iter()
+                        .filter(move |note| {
+                            index(note) == branch && note.active && note.room == equality
+                        })
+                        .map(map)
+                })
+                .collect::<Vec<_>>();
+            let mut access = Access {
+                known_existence: &viewer.existence,
+                readable: &viewer.readable,
+                dictionary: &mut viewer.dictionary,
+                mode: RowMode::Strict,
+            };
+            let actual = reader
+                .read(|snapshot| {
+                    Ok(snapshot.search_text(
+                        &sources,
+                        &mut access,
+                        &Text::from("new new"),
+                        &options,
+                        window(7),
+                        |snapshot, _, key| stored_fields(snapshot, key).map(map_fields),
+                    ))
+                })
+                .unwrap()
+                .unwrap();
+            assert_reference(
+                &actual,
+                &mapped.iter().collect::<Vec<_>>(),
+                "new new",
+                &options,
+                0,
+                7,
+            );
+            assert_eq!(actual.work.parts_read, 2);
+            assert_eq!(actual.work.candidates_read, mapped.len());
+            // Every mapped row has one exact "new" and three prefix matches.
+            assert_eq!(actual.work.postings_read, mapped.len() * 4);
+        }
+        assert_eq!(version(), before);
+    }
+}
+
+#[test]
+#[ignore = "run in release mode to measure cold and warm SQLite search"]
+fn benchmark_10_000_topics() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("topics.sqlite"));
+    create(&mut store, FIRST);
+    let options = reference::Options::default();
+    let dictionary = [
+        "thread",
+        "notes",
+        "conversation",
+        "action",
+        "agenda",
+        "decision",
+        "project",
+        "summary",
+    ];
+    for low in (0..10_000).step_by(32) {
+        let notes = (low..(low + 32).min(10_000))
+            .map(|id| {
+                let mut body = (0..199)
+                    .map(|position| dictionary[(id + position) % dictionary.len()])
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                use std::fmt::Write;
+                write!(body, " topic{id}").unwrap();
+                Note::new(
+                    id as u64,
+                    if id % 97 == 0 {
+                        "archipelago topic"
+                    } else {
+                        "general topic"
+                    },
+                    &body,
+                )
+            })
+            .collect::<Vec<_>>();
+        seed(&mut store, FIRST, &notes);
+        if low % (32 * 8) == 0 {
+            store
+                .write(|writer| writer.merge_text_index(FIRST))
+                .unwrap();
+        }
+    }
+    let mut viewer = Viewer::new(&[0]);
+    let mut cold = Vec::new();
+    let mut warm = Vec::new();
+    for _ in 0..21 {
+        let mut reader = store.reader().unwrap();
+        for timings in [&mut cold, &mut warm] {
+            let start = Instant::now();
+            let result = search(
+                &mut reader,
+                &source(FIRST),
+                &mut viewer,
+                "archipelago",
+                &options,
+                window(20),
+                RowMode::Strict,
+            )
+            .unwrap();
+            timings.push(start.elapsed());
+            assert_eq!(
+                result.work,
+                search::Work {
+                    parts_read: 1,
+                    postings_read: 104,
+                    candidates_read: 104,
+                    documents_read: 20
+                }
+            );
+        }
+    }
+    cold.sort_unstable();
+    warm.sort_unstable();
+    println!(
+        "10,000 topics, 200 words each: median cold pager {:?}, warm pager {:?} (104 postings, 104 candidates, 20 rows loaded)",
+        cold[cold.len() / 2],
+        warm[warm.len() / 2]
+    );
+    assert!(warm[warm.len() / 2] < Duration::from_millis(5));
+    assert!(cold[cold.len() / 2] < Duration::from_millis(5));
+}
+
+#[test]
+fn sqlite_reports_its_version_and_refuses_extension_loading() {
+    let db = Connection::open_in_memory().unwrap();
+    let version: String = db
+        .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(search::sqlite_version(), version);
+    assert!(rusqlite::version_number() >= 3_042_000);
+    let error = db
+        .query_row("SELECT load_extension('')", [], |_| Ok(()))
+        .unwrap_err();
+    let message = error.to_string();
+    let omit_requested = option_env!("LIBSQLITE3_FLAGS")
+        .is_some_and(|flags| flags.contains("SQLITE_OMIT_LOAD_EXTENSION"));
+    assert!(
+        message.contains("no such function: load_extension")
+            || (!omit_requested && message.contains("not authorized")),
+        "{message}"
+    );
+}
