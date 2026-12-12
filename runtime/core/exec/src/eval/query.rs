@@ -1,10 +1,8 @@
 //! Recomputing query graph, with per-read work accounting.
 
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, HashMap},
-    rc::Rc,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+use std::{cmp::Ordering, collections::HashMap, rc::Rc};
 
 use crate::runtime::{ExecutionOrigin, QueryCursor, QueryOrder};
 use commonfabric_core_ir::{
@@ -90,6 +88,7 @@ pub(super) fn recompute(
         labels,
         budget,
         counts,
+        #[cfg(not(target_arch = "wasm32"))]
         None,
     )
 }
@@ -103,7 +102,7 @@ pub(super) fn evaluate(
     labels: &mut LabelDictionary,
     budget: u64,
     counts: &mut EvalCounters,
-    grouped_counts: Option<BTreeMap<Id, i64>>,
+    #[cfg(not(target_arch = "wasm32"))] grouped_counts: Option<BTreeMap<Id, i64>>,
 ) -> Result<QueryOutput, Refusal> {
     counts.query_evaluations += 1;
     counts.unavailable = None;
@@ -114,6 +113,7 @@ pub(super) fn evaluate(
         counts,
         fuel: Fuel::new(budget),
         queries: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
         grouped_counts,
         row_bytes: 0,
         unavailable: Vec::new(),
@@ -154,6 +154,7 @@ struct Read<'a, 'b> {
     observation: TimedLabel,
     fuel: Fuel,
     queries: Vec<QueryId>,
+    #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
@@ -498,16 +499,21 @@ impl Read<'_, '_> {
                 Ok(output)
             }
             Operator::Sort { from, compare } => {
-                let mut sorted = rows(from).to_vec();
+                // Keep the comparator's merge schedule and fuel charges,
+                // moving indices instead of cloning labeled rows each pass.
+                let input = rows(from);
+                let mut sorted: Vec<_> = (0..input.len()).collect();
+                let mut merged = Vec::with_capacity(input.len());
                 let mut width = 1;
                 while width < sorted.len() {
                     self.charge(sorted.len())?;
-                    let mut merged = Vec::with_capacity(sorted.len());
+                    merged.clear();
                     for pair in sorted.chunks(width * 2) {
                         let split = width.min(pair.len());
                         let mut left = pair[..split].iter().peekable();
                         let mut right = pair[split..].iter().peekable();
-                        while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+                        while let (Some(&&i), Some(&&j)) = (left.peek(), right.peek()) {
+                            let (a, b) = (&input[i], &input[j]);
                             self.observe(&a.record.label)?;
                             self.observe(&b.record.label)?;
                             let after = match (&*a.record.value, &*b.record.value) {
@@ -524,18 +530,23 @@ impl Read<'_, '_> {
                                         > 0.0
                                 }
                             };
-                            merged.extend(if after { right.next() } else { left.next() }.cloned());
+                            merged.extend(if after { right.next() } else { left.next() }.copied());
                         }
-                        merged.extend(left.cloned());
-                        merged.extend(right.cloned());
+                        merged.extend(left.copied());
+                        merged.extend(right.copied());
                     }
-                    sorted = merged;
+                    std::mem::swap(&mut sorted, &mut merged);
                     width *= 2;
                 }
-                for (i, row) in sorted.iter_mut().enumerate() {
-                    row.order = Rc::new(QueryOrder::Ordinal(i as u64));
-                }
-                Ok(sorted)
+                Ok(sorted
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, source)| OutputRow {
+                        id: input[source].id,
+                        record: input[source].record.clone(),
+                        order: Rc::new(QueryOrder::Ordinal(i as u64)),
+                    })
+                    .collect())
             }
             Operator::Scan { relation } => self.scan(
                 *relation,
@@ -1984,6 +1995,7 @@ impl Evaluator<'_> {
             counts: counters,
             fuel: Fuel::new(fuel),
             queries: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             grouped_counts: None,
             row_bytes: 0,
             unavailable: Vec::new(),

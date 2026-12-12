@@ -98,7 +98,7 @@ struct Child {
 pub struct Composition {
     renderer: Renderer,
     root: Option<Mounted>,
-    children: BTreeMap<SlotRef, Child>,
+    children: PlanTable<SlotRef, Child>,
 }
 
 impl Composition {
@@ -118,9 +118,9 @@ impl Composition {
             fuel,
             renderer: self.renderer.clone(),
             previous: &self.children,
-            patterns: BTreeMap::new(),
-            replaced: BTreeSet::new(),
-            children: BTreeMap::new(),
+            patterns: PlanTable::new(),
+            replaced: HashSet::new(),
+            children: Default::default(),
             output: ComposedBatch::default(),
         };
         let mut root = self.root.clone();
@@ -137,7 +137,7 @@ impl Composition {
         self.renderer = frame.renderer;
         self.root = root;
         let output = frame.output;
-        self.children = frame.children;
+        self.children = frame.children.into_iter().collect();
         Ok(output)
     }
 
@@ -179,10 +179,10 @@ struct Frame<'a> {
     counters: &'a mut EvalCounters,
     fuel: u64,
     renderer: Renderer,
-    previous: &'a BTreeMap<SlotRef, Child>,
-    replaced: BTreeSet<InstanceRef>,
-    patterns: BTreeMap<PlanHash, BTreeMap<SubPlanUseId, FieldId>>,
-    children: BTreeMap<SlotRef, Child>,
+    previous: &'a PlanTable<SlotRef, Child>,
+    replaced: HashSet<InstanceRef>,
+    patterns: PlanTable<PlanHash, PlanTable<SubPlanUseId, FieldId>>,
+    children: Vec<(SlotRef, Child)>,
     output: ComposedBatch,
 }
 
@@ -289,10 +289,10 @@ impl Frame<'_> {
                 };
                 let mut target = sub.target.clone();
                 if matches!(target, SubPlanTarget::Reference { .. }) {
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        self.patterns.entry(request.plan)
-                    {
-                        let mut fields = BTreeMap::new();
+                    let pattern = if let Some(fields) = self.patterns.get(&request.plan) {
+                        fields.get(id).copied()
+                    } else {
+                        let mut fields = PlanTable::new();
                         for node in evaluator.plan().queries.values().flat_map(|q| &q.nodes) {
                             if let Operator::PerRowRef {
                                 sub_plan, pattern, ..
@@ -304,9 +304,11 @@ impl Frame<'_> {
                                 return Err(Refusal::InvalidInput);
                             }
                         }
-                        entry.insert(fields);
-                    }
-                    if let Some(&pattern) = self.patterns[&request.plan].get(id) {
+                        let pattern = fields.get(id).copied();
+                        self.patterns.insert(request.plan, fields);
+                        pattern
+                    };
+                    if let Some(pattern) = pattern {
                         let reference = row.ok_or(Refusal::Missing)?.field(pattern)?;
                         if !cfc::readable(reference, evaluator.session.clearance(), self.labels)
                             .map_err(|_| Refusal::Refused)?
@@ -480,7 +482,7 @@ impl Frame<'_> {
                 depth,
             )?;
         }
-        self.children.insert(address, current);
+        self.children.push((address, current));
         Ok(())
     }
 

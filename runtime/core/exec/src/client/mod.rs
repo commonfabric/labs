@@ -203,7 +203,7 @@ struct Pending {
     template: TemplateId,
     holes: PlanKeys<HoleId>,
     edits: Vec<Staged>,
-    allocations: BTreeMap<Id, (SiteId, u64)>,
+    allocations: PlanTable<Id, (SiteId, u64)>,
     causes: PlanTable<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
 }
@@ -454,7 +454,7 @@ impl BrowserCore {
                 views::restore(plan.executable(), &next, &mut self.labels)?;
                 projected.insert(delta.subscription, next);
             }
-            let rows = snapshot.confirmed.rows(delta.edits.clone());
+            let rows = snapshot.confirmed.rows(&delta.edits);
             if rows.len() > MAX_ROWS {
                 return Err(Refusal::Limit);
             }
@@ -1282,7 +1282,7 @@ impl BrowserCore {
         let mut world = image::materialize(
             policy,
             plan.executable(),
-            snapshot.confirmed.rows(Vec::new()),
+            snapshot.confirmed.rows(&[]),
             &mut self.labels,
             &self.classes,
         )?;

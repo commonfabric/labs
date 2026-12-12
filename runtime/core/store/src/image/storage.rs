@@ -133,31 +133,49 @@ impl<T> Clone for DirectoryNode<T> {
 }
 
 /// Sparse direct indexing with a bounded number of array reads and path copies.
-pub(super) struct Directory<T, const LEVELS: usize>(Option<DirectoryNode<T>>);
+/// A single chunk needs no branches. Each added level covers four more
+/// bits of the index, up to eight levels for a full-width field ID.
+pub(super) struct Directory<T> {
+    root: Option<DirectoryNode<T>>,
+    levels: usize,
+}
 
-impl<T, const LEVELS: usize> Default for Directory<T, LEVELS> {
+impl<T> Default for Directory<T> {
     fn default() -> Self {
-        Self(None)
+        Self {
+            root: None,
+            levels: 0,
+        }
     }
 }
 
-impl<T, const LEVELS: usize> Clone for Directory<T, LEVELS> {
+impl<T> Clone for Directory<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            root: self.root.clone(),
+            levels: self.levels,
+        }
     }
 }
 
-impl<T, const LEVELS: usize> Directory<T, LEVELS> {
+fn levels(index: u32) -> usize {
+    (u32::BITS - index.leading_zeros()).div_ceil(4) as usize
+}
+
+impl<T> Directory<T> {
     pub(super) fn get(&self, index: u32) -> Option<&Arc<Allocation<T>>> {
-        let mut node = self.0.as_ref()?;
-        for level in (0..LEVELS).rev() {
+        if levels(index) > self.levels {
+            return None;
+        }
+        let mut node = self.root.as_ref()?;
+        for level in (0..self.levels).rev() {
             let DirectoryNode::Branch(branch) = node else {
-                unreachable!("Directory depth is fixed")
+                unreachable!("Directory depth matches the root")
             };
             node = branch[digit(index, level)].as_ref()?;
         }
         let DirectoryNode::Leaf(leaf) = node else {
-            unreachable!("Directory depth is fixed")
+            unreachable!("Directory depth matches the root")
         };
         Some(leaf)
     }
@@ -171,13 +189,22 @@ impl<T, const LEVELS: usize> Directory<T, LEVELS> {
     where
         T: Clone,
     {
-        let mut node = &mut self.0;
-        for level in (0..LEVELS).rev() {
+        let required = levels(index);
+        while self.levels < required {
+            if let Some(previous) = self.root.take() {
+                let mut children = std::array::from_fn(|_| None);
+                children[0] = Some(previous);
+                self.root = Some(DirectoryNode::Branch(accounting.allocate(children, 0)));
+            }
+            self.levels += 1;
+        }
+        let mut node = &mut self.root;
+        for level in (0..self.levels).rev() {
             let branch = node.get_or_insert_with(|| {
                 DirectoryNode::Branch(accounting.allocate(std::array::from_fn(|_| None), 0))
             });
             let DirectoryNode::Branch(branch) = branch else {
-                unreachable!("Directory depth is fixed")
+                unreachable!("Directory depth matches the root")
             };
             node = &mut Arc::make_mut(branch)[digit(index, level)];
         }
@@ -185,7 +212,7 @@ impl<T, const LEVELS: usize> Directory<T, LEVELS> {
             let (value, buffers) = create();
             DirectoryNode::Leaf(accounting.allocate(value, buffers))
         }) else {
-            unreachable!("Directory depth is fixed")
+            unreachable!("Directory depth matches the root")
         };
         Arc::make_mut(leaf)
     }
@@ -205,7 +232,7 @@ impl<T, const LEVELS: usize> Directory<T, LEVELS> {
             }
         }
 
-        self.0.as_ref().map_or(0, |node| walk(node, &children))
+        self.root.as_ref().map_or(0, |node| walk(node, &children))
     }
 }
 
@@ -240,6 +267,33 @@ impl<K, V> Clone for Map<K, V> {
 }
 
 impl<K, V> Map<K, V> {
+    /// Builds a balanced tree in one pass over strictly increasing keys.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) fn from_sorted(arena: &MemoryAccounting, entries: &[(K, V)]) -> Self
+    where
+        K: Copy,
+        V: Copy,
+    {
+        if entries.is_empty() {
+            return Self::default();
+        }
+        let mid = entries.len() / 2;
+        let (key, value) = entries[mid];
+        let left = Self::from_sorted(arena, &entries[..mid]).0;
+        let right = Self::from_sorted(arena, &entries[mid + 1..]).0;
+        let height = 1 + height(&left).max(height(&right));
+        Self(Some(arena.allocate(
+            Node {
+                key,
+                value,
+                left,
+                right,
+                height,
+            },
+            0,
+        )))
+    }
+
     pub(super) fn shares_root(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Some(left), Some(right)) => Arc::ptr_eq(left, right),

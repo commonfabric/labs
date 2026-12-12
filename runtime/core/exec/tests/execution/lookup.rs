@@ -710,3 +710,34 @@ fn changing_order_membership_and_clearance_cannot_reuse_stale_hits() {
     w.rows.get_mut(&key(&id, 11)).unwrap().existence = hidden;
     assert!(compare(&plan, &w, &mut labels, 7, 10000).0.is_err());
 }
+
+#[test]
+fn tied_occurrences_and_missing_order_entries_preserve_refresh_and_fallback() {
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[11; 32]);
+    let mut w = data(&labels, 67);
+    let plan = plan(Form::Direct);
+    for i in 0..67 {
+        w.row_order
+            .insert(key(&identity, i), (i % 3, labels.public()));
+    }
+    // An order can outlive its row. It cannot shift the next live row's position.
+    w.rows.remove(&key(&identity, 5));
+    let (out, counts) = compare(&plan, &w, &mut labels, 7, 100_000);
+    assert_eq!(out.unwrap().1.len(), 1);
+    assert_eq!(counts.index_rows, 66);
+    for i in [0, 18, 41, 66] {
+        w.rows
+            .get_mut(&key(&identity, i))
+            .unwrap()
+            .fields
+            .insert(KEY, Datum::new(Value::Int(7), labels.public()));
+    }
+    let (out, counts) = compare(&plan, &w, &mut labels, 7, 100_000);
+    assert_eq!(out.unwrap().1.len(), 5);
+    assert_eq!(counts.index_rows, 4);
+    w.row_order.remove(&key(&identity, 7));
+    let (out, counts) = compare(&plan, &w, &mut labels, 7, 100_000);
+    assert_eq!(out.unwrap().1.last().unwrap().0, key(&identity, 7).id);
+    assert_eq!(counts.rows_scanned, 66);
+}

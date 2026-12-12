@@ -280,3 +280,101 @@ fn a_reader_sees_only_committed_batches_and_abort_restores_the_root() {
     image.publish_durable();
     assert_eq!(reader.durable().positions().batch, 1);
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[test]
+fn sorted_load_preserves_sparse_columns_and_slot_identity_across_edits() {
+    let arena = MemoryAccounting::default();
+    let spec = RelationColumnSpec {
+        fields: PlanTable::from([
+            (1, FieldKind::Value(Kind::Text)),
+            (2, FieldKind::Value(Kind::Compound)),
+            (3, FieldKind::Ref(RELATION)),
+        ]),
+        indexes: PlanTable::from([(
+            Index::Declared(1),
+            vec![OrderKey {
+                column: OrderColumn::Field(1),
+                descending: false,
+            }],
+        )]),
+    };
+    let row = |n: u32| {
+        let mut fields = PlanTable::from([
+            (
+                2,
+                Value::Array(vec![
+                    None,
+                    Some(Value::Union(n, Some(Box::new(Value::Int(-1))))),
+                ]),
+            ),
+            (3, Value::Ref(id(0))),
+        ]);
+        if !n.is_multiple_of(3) {
+            fields.insert(1, Value::text(&Text::from_utf16(&[0xd800, n as u16])));
+        }
+        Row {
+            id: id(n),
+            fields,
+            field_labels: PlanTable::from([(1, n)]),
+            reference_labels: PlanTable::from([(
+                3,
+                ReferenceLabels {
+                    supplier: n,
+                    ..Default::default()
+                },
+            )]),
+            visibility: PlanTable::from([(Index::Declared(1), n % 2)]),
+            ..Row::default()
+        }
+    };
+    let rows: Vec<_> = (0..513).map(row).collect();
+    let mut image = RelationImage::from_sorted_rows(&arena, RELATION, &spec, rows.clone()).unwrap();
+    let expected = arena.build_relation(RELATION, &spec, rows).unwrap();
+    for slot in expected.slots() {
+        assert_eq!(image.row(slot), expected.row(slot));
+    }
+    let window = || Window {
+        index: Index::Declared(1),
+        class: 1,
+        prefix: &[],
+        reverse: true,
+        limit: 35,
+    };
+    assert_eq!(
+        image.window(window()).unwrap(),
+        expected.window(window()).unwrap()
+    );
+    drop(expected);
+    let previous = image.clone();
+    image.upsert(&row(513)).unwrap();
+    assert_eq!(image.slot(&id(513)), Some(Slot(513)));
+    assert_eq!(previous.slot(&id(513)), None);
+    assert_eq!(previous.row(Slot(512)), Some(row(512)));
+    drop((image, previous));
+    assert_eq!(arena.total_bytes(), 0);
+    for invalid in [vec![row(2), row(1)], vec![row(3), row(3)]] {
+        assert!(RelationImage::from_sorted_rows(&arena, RELATION, &spec, invalid).is_err());
+        assert_eq!(arena.total_bytes(), 0);
+    }
+}
+
+#[test]
+fn growing_directories_preserve_snapshots_and_distinguish_high_bits() {
+    let arena = MemoryAccounting::default();
+    let mut directory = storage::Directory::default();
+    for index in [0, 1, 15, 16, 255, 256, 65536, u32::MAX] {
+        assert!(directory.get(index).is_none());
+        let snapshot = directory.clone();
+        directory.edit(index, &arena, || (index, 0));
+        assert!(snapshot.get(index).is_none());
+        assert_eq!(***directory.get(index).unwrap(), index);
+        assert_eq!(***directory.get(0).unwrap(), 0);
+    }
+    let snapshot = directory.clone();
+    **directory.edit(0, &arena, || unreachable!()) = 9;
+    assert_eq!(***snapshot.get(0).unwrap(), 0);
+    assert_eq!(***directory.get(0).unwrap(), 9);
+    drop(snapshot);
+    assert_eq!(directory.bytes(|_| 0), arena.total_bytes());
+}

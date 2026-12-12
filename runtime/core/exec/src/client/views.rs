@@ -13,7 +13,7 @@ use commonfabric_core_store::schema::Value as Stored;
 pub struct Output {
     pub existence: Label,
     pub rows: Vec<Row>,
-    pub support: BTreeMap<crate::RowKey, Row>,
+    pub support: crate::runtime::RowTable<Row>,
 }
 /// Zero is the subscription window. Positive ordinals identify distinct
 /// list windows in the verified template table, shared by both builds.
@@ -241,7 +241,7 @@ pub fn pack(
             })
         })
         .collect::<Result<_, Refusal>>()?;
-    let mut support = BTreeMap::new();
+    let mut support = crate::runtime::RowTable::default();
     // An application receives a row reference in its parent window. Include
     // the direct target only, with membership and field evidence intact.
     let captured = application_fields(plan, id);
@@ -365,8 +365,8 @@ pub(super) fn restore_support(
     image: &Image,
     sub: &Subscription,
     labels: &mut LabelDictionary,
-) -> Result<BTreeMap<crate::RowKey, crate::Row>, Refusal> {
-    let mut rows = BTreeMap::new();
+) -> Result<crate::runtime::RowTable<crate::Row>, Refusal> {
+    let mut rows = crate::runtime::RowTable::default();
     for (key, row) in image.values().flat_map(|o| &o.support) {
         let relation = plan.relations.get(&key.relation).ok_or(Refusal::Missing)?;
         let existence = labels
@@ -519,7 +519,7 @@ pub fn diff(old: &Image, next: &Image) -> Changes {
         let previous = before.iter().map(|r| (r.id, r)).collect::<PlanMap<_, _>>();
         let remaining = after.iter().map(|r| r.id).collect::<PlanSet<_>>();
         let mut edits = vec![];
-        let empty = BTreeMap::new();
+        let empty = crate::runtime::RowTable::default();
         let prior = old.get(&id).map_or(&empty, |o| &o.support);
         let current = next.get(&id).map_or(&empty, |o| &o.support);
         for (key, row) in current {

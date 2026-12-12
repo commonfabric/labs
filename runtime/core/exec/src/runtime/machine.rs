@@ -20,20 +20,24 @@ mod state;
 const MAX_CALLS: usize = 16;
 const MAX_FRAMES: usize = 64;
 
-enum Failure {
+// A step propagates faults through many instruction arms. Keep the
+// payload out of the success path and allocate only on the first failure.
+struct Failure(Box<FailureKind>);
+
+enum FailureKind {
     Run(RunFault),
     Policy(PolicyError),
 }
 
 impl From<RunFault> for Failure {
     fn from(value: RunFault) -> Self {
-        Self::Run(value)
+        Self(Box::new(FailureKind::Run(value)))
     }
 }
 
 impl From<PolicyError> for Failure {
     fn from(value: PolicyError) -> Self {
-        Self::Policy(value)
+        Self(Box::new(FailureKind::Policy(value)))
     }
 }
 
@@ -201,8 +205,11 @@ pub(crate) fn execute(
     })();
     let result = match result {
         Ok(value) => Ok(value),
-        Err(Failure::Policy(error)) => return Err(error),
-        Err(Failure::Run(fault)) => {
+        Err(Failure(cause)) => {
+            let fault = match *cause {
+                FailureKind::Policy(error) => return Err(error),
+                FailureKind::Run(fault) => fault,
+            };
             vm.overlay.staged.clear();
             let label = vm.operation_label()?;
             vm.observe(&label)?;

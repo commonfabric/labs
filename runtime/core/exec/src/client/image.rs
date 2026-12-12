@@ -228,7 +228,19 @@ impl Confirmed {
         }
     }
 
-    pub fn rows(&self, edits: Vec<RowEdit>) -> Vec<ConfirmedRow> {
+    pub fn rows(&self, edits: &[RowEdit]) -> Vec<ConfirmedRow> {
+        // Relations and their live slots are already in key order. Sort only
+        // edits, keeping the last one for each key, then merge the two streams.
+        let changes: PlanMap<_, _> = edits
+            .iter()
+            .map(|edit| match edit {
+                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
+                    ((row.relation, row.row.id), Some(row.as_ref()))
+                }
+                RowEdit::Remove { relation, id } => ((*relation, *id), None),
+            })
+            .collect();
+        let mut changes = changes.into_iter().peekable();
         let mut rows = Vec::new();
         for &relation in &self.relations {
             let key = RelationKey {
@@ -237,29 +249,21 @@ impl Confirmed {
             };
             if let Some(image) = self.image.sequenced().relation(key) {
                 for slot in image.slots() {
-                    if let Some(row) = image.row(slot) {
-                        rows.push(((relation, row.id), Some(ConfirmedRow { relation, row })));
+                    let Some(row) = image.row(slot) else { continue };
+                    let key = (relation, row.id);
+                    while let Some((_, edit)) = changes.next_if(|(id, _)| *id < key) {
+                        rows.extend(edit.cloned());
+                    }
+                    if let Some((_, edit)) = changes.next_if(|(id, _)| *id == key) {
+                        rows.extend(edit.cloned());
+                    } else {
+                        rows.push(ConfirmedRow { relation, row });
                     }
                 }
             }
         }
-        for edit in edits {
-            match edit {
-                RowEdit::Put(row) | RowEdit::PutSupport(row) => {
-                    rows.push(((row.relation, row.row.id), Some(*row)));
-                }
-                RowEdit::Remove { relation, id } => {
-                    rows.push(((relation, id), None));
-                }
-            }
-        }
-        // Stable key ordering keeps the final edit for each row, including
-        // a removal, without shifting the entire window on each edit.
-        rows.into_iter()
-            .collect::<PlanMap<_, _>>()
-            .into_values()
-            .flatten()
-            .collect()
+        rows.extend(changes.filter_map(|(_, edit)| edit.cloned()));
+        rows
     }
 }
 
@@ -391,7 +395,7 @@ pub fn update_rows(
                 .row_order
                 .insert(key.clone(), (u64::from_be_bytes(bytes), existence.clone()));
         }
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(row.fields.len());
         for (id, value) in row.fields {
             let id = FieldId(id);
             let field = definition.fields.get(&id).ok_or(Refusal::InvalidInput)?;
@@ -465,9 +469,22 @@ fn bind_inputs(
         if !relation.fields.contains_key(&field.field) || !plan.inputs.contains_key(&input) {
             return Err(Refusal::InvalidInput);
         }
-        if relation.scope == Scope::PerSession
-            && !world.rows.keys().any(|key| key.relation == field.relation)
-        {
+        // A singleton is decided by the first two keys of its own range.
+        let existing = {
+            let mut rows = world
+                .rows
+                .range(RowKey::start(field.relation)..)
+                .map(|(key, _)| key)
+                .take_while(|key| key.relation == field.relation);
+            let first = rows.next().cloned();
+            if rows.next().is_some() {
+                return Err(Refusal::InvalidInput);
+            }
+            first
+        };
+        let key = if let Some(key) = existing {
+            key
+        } else if relation.scope == Scope::PerSession {
             // Session state starts at its declared defaults and never travels in a release.
             let key = session_key(plan, field.relation, policy.partition);
             let mut fields = PlanTable::new();
@@ -494,14 +511,12 @@ fn bind_inputs(
             );
             world
                 .partitions
-                .insert(key, policy.partition.to_le_bytes().to_vec());
-        }
-        let mut rows = world.rows.keys().filter(|k| k.relation == field.relation);
-        let row = rows.next().ok_or(Refusal::Missing)?;
-        if rows.next().is_some() {
-            return Err(Refusal::InvalidInput);
-        }
-        world.inputs.insert(input, (row.clone(), field.field));
+                .insert(key.clone(), policy.partition.to_le_bytes().to_vec());
+            key
+        } else {
+            return Err(Refusal::Missing);
+        };
+        world.inputs.insert(input, (key, field.field));
     }
     Ok(())
 }
@@ -653,4 +668,66 @@ pub(super) fn decode(
         _ => return Err(Refusal::InvalidInput),
     };
     Ok(Datum::new(value, label.clone()))
+}
+
+#[test]
+fn confirmed_rows_merge_last_edits_in_relation_and_id_order() {
+    let relation = RelationId(1);
+    let lineage = LineageId([0; 32]);
+    let mut image = image::MemoryImage::new(Default::default());
+    let row = |id, version| image::Row {
+        id: [id; 32],
+        version,
+        ..Default::default()
+    };
+    let loaded = image
+        .accounting()
+        .build_relation(
+            RelationKey { relation, lineage },
+            &Default::default(),
+            [row(4, 1), row(2, 1), row(6, 1)],
+        )
+        .unwrap();
+    image
+        .install_relation(loaded, &Default::default(), &[])
+        .unwrap();
+    let confirmed = Confirmed {
+        image,
+        relations: vec![relation],
+        principals: Default::default(),
+        lineage,
+    };
+    let put = |relation, id, version| {
+        RowEdit::Put(Box::new(ConfirmedRow {
+            relation,
+            row: row(id, version),
+        }))
+    };
+    let edits = [
+        put(relation, 4, 2),
+        put(RelationId(2), 2, 1),
+        put(relation, 3, 1),
+        RowEdit::Remove {
+            relation,
+            id: [4; 32],
+        },
+        RowEdit::Remove {
+            relation,
+            id: [6; 32],
+        },
+        put(relation, 6, 3),
+        put(RelationId(0), 2, 1),
+    ];
+    let keys = |edits: &[RowEdit]| {
+        confirmed
+            .rows(edits)
+            .into_iter()
+            .map(|r| (r.relation.0, r.row.id[0], r.row.version))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        keys(&edits),
+        [(0, 2, 1), (1, 2, 1), (1, 3, 1), (1, 6, 3), (2, 2, 1)]
+    );
+    assert_eq!(keys(&[]), [(1, 2, 1), (1, 4, 1), (1, 6, 1)]);
 }

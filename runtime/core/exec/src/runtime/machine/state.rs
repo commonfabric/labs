@@ -59,14 +59,13 @@ impl Machine<'_, '_, '_> {
             .map_err(|_| RunFault::PolicyUnavailable.into())
     }
 
-    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<Option<Row>> {
+    pub(super) fn existence(&mut self, key: &RowKey, link: &Datum) -> Step<&Row> {
         self.overlay.reads.rows.insert(key.clone());
         let relation = self.relation_existence(key.relation)?;
         let label = self.labels.join_ids(&relation, &link.label)?;
         self.use_read_label(&label)?;
-        let row = self.row(key).cloned();
-        let last_existence = row
-            .as_ref()
+        let last_existence = self
+            .row(key)
             .map(|row| &row.existence)
             .or_else(|| {
                 self.overlay
@@ -85,11 +84,13 @@ impl Machine<'_, '_, '_> {
                     .get(key)
                     .filter(|_| self.environment.in_scope(key))
             });
-        if let Some(actual) = last_existence {
-            let label = self.labels.join_ids(&label, actual)?;
+        if let Some(actual) = last_existence.cloned() {
+            let label = self.labels.join_ids(&label, &actual)?;
             self.use_read_label(&label)?;
         }
-        Ok(row)
+        // Updating the observation leaves the overlay and snapshot unchanged.
+        // Borrow the authenticated row so field reads copy only that field.
+        Ok(self.row(key).ok_or(RunFault::MissingRow)?)
     }
 
     pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Value> {
@@ -214,18 +215,18 @@ impl Machine<'_, '_, '_> {
             .ok_or(RunFault::PolicyUnavailable)?
             .clone();
         self.use_read_label(&declared)?;
-        let row = self.existence(key, link)?.ok_or(RunFault::MissingRow)?;
+        let row = self.existence(key, link)?;
+        let mut value = row
+            .fields
+            .get(&field)
+            .cloned()
+            .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
         let definition = self
             .plan
             .relations
             .get(&key.relation)
             .and_then(|relation| relation.fields.get(&field))
             .ok_or(RunFault::InvalidPlan)?;
-        let mut value = row
-            .fields
-            .get(&field)
-            .cloned()
-            .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
         self.use_read_label(&value.label)?;
         self.overlay
             .reads
@@ -812,7 +813,7 @@ impl Machine<'_, '_, '_> {
         self.inspect(&value, true)?;
         self.branch_on()?;
         Self::storable(&value)?;
-        let mut row = self.existence(key, link)?.ok_or(RunFault::MissingRow)?;
+        let mut row = self.existence(key, link)?.clone();
         let field_info = self
             .plan
             .relations
@@ -908,7 +909,7 @@ impl Machine<'_, '_, '_> {
 
     pub(super) fn remove_row(&mut self, frame: &Frame<'_>, link: &Datum) -> Step<()> {
         let row = Self::row_key(link)?;
-        self.existence(row, link)?.ok_or(RunFault::MissingRow)?;
+        self.existence(row, link)?;
         self.stage(
             frame,
             Destination::Membership(row.relation),

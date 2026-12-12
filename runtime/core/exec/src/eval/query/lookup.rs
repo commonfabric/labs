@@ -34,7 +34,8 @@ struct Index {
     version: Rc<()>,
     sort_cost: u64,
     ids: Vec<Id>,
-    positions: BTreeMap<Id, usize>,
+    // Scan positions in ascending ID order, the inverse of the sort.
+    positions: Vec<usize>,
     existence: TimedLabel,
     order: Option<TimedLabel>,
     groups: Vec<Trace>,
@@ -89,31 +90,38 @@ impl Index {
             return None;
         }
         let minimum = function.body.instructions.len() as u64 + 1;
-        for (key, _) in data {
+        let mut orders = world.row_order.range(RowKey::start(relation)..).peekable();
+        let order = world.row_order.get(first).map(|o| o.1.clone());
+        for (key, source) in data {
             if rows.len() as u64 >= budget / minimum || rows.len() >= MAX_VALUE_BYTES / 256 {
                 return None;
             }
-            rows.push(QueryOrder::Scan {
-                occurrence: world.row_order.get(key).map(|o| o.0),
-                id: key.id,
-            });
+            // Merge the two ID-ordered ranges once, including sparse orders.
+            if orders.peek().is_some_and(|(k, _)| *k < key) {
+                orders = world.row_order.range(key.clone()..).peekable();
+            }
+            let position = orders.next_if(|(k, _)| *k == key).map(|(_, p)| p);
+            if source.existence != row.existence || position.map(|p| &p.1) != order.as_ref() {
+                return None;
+            }
+            rows.push((
+                QueryOrder::Scan {
+                    occurrence: position.map(|p| p.0),
+                    id: key.id,
+                },
+                key,
+                source,
+            ));
         }
         let mut fuel = Fuel::new(u64::MAX);
-        let sorted = sorted_positions(&rows, &mut fuel, |key| key).ok()?;
-        let ids: Vec<_> = sorted
-            .into_iter()
-            .map(|i| match rows[i] {
-                QueryOrder::Scan { id, .. } => id,
-                _ => unreachable!(),
-            })
-            .collect();
+        let sorted = sorted_positions(&rows, &mut fuel, |r| &r.0).ok()?;
         let mut index = Self {
             version: world.row_order.order_version(relation),
             sort_cost: u64::MAX - fuel.remaining(),
-            positions: ids.iter().enumerate().map(|(i, &id)| (id, i)).collect(),
-            ids,
+            positions: vec![0; rows.len()],
+            ids: Vec::with_capacity(rows.len()),
             existence: row.existence.clone(),
-            order: world.row_order.get(first).map(|o| o.1.clone()),
+            order,
             groups: vec![],
             members: Default::default(),
             inputs: Default::default(),
@@ -122,42 +130,31 @@ impl Index {
             entries: Vec::with_capacity(rows.len()),
             dirty: Default::default(),
         };
-        for i in 0..rows.len() {
-            index.update(e, site, i, counts)?;
+        let mut scratch = miss::Scratch::default();
+        for (i, original) in sorted.into_iter().enumerate() {
+            let (_, key, source) = rows[original];
+            index.positions[original] = i;
+            index.ids.push(key.id);
+            counts.index_rows += 1;
+            let miss = miss::classify(e, function, key, source, site.3, &mut scratch)?;
+            index.record(i, miss, &mut scratch.trace, site.3)?;
         }
         (!index.inputs.is_empty()).then_some(index)
     }
 
-    fn update(
+    fn record(
         &mut self,
-        e: &Evaluator<'_>,
-        site: Site,
         i: usize,
-        counts: &mut EvalCounters,
+        miss: miss::Miss,
+        trace: &mut Trace,
+        references: bool,
     ) -> Option<()> {
-        let (_, relation, function, references) = site;
-        let key = RowKey {
-            relation,
-            id: self.ids[i],
-        };
-        counts.index_rows += 1;
-        if e.world.rows.get(&key)?.existence != self.existence
-            || e.world.row_order.get(&key).map(|o| &o.1) != self.order.as_ref()
-        {
-            return None;
-        }
-        let miss = miss::classify(
-            e,
-            &e.plan().functions[function.0 as usize],
-            &key,
-            references,
-        )?;
         let group = self
             .groups
             .iter()
-            .position(|t| *t == miss.trace)
+            .position(|t| t == trace)
             .unwrap_or_else(|| {
-                self.groups.push(miss.trace);
+                self.groups.push(std::mem::take(trace));
                 self.groups.len() - 1
             });
         // Keep label diversity and the number of probes bounded. Record
@@ -200,12 +197,30 @@ impl Index {
         let mut updates = BTreeSet::new();
         for key in std::mem::take(&mut self.dirty) {
             if key.relation == site.1 {
-                updates.insert(*self.positions.get(&key.id)?);
+                let at = self
+                    .positions
+                    .binary_search_by_key(&key.id, |&i| self.ids[i])
+                    .ok()?;
+                updates.insert(self.positions[at]);
             }
             updates.extend(self.dependents.positions(&key));
         }
+        let mut scratch = miss::Scratch::default();
         for i in updates {
-            self.update(e, site, i, counts)?;
+            let key = RowKey {
+                relation: site.1,
+                id: self.ids[i],
+            };
+            counts.index_rows += 1;
+            let source = e.world.rows.get(&key)?;
+            if source.existence != self.existence
+                || e.world.row_order.get(&key).map(|o| &o.1) != self.order.as_ref()
+            {
+                return None;
+            }
+            let function = &e.plan().functions[site.2.0 as usize];
+            let miss = miss::classify(e, function, &key, source, site.3, &mut scratch)?;
+            self.record(i, miss, &mut scratch.trace, site.3)?;
         }
         Some(())
     }

@@ -301,7 +301,7 @@ impl Machine<'_, '_, '_> {
                     if key.relation != *relation {
                         return Err(RunFault::InvalidValue.into());
                     }
-                    self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
+                    self.existence(key, &link)?;
                     Value::Reference(Reference::Row(key.clone()))
                 }
             }
@@ -313,9 +313,8 @@ impl Machine<'_, '_, '_> {
                 if key.relation != before.relation {
                     return Err(RunFault::InvalidValue.into());
                 }
-                self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
-                self.existence(before, &anchor)?
-                    .ok_or(RunFault::MissingRow)?;
+                self.existence(key, &link)?;
+                self.existence(before, &anchor)?;
                 if key != before {
                     self.stage(
                         frame,
