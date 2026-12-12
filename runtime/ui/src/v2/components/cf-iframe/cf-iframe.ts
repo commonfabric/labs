@@ -1,26 +1,20 @@
 /** Sandboxed pattern content and its inherited host presentation. */
 
-import {
-  type AssetRecord,
-  CommonIframeSandboxElement as _,
-  type FabricBridge,
-  type IframePresentation,
+import type {
+  AssetRecord,
+  FabricBridge,
+  IframePresentation,
   IPC,
-  toAssetRecord,
 } from "@commonfabric/iframe-sandbox";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import { isCellHandle, type RuntimeClient } from "@commonfabric/runtime-client";
+import type * as Legacy from "../../core/legacy-iframe.ts";
 import { ContextConsumer, createContext } from "@lit/context";
 import { css, html } from "lit";
 import type { PropertyValues } from "lit";
 
 import { BaseElement } from "../../core/base-element.ts";
 import { runtimeContext } from "../../runtime-context.ts";
-import {
-  type CellContextResourceKind,
-  createCellContextBridge,
-  resolveCellContextBridge,
-} from "./cell-bridge.ts";
+import type { CellContextResourceKind } from "./cell-bridge.ts";
 
 /** Host presentation inherited by `cf-iframe` descendants. */
 export const iframePresentationContext = createContext<
@@ -70,6 +64,9 @@ const ASSETS_ERROR_SOURCE = "cf-iframe assets";
  * <cf-iframe src="<html>...</html>" .bridge=${bridge}></cf-iframe>
  */
 export class CFIframe extends BaseElement {
+  /** Only the cell renderer installs a context bridge and the asset sandbox. */
+  static legacy?: typeof Legacy;
+
   static override properties = {
     src: { type: String },
     script: { attribute: false },
@@ -293,7 +290,9 @@ export class CFIframe extends BaseElement {
   ];
 
   /** Takes the outer frame's URL from the runtime the host provided. */
-  private onRuntime(runtime: RuntimeClient | undefined) {
+  private onRuntime(
+    runtime: { iframeOuterFrameUrl(): string | undefined } | undefined,
+  ) {
     const url = runtime?.iframeOuterFrameUrl();
     if (url === this.#outerFrameUrl) return;
     this.#outerFrameUrl = url;
@@ -324,11 +323,12 @@ export class CFIframe extends BaseElement {
       this._errorDetails = null;
       this.#reportHeldAssets();
     }
-    if (this.bridge || !this.context) {
+    const legacy = CFIframe.legacy;
+    if (!legacy || this.bridge || !this.context) {
       this._contextBridge = { resources: {} };
       this._contextReady = true;
-    } else if (!isCellHandle<Record<string, unknown>>(this.context)) {
-      this._contextBridge = createCellContextBridge(this.context);
+    } else if (!legacy.isCellHandle<Record<string, unknown>>(this.context)) {
+      this._contextBridge = legacy.createCellContextBridge(this.context);
       this._contextReady = true;
     } else {
       const context = this.context;
@@ -340,7 +340,7 @@ export class CFIframe extends BaseElement {
         setup.abort();
         return;
       }
-      void resolveCellContextBridge(
+      void legacy.resolveCellContextBridge(
         context,
         this.resourceKinds ?? {},
         setup.signal,
@@ -382,7 +382,9 @@ export class CFIframe extends BaseElement {
       this._errorDetails = null;
     }
     try {
-      this.#checkedAssets = toAssetRecord(this.assets ?? NO_ASSETS);
+      this.#checkedAssets = CFIframe.legacy?.toAssetRecord(
+        this.assets ?? NO_ASSETS,
+      );
     } catch (error) {
       this.#checkedAssets = undefined;
       // An error from another source stays: dismissing a context failure
@@ -423,6 +425,7 @@ export class CFIframe extends BaseElement {
   }
 
   protected override willUpdate(changed: PropertyValues<this>) {
+    if (!CFIframe.legacy) return;
     if (changed.has("assets")) this.#checkAssets();
     if (
       changed.has("bridge") || changed.has("context") ||
@@ -434,7 +437,28 @@ export class CFIframe extends BaseElement {
     }
   }
 
+  #guest?: HTMLIFrameElement;
+
+  /** Hosts a shell-configured row guest in place of the cell sandbox. */
+  mountGuest(frame: HTMLIFrameElement): () => void {
+    if (
+      this.#guest || this.context || this.bridge || this.src ||
+      frame.getAttribute("sandbox") !== "allow-scripts"
+    ) {
+      throw new Error("Expected an unused guest host and a sandboxed frame");
+    }
+    this.#guest = frame;
+    this.requestUpdate();
+    return () => {
+      frame.remove();
+      this.#guest = undefined;
+      this.requestUpdate();
+    };
+  }
+
   override render() {
+    if (this.#guest) return html`${this.#guest}`;
+    if (!CFIframe.legacy) return html``;
     const bridge = this.bridge ?? this._contextBridge;
     const assets = this.#checkedAssets;
     const source = assets !== undefined && (this.bridge || this._contextReady)

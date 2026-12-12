@@ -1,0 +1,58 @@
+/** Component bindings shared by renderers with different storage models. */
+
+/** A component observes the current value and may offer edits to its owner. */
+export interface ValueHandle<T> {
+  /** Absence requests the component's empty state. */
+  read(): T | undefined;
+
+  /** Registers for subsequent changes and returns a cancellation function. */
+  subscribe(listener: (value: T | undefined) => void): () => void;
+
+  /** Offers an edit when the value is writable. */
+  write?(value: T): void;
+
+  /** Clears the value when the owner permits it. */
+  reset?(): void;
+}
+
+/** A single destination for a gesture's payload. */
+export interface EventHandle<E> {
+  /** Delivers one gesture. */
+  send(event: E): void;
+}
+
+/** Services scoped to one mounted component. */
+export interface ComponentHostServices {
+  /** Applies current and future values until the binding is removed. */
+  follow<T>(
+    source: ValueHandle<T>,
+    apply: (value: T | undefined) => void,
+  ): () => void;
+
+  /** Routes a single semantic event to its declared destination. */
+  listen<E>(
+    type: string,
+    target: EventHandle<E>,
+    decode: (event: Event) => E,
+  ): () => void;
+}
+
+/** Binds the host's event target without assuming a particular DOM wrapper. */
+export function componentHost(
+  element: Pick<EventTarget, "addEventListener" | "removeEventListener">,
+): ComponentHostServices {
+  return {
+    follow(source, apply) {
+      apply(source.read());
+      return source.subscribe(apply);
+    },
+    listen(type, target, decode) {
+      const listener = (event: Event) => target.send(decode(event));
+      element.addEventListener(type, listener);
+      return () => element.removeEventListener(type, listener);
+    },
+  };
+}
+
+/** The host services of a registered component, outside its template properties. */
+export const services = Symbol("component host services");

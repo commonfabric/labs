@@ -1,10 +1,9 @@
-import type { CellHandle } from "@commonfabric/runtime-client";
 import { css, html, nothing } from "lit";
 import { property } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
 
+import {type FieldFactory, type FieldValue, rowField} from "../../core/field.ts";
 import { BaseElement } from "../../core/base-element.ts";
-import { createCellController } from "../../core/cell-controller.ts";
 import { createFormFieldController } from "../../core/form-field-controller.ts";
 import {
   applyThemeToElement,
@@ -26,7 +25,7 @@ import {
  * @attr {string}  placeholder  – Placeholder text rendered as a disabled option
  *
  * @prop {Array<SelectItem | undefined>} items – Data used to generate options
- * @prop {CellHandle<unknown>|CellHandle<unknown[]>|unknown|unknown[]} value – Selected value(s) - supports both Cell and plain values
+ * @prop {FieldValue<unknown>|FieldValue<unknown[]>|unknown|unknown[]} value – Selected value(s) - supports both Cell and plain values
  *
  * @fires cf-change – detail: { value, oldValue, items }
  * @fires change – detail: { value, oldValue, items }
@@ -62,6 +61,9 @@ export interface SelectItem {
 }
 
 export class CFSelect extends BaseElement {
+  /** Selected by the renderer before registration. */
+  static createField: FieldFactory<unknown> = rowField;
+
   /** Styles */
   static override styles = [
     BaseElement.baseStyles,
@@ -186,7 +188,7 @@ export class CFSelect extends BaseElement {
   private _keyMap = new Map<string, SelectItem>();
 
   /** Cell controller for value binding */
-  private _cellController = createCellController<unknown | unknown[]>(this, {
+  private _cellController = CFSelect.createField(this, {
     timing: { strategy: "immediate" }, // Select changes should be immediate
     onChange: (newValue, oldValue) => {
       // Sync cell value changes to DOM
@@ -243,8 +245,8 @@ export class CFSelect extends BaseElement {
   declare placeholder: string;
   declare items: Array<SelectItem | undefined> | undefined;
   declare value:
-    | CellHandle<unknown>
-    | CellHandle<unknown[]>
+    | FieldValue<unknown>
+    | FieldValue<unknown[]>
     | unknown
     | unknown[];
 

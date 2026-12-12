@@ -1,9 +1,7 @@
-import { booleanSchema } from "@commonfabric/runner/schemas";
-import { type CellHandle, isCellHandle } from "@commonfabric/runtime-client";
 import { css, html } from "lit";
 
+import {type FieldFactory, type FieldValue, rowField} from "../../core/field.ts";
 import { BaseElement } from "../../core/base-element.ts";
-import { createBooleanCellController } from "../../core/cell-controller.ts";
 import { createFormFieldController } from "../../core/form-field-controller.ts";
 import { HostActivationController } from "../../core/host-activation-controller.ts";
 
@@ -12,7 +10,7 @@ import { HostActivationController } from "../../core/host-activation-controller.
  *
  * @element cf-checkbox
  *
- * @attr {boolean|CellHandle<boolean>} checked - Whether the checkbox is checked (supports both plain boolean and CellHandle<boolean>)
+ * @attr {boolean|FieldValue<boolean>} checked - Whether the checkbox is checked (supports both plain boolean and FieldValue<boolean>)
  * @attr {boolean} disabled - Whether the checkbox is disabled
  * @attr {boolean} required - Whether the checkbox is required
  * @attr {boolean} indeterminate - Whether the checkbox is in indeterminate state
@@ -30,6 +28,9 @@ import { HostActivationController } from "../../core/host-activation-controller.
  */
 
 export class CFCheckbox extends BaseElement {
+  /** Selected by the renderer before registration. */
+  static createField: FieldFactory<boolean> = rowField;
+
   static override styles = css`
     :host {
       display: inline-flex;
@@ -152,12 +153,12 @@ export class CFCheckbox extends BaseElement {
       required: { type: Boolean, reflect: true },
     };
 
-    declare checked: CellHandle<boolean> | boolean;
+    declare checked: FieldValue<boolean>;
     declare disabled: boolean;
     declare indeterminate: boolean;
     declare required: boolean;
 
-    private _checkedCellController = createBooleanCellController(this, {
+    private _checkedCellController = CFCheckbox.createField(this, {
       timing: {
         strategy: "immediate",
         delay: 0,
@@ -225,7 +226,7 @@ export class CFCheckbox extends BaseElement {
       super.connectedCallback();
       this._updateAriaAttributes();
       // Bind initial checked value
-      this._checkedCellController.bind(this.checked, booleanSchema);
+      this._checkedCellController.bind(this.checked);
     }
 
     override firstUpdated() {
@@ -241,7 +242,7 @@ export class CFCheckbox extends BaseElement {
       // If the checked property itself changed (e.g., switched to a different cell)
       if (changedProperties.has("checked")) {
         // Bind the new cell first so getValue() returns the new value
-        this._checkedCellController.bind(this.checked, booleanSchema);
+        this._checkedCellController.bind(this.checked);
         // Then clear buffer - this captures the new cell's value as baseline for reset/dirty
         this._formField.clearBuffer();
       }
@@ -293,14 +294,15 @@ export class CFCheckbox extends BaseElement {
         this.indeterminate = false;
       }
 
+      this._checkedCellController.bind(this.checked);
       // In a form, the toggle is buffered until the form submits.
       if (this._formField.inFormContext) {
         this.setChecked(!this.getChecked());
-      } else if (isCellHandle(this.checked)) {
+      } else if (this._checkedCellController.getCell() !== null) {
         // A bound cell's toggle is computed from what the cell holds, asking
         // the worker first where it has read nothing, and the controller's
         // onChange fires cf-change.
-        void this._checkedCellController.toggle().then(() =>
+        void this._checkedCellController.toggle!().then(() =>
           this._updateAriaAttributes()
         );
       } else {

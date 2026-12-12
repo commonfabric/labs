@@ -1,11 +1,13 @@
-import { stringSchema } from "@commonfabric/runner/schemas";
-import type { CellHandle } from "@commonfabric/runtime-client";
 import { css, html } from "lit";
 import { property } from "lit/decorators.js";
 import { ifDefined } from "lit/directives/if-defined.js";
 
+import {
+  type FieldFactory,
+  type FieldValue,
+  rowField,
+} from "../../core/field.ts";
 import { BaseElement } from "../../core/base-element.ts";
-import { createStringCellController } from "../../core/cell-controller.ts";
 import { createFormFieldController } from "../../core/form-field-controller.ts";
 import {
   applyThemeToElement,
@@ -21,7 +23,7 @@ export type TimingStrategy = "immediate" | "debounce" | "throttle" | "blur";
  * @element cf-textarea
  *
  * @attr {string} placeholder - Placeholder text
- * @attr {string|CellHandle<string>} value - Textarea value (supports both plain string and CellHandle<string>)
+ * @attr {string|FieldValue<string>} value - Textarea value (supports both plain string and FieldValue<string>)
  * @attr {boolean} disabled - Whether the textarea is disabled
  * @attr {boolean} readonly - Whether the textarea is read-only
  * @attr {boolean} required - Whether the textarea is required
@@ -52,6 +54,9 @@ export type TimingStrategy = "immediate" | "debounce" | "throttle" | "blur";
  * <cf-textarea timingStrategy="debounce" timingDelay="500" placeholder="Search..."></cf-textarea>
  */
 export class CFTextarea extends BaseElement {
+  /** Selected by the renderer before registration. */
+  static createField: FieldFactory<string> = rowField;
+
   static formAssociated = true;
 
   static override properties = {
@@ -77,7 +82,7 @@ export class CFTextarea extends BaseElement {
     size: { type: String, reflect: true },
   };
   declare placeholder: string;
-  declare value: CellHandle<string> | string;
+  declare value: FieldValue<string>;
   declare disabled: boolean;
   declare readonly: boolean;
   declare error: boolean;
@@ -337,7 +342,7 @@ export class CFTextarea extends BaseElement {
   //
 
   private _textarea: HTMLTextAreaElement | null = null;
-  private _cellController = createStringCellController(this, {
+  private _cellController = CFTextarea.createField(this, {
     timing: {
       strategy: "debounce",
       delay: 300,
@@ -408,7 +413,7 @@ export class CFTextarea extends BaseElement {
       | null;
 
     // Bind the initial value to the cell controller
-    this._cellController.bind(this.value, stringSchema);
+    this._cellController.bind(this.value);
 
     // Update timing options to match current properties
     this._cellController.updateTimingOptions({
@@ -441,7 +446,7 @@ export class CFTextarea extends BaseElement {
     // Bind value in willUpdate (before render) to avoid extra render cycle
     if (changedProperties.has("value")) {
       // Bind the new cell first so getValue() returns the new value
-      this._cellController.bind(this.value, stringSchema);
+      this._cellController.bind(this.value);
       // Then clear buffer - this captures the new cell's value as baseline for reset/dirty
       this._formField.clearBuffer();
     }
