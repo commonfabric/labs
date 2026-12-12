@@ -1,0 +1,1004 @@
+//! Query edge types, operator signatures, and invalidation dependencies.
+
+use super::{PlanRejection::*, *};
+use schema::Fields;
+
+fn operator_work(operator: &Operator) -> usize {
+    match operator {
+        Operator::Input { arguments, .. } => arguments.len(),
+        Operator::Join { on, .. } => on.len(),
+        Operator::Group { aggregates, .. } => aggregates.len(),
+        Operator::Window { spec, .. } => spec.order.len(),
+        Operator::Union { sources } | Operator::Apply { sources, .. } => sources.len(),
+        _ => 0,
+    }
+}
+
+fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
+    match operator {
+        Operator::Join { left, right, .. } => vec![left, right],
+        Operator::Union { sources } | Operator::Apply { sources, .. } => {
+            sources.iter_mut().collect()
+        }
+        Operator::Lookup { from, .. }
+        | Operator::Filter { from, .. }
+        | Operator::Map { from, .. }
+        | Operator::Group { from, .. }
+        | Operator::Window { from, .. }
+        | Operator::PerRow { from, .. }
+        | Operator::PerRowRef { from, .. }
+        | Operator::Members { from, .. }
+        | Operator::Distinct { from, .. }
+        | Operator::TextSearch { from, .. }
+        | Operator::Nearest { from, .. } => vec![from],
+        Operator::Scan { .. }
+        | Operator::Input { .. }
+        | Operator::PointRead { .. }
+        | Operator::CollectionPointRead { .. } => vec![],
+    }
+}
+
+impl Schema<'_> {
+    pub fn queries_and_views(&self) -> Check {
+        for (&id, query) in &self.plan.queries {
+            self.parameters(&query.parameters)?;
+            let check = QueryCheck {
+                schema: self,
+                query,
+            };
+            check.dependencies()?;
+            let mut sources = Vec::with_capacity(query.nodes.len());
+            let mut identities = Vec::with_capacity(query.nodes.len());
+            for (index, node) in query.nodes.iter().enumerate() {
+                self.storable(node.row_type)?;
+                check.operator(index, node, &identities)?;
+                if query.evaluation == Evaluation::Incremental {
+                    check.incremental(id, &sources, &node.operator)?;
+                }
+                let source = match &node.operator {
+                    Operator::Scan { relation } => Some(*relation),
+                    Operator::Filter { from, .. } | Operator::Window { from, .. } => {
+                        sources[from.node.0 as usize]
+                    }
+                    _ => None,
+                };
+                sources.push(source);
+                identities.push(check.trace_identity(
+                    NodeId(index as u32),
+                    &node.operator,
+                    &identities,
+                )?);
+            }
+            check.edge(&query.output, query.nodes.len())?;
+            check.identity(&query.identity)?;
+            for guard in &query.guards {
+                let mut ty = query
+                    .parameters
+                    .iter()
+                    .find(|p| p.id == guard.parameter)
+                    .ok_or(UnknownParameter(guard.parameter))?
+                    .ty;
+                for &field in &guard.path {
+                    ty = self.row_field(ty, field)?.ty;
+                }
+                let (parameters, _) = self.pure(guard.consumer)?;
+                require(parameters.contains(&ty), FunctionSignature)?;
+                check.function_dependencies(guard.consumer)?;
+            }
+        }
+        for (&id, view) in &self.plan.views {
+            let query = self.query(view.query)?;
+            require(query.output.row_type == view.row_type, ViewType)?;
+            require(query.inputs.is_subset(&view.inputs), UndeclaredQueryInput)?;
+            for input in &view.inputs {
+                self.view_input(input)?;
+            }
+            if let Some(kept) = view.kept {
+                require(self.relation(kept)?.row_type == view.row_type, ViewType)?;
+            }
+            if let Some(template) = view.template {
+                let template = self.template(template)?;
+                self.view(template.view)?;
+                require(template.view == id, InvalidTemplate)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn collection_type(&self, source: &CollectionSource) -> Check<TypeId> {
+        let kind = match source {
+            CollectionSource::Relation { relation } => {
+                return Ok(self.relation(*relation)?.row_type);
+            }
+            CollectionSource::Query { query } => return Ok(self.query(*query)?.output.row_type),
+            CollectionSource::Binding { input } => self.reference(self.input(*input)?.ty)?,
+            CollectionSource::Field { field } => self.reference(self.field_use(field)?.ty)?,
+        };
+        match *kind {
+            RefKind::Collection { row_type } | RefKind::Output { row_type } => Ok(row_type),
+            RefKind::Members { .. } => self.member_row(kind),
+            _ => Err(InvalidReferenceKind),
+        }
+    }
+
+    fn member_row(&self, kind: &RefKind) -> Check<TypeId> {
+        let RefKind::Members { interface } = kind else {
+            return Err(InvalidReferenceKind);
+        };
+        let member = TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: *interface,
+            },
+        };
+        self.plan
+            .types
+            .iter()
+            .position(|ty| *ty == member)
+            .map(|index| TypeId(index as u32))
+            .ok_or(InvalidReferenceKind)
+    }
+
+    fn view_input(&self, input: &ViewInput) -> Check {
+        match input {
+            ViewInput::Relation { relation } | ViewInput::NextExpiry { relation } => {
+                self.relation(*relation)?;
+            }
+            ViewInput::ThroughField { field, target } => {
+                let target = self.relation(*target)?.row_type;
+                let kind = self.reference(self.field_use(field)?.ty)?;
+                require(
+                    matches!(kind, RefKind::RowRef { row_type } | RefKind::FieldRef { row_type, .. } | RefKind::Writable { row_type, .. } | RefKind::Collection { row_type } | RefKind::Output { row_type } if *row_type == target),
+                    InvalidReferenceKind,
+                )?;
+            }
+            ViewInput::Override { field } => {
+                self.field_use(field)?;
+            }
+            ViewInput::Binding { input } | ViewInput::MirrorPosition { input } => {
+                self.input(*input)?;
+            }
+            ViewInput::BindingRelation { input, relation } => {
+                let ty = self.input(*input)?.ty;
+                let row = self.relation(*relation)?.row_type;
+                require(
+                    matches!(self.reference(ty)?, RefKind::RowRef { row_type } | RefKind::FieldRef { row_type, .. } | RefKind::Writable { row_type, .. } | RefKind::Collection { row_type } | RefKind::Output { row_type } if *row_type == row)
+                        || matches!(
+                            self.reference(ty)?,
+                            RefKind::Query { .. } | RefKind::Members { .. }
+                        ),
+                    InvalidReferenceKind,
+                )?;
+            }
+            ViewInput::Members {
+                collection,
+                interface,
+            } => {
+                self.interface(*interface)?;
+                require(
+                    matches!(self.reference(self.collection_type(collection)?)?, RefKind::Instance { interface: member } if member == interface),
+                    InvalidReferenceKind,
+                )?;
+            }
+            ViewInput::View { view } => {
+                self.view(*view)?;
+            }
+            ViewInput::TimeBucket { seconds } => require(*seconds > 0, InvalidParameter)?,
+            ViewInput::PolicyPosition
+            | ViewInput::GrantPosition
+            | ViewInput::Viewer
+            | ViewInput::CurrentDate => {}
+        }
+        Ok(())
+    }
+
+    pub fn order(&self, row: TypeId, keys: &[OrderKey]) -> Check {
+        require(
+            matches!(
+                keys.last().map(|key| &key.column),
+                Some(OrderColumn::RowIdentity)
+            ),
+            QueryOrder,
+        )?;
+        for key in &keys[..keys.len() - 1] {
+            match key.column {
+                OrderColumn::Field { field } => {
+                    require(self.ordered(self.row_field(row, field)?.ty)?, QueryOrder)?
+                }
+                OrderColumn::InputOrder => {}
+                OrderColumn::RowIdentity => return Err(QueryOrder),
+            }
+        }
+        Ok(())
+    }
+
+    fn ordered(&self, ty: TypeId) -> Check<bool> {
+        Ok(matches!(
+            self.ty(ty)?,
+            TypeDef::Bool
+                | TypeDef::Number
+                | TypeDef::Int
+                | TypeDef::Decimal { .. }
+                | TypeDef::String
+                | TypeDef::Time
+                | TypeDef::Date
+                | TypeDef::Enum { .. }
+                | TypeDef::Opaque
+        ))
+    }
+}
+
+pub(super) struct QueryCheck<'s, 'p> {
+    pub schema: &'s Schema<'p>,
+    pub query: &'p QueryDef,
+}
+
+impl QueryCheck<'_, '_> {
+    fn edge(&self, edge: &QueryEdge, before: usize) -> Check<TypeId> {
+        let index = edge.node.0 as usize;
+        require(index < before, QueryDependencyOrder)?;
+        let node = self.query.nodes.get(index).ok_or(QueryDependencyOrder)?;
+        self.schema.ty(edge.row_type)?;
+        require(node.row_type == edge.row_type, QueryEdgeType)?;
+        Ok(edge.row_type)
+    }
+
+    fn input(&self, required: ViewInput) -> Check {
+        require(self.query.inputs.contains(&required), UndeclaredQueryInput)
+    }
+
+    fn dependencies(&self) -> Check {
+        let mut viewer = false;
+        for parameter in &self.query.parameters {
+            match parameter.source {
+                ParameterSource::Viewer => {
+                    viewer = true;
+                    self.input(ViewInput::Viewer)?;
+                }
+                ParameterSource::CurrentDate => self.input(ViewInput::CurrentDate)?,
+                ParameterSource::TimeBucket { seconds } => {
+                    self.input(ViewInput::TimeBucket { seconds })?
+                }
+                _ => {}
+            }
+        }
+        require(
+            !(viewer || self.query.inputs.contains(&ViewInput::Viewer))
+                || self.query.viewer_dependent,
+            QueryViewerDependency,
+        )?;
+        for input in &self.query.inputs {
+            self.schema.view_input(input)?;
+            if self.query.row_set_mode == RowSetMode::Skip {
+                match input {
+                    ViewInput::Relation { relation }
+                    | ViewInput::ThroughField {
+                        target: relation, ..
+                    }
+                    | ViewInput::BindingRelation { relation, .. } => {
+                        require(self.schema.relation(*relation)?.allow_skip, QueryRowSetMode)?
+                    }
+                    ViewInput::Members { interface, .. } => require(
+                        self.schema.interface(*interface)?.allow_skip,
+                        QueryRowSetMode,
+                    )?,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn function_dependencies(&self, id: FunctionId) -> Check {
+        let (parameters, _) = self.schema.function_signature(id)?;
+        self.schema.charge(parameters.len())?;
+        // Query operands carry no proof of the input that supplied a reference.
+        for (index, &ty) in parameters.iter().enumerate() {
+            require(
+                self.schema
+                    .required_binding(id, ParameterId(index as u32), ty)?
+                    .is_none(),
+                UndeclaredRead,
+            )?;
+        }
+        let reads = &self.schema.function(id)?.effects.reads;
+        self.schema
+            .charge(reads.relations.len() + reads.fields.len() + reads.inputs.len())?;
+        for &relation in reads
+            .relations
+            .iter()
+            .chain(reads.fields.iter().map(|field| &field.relation))
+        {
+            self.input(ViewInput::Relation { relation })?;
+        }
+        for &input in &reads.inputs {
+            self.input(ViewInput::Binding { input })?;
+        }
+        for &query in &reads.queries {
+            require(
+                self.schema
+                    .query(query)?
+                    .inputs
+                    .is_subset(&self.query.inputs),
+                UndeclaredQueryInput,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn function(&self, id: FunctionId, parameters: &[TypeId]) -> Check<TypeId> {
+        let (actual, result) = self.schema.pure(id)?;
+        require(parameters == actual, FunctionSignature)?;
+        self.function_dependencies(id)?;
+        Ok(result)
+    }
+
+    fn predicate(&self, id: FunctionId, row: TypeId) -> Check {
+        require(
+            matches!(self.schema.ty(self.function(id, &[row])?)?, TypeDef::Bool),
+            QueryOperatorType,
+        )
+    }
+
+    pub fn argument(&self, argument: &QueryArgument, row: Option<TypeId>) -> Check<TypeId> {
+        match argument {
+            QueryArgument::Parameter { id } => self
+                .query
+                .parameters
+                .iter()
+                .find(|p| p.id == *id)
+                .map(|p| p.ty)
+                .ok_or(UnknownParameter(*id)),
+            QueryArgument::Constant { id } => self.schema.value_constant(*id),
+            QueryArgument::Column { field } => {
+                let ty = self
+                    .schema
+                    .row_field(row.ok_or(QueryOperatorType)?, *field)?;
+                require(!ty.optional, QueryOperatorType)?;
+                Ok(ty.ty)
+            }
+            QueryArgument::Compute { function } => self.function(*function, row.as_slice()),
+        }
+    }
+
+    fn arguments(
+        &self,
+        arguments: &BTreeMap<ParameterId, QueryArgument>,
+        params: &[Parameter],
+    ) -> Check {
+        let caller = params
+            .iter()
+            .filter(|param| param.source == ParameterSource::Caller);
+        let mut count = 0;
+        for param in caller {
+            let arg = lookup(arguments, param.id, UnknownParameter(param.id))?;
+            require(self.argument(arg, None)? == param.ty, QueryOperatorType)?;
+            count += 1;
+        }
+        require(arguments.len() == count, InvalidParameter)
+    }
+
+    pub fn window(&self, row: TypeId, spec: &Window) -> Check {
+        self.schema.order(row, &spec.order)?;
+        for arg in spec.offset.iter().chain([&spec.count]) {
+            require(
+                matches!(
+                    self.schema.ty(self.argument(arg, None)?)?,
+                    TypeDef::Int | TypeDef::Number
+                ),
+                QueryOperatorType,
+            )?;
+        }
+        if let WindowAnchor::Cursor { value } = &spec.anchor {
+            require(
+                matches!(
+                    self.schema.ty(self.argument(value, None)?)?,
+                    TypeDef::Opaque
+                ),
+                QueryOperatorType,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn identity(&self, identity: &ElementIdentity) -> Check {
+        let node = |id: NodeId| require((id.0 as usize) < self.query.nodes.len(), QueryIdentity);
+        match *identity {
+            ElementIdentity::Untraced => {}
+            ElementIdentity::Input { from } => node(from)?,
+            ElementIdentity::Join { left, right, site } => {
+                node(left)?;
+                node(right)?;
+                require(matches!(self.query.nodes[self.query.output.node.0 as usize].operator,
+                    Operator::Join { left: ref l, right: ref r, site: s, .. } if l.node == left && r.node == right && site == s)
+                    || self.query.nodes.iter().any(|n| matches!(n.operator, Operator::Join { left: ref l, right: ref r, site: s, .. } if l.node == left && r.node == right && site == s)), QueryIdentity)?;
+            }
+            ElementIdentity::Group { key, site } => {
+                self.schema.pure(key)?;
+                require(self.query.nodes.iter().any(|node| matches!(node.operator, Operator::Group { key: k, site: s, .. } if k == key && s == site)), QueryIdentity)?;
+            }
+            ElementIdentity::Distinct { key, site } => {
+                self.schema.pure(key)?;
+                require(self.query.nodes.iter().any(|node| matches!(node.operator, Operator::Distinct { key: k, site: s, .. } if k == key && s == site)), QueryIdentity)?;
+            }
+            ElementIdentity::SubKey { from, key, site } => {
+                node(from)?;
+                self.schema.pure(key)?;
+                require(self.query.nodes.iter().any(|node| matches!(&node.operator, Operator::Map { from: edge, sub_key: Some(sub), .. } if edge.node == from && sub.key == key && sub.site == site)), QueryIdentity)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn trace_identity(
+        &self,
+        node: NodeId,
+        operator: &Operator,
+        prior: &[ElementIdentity],
+    ) -> Check<ElementIdentity> {
+        let trace = |edge: &QueryEdge| prior[edge.node.0 as usize].clone();
+        let traced = |edge: &QueryEdge| trace(edge) != ElementIdentity::Untraced;
+        Ok(match operator {
+            Operator::Scan { .. }
+            | Operator::PointRead { .. }
+            | Operator::CollectionPointRead { .. } => ElementIdentity::Input { from: node },
+            Operator::Input { input, .. }
+                if matches!(
+                    self.schema.ty(self.schema.input(*input)?.ty)?,
+                    TypeDef::Reference {
+                        kind: RefKind::Collection { .. }
+                    }
+                ) =>
+            {
+                ElementIdentity::Input { from: node }
+            }
+            Operator::Filter { from, .. }
+            | Operator::Lookup { from, .. }
+            | Operator::Members { from, .. }
+            | Operator::Window { from, .. }
+            | Operator::Map {
+                from,
+                sub_key: None,
+                ..
+            }
+            | Operator::TextSearch { from, .. }
+            | Operator::Nearest { from, .. } => trace(from),
+            Operator::Map {
+                from,
+                sub_key: Some(sub),
+                ..
+            } if traced(from) => ElementIdentity::SubKey {
+                from: from.node,
+                key: sub.key,
+                site: sub.site,
+            },
+            Operator::Join {
+                left, right, site, ..
+            } if traced(left) && traced(right) => ElementIdentity::Join {
+                left: left.node,
+                right: right.node,
+                site: *site,
+            },
+            Operator::Group {
+                from, key, site, ..
+            } if traced(from) => ElementIdentity::Group {
+                key: *key,
+                site: *site,
+            },
+            Operator::Distinct { from, key, site } if traced(from) => ElementIdentity::Distinct {
+                key: *key,
+                site: *site,
+            },
+            _ => ElementIdentity::Untraced,
+        })
+    }
+
+    pub(super) fn per_row_identity(
+        &self,
+        edge: &QueryEdge,
+        source: &QueryDef,
+        identity: &ElementIdentity,
+    ) -> Check {
+        require(
+            *identity != ElementIdentity::Untraced
+                && source.output.row_type == edge.row_type
+                && source.row_set_mode == self.query.row_set_mode,
+            QueryIdentity,
+        )?;
+        self.schema.charge(
+            source.parameters.len()
+                + source
+                    .guards
+                    .iter()
+                    .map(|guard| 1 + guard.path.len())
+                    .sum::<usize>(),
+        )?;
+        require(
+            source.parameters == self.query.parameters && source.guards == self.query.guards,
+            QueryIdentity,
+        )?;
+
+        let mut pending = vec![(edge.node, source.output.node)];
+        let mut mapping = BTreeMap::new();
+        let mut reverse = BTreeMap::new();
+        while let Some((consumer, producer)) = pending.pop() {
+            self.schema.charge(1)?;
+            if let Some(previous) = mapping.insert(consumer, producer) {
+                require(previous == producer, QueryIdentity)?;
+                continue;
+            }
+            require(reverse.insert(producer, consumer).is_none(), QueryIdentity)?;
+            let consumer = self
+                .query
+                .nodes
+                .get(consumer.0 as usize)
+                .ok_or(QueryIdentity)?;
+            let producer = source.nodes.get(producer.0 as usize).ok_or(QueryIdentity)?;
+            require(consumer.row_type == producer.row_type, QueryIdentity)?;
+            self.schema
+                .charge(operator_work(&consumer.operator) + operator_work(&producer.operator))?;
+            let mut normalized = consumer.operator.clone();
+            let mut upstream = producer.operator.clone();
+            let children = operator_edges(&mut normalized);
+            let upstream_children = operator_edges(&mut upstream);
+            require(children.len() == upstream_children.len(), QueryIdentity)?;
+            for (child, upstream_child) in children.into_iter().zip(upstream_children) {
+                pending.push((child.node, upstream_child.node));
+                child.node = upstream_child.node;
+            }
+            require(normalized == producer.operator, QueryIdentity)?;
+        }
+
+        let mapped = |id: NodeId| mapping.get(&id).copied().ok_or(QueryIdentity);
+        let normalized = match *identity {
+            ElementIdentity::Input { from } => ElementIdentity::Input {
+                from: mapped(from)?,
+            },
+            ElementIdentity::Join { left, right, site } => ElementIdentity::Join {
+                left: mapped(left)?,
+                right: mapped(right)?,
+                site,
+            },
+            ElementIdentity::SubKey { from, key, site } => ElementIdentity::SubKey {
+                from: mapped(from)?,
+                key,
+                site,
+            },
+            _ => identity.clone(),
+        };
+        require(normalized == source.identity, QueryIdentity)
+    }
+
+    pub(super) fn operator(
+        &self,
+        index: usize,
+        node: &QueryNode,
+        identities: &[ElementIdentity],
+    ) -> Check {
+        let edge = |edge| self.edge(edge, index);
+        let s = self.schema;
+        let out = node.row_type;
+        let equal = |actual| require(actual == out, QueryOperatorType);
+        match &node.operator {
+            Operator::Scan { relation } | Operator::PointRead { relation, .. } => {
+                equal(s.relation(*relation)?.row_type)?;
+                self.input(ViewInput::Relation {
+                    relation: *relation,
+                })?;
+                if let Operator::PointRead { reference, .. } = &node.operator {
+                    self.point_reference(reference, out)?;
+                }
+            }
+            Operator::Input { input, arguments } => {
+                let binding = s.input(*input)?;
+                self.input(ViewInput::Binding { input: *input })?;
+                match s.ty(binding.ty)? {
+                    TypeDef::Reference {
+                        kind: RefKind::Query { signature },
+                    } => {
+                        equal(s.signature(*signature)?.1)?;
+                        let InputKind::Query { parameters } = &binding.kind else {
+                            return Err(InvalidInputKind);
+                        };
+                        self.arguments(arguments, parameters)?;
+                    }
+                    TypeDef::Reference {
+                        kind: RefKind::Collection { row_type } | RefKind::Output { row_type },
+                    }
+                    | TypeDef::Array { element: row_type } => {
+                        equal(*row_type)?;
+                        require(arguments.is_empty(), InvalidParameter)?;
+                    }
+                    TypeDef::Reference {
+                        kind: kind @ RefKind::Members { .. },
+                    } => {
+                        equal(s.member_row(kind)?)?;
+                        require(arguments.is_empty(), InvalidParameter)?;
+                    }
+                    _ => return Err(QueryOperatorType),
+                }
+            }
+            Operator::Lookup { from, field } => {
+                let source = edge(from)?;
+                let RefKind::RowRef { row_type } = s.reference(s.row_field(source, *field)?.ty)?
+                else {
+                    return Err(InvalidReferenceKind);
+                };
+                equal(*row_type)?;
+                s.charge(
+                    s.relations_for(source)
+                        .len()
+                        .saturating_mul(s.relations_for(*row_type).len()),
+                )?;
+                for &relation in s.relations_for(source) {
+                    for &target in s.relations_for(*row_type) {
+                        self.input(ViewInput::ThroughField {
+                            field: FieldUse {
+                                relation,
+                                field: *field,
+                            },
+                            target,
+                        })?;
+                    }
+                }
+                for &target in s.relations_for(*row_type) {
+                    require(self.query.inputs.iter().any(|input| matches!(input, ViewInput::ThroughField { field: use_, target: r } if *r == target && use_.field == *field)
+                        || matches!(input, ViewInput::Relation { relation } | ViewInput::BindingRelation { relation, .. } if *relation == target)), UndeclaredQueryInput)?;
+                }
+            }
+            Operator::Filter { from, predicate } => {
+                equal(edge(from)?)?;
+                self.predicate(*predicate, out)?;
+            }
+            Operator::Map {
+                from,
+                function,
+                sub_key,
+            } => {
+                let result = self.function(*function, &[edge(from)?])?;
+                if let Some(sub_key) = sub_key {
+                    require(
+                        matches!(s.ty(result)?, TypeDef::Array { element } if *element == out),
+                        QueryOperatorType,
+                    )?;
+                    let key = self.function(sub_key.key, &[out])?;
+                    require(s.ordered(key)?, QueryIdentity)?;
+                } else {
+                    equal(result)?;
+                }
+            }
+            Operator::Join {
+                left,
+                right,
+                on,
+                kind,
+                ..
+            } => {
+                let left = s.row(edge(left)?)?;
+                let right = s.row(edge(right)?)?;
+                require(!on.is_empty(), QueryOperatorType)?;
+                for key in on {
+                    let l = lookup(left, key.left, UnknownField(key.left))?;
+                    let r = lookup(right, key.right, UnknownField(key.right))?;
+                    require(l.ty == r.ty && s.ordered(l.ty)?, QueryOperatorType)?;
+                }
+                self.join_fields(s.row(out)?, left, right, kind)?;
+            }
+            Operator::Group {
+                from,
+                key,
+                aggregates,
+                ..
+            } => {
+                let row = edge(from)?;
+                let key = self.function(*key, &[row])?;
+                require(
+                    s.ordered(key)? || matches!(s.ty(key)?, TypeDef::Record { .. }),
+                    QueryOperatorType,
+                )?;
+                let columns = s.row(out)?;
+                require(columns.len() == aggregates.len() + 1, QueryOperatorType)?;
+                for (&field, ty) in columns {
+                    if let Some(aggregate) = aggregates.get(&field) {
+                        self.aggregate(row, ty, aggregate)?;
+                    } else {
+                        require(ty.ty == key && !ty.optional, QueryOperatorType)?;
+                    }
+                }
+                for &field in aggregates.keys() {
+                    s.row_field(out, field)?;
+                }
+            }
+            Operator::Window { from, spec } => {
+                equal(edge(from)?)?;
+                self.window(out, spec)?;
+            }
+            Operator::Union { sources } => {
+                require(!sources.is_empty(), QueryOperatorType)?;
+                for source in sources {
+                    equal(edge(source)?)?;
+                }
+            }
+            Operator::PerRow { from, sub_plan } | Operator::PerRowRef { from, sub_plan, .. } => {
+                let owner = edge(from)?;
+                let sub = s.sub_plan(*sub_plan)?;
+                let SubPlanMode::PerRow { query } = sub.mode else {
+                    return Err(QueryIdentity);
+                };
+                self.per_row_identity(from, s.query(query)?, &identities[from.node.0 as usize])?;
+                if let Operator::PerRowRef { pattern, .. } = node.operator {
+                    let pattern = s.row_field(owner, pattern)?;
+                    require(
+                        matches!((s.reference(pattern.ty)?, &sub.target),
+                        (RefKind::PatternRef { interface: i }, SubPlanTarget::Reference { interface }) if i == interface),
+                        InvalidReferenceKind,
+                    )?;
+                } else {
+                    require(
+                        matches!(sub.target, SubPlanTarget::Plan { .. }),
+                        InvalidReferenceKind,
+                    )?;
+                }
+                self.instance_type(out, owner, &sub.target)?;
+            }
+            Operator::Members { from, interface } => {
+                let row = edge(from)?;
+                let contract = s.interface(*interface)?;
+                require(
+                    matches!(s.reference(row)?, RefKind::Instance { interface: id } if id == interface),
+                    InvalidReferenceKind,
+                )?;
+                let columns = s.row(out)?;
+                require(contract.outputs.len() == columns.len(), QueryOperatorType)?;
+                for (id, field) in &contract.outputs {
+                    require(
+                        s.row_field(out, FieldId(id.0))? == &field.ty,
+                        QueryOperatorType,
+                    )?;
+                }
+                let source = &self.query.nodes[from.node.0 as usize].operator;
+                let collection = match source {
+                    Operator::Scan { relation } => CollectionSource::Relation {
+                        relation: *relation,
+                    },
+                    Operator::Input { input, .. } => CollectionSource::Binding { input: *input },
+                    _ => return Err(QueryOperatorType),
+                };
+                self.input(ViewInput::Members {
+                    collection,
+                    interface: *interface,
+                })?;
+            }
+            Operator::Apply { sources, function } => {
+                let (params, result) = s.pure(*function)?;
+                require(params.len() == sources.len(), FunctionSignature)?;
+                for (&parameter, source) in params.iter().zip(sources) {
+                    require(
+                        matches!(s.ty(parameter)?, TypeDef::Array { element } if *element == edge(source)?),
+                        QueryOperatorType,
+                    )?;
+                }
+                require(
+                    matches!(s.ty(result)?, TypeDef::Array { element } if *element == out),
+                    QueryOperatorType,
+                )?;
+                self.function_dependencies(*function)?;
+            }
+            Operator::Distinct { from, key, .. } => {
+                equal(edge(from)?)?;
+                require(s.ordered(self.function(*key, &[out])?)?, QueryOperatorType)?;
+            }
+            Operator::TextSearch {
+                from, index, text, ..
+            }
+            | Operator::Nearest {
+                from,
+                index,
+                target: text,
+            } => {
+                equal(edge(from)?)?;
+                let source = &self.query.nodes[from.node.0 as usize].operator;
+                let Operator::Scan { relation } = *source else {
+                    return Err(QueryOperatorType);
+                };
+                let def = lookup(&s.relation(relation)?.indexes, *index, UnknownIndex(*index))?;
+                let arg = s.ty(self.argument(text, None)?)?;
+                let filter = match (&node.operator, def, arg) {
+                    (
+                        Operator::TextSearch { .. },
+                        IndexDef::Text { filter, .. },
+                        TypeDef::String,
+                    ) => filter,
+                    (
+                        Operator::Nearest { .. },
+                        IndexDef::Vector { filter, .. },
+                        TypeDef::Vector { .. },
+                    ) => filter,
+                    _ => return Err(QueryOperatorType),
+                };
+                if let Some(filter) = filter {
+                    self.function_dependencies(*filter)?;
+                }
+            }
+            Operator::CollectionPointRead {
+                collection,
+                reference,
+            } => {
+                equal(s.collection_type(collection)?)?;
+                self.point_reference(reference, out)?;
+                match collection {
+                    CollectionSource::Relation { relation } => self.input(ViewInput::Relation {
+                        relation: *relation,
+                    })?,
+                    CollectionSource::Binding { input } => {
+                        self.input(ViewInput::Binding { input: *input })?
+                    }
+                    CollectionSource::Query { query } => require(
+                        s.query(*query)?.inputs.is_subset(&self.query.inputs),
+                        UndeclaredQueryInput,
+                    )?,
+                    CollectionSource::Field { field } => {
+                        self.collection_field_inputs(field, out)?
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collection_field_inputs(&self, field: &FieldUse, row: TypeId) -> Check {
+        self.input(ViewInput::Relation {
+            relation: field.relation,
+        })?;
+        let targets = self.schema.relations_for(row);
+        require(!targets.is_empty(), UndeclaredQueryInput)?;
+        self.schema.charge(targets.len())?;
+        for &target in targets {
+            self.input(ViewInput::ThroughField {
+                field: field.clone(),
+                target,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn incremental(
+        &self,
+        query: QueryId,
+        sources: &[Option<RelationId>],
+        operator: &Operator,
+    ) -> Check {
+        let source = |edge: &QueryEdge| sources[edge.node.0 as usize].ok_or(QueryIncremental);
+        let s = self.schema;
+        match operator {
+            Operator::Apply { .. } => Err(QueryIncremental),
+            Operator::Lookup { from, field } => {
+                let source = s.relation(source(from)?)?;
+                require(source.indexes.values().any(|index| matches!(index, IndexDef::Inverse { reference } if reference == field)), QueryIncremental)
+            }
+            Operator::Join {
+                left, right, on, ..
+            } => {
+                for (side, is_left) in [(left, true), (right, false)] {
+                    let source = s.relation(source(side)?)?;
+                    require(
+                        source.indexes.values().any(|index| {
+                            let IndexDef::Ordered { keys } = index else {
+                                return false;
+                            };
+                            keys.len() > on.len()
+                                && keys.iter().zip(on).all(|(key, join)| {
+                                    key.column
+                                        == (OrderColumn::Field {
+                                            field: if is_left { join.left } else { join.right },
+                                        })
+                                })
+                        }),
+                        QueryIncremental,
+                    )?;
+                }
+                Ok(())
+            }
+            Operator::Window { from, spec } => {
+                let source = s.relation(source(from)?)?;
+                let implicit = spec.order.len() == 1
+                    || (spec.order.len() == 2
+                        && spec.order[0].column == OrderColumn::InputOrder
+                        && matches!(source.source, RelationSource::Occurrences { .. }));
+                require(implicit || source.indexes.values().any(|index| matches!(index, IndexDef::Ordered { keys } if *keys == spec.order)), QueryIncremental)
+            }
+            Operator::Group { .. } | Operator::Distinct { .. } => {
+                require(s.has_grouped_relation(query), QueryIncremental)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn instance_type(&self, ty: TypeId, owner: TypeId, target: &SubPlanTarget) -> Check {
+        let interface = match self.schema.reference(ty)? {
+            RefKind::Instance { interface } => *interface,
+            RefKind::PerRowRef {
+                interface,
+                owner: reference,
+            } => {
+                require(
+                    matches!(self.schema.reference(*reference)?, RefKind::RowRef { row_type } if *row_type == owner),
+                    InvalidReferenceKind,
+                )?;
+                *interface
+            }
+            _ => return Err(InvalidReferenceKind),
+        };
+        self.schema.instance_interface(target, interface)
+    }
+
+    fn point_reference(&self, argument: &QueryArgument, row: TypeId) -> Check {
+        require(
+            matches!(self.schema.reference(self.argument(argument, None)?)?, RefKind::RowRef { row_type } if *row_type == row),
+            InvalidReferenceKind,
+        )
+    }
+
+    fn join_fields(
+        &self,
+        output: &Fields,
+        left: &Fields,
+        right: &Fields,
+        kind: &JoinKind,
+    ) -> Check {
+        let matched = match *kind {
+            JoinKind::Inner => None,
+            JoinKind::Left { matched } => {
+                let ty = lookup(output, matched, UnknownField(matched))?;
+                require(
+                    !ty.optional && matches!(self.schema.ty(ty.ty)?, TypeDef::Bool),
+                    QueryOperatorType,
+                )?;
+                Some(matched)
+            }
+        };
+        require(
+            output.len() == left.len() + right.len() + usize::from(matched.is_some()),
+            QueryOperatorType,
+        )?;
+        for (&id, field) in left {
+            require(output.get(&id) == Some(field), QueryOperatorType)?;
+        }
+        for (&id, field) in right {
+            let mut field = field.clone();
+            field.optional |= matched.is_some();
+            require(output.get(&id) == Some(&field), QueryOperatorType)?;
+        }
+        Ok(())
+    }
+
+    fn aggregate(&self, row: TypeId, out: &FieldType, aggregate: &Aggregate) -> Check {
+        let s = self.schema;
+        if let Some(predicate) = aggregate.predicate {
+            self.predicate(predicate, row)?;
+        }
+        if let Some(empty) = aggregate.empty {
+            require(s.value_constant(empty)? == out.ty, QueryOperatorType)?;
+        }
+        let value = aggregate
+            .value
+            .map(|id| self.function(id, &[row]))
+            .transpose()?;
+        let valid = match aggregate.kind {
+            AggregateKind::Count => {
+                matches!(s.ty(out.ty)?, TypeDef::Int | TypeDef::Number) && !out.optional
+            }
+            AggregateKind::Exists => matches!(s.ty(out.ty)?, TypeDef::Bool) && !out.optional,
+            AggregateKind::Min | AggregateKind::Max => {
+                value == Some(out.ty) && s.ordered(out.ty)?
+            }
+            AggregateKind::Sum | AggregateKind::Average => {
+                value == Some(out.ty)
+                    && matches!(
+                        s.ty(out.ty)?,
+                        TypeDef::Int | TypeDef::Number | TypeDef::Decimal { .. }
+                    )
+            }
+        };
+        require(valid, QueryOperatorType)
+    }
+}

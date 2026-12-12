@@ -120,6 +120,8 @@ name = "commonfabric-core-verify"
 version = "0.0.0"
 dependencies = [
  "commonfabric-core-ir",
+ "commonfabric-core-kernel",
+ "commonfabric-core-oplib",
 ]
 
 [[package]]
