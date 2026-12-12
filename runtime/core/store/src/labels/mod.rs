@@ -21,14 +21,16 @@ use rusqlite::{params, types::ValueRef};
 
 use crate::{
     LabelClassId, LabelClasses,
-    binding::{self, Database, ReferenceLabels, Row, RowLabels, Snapshot, Store, Writer},
-    schema::RelationKey,
+    binding::{
+        self, Database, DatabaseIdentity, ReferenceLabels, Row, RowLabels, Snapshot, Store, Writer,
+    },
+    schema::{Index, RelationKey},
 };
 
 use self::{
     class::Class,
     codec::{Record, StoredAtom},
-    plane::{ClaimKey, GrantDelta, GrantRecord, GrantState},
+    plane::{GrantDelta, GrantRecord, GrantState},
 };
 
 pub use self::{
@@ -127,11 +129,61 @@ pub type PolicyKey = (LineageId, PolicyId);
 /// The space's current declarations keyed by plan lineage and policy ID.
 pub type PolicySet = BTreeMap<PolicyKey, PolicyDef>;
 
+/// The slot occupied by a label in a stored row.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum LabelPosition {
+    RowDeclared,
+    RowDerived,
+    RowIntegrity,
+    RowExistence,
+    RowLink,
+    Field(u32),
+    RefLink(u32),
+    RefSupplier(u32),
+    RefRequirement(u32),
+    Visibility(Index),
+}
+
+impl LabelPosition {
+    fn class(self, row: &Row) -> Option<LabelClassId> {
+        Some(match self {
+            Self::RowDeclared => row.labels.declared,
+            Self::RowDerived => row.labels.derived,
+            Self::RowIntegrity => row.labels.integrity,
+            Self::RowExistence => row.labels.existence,
+            Self::RowLink => row.labels.link,
+            Self::Field(field) => *row.field_labels.get(&field)?,
+            Self::RefLink(field) => row.reference_labels.get(&field)?.link,
+            Self::RefSupplier(field) => row.reference_labels.get(&field)?.supplier,
+            Self::RefRequirement(field) => row.reference_labels.get(&field)?.requirement,
+            Self::Visibility(index) => *row.visibility.get(&index)?,
+        })
+    }
+
+    fn encode(self) -> i64 {
+        let (tag, id) = match self {
+            Self::RowDeclared => (0, 0),
+            Self::RowDerived => (1, 0),
+            Self::RowIntegrity => (2, 0),
+            Self::RowExistence => (3, 0),
+            Self::RowLink => (4, 0),
+            Self::Field(field) => (5, field),
+            Self::RefLink(field) => (6, field),
+            Self::RefSupplier(field) => (7, field),
+            Self::RefRequirement(field) => (8, field),
+            Self::Visibility(Index::Owner) => (9, 0),
+            Self::Visibility(Index::Declared(index)) => (10, index),
+            Self::Visibility(Index::Inverse(field)) => (11, field),
+        };
+        (tag << 32) | i64::from(id)
+    }
+}
+
 /// The committed label dictionary and policy state of one space.
 #[derive(Default)]
 pub struct LabelStore {
     path: Option<PathBuf>,
-    instance_id: Option<[u8; 32]>,
+    identity: Option<DatabaseIdentity>,
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
@@ -155,7 +207,7 @@ impl LabelStore {
         let mut labels = reader
             .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
             .map_err(|error| restore_error(error, rejected))?;
-        if labels.instance_id != Some(store.db().instance_id()?) {
+        if labels.identity != Some(store.db().identity()?) {
             return Err(Error::Write(
                 "label snapshot belongs to a different database",
             ));
@@ -168,7 +220,7 @@ impl LabelStore {
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
         let db = snapshot.db();
         let mut labels = Self {
-            instance_id: Some(db.instance_id()?),
+            identity: Some(db.identity()?),
             ..Self::default()
         };
         let mut atoms = Vec::new();
@@ -211,7 +263,9 @@ impl LabelStore {
             let position = check_position(record, labels.position.grants)?;
             let grant = codec::decode_grant(record)?;
             grants
-                .stage(&labels.grant_state, grant, |claim| labels.claim_key(claim))
+                .stage(&labels.grant_state, grant, |class| {
+                    labels.class_shape(class)
+                })
                 .map_err(|failure| codec::grant_replay_error(record, failure))?;
             labels.position.grants = position;
             Ok(())
@@ -271,28 +325,35 @@ impl LabelStore {
         Ok(self.dictionary.intern(label)?)
     }
 
-    /// Resolves a row's class with the deadline bindings from its read snapshot.
+    /// Resolves the label at a row position with bindings from its read snapshot.
     pub fn row_label(
         &mut self,
         snapshot: &Snapshot<'_>,
         relation: RelationKey,
         row: &Row,
-        id: LabelClassId,
+        position: LabelPosition,
     ) -> Result<TimedLabel> {
         let db = snapshot.db();
-        if self.instance_id != Some(db.instance_id()?) {
+        if self.identity != Some(db.identity()?) {
             return Err(Error::Write("row snapshot belongs to a different database"));
         }
-        if !row_classes(row).any(|class| class == id) {
-            return Err(Error::Write("class is not used by this row"));
-        }
+        let id = position
+            .class(row)
+            .ok_or(Error::Write("row has no label at this position"))?;
         if let Some(handle) = self.label(id) {
             return Ok(handle.clone());
         }
         let bindings: Vec<Vec<u8>> = db.query(
             "SELECT binding FROM label_deadlines
-             WHERE lineage = ? AND relation = ? AND row_id = ? AND class = ?",
-            params![relation.lineage.0, relation.relation.0, row.id, id],
+             WHERE lineage = ? AND relation = ? AND row_id = ? AND class = ?
+               AND position IN (?, -1) ORDER BY position DESC LIMIT 1",
+            params![
+                relation.lineage.0,
+                relation.relation.0,
+                row.id,
+                id,
+                position.encode()
+            ],
             |row| row.get(0),
         )?;
         if let [bytes] = bindings.as_slice() {
@@ -336,12 +397,8 @@ impl LabelStore {
 
     /// Returns whether a claim has been consumed at its confidentiality class.
     pub fn is_consumed(&self, claim: &ConsumedClaim) -> bool {
-        self.claim_key(*claim)
-            .is_some_and(|key| self.grant_state.claims.contains(&key))
-    }
-
-    fn claim_key(&self, claim: ConsumedClaim) -> Option<ClaimKey> {
-        Some(ClaimKey::new(self.class_shape(claim.class)?, claim.id))
+        self.class_shape(claim.class)
+            .is_some_and(|class| self.grant_state.is_consumed(claim, class))
     }
 
     /// Returns the policy and grant log positions used by kernel memoization.
@@ -388,7 +445,11 @@ impl LabelStore {
     }
 
     fn check_head(&self, db: &Database) -> Result<()> {
-        if self.instance_id != Some(db.instance_id()?) {
+        let identity = db.identity()?;
+        if self
+            .identity
+            .is_none_or(|stored| stored.instance_id != identity.instance_id)
+        {
             return Err(Error::Write("label state belongs to a different database"));
         }
         let heads: Vec<[Option<i64>; 4]> = db.query(
@@ -403,7 +464,7 @@ impl LabelStore {
             Some(self.position.policy as i64).filter(|&id| id > 0),
             Some(self.position.grants as i64).filter(|&id| id > 0),
         ];
-        if heads.as_slice() != [expected] {
+        if self.identity != Some(identity) || heads.as_slice() != [expected] {
             return Err(Error::Write(
                 "label state is stale; reopen it before writing",
             ));
@@ -462,19 +523,19 @@ pub struct LabelWriteTx<'batch, 'connection> {
 }
 
 impl LabelWriteTx<'_, '_> {
-    /// Inserts a row whose timed classes all use the row's scalar expiry.
+    /// Inserts a row whose timed labels all use the row's scalar expiry.
     /// A row with existing exact bindings requires an explicit replacement.
     pub fn upsert_row(&mut self, relation: RelationKey, row: &Row) -> Result<()> {
         self.upsert_with_bindings(relation, row, None)
     }
 
     /// Inserts a row and replaces its exact bindings with the bindings supplied.
-    /// Other timed classes use the row's scalar expiry.
+    /// Timed labels at positions without a binding use the row's scalar expiry.
     pub fn upsert_row_with_deadlines(
         &mut self,
         relation: RelationKey,
         row: &Row,
-        bindings: &[(LabelClassId, FactoredLabel)],
+        bindings: &[(LabelPosition, FactoredLabel)],
     ) -> Result<()> {
         self.upsert_with_bindings(relation, row, Some(bindings))
     }
@@ -483,64 +544,60 @@ impl LabelWriteTx<'_, '_> {
         &mut self,
         relation: RelationKey,
         row: &Row,
-        bindings: Option<&[(LabelClassId, FactoredLabel)]>,
+        bindings: Option<&[(LabelPosition, FactoredLabel)]>,
     ) -> Result<()> {
+        let writer = self.writer;
         self.mutate(|base, delta, db| {
-            let mut bindings_by_class = BTreeMap::new();
-            for (id, label) in bindings.unwrap_or_default() {
-                if bindings_by_class.insert(*id, label).is_some() {
-                    return Err(Error::Write("duplicate deadline binding for row class"));
+            let mut by_position = BTreeMap::new();
+            for (position, label) in bindings.unwrap_or_default() {
+                if by_position.insert(*position, label).is_some() {
+                    return Err(Error::Write("duplicate deadline binding for row label position"));
                 }
             }
-            for id in row_classes(row) {
+            let mut exact = Vec::new();
+            for (position, id) in row_label_positions(row) {
                 let class = delta.class(base, id)?;
-                if class.needs_expiry_binding
-                    && !bindings_by_class.contains_key(&id)
-                    && row.expiry.is_none_or(|expiry| expiry < 0)
-                {
+                if let Some(label) = by_position.remove(&position) {
+                    if !class.needs_expiry_binding || class.label != label.class_shape() {
+                        return Err(Error::Write("deadline binding does not match a timed row label"));
+                    }
+                    exact.push((position.encode(), id, codec::encode_deadlines(label)?));
+                } else if class.needs_expiry_binding && row.expiry.is_none_or(|expiry| expiry < 0) {
                     return Err(Error::Write("row is missing its label deadline"));
                 }
             }
-            if clear_row_deadlines(db, relation, &row.id)? != 0 && bindings.is_none() {
+            if !by_position.is_empty() {
+                return Err(Error::Write("row has no label at a deadline binding position"));
+            }
+            if bindings.is_none() && !db.query(
+                "SELECT 1 FROM label_deadlines WHERE lineage = ? AND relation = ? AND row_id = ? LIMIT 1",
+                params![relation.lineage.0, relation.relation.0, row.id],
+                |_| Ok(()),
+            )?.is_empty() {
                 return Err(Error::Write(
                     "replacement requires explicit deadline bindings",
                 ));
             }
-            for (id, label) in bindings_by_class {
-                let class = delta.class(base, id)?;
-                if !class.needs_expiry_binding
-                    || class.label != label.class_shape()
-                    || !row_classes(row).any(|class| class == id)
-                {
-                    return Err(Error::Write(
-                        "deadline binding does not match a timed row class",
-                    ));
-                }
+            writer.upsert(relation, row)?;
+            for (position, id, bytes) in exact {
                 db.execute(
-                    "INSERT INTO label_deadlines VALUES (?, ?, ?, ?, ?)",
-                    params![
-                        relation.lineage.0,
-                        relation.relation.0,
-                        row.id,
-                        id,
-                        codec::encode_deadlines(label)?
-                    ],
+                    "INSERT INTO label_deadlines (lineage, relation, row_id, class, position, binding)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    params![relation.lineage.0, relation.relation.0, row.id, id, position, bytes],
                 )?;
             }
             Ok(())
-        })?;
-        Ok(self.writer.upsert(relation, row)?)
+        })
     }
 
     /// Deletes a row and its exact deadline bindings in the same batch.
     pub fn delete_row(&mut self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
         let writer = self.writer;
-        self.mutate(|base, delta, db| {
+        self.mutate(|base, delta, _| {
             if let Some(row) = writer.get(relation, id)? {
-                for class in row_classes(&row) {
+                for (_, class) in row_label_positions(&row) {
                     delta.class(base, class)?;
                 }
-                clear_row_deadlines(db, relation, id)?;
             }
             Ok(())
         })?;
@@ -644,9 +701,8 @@ impl LabelWriteTx<'_, '_> {
             let classes = &delta.classes;
             delta
                 .grants
-                .stage(&base.grant_state, record, |claim| {
-                    let class = class_entry(base, classes, claim.class)?;
-                    Some(ClaimKey::new(&class.label, claim.id))
+                .stage(&base.grant_state, record, |id| {
+                    class_entry(base, classes, id).map(|class| &class.label)
                 })
                 .map_err(|error| Error::Write(error.check()))?;
             db.execute("INSERT INTO grants VALUES (?, ?)", params![position, bytes])?;
@@ -686,7 +742,8 @@ fn class_entry<'a>(
     }
 }
 
-fn row_classes(row: &Row) -> impl Iterator<Item = LabelClassId> + '_ {
+fn row_label_positions(row: &Row) -> impl Iterator<Item = (LabelPosition, LabelClassId)> + '_ {
+    use LabelPosition::*;
     let RowLabels {
         declared,
         derived,
@@ -694,24 +751,40 @@ fn row_classes(row: &Row) -> impl Iterator<Item = LabelClassId> + '_ {
         existence,
         link,
     } = row.labels;
-    [declared, derived, integrity, existence, link]
-        .into_iter()
-        .chain(row.field_labels.values().copied())
-        .chain(row.reference_labels.values().flat_map(
-            |&ReferenceLabels {
-                 link,
-                 supplier,
-                 requirement,
-             }| [link, supplier, requirement],
-        ))
-        .chain(row.visibility.values().copied())
-}
-
-fn clear_row_deadlines(db: &Database, relation: RelationKey, id: &[u8; 32]) -> Result<usize> {
-    Ok(db.execute(
-        "DELETE FROM label_deadlines WHERE lineage = ? AND relation = ? AND row_id = ?",
-        params![relation.lineage.0, relation.relation.0, id],
-    )?)
+    [
+        (RowDeclared, declared),
+        (RowDerived, derived),
+        (RowIntegrity, integrity),
+        (RowExistence, existence),
+        (RowLink, link),
+    ]
+    .into_iter()
+    .chain(
+        row.field_labels
+            .iter()
+            .map(|(&field, &class)| (Field(field), class)),
+    )
+    .chain(row.reference_labels.iter().flat_map(
+        |(
+            &field,
+            &ReferenceLabels {
+                link,
+                supplier,
+                requirement,
+            },
+        )| {
+            [
+                (RefLink(field), link),
+                (RefSupplier(field), supplier),
+                (RefRequirement(field), requirement),
+            ]
+        },
+    ))
+    .chain(
+        row.visibility
+            .iter()
+            .map(|(&index, &class)| (Visibility(index), class)),
+    )
 }
 
 fn next_class_id(committed: usize, staged: usize) -> Result<u32> {

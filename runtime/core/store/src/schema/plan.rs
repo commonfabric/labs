@@ -30,16 +30,19 @@ CREATE TABLE IF NOT EXISTS blobs (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL C
     bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS label_dict (id INTEGER PRIMARY KEY, class BLOB NOT NULL UNIQUE);
 CREATE TABLE IF NOT EXISTS label_atoms (id INTEGER PRIMARY KEY, atom BLOB NOT NULL UNIQUE);
-CREATE TABLE IF NOT EXISTS label_deadlines (
-    lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
-    class INTEGER NOT NULL, binding BLOB NOT NULL,
-    PRIMARY KEY (lineage, relation, row_id, class)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS policies (id INTEGER PRIMARY KEY, policy BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS grants (id INTEGER PRIMARY KEY, record BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS plans (hash BLOB PRIMARY KEY, executable BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS relation_schema (
     lineage BLOB NOT NULL, relation INTEGER NOT NULL, schema BLOB NOT NULL,
     PRIMARY KEY (lineage, relation)) WITHOUT ROWID;
+";
+
+pub(crate) const LABEL_DEADLINES: &str = r"
+CREATE TABLE IF NOT EXISTS label_deadlines (
+    lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
+    class INTEGER NOT NULL, position INTEGER NOT NULL, binding BLOB NOT NULL,
+    PRIMARY KEY (lineage, relation, row_id, class, position)) WITHOUT ROWID;
 ";
 
 pub(crate) const HEADER: [&str; 13] = [

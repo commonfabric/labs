@@ -22,7 +22,7 @@ use commonfabric_core_kernel::{
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
     binding::{ReferenceLabels, Row, RowLabels, Store},
-    labels::{ConsumedClaim, Error, Exchange, Grant, LabelStore},
+    labels::{ConsumedClaim, Error, Exchange, Grant, LabelPosition, LabelStore},
     schema::{Index, RelationKey, Value},
 };
 use rusqlite::{Connection, params};
@@ -968,7 +968,7 @@ fn store_11_locates_nested_atom_variant_and_type_errors() {
         .windows(6)
         .position(|window| window == b"device")
         .unwrap();
-    wrong_field_type.splice(device - 1..device + 6, [7]);
+    wrong_field_type.splice(device - 1..device + 6, [0xcd, 0x01, 0x00]);
     for (name, bytes, check, detail, field, offset) in [
         (
             "variant",
@@ -976,7 +976,7 @@ fn store_11_locates_nested_atom_variant_and_type_errors() {
             "unknown payload variant",
             "alien",
             "confidentiality atom.runtime.environment.kind",
-            kind + 5,
+            kind - 1,
         ),
         (
             "type",
@@ -984,7 +984,7 @@ fn store_11_locates_nested_atom_variant_and_type_errors() {
             "wrong payload field type",
             "expected a string",
             "integrity atom.policy_certified.enforcer.user",
-            device,
+            device - 1,
         ),
     ] {
         let path = directory.path().join(name);
@@ -1112,6 +1112,43 @@ fn a_stale_or_cross_space_view_cannot_write_label_metadata() {
 }
 
 #[test]
+fn a_restored_generation_rejects_label_state_even_with_the_same_instance_and_heads() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("original");
+    let backup = directory.path().join("backup");
+    seed_metadata(&path);
+    let store = Store::open(&path).unwrap();
+    let mut stale = LabelStore::open(&store).unwrap();
+    store.park().unwrap();
+
+    Connection::open(&path)
+        .unwrap()
+        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    Connection::open(&backup)
+        .unwrap()
+        .execute(
+            "INSERT INTO meta VALUES ('generation', ?)",
+            [1_u64.to_le_bytes()],
+        )
+        .unwrap();
+    std::fs::rename(&backup, &path).unwrap();
+
+    let mut store = Store::open(&path).unwrap();
+    assert!(matches!(
+        stale.write::<()>(&mut store, |_| panic!("stale writer called")),
+        Err(Error::Write(
+            "label state is stale; reopen it before writing"
+        ))
+    ));
+    let mut current = LabelStore::open(&store).unwrap();
+    assert_eq!(current.position(), stale.position());
+    current
+        .write(&mut store, |tx| tx.intern_class(private("new")))
+        .unwrap();
+}
+
+#[test]
 fn policies_with_the_same_id_belong_to_their_own_installed_lineages() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("policy-lineages");
@@ -1198,6 +1235,58 @@ fn integrity_and_provenance_cannot_create_another_claim_scope() {
 }
 
 #[test]
+fn kernel_equivalent_confidentiality_expressions_share_a_claim_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("equivalent-claim-scope");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let owner = private("owner");
+    let through_exchange = factored(
+        Label::default(),
+        &Exchange {
+            default_ceiling: owner.confidentiality.clone(),
+            lower_ceiling: owner.confidentiality.clone(),
+            release_condition: Vec::new(),
+        },
+    );
+    let id = [42; 32];
+    let [plain, exchange] = labels
+        .write(&mut store, |tx| {
+            let plain = ConsumedClaim {
+                class: tx.intern_class(owner)?,
+                id,
+            };
+            let exchange = ConsumedClaim {
+                class: tx.intern_class_shape(&through_exchange)?,
+                id,
+            };
+            tx.record_consumed_claim(plain)?;
+            Ok([plain, exchange])
+        })
+        .unwrap();
+    assert_ne!(plain.class, exchange.class);
+    let plain_shape = labels.class_shape(plain.class).unwrap();
+    let exchange_shape = labels.class_shape(exchange.class).unwrap();
+    assert_ne!(plain_shape, exchange_shape);
+    assert!(plain_shape.confidentiality_equivalent(exchange_shape));
+
+    let verify = |labels: &mut LabelStore, store: &mut Store| {
+        assert!(labels.is_consumed(&exchange));
+        assert!(matches!(
+            labels.write(store, |tx| tx.record_consumed_claim(exchange)),
+            Err(Error::Write("claim already consumed in this class"))
+        ));
+        assert_eq!(labels.position().grants, 1);
+    };
+    verify(&mut labels, &mut store);
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    verify(&mut labels, &mut store);
+}
+
+#[test]
 fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("exchange-deadlines");
@@ -1228,7 +1317,15 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
                         ..Default::default()
                     },
                 );
-                tx.upsert_row_with_deadlines(RELATION, &row, &[(class, label.clone())])?;
+                tx.upsert_row_with_deadlines(
+                    RELATION,
+                    &row,
+                    &[
+                        (LabelPosition::RowExistence, label.clone()),
+                        (LabelPosition::Visibility(Index::Owner), label.clone()),
+                        (LabelPosition::Visibility(Index::Inverse(10)), label.clone()),
+                    ],
+                )?;
             }
             Ok(class)
         })
@@ -1244,7 +1341,9 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
                 {
                     let row = snapshot.get(RELATION, &[number; 32])?.unwrap();
                     assert_eq!(row.labels.existence, class);
-                    let handle = labels.row_label(snapshot, RELATION, &row, class).unwrap();
+                    let handle = labels
+                        .row_label(snapshot, RELATION, &row, LabelPosition::RowExistence)
+                        .unwrap();
                     let resolved = labels.dictionary().resolve(&handle).unwrap();
                     assert_eq!(resolved, expected);
                     for (name, last_allowed) in [("owner", default), ("reader", release)] {
@@ -1296,7 +1395,7 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
         .read(|snapshot| {
             let mut labels = LabelStore::load(snapshot).unwrap();
             let handle = labels
-                .row_label(snapshot, RELATION, &rewritten, class)
+                .row_label(snapshot, RELATION, &rewritten, LabelPosition::RowExistence)
                 .unwrap();
             assert_eq!(
                 labels.dictionary().resolve(&handle).unwrap(),
@@ -1305,6 +1404,197 @@ fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn equal_classes_keep_independent_deadlines_at_each_row_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("positional-deadlines");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let existence = expiry_label(10);
+    let field = expiry_label(20);
+    let class = labels
+        .write(&mut store, |tx| {
+            let class = tx.intern_class_shape(&existence)?;
+            assert_eq!(tx.intern_class_shape(&field)?, class);
+            let mut row = row(
+                1,
+                RowLabels {
+                    existence: class,
+                    ..Default::default()
+                },
+            );
+            row.field_labels.insert(10, class);
+            row.expiry = Some(30);
+            tx.upsert_row_with_deadlines(
+                RELATION,
+                &row,
+                &[
+                    (LabelPosition::RowExistence, existence.clone()),
+                    (LabelPosition::Field(10), field.clone()),
+                ],
+            )?;
+            Ok(class)
+        })
+        .unwrap();
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let mut labels = LabelStore::load(snapshot).unwrap();
+            let row = snapshot.get(RELATION, &[1; 32])?.unwrap();
+            assert_eq!(row.labels.existence, class);
+            assert_eq!(row.field_labels[&10], class);
+            for (slot, expected) in [
+                (LabelPosition::RowExistence, existence),
+                (LabelPosition::Field(10), field),
+                (LabelPosition::Visibility(Index::Owner), expiry_label(30)),
+            ] {
+                let handle = labels.row_label(snapshot, RELATION, &row, slot).unwrap();
+                assert_eq!(labels.dictionary().resolve(&handle).unwrap(), &expected);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn shared_row_writes_clear_exact_deadlines_on_delete_and_replace() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cleared-deadlines");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let exact = expiry_label(10);
+    let row = labels
+        .write(&mut store, |tx| {
+            let class = tx.intern_class_shape(&exact)?;
+            let mut row = row(
+                1,
+                RowLabels {
+                    existence: class,
+                    ..Default::default()
+                },
+            );
+            row.expiry = Some(20);
+            tx.upsert_row_with_deadlines(
+                RELATION,
+                &row,
+                &[(LabelPosition::RowExistence, exact.clone())],
+            )?;
+            Ok(row)
+        })
+        .unwrap();
+    store
+        .write(|writer| {
+            assert!(writer.delete(RELATION, &row.id)?);
+            Ok(())
+        })
+        .unwrap();
+    labels
+        .write(&mut store, |tx| tx.upsert_row(RELATION, &row))
+        .unwrap();
+
+    let verify = |store: &Store, expiry| {
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let mut labels = LabelStore::load(snapshot).unwrap();
+                let row = snapshot.get(RELATION, &row.id)?.unwrap();
+                let handle = labels
+                    .row_label(snapshot, RELATION, &row, LabelPosition::RowExistence)
+                    .unwrap();
+                assert_eq!(
+                    labels.dictionary().resolve(&handle).unwrap(),
+                    &expiry_label(expiry)
+                );
+                Ok(())
+            })
+            .unwrap();
+    };
+    verify(&store, 20);
+    labels
+        .write(&mut store, |tx| {
+            tx.upsert_row_with_deadlines(RELATION, &row, &[(LabelPosition::RowExistence, exact)])
+        })
+        .unwrap();
+    verify(&store, 10);
+    store.write(|writer| writer.upsert(RELATION, &row)).unwrap();
+    drop(store);
+    verify(&Store::open(&path).unwrap(), 20);
+}
+
+#[test]
+fn opening_the_old_deadline_layout_preserves_class_wide_bindings() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("legacy-deadlines");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let exact = expiry_label(10);
+    labels
+        .write(&mut store, |tx| {
+            let class = tx.intern_class_shape(&exact)?;
+            let mut row = row(
+                1,
+                RowLabels {
+                    existence: class,
+                    ..Default::default()
+                },
+            );
+            row.expiry = Some(20);
+            row.field_labels.insert(10, class);
+            tx.upsert_row_with_deadlines(
+                RELATION,
+                &row,
+                &[(LabelPosition::RowExistence, exact.clone())],
+            )
+        })
+        .unwrap();
+    store.park().unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE label_deadlines RENAME TO positional_deadlines;
+         CREATE TABLE label_deadlines (
+             lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
+             class INTEGER NOT NULL, binding BLOB NOT NULL,
+             PRIMARY KEY (lineage, relation, row_id, class)) WITHOUT ROWID;
+         INSERT INTO label_deadlines SELECT lineage, relation, row_id, class, binding
+             FROM positional_deadlines;
+                 DROP TABLE positional_deadlines;
+                 UPDATE meta SET v = x'33' WHERE k = 'format';",
+        )
+        .unwrap();
+
+    let store = Store::open(&path).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let mut labels = LabelStore::load(snapshot).unwrap();
+            let row = snapshot.get(RELATION, &[1; 32])?.unwrap();
+            for slot in [LabelPosition::RowExistence, LabelPosition::Field(10)] {
+                let handle = labels.row_label(snapshot, RELATION, &row, slot).unwrap();
+                assert_eq!(labels.dictionary().resolve(&handle).unwrap(), &exact);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn expiry_label(deadline: u64) -> FactoredLabel {
+    FactoredLabel::try_from(Label {
+        confidentiality: vec![vec![Atom::Expires(deadline)]],
+        integrity: Vec::new(),
+    })
+    .unwrap()
 }
 
 #[test]
@@ -1462,7 +1752,7 @@ fn t_label_3_persists_the_kernel_join_used_by_a_row() {
             .read(|snapshot| {
                 let row = snapshot.get(RELATION, &[1; 32])?.unwrap();
                 let stored = labels
-                    .row_label(snapshot, RELATION, &row, row.labels.existence)
+                    .row_label(snapshot, RELATION, &row, LabelPosition::RowExistence)
                     .unwrap();
                 let left = labels.label(left).unwrap().clone();
                 let right = labels.label(right).unwrap().clone();

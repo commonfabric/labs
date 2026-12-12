@@ -21,22 +21,24 @@ use commonfabric_core_ir::plan::{
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
-use crate::schema::{Index, METADATA, RelationKey, Schema, index_id, packed::Layout, table};
+use crate::schema::{
+    Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout, table,
+};
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
     read_gate::ReadGate,
 };
 
-pub(crate) use connection::Database;
 pub use connection::Work;
+pub(crate) use connection::{Database, DatabaseIdentity};
 pub use rows::{ReferenceLabels, Row, RowLabels, Window};
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
 const WAL_BATCH_FRAMES: i32 = 512;
-// This format stores bounded byte-order keys for large column values.
-const FORMAT: &[u8] = b"3";
+// This format keys exact deadlines by label position.
+const FORMAT: &[u8] = b"4";
 
 /// Maximum WAL pages for request-length readers and batches of up to 512 WAL
 /// frames. The writer applies backpressure before beginning at 512 frames.
@@ -210,14 +212,18 @@ impl Store {
             let versions = db.query("SELECT v FROM meta WHERE k = 'format'", [], |row| {
                 row.get::<_, Vec<u8>>(0)
             })?;
-            if versions.as_slice() != [FORMAT] {
+            if versions.as_slice() == [b"3"] {
+                migrate_deadline_positions(db)?;
+                db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
+            } else if versions.as_slice() != [FORMAT] {
                 return Err(Error::Format("Unsupported store format"));
             }
+            db.batch(LABEL_DEADLINES)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v) VALUES ('store_instance_id', randomblob(32))",
                 [],
             )?;
-            db.instance_id()?;
+            db.identity()?;
             Ok(())
         })?;
         let catalog = Catalog::load(&db)?;
@@ -399,6 +405,25 @@ impl Drop for Store {
 
 fn wal_bound_bytes(page_size: u64) -> u64 {
     WAL_HEADER + WAL_PAGE_BOUND * (page_size + WAL_FRAME_HEADER)
+}
+
+fn migrate_deadline_positions(db: &Database) -> Result<()> {
+    let tables = db.query(
+        "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'label_deadlines'",
+        [],
+        |_| Ok(()),
+    )?;
+    if tables.is_empty() {
+        return Ok(());
+    }
+    db.batch("ALTER TABLE label_deadlines RENAME TO legacy_label_deadlines")?;
+    db.batch(LABEL_DEADLINES)?;
+    // Position -1 preserves a binding shared by its class until the row is rewritten.
+    db.batch(
+        "INSERT INTO label_deadlines (lineage, relation, row_id, class, position, binding)
+         SELECT lineage, relation, row_id, class, -1, binding FROM legacy_label_deadlines;
+         DROP TABLE legacy_label_deadlines;",
+    )
 }
 
 /// A batch in progress. A failed row operation aborts the batch even if handled.

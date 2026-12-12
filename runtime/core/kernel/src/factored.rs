@@ -205,6 +205,11 @@ impl FactoredLabel {
                 .all(|unit| unit.allows(principal))
     }
 
+    /// Tests whether the two confidentiality expressions flow in both directions.
+    pub fn confidentiality_equivalent(&self, other: &Self) -> bool {
+        self == other || (self.fits(other) && other.fits(self))
+    }
+
     pub(crate) fn fits(&self, destination: &Self) -> bool {
         if self.exchange_units.is_empty() && destination.exchange_units.is_empty() {
             return can_write(&self.plain, &destination.plain);

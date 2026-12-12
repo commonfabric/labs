@@ -130,6 +130,7 @@ dependencies = [
  "commonfabric-core-kernel",
  "commonfabric-core-oplib",
  "libsqlite3-sys",
+ "rmp",
  "rmp-serde",
  "rusqlite",
  "serde",

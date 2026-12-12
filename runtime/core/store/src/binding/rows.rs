@@ -392,16 +392,17 @@ impl Writer<'_> {
             .transpose()
     }
 
-    /// Inserts or replaces a row in the current transaction.
+    /// Inserts or replaces a row and clears its prior exact deadline bindings.
     pub fn upsert(&self, relation: RelationKey, row: &Row) -> Result<()> {
         self.row_operation(|| {
             let table = table(relation);
             let schema = self.catalog.schema(relation)?;
-            upsert(self.db, self.catalog, &table, &table, schema, row)
+            upsert(self.db, self.catalog, &table, &table, schema, row)?;
+            clear_row_deadlines(self.db, relation, &row.id)
         })
     }
 
-    /// Deletes a row and releases its large value references.
+    /// Deletes a row and releases its large value references and deadline bindings.
     pub fn delete(&self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
         self.row_operation(|| {
             let schema = self.catalog.schema(relation)?;
@@ -412,6 +413,7 @@ impl Writer<'_> {
             self.db
                 .execute(&format!("DELETE FROM {table} WHERE id = ?"), [id])?;
             prior.release_blobs(self.db, self.catalog, &table, schema)?;
+            clear_row_deadlines(self.db, relation, id)?;
             Ok(true)
         })
     }
@@ -434,6 +436,14 @@ impl Writer<'_> {
             |row| row.get(0),
         )
     }
+}
+
+fn clear_row_deadlines(db: &Database, relation: RelationKey, id: &[u8; 32]) -> Result<()> {
+    db.execute(
+        "DELETE FROM label_deadlines WHERE lineage = ? AND relation = ? AND row_id = ?",
+        params![relation.lineage.0, relation.relation.0, id],
+    )?;
+    Ok(())
 }
 
 pub(super) struct RawRow {

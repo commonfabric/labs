@@ -1,8 +1,8 @@
 //! Durable inputs to grant evaluation and the create-only claim ledger.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use commonfabric_core_kernel::{Atom, FactoredLabel, Label};
+use commonfabric_core_kernel::{Atom, FactoredLabel};
 use serde::{Deserialize, Serialize};
 
 use crate::LabelClassId;
@@ -36,27 +36,17 @@ pub(super) enum GrantRecord {
     ConsumedClaim(ConsumedClaim),
 }
 
-/// A claim key projected onto its canonical confidentiality class.
-#[derive(Eq, Hash, PartialEq)]
-pub(super) struct ClaimKey {
-    confidentiality: FactoredLabel,
-    id: [u8; 32],
-}
+/// Consumed confidentiality scopes grouped by evidence ID.
+#[derive(Default)]
+struct ClaimScopes(HashMap<[u8; 32], Vec<FactoredLabel>>);
 
-impl ClaimKey {
-    pub fn new(class: &FactoredLabel, id: [u8; 32]) -> Self {
-        let confidentiality = FactoredLabel::new(
-            Label {
-                confidentiality: class.confidentiality().to_vec(),
-                integrity: Vec::new(),
-            },
-            class.exchange_units().to_vec(),
-        )
-        .expect("validated class shape");
-        Self {
-            confidentiality,
-            id,
-        }
+impl ClaimScopes {
+    fn contains(&self, id: &[u8; 32], class: &FactoredLabel) -> bool {
+        self.0.get(id).is_some_and(|scopes| {
+            scopes
+                .iter()
+                .any(|scope| scope.confidentiality_equivalent(class))
+        })
     }
 }
 
@@ -84,22 +74,28 @@ impl ReplayError {
 pub(super) struct GrantState {
     pub active: BTreeMap<GrantId, Grant>,
     pub revoked: BTreeSet<GrantId>,
-    pub claims: HashSet<ClaimKey>,
+    claims: ClaimScopes,
+}
+
+impl GrantState {
+    pub fn is_consumed(&self, claim: &ConsumedClaim, class: &FactoredLabel) -> bool {
+        self.claims.contains(&claim.id, class)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct GrantDelta {
     grants: BTreeMap<GrantId, Option<Grant>>,
-    claims: HashSet<ClaimKey>,
+    claims: ClaimScopes,
 }
 
 impl GrantDelta {
     /// Replays create-only records against the committed and staged state.
-    pub fn stage(
+    pub fn stage<'a>(
         &mut self,
         state: &GrantState,
         record: GrantRecord,
-        claim_key: impl FnOnce(ConsumedClaim) -> Option<ClaimKey>,
+        class_shape: impl FnOnce(LabelClassId) -> Option<&'a FactoredLabel>,
     ) -> std::result::Result<(), ReplayError> {
         match record {
             GrantRecord::Grant(grant) => {
@@ -122,10 +118,15 @@ impl GrantDelta {
                 self.grants.insert(id, None);
             }
             GrantRecord::ConsumedClaim(claim) => {
-                let key = claim_key(claim).ok_or(ReplayError::UnknownClaimClass)?;
-                if state.claims.contains(&key) || !self.claims.insert(key) {
+                let class = class_shape(claim.class).ok_or(ReplayError::UnknownClaimClass)?;
+                if state.is_consumed(&claim, class) || self.claims.contains(&claim.id, class) {
                     return Err(ReplayError::DuplicateClaim);
                 }
+                self.claims
+                    .0
+                    .entry(claim.id)
+                    .or_default()
+                    .push(class.clone());
             }
         }
         Ok(())
@@ -141,6 +142,8 @@ impl GrantDelta {
                 state.revoked.insert(id);
             }
         }
-        state.claims.extend(self.claims);
+        for (id, scopes) in self.claims.0 {
+            state.claims.0.entry(id).or_default().extend(scopes);
+        }
     }
 }

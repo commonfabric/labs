@@ -8,6 +8,7 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_kernel::{
     Atom, Clause, Confidentiality, FactoredLabel, IntegrityAtom, Label,
 };
+use rmp::{Marker, decode::RmpRead};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -383,7 +384,8 @@ impl<'a> Reader<'a> {
     }
 
     fn payload<T: for<'de> Deserialize<'de>>(&mut self, field: &str) -> Result<T> {
-        let cursor = Cursor::new(&self.record.bytes[self.offset..]);
+        let payload = &self.record.bytes[self.offset..];
+        let cursor = Cursor::new(payload);
         let mut decoder = rmp_serde::Deserializer::new(cursor);
         let value = serde_path_to_error::deserialize(&mut decoder).map_err(|error| {
             use rmp_serde::decode::Error::*;
@@ -414,9 +416,10 @@ impl<'a> Reader<'a> {
                 format!("{field}.{path}")
             };
             let end = decoder.position() as usize;
-            let offset = match error.inner() {
-                TypeMismatch(_) => end.saturating_sub(1),
-                _ => end,
+            let offset = match check {
+                "missing payload field" => end,
+                _ if matches!(error.inner(), InvalidMarkerRead(_)) => end,
+                _ => payload_value_offset(&payload[..end]),
             };
             self.record.field_error(
                 self.offset + offset,
@@ -431,4 +434,45 @@ impl<'a> Reader<'a> {
         }
         Ok(value)
     }
+}
+
+/// Finds the last marker the decoder reached, skipping scalar bodies and
+/// container headers so their bytes cannot be mistaken for value markers.
+fn payload_value_offset(prefix: &[u8]) -> usize {
+    let mut remaining = prefix;
+    let mut offset = 0;
+    while let Some((&marker, body)) = remaining.split_first() {
+        offset = prefix.len() - remaining.len();
+        let Some(next) = after_payload_marker(Marker::from_u8(marker), body) else {
+            break;
+        };
+        remaining = next;
+    }
+    offset
+}
+
+fn after_payload_marker(marker: Marker, mut body: &[u8]) -> Option<&[u8]> {
+    use Marker::*;
+
+    let size = match marker {
+        FixPos(_) | FixNeg(_) | FixMap(_) | FixArray(_) | Null | Reserved | False | True => 0,
+        U8 | I8 => 1,
+        U16 | I16 | Array16 | Map16 => 2,
+        U32 | I32 | F32 | Array32 | Map32 => 4,
+        U64 | I64 | F64 => 8,
+        FixStr(size) => usize::from(size),
+        Bin8 | Str8 | Ext8 => usize::from(body.read_u8().ok()?),
+        Bin16 | Str16 | Ext16 => usize::from(body.read_data_u16().ok()?),
+        Bin32 | Str32 | Ext32 => usize::try_from(body.read_data_u32().ok()?).ok()?,
+        FixExt1 => 1,
+        FixExt2 => 2,
+        FixExt4 => 4,
+        FixExt8 => 8,
+        FixExt16 => 16,
+    };
+    let extension = matches!(
+        marker,
+        Ext8 | Ext16 | Ext32 | FixExt1 | FixExt2 | FixExt4 | FixExt8 | FixExt16
+    );
+    body.get(size.checked_add(usize::from(extension))?..)
 }
