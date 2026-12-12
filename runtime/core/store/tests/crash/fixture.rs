@@ -43,6 +43,20 @@ pub(super) fn wake<'a>(
     space: &'a mut SpaceLifecycle<'static>,
     path: &Path,
 ) -> std::result::Result<&'a mut OpenSpace<'static>, WakeError> {
+    let (bound, journal) = restore_journal(path)?;
+    space.open_space(bound, journal)
+}
+
+/// Exercises all writer startup steps, including the epoch sync, before admission.
+pub(super) fn wake_writer<'a>(
+    space: &'a mut SpaceLifecycle<'static>,
+    path: &Path,
+) -> std::result::Result<&'a mut OpenSpace<'static>, WakeError> {
+    let (bound, journal) = restore_journal(path)?;
+    space.open_writer(bound, journal)
+}
+
+fn restore_journal(path: &Path) -> Result<(u64, impl FnMut(u64) -> Result<()> + use<>)> {
     let path = path.with_extension("journal");
     let bound = match fs::read(&path) {
         Ok(bytes) => {
@@ -53,11 +67,11 @@ pub(super) fn wake<'a>(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
         Err(error) => panic!("{error}"),
     };
-    space.open_space(bound, move |bound| {
+    Ok((bound, move |bound: u64| {
         let mut journal = OpenOptions::new().create(true).append(true).open(&path)?;
         journal.write_all(&bound.to_le_bytes())?;
         Ok(journal.sync_all()?)
-    })
+    }))
 }
 
 pub(super) fn plan() -> ExecutablePlan {

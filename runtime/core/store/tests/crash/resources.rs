@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     child_command, child_directory,
-    fixture::{RELATION, admit, columns, id, lifecycle, plan, submit, wake},
+    fixture::{RELATION, admit, columns, id, lifecycle, plan, submit, wake, wake_writer},
 };
 
 // The test executable uses the system allocator. Count live Rust allocations
@@ -183,9 +183,12 @@ fn resource_child() {
         let baseline = Heap::read();
         for _ in 0..4 {
             fault::fail_wake(step);
-            let error = wake(&mut space, &path)
-                .err()
-                .expect("Injected wake must fail");
+            let opened = if matches!(step, "checkpoint worker startup" | "sequencer") {
+                wake_writer(&mut space, &path)
+            } else {
+                wake(&mut space, &path)
+            };
+            let error = opened.err().expect("Injected wake must fail");
             assert!(
                 matches!(error, WakeError::Store(Error::Format(failed)) if failed == step),
                 "{error}"
@@ -353,11 +356,11 @@ fn wake_reads_a_bounded_head_and_first_batch_has_one_sync() {
         space.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
         // Leave the same WAL workload in each file: one writer epoch in a
         // restarted cycle, with the full history already checkpointed.
-        wake(&mut space, &path).unwrap();
+        wake_writer(&mut space, &path).unwrap();
         space.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
         let wal_len = fs::metadata(sidecar(&path, "-wal")).unwrap().len();
         assert!(wal_len > 0);
-        let open = wake(&mut space, &path).unwrap();
+        let open = wake_writer(&mut space, &path).unwrap();
         let wake = open.take_work();
         assert_eq!(wake.rows_decoded, 0, "{wake:?}");
         assert_eq!(wake.wal_validation_bytes, wal_len, "{wake:?}");

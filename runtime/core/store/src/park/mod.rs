@@ -11,7 +11,7 @@ use std::{path::PathBuf, time::SystemTime};
 use commonfabric_core_ir::plan::ExecutablePlan;
 
 use crate::{
-    binding::{self, Snapshot, Store, Work},
+    binding::{self, ReadConnection, Snapshot, Store, Work},
     events::{
         Admission, AdmissionConfig, EventAdmission, EventTarget, IngressId, InternalEvent,
         PrincipalId,
@@ -122,47 +122,68 @@ impl<'journal> SpaceLifecycle<'journal> {
 
     /// Returns a live space, waking it on the first request. The host supplies
     /// the current restore-journal bound and a callback that durably records a
-    /// new bound. The callback is owned by the open space.
+    /// new bound. A cold wake defers the epoch until the first mutation or
+    /// subsequent mutable lease, so a host can serve a read without a sync.
     pub fn open_space(
         &mut self,
         journal_bound: IngressId,
         journal: impl FnMut(IngressId) -> binding::Result<()> + Send + 'journal,
     ) -> Result<&mut OpenSpace<'journal>, WakeError> {
-        self.wake(journal_bound, journal, true)
+        self.wake(journal_bound, journal, Lease::Read(ReadConnection::Lease))
     }
 
-    /// Opens a read lease under the same lock and restore checks as a writer.
+    /// Claims the durable writer epoch before returning, even on a cold wake.
+    pub fn open_writer(
+        &mut self,
+        journal_bound: IngressId,
+        journal: impl FnMut(IngressId) -> binding::Result<()> + Send + 'journal,
+    ) -> Result<&mut OpenSpace<'journal>, WakeError> {
+        self.wake(journal_bound, journal, Lease::Writer)
+    }
+
+    /// Opens a read lease with an independent connection and page cache per
+    /// request, under the same lock and restore checks as a writer.
     /// The first mutable lease restarts the WAL and claims the writer epoch.
     pub fn open_for_read(
         &mut self,
         journal_bound: IngressId,
         journal: impl FnMut(IngressId) -> binding::Result<()> + Send + 'journal,
     ) -> Result<&OpenSpace<'journal>, WakeError> {
-        Ok(self.wake(journal_bound, journal, false)?)
+        Ok(self.wake(
+            journal_bound,
+            journal,
+            Lease::Read(ReadConnection::Independent),
+        )?)
     }
 
     fn wake(
         &mut self,
         journal_bound: IngressId,
         journal: impl FnMut(IngressId) -> binding::Result<()> + Send + 'journal,
-        writing: bool,
+        lease: Lease,
     ) -> Result<&mut OpenSpace<'journal>, WakeError> {
         if let Some(open) = &mut self.open {
-            if writing && let Head::Reading(head) = &open.head {
-                let writer = Self::start_writer(open.admission.store_mut(), self.descriptor.batch)?;
-                open.admission.store().finish_wake_accounting()?;
-                if writer.durable() != head {
-                    return Err(binding::Error::Format("Space moved during the read lease").into());
+            match lease {
+                Lease::Read(ReadConnection::Independent) => {
+                    if let Head::Reading { read, .. } = &mut open.head {
+                        *read = ReadConnection::Independent;
+                    }
                 }
-                open.head = Head::Writing(writer);
+                Lease::Read(ReadConnection::Lease) | Lease::Writer => open.ensure_writer()?,
             }
         } else {
-            let mut store =
-                Store::open_locked(&self.descriptor.path, self.descriptor.generation, true)?;
-            let head = if writing {
-                Head::Writing(Self::start_writer(&mut store, self.descriptor.batch)?)
-            } else {
-                Head::Reading(store.read_head()?)
+            let path = &self.descriptor.path;
+            let generation = self.descriptor.generation;
+            let (store, head) = match lease {
+                Lease::Writer => {
+                    let mut store = Store::open_locked(path, generation, true)?;
+                    let writer = start_writer(&mut store, self.descriptor.batch)?;
+                    (store, Head::Writing(writer))
+                }
+                Lease::Read(read) => {
+                    let (store, head) = Store::open_lease(path, generation, read)?;
+                    (store, Head::Reading { head, read })
+                }
             };
             let image = image_at_head(head.durable());
             let admission =
@@ -172,19 +193,13 @@ impl<'journal> SpaceLifecycle<'journal> {
             fault::wake("admission")?;
             self.open = Some(Box::new(OpenSpace {
                 admission,
+                limits: self.descriptor.batch,
                 head,
                 labels: None,
                 image,
             }));
         }
         Ok(self.open.as_deref_mut().expect("open space"))
-    }
-
-    fn start_writer(store: &mut Store, limits: BatchLimits) -> binding::Result<SequencerState> {
-        #[cfg(all(test, unix))]
-        fault::wake("sequencer")?;
-        store.restart_wal_for_wake()?;
-        SequencerState::open(store, limits)
     }
 
     /// Parks an idle space. After checkpointing, the host persists its next
@@ -195,8 +210,8 @@ impl<'journal> SpaceLifecycle<'journal> {
         schedule: &ParkSchedule,
         record_schedule: impl FnOnce(&ParkSchedule) -> binding::Result<()>,
     ) -> binding::Result<()> {
-        if let Some(open) = &self.open {
-            open.admission.store().checkpoint_for_park()?;
+        if let Some(open) = &mut self.open {
+            open.admission.store_mut().park_lease()?;
             record_schedule(schedule)?;
             #[cfg(all(test, unix))]
             fault::crash("after park directory write");
@@ -208,15 +223,30 @@ impl<'journal> SpaceLifecycle<'journal> {
     }
 }
 
+enum Lease {
+    Read(ReadConnection),
+    Writer,
+}
+
+fn start_writer(store: &mut Store, limits: BatchLimits) -> binding::Result<SequencerState> {
+    #[cfg(all(test, unix))]
+    fault::wake("sequencer")?;
+    store.restart_wal_for_wake()?;
+    SequencerState::open(store, limits)
+}
+
 enum Head {
-    Reading(SpacePositions),
+    Reading {
+        head: SpacePositions,
+        read: ReadConnection,
+    },
     Writing(SequencerState),
 }
 
 impl Head {
     fn durable(&self) -> &SpacePositions {
         match self {
-            Self::Reading(head) => head,
+            Self::Reading { head, .. } => head,
             Self::Writing(state) => state.durable(),
         }
     }
@@ -229,10 +259,24 @@ pub struct OpenSpace<'journal> {
     image: MemoryImage,
     labels: Option<LabelStore>,
     head: Head,
+    limits: BatchLimits,
     admission: EventAdmission<'journal>,
 }
 
 impl OpenSpace<'_> {
+    /// Finish promotion under the original lock before issuing a write.
+    fn ensure_writer(&mut self) -> binding::Result<()> {
+        if let Head::Reading { head, .. } = &self.head {
+            let writer = start_writer(self.admission.store_mut(), self.limits)?;
+            self.admission.store().finish_wake_accounting()?;
+            if writer.durable() != head {
+                return Err(binding::Error::Format("Space moved during the read lease"));
+            }
+            self.head = Head::Writing(writer);
+        }
+        Ok(())
+    }
+
     /// Returns positions visible to requests and acknowledgments.
     pub fn durable(&self) -> &SpacePositions {
         self.head.durable()
@@ -248,14 +292,16 @@ impl OpenSpace<'_> {
         self.image.total_bytes()
     }
 
-    /// Reads through a request-scoped SQLite connection and snapshot.
+    /// Reads through a request-scoped SQLite snapshot.
     pub fn read<T>(
         &self,
         query: impl FnOnce(&Snapshot<'_>) -> binding::Result<T>,
     ) -> binding::Result<(T, Work)> {
-        let mut reader = self.admission.store().reader()?;
-        let value = reader.read(query)?;
-        Ok((value, reader.take_work()))
+        let connection = match self.head {
+            Head::Reading { read, .. } => read,
+            Head::Writing(_) => ReadConnection::Independent,
+        };
+        self.admission.store().read_request(connection, query)
     }
 
     /// Loads label metadata on first use and keeps it until the space parks.
@@ -268,6 +314,7 @@ impl OpenSpace<'_> {
 
     /// Installs a plan through the store that holds this space's writer lock.
     pub fn install_plan(&mut self, plan: &ExecutablePlan) -> binding::Result<()> {
+        self.ensure_writer()?;
         self.admission.store_mut().install_plan(plan)?;
         self.image = image_at_head(self.head.durable());
         Ok(())
@@ -282,6 +329,7 @@ impl OpenSpace<'_> {
         client_created_at_ms: i64,
         now_ms: i64,
     ) -> binding::Result<Admission> {
+        self.ensure_writer()?;
         self.admission
             .admit(principal, target, retry_key, client_created_at_ms, now_ms)
     }
@@ -292,6 +340,7 @@ impl OpenSpace<'_> {
         principal: PrincipalId,
         target: EventTarget,
     ) -> binding::Result<InternalEvent> {
+        self.ensure_writer()?;
         self.admission.reserve_internal(principal, target)
     }
 
@@ -302,6 +351,7 @@ impl OpenSpace<'_> {
         handler: &mut (impl BatchHandler + ?Sized),
         options: BatchOptions<'_>,
     ) -> binding::Result<BatchReport> {
+        self.ensure_writer()?;
         let Head::Writing(sequencer) = &mut self.head else {
             return Err(binding::Error::Format("Submission needs a writer lease"));
         };

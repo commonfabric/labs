@@ -892,6 +892,26 @@ fn t_store_8_bounded_wal_with_readers_and_reopen() {
 }
 
 #[test]
+fn t_store_8_concurrent_writers_bound_each_wal_with_draining_readers() {
+    let ready = Barrier::new(4);
+    thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let mut store = Store::open(dir.path().join("space")).unwrap();
+                store.install_plan(&plan()).unwrap();
+                ready.wait();
+                let (peak, requests) = commit_with_readers(&mut store, 200);
+                assert!(peak <= store.wal_bound_bytes());
+                assert!(requests > 0);
+                assert!(store.take_checkpoint_work().unwrap().syncs > 0);
+                store.park().unwrap();
+            });
+        }
+    });
+}
+
+#[test]
 #[ignore = "Exercises 100,000 durable commits with concurrent readers"]
 fn t_store_8_stress_100000_commits() {
     verify_wal(100_000);
