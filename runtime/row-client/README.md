@@ -1,0 +1,96 @@
+# Row client renderer
+
+`@commonfabric/row-client/render` applies decoded core change lists to HTML
+under a browser root. Pass a browser `Document` and root container to
+`new Renderer(document, root, options)`. Tests can supply the same structural
+DOM interface. The renderer owns the nodes it mounts under the root. Call
+`dispose()` to release the mounts, listeners, and blueprint cache.
+
+## Templates and addresses
+
+Register each decoded `TemplateDef` with
+`registerTemplate({ planHash, templateId }, definition, constants)`. The
+constant table is keyed by plan constant ID. The first mount compiles the
+blueprint and subsequent mounts clone it. Template node variants and IDs follow
+[`template.rs`](../core/ir/src/plan/template.rs). Query, row, lookup, and
+prediction metadata stay opaque to the renderer.
+
+- Hole IDs come from the template. A hole may have more than one declared
+  destination. Each write touches only those destinations.
+- Regions, lists, application and member-view slots, and event bindings each
+  have a zero-based index space. The compiler walks the template in preorder,
+  visiting fragment children in their declared order. Applications and member
+  views share the slot index space. On an element, bindings follow the canonical
+  event map's iteration order.
+- `Mount` assigns a core instance ID. Mount a list item with a `list-item`
+  parent referring to its list, then place it with `ListInsert`. Items can
+  receive hole updates and submounts while staged. Use stable primitive keys for
+  decoded identities. A range includes the item's top-level siblings and any
+  nested mounts between them.
+- `SetRegion` selects an arm by its map key and uses the default for an
+  unmatched or absent key. It mounts an arm in the same plan. Address this
+  automatic instance as `{ instance: parent, region: index }`; that address
+  refers to the current arm. Explicit mounts into a region or slot use their
+  assigned instance ID.
+
+## Applying changes
+
+`apply(changes)` processes a batch in order and returns diagnostics with the
+command index. Invalid templates include the template key and a diagnostic
+message. Sink violations include the template key and the hole ID when
+available. A rejected sink write leaves the rest of the batch running. The shell
+can receive core refusals through `onRefused`. If DOM placement fails during
+`ListInsert`, the renderer removes any placed nodes, disposes the staged item
+and its descendants, and reports the failure before continuing the batch.
+
+`ListMove` moves existing node ranges with the DOM's state-preserving move
+operation, `moveBefore()`, where available. It restores live selection ranges in
+place and uses directional selection APIs if the anchor or focus still needs to
+be restored. Lifecycle-sensitive `cf-*` components must implement
+`connectedMoveCallback()` to preserve component state during `moveBefore()`. On
+hosts with `insertBefore()` alone, the renderer rotates intervening siblings
+around a focused or composing item that needs to move. Other items can move past
+an edited item while it stays connected. An ordinary insertion can run
+disconnect and reconnect callbacks on the nodes it relocates. `Rekey` changes
+the list's key lookup.
+[Custom element move behavior](https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-conformance)
+
+`onEvent` receives the instance reference, binding index, event type, and
+declared handle values. During IME composition the renderer suppresses editing
+and submit events, including `cf-submit`, `keydown`, `keypress`, `cf-keydown`,
+and `cf-keypress`. It keeps the latest core value write for each composing
+control's destination and applies it on `compositionend`. The optional
+`onDeferredIssue` callback receives sink violations from these deferred writes.
+
+`ComponentBindingRegistry` can bind component properties and supply handle
+values. A property writer receives `undefined` for a reset. Bindings can manage
+component-owned DOM while leaving template-owned children in place. Bindings
+with subscriptions or other resources can return `{ write, dispose }`. The
+renderer calls `dispose` when it removes the instance or rolls back a failed
+mount. A handle reader returns `{ handled: true, value }` to supply a value,
+including `undefined`, or `{ handled: false }` to use the default DOM reader.
+
+Text writes use `textContent`. URL writes accept HTTP, HTTPS, mailto, and
+explicit relative paths or fragments, including the empty string. Style writes
+accept checked CSS declarations and individual properties from the same safe
+subset. A trusted sink checks the policy on a `TrustedValue` before writing its
+string to a text or checked attribute destination. Only the core ABI or boundary
+decoder may mint a `TrustedValue`, after verifying kernel clearance. Host and
+user code must pass those markers through unchanged and leave arbitrary values
+unwrapped.
+
+Template compilation rejects document-wide configuration, script, stylesheet,
+plugin, and raw frame tags, including `base`, `meta`, `script`, `style`, `link`,
+`embed`, `object`, and `iframe`. Guest frames use a `cf-iframe` component. Forms
+use event bindings for submission. The renderer cancels native submission and
+rejects template-defined `action` and `formaction` destinations as well as the
+`form` attribute on every element.
+
+## Tests
+
+Run these commands from the repository root.
+
+```sh
+deno task --cwd runtime/row-client test
+deno check runtime/row-client/src/mod.ts runtime/row-client/test/*.test.ts
+```
