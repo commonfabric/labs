@@ -2,6 +2,8 @@
 
 import ts from "typescript";
 
+import { sha256 } from "@commonfabric/content-hash";
+
 import { type Body, resolveValue, symbolAt } from "../check/symbols.ts";
 import type {
   Block,
@@ -37,8 +39,10 @@ export function assembly(
   pattern: string,
   body: Body,
   sites: CompileSites,
-  installed: ReadonlyMap<ts.Expression, { hash: Uint8Array; id: number }> =
-    new Map(),
+  installed: ReadonlyMap<
+    ts.Expression,
+    { hash: Uint8Array; id: number; path: string }
+  > = new Map(),
 ) {
   const functions: ExecutablePlan["functions"][number][] = [];
   const queries = new Map<number, QueryDef>();
@@ -56,7 +60,13 @@ export function assembly(
     typeId: shape.ty,
     optional: shape.optional,
   });
-  for (const relation of relationByPath.values()) {
+  const keptBySymbol = new Map<ts.Symbol, number>();
+  for (const [path, kept] of declarations.symbols.keptByPath) {
+    if (!path.startsWith(pattern + "/kept:")) continue;
+    const symbol = symbolAt(checker, kept.declaration.name);
+    if (symbol) keptBySymbol.set(symbol, kept.relation);
+  }
+  for (const [path, relation] of relationByPath) {
     const rowType = declarations.symbols.rowTypes.get(relation)!;
     const layout = rowFieldNames.get(relation)!;
     if (layout.size) fields.set(rowType, layout);
@@ -67,7 +77,8 @@ export function assembly(
       const type = row.fields.get(slot);
       if (type) ownFields.set(name, fieldShape(slot, type));
     }
-    const def = declarations.relations.get(relation);
+    const def = declarations.relations.get(relation) ??
+      declarations.symbols.keptByPath.get(path)?.row;
     if (!def) continue;
     const scope = def.scope.variant === "PerSpace"
       ? "Space"
@@ -144,6 +155,11 @@ export function assembly(
     internConstant: declarations.internConstant,
     relationDef: (relation) => declarations.relations.get(relation),
     resolveRelation(node) {
+      const symbol = "kind" in node ? symbolAt(checker, node) : node;
+      const kept = symbol && keptBySymbol.get(symbol);
+      if (kept !== undefined && declarations.relations.has(kept)) {
+        return relations.get(kept);
+      }
       const path = statePath(node);
       const relation = path === undefined
         ? undefined
@@ -274,6 +290,7 @@ export function assembly(
           target: { variant: "Plan", hash: child.hash },
           bindings: new Map(),
         });
+        links.set(subPlan, child.path);
         requires.set(
           child.id,
           declarations.symbols.contracts.table.get(child.id)!,
@@ -362,7 +379,11 @@ export function assembly(
       formatVersion: 1,
       languageVersion: 1,
       executionProfile: Uint8Array.fromHex(profileHash),
-      lineage: Uint8Array.fromHex(declarations.lock.lineage),
+      lineage: sha256(
+        new TextEncoder().encode(
+          JSON.stringify([declarations.lock.lineage, pattern]),
+        ),
+      ),
     },
     types,
     functions,

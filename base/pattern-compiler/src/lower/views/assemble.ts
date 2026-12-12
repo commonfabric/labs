@@ -17,7 +17,7 @@ import type {
 } from "../../plan/schema.ts";
 import type { assembly } from "../assembly.ts";
 import type { LoweredDeclarations } from "../declarations/mod.ts";
-import type { BodyScope } from "../expressions/body.ts";
+import { type BodyScope, buildExpression } from "../expressions/body.ts";
 import {
   type LowerDiagnostic,
   LoweringError,
@@ -80,6 +80,7 @@ export function assembleViews(
     inputs: ReadonlySet<number>;
     holes: Set<number>;
   }>();
+  const captures = new Map<number, ((row: number) => void)[]>();
   const root = 0;
   const projections = new Map<number, ViewProjection>([[root, {
     node: expression,
@@ -396,6 +397,7 @@ export function assembleViews(
         [...projection.columns].map(([field, column]) => [field, column.type]),
       );
       const rowType = type({ variant: "Row", fields });
+      for (const capture of captures.get(view) ?? []) capture(rowType);
       const record = (scope: BodyScope) =>
         scope.emit({
           variant: "RecordNew",
@@ -454,15 +456,42 @@ export function assembleViews(
         tag,
         attributes,
         scope,
-        (node, ty) =>
-          addColumn(scope, {
+        (node, ty, bind) => {
+          const column = addColumn(scope, {
             node,
             type: {
               ...shape(ty),
               optional: shape(ty).optional || scope.guards.length > 0,
             },
             guards: scope.guards,
-          }).field,
+          });
+          if (column.ty === ty) {
+            bind({ variant: "Column", field: column.field });
+            return;
+          }
+          // The enclosing region mounts this application only on the present
+          // arm. Its child consumes the unwrapped column from that row.
+          const pending = captures.get(scope.view) ?? [];
+          pending.push((row) => {
+            const fn = buildExpression(
+              context,
+              node,
+              [row],
+              ty,
+              (scope, [item]) => {
+                const value = scope.emit({
+                  variant: "RowGet",
+                  row: scope.slot(item),
+                  field: column.field,
+                }, column.ty);
+                scope.bind(node, value);
+                return scope.expression(node, ty);
+              },
+            );
+            bind({ variant: "Compute", function: context.addFunction(fn) });
+          });
+          captures.set(scope.view, pending);
+        },
       );
     },
   };

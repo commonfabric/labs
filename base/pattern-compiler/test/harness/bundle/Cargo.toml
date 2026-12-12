@@ -1,0 +1,15 @@
+[package]
+name = "compiler-bundle-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "compiler-bundle-fixture"
+path = "main.rs"
+
+[dependencies]
+commonfabric-core-ir = { path = "../../../../../runtime/core/ir" }
+commonfabric-core-verify = { path = "../../../../../runtime/core/verify" }

@@ -2,7 +2,7 @@
 
 import ts from "typescript";
 
-import { dirname, extname, resolve } from "@std/path";
+import { basename, dirname, extname, resolve } from "@std/path";
 
 import {
   compilePatternSource,
@@ -11,7 +11,7 @@ import {
 } from "../mod.ts";
 
 const usage =
-  "Usage: compile <entry.ts|entry.tsx> [--lock FILE] [--out-plan FILE] [--out-debug FILE] [--out-lock FILE]";
+  "Usage: compile <entry.ts|entry.tsx> [--lock FILE] [--init-lock [FILE] | --update-lock [FILE]] [--out-plan FILE] [--out-debug FILE] [--out-lock FILE]";
 const flags = new Set(["--lock", "--out-plan", "--out-debug", "--out-lock"]);
 
 function parse(args: readonly string[]) {
@@ -21,6 +21,19 @@ function parse(args: readonly string[]) {
     const argument = args[i];
     if (!argument.startsWith("-") && !entry) {
       entry = resolve(argument);
+      continue;
+    }
+    if (argument === "--init-lock" || argument === "--update-lock") {
+      if (options.has("--init-lock") || options.has("--update-lock")) {
+        throw new Error(usage);
+      }
+      const path = args[i + 1];
+      if (entry && path && !path.startsWith("-")) {
+        if (options.has("--lock")) throw new Error(usage);
+        options.set("--lock", resolve(path));
+        i++;
+      }
+      options.set(argument, "true");
       continue;
     }
     const value = args[i + 1];
@@ -70,35 +83,44 @@ function readModules(entry: string): Readonly<Record<string, string>> {
   return Object.fromEntries(files);
 }
 
-function main(args: readonly string[]): number {
+/** Compiles a durable entry, publishing its manifest after the frames. */
+export function main(args: readonly string[]): number {
   if (args.length === 1 && args[0] === "--help") {
     console.log(usage);
     return 0;
   }
   const { entry, options } = parse(args);
-  const lockPath = options.get("--lock");
+  const init = options.has("--init-lock");
+  const update = options.has("--update-lock");
   const outLock = options.get("--out-lock");
+  const lockPath = options.get("--lock") ?? outLock ?? entry + ".plan.lock";
+  if (outLock && lockPath !== outLock) {
+    throw new Error("Use a single durable lock path.");
+  }
   const outPlan = options.get("--out-plan") ??
     entry.slice(0, -extname(entry).length) + ".plan";
   const outDebug = options.get("--out-debug");
   const files = readModules(entry);
-  const destinations = [outPlan, outDebug, outLock].filter((path) =>
-    path !== undefined
-  );
-  if (
-    new Set(destinations).size !== destinations.length ||
-    destinations.some((path) => Object.hasOwn(files, path)) ||
-    lockPath !== undefined && (outPlan === lockPath || outDebug === lockPath)
-  ) {
-    throw new Error(
-      "Choose separate paths for the source modules, lock, plan, and debug frame.",
-    );
+  let lock;
+  try {
+    const previous = Deno.readTextFileSync(lockPath);
+    if (init) {
+      throw new Error(
+        "Lock already exists. Use --update-lock to reconcile it.",
+      );
+    }
+    lock = parsePlanLock(previous);
+  } catch (error) {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    if (!init) {
+      throw new Error(
+        "Missing lock " + lockPath + ". Create it with --init-lock.",
+      );
+    }
   }
-  const lock = lockPath && parsePlanLock(Deno.readTextFileSync(lockPath)) ||
-    undefined;
   const result = compilePatternSource(files, entry, {
     lock,
-    updateLock: !lock || outLock !== undefined,
+    updateLock: init || update,
   });
   for (const { file, start, rule, severity, message } of result.diagnostics) {
     console.error(
@@ -106,9 +128,68 @@ function main(args: readonly string[]): number {
     );
   }
   if (!result.accepted) return 1;
-  Deno.writeFileSync(outPlan, result.planBytes);
+  const frames = new Map<string, Uint8Array>();
+  const plans = [...result.children.values(), result].map((artifact) => {
+    const hash = artifact.planHash.toHex();
+    const path = artifact === result
+      ? outPlan
+      : resolve(dirname(outPlan), hash + ".plan");
+    if (frames.has(path)) throw new Error("Overlapping plan destinations.");
+    frames.set(path, artifact.planBytes);
+    const edges = Object.fromEntries(
+      [...artifact.plan.subPlans].flatMap(([id, { target }]) =>
+        target.variant === "Plan" ? [[id, target.hash.toHex()]] : []
+      ),
+    );
+    return [hash, {
+      filename: basename(path),
+      name: artifact.name,
+      path: artifact.path,
+      lineage: artifact.plan.header.lineage.toHex(),
+      edges,
+    }];
+  });
+  const manifest = result.children.size
+    ? outPlan + ".manifest.json"
+    : undefined;
+  const paths = [...frames.keys(), lockPath, outDebug, manifest].filter((p) =>
+    p !== undefined
+  );
+  if (
+    new Set(paths).size !== paths.length ||
+    paths.some((path) => Object.hasOwn(files, path))
+  ) {
+    throw new Error(
+      "Choose separate source, lock, plan, manifest and debug paths.",
+    );
+  }
+  if (init) {
+    Deno.writeTextFileSync(lockPath, serializePlanLock(result.lock), {
+      createNew: true,
+    });
+  } else if (update && result.lockChanged) {
+    // Keep the old reservations intact until the complete replacement exists.
+    const staged = Deno.makeTempFileSync({ dir: dirname(lockPath) });
+    try {
+      Deno.writeTextFileSync(staged, serializePlanLock(result.lock));
+      Deno.renameSync(staged, lockPath);
+    } catch (error) {
+      Deno.removeSync(staged);
+      throw error;
+    }
+  }
+  for (const [path, bytes] of frames) Deno.writeFileSync(path, bytes);
   if (outDebug) Deno.writeFileSync(outDebug, result.debugBytes);
-  if (outLock) Deno.writeTextFileSync(outLock, serializePlanLock(result.lock));
+  if (manifest) {
+    Deno.writeTextFileSync(
+      manifest,
+      JSON.stringify(
+        { root: result.planHash.toHex(), plans: Object.fromEntries(plans) },
+        null,
+        2,
+      ) + "\n",
+    );
+  }
   return 0;
 }
 

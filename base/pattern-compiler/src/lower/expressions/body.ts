@@ -117,7 +117,11 @@ export interface BodyScope {
   bindComputation(node: ts.Expression, emit: () => Value): void;
   bindParameter(node: ts.BindingName, value: Value): void;
   member(value: Value, name: string, node: ts.Node): Value;
-  mapValues(array: Value, result: TypeId, map: (item: Value) => Value): Value;
+  mapValues(
+    array: Value,
+    result: TypeId,
+    map: (item: Value, index: Value) => Value,
+  ): Value;
   requireIntegrity(value: Value, requirement: PolicyId): Value;
   callBody(body: Body, args: readonly Value[], result: TypeId): Value;
   compare(
@@ -539,11 +543,19 @@ class Builder implements BodyScope {
   }
 
   /** Projects an array through a generated expression. */
-  mapValues(array: Value, result: TypeId, map: (item: Value) => Value): Value {
+  mapValues(
+    array: Value,
+    result: TypeId,
+    map: (item: Value, index: Value) => Value,
+  ): Value {
     const output = this.emit({ variant: "ArrayNew", elements: [] }, result);
-    this.#iterate(array, this.#arrayElement(array.type, this.#node), (item) => {
-      this.#push(output, map(item));
-    });
+    this.#iterate(
+      array,
+      this.#arrayElement(array.type, this.#node),
+      (item, index) => {
+        this.#push(output, map(item, index));
+      },
+    );
     return output;
   }
 

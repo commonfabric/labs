@@ -395,6 +395,8 @@ export function lowerDeclarations(
   const interfaces = contracts(
     authoring,
     (type, node) => lowerType({ type, node }, "<interface>"),
+    tables.types,
+    tables.addType,
   );
   const guards = new Map<ts.CallExpression, number>();
   const guardTypes = new Map<ts.CallExpression, string>();
@@ -743,6 +745,22 @@ export function lowerDeclarations(
         exports.set(`${kind}:${key}`, { key, kind });
         nodeByPath.set(`${kind}:${key}`, field.node);
         if (kind === "output") {
+          const record = checker.getNonNullableType(field.type);
+          if (
+            record.flags & ts.TypeFlags.Object && !arrayElement(record, checker)
+          ) {
+            for (
+              const member of properties(
+                { type: record, node: field.node },
+                authoring,
+              )
+            ) {
+              if (!brand(member.type, "verb", authoring)) continue;
+              const nested = childPath(path, field.name + "." + member.name);
+              exports.set("verb:" + nested, { key: nested, kind: "verb" });
+              nodeByPath.set("verb:" + nested, member.node);
+            }
+          }
           const branches = outputBranches.get(key) ?? [];
           branches.push({
             ...field,

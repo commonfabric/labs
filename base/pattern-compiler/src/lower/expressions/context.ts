@@ -111,6 +111,11 @@ export interface ExpressionLowerContext {
   resolveContext?(
     node: ts.Expression,
   ): "issuer" | "viewer" | "time" | "utcDay" | "random" | undefined;
+  /** Locked target layout of a kept maintenance query. */
+  readonly keptLayout?: {
+    rowType: TypeId;
+    fields: ReadonlyMap<string, FieldId>;
+  };
   addKeptRelation?(
     query: QueryId,
     definition: QueryDef,

@@ -33,3 +33,27 @@ export async function runNativePlan<T>(
   if (!result.success) throw new Error(decoder.decode(result.stderr));
   return JSON.parse(decoder.decode(result.stdout)) as T;
 }
+
+/** Installs executable frames in dependency order through the Rust verifier. */
+export async function installBundle(
+  artifacts: readonly { planHash: Uint8Array; planBytes: Uint8Array }[],
+) {
+  const child = new Deno.Command("cargo", {
+    args: ["run", "--quiet", "--locked"],
+    cwd: new URL("./bundle/", import.meta.url),
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const writer = child.stdin.getWriter();
+  await writer.write(
+    new TextEncoder().encode(
+      artifacts.map((a) => a.planHash.toHex() + a.planBytes.toHex() + "\n")
+        .join(""),
+    ),
+  );
+  await writer.close();
+  const result = await child.output();
+  if (!result.success) throw new Error(new TextDecoder().decode(result.stderr));
+  return Number(new TextDecoder().decode(result.stdout));
+}
