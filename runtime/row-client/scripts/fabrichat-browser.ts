@@ -61,13 +61,7 @@ export interface Sessions {
   reload(): Promise<void>;
 }
 
-/** Checks a private string against the DOM, form values and binary deliveries. */
-export async function absent(
-  { pages, frames }: Sessions,
-  index: number,
-  secret: string,
-) {
-  const page = pages[index];
+async function absentFromPage(page: Page, secret: string) {
   expect(await page.locator("body").innerHTML()).not.toContain(secret);
   for (
     const value of await page.locator("input, textarea").evaluateAll((nodes) =>
@@ -76,6 +70,15 @@ export async function absent(
   ) {
     expect(value).not.toContain(secret);
   }
+}
+
+/** Checks a private string against the DOM, form values and binary deliveries. */
+export async function absent(
+  { pages, frames }: Sessions,
+  index: number,
+  secret: string,
+) {
+  await absentFromPage(pages[index], secret);
   const encodings = [
     new TextEncoder().encode(secret),
     new Uint8Array(Uint16Array.from(secret, (c) => c.charCodeAt(0)).buffer),
@@ -367,20 +370,38 @@ async function exercise(sessions: Sessions) {
   const articles = await Promise.all(
     sessions.pages.map((page) => page.locator("article").count()),
   );
-  if (Deno.args.includes("--quote-first")) {
-    // The quoted row is outside the application window. Its reference
-    // must resolve without mounting another article or widening the list.
-    expect(articles).toEqual([30, 30]);
-    expect(await alice.getByText(quote, { exact: true }).count()).toBe(0);
+  expect(articles).toEqual([30, 30]);
+  const toggleQuote = async (count: number) => {
+    const before = sessions.frames[1].length;
     await commitGesture(
       sessions.connections[0],
       () => button(alice, "Show quote").click(),
     );
     await alice.locator("blockquote").getByText(quote, { exact: true })
       .waitFor();
-    expect(await alice.locator("article").count()).toBe(30);
+    expect(await alice.locator("article").count()).toBe(count);
+    expect(await button(alice, "Open thread").count()).toBe(count);
     expect(await bob.locator("blockquote").count()).toBe(0);
-    return;
+    await commitGesture(
+      sessions.connections[0],
+      () => button(alice, "Hide quote").click(),
+    );
+    await alice.locator("blockquote").waitFor({ state: "detached" });
+    // Both viewers can read the target. Only Alice's display changes.
+    expect(sessions.frames[1].length).toBe(before);
+    await absentFromPage(bob, quote);
+    expect(await button(bob, "Show quote").count()).toBe(1);
+    expect(await bob.locator("article").count()).toBe(30);
+  };
+  if (Deno.args.includes("--quote-first")) {
+    expect(await alice.getByText(quote, { exact: true }).count()).toBe(0);
+    await toggleQuote(30);
+    expect(await alice.getByText(quote, { exact: true }).count()).toBe(0);
+    if (Deno.args.includes("--cache-assets")) {
+      await sessions.reload();
+      await toggleQuote(30);
+    }
+    console.log("Quote opened and closed inside the initial window.");
   }
   await button(alice, "Show earlier messages").click();
   await button(alice, "Open thread").nth(30).waitFor();
@@ -389,20 +410,7 @@ async function exercise(sessions: Sessions) {
   );
   console.log({ initialWindows: [30, 30], windows, initialArticles: articles });
   expect(windows).toEqual([31, 30]);
-  if (articles.some((count) => count !== 30)) {
-    throw new Error(
-      "Expected 30 rendered message articles per viewer. The application slots are empty.",
-    );
-  }
-  const before = sessions.frames[1].length;
-  await button(alice, "Show quote").click();
-  await alice.locator("blockquote").getByText(quote).waitFor();
-  await button(bob, "Show quote").waitFor();
-  expect(await bob.locator("blockquote").count()).toBe(0);
-  await button(alice, "Hide quote").click();
-  await alice.locator("blockquote").waitFor({ state: "detached" });
-  expect(sessions.frames[1].length).toBe(before);
-  await absent(sessions, 1, quote);
+  await toggleQuote(31);
   await button(alice, "Open thread").last().click();
   await alice.locator("aside").getByText(thread).waitFor();
   await alice.locator("aside").getByText(reply).waitFor();

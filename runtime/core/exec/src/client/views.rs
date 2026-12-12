@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    Reference,
+    Reference, RowKey,
     eval::{OutputRow, QueryOutput},
     runtime::QueryOrder,
 };
@@ -217,7 +217,7 @@ pub fn pack(
             return Err(Refusal::Refused);
         }
     }
-    let rows = output
+    let rows: Vec<Row> = output
         .rows
         .iter()
         .map(|row| {
@@ -241,70 +241,128 @@ pub fn pack(
             })
         })
         .collect::<Result<_, Refusal>>()?;
-    let mut support = crate::runtime::RowTable::default();
-    // An application receives a row reference in its parent window. Include
-    // the direct target only, with membership and field evidence intact.
-    let captured = application_fields(plan, id);
-    if !captured.is_empty() {
-        for row in &output.rows {
-            for datum in captured.iter().filter_map(|field| row.field(*field).ok()) {
-                let mut source = datum;
-                while let Value::Some(inner) = &*source.value {
-                    source = inner;
-                }
-                let Value::Reference(Reference::Row(key)) = &*source.value else {
-                    continue;
-                };
-                if support.contains_key(key) || !evaluator.in_scope(key) {
-                    continue;
-                }
-                let Some(target) = evaluator.world.rows.get(key) else {
-                    continue;
-                };
-                let base = crate::cfc::membership(evaluator.world, key.relation, labels)?;
-                let existence = labels
-                    .join_ids(&base, &target.existence)
-                    .map_err(|_| Refusal::Refused)?;
-                for c in [evaluator.session.clearance(), display] {
-                    if !labels
-                        .can_access_id(c, &existence)
-                        .map_err(|_| Refusal::Refused)?
-                    {
-                        return Err(Refusal::Refused);
-                    }
-                }
-                let mut fields = PlanTable::new();
-                for (&field, value) in &target.fields {
-                    let ty = &plan.relations[&key.relation].fields[&field].ty;
-                    let value = crate::cfc::project_field(
-                        evaluator.world,
-                        (key.relation, field),
-                        ty,
-                        Some(value),
-                        labels,
-                    )?;
-                    for c in [evaluator.session.clearance(), display] {
-                        if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
-                            return Err(Refusal::Refused);
-                        }
-                    }
-                    fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
-                }
-                support.insert(
-                    key.clone(),
-                    Row {
-                        id: key.id,
-                        label: portable(labels, &existence)?,
-                        fields,
-                    },
-                );
-            }
-        }
-    }
+    let support = application_support(evaluator, display, id, &rows, labels)?;
     Ok(Output {
         support,
         existence: portable(labels, &output.existence)?,
         rows,
+    })
+}
+
+// Packed fields index row and field references at every nesting level.
+// Walk breadth first so the shortest path determines each target's depth.
+fn application_support(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    id: ViewId,
+    rows: &[Row],
+    labels: &mut LabelDictionary,
+) -> Result<crate::runtime::RowTable<Row>, Refusal> {
+    use commonfabric_core_oplib::collections::{MAX_DEPTH, MAX_ELEMENTS};
+    use std::collections::VecDeque;
+
+    let mut support = crate::runtime::RowTable::default();
+    let captured = application_fields(evaluator.plan(), id);
+    if captured.is_empty() {
+        return Ok(support);
+    }
+    let mut pending = VecDeque::new();
+    let mut seen = PlanKeys::new();
+    // Each label accounts for one value node, including repeated links.
+    let mut remaining = BUDGET;
+    let mut enqueue = |field: &Field, depth: usize, pending: &mut VecDeque<_>| {
+        remaining = remaining
+            .checked_sub(field.labels.len() as u64)
+            .ok_or(Refusal::Limit)?;
+        for (id, &relation) in &field.references {
+            let key = RowKey {
+                relation,
+                id: image::parse_id(id),
+            };
+            if seen.insert(key.clone()) {
+                if depth > MAX_DEPTH || seen.len() > MAX_ELEMENTS {
+                    return Err(Refusal::Limit);
+                }
+                pending.push_back((key, depth));
+            }
+        }
+        Ok(())
+    };
+    for row in rows {
+        for field in captured.iter().filter_map(|f| row.fields.get(&f.0)) {
+            enqueue(field, 1, &mut pending)?;
+        }
+    }
+    while let Some((key, depth)) = pending.pop_front() {
+        let row = match support_row(evaluator, display, &key, labels) {
+            Ok(row) => row,
+            // An absent target and a denied target produce the same delivery.
+            Err(Refusal::Refused) => continue,
+            Err(error) => return Err(error),
+        };
+        for field in row.fields.values() {
+            enqueue(field, depth + 1, &mut pending)?;
+        }
+        support.insert(key, row);
+    }
+    Ok(support)
+}
+
+// Only shared rows can enter a child world. Withhold the whole row and
+// its outgoing references if either clearance excludes any part of it.
+fn support_row(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+) -> Result<Row, Refusal> {
+    let plan = evaluator.plan();
+    if !evaluator.in_scope(key) || plan.relations[&key.relation].scope != Scope::PerSpace {
+        return Err(Refusal::Refused);
+    }
+    let clearances = [evaluator.session.clearance(), display];
+    let base = crate::cfc::membership(evaluator.world, key.relation, labels)?;
+    for c in clearances {
+        if !labels
+            .can_access_id(c, &base)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(Refusal::Refused);
+        }
+    }
+    let target = evaluator.world.rows.get(key).ok_or(Refusal::Refused)?;
+    let existence = labels
+        .join_ids(&base, &target.existence)
+        .map_err(|_| Refusal::Refused)?;
+    for c in clearances {
+        if !labels
+            .can_access_id(c, &existence)
+            .map_err(|_| Refusal::Refused)?
+        {
+            return Err(Refusal::Refused);
+        }
+    }
+    let mut fields = PlanTable::new();
+    for (&field, value) in &target.fields {
+        let ty = &plan.relations[&key.relation].fields[&field].ty;
+        let value = crate::cfc::project_field(
+            evaluator.world,
+            (key.relation, field),
+            ty,
+            Some(value),
+            labels,
+        )?;
+        for c in clearances {
+            if !crate::cfc::readable(&value, c, labels).map_err(|_| Refusal::Refused)? {
+                return Err(Refusal::Refused);
+            }
+        }
+        fields.insert(field.0, Field::pack(plan, ty, &value, labels)?);
+    }
+    Ok(Row {
+        id: key.id,
+        label: portable(labels, &existence)?,
+        fields,
     })
 }
 
