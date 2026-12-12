@@ -72,3 +72,40 @@ export async function serve(
     await server.shutdown();
   }
 }
+
+/** Runs a shell on a fresh loopback port until the visit finishes. */
+export async function withShell(
+  args: string[],
+  visit: (local: string) => Promise<void>,
+  env?: Record<string, string>,
+) {
+  const child = new Deno.Command(Deno.execPath(), {
+    cwd: root,
+    env,
+    args: ["run", "--frozen", "-A", ...args],
+    stderr: "piped",
+    stdout: "null",
+  }).spawn();
+  const ready = Promise.withResolvers<string>();
+  let log = "";
+  const drain = child.stderr.pipeThrough(new TextDecoderStream()).pipeTo(
+    new WritableStream({
+      write(chunk) {
+        log += chunk;
+        const match = /Row shell listening on (127\.0\.0\.1:\d+)\n/.exec(
+          log,
+        );
+        if (match) ready.resolve(match[1]);
+      },
+      close() {
+        ready.reject(new Error(log));
+      },
+    }),
+  );
+  try {
+    await visit(await ready.promise);
+  } finally {
+    if (log.includes("Row shell listening on")) child.kill("SIGTERM");
+    await Promise.all([child.status, drain]);
+  }
+}
