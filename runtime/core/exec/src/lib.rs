@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod across;
 pub mod availability;
 pub mod cfc;
 pub mod client;
@@ -11,6 +12,7 @@ pub mod instances;
 pub mod kept;
 pub mod members;
 pub mod render;
+pub mod rules;
 pub mod runtime;
 pub mod scalar;
 pub mod sources;
