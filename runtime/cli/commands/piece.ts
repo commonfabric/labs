@@ -78,7 +78,10 @@ import { toCompactDebugString } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
 
-import { reservesStdoutForCommandOutput } from "../lib/json-output.ts";
+import {
+  hasJsonArgument,
+  reservesStdoutForCommandOutput,
+} from "../lib/json-output.ts";
 import {
   isReference,
   normalizeLLMFriendlyRef,
@@ -2888,6 +2891,7 @@ invalid-arguments (refused before anything was sent), or outcome-unknown.`),
     { conflicts: ["check"] },
   )
   .arguments("<main:string>")
+  .error(printSetsrcUsageErrorJson)
   .action(setsrcFromCommand)
   /* piece follow */
   .command(
@@ -6204,6 +6208,28 @@ export type SetsrcFailureCode =
   | "revision-unsupported"
   | "invalid-arguments"
   | "outcome-unknown";
+
+/**
+ * The parser's error handler for `piece setsrc`: under `--json`, a command
+ * line the parser refuses prints its `invalid-arguments` object on stdout,
+ * as every failure the handler meets does, since the parser refuses it
+ * before the handler runs. The error is then thrown on, so the message goes
+ * to stderr and the command ends with the usage error's status, without the
+ * help screen that would otherwise share stdout with the object.
+ */
+export function printSetsrcUsageErrorJson(
+  error: Error,
+  command: { getMainCommand(): { getRawArgs(): string[] } },
+  printOut: (line: string) => void = console.log,
+): void {
+  if (!hasJsonArgument(command.getMainCommand().getRawArgs())) return;
+  if (error instanceof ValidationError) {
+    printOut(
+      safeStringify(setsrcFailureJson("invalid-arguments", error.message)),
+    );
+  }
+  throw error;
+}
 
 /**
  * What `piece setsrc --json` prints on stdout for an update that printed no
