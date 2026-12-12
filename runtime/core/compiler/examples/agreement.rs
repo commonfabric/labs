@@ -1,10 +1,10 @@
 //! Transports the TypeScript test harness's in-memory fixtures to stage 1b.
-use commonfabric_core_compiler::{CompileRequest, Limits, LockMode, compile_in_process};
+use commonfabric_core_compiler::{CompileRequest, Limits, LockMode, check_types};
 use std::io::BufRead;
 fn main() {
     for line in std::io::stdin().lock().lines() {
         let (entry, modules) = serde_json::from_str(&line.unwrap()).unwrap();
-        let response = compile_in_process(&CompileRequest {
+        let response = check_types(&CompileRequest {
             entry,
             modules,
             limits: Limits::default(),

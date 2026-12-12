@@ -10,10 +10,10 @@ fn check(text: &str) -> CompileResponse {
         lock_mode: LockMode::Init,
         limits: Limits::default(),
     };
-    let local = compile_in_process(&req);
+    let local = check_types(&req);
     let worker = SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"));
     let remote = worker
-        .compile_isolated(&req, Duration::from_secs(10), 256 << 20)
+        .check_types(&req, Duration::from_secs(10), 256 << 20)
         .unwrap();
     assert_eq!(local.encode().unwrap(), remote.encode().unwrap());
     local
