@@ -49,6 +49,12 @@ impl Machine<'_, '_, '_> {
         }
     }
 
+    /// Publishes a new mutable array with the current operation label.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn array_result(&mut self, items: Vec<Datum>) -> Step<Option<Slot>> {
+        self.result(Value::Array(items), true).map(Some)
+    }
+
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn array(
         &mut self,
@@ -63,7 +69,7 @@ impl Machine<'_, '_, '_> {
                 let shape = self.operands.clone();
                 let elements = self.args(frame, elements)?;
                 self.operands = shape;
-                return self.result(Value::Array(elements), true).map(Some);
+                return self.array_result(elements);
             }
             ArrayConcat { arrays } => {
                 let mut joined = Vec::new();
@@ -73,9 +79,9 @@ impl Machine<'_, '_, '_> {
                         return Err(RunFault::InvalidValue.into());
                     };
                     self.elements(joined.len().saturating_add(items.len()))?;
-                    joined.extend(items.iter().cloned());
+                    joined.extend_from_slice(items);
                 }
-                return self.result(Value::Array(joined), true).map(Some);
+                return self.array_result(joined);
             }
             operation => {
                 let array = match operation {
@@ -110,8 +116,7 @@ impl Machine<'_, '_, '_> {
                         out_of_range,
                         ..
                     } => {
-                        let position = self.arg(frame, *position)?;
-                        self.branch_on()?;
+                        let position = self.branch_arg(frame, *position)?;
                         match array_index(index(&position.value)?)
                             .and_then(|position| items.get(position))
                         {
@@ -142,8 +147,7 @@ impl Machine<'_, '_, '_> {
                         value,
                         ..
                     } => {
-                        let position = self.arg(frame, *position)?;
-                        self.branch_on()?;
+                        let position = self.branch_arg(frame, *position)?;
                         let position = array_index(index(&position.value)?)
                             .filter(|p| *p < items.len())
                             .ok_or(RunFault::Range)?;
@@ -155,9 +159,7 @@ impl Machine<'_, '_, '_> {
                     }
                     ArraySlice { start, end, .. } => {
                         let limits = self.array_limits(frame, items.len(), *start, *end)?;
-                        return self
-                            .result(Value::Array(items[limits].to_vec()), true)
-                            .map(Some);
+                        return self.array_result(items[limits].to_vec());
                     }
                     ArrayPop { .. } | ArrayShift { .. } => {
                         let mut items = items.clone();
@@ -181,18 +183,21 @@ impl Machine<'_, '_, '_> {
                         insert,
                         ..
                     } => {
-                        let start = self.arg(frame, *start)?;
-                        let delete = self.arg(frame, *delete)?;
+                        let (start, delete) = self.pair(frame, *start, *delete)?;
                         self.branch_on()?;
                         let start = relative_index(index(&start.value)?, items.len());
                         let delete =
                             (index(&delete.value)?.trunc() as usize).min(items.len() - start);
                         self.elements(items.len() - delete + insert.len())?;
                         let insert = self.args(frame, insert)?;
-                        let mut items = items.clone();
-                        let removed = items.splice(start..start + delete, insert).collect();
-                        self.mutate(&slot, Value::Array(items))?;
-                        return self.result(Value::Array(removed), true).map(Some);
+                        let end = start + delete;
+                        let mut updated = Vec::with_capacity(items.len() - delete + insert.len());
+                        updated.extend_from_slice(&items[..start]);
+                        updated.extend(insert);
+                        updated.extend_from_slice(&items[end..]);
+                        let removed = items[start..end].to_vec();
+                        self.mutate(&slot, Value::Array(updated))?;
+                        return self.array_result(removed);
                     }
                     ArrayReverse { .. } => {
                         self.mutate(&slot, Value::Array(items.iter().rev().cloned().collect()))?;
@@ -247,47 +252,35 @@ impl Machine<'_, '_, '_> {
         captures: &[Slot],
         calls: usize,
     ) -> Step<Vec<Datum>> {
-        let mut sorted = items.to_vec();
-        let mut width = 1;
-        while width < sorted.len() {
-            self.charge(sorted.len() as u64)?;
-            let mut merged = Vec::with_capacity(sorted.len());
-            for pair in sorted.chunks(width * 2) {
-                let split = width.min(pair.len());
-                let mut left = pair[..split].iter().peekable();
-                let mut right = pair[split..].iter().peekable();
-                while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-                    self.operand(&a.label)?;
-                    self.operand(&b.label)?;
-                    self.branch_on()?;
-                    let after = match (&*a.value, &*b.value) {
-                        (Value::Undefined, Value::Undefined) => false,
-                        (Value::Undefined, _) => true,
-                        (_, Value::Undefined) => false,
-                        _ => {
-                            self.charge(1)?;
-                            let mut args = captures.to_vec();
-                            args.extend([
-                                Slot::selected((*a).clone()),
-                                Slot::selected((*b).clone()),
-                            ]);
-                            let result = self.nested_call(compare, args, calls, None)?;
-                            self.operand(&result.label)?;
-                            self.branch_on()?;
-                            as_number(&result.value)? > 0.0
-                        }
-                    };
-                    merged.extend(if after { right.next() } else { left.next() }.cloned());
-                }
-                merged.extend(left.cloned());
-                merged.extend(right.cloned());
-            }
-            sorted = merged;
-            width *= 2;
-        }
-        Ok(sorted)
+        let order = crate::merge_order(
+            self,
+            items.len(),
+            |vm, len| vm.charge(len as u64),
+            |vm, i, j| {
+                let (a, b) = (&items[i], &items[j]);
+                vm.operand(&a.label)?;
+                vm.operand(&b.label)?;
+                vm.branch_on()?;
+                Ok(match (&*a.value, &*b.value) {
+                    (_, Value::Undefined) => false,
+                    (Value::Undefined, _) => true,
+                    _ => {
+                        vm.charge(1)?;
+                        let mut args = captures.to_vec();
+                        args.push(Slot::selected(a.clone()));
+                        args.push(Slot::selected(b.clone()));
+                        let result = vm.nested_call(compare, args, calls, None)?;
+                        vm.operand(&result.label)?;
+                        vm.branch_on()?;
+                        as_number(&result.value)? > 0.0
+                    }
+                })
+            },
+        )?;
+        Ok(crate::map_vec(order, |i| items[i].clone()))
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn keyed(
         &mut self,
         frame: &Frame<'_>,
@@ -300,8 +293,7 @@ impl Machine<'_, '_, '_> {
                 self.elements(entries.len())?;
                 let slot = self.result(Value::Map(Vec::new()), true)?;
                 for pair in entries {
-                    let key = self.arg(frame, pair.key)?;
-                    let value = self.arg(frame, pair.value)?;
+                    let (key, value) = self.pair(frame, pair.key, pair.value)?;
                     self.put(&slot, key, Some(value))?;
                 }
                 return Ok(Some(slot));
@@ -366,17 +358,14 @@ impl Machine<'_, '_, '_> {
                 None => Value::Undefined,
             },
             (SetValues { .. }, Value::Set(values)) => {
-                return self.result(Value::Array(values.clone()), true).map(Some);
+                return self.array_result(values.clone());
             }
             (MapEntries { .. }, Value::Map(entries)) => {
                 let label = self.operation_label()?;
-                let pairs = entries
-                    .iter()
-                    .map(|(k, v)| {
-                        Datum::new(Value::Array(vec![k.clone(), v.clone()]), label.clone())
-                    })
-                    .collect();
-                return self.result(Value::Array(pairs), true).map(Some);
+                let pairs = crate::map_vec(entries, |(k, v)| {
+                    Datum::new(Value::Array(vec![k.clone(), v.clone()]), label.clone())
+                });
+                return self.array_result(pairs);
             }
             (MapClear { .. } | SetClear { .. }, _) => {
                 let empty = if matches!(op, MapClear { .. }) {

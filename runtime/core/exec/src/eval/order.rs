@@ -1,5 +1,6 @@
 //! Canonical derived keys and total query order.
 
+use crate::try_map;
 use std::cmp::Ordering;
 
 use crate::runtime::QueryOrder;
@@ -34,12 +35,9 @@ impl<'a> Key<'a> {
             Value::Date(value) => IdentityKey::Date(*value),
             Value::Enum(value) => IdentityKey::Integer(i64::from(*value)),
             Value::Record(fields) => {
-                return Ok(Self::Tuple(
-                    fields
-                        .values()
-                        .map(|field| Self::new(&field.value))
-                        .collect::<Result<_, _>>()?,
-                ));
+                return Ok(Self::Tuple(try_map(fields.values(), |field| {
+                    Self::new(&field.value)
+                })?));
             }
             Value::Reference(Reference::Row(row)) => IdentityKey::Identifier(row.id),
             _ => return Err(Refusal::InvalidInput),

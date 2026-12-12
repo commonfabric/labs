@@ -365,7 +365,7 @@ impl Value {
             Literal::Record { fields } => {
                 Self::Record(fields.iter().map(|f| (f.field, child(&f.value))).collect())
             }
-            Literal::Array { elements } => Self::Array(elements.iter().map(child).collect()),
+            Literal::Array { elements } => Self::Array(crate::map_vec(elements, child)),
             Literal::Union { tag, payload } => Self::Union {
                 tag: *tag,
                 payload: child(payload),

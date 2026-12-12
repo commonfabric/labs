@@ -167,10 +167,12 @@ impl Machine<'_, '_, '_> {
         if reordered {
             self.allocate(records.len().saturating_mul(128))?;
         }
-        let result = keys
-            .into_iter()
-            .filter_map(|k| records.remove(&k))
-            .collect();
+        let mut result = Vec::with_capacity(records.len());
+        for key in keys {
+            if let Some(record) = records.remove(&key) {
+                result.push(record);
+            }
+        }
         Ok(Value::Array(result))
     }
 

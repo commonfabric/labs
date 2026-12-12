@@ -409,12 +409,13 @@ impl World {
 
     /// Resolves occurrence order with row identity as the final tie breaker.
     pub(super) fn ordered_keys(&self, relation: RelationId) -> Vec<RowKey> {
-        let mut keys: Vec<_> = self
-            .rows
-            .range(RowKey::start(relation)..)
-            .take_while(|(key, _)| key.relation == relation)
-            .map(|(key, _)| key.clone())
-            .collect();
+        let mut keys = Vec::new();
+        for (key, _) in self.rows.range(RowKey::start(relation)..) {
+            if key.relation != relation {
+                break;
+            }
+            keys.push(key.clone());
+        }
         self.sort_keys(&mut keys);
         keys
     }

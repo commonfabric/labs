@@ -261,6 +261,77 @@ fn path_copies_preserve_a_historical_map_through_mixed_insertions_and_removals()
 }
 
 #[test]
+fn unordered_images_reject_indexes_at_build_and_install() {
+    let positions = Positions::default();
+    let mut image = UnorderedImage::new(positions.clone());
+    let spec = RelationColumnSpec {
+        indexes: PlanTable::from([(
+            Index::Declared(1),
+            vec![OrderKey {
+                column: OrderColumn::Id,
+                descending: false,
+            }],
+        )]),
+        ..Default::default()
+    };
+    assert!(image.build_relation(RELATION, &spec, []).is_err());
+    let loaded = image
+        .accounting()
+        .build_relation(RELATION, &spec, [])
+        .unwrap();
+    assert!(image.install_relation(loaded, &positions, &[]).is_err());
+    assert!(image.reader().durable().relation(RELATION).is_none());
+}
+
+#[test]
+fn unordered_images_publish_only_committed_rows() {
+    let positions = Positions::default();
+    let mut image = UnorderedImage::new(positions.clone());
+    let loaded = image
+        .build_relation(RELATION, &Default::default(), [])
+        .unwrap();
+    image.install_relation(loaded, &positions, &[]).unwrap();
+    let reader = image.reader();
+    let batch = |row| DeltaBatch {
+        positions: PositionDelta {
+            batch: 1,
+            ..Default::default()
+        },
+        changes: vec![RowChange::Upsert {
+            relation: RELATION,
+            row: Box::new(row),
+        }],
+    };
+    let row = Row {
+        id: id(1),
+        ..Default::default()
+    };
+    assert!(
+        image
+            .sequence(batch(Row {
+                visibility: PlanTable::from([(Index::Declared(1), 0)]),
+                ..row.clone()
+            }))
+            .is_err()
+    );
+    image.sequence(batch(row.clone())).unwrap();
+    assert!(
+        reader
+            .durable()
+            .relation(RELATION)
+            .unwrap()
+            .slot(&row.id)
+            .is_none()
+    );
+    image.abort_sequenced();
+    image.sequence(batch(row.clone())).unwrap();
+    image.publish_durable();
+    let root = reader.durable();
+    let loaded = root.relation(RELATION).unwrap();
+    assert_eq!(loaded.row(loaded.slot(&row.id).unwrap()), Some(row));
+}
+
+#[test]
 fn a_reader_sees_only_committed_batches_and_abort_restores_the_root() {
     let mut image = MemoryImage::new(Positions::default());
     let reader = image.reader();
@@ -347,7 +418,7 @@ fn sorted_load_preserves_sparse_columns_and_slot_identity_across_edits() {
     );
     drop(expected);
     let previous = image.clone();
-    image.upsert(&row(513)).unwrap();
+    image.upsert::<true>(&row(513)).unwrap();
     assert_eq!(image.slot(&id(513)), Some(Slot(513)));
     assert_eq!(previous.slot(&id(513)), None);
     assert_eq!(previous.row(Slot(512)), Some(row(512)));

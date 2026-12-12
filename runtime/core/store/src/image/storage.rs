@@ -363,7 +363,8 @@ impl<K, V> Map<K, V> {
     }
 }
 
-pub(super) struct Entries<'a, K, V>(Vec<&'a Node<K, V>>);
+/// Iterates an image index in ascending key order.
+pub struct Entries<'a, K, V>(Vec<&'a Node<K, V>>);
 
 impl<'a, K, V> Iterator for Entries<'a, K, V> {
     type Item = (&'a K, &'a V);
@@ -569,5 +570,49 @@ impl Clone for Charge {
 impl Drop for Charge {
     fn drop(&mut self) {
         self.arena.0.bytes.fetch_sub(self.bytes, Relaxed);
+    }
+}
+
+/// Maps external row keys to positions in a caller-owned array. Snapshots
+/// share the same persistent tree as the relation's row identifier index.
+#[derive(Clone)]
+pub struct SlotIndex<K> {
+    arena: MemoryAccounting,
+    slots: Map<K, usize>,
+}
+
+impl<K> Default for SlotIndex<K> {
+    fn default() -> Self {
+        Self {
+            arena: MemoryAccounting::default(),
+            slots: Map::default(),
+        }
+    }
+}
+
+impl<K: Clone + Ord> SlotIndex<K> {
+    /// Returns the current slot for a key.
+    pub fn get(&self, key: &K) -> Option<usize> {
+        self.slots.get(key).copied()
+    }
+
+    /// Assigns a slot, replacing any previous mapping.
+    pub fn insert(&mut self, key: K, slot: usize) {
+        self.slots.insert(&self.arena, key, slot);
+    }
+
+    /// Forgets the mapping if it exists.
+    pub fn remove(&mut self, key: &K) {
+        self.slots.remove(key);
+    }
+
+    /// Visits all live mappings in key order.
+    pub fn iter(&self) -> Entries<'_, K, usize> {
+        self.slots.iter()
+    }
+
+    /// Visits mappings starting at the first key at or above the bound.
+    pub fn range_from(&self, key: &K) -> Entries<'_, K, usize> {
+        self.slots.range_from(key)
     }
 }

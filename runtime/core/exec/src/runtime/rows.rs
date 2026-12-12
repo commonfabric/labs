@@ -1,10 +1,8 @@
 //! Browser row tables share one ordered index specialization. Row arrivals
 //! can be arbitrarily ordered, so only the payloads live in flat storage.
 
-use std::{
-    collections::{BTreeMap, btree_map},
-    ops::RangeBounds,
-};
+use commonfabric_core_store::image::{IndexEntries, SlotIndex};
+use std::ops::{Bound, RangeBounds};
 
 use super::RowKey;
 
@@ -12,7 +10,7 @@ use super::RowKey;
 /// the free list so repeated edits stay within the peak live row count.
 #[derive(Clone)]
 pub struct RowTable<V> {
-    index: BTreeMap<RowKey, usize>,
+    index: SlotIndex<RowKey>,
     values: Vec<Option<V>>,
     free: Vec<usize>,
 }
@@ -35,7 +33,7 @@ impl<V: std::fmt::Debug> std::fmt::Debug for RowTable<V> {
 impl<V> Default for RowTable<V> {
     fn default() -> Self {
         Self {
-            index: BTreeMap::new(),
+            index: SlotIndex::default(),
             values: Vec::new(),
             free: Vec::new(),
         }
@@ -44,43 +42,46 @@ impl<V> Default for RowTable<V> {
 
 impl<V> RowTable<V> {
     pub fn len(&self) -> usize {
-        self.index.len()
+        self.values.len() - self.free.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.index.is_empty()
+        self.len() == 0
     }
 
     pub fn insert(&mut self, key: RowKey, value: V) -> Option<V> {
-        let slot = *self.index.entry(key).or_insert_with(|| {
-            self.free.pop().unwrap_or_else(|| {
+        let slot = self.index.get(&key).unwrap_or_else(|| {
+            let slot = self.free.pop().unwrap_or_else(|| {
                 self.values.push(None);
                 self.values.len() - 1
-            })
+            });
+            self.index.insert(key, slot);
+            slot
         });
         self.values[slot].replace(value)
     }
 
     pub fn remove(&mut self, key: &RowKey) -> Option<V> {
-        let slot = self.index.remove(key)?;
+        let slot = self.index.get(key)?;
+        self.index.remove(key);
         self.free.push(slot);
         self.values[slot].take()
     }
 
     pub fn get(&self, key: &RowKey) -> Option<&V> {
-        self.values[*self.index.get(key)?].as_ref()
+        self.values[self.index.get(key)?].as_ref()
     }
 
     pub fn get_mut(&mut self, key: &RowKey) -> Option<&mut V> {
-        self.values[*self.index.get(key)?].as_mut()
+        self.values[self.index.get(key)?].as_mut()
     }
 
     pub fn contains_key(&self, key: &RowKey) -> bool {
-        self.index.contains_key(key)
+        self.index.get(key).is_some()
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &RowKey> {
-        self.index.keys()
+        self.index.iter().map(|(key, _)| key)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> {
@@ -88,26 +89,33 @@ impl<V> RowTable<V> {
     }
 
     pub fn range(&self, range: impl RangeBounds<RowKey>) -> impl Iterator<Item = (&RowKey, &V)> {
-        self.index
-            .range(range)
+        let mut entries = match range.start_bound() {
+            Bound::Included(key) | Bound::Excluded(key) => self.index.range_from(key),
+            Bound::Unbounded => self.index.iter(),
+        }
+        .peekable();
+        if let Bound::Excluded(start) = range.start_bound() {
+            entries.next_if(|(key, _)| *key == start);
+        }
+        entries
+            .take_while(move |(key, _)| range.contains(*key))
             .map(|(key, &slot)| (key, self.values[slot].as_ref().expect("live row")))
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&RowKey, &mut V) -> bool) {
-        self.index.retain(|key, &mut slot| {
-            if keep(key, self.values[slot].as_mut().expect("live row")) {
-                return true;
+        for (key, &slot) in self.index.clone().iter() {
+            if !keep(key, self.values[slot].as_mut().expect("live row")) {
+                self.index.remove(key);
+                self.values[slot] = None;
+                self.free.push(slot);
             }
-            self.values[slot] = None;
-            self.free.push(slot);
-            false
-        });
+        }
     }
 }
 
 /// Iterates live rows in key order, independent of storage position.
 pub struct Entries<'a, V> {
-    positions: btree_map::Iter<'a, RowKey, usize>,
+    positions: IndexEntries<'a, RowKey, usize>,
     values: &'a [Option<V>],
 }
 
@@ -140,7 +148,7 @@ fn browser_rows_preserve_key_order_and_tombstones_across_slot_reuse() {
         id: Id::from_bytes([id; 32]),
     };
     let mut rows = RowTable::default();
-    let mut expected = BTreeMap::new();
+    let mut expected = std::collections::BTreeMap::new();
     for id in (0..=64).rev() {
         let value = (id % 3 != 0).then_some(id);
         assert_eq!(rows.insert(key(id), value), expected.insert(key(id), value));
@@ -163,6 +171,11 @@ fn browser_rows_preserve_key_order_and_tombstones_across_slot_reuse() {
     assert!(rows.keys().eq(expected.keys()));
     assert!(rows.values().eq(expected.values()));
     assert!(rows.range(key(7)..).eq(expected.range(key(7)..)));
+    for start in [0, 7, 60, 75] {
+        let bounds = (Bound::Excluded(key(start)), Bound::Included(key(75)));
+        assert!(rows.range(bounds.clone()).eq(expected.range(bounds)));
+    }
+    assert!(rows.range(..key(60)).eq(expected.range(..key(60))));
     assert!(rows.into_iter().eq(&expected));
     let mut reordered = RowTable::default();
     for (key, value) in expected.iter().rev() {

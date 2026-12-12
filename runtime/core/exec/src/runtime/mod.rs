@@ -42,6 +42,17 @@ struct Overlay {
     reads: Observations,
 }
 
+impl Observations {
+    /// Merges reads from a nested evaluation without adopting its allocations.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    pub(crate) fn extend_reads(&mut self, other: Self) -> PlanTable<Id, (SiteId, u64)> {
+        self.rows.extend(other.rows);
+        self.fields.extend(other.fields);
+        self.scans.extend(other.scans);
+        other.allocations
+    }
+}
+
 /// An execution fault with a fixed code and, where applicable, diagnostic data.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RunFault {

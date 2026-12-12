@@ -605,31 +605,32 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
     for (&view, edits) in changes {
         let output = image.entry(view).or_default();
         let rows = &mut output.rows;
-        let mut order = rows.iter().map(|r| r.id).collect::<Vec<_>>();
-        // Reserve a slot for every updated ID before applying edits. Taking
-        // a row empties its slot without shifting all the remaining rows.
-        let updates = edits.iter().filter_map(|edit| match edit {
-            Edit::Update {
-                support: None, id, ..
-            } => Some((*id, None)),
-            _ => None,
-        });
-        let mut by_id: PlanMap<_, _> = updates
-            .chain(std::mem::take(rows).into_iter().map(|r| (r.id, Some(r))))
-            .collect();
+        let mut order = crate::map_vec(&*rows, |r| r.id);
+        // Track positions independently of the payloads so taking a row
+        // leaves a reusable slot and never shifts other rows.
+        let mut positions = crate::Positions::with_capacity(rows.len());
+        let mut by_id = Vec::with_capacity(rows.len());
+        for row in rows.drain(..) {
+            let i = crate::position(&mut positions, row.id, by_id.len());
+            if i == by_id.len() {
+                by_id.push(None);
+            }
+            by_id[i] = Some(row);
+        }
         // The order is independent of the identity map.
         for edit in edits {
             match edit {
                 Edit::Existence(label) => output.existence = label.clone(),
                 Edit::Remove(id) => {
-                    by_id
-                        .get_mut(id)
+                    positions
+                        .get(id)
+                        .map(|&i| &mut by_id[i])
                         .and_then(Option::take)
                         .ok_or(Refusal::InvalidInput)?;
                     order.retain(|x| x != id);
                 }
                 Edit::Place { id, at } => {
-                    if by_id.get(id).is_some_and(Option::is_some) {
+                    if positions.get(id).is_some_and(|&i| by_id[i].is_some()) {
                         order.retain(|x| x != id);
                     }
                     if *at as usize > order.len() || order.len() >= MAX_ROWS {
@@ -648,16 +649,16 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                         id: *id,
                     };
                     if let Some(label) = label {
-                        let fields = fields
-                            .iter()
-                            .map(|(&k, v)| Ok((k, v.clone().ok_or(Refusal::InvalidInput)?)))
-                            .collect::<Result<_, Refusal>>()?;
+                        let mut values = PlanTable::new();
+                        for (&key, value) in fields {
+                            values.insert(key, value.clone().ok_or(Refusal::InvalidInput)?);
+                        }
                         output.support.insert(
                             key,
                             Row {
                                 id: *id,
                                 label: label.clone(),
-                                fields,
+                                fields: values,
                             },
                         );
                     } else if !fields.is_empty() || output.support.remove(&key).is_none() {
@@ -670,7 +671,11 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
                     label,
                     fields,
                 } => {
-                    let slot = by_id.get_mut(id).ok_or(Refusal::InvalidInput)?;
+                    let i = crate::position(&mut positions, *id, by_id.len());
+                    if i == by_id.len() {
+                        by_id.push(None);
+                    }
+                    let slot = &mut by_id[i];
                     let row = match slot {
                         Some(row) => row,
                         None => slot.insert(Row {
@@ -694,13 +699,14 @@ pub(super) fn apply(image: &mut Image, changes: &Changes) -> Result<(), Refusal>
         }
         for key in order {
             rows.push(
-                by_id
-                    .get_mut(&key)
+                positions
+                    .get(&key)
+                    .map(|&i| &mut by_id[i])
                     .and_then(Option::take)
                     .ok_or(Refusal::InvalidInput)?,
             );
         }
-        if by_id.values().any(Option::is_some) {
+        if by_id.iter().any(Option::is_some) {
             return Err(Refusal::InvalidInput);
         }
     }

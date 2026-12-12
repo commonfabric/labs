@@ -29,6 +29,7 @@ pub(super) fn fault(error: Fault) -> Refusal {
 
 impl Read<'_, '_> {
     /// Gathers the index branches in declaration order and evaluates their shared ranker.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn indexed_search(
         &mut self,
         query: &QueryDef,
@@ -63,11 +64,9 @@ impl Read<'_, '_> {
             }
             let branch = Rc::new(QueryOrder::Ordinal(branch as u64));
             self.charge(parts.len())?;
-            let parts = parts
-                .iter()
-                .zip(&source.parts)
-                .map(|(&key, argument)| self.argument(argument, params).map(|value| (key, value)))
-                .collect::<Result<Vec<_>, _>>()?;
+            let parts = try_map(parts.iter().zip(&source.parts), |(&key, argument)| {
+                self.argument(argument, params).map(|value| (key, value))
+            })?;
             for row in &graph[source.from.node.0 as usize] {
                 self.charge(1)?;
                 if let Some(filter) = filter
@@ -86,9 +85,9 @@ impl Read<'_, '_> {
                     Direction::Ascending,
                 );
                 origins.push((row.id, order));
-                keys.push(self.function(*key, vec![row.record.clone()])?);
+                keys.push(self.unary(*key, &row.record)?);
                 selected.push(match source.project {
-                    Some(project) => self.function(project, vec![row.record.clone()])?,
+                    Some(project) => self.unary(project, &row.record)?,
                     None => row.record.clone(),
                 });
             }
@@ -111,7 +110,7 @@ impl Read<'_, '_> {
         parts: &[(FunctionId, Datum)],
     ) -> Result<bool, Refusal> {
         for (key, expected) in parts {
-            let actual = self.function(*key, vec![row.record.clone()])?;
+            let actual = self.unary(*key, &row.record)?;
             self.observe(&actual.label)?;
             self.observe(&expected.label)?;
             if !order::values(&actual.value, &expected.value, &mut self.fuel)?.is_eq()
@@ -141,10 +140,9 @@ impl Read<'_, '_> {
         let mut args = self.query_arrays(std::slice::from_ref(from), graph)?;
         args.push(target);
         let result = self.function(function, args)?;
-        let origins = graph[from.node.0 as usize]
-            .iter()
-            .map(|row| (row.id, row.order.clone()))
-            .collect::<Vec<_>>();
+        let origins = crate::map_vec(&graph[from.node.0 as usize], |row| {
+            (row.id, row.order.clone())
+        });
         self.ranked_search_rows(&result, &origins, direction)
     }
 
@@ -198,6 +196,7 @@ impl Read<'_, '_> {
         Ok(output)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn text_search(
         &mut self,
         rows: &[OutputRow],
@@ -236,29 +235,26 @@ impl Read<'_, '_> {
             readable_rows.push(row);
         }
         let options = search::Options {
-            weights: Some(
-                fields
-                    .iter()
-                    .map(|field| f64::from_bits(field.weight.bits()))
-                    .collect(),
-            ),
+            weights: Some(crate::map_vec(fields, |field| {
+                f64::from_bits(field.weight.bits())
+            })),
             any: *mode == TextMatch::Any,
             prefix,
         };
         let hits =
             search::search_text(&documents, text, &options, &mut self.fuel).map_err(fault)?;
-        Ok(hits
-            .into_iter()
-            .enumerate()
-            .map(|(index, hit)| OutputRow {
+        Ok(crate::map_vec(
+            hits.into_iter().enumerate(),
+            |(index, hit)| OutputRow {
                 order: Rc::new(QueryOrder::Ordinal(index as u64)),
                 ..readable_rows[hit.position].clone()
-            })
-            .collect())
+            },
+        ))
     }
 
     /// Ranks a materialized scan. Its downstream window can resume even
     /// when changes ahead of the anchor shift every ordinal (SEARCH-4).
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn nearest(
         &mut self,
         rows: &[OutputRow],
@@ -328,9 +324,8 @@ impl Read<'_, '_> {
                 .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| a.2.id.cmp(&b.2.id))
         });
-        Ok(matches
-            .into_iter()
-            .map(|(distance, _, row, label)| OutputRow {
+        Ok(crate::map_vec(matches, |(distance, _, row, label)| {
+            OutputRow {
                 order: tuple(
                     vec![
                         Rc::new(QueryOrder::Field {
@@ -343,8 +338,8 @@ impl Read<'_, '_> {
                     Direction::Ascending,
                 ),
                 ..row.clone()
-            })
-            .collect())
+            }
+        }))
     }
 }
 

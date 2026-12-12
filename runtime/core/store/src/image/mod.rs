@@ -33,7 +33,7 @@ pub use publication::ImageReader;
 pub use relation::RelationImage;
 #[cfg(feature = "server")]
 pub use snapshots::{ImageReader, SnapshotAdmission, SnapshotGuard};
-pub use storage::{Allocation, MemoryAccounting};
+pub use storage::{Allocation, Entries as IndexEntries, MemoryAccounting, SlotIndex};
 
 use storage::{Charge, Map, arc_bytes};
 
@@ -380,7 +380,11 @@ impl Root {
         Arc::make_mut(self.relations.get_mut(&key).expect("Loaded relation"))
     }
 
-    fn apply(&mut self, arena: &MemoryAccounting, batch: DeltaBatch) -> Result<Box<[RelationKey]>> {
+    fn apply<const ORDERED: bool>(
+        &mut self,
+        arena: &MemoryAccounting,
+        batch: DeltaBatch,
+    ) -> Result<Box<[RelationKey]>> {
         let positions = self.positions.advance(&batch.positions)?;
         let mut groups = PlanMap::<_, Vec<_>>::new();
         let mut sources = Vec::new();
@@ -397,7 +401,7 @@ impl Root {
         for (key, changes) in groups {
             let before = self.relations.get(&key).expect("Loaded relation").clone();
             self.relation_mut(key)
-                .apply_changes(&before, changes.iter())?;
+                .apply_changes::<ORDERED>(&before, changes.iter())?;
         }
         for (key, id) in sources.into_iter().collect::<PlanSet<_>>() {
             let relation = self.relations.get(&key).expect("Loaded source");
@@ -431,13 +435,11 @@ impl Root {
     }
 
     fn rebind_target(&mut self, target: RelationKey) {
-        let fields: Vec<_> = self
-            .dependents
-            .range_from(&(target, None))
-            .take_while(|((key, _), ())| *key == target)
-            .map(|((_, source), ())| source.expect("Registered reference column"))
-            .collect();
-        for (source, field) in fields {
+        for ((key, source), ()) in self.dependents.clone().range_from(&(target, None)) {
+            if *key != target {
+                break;
+            }
+            let (source, field) = source.expect("Registered reference column");
             self.rebind_column(source, field);
         }
     }
@@ -450,14 +452,13 @@ impl Root {
             .expect("Declared reference column");
         let target = self.relations.get(&column.target);
         let lookup = |id| target.and_then(|image| image.lookup_slot(&id));
-        let edits: Vec<_> = column
-            .references()
-            .filter_map(|(id, slot)| {
-                let resolved = lookup(id);
-                (column.get(slot).expect("Live reference").slot != resolved)
-                    .then_some((slot, resolved))
-            })
-            .collect();
+        let mut edits = Vec::new();
+        for (id, slot) in column.references() {
+            let resolved = lookup(id);
+            if column.get(slot).expect("Live reference").slot != resolved {
+                edits.push((slot, resolved));
+            }
+        }
         if !edits.is_empty() {
             let relation = self.relation_mut(source);
             for (slot, target) in edits {
@@ -496,14 +497,21 @@ impl Root {
 }
 
 /// Sequences batches and publishes the durable image of a single space.
-pub struct MemoryImage {
+pub type MemoryImage = Image<true>;
+
+/// A memory image restricted to relations without ordered indexes.
+pub type UnorderedImage = Image<false>;
+
+/// Shares the same columns and publication rules across index configurations.
+/// The install check lets clients omit the order maintenance code entirely.
+pub struct Image<const ORDERED: bool> {
     reader: ImageReader,
     sequenced: Arc<Root>,
     staged_relations: Option<Arc<Allocation<Box<[RelationKey]>>>>,
     arena: MemoryAccounting,
 }
 
-impl MemoryImage {
+impl<const ORDERED: bool> Image<ORDERED> {
     /// Creates an image with no loaded relations at the space's durable position.
     pub fn new(positions: Positions) -> Self {
         let arena = MemoryAccounting::default();
@@ -554,8 +562,8 @@ impl MemoryImage {
     pub fn sequence(&mut self, batch: DeltaBatch) -> Result<()> {
         self.require_durable()?;
         let mut next = (*self.sequenced).clone();
-        let changed = next.apply(&self.arena, batch)?;
-        if !changed.is_empty() {
+        let changed = next.apply::<ORDERED>(&self.arena, batch)?;
+        if ORDERED && !changed.is_empty() {
             let buffers = size_of_val(&*changed);
             self.staged_relations = Some(self.arena.allocate(changed, buffers));
         }
@@ -566,7 +574,7 @@ impl MemoryImage {
     /// Publishes the sequenced root after the matching store batch is durable.
     pub fn publish_durable(&mut self) {
         self.reader.publish(self.sequenced.clone());
-        if let Some(changed) = self.staged_relations.take() {
+        if ORDERED && let Some(changed) = self.staged_relations.take() {
             for key in changed.iter() {
                 self.sequenced
                     .relations
@@ -597,6 +605,11 @@ impl MemoryImage {
         catch_up: &[DeltaBatch],
     ) -> Result<()> {
         self.require_durable()?;
+        if !ORDERED && loaded.has_orders() {
+            return Err(Error::Format(
+                "Image requires a relation without ordered indexes",
+            ));
+        }
         if self.sequenced.relations.get(&loaded.key).is_some() {
             return Err(Error::Format("Relation is already loaded"));
         }
@@ -617,14 +630,16 @@ impl MemoryImage {
         if !catch_up.is_empty() {
             let before = loaded.clone();
             let key = before.key;
-            Arc::make_mut(&mut loaded).apply_changes(
+            Arc::make_mut(&mut loaded).apply_changes::<ORDERED>(
                 &before,
                 catch_up
                     .iter()
                     .flat_map(|batch| &batch.changes)
                     .filter(|change| change.relation() == key),
             )?;
-            loaded.inherit_orders();
+            if ORDERED {
+                loaded.inherit_orders();
+            }
         }
         let mut next = (*self.sequenced).clone();
         next.insert_relation(loaded);
@@ -666,6 +681,18 @@ impl MemoryImage {
     }
 }
 
+impl UnorderedImage {
+    /// Builds a relation in this image's arena, rejecting ordered layouts.
+    pub fn build_relation(
+        &self,
+        relation: RelationKey,
+        spec: &RelationColumnSpec,
+        rows: impl IntoIterator<Item = Row>,
+    ) -> Result<Arc<RelationImage>> {
+        self.arena.build::<false>(relation, spec, rows)
+    }
+}
+
 impl MemoryAccounting {
     /// Builds a relation from materialized rows in this space's arena.
     pub fn build_relation(
@@ -674,14 +701,23 @@ impl MemoryAccounting {
         spec: &RelationColumnSpec,
         rows: impl IntoIterator<Item = Row>,
     ) -> Result<Arc<RelationImage>> {
-        let mut image = RelationImage::new(self, relation, spec)?;
+        self.build::<true>(relation, spec, rows)
+    }
+
+    fn build<const ORDERED: bool>(
+        &self,
+        relation: RelationKey,
+        spec: &RelationColumnSpec,
+        rows: impl IntoIterator<Item = Row>,
+    ) -> Result<Arc<RelationImage>> {
+        let mut image = RelationImage::new::<ORDERED>(self, relation, spec)?;
         for row in rows {
             if image.lookup_slot(&row.id).is_some() {
                 return Err(Error::Format(
                     "Relation load contains a duplicate row identifier",
                 ));
             }
-            image.upsert(&row)?;
+            image.upsert::<ORDERED>(&row)?;
         }
         Ok(Arc::new(image))
     }

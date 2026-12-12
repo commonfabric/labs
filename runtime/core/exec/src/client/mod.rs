@@ -212,7 +212,7 @@ struct Pending {
 #[derive(Default)]
 pub struct BrowserCore {
     labels: LabelDictionary,
-    classes: BTreeMap<u32, TimedLabel>,
+    classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
     snapshots: PlanMap<u32, Snapshot>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
@@ -377,11 +377,7 @@ impl BrowserCore {
             &mut self.labels,
             &self.classes,
         )?;
-        let deadlines = first
-            .rows
-            .iter()
-            .filter_map(|r| r.row.expiry.map(|end| (image::parse_id(&r.row.id), end)))
-            .collect();
+        let deadlines = deadlines(&first.rows);
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let id = request.id;
         if first.request_id == 0
@@ -462,10 +458,7 @@ impl BrowserCore {
             if !policy.succeeds(&snapshot.policy) {
                 return Err(Refusal::Refused);
             }
-            let deadlines = rows
-                .iter()
-                .filter_map(|r| r.row.expiry.map(|end| (image::parse_id(&r.row.id), end)))
-                .collect::<Vec<_>>();
+            let deadlines = deadlines(&rows);
             let mut support = snapshot.support.clone();
             for edit in &delta.edits {
                 match edit {
@@ -585,15 +578,12 @@ impl BrowserCore {
                 }
                 let verified = plans[&entry.plan].verified();
                 let snapshot = &self.snapshots[&entry.subscription];
-                let edits = entry
-                    .edits
-                    .into_iter()
-                    .filter(|edit| {
-                        prediction::local(&verified, edit)
-                            || (entry.plan != snapshot.request.plan
-                                && slots::bound_user_edit(&verified, &snapshot.policy, edit))
-                    })
-                    .collect::<Vec<_>>();
+                let mut edits = entry.edits;
+                edits.retain(|edit| {
+                    prediction::local(&verified, edit)
+                        || (entry.plan != snapshot.request.plan
+                            && slots::bound_user_edit(&verified, &snapshot.policy, edit))
+                });
                 if !edits.is_empty() {
                     finalized.push(SessionOverlay {
                         space: entry.space,
@@ -819,21 +809,15 @@ impl BrowserCore {
         };
         let authority = PlanTable::new();
         let bindings = PlanTable::new();
-        let mut failed = PlanSet::new();
-        for event in candidates
-            .iter_mut()
-            .filter(|event| same_target(&request, event))
-        {
-            let run = event.replay(
-                &verified,
-                &identity,
-                &session,
-                &mut world,
-                &mut self.labels,
-                &mut failed,
-            );
-            event.record(run);
-        }
+        replay_pending(
+            &mut candidates,
+            (&request, None),
+            &verified,
+            &identity,
+            &session,
+            &mut world,
+            &mut self.labels,
+        );
 
         let evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
@@ -911,9 +895,7 @@ impl BrowserCore {
                     };
                     let run = evaluator.function(*function, args, &mut self.labels, BUDGET)?;
                     crate::cfc::event_admitted(&run, session.clearance(), &mut self.labels)?;
-                    observed.rows.extend(run.observations.rows);
-                    observed.fields.extend(run.observations.fields);
-                    observed.scans.extend(run.observations.scans);
+                    observed.extend_reads(run.observations);
                     run.result.map_err(|_| Refusal::Refused)?
                 }
             };
@@ -952,12 +934,9 @@ impl BrowserCore {
                 .check_arguments(def.function, &args)
                 .map_err(|_| Refusal::Refused)?;
             let effects = &def.effects;
-            let writes_session = effects
-                .creates
-                .iter()
-                .chain(&effects.removes)
-                .chain(effects.writes.iter().map(|f| &f.relation))
-                .any(|id| verified.executable().relations[id].scope == Scope::PerSession);
+            let writes_session = writes_to(effects, |id| {
+                verified.executable().relations[id].scope == Scope::PerSession
+            });
             if binding.prediction != Prediction::ConfirmedOnly
                 || !session_fields.is_empty()
                 || session_local
@@ -975,10 +954,7 @@ impl BrowserCore {
                     )?
                 };
                 handler = Some(*id);
-                observed.rows.extend(run.observations.rows);
-                observed.fields.extend(run.observations.fields);
-                observed.scans.extend(run.observations.scans);
-                observed.allocations = run.observations.allocations;
+                observed.allocations = observed.extend_reads(run.observations);
                 edits = run.changes;
             }
         }
@@ -1111,30 +1087,19 @@ impl BrowserCore {
                 session_values,
             })
         };
-        let mut subscriptions = self.subscriptions.clone();
-        let mut trees = self.trees.clone();
-        let mut render = BrowserBatch {
-            roots: self.staged.clone(),
-            ..Default::default()
-        };
-        let result = self
-            .refresh(&mut subscriptions, &mut trees, &mut render, now_ms)
-            .and_then(|()| {
-                publish(Submission {
-                    render: render.roots,
-                    children: render.children,
-                    event,
-                })
-            });
+        let result = self.tick_with(now_ms, |render| {
+            publish(Submission {
+                render: render.roots,
+                children: render.children,
+                event,
+            })
+        });
         if result.is_ok() {
-            self.subscriptions = subscriptions;
-            self.trees = trees;
             self.last_event = ordinal;
             if session_local {
                 let overlay = self.session_local.pop().expect("published overlay");
                 self.finalize(overlay);
             }
-            self.staged = RenderBatch::default();
         } else if session_local {
             self.session_local.pop();
         } else {
@@ -1356,23 +1321,15 @@ impl BrowserCore {
                 Ok((session, world))
             });
             if let Ok((session, mut world)) = state {
-                let mut failed = PlanSet::new();
-                for event in pending
-                    .iter_mut()
-                    .filter(|event| same_target(&request, event))
-                {
-                    let run = event.replay(
-                        &installed.verified(),
-                        &identity,
-                        &session,
-                        &mut world,
-                        &mut self.labels,
-                        &mut failed,
-                    );
-                    if event.subscription == id {
-                        event.record(run);
-                    }
-                }
+                replay_pending(
+                    &mut pending,
+                    (&request, Some(id)),
+                    &installed.verified(),
+                    &identity,
+                    &session,
+                    &mut world,
+                    &mut self.labels,
+                );
             } else {
                 for event in pending.iter_mut().filter(|event| event.subscription == id) {
                     event.record(None);
@@ -1395,11 +1352,7 @@ impl BrowserCore {
         let identity = prediction_identity(&browser);
         let now = seconds(now_ms)?;
 
-        let requests: Vec<_> = self
-            .snapshots
-            .values()
-            .map(|snapshot| snapshot.request.clone())
-            .collect();
+        let requests = crate::map_vec(self.snapshots.values(), |snapshot| snapshot.request.clone());
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
         for request in requests {
@@ -1423,11 +1376,9 @@ impl BrowserCore {
                 view: request.view,
                 session: session.clone(),
                 display,
-                parameters: request
-                    .params
-                    .iter()
-                    .map(|value| crate::eval::constant_datum(value, &public))
-                    .collect(),
+                parameters: crate::map_vec(&request.params, |value| {
+                    crate::eval::constant_datum(value, &public)
+                }),
                 window: request.window.clone(),
             };
             if stale {
@@ -1538,6 +1489,47 @@ impl BrowserCore {
     }
 }
 
+/// Visits direct writes in declaration order, stopping at the first match.
+fn writes_to(effects: &EffectSummary, matches: impl Fn(&RelationId) -> bool) -> bool {
+    effects.creates.iter().any(&matches)
+        || effects.removes.iter().any(&matches)
+        || effects.writes.iter().any(|field| matches(&field.relation))
+}
+
+/// Replays all dependencies in order. During rebase, only the owning
+/// subscription records the resulting edits.
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn replay_pending(
+    events: &mut [Pending],
+    (request, owner): (&BrowserSubscription, Option<u32>),
+    plan: &crate::VerifiedPlan,
+    identity: &SpaceIdentity,
+    session: &crate::cfc::Session,
+    world: &mut World,
+    labels: &mut LabelDictionary,
+) {
+    let mut failed = PlanSet::new();
+    for event in events
+        .iter_mut()
+        .filter(|event| same_target(request, event))
+    {
+        let run = event.replay(plan, identity, session, world, labels, &mut failed);
+        if owner.is_none_or(|id| event.subscription == id) {
+            event.record(run);
+        }
+    }
+}
+
+fn deadlines(rows: &[ConfirmedRow]) -> Vec<(Id, i64)> {
+    let mut result = Vec::new();
+    for row in rows {
+        if let Some(end) = row.row.expiry {
+            result.push((image::parse_id(&row.row.id), end));
+        }
+    }
+    result
+}
+
 fn advance(marks: &mut PlanMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {
     let mark = marks.entry(snapshot.request.space.clone()).or_default();
     let position = snapshot.policy.position;
@@ -1561,7 +1553,7 @@ fn install_plans(
     }
     while !incoming.is_empty() {
         let mut admitted = Vec::new();
-        let imports: Vec<_> = plans.values().map(Rc::as_ref).collect();
+        let imports = crate::map_vec(plans.values(), Rc::as_ref);
         for (&hash, bytes) in &incoming {
             if let Ok(plan) = InstalledPlan::install_with_imports(bytes, hash, &imports) {
                 admitted.push((hash, Rc::new(plan)));

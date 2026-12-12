@@ -359,9 +359,9 @@ impl Builder<'_, '_, '_> {
             } => {
                 let rows = (self.read)(*view, Some(window))?;
                 let mut list = Vec::with_capacity(rows.len());
-                let mut seen = HashSet::new();
+                let mut seen = crate::Positions::default();
                 for row in &rows {
-                    if !seen.insert(row.id) {
+                    if crate::position(&mut seen, row.id, list.len()) != list.len() {
                         return Err(Refusal::InvalidInput);
                     }
                     list.push((row.id, self.node(*item, Some(row), depth + 1)?));

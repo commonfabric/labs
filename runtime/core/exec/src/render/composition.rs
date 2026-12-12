@@ -147,11 +147,16 @@ impl Composition {
         plan: &'a crate::VerifiedPlan,
         gesture: &crate::client::Gesture,
     ) -> Result<(&ChildKey, &'a EventBinding, Option<&OutputRow>), Refusal> {
-        let (key, mount) = self
-            .children
-            .values()
-            .find_map(|child| Some((&child.key, child.root.as_ref()?.find(&gesture.instance)?)))
-            .ok_or(Refusal::Missing)?;
+        let (key, mount) = 'find: {
+            for child in self.children.values() {
+                if let Some(root) = &child.root
+                    && let Some(mount) = root.find(&gesture.instance)
+                {
+                    break 'find (&child.key, mount);
+                }
+            }
+            return Err(Refusal::Missing);
+        };
         if mount.plan != plan.hash() {
             return Err(Refusal::Refused);
         }

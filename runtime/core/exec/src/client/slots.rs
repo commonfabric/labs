@@ -85,14 +85,11 @@ impl EventSource {
         let handler = &plan.handlers[&handler];
         let effects = &handler.effects;
         let session = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
-        let mut relations = effects
-            .creates
-            .iter()
-            .chain(&effects.removes)
-            .chain(effects.writes.iter().map(|f| &f.relation))
-            .peekable();
-        (relations.peek().is_some() || !effects.writes_through_parameters.is_empty())
-            && relations.all(session)
+        (!effects.creates.is_empty()
+            || !effects.removes.is_empty()
+            || !effects.writes.is_empty()
+            || !effects.writes_through_parameters.is_empty())
+            && !super::writes_to(effects, |id| !session(id))
             && effects.writes_through_parameters.keys().all(|param| {
                 handler
                     .state
@@ -145,15 +142,16 @@ impl Trees {
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
     ) -> Result<EventSource, Refusal> {
         let target = explicit(&mut gesture.instance);
-        let (id, tree, local) = self
-            .trees
-            .iter()
-            .find_map(|(&id, tree)| {
-                tree.ids
-                    .iter()
-                    .find_map(|(&local, global)| (*global == *target).then_some((id, tree, local)))
-            })
-            .ok_or(Refusal::Missing)?;
+        let (id, tree, local) = 'resolve: {
+            for (&id, tree) in &self.trees {
+                for (&local, global) in &tree.ids {
+                    if *global == *target {
+                        break 'resolve (id, tree, local);
+                    }
+                }
+            }
+            return Err(Refusal::Missing);
+        };
         *target = local;
         for hash in tree.active.iter().map(|c| c.hash).collect::<PlanSet<_>>() {
             let plan = plans[&hash].verified();
@@ -226,9 +224,11 @@ impl Trees {
         if root_ids.next().is_some() {
             return Err(Refusal::Missing);
         }
-        roots
-            .templates
-            .extend(batch.templates.into_iter().filter(|r| r.plan != sub.plan));
+        for template in batch.templates {
+            if template.plan != sub.plan {
+                roots.templates.push(template);
+            }
+        }
         for mut command in batch.commands {
             let mount = match &command {
                 Command::MountSlot { instance, .. }
@@ -472,17 +472,22 @@ impl<'a> Library<'a> {
             state: &core.session_local,
             bases,
             minimum: minimum.into_iter().collect(),
-            pages: (0..256).map(|_| OnceCell::new()).collect(),
+            pages: crate::map_vec(0..256, |_| OnceCell::new()),
             count: Cell::new(0),
         })
     }
     fn into_contexts(self) -> Vec<Rc<Context>> {
-        self.pages
-            .into_iter()
-            .filter_map(OnceCell::into_inner)
-            .flatten()
-            .filter_map(OnceCell::into_inner)
-            .collect()
+        let mut contexts = Vec::with_capacity(self.count.get());
+        for page in self.pages {
+            if let Some(page) = page.into_inner() {
+                for cell in page {
+                    if let Some(context) = cell.into_inner() {
+                        contexts.push(context);
+                    }
+                }
+            }
+        }
+        contexts
     }
     fn provider(&self, interface: InterfaceId) -> Result<PlanHash, Refusal> {
         let mut matches = self.bases.keys().filter(|h| {
@@ -538,7 +543,7 @@ impl render::Snapshot for Library<'_> {
                     SubPlanTarget::Plan { hash } => *hash,
                     SubPlanTarget::Reference { interface } => self.provider(*interface)?,
                 };
-                let partition: Vec<_> = instance.iter().map(|&b| u16::from(b)).collect();
+                let partition = crate::map_vec(instance, |&b| u16::from(b));
                 let parent = mint(
                     self.identity,
                     &Cause::State {
@@ -576,7 +581,10 @@ impl render::Snapshot for Library<'_> {
             .map_or(ViewId(0), |(&id, _)| id);
         let mut world = self.bases.get(&hash).ok_or(Refusal::Missing)?.clone();
         // Copy only reachable rows, never the whole parent window per mount.
-        let mut pending: Vec<_> = inputs.values().collect();
+        let mut pending = Vec::with_capacity(inputs.len());
+        for value in inputs.values() {
+            pending.push(value);
+        }
         while let Some(value) = pending.pop() {
             if let Value::Reference(Reference::Row(key) | Reference::Field { row: key, .. }) =
                 &*value.value
@@ -591,10 +599,14 @@ impl render::Snapshot for Library<'_> {
                         return Err(Refusal::InvalidInput);
                     }
                 }
-                pending.extend(row.fields.values());
+                for value in row.fields.values() {
+                    pending.push(value);
+                }
                 world.rows.insert(key.clone(), row.clone());
             }
-            pending.extend(value.children());
+            for child in value.children() {
+                pending.push(child);
+            }
         }
         let instance = instance.as_bytes().to_vec();
         if let Some(bindings) = self.policy.children.get(&hash) {
@@ -650,29 +662,25 @@ impl render::Snapshot for Library<'_> {
         let mut arrays = PlanTable::new();
         for (&input, datum) in inputs {
             if let Value::Array(items) = &*datum.value {
-                let rows = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| {
-                        let ordinal = i as u64;
-                        let id = match &*item.value {
-                            Value::Reference(Reference::Row(key)) => key.id,
-                            _ => mint(
-                                self.identity,
-                                &Cause::Occurrence {
-                                    collection: Id::from_bytes(hash.0),
-                                    ingress: input.0.into(),
-                                    ordinal,
-                                },
-                            ),
-                        };
-                        OutputRow {
-                            id,
-                            record: item.clone(),
-                            order: Rc::new(QueryOrder::Ordinal(ordinal)),
-                        }
-                    })
-                    .collect();
+                let rows = crate::map_vec(items.iter().enumerate(), |(i, item)| {
+                    let ordinal = i as u64;
+                    let id = match &*item.value {
+                        Value::Reference(Reference::Row(key)) => key.id,
+                        _ => mint(
+                            self.identity,
+                            &Cause::Occurrence {
+                                collection: Id::from_bytes(hash.0),
+                                ingress: input.0.into(),
+                                ordinal,
+                            },
+                        ),
+                    };
+                    OutputRow {
+                        id,
+                        record: item.clone(),
+                        order: Rc::new(QueryOrder::Ordinal(ordinal)),
+                    }
+                });
                 arrays.insert(
                     input,
                     QueryOutput {
@@ -688,7 +696,7 @@ impl render::Snapshot for Library<'_> {
             .pages
             .get(n / 256)
             .ok_or(Refusal::Limit)?
-            .get_or_init(|| (0..256).map(|_| OnceCell::new()).collect());
+            .get_or_init(|| crate::map_vec(0..256, |_| OnceCell::new()));
         self.count.set(n + 1);
         let ctx = page[n % 256].get_or_init(|| {
             Rc::new(Context {

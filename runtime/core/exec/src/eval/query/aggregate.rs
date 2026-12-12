@@ -16,17 +16,16 @@ impl Read<'_, '_> {
             .keys()
             .find(|field| !aggregates.contains_key(&FieldId(**field)))
             .ok_or(Refusal::InvalidInput)?;
-        let mut positions = HashMap::new();
+        let mut positions = crate::Positions::default();
         let mut groups = Vec::<(_, Datum, Vec<&OutputRow>)>::new();
         for row in rows {
             self.charge(1)?;
-            let key = self.function(key, vec![row.record.clone()])?;
+            let key = self.unary(key, &row.record)?;
             let id = self.derive(site, &key, DerivedKey::Group)?;
-            let position = *positions.entry(id).or_insert_with(|| {
-                let position = groups.len();
+            let position = crate::position(&mut positions, id, groups.len());
+            if position == groups.len() {
                 groups.push((id, key, Vec::new()));
-                position
-            });
+            }
             groups[position].2.push(row);
         }
         let mut output = Vec::with_capacity(groups.len());
@@ -106,7 +105,7 @@ impl Read<'_, '_> {
             if aggregate.kind == AggregateKind::Collect {
                 values.push(row.record.clone());
             } else if let Some(function) = aggregate.value {
-                let value = self.function(function, vec![row.record.clone()])?;
+                let value = self.unary(function, &row.record)?;
                 self.value(&value)?;
                 if *value.value == Value::Undefined {
                     continue;
@@ -161,13 +160,13 @@ impl Read<'_, '_> {
         row_type: TypeId,
     ) -> Result<Rows, Refusal> {
         let columns = columns(self.evaluator.plan(), row_type)?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = crate::Positions::default();
         let mut keys = Vec::new();
         for row in rows {
             self.charge(1)?;
-            let value = self.function(function, vec![row.record.clone()])?;
+            let value = self.unary(function, &row.record)?;
             let id = self.derive(site, &value, DerivedKey::Distinct)?;
-            if seen.insert(id) {
+            if crate::position(&mut seen, id, keys.len()) == keys.len() {
                 keys.push((id, value));
             }
         }
@@ -206,12 +205,13 @@ impl Read<'_, '_> {
             Value::Number(number) if number.bits() == (-0.0_f64).to_bits() => {
                 Value::Number(Number::new(0.0))
             }
-            Value::Record(fields) => Value::Record(
-                fields
-                    .iter()
-                    .map(|(id, value)| Ok((*id, self.canonical_distinct(value.clone())?)))
-                    .collect::<Result<_, Refusal>>()?,
-            ),
+            Value::Record(fields) => {
+                let mut canonical = PlanTable::new();
+                for (&id, field) in fields {
+                    canonical.insert(id, self.canonical_distinct(field.clone())?);
+                }
+                Value::Record(canonical)
+            }
             value => value.clone(),
         };
         Ok(Datum::new(value, label))
