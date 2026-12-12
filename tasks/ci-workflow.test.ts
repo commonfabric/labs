@@ -272,6 +272,51 @@ test("the test-selection publisher may run git and nothing else", async () => {
   assertEquals(create.match(broad), null);
 });
 
+test("the test-selection publisher reaches the record store's host and no other", async () => {
+  // Both steps run the repository's own code in a job that may mint the
+  // store's credential, and the create step holds it.
+  const publisher = await parsedAction("test-selection-publish");
+  for (const name of ["📊 Build the manifest", "📤 Create the manifest"]) {
+    const run = namedStep(publisher, name).run ?? "";
+    assertEquals(
+      run.match(/--allow-net\S*/g),
+      ["--allow-net=storage.googleapis.com"],
+      name,
+    );
+  }
+});
+
+test("the test-selection publisher reads its window of days as a decimal number", async () => {
+  const build = namedStep(
+    await parsedAction("test-selection-publish"),
+    "📊 Build the manifest",
+  ).run!;
+  const asked = (days: string) =>
+    runStep(build, {
+      DISPATCHER: "tasks/ci.ts",
+      PUBLISH_BOOTSTRAP: "false",
+      PUBLISH_DAYS: days,
+    }, { deno: 'printf "%s\\n" "$@"' });
+
+  for (const days of ["2", "08", "010"]) {
+    const run = await asked(days);
+    assertStepCode(run, 0, `a window of ${days} days is refused`);
+    assertStringIncludes(run.stdout, `--out\nselection\n--days\n${days}\n`);
+  }
+  for (
+    const [days, why] of [
+      ["0", "days must be at least 1"],
+      ["00", "days must be at least 1"],
+      ["-1", "days must be a positive whole number"],
+      ["two", "days must be a positive whole number"],
+    ]
+  ) {
+    const run = await asked(days!);
+    assertStepCode(run, 1, `a window of ${days} days is taken`);
+    assertEquals(run.stdout, `::error::${why}\n`);
+  }
+});
+
 test("the library's actions run deno over a frozen lock file, wherever they are vendored", async () => {
   // A repository whose own configuration does not freeze its lock file
   // would otherwise let a step holding a credential resolve its

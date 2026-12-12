@@ -65,7 +65,7 @@ runs:
               exit 1
               ;;
           esac
-          if [ "$((PUBLISH_DAYS))" -lt 1 ]; then
+          if [ "$((10#$PUBLISH_DAYS))" -lt 1 ]; then
             # A window of no days reads as a typo rather than a request,
             # and the failure belongs here, where the input was given,
             # rather than several steps later inside the publisher.
@@ -82,8 +82,8 @@ runs:
         #
         # Git is what names the checked-out commit, which the manifest
         # records as the commit its topology was read at.
-        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
-          --allow-write --allow-run=git \
+        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env \
+          --allow-net=storage.googleapis.com --allow-write --allow-run=git \
           "$DISPATCHER" publish --dry-run --out selection \
           "${args[@]}" 2>&1 | tee publish.log
 
@@ -104,7 +104,8 @@ runs:
         TEST_RECORDS_GCS_TOKEN: ${{ steps.auth.outputs.access_token }}
       run: |
         set -euo pipefail
-        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env --allow-net \
+        deno run --frozen --unstable-lazy-dynamic-imports --allow-read --allow-env \
+          --allow-net=storage.googleapis.com \
           "$DISPATCHER" publish --create selection \
           2>&1 | tee -a publish.log
 
