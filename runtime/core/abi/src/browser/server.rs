@@ -1,0 +1,413 @@
+//! Encodes authoritative first deliveries and release frames for the row host.
+
+use std::collections::BTreeSet;
+
+use commonfabric_core_exec::client::{
+    BrowserPolicy, ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit,
+};
+use commonfabric_core_ir::plan::Literal;
+use commonfabric_core_kernel::{Label, LabelDictionary};
+use commonfabric_core_store::schema::Value;
+
+use super::{MAX_ITEMS, Writer, blob_out, output_value};
+use crate::{Error, Result};
+
+fn count(write: &mut Writer, count: usize) -> Result<()> {
+    if count > MAX_ITEMS {
+        return Err(Error::Limit);
+    }
+    write.len(count)
+}
+
+fn identifier(write: &mut Writer, value: &[u8]) -> Result<()> {
+    if value.is_empty() || value.len() > 4096 {
+        return Err(Error::Arguments);
+    }
+    blob_out(write, value)
+}
+
+fn positions(write: &mut Writer, space: u64, user: Option<u64>) -> Result<()> {
+    write.u64(space)?;
+    write.byte(u8::from(user.is_some()))?;
+    if let Some(user) = user {
+        write.u64(user)?;
+    }
+    Ok(())
+}
+
+use super::evidence::encode as binary;
+
+fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
+    write.u64(p.position.policy)?;
+    write.u64(p.position.grants)?;
+    write.u64(p.time)?;
+    write.u32(p.partition)?;
+    binary(write, &p.access)?;
+    count(write, p.bindings.len())?;
+    for (id, class) in &p.bindings {
+        write.u32(id.0)?;
+        write.u32(*class)?;
+    }
+    count(write, p.floors.len())?;
+    for (id, floor) in &p.floors {
+        write.u32(id.0)?;
+        binary(write, floor)?;
+    }
+    Ok(())
+}
+
+fn tables(
+    write: &mut Writer,
+    plans: &[PlanBytes],
+    identifiers: &[u8],
+    labels: &[(u32, Label)],
+) -> Result<()> {
+    let mut plan_table = Writer::payload();
+    count(&mut plan_table, plans.len())?;
+    for plan in plans {
+        plan_table.bytes(&plan.hash.0)?;
+        blob_out(&mut plan_table, &plan.bytes)?;
+    }
+    blob_out(write, &plan_table.finish())?;
+    blob_out(write, identifiers)?;
+    let mut label_table = Writer::payload();
+    count(&mut label_table, labels.len())?;
+    for (id, label) in labels {
+        label_table.u32(*id)?;
+        binary(&mut label_table, label)?;
+    }
+    blob_out(write, &label_table.finish())
+}
+
+fn values(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
+    if depth >= 32 {
+        return Err(Error::Limit);
+    }
+    match value {
+        Value::Unit => write.byte(0),
+        Value::Bool(value) => write.bytes(&[1, u8::from(*value)]),
+        Value::Int(value) => {
+            write.byte(2)?;
+            write.bytes(&value.to_le_bytes())
+        }
+        Value::Number(value) => {
+            write.byte(3)?;
+            write.u64(*value)
+        }
+        Value::Text(value) => {
+            write.byte(4)?;
+            let text = commonfabric_core_oplib::text::Text::from_index_key(value)
+                .map_err(|_| Error::Encoding)?;
+            write.text(&text.to_utf16())
+        }
+        Value::Bytes(bytes) | Value::Opaque(bytes) => {
+            write.byte(if matches!(value, Value::Bytes(_)) {
+                5
+            } else {
+                13
+            })?;
+            blob_out(write, bytes)
+        }
+        Value::Ref(value) => {
+            write.byte(6)?;
+            write.bytes(value)
+        }
+        Value::Enum(value) => {
+            write.byte(7)?;
+            write.u32(*value)
+        }
+        Value::Decimal { coefficient, scale } => {
+            write.byte(8)?;
+            write.bytes(&coefficient.to_le_bytes())?;
+            write.u32(*scale)
+        }
+        Value::Record(fields) => {
+            write.byte(9)?;
+            count(write, fields.len())?;
+            for (id, value) in fields {
+                write.u32(*id)?;
+                values(write, value, depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            write.byte(10)?;
+            count(write, items.len())?;
+            for item in items {
+                optional_value(write, item.as_ref(), depth + 1)?;
+            }
+            Ok(())
+        }
+        Value::Union(tag, value) => {
+            write.byte(11)?;
+            write.u32(*tag)?;
+            optional_value(write, value.as_deref(), depth + 1)
+        }
+        Value::Vector(components) => {
+            write.byte(12)?;
+            count(write, components.len())?;
+            for bits in components {
+                write.u32(*bits)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn optional_value(write: &mut Writer, value: Option<&Value>, depth: usize) -> Result<()> {
+    write.byte(u8::from(value.is_some()))?;
+    if let Some(value) = value {
+        values(write, value, depth)?;
+    }
+    Ok(())
+}
+
+fn row(write: &mut Writer, row: &ConfirmedRow) -> Result<()> {
+    let ConfirmedRow { relation, row } = row;
+    write.u32(relation.0)?;
+    write.bytes(&row.id)?;
+    write.u64(u64::try_from(row.version).map_err(|_| Error::Arguments)?)?;
+    write.u32(row.labels.existence)?;
+    write.byte(u8::from(row.occurrence.is_some()))?;
+    if let Some(bytes) = &row.occurrence {
+        write.u64(u64::from_be_bytes(
+            bytes.as_slice().try_into().map_err(|_| Error::Arguments)?,
+        ))?;
+    }
+    write.byte(u8::from(row.expiry.is_some()))?;
+    if let Some(end) = row.expiry {
+        write.bytes(&end.to_le_bytes())?;
+    }
+    let keys: BTreeSet<_> = row
+        .fields
+        .keys()
+        .chain(row.field_labels.keys())
+        .copied()
+        .collect();
+    count(write, keys.len())?;
+    for id in keys {
+        write.u32(id)?;
+        write.u32(
+            row.field_labels
+                .get(&id)
+                .copied()
+                .unwrap_or(row.labels.derived),
+        )?;
+        optional_value(write, row.fields.get(&id), 0)?;
+    }
+    Ok(())
+}
+
+fn rows(write: &mut Writer, entries: &[ConfirmedRow]) -> Result<()> {
+    let mut table = Writer::payload();
+    count(&mut table, entries.len())?;
+    for entry in entries {
+        row(&mut table, entry)?;
+    }
+    blob_out(write, &table.finish())
+}
+
+/// Encodes a first delivery in the row-client protocol.
+pub fn encode_first(
+    delivery: &commonfabric_core_exec::client::release::CheckedFirst,
+) -> Option<Vec<u8>> {
+    let (message, support, labels, changes) = delivery.parts();
+    first(message, labels, support, changes).ok()
+}
+
+fn first(
+    message: &First,
+    labels: &[(u32, Label)],
+    support: &[ConfirmedRow],
+    changes: Option<&commonfabric_core_exec::render::RenderBatch>,
+) -> Result<Vec<u8>> {
+    let request = message.request_id;
+    if message.sequence == 0 || request == 0 {
+        return Err(Error::Arguments);
+    }
+    let subscription = &message.subscription;
+    let mut meta = Writer::payload();
+    identifier(&mut meta, &message.session.id)?;
+    meta.text(&message.session.principal.encode_utf16().collect::<Vec<_>>())?;
+    identifier(&mut meta, &subscription.space)?;
+    identifier(&mut meta, &subscription.instance)?;
+    meta.bytes(&subscription.plan.0)?;
+    meta.u32(subscription.view.0)?;
+    count(&mut meta, subscription.params.len())?;
+    let dictionary = LabelDictionary::new();
+    for value in &subscription.params {
+        if !matches!(
+            value,
+            Literal::None
+                | Literal::Unit
+                | Literal::Int { .. }
+                | Literal::Number { .. }
+                | Literal::String { .. }
+                | Literal::Bool { .. }
+                | Literal::Bytes { .. }
+        ) {
+            return Err(Error::Arguments);
+        }
+        let value = commonfabric_core_exec::eval::constant_datum(value, &dictionary.public());
+        output_value(&mut meta, &value.value, 0)?;
+    }
+    meta.byte(u8::from(subscription.window.after.is_some()))?;
+    if let Some(after) = &subscription.window.after {
+        meta.bytes(after.as_bytes())?;
+    }
+    meta.byte(u8::from(subscription.window.count.is_some()))?;
+    if let Some(count) = subscription.window.count {
+        meta.u32(count)?;
+    }
+    policy(&mut meta, &message.policy)?;
+    let mut write = Writer::frame();
+    write.byte(4)?;
+    write.u64(message.sequence)?;
+    write.u32(subscription.id)?;
+    write.u32(request)?;
+    positions(&mut write, message.space_position, message.user_position)?;
+    tables(&mut write, &message.plans, &meta.finish(), labels)?;
+    rows(&mut write, &message.rows)?;
+    rows(&mut write, support)?;
+    write.byte(u8::from(changes.is_some()))?;
+    if let Some(changes) = changes {
+        let mut payload = Writer::payload();
+        super::render::batch(&mut payload, changes)?;
+        blob_out(&mut write, &payload.finish())?;
+    }
+    Ok(write.finish())
+}
+
+/// Encodes one sequenced release frame in the row-client protocol.
+pub fn encode_frame(
+    delivery: &commonfabric_core_exec::client::release::CheckedFrame,
+) -> Option<Vec<u8>> {
+    let (message, labels) = delivery.parts();
+    frame(message, labels).ok()
+}
+
+fn frame(message: &Frame, labels: &[(u32, Label)]) -> Result<Vec<u8>> {
+    if message.sequence == 0 {
+        return Err(Error::Arguments);
+    }
+    let mut write = Writer::frame();
+    write.byte(5)?;
+    write.u64(message.sequence)?;
+    let mut table = Writer::payload();
+    let policies = message
+        .deltas
+        .iter()
+        .filter_map(|d| d.policy.as_ref().map(|p| (d.subscription, p)))
+        .collect::<Vec<_>>();
+    if !policies.is_empty() {
+        count(&mut table, policies.len())?;
+        for (id, p) in policies {
+            table.u32(id)?;
+            policy(&mut table, p)?;
+        }
+    }
+    tables(&mut write, &message.plans, &table.finish(), labels)?;
+    count(&mut write, message.deltas.len())?;
+    let mut subscriptions = BTreeSet::new();
+    for delta in &message.deltas {
+        if !subscriptions.insert(delta.subscription) {
+            return Err(Error::Arguments);
+        }
+        write.u32(delta.subscription)?;
+        write.u32(delta.request_id.unwrap_or(0))?;
+        positions(&mut write, delta.space_position, delta.user_position)?;
+        let mut edits = Writer::payload();
+        if !delta.edits.is_empty() {
+            count(&mut edits, delta.edits.len())?;
+        }
+        for edit in &delta.edits {
+            match edit {
+                RowEdit::Put(value) | RowEdit::PutSupport(value) => {
+                    edits.byte(if matches!(edit, RowEdit::PutSupport(_)) {
+                        2
+                    } else {
+                        0
+                    })?;
+                    row(&mut edits, value)?;
+                }
+                RowEdit::Remove { relation, id } => {
+                    edits.byte(1)?;
+                    edits.u32(relation.0)?;
+                    edits.bytes(id)?;
+                }
+            }
+        }
+        blob_out(&mut write, &edits.finish())?;
+    }
+    count(&mut write, message.settlements.len())?;
+    let mut events = BTreeSet::new();
+    for event in &message.settlements {
+        if !events.insert(&event.id) {
+            return Err(Error::Arguments);
+        }
+        identifier(&mut write, &event.id)?;
+        match event.outcome {
+            Outcome::Committed => {
+                write.byte(0)?;
+                let mut allocations = Writer::payload();
+                count(&mut allocations, event.allocations.len())?;
+                for allocation in &event.allocations {
+                    allocations.bytes(&allocation.site.0)?;
+                    allocations.u64(allocation.ordinal)?;
+                    allocations.bytes(&allocation.confirmed)?;
+                }
+                blob_out(&mut write, &allocations.finish())?;
+            }
+            Outcome::Refused => {
+                write.byte(1)?;
+                write.text(&"refused".encode_utf16().collect::<Vec<_>>())?;
+            }
+            Outcome::Fault => write.byte(2)?,
+            Outcome::Busy => {
+                write.byte(3)?;
+                write.u32(0)?;
+            }
+            Outcome::PlanChanged => write.byte(4)?,
+        }
+    }
+    Ok(write.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_exec::client::{ConfirmedDelta, Settlement};
+
+    #[test]
+    fn release_frames_use_the_row_client_envelope() {
+        let mut core = crate::Core::default();
+        let message = Frame {
+            sequence: 1,
+            plans: vec![],
+            deltas: vec![ConfirmedDelta {
+                policy: None,
+                request_id: Some(2),
+                subscription: 7,
+                space_position: 2,
+                user_position: Some(1),
+                edits: vec![],
+            }],
+            settlements: vec![Settlement {
+                id: vec![0xaa],
+                outcome: Outcome::Committed,
+                allocations: vec![],
+            }],
+        };
+        let bytes = frame(&message, &[]).expect("valid frame");
+        assert_eq!(
+            bytes,
+            [
+                0x43, 0x52, 0x41, 0x42, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+                0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xaa, 0, 4, 0,
+                0, 0, 0, 0, 0, 0,
+            ]
+        );
+        assert_eq!(core.deliver(&bytes)[5], 1);
+    }
+}

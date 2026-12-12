@@ -9,8 +9,9 @@ pub use commonfabric_core_oplib::text::Text;
 pub use crate::identity::SiteId;
 pub use codec::{
     Bytes, CodecError, Component, DecodeError, FlowCheckLimits, Number, decode_executable,
-    decode_executable_located, decode_flow_check, decode_flow_check_with_limits, decode_plan,
-    encode_executable, encode_flow_check, encode_plan, executable_hash, plan_hash,
+    decode_executable_located, decode_flow_check, decode_flow_check_with_limits,
+    decode_hashed_executable, decode_plan, encode_executable, encode_flow_check, encode_plan,
+    executable_hash, plan_hash,
 };
 
 // A field can specify a reader that applies a tighter limit to its wire type.

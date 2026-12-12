@@ -1,10 +1,8 @@
 //! Runs all lanes against a prepared scalar entry and encodes observations.
 
+use commonfabric_core_exec::scalar::{Labeled, RunFault, evaluate as execute_lane};
 use commonfabric_core_ir::function::FunctionId;
 use commonfabric_core_kernel::{Confidentiality, FactoredLabel, Label};
-use commonfabric_core_reference::{
-    ConfidentialityKernel, InterpretError, Labeled, RunFault, interpret,
-};
 use commonfabric_core_verify::InstalledProgram;
 
 use super::{
@@ -76,12 +74,7 @@ pub(super) fn evaluate(
                 Ok(Labeled { value, label })
             })
             .collect::<Result<Vec<_>>>()?;
-        let observation = interpret(&entry, &arguments, fuel, &ConfidentialityKernel).map_err(
-            |error| match error {
-                InterpretError::InvalidArguments => Error::Arguments,
-                InterpretError::LabelJoin => Error::Label,
-            },
-        )?;
+        let observation = execute_lane(&entry, &arguments, fuel).map_err(|_| Error::Arguments)?;
         match observation.result {
             Ok(result) => {
                 output.byte(0)?;

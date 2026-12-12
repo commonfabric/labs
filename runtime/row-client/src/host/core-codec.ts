@@ -17,6 +17,9 @@ export interface TemplateRegistration {
 
 /** A core-produced batch of template registrations and DOM commands. */
 export interface RenderBatch {
+  /** Next stored row deadline, in host clock milliseconds. */
+  readonly deadlineMs?: number;
+
   readonly templates?: readonly TemplateRegistration[];
   readonly changes: readonly Change[];
 }
@@ -38,7 +41,8 @@ export type SubmitResult =
  * decoders receive the success payload after the CRAB header and status.
  * Use `FrameReader` in payload mode to read its UTF-16 text fields.
  * `deliver` reconciles confirmed and pending state together and stages server
- * changes for `tick`. Its reply lists the verified plans currently installed.
+ * changes for `tick`. Its reply echoes the applied delivery number and lists
+ * the verified plans currently installed.
  * A subscription unsubscribe returns the commands that unmount its instances.
  */
 export interface HostCoreCodec {
@@ -54,6 +58,17 @@ export interface HostCoreCodec {
    */
   decodeChanges(payload: Bytes): RenderBatch;
 
-  /** Returns the hashes currently installed after a server delivery. */
-  decodeHeldPlanHashes(payload: Bytes): readonly string[];
+  /** Stamps an owned transport fragment with its contiguous core ordinal. */
+  encodeDelivery(
+    bytes: Bytes,
+    ordinal: bigint,
+    mode: "live" | "replacement" | "replay" | "windowRefusal",
+  ): Bytes;
+
+  /** Verifies the applied ordinal before returning the installed plans. */
+  decodeDelivery(
+    payload: Bytes,
+    ordinal: bigint,
+    cancel?: (id: string) => void,
+  ): readonly string[];
 }

@@ -11,7 +11,7 @@ export interface FrameScheduler {
   /** Schedules work at the next animation frame. */
   requestFrame(callback: () => void): () => void;
 
-  /** Schedules work after a server-requested retry delay. */
+  /** Schedules work for a retry or stored row deadline. */
   delay(callback: () => void, delayMs: number): () => void;
 }
 

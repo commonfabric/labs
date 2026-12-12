@@ -1,0 +1,646 @@
+//! Structured execution, fuel charging, and monotonic run labels.
+
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_oplib::{
+    Fuel,
+    collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
+};
+
+use super::{Datum, FaultObservation, PolicyError, Run, RunFault, Value};
+
+mod collections;
+mod operations;
+use crate::eval::{EvalCounters, Evaluator};
+mod state;
+
+const MAX_CALLS: usize = 16;
+const MAX_FRAMES: usize = 64;
+
+enum Failure {
+    Run(RunFault),
+    Policy(PolicyError),
+}
+
+impl From<RunFault> for Failure {
+    fn from(value: RunFault) -> Self {
+        Self::Run(value)
+    }
+}
+
+impl From<PolicyError> for Failure {
+    fn from(value: PolicyError) -> Self {
+        Self::Policy(value)
+    }
+}
+
+type Step<T> = Result<T, Failure>;
+
+/// A slot can alias a run-owned mutable collection. Values at the boundary
+/// are immutable snapshots, including values staged for delivery.
+#[derive(Clone)]
+struct Slot {
+    datum: Datum,
+    mutable: Option<Rc<RefCell<Datum>>>,
+}
+
+impl Slot {
+    fn immutable(datum: Datum) -> Self {
+        Self {
+            datum,
+            mutable: None,
+        }
+    }
+
+    fn selected(datum: Datum) -> Self {
+        let mutable = datum.alias.as_ref().and_then(std::rc::Weak::upgrade);
+        Self { datum, mutable }
+    }
+}
+
+type Locals = Rc<RefCell<Vec<Option<Slot>>>>;
+
+struct Frame<'a> {
+    function: FunctionId,
+    block: &'a Block,
+    locals: Locals,
+    path: Vec<u32>,
+    slots: Vec<Slot>,
+    next: usize,
+}
+
+impl<'a> Frame<'a> {
+    fn new(
+        function: FunctionId,
+        block: &'a Block,
+        locals: Locals,
+        path: Vec<u32>,
+        arguments: Vec<Slot>,
+    ) -> Step<Self> {
+        if arguments.len() != block.parameters.len() {
+            return Err(RunFault::InvalidPlan.into());
+        }
+        Ok(Self {
+            function,
+            block,
+            locals,
+            path,
+            slots: arguments,
+            next: 0,
+        })
+    }
+
+    fn slot(&self, value: ValueId) -> Step<Slot> {
+        self.slots
+            .get(value.0 as usize)
+            .cloned()
+            .ok_or(RunFault::InvalidPlan.into())
+    }
+}
+
+struct Machine<'p, 'e, 'k> {
+    plan: &'p ExecutablePlan,
+    environment: &'e Evaluator<'e>,
+    labels: &'k mut LabelDictionary,
+    fuel: Fuel,
+    fuel_label: Option<TimedLabel>,
+    branch: Option<TimedLabel>,
+    operands: Option<TimedLabel>,
+    overlay: super::Overlay,
+    ingress: u64,
+    ordinals: BTreeMap<SiteId, u64>,
+    occurrence_ordinal: u64,
+    allocated: usize,
+    collections: Vec<Rc<RefCell<Datum>>>,
+    legacy_reasons: bool,
+}
+
+/// Selects the inherited control label and host state for a function run.
+pub(crate) enum ExecutionOrigin {
+    Event(u64),
+    Pure,
+    Query {
+        branch: TimedLabel,
+        legacy_reasons: bool,
+    },
+}
+
+pub(crate) fn execute(
+    evaluator: &Evaluator<'_>,
+    world: &super::World,
+    function: FunctionId,
+    args: Vec<Datum>,
+    origin: ExecutionOrigin,
+    labels: &mut LabelDictionary,
+    budget: u64,
+) -> Result<Run, PolicyError> {
+    let environment = Evaluator {
+        world,
+        ..*evaluator
+    };
+    let (ingress, branch, legacy_reasons) = match origin {
+        ExecutionOrigin::Event(ingress) => (ingress, None, false),
+        ExecutionOrigin::Pure => (0, None, false),
+        ExecutionOrigin::Query {
+            branch,
+            legacy_reasons,
+        } => (0, Some(branch), legacy_reasons),
+    };
+    let mut vm = Machine {
+        plan: evaluator.plan(),
+        environment: &environment,
+        labels,
+        fuel: Fuel::new(budget),
+        fuel_label: None,
+        branch,
+        operands: None,
+        overlay: Default::default(),
+        ingress,
+        ordinals: BTreeMap::new(),
+        occurrence_ordinal: 0,
+        allocated: 0,
+        collections: Vec::new(),
+        legacy_reasons,
+    };
+    let result = (|| {
+        let value = vm.evaluate(
+            function,
+            args.into_iter().map(Slot::immutable).collect(),
+            evaluator.depth,
+        )?;
+        let snapshot = vm.freeze(value, 0)?;
+        vm.commit()?;
+        vm.with_branch(snapshot)
+    })();
+    let result = match result {
+        Ok(value) => Ok(value),
+        Err(Failure::Policy(error)) => return Err(error),
+        Err(Failure::Run(fault)) => {
+            vm.overlay.staged.clear();
+            let label = vm.operation_label()?;
+            vm.observe(&label)?;
+            Err(FaultObservation { fault, label })
+        }
+    };
+    Ok(Run {
+        result,
+        changes: vm.overlay.staged,
+        observations: vm.overlay.reads,
+        fuel_used: budget - vm.fuel.remaining(),
+        fuel_label: vm.fuel_label.unwrap_or_else(|| vm.labels.public()),
+    })
+}
+
+impl<'p> Machine<'p, '_, '_> {
+    fn joined(
+        &mut self,
+        left: Option<&TimedLabel>,
+        right: &TimedLabel,
+    ) -> Result<TimedLabel, PolicyError> {
+        Ok(match left {
+            Some(left) => self.labels.join_ids(left, right)?,
+            None => {
+                self.labels.resolve(right)?;
+                right.clone()
+            }
+        })
+    }
+
+    fn observe(&mut self, label: &TimedLabel) -> Result<(), PolicyError> {
+        let previous = self.fuel_label.clone();
+        self.fuel_label = Some(self.joined(previous.as_ref(), label)?);
+        Ok(())
+    }
+
+    fn operand(&mut self, label: &TimedLabel) -> Step<()> {
+        self.observe(label)?;
+        let previous = self.operands.clone();
+        self.operands = Some(self.joined(previous.as_ref(), label)?);
+        Ok(())
+    }
+
+    fn operation_label(&mut self) -> Result<TimedLabel, PolicyError> {
+        match (&self.branch, &self.operands) {
+            (Some(a), Some(b)) => self.labels.join_ids(a, b),
+            (Some(label), None) | (None, Some(label)) => Ok(label.clone()),
+            (None, None) => Ok(self.labels.public()),
+        }
+    }
+
+    fn branch_on(&mut self) -> Step<()> {
+        if let Some(label) = &self.operands {
+            self.branch = Some(match &self.branch {
+                Some(branch) => self.labels.join_ids(branch, label)?,
+                None => label.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn with_branch(&mut self, mut value: Datum) -> Step<Datum> {
+        let branch = self.branch.clone();
+        value.label = self.joined(branch.as_ref(), &value.label)?;
+        Ok(value)
+    }
+
+    fn datum(&mut self, slot: &Slot) -> Step<Datum> {
+        let mut datum = slot.datum.clone();
+        if let Some(cell) = &slot.mutable {
+            let current = cell.borrow();
+            datum.replace_data(&current);
+            datum.alias = Some(Rc::downgrade(cell));
+            datum.label = self.labels.join_ids(&datum.label, &current.label)?;
+        }
+        self.operand(&datum.label)?;
+        Ok(datum)
+    }
+
+    fn arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
+        self.datum(&frame.slot(id)?)
+    }
+
+    fn args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
+        ids.iter().map(|id| self.arg(frame, *id)).collect()
+    }
+
+    fn frozen_arg(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<Datum> {
+        let value = self.arg(frame, id)?;
+        self.freeze(value, 0)
+    }
+
+    fn frozen_args(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Datum>> {
+        ids.iter().map(|id| self.frozen_arg(frame, *id)).collect()
+    }
+
+    fn transfer(&mut self, mut slot: Slot) -> Step<Slot> {
+        let current = self.datum(&slot)?;
+        slot.datum = self.with_branch(current)?;
+        Ok(slot)
+    }
+
+    fn branch_arguments(&mut self, frame: &Frame<'_>, ids: &[ValueId]) -> Step<Vec<Slot>> {
+        ids.iter()
+            .map(|id| self.transfer(frame.slot(*id)?))
+            .collect()
+    }
+
+    fn charge(&mut self, units: u64) -> Step<()> {
+        self.fuel.charge(units).map_err(super::numeric::fault)?;
+        Ok(())
+    }
+
+    fn allocate(&mut self, bytes: usize) -> Step<()> {
+        self.allocated = self
+            .allocated
+            .checked_add(bytes)
+            .ok_or(RunFault::ResourceLimit)?;
+        if self.allocated > MAX_VALUE_BYTES {
+            return Err(RunFault::ResourceLimit.into());
+        }
+        Ok(())
+    }
+
+    /// Bounds value walks and charges for a deep observation before inspecting children.
+    fn inspect(&mut self, value: &Datum, deep: bool) -> Step<()> {
+        let mut stack = vec![(value, 0)];
+        while let Some((value, depth)) = stack.pop() {
+            self.operand(&value.label)?;
+            if !deep {
+                continue;
+            }
+            self.branch_on()?;
+            let bytes = match &*value.value {
+                Value::Text(text) | Value::Principal(text) => text.index_key().len(),
+                Value::Bytes(bytes) | Value::Opaque(bytes) => bytes.0.len(),
+                Value::Vector { components, .. } => components.len().saturating_mul(4),
+                _ => 0,
+            };
+            self.charge(1 + bytes as u64)?;
+            if depth > MAX_DEPTH || stack.len() > MAX_ELEMENTS * MAX_DEPTH {
+                return Err(RunFault::ResourceLimit.into());
+            }
+            stack.extend(value.children().map(|child| (child, depth + 1)));
+        }
+        Ok(())
+    }
+
+    fn allocate_value(&mut self, value: &Value) -> Step<()> {
+        if value.exceeds_depth() {
+            self.branch_on()?;
+            return Err(RunFault::ResourceLimit.into());
+        }
+        self.allocate(value.allocation_bytes())
+    }
+
+    fn result(&mut self, value: Value, mutable: bool) -> Step<Slot> {
+        self.allocate_value(&value)?;
+        let label = self.operation_label()?;
+        Ok(self.new_slot(Datum::new(value, label), mutable))
+    }
+
+    fn new_slot(&mut self, datum: Datum, mutable: bool) -> Slot {
+        if !mutable {
+            return Slot::immutable(datum);
+        }
+        let collection = Rc::new(RefCell::new(datum.clone()));
+        self.collections.push(collection.clone());
+        Slot {
+            datum,
+            mutable: Some(collection),
+        }
+    }
+
+    fn select(&mut self, value: Datum) -> Step<Option<Slot>> {
+        let mut slot = Slot::selected(value);
+        slot.datum = self.datum(&slot)?;
+        slot.datum.label = self.operation_label()?;
+        Ok(Some(slot))
+    }
+
+    /// Resolves local collection aliases before data leaves the run. The
+    /// depth limit also stops an alias cycle from expanding into a snapshot.
+    fn freeze(&mut self, value: Datum, depth: usize) -> Step<Datum> {
+        if !value.has_aliases() {
+            return Ok(value);
+        }
+        let value = self.datum(&Slot::selected(value))?;
+        self.branch_on()?;
+        self.charge(1)?;
+        if depth >= MAX_DEPTH {
+            return Err(RunFault::ResourceLimit.into());
+        }
+        self.charge(value.children().count() as u64)?;
+        let mut child = |value: &Datum| self.freeze(value.clone(), depth + 1);
+        let data = match &*value.value {
+            Value::Record(fields) => Value::Record(
+                fields
+                    .iter()
+                    .map(|(field, value)| Ok((*field, child(value)?)))
+                    .collect::<Step<_>>()?,
+            ),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(field, value)| Ok((field.clone(), child(value)?)))
+                    .collect::<Step<_>>()?,
+            ),
+            Value::Array(values) => Value::Array(values.iter().map(child).collect::<Step<_>>()?),
+            Value::Set(values) => Value::Set(values.iter().map(child).collect::<Step<_>>()?),
+            Value::Map(entries) => Value::Map(
+                entries
+                    .iter()
+                    .map(|(key, value)| Ok((child(key)?, child(value)?)))
+                    .collect::<Step<_>>()?,
+            ),
+            Value::Some(value) => Value::Some(child(value)?),
+            Value::Union { tag, payload } => Value::Union {
+                tag: *tag,
+                payload: child(payload)?,
+            },
+            Value::Reference(super::Reference::Pattern { use_id, bindings }) => {
+                Value::Reference(super::Reference::Pattern {
+                    use_id: *use_id,
+                    bindings: bindings
+                        .iter()
+                        .map(|(input, value)| Ok((*input, child(value)?)))
+                        .collect::<Step<_>>()?,
+                })
+            }
+            _ => return Err(RunFault::InvalidValue.into()),
+        };
+        self.allocate_value(&data)?;
+        let mut snapshot = Datum::new(data, value.label);
+        snapshot.query_cursor = value.query_cursor;
+        Ok(snapshot)
+    }
+
+    fn control_bool(&mut self, frame: &Frame<'_>, id: ValueId) -> Step<bool> {
+        let value = self.arg(frame, id)?;
+        self.branch_on()?;
+        match &*value.value {
+            Value::Bool(value) => Ok(*value),
+            _ => Err(RunFault::InvalidValue.into()),
+        }
+    }
+
+    fn evaluate(&mut self, function: FunctionId, args: Vec<Slot>, calls: usize) -> Step<Datum> {
+        if calls >= MAX_CALLS {
+            return Err(RunFault::CallDepth.into());
+        }
+        let def = self
+            .plan
+            .functions
+            .get(function.0 as usize)
+            .ok_or(RunFault::InvalidPlan)?;
+        self.allocate(def.locals.len().saturating_mul(32))?;
+        self.charge(2)?;
+        let locals = Rc::new(RefCell::new(vec![None; def.locals.len()]));
+        let root = Frame::new(function, &def.body, locals, vec![], args)?;
+        let mut stack = vec![root];
+        loop {
+            self.operands = None;
+            self.charge(1)?;
+            let top = stack.last_mut().ok_or(RunFault::InvalidPlan)?;
+            if let Some(instruction) = top.block.instructions.get(top.next) {
+                let pc = top.next as u32;
+                top.next += 1;
+                let nested = match &instruction.operation {
+                    Operation::Block { arm } => Some((0, &arm.body, &arm.arguments)),
+                    Operation::If { condition, yes, no } => {
+                        let choice = self.control_bool(top, *condition)?;
+                        let arm = if choice { yes } else { no };
+                        Some((u32::from(!choice), &arm.body, &arm.arguments))
+                    }
+                    Operation::Switch {
+                        value,
+                        arms,
+                        default,
+                    } => {
+                        let data = self.arg(top, *value)?;
+                        self.branch_on()?;
+                        let (Value::Enum(tag) | Value::Union { tag, .. }) = &*data.value else {
+                            return Err(RunFault::InvalidValue.into());
+                        };
+                        let index = arms
+                            .iter()
+                            .position(|(key, _)| key == tag)
+                            .unwrap_or(arms.len());
+                        let arm = arms
+                            .get(tag)
+                            .or(default.as_deref())
+                            .ok_or(RunFault::InvalidPlan)?;
+                        Some((index as u32, &arm.body, &arm.arguments))
+                    }
+                    Operation::Loop { initial, body } => Some((0, body.as_ref(), initial)),
+                    _ => None,
+                };
+                if let Some((arm, body, inputs)) = nested {
+                    let args = self.branch_arguments(top, inputs)?;
+                    if matches!(instruction.operation, Operation::Loop { .. }) {
+                        self.charge(1)?;
+                    }
+                    let mut path = top.path.clone();
+                    path.extend([pc, arm]);
+                    let child = Frame::new(function, body, top.locals.clone(), path, args)?;
+                    if stack.len() + calls >= MAX_FRAMES {
+                        return Err(RunFault::ResourceLimit.into());
+                    }
+                    self.charge(1)?;
+                    stack.push(child);
+                    continue;
+                }
+                let output = if let Operation::Call {
+                    function: callee,
+                    arguments,
+                } = &instruction.operation
+                {
+                    let inputs = self.branch_arguments(top, arguments)?;
+                    let dependencies = self.operands.clone();
+                    let mut result = self.evaluate(*callee, inputs, calls + 1)?;
+                    if let Some(label) = dependencies {
+                        self.operand(&label)?;
+                        result.label = self.operation_label()?;
+                    }
+                    Some(Slot::selected(result))
+                } else if let Operation::ReasonOf { input } = instruction.operation {
+                    let root = stack.first().ok_or(RunFault::InvalidPlan)?;
+                    let output = self.reason_of(root, input, calls)?;
+                    self.publish(stack.last_mut().ok_or(RunFault::InvalidPlan)?, Some(output))?;
+                    continue;
+                } else {
+                    self.operation(top, instruction, calls + 1)?
+                };
+                self.publish(top, output)?;
+                continue;
+            }
+            let exit = &top.block.exit;
+            let target = match exit {
+                Exit::BranchIf { condition, yes, no } => {
+                    Some(if self.control_bool(top, *condition)? {
+                        yes
+                    } else {
+                        no
+                    })
+                }
+                Exit::Branch { target } => Some(target),
+                _ => None,
+            };
+            let (leave, output) = if let Some(target) = target {
+                let args = self.branch_arguments(top, &target.arguments)?;
+                let at = stack
+                    .len()
+                    .checked_sub(target.depth as usize + 1)
+                    .ok_or(RunFault::InvalidPlan)?;
+                if target.kind == BranchKind::Continue {
+                    self.charge(2)?;
+                    stack.truncate(at + 1);
+                    stack[at].next = 0;
+                    stack[at].slots = args;
+                    continue;
+                }
+                (at, args.into_iter().next())
+            } else {
+                match exit {
+                    Exit::Fault { reason } => {
+                        let data = self.arg(top, *reason)?;
+                        self.branch_on()?;
+                        let Value::Text(message) = &*data.value else {
+                            return Err(RunFault::InvalidValue.into());
+                        };
+                        return Err(RunFault::FailedAssertion(message.clone()).into());
+                    }
+                    Exit::Return { value } | Exit::Yield { value } => {
+                        let mut args = self.branch_arguments(top, value.as_slice())?;
+                        (
+                            if matches!(exit, Exit::Return { .. }) {
+                                0
+                            } else {
+                                stack.len() - 1
+                            },
+                            args.pop(),
+                        )
+                    }
+                    _ => return Err(RunFault::InvalidPlan.into()),
+                }
+            };
+            stack.truncate(leave);
+            if let Some(parent) = stack.last_mut() {
+                self.publish(parent, output)?;
+            } else {
+                let datum = match output {
+                    Some(slot) => self.datum(&slot)?,
+                    None => Datum::new(Value::Undefined, self.operation_label()?),
+                };
+                return self.with_branch(datum);
+            }
+        }
+    }
+
+    fn publish(&mut self, frame: &mut Frame<'_>, output: Option<Slot>) -> Step<()> {
+        if frame.block.instructions[frame.next - 1].result.is_some() {
+            frame.slots.push(match output {
+                Some(slot) => slot,
+                None => self.result(Value::Undefined, false)?,
+            });
+        }
+        Ok(())
+    }
+
+    fn query(
+        &mut self,
+        id: QueryId,
+        args: Vec<Datum>,
+        cardinality: &Cardinality,
+        depth: usize,
+    ) -> Step<Datum> {
+        self.branch_on()?;
+        let mut world = self.environment.world.clone();
+        super::apply_rows(
+            &mut world,
+            &self.overlay.staged,
+            self.environment.session.partition(),
+        );
+        let evaluator = Evaluator {
+            world: &world,
+            depth,
+            ..*self.environment
+        };
+        let mut counters = EvalCounters {
+            observations: Some(Default::default()),
+            ..Default::default()
+        };
+        let result = evaluator.query(id, &args, self.labels, self.fuel.remaining(), &mut counters);
+        self.charge(counters.fuel_used)?;
+        if let Some(trace) = counters.observations {
+            self.overlay.reads.scans.extend(trace.scans);
+            self.overlay.reads.rows.extend(trace.rows);
+            self.overlay.reads.fields.extend(trace.fields);
+        }
+        if let Some(label) = counters.query_fault_label {
+            self.operand(&label)?;
+            self.branch_on()?;
+        }
+        let output = result.map_err(|e| match e {
+            crate::Refusal::Limit => RunFault::FuelExhausted,
+            _ => RunFault::ReadRefused,
+        })?;
+        self.use_read_label(&output.existence)?;
+        let label = self.operation_label()?;
+        let mut records = Vec::with_capacity(output.rows.len());
+        for row in output.rows {
+            let mut record = self.with_branch(row.record)?;
+            record.query_cursor = output.cursors.get(&row.id).cloned().map(Rc::new);
+            records.push(record);
+        }
+        let value = match cardinality {
+            Cardinality::Many => Value::Array(records),
+            Cardinality::OptionalRow if records.len() <= 1 => {
+                records.pop().map(Value::Some).unwrap_or(Value::Undefined)
+            }
+            _ => return Err(RunFault::InvalidValue.into()),
+        };
+        Ok(Datum::new(value, label))
+    }
+}

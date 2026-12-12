@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_ir::plan::{self as ir, AtomParameter, PolicyId, atom_kind};
+use commonfabric_core_ir::plan::{self as ir, PolicyId};
 use commonfabric_core_kernel::{
     Atom, DeclaredPolicy, FactoredLabel, FlowVerdict, Label, LabelExpr, check_flows as decide,
 };
@@ -98,7 +98,9 @@ fn lower_policy(policy: ir::PolicyDef) -> Result<(Option<FactoredLabel>, usize)>
         let mut alternatives = Vec::new();
         cost += 1;
         for atom in clause.alternatives {
-            let Some(lowered) = lower_atom(atom)? else {
+            let Some(lowered) =
+                commonfabric_core_exec::cfc::lower_atom(atom).map_err(|_| Error::Label)?
+            else {
                 return Ok((None, 0));
             };
             cost += 1 + match &lowered {
@@ -123,33 +125,6 @@ fn lower_policy(policy: ir::PolicyDef) -> Result<(Option<FactoredLabel>, usize)>
     })
     .map_err(|_| Error::Label)?;
     Ok((Some(label), cost))
-}
-
-fn lower_atom(atom: ir::PolicyAtom) -> Result<Option<Atom>> {
-    if !atom.guards.is_empty() || !atom.evidence.is_empty() {
-        return Ok(None);
-    }
-    let atom = match (atom.kind, atom.parameters.as_slice()) {
-        (
-            kind @ (atom_kind::USER | atom_kind::SERVICE | atom_kind::DISPLAYABLE_TO_USER),
-            [AtomParameter::Principal { value }],
-        ) => {
-            let name = std::str::from_utf8(value.index_key()).map_err(|_| Error::Label)?;
-            match kind {
-                atom_kind::USER => Atom::User(name.into()),
-                atom_kind::SERVICE => Atom::Service(name.into()),
-                _ => Atom::DisplayableToUser(name.into()),
-            }
-        }
-        (atom_kind::EXPIRES, [AtomParameter::Time { ticks }]) => {
-            Atom::Expires((*ticks).try_into().map_err(|_| Error::Label)?)
-        }
-        (atom_kind::TTL, [AtomParameter::Int { value }]) => {
-            Atom::Ttl((*value).try_into().map_err(|_| Error::Label)?)
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(atom))
 }
 
 struct Expressions<'a> {

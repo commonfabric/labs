@@ -1,4 +1,4 @@
-# Compiled-row M1 byte ABI
+# Compiled-row byte ABI
 
 The Rust library and WebAssembly exports use the same v1 frames. A frame starts
 with the five bytes `CRAB\x01`. The called entry point determines the rest of
@@ -46,7 +46,8 @@ byte of label index per argument, in signature order. Label index `0` denotes
 public. Indices `1` through `16` select entries in the request's label table. A
 label is a length-prefixed JSON encoding of the kernel's confidentiality
 conjunction, with the exact bytes produced by its compact Serde encoding. Labels
-come from the trusted host of this reference boundary.
+come from the trusted host. The verified scalar executor in `exec` runs each
+lane.
 
 The success payload starts with the lane count. Each lane contains a status byte
 followed by either a scalar (status `0`) or a fault code (status `1`). The fault
@@ -127,3 +128,8 @@ boundaries.
 
 From the repository root, run the replay and UTF-16 mutant check with
 `bash runtime/core/tests/two_builds/run.sh`.
+
+## Browser exports
+
+The [browser wire contract](browser-wire.md) describes session deliveries,
+gestures, frame ticks, and render batches.

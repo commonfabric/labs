@@ -9,11 +9,13 @@ use commonfabric_core_verify::InstalledProgram;
 use plan::{Location, Refusal};
 
 mod batch;
+mod browser;
 mod flows;
 mod operations;
 mod plan;
 mod wire;
 
+pub use browser::server::{encode_first, encode_frame};
 pub use flows::check_flows;
 pub use operations::run_operation;
 
@@ -29,6 +31,7 @@ const MAX_FUEL: u64 = 32 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, Error>;
 
+#[derive(Debug)]
 enum Error {
     Version,
     Encoding,
@@ -75,6 +78,7 @@ pub struct Core {
     handles: BTreeMap<PlanHash, u32>,
     installed_bytes: usize,
     last_handle: u32,
+    browser: commonfabric_core_exec::client::BrowserCore,
 }
 
 impl Core {
@@ -120,14 +124,7 @@ impl Core {
             )
         })?);
         let executable = input.rest();
-        let plan = ir::decode_executable_located(executable).map_err(Refusal::decode)?;
-        let digest = ir::executable_hash(&plan).map_err(|error| {
-            Refusal::new(
-                "invalid_plan",
-                format!("{error:?}"),
-                Location::section("executable"),
-            )
-        })?;
+        let (plan, digest) = ir::decode_hashed_executable(executable).map_err(Refusal::decode)?;
         if digest != claimed {
             return Err(Refusal::new(
                 "digest_mismatch",
