@@ -199,8 +199,9 @@ describe("fabrichat-lazy-people", () => {
 
   /**
    * How many of `runtime`'s actions read the roster of a room of `rooms`,
-   * and how many times they have run, by the scheduler's own record of each
-   * action's reads.
+   * which a room's `participants` links and which stores its list under
+   * `participants`, and how many times they have run, by the scheduler's own
+   * record of each action's reads.
    */
   const rosterReadersOf = (
     runtime: Runtime,
@@ -210,7 +211,7 @@ describe("fabrichat-lazy-people", () => {
       (node) =>
         (node.reads ?? []).some((read) =>
           of.some((room) => read.startsWith(`${room.space}/`)) &&
-          read.includes("/roster")
+          read.includes("/participants")
         ),
     );
     return {
