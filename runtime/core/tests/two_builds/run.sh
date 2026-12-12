@@ -33,7 +33,7 @@ for package in workspace["packages"]:
         directory = Path(package["manifest_path"]).parent
         shutil.copytree(directory, destination / directory.relative_to(source), dirs_exist_ok=True)
 ' "$mutant/runtime/core"
-cp ../../base/pattern-language/src/unicode-data.json "$mutant/base/pattern-language/src/"
+cp ../../base/pattern-language/src/unicode-data.json ../../base/pattern-language/src/tokenizer.ts "$mutant/base/pattern-language/src/"
 python3 - "$mutant/runtime/core/oplib/src/text.rs" <<'PY'
 from pathlib import Path
 import sys
