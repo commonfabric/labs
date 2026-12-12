@@ -7,12 +7,15 @@ import { parseArgs } from "@std/cli/parse-args";
 import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
 
-import { chromium, type Page } from "playwright-core";
+import { chromium, type Page, type WebSocket } from "playwright-core";
 
 import type { CompiledPattern } from "@commonfabric/pattern-compiler";
 
 import { developmentOrigins } from "../demo/origins.ts";
-import { decodeServerMessage } from "../src/protocol/mod.ts";
+import {
+  decodeClientMessage,
+  decodeServerMessage,
+} from "../src/protocol/mod.ts";
 import { build } from "./build-browser.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
@@ -133,6 +136,9 @@ export interface Sessions {
   pages: Page[];
   /** Received socket frames in arrival order for each tab. */
   frames: Uint8Array[][];
+
+  /** Live connections for correlating gestures with receipts. */
+  connections: WebSocket[];
 }
 
 /** Checks a private string against the DOM, form values and binary deliveries. */
@@ -181,6 +187,7 @@ async function verify(
   });
   const frames: Uint8Array[][] = [[], []];
   const sockets = [0, 0];
+  const connections: WebSocket[] = [];
   try {
     const pages = await Promise.all([browser.newPage(), browser.newPage()]);
     const failed = Promise.withResolvers<never>();
@@ -192,6 +199,7 @@ async function verify(
       });
       page.on("websocket", (socket) => {
         sockets[i]++;
+        connections[i] = socket;
         socket.on("socketerror", (e) => failed.reject(new Error(String(e))));
         socket.on(
           "close",
@@ -229,7 +237,7 @@ async function verify(
       expect(received.some((bytes) => bytes[5] === 4)).toBe(true);
     }
     await Promise.race([
-      exercise({ pages, frames }),
+      exercise({ pages, frames, connections }),
       failed.promise,
     ]);
     console.log("Chrome verification passed.");
@@ -387,6 +395,27 @@ function room(): SeedRow[] {
   ];
 }
 
+/** Waits for the receipt of the event sent by one editor gesture. */
+async function commitDraft(socket: WebSocket, fill: () => Promise<void>) {
+  let id: string | undefined;
+  const sent = socket.waitForEvent("framesent", ({ payload }) => {
+    if (typeof payload === "string") return false;
+    const message = decodeClientMessage(new Uint8Array(payload));
+    if (message.kind !== "event") return false;
+    id = message.clientEventId;
+    return true;
+  });
+  const committed = socket.waitForEvent("framereceived", ({ payload }) => {
+    if (!id || typeof payload === "string") return false;
+    const message = decodeServerMessage(new Uint8Array(payload));
+    return message.kind === "frame" &&
+      message.outcomes.some((outcome) =>
+        outcome.clientEventId === id && outcome.kind === "committed"
+      );
+  });
+  await Promise.all([sent, committed, fill()]);
+}
+
 /** Checks the conversation window, expansion and independent draft state. */
 async function exercise(sessions: Sessions) {
   const [alice, bob] = sessions.pages;
@@ -441,12 +470,32 @@ async function exercise(sessions: Sessions) {
     page.locator('cf-textarea[aria-label="Conversation draft"] textarea');
   for (const page of sessions.pages) await button(page, "Show draft").click();
   const secret = "Draft " + crypto.randomUUID();
-  await draft(alice).fill(secret);
+  await commitDraft(sessions.connections[0], () => draft(alice).fill(secret));
   await button(alice, "Hide draft").click();
+  await draft(alice).waitFor({ state: "detached" });
   await button(alice, "Show draft").click();
   expect(await draft(alice).inputValue()).toBe(secret);
   expect(await draft(bob).inputValue()).toBe("");
   await absent(sessions, 1, secret);
+  console.log(
+    "Conversation draft committed and redisplayed only for its owner.",
+  );
+
+  const threadDraft = alice.locator("aside cf-textarea textarea");
+  const privateReply = "Reply " + crypto.randomUUID();
+  await button(alice, "Open thread").last().click();
+  await threadDraft.waitFor();
+  await commitDraft(
+    sessions.connections[0],
+    () => threadDraft.fill(privateReply),
+  );
+  await button(alice, "Close thread").click();
+  await threadDraft.waitFor({ state: "detached" });
+  await button(alice, "Open thread").last().click();
+  expect(await threadDraft.inputValue()).toBe(privateReply);
+  await absent(sessions, 1, privateReply);
+  await absent(sessions, 1, secret);
+  console.log("Thread draft committed and redisplayed after child remount.");
   await alice.locator("article").filter({ hasText: quote }).first().waitFor();
   expect(await bob.locator("article").count()).toBe(30);
 }

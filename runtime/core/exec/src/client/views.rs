@@ -863,12 +863,13 @@ fn unused_outside_copy(body: &Block, input: ValueId, copy: Option<ValueId>) -> b
 // owns that draft. Sending each keystroke back as a view control would
 // replace the authenticated stored value with an unlabeled wire value.
 pub(super) fn guarded_editor(
-    verified: &crate::VerifiedPlan<'_>,
+    evaluator: &Evaluator,
     policy: &BrowserPolicy,
-    world: &World,
     field: &FieldUse,
+    labels: &mut LabelDictionary,
 ) -> bool {
-    let plan = verified.executable();
+    let world = evaluator.world;
+    let plan = evaluator.plan();
     let mut found = false;
     for view in plan.views.values() {
         let query = &plan.queries[&view.query];
@@ -953,7 +954,10 @@ pub(super) fn guarded_editor(
                         hole.field.0 == copy.field
                             && matches!(hole.sink, SinkClass::ComponentProperty { .. })
                             && render::hole_targets(&t.root).get(id).is_some_and(|target| {
-                                matches!(target.sink(hole, value, verified, world), SinkClass::Text)
+                                matches!(
+                                    target.sink(hole, value, evaluator, labels),
+                                    SinkClass::Text
+                                )
                             })
                     })
             }) {

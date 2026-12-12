@@ -4695,83 +4695,7 @@ fn registered_text_controls_require_the_bound_session_field_and_all_destinations
         ("cf-input", false, false, false),
         ("cf-textarea", true, true, false),
     ] {
-        let mut plan = fixture();
-        let text = TypeId(9);
-        let draft = TypeId(10);
-        let writable = TypeId(11);
-        let relation = RelationId(1);
-        let input = InputId(1);
-        plan.types.extend([
-            TypeDef::String,
-            TypeDef::Row {
-                fields: [(KEY, field(text))].into(),
-            },
-            TypeDef::Reference {
-                kind: RefKind::Writable {
-                    row_type: draft,
-                    field: KEY,
-                },
-            },
-        ]);
-        let mut state = plan.relations[&REL].clone();
-        state.scope = Scope::PerSession;
-        state.row_type = draft;
-        state.fields.get_mut(&KEY).unwrap().ty = field(text);
-        plan.relations.insert(relation, state);
-        plan.inputs.insert(
-            input,
-            InputDef {
-                ty: writable,
-                kind: InputKind::Reference {
-                    reads: [KEY].into(),
-                    writes: [KEY].into(),
-                },
-                default: None,
-                requires_integrity: None,
-            },
-        );
-        scan_template(&mut plan, relation, draft);
-        let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
-        template.holes.insert(
-            HoleId(0),
-            Hole {
-                field: KEY,
-                ty: text,
-                sink: SinkClass::ComponentProperty {
-                    property: "value".into(),
-                },
-            },
-        );
-        let component = |name: &str| TemplateNode::Component {
-            component: name.into(),
-            properties: [("value".into(), Attribute::Hole { hole: HoleId(0) })].into(),
-            events: [(
-                "cf-input".into(),
-                EventBinding {
-                    target: EventBindingTarget::FieldRef {
-                        reference: Binding::Input { input },
-                    },
-                    argument_row_type: draft,
-                    arguments: [(
-                        KEY,
-                        EventArgument::Payload {
-                            name: "value".into(),
-                        },
-                    )]
-                    .into(),
-                    lookups: vec![],
-                    session_reads: Default::default(),
-                    prediction: Prediction::ConfirmedOnly,
-                },
-            )]
-            .into(),
-            children: vec![],
-        };
-        let mut children = vec![component(tag)];
-        if shared {
-            children.push(component("cf-select"));
-        }
-        template.root = TemplateNode::Fragment { children };
+        let (plan, relation, input) = text_control(Scope::PerSession, tag, shared);
         let verified = verify_plan(&plan).unwrap();
         let mut data = world(&labels);
         let key = insert_ordered(
@@ -4828,3 +4752,87 @@ fn registered_text_controls_require_the_bound_session_field_and_all_destinations
         );
     }
 }
+
+fn text_control(scope: Scope, tag: &str, shared: bool) -> (ExecutablePlan, RelationId, InputId) {
+    let mut plan = fixture();
+    let text = TypeId(9);
+    let draft = TypeId(10);
+    let writable = TypeId(11);
+    let relation = RelationId(1);
+    let input = InputId(1);
+    plan.types.extend([
+        TypeDef::String,
+        TypeDef::Row {
+            fields: [(KEY, field(text))].into(),
+        },
+        TypeDef::Reference {
+            kind: RefKind::Writable {
+                row_type: draft,
+                field: KEY,
+            },
+        },
+    ]);
+    let mut state = plan.relations[&REL].clone();
+    state.scope = scope;
+    state.row_type = draft;
+    state.fields.get_mut(&KEY).unwrap().ty = field(text);
+    plan.relations.insert(relation, state);
+    plan.inputs.insert(
+        input,
+        InputDef {
+            ty: writable,
+            kind: InputKind::Reference {
+                reads: [KEY].into(),
+                writes: [KEY].into(),
+            },
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    scan_template(&mut plan, relation, draft);
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    template.holes.insert(
+        HoleId(0),
+        Hole {
+            field: KEY,
+            ty: text,
+            sink: SinkClass::ComponentProperty {
+                property: "value".into(),
+            },
+        },
+    );
+    let component = |name: &str| TemplateNode::Component {
+        component: name.into(),
+        properties: [("value".into(), Attribute::Hole { hole: HoleId(0) })].into(),
+        events: [(
+            "cf-input".into(),
+            EventBinding {
+                target: EventBindingTarget::FieldRef {
+                    reference: Binding::Input { input },
+                },
+                argument_row_type: draft,
+                arguments: [(
+                    KEY,
+                    EventArgument::Payload {
+                        name: "value".into(),
+                    },
+                )]
+                .into(),
+                lookups: vec![],
+                session_reads: Default::default(),
+                prediction: Prediction::ConfirmedOnly,
+            },
+        )]
+        .into(),
+        children: vec![],
+    };
+    let mut children = vec![component(tag)];
+    if shared {
+        children.push(component("cf-select"));
+    }
+    template.root = TemplateNode::Fragment { children };
+    (plan, relation, input)
+}
+
+#[path = "execution/editors.rs"]
+mod editors;

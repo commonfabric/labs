@@ -1,36 +1,59 @@
 //! Display destinations shared by row projection and template rendering.
 
 use super::*;
+use commonfabric_core_kernel::LabelDictionary;
 
 fn bound_text(
     editor: commonfabric_core_verify::TextEditor,
-    plan: &ExecutablePlan,
-    world: &crate::World,
+    evaluator: &crate::eval::Evaluator,
     datum: &Datum,
+    labels: &mut LabelDictionary,
 ) -> bool {
+    let world = evaluator.world;
     let Some((key, field)) = world.inputs.get(&editor.input) else {
         return false;
     };
-    let Some(relation) = plan.relations.get(&key.relation) else {
+    let Some(relation) = evaluator.plan().relations.get(&key.relation) else {
         return false;
     };
     if editor.field != *field
         || editor.row_type != relation.row_type
-        || relation.scope != Scope::PerSession
+        || !matches!(relation.scope, Scope::PerSession | Scope::PerUser)
+        || !evaluator.in_scope(key)
     {
         return false;
     }
+    let Some(column) = relation.fields.get(field) else {
+        return false;
+    };
     let mut value = datum;
     while let Value::Some(child) = &*value.value {
         value = child;
     }
+    let Some(stored) = world.rows.get(key).and_then(|row| row.fields.get(field)) else {
+        return false;
+    };
+    if relation.scope == Scope::PerUser {
+        let destination = crate::runtime::Destination::Field(key.relation, *field);
+        let Some(policy) = world.destinations.get(&destination) else {
+            return false;
+        };
+        if labels.can_write_ids(&value.label, &policy.ceiling) != Ok(true)
+            || policy
+                .integrity
+                .as_ref()
+                .is_some_and(|floor| labels.satisfies_integrity_id(floor, &value.label) != Ok(true))
+        {
+            return false;
+        }
+    }
+    // A stored default can be public even when its read carries the private
+    // field floor. Compare the value as observed through that same floor.
+    let slot = (key.relation, *field);
     matches!(*value.value, Value::Text(_))
-        && world.field_labels.get(&(key.relation, *field)) == Some(&value.label)
-        && world
-            .rows
-            .get(key)
-            .and_then(|row| row.fields.get(field))
-            .is_some_and(|stored| stored == value || stored == datum)
+        && world.field_labels.get(&slot) == Some(&value.label)
+        && crate::cfc::project_field(world, slot, &column.ty, Some(stored), labels)
+            .is_ok_and(|projected| projected == *value || projected == *datum)
 }
 
 /// The intersection of the destinations declared for a hole.
@@ -44,11 +67,11 @@ impl Target {
         self,
         hole: &'a Hole,
         datum: &Datum,
-        plan: &crate::VerifiedPlan<'_>,
-        world: &crate::World,
+        evaluator: &crate::eval::Evaluator,
+        labels: &mut LabelDictionary,
     ) -> &'a SinkClass {
-        if let Some(editor) = plan.text_editor(hole)
-            && bound_text(editor, plan, world, datum)
+        if let Some(editor) = evaluator.plan().text_editor(hole)
+            && bound_text(editor, evaluator, datum, labels)
         {
             &SinkClass::Text
         } else {

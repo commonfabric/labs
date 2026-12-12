@@ -73,6 +73,55 @@ pub(super) struct EventSource {
     pub binding: EventBinding,
 }
 
+impl EventSource {
+    /// Keeps predicted handlers local when every write belongs to the session.
+    pub(super) fn session_only(&self, plan: &ExecutablePlan) -> bool {
+        let EventBindingTarget::Handler { handler } = self.binding.target else {
+            return false;
+        };
+        if !matches!(self.binding.prediction, Prediction::Predict { .. }) {
+            return false;
+        }
+        let handler = &plan.handlers[&handler];
+        let effects = &handler.effects;
+        let session = |id: &RelationId| plan.relations[id].scope == Scope::PerSession;
+        let mut relations = effects
+            .creates
+            .iter()
+            .chain(&effects.removes)
+            .chain(effects.writes.iter().map(|f| &f.relation))
+            .peekable();
+        (relations.peek().is_some() || !effects.writes_through_parameters.is_empty())
+            && relations.all(session)
+            && effects.writes_through_parameters.keys().all(|param| {
+                handler
+                    .state
+                    .get(param)
+                    .and_then(|id| self.world.inputs.get(id))
+                    .is_some_and(|(key, _)| session(&key.relation))
+            })
+    }
+}
+
+/// Child singleton rows are synthesized per mount. Retain only the bound
+/// private slots after a commit, leaving captured rows to server deltas.
+pub(super) fn bound_user_edit(
+    plan: &crate::VerifiedPlan,
+    policy: &BrowserPolicy,
+    edit: &Staged,
+) -> bool {
+    let RowChange::Set(key, field, _) = &edit.change else {
+        return false;
+    };
+    plan.relations[&key.relation].scope == Scope::PerUser
+        && policy.children.get(&plan.hash()).is_some_and(|inputs| {
+            inputs
+                .values()
+                .any(|slot| slot.relation == key.relation && slot.field == *field)
+        })
+        && *key == session_key(plan, key.relation, policy.partition)
+}
+
 fn explicit(instance: &mut InstanceRef) -> &mut u32 {
     match instance {
         InstanceRef::Explicit(id) => id,

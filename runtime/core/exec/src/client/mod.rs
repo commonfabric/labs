@@ -584,10 +584,15 @@ impl BrowserCore {
                     }
                 }
                 let verified = plans[&entry.plan].verified();
+                let snapshot = &self.snapshots[&entry.subscription];
                 let edits = entry
                     .edits
                     .into_iter()
-                    .filter(|edit| prediction::local(verified.executable(), edit))
+                    .filter(|edit| {
+                        prediction::local(&verified, edit)
+                            || (entry.plan != snapshot.request.plan
+                                && slots::bound_user_edit(&verified, &snapshot.policy, edit))
+                    })
                     .collect::<Vec<_>>();
                 if !edits.is_empty() {
                     finalized.push(SessionOverlay {
@@ -792,10 +797,12 @@ impl BrowserCore {
             }
             binding
         };
-        let session_local = child.is_some()
-            || binding.prediction == Prediction::SessionLocal
-            || matches!(binding.target,
-        EventBindingTarget::Handler{handler} if verified.executable().handlers[&handler].exported_verb.is_none());
+        let session_local = binding.prediction == Prediction::SessionLocal
+            || matches!(binding.target, EventBindingTarget::Handler { handler }
+                if verified.handlers[&handler].exported_verb.is_none())
+            || child
+                .as_ref()
+                .is_some_and(|source| source.session_only(&verified));
         if !session_local && self.pending.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
@@ -993,22 +1000,10 @@ impl BrowserCore {
             &target,
         );
         let event = if session_local {
-            for entry in &edits {
-                if prediction::local(verified.executable(), entry) {
-                    continue;
-                }
-                // A library's own bound user fields are private to this
-                // mounted session. Never apply writes to captured space rows.
-                if child.is_some()
-                    && let RowChange::Set(key, field, _) = &entry.change
-                    && verified.executable().relations[&key.relation].scope == Scope::PerUser
-                    && world
-                        .inputs
-                        .values()
-                        .any(|(row, id)| row == key && id == field)
-                {
-                    continue;
-                }
+            if !edits
+                .iter()
+                .all(|entry| prediction::local(&verified, entry))
+            {
                 return Err(Refusal::Refused);
             }
             let inputs = views::session_fields(
@@ -1040,7 +1035,7 @@ impl BrowserCore {
                     field: *field,
                 };
                 if inputs.contains(&input)
-                    && !views::guarded_editor(&verified, &policy, &world, &input)
+                    && !views::guarded_editor(&evaluator, &policy, &input, &mut self.labels)
                 {
                     values.insert((key.clone(), *field), value.clone());
                 }
@@ -1099,7 +1094,13 @@ impl BrowserCore {
                 subscription: id,
                 id: event_id,
                 space: request.space,
-                instance: request.instance,
+                // The server addresses installed libraries by hash. Pending
+                // state keeps the mount identity for replay and settlement.
+                instance: if child.is_some() {
+                    plan.0.to_vec()
+                } else {
+                    request.instance
+                },
                 verb: verb.unwrap_or(VerbId(u32::MAX)),
                 target: routed,
                 created_at: now_ms,
