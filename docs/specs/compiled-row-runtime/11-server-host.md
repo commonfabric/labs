@@ -194,6 +194,10 @@ what the server's own process relies on.
   space's turn. Each principal has a bound on its compiles per minute and
   on its compiles in the queue. A compile over a bound, and one that
   arrives at a full queue, is answered `busy` with a time to retry.
+- **SERVER-55.** A `save` reaches a space's queue only after its compile
+  has reported no error. The compile runs first, on the compile workers.
+  The event that follows is admitted as any event is (SERVER-20) and
+  holds the compile's result, so a space's turn runs no compiler.
 - **SERVER-54.** The host reads only the envelope of a compile's result:
   whether it succeeded, and the length of each part. It sends the
   diagnostics to the session that sent the bundle and to no other, and it

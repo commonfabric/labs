@@ -30,13 +30,16 @@ A plan names its relations, fields, verbs, exported views, and sites by
 permanent identifiers, and a reader and a writer agree by identifier
 ([DATA-6](05-data-model.md)).
 
-- **LIFE-1.** Each pattern has a _lock_: a file committed beside its
-  source that maps every relation, field, verb, exported view, and site the
-  pattern has ever had to its identifier. The compiler reads the lock,
-  assigns an identifier to anything new, and writes the addition.
+- **LIFE-1.** Each pattern has a _lock_, which maps every relation, field,
+  verb, exported view, and site the pattern has ever had to its
+  identifier. The lock is part of the pattern's bundle, and a file
+  committed beside the source where the source is in a repository. The
+  compiler reads the lock, assigns an identifier to anything new, and
+  returns the addition.
 - **LIFE-2.** A lock only grows. An identifier is never reused and never
   given a different meaning. A repository check refuses a change that
-  removes or alters an entry.
+  removes or alters an entry, and a save refuses a lock that does
+  (LIFE-56).
 - **LIFE-3.** A rename keeps the identifier. It is recorded by a tool that
   edits the lock, and a reviewer sees it. When a field disappears from
   the source and a field of a compatible type appears, the compiler asks for
@@ -76,6 +79,39 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-9.** Indexes, derived relations, and anything a verifier checks are
   built from all rows by the migration. None depends on which rows happened
   to be read.
+
+### Saving a pattern
+
+A pattern is saved to a space as its source, and the space keeps the
+source with the plan.
+
+- **LIFE-54.** A pattern is saved by sending the server its bundle, in a
+  `save` message ([Client and rendering](09-client-and-rendering.md#the-protocol)).
+  The server compiles the bundle (SERVER-50 to SERVER-55). Where the
+  compile reports no error, the server admits one event to the space's
+  queue that installs what the compile emitted: the plan, the plan of each
+  sub-pattern, the bundle with the lock the compile returned, and each
+  plan's source record and debug section (PLAN-96). The server installs
+  the plan it compiled. A plan hash that a client sends with a bundle is a
+  claim, and where it differs from the hash of the compiled plan the save
+  is refused with both hashes and the server's compiler version. A
+  compile that reports an error admits no event and changes nothing.
+- **LIFE-55.** The event holds the compile's result, and the batch log
+  records it. A replay of the log installs the recorded plans and bundles
+  and runs no compiler, so a replay does not depend on which version of
+  the compiler a server has.
+- **LIFE-56.** Where the space holds no plan of the bundle's lineage, the
+  event installs the plan. Where it holds one, the event is a plan upgrade
+  (LIFE-10), and the bundle's lock extends the lock of the bundle the
+  space holds for that lineage: every entry of the stored lock is in it,
+  unchanged. A save whose lock does not extend it is refused (LIFE-12).
+  Where the compile gives the plan the space already runs, as it does
+  when only a comment changed (PLAN-57), the event replaces the bundle and
+  the source record and changes no plan, no instance, and no row.
+- **LIFE-57.** A bundle whose lock names no lineage starts one, and the
+  lock the save returns names it. A copy of a pattern is its bundle with
+  the lineage removed from the lock, saved again. The copy shares no
+  identifier and no state with the pattern it was copied from.
 
 ### Plan upgrades
 
@@ -290,13 +326,15 @@ and a case that shows it:
   rows, labels, and the batch log, and it is the core's.
 - **LIFE-51.** The inspector shows rows with their labels expanded through
   the dictionary, the batch log, events and their outcomes, plans and their
-  hashes, instances, bindings, overrides, and the outbox.
+  hashes, each plan's source record and the modules of its bundle,
+  instances, bindings, overrides, and the outbox.
 - **LIFE-52.** An address a tool accepts or prints for a row or a field is
   accepted by the repository's reference parser.
 - **LIFE-53.** These commands exist: check a pattern against the language
-  and report each rejected construct; run the census; rehearse the
-  transition on copies and print its report; rehearse a plan upgrade and
-  report its changes. Each is described in a live document.
+  and report each rejected construct; run the census; save a pattern's
+  bundle to a space; fetch the bundle of a plan a space holds; rehearse
+  the transition on copies and print its report; rehearse a plan upgrade
+  and report its changes. Each is described in a live document.
 
 ## Failure modes this design rules out
 
@@ -387,6 +425,19 @@ and a case that shows it:
   inspector's output for a space equals what the server reads for an
   operator. Every address a tool prints is accepted by the reference
   parser.
+- **T-LIFE-13. Saving a pattern.** A bundle of an entry module and two
+  modules it imports is saved to a space. The space then holds the plan,
+  each module, the lock the compile returned, and a source record for the
+  plan and for each sub-plan. Compiling the fetched bundle with the
+  compiler version a record names gives that plan's bytes. A save whose
+  claimed plan hash differs is refused with both hashes. A save whose
+  compile reports an error admits no event. Saving the same modules with
+  one comment changed keeps the plan's hash, every instance, and every
+  row, and replaces the bundle. A save whose lock lacks an entry of the
+  stored lock is refused. After a restart, and after a replay of the log
+  on a server with no compiler, the space holds the same plans, bundles,
+  and records. A bundle saved with its lineage removed installs a second
+  pattern that shares no relation and no state with the first.
 - **T-LIFE-12. One switch.** The transition is run while clients send
   events. Every event admitted before the stop is in the copies, and an
   event sent after the stop is refused with an outcome. When the owner says

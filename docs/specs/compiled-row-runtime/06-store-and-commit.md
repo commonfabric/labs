@@ -180,6 +180,14 @@ struct Packed<'a> {
   a shared pointer outside its chunk, so a change to one row copies no
   other row's large value. No pattern, query, or client can ask whether a
   hash is present.
+- **STORE-82.** A bundle is stored as its canonical encoding and its
+  modules, each a value in `blobs` under its hash, whatever its length. A
+  module that two bundles list is stored once, and it is counted as held
+  by each bundle that lists it. A plan's row holds its source record, and
+  a bundle is kept while a source record names it. The bundle, the source
+  records, and the debug sections are written in the transaction of the
+  event that installs the plan. Opening a space, waking it, running a
+  handler, and serving a subscription read no module and no bundle.
 - **STORE-10.** Every fixed-width quantity in the stored format has a stated
   range. The encoder returns an error for a value outside the range, for a
   field identifier the layout lacks, and for any input the decoder would
@@ -221,10 +229,10 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `batch_log` | One record per batch | This module |
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
-| `blobs` | Large values, each stored once (STORE-76) | This module |
+| `blobs` | Large values, each stored once (STORE-76), and the modules and encodings of bundles (STORE-82) | This module |
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
-| `plans` | Installed plans by hash | [03](03-compiler-and-plan.md) |
+| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82) | [03](03-compiler-and-plan.md) |
 | `text_ops` | The committed edits of each text field: the row, the field, the version, the changes, and the position | [05](05-data-model.md) |
 | `anchors` | Each stored anchor by the text field it names, with its offset and side | [05](05-data-model.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
@@ -762,6 +770,14 @@ after the database is closed and reopened.
   viewer may read. A window of 50 through each index reads a number of
   entries proportional to 50. A viewer who may read one field of a row and
   not another finds the row.
+- **T-STORE-26. Bundles.** Two saved versions of a pattern that differ in
+  one of five modules store six modules. A bundle whose stated hash for a
+  module differs from the module's bytes is refused. Opening the space,
+  waking it, an event to a verb of the pattern, and a subscription's first
+  screen read no page that holds a module, by the count of pages read.
+  After a kill between a save's compile and its commit, the space holds
+  the earlier plan and the earlier bundle, or the new plan and the new
+  bundle, and never one of each.
 
 ## Interfaces to other modules
 

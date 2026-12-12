@@ -115,6 +115,10 @@ open.
 | `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33 |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
+| `save` | Client to server | A request identifier, the space, a bundle, the compile's options, and optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)) |
+| `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
+| `source` | Client to server | A request identifier, the space, and the hash of a plan |
+| `bundle` | Server to client | The response to a `source`: the plan's source record, its bundle, and its debug section, or a statement that the plan has none |
 
 - **CLIENT-14.** Server messages to one session carry consecutive sequence
   numbers. The client applies each exactly once and in order. It drops a
@@ -154,6 +158,17 @@ open.
 - **CLIENT-23.** A `window` message moves a list's window. The server answers
   with a delta from the old window to the new one, found by a seek in an
   index.
+
+- **CLIENT-86.** No `first`, `frame`, or `stream` message carries a
+  bundle, a module, a source record, or a debug section. The server sends
+  them only in a `bundle` message, in response to a `source` request that
+  names a plan by its hash. The bytes of a first screen are the same
+  whether the plans it carries have bundles or not.
+- **CLIENT-87.** The browser build holds no compiler (CORE-106). A client
+  that edits a pattern sends its bundle in a `save`, and shows the
+  diagnostics of the `saved` message at their locations. A `save` can be
+  answered `busy`, as SERVER-53 states, and the client sends it again
+  after the stated time.
 
 An event ends in one of five outcomes, and the client acts on each:
 
@@ -738,6 +753,13 @@ process, with the registered `cf-*` components.
   before the HTTP response of the first screen leaves the client at the
   later state. A subscription from a running worker receives no filled
   change list.
+- **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
+  1 MiB, and its plan is installed in a second space with no bundle. The
+  bytes of the first screen, and of every `frame` of one recorded session,
+  are equal in the two spaces. A `source` request returns the bundle byte
+  for byte in the first space and says that the plan has none in the
+  second. A client changes one module, sends a `save`, and shows the
+  server's diagnostic at the line it names.
 
 ## Interfaces to other modules
 

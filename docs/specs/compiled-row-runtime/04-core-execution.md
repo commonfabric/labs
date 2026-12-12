@@ -208,6 +208,12 @@ that `abi` defines.
   (CORE-47) and the compiler's static flow check
   ([PLAN-79](03-compiler-and-plan.md#static-flow-checking)) call this one
   function, in the build each of them runs in.
+- **CORE-107.** The core stores a bundle, a source record, and a debug
+  section as bytes. It computes each module's hash and the bundle's
+  identity from the bytes it is given, and refuses a bundle whose stated
+  hashes differ (PLAN-92). It parses no module. No decision of the
+  verifier, the kernel, or the executor reads a bundle, a source record,
+  or a debug section.
 - **CORE-100.** A refused commit check puts the function and instruction of
   the refused site, and the identifiers of the two labels, into the refusal
   record that [LABEL-88](08-labels-and-policy.md#observations) governs.

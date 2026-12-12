@@ -115,11 +115,20 @@ modules declare, and a list of diagnostics.
   What it emits for a function's declared reads, writes, and label
   derivations it computes with its own code, so a defect in the compiler
   and a defect in the verifier are two defects.
+- **PLAN-96.** Each plan a compile emits has a _source record_: the
+  identity of the bundle, the specifier of the module and the name of the
+  export that declare the plan's pattern, and the compiler's version. A
+  bundle that is stored holds the lock the compile returned. Compiling a
+  stored bundle again with the version its record names therefore changes
+  no lock and gives the plan the record belongs to, byte for byte, and
+  anyone who holds the bundle can check that.
 
 ### The lock
 
 Identifiers that have to stay the same while source changes are kept in a
-_lock_: a file beside the pattern's source, committed with it.
+_lock_. The lock is part of the pattern's bundle (PLAN-91). Where the
+source is kept in a repository, the lock is a file beside it, committed
+with it.
 
 - **PLAN-8.** The lock records the pattern's _lineage_, which is the
   sequence of plans compiled from one pattern as it changes, and within it
@@ -136,8 +145,9 @@ _lock_: a file beside the pattern's source, committed with it.
   retired.
 - **PLAN-11.** A compile that would change the lock fails unless it is asked
   to update the lock, and the change to the lock is then part of the
-  reviewed change. A compiler change that would renumber an unchanged
-  pattern fails the same check.
+  reviewed change. A save returns the lock as the compile changed it to
+  whoever saved (LIFE-54). A compiler change that would renumber an
+  unchanged pattern fails the same check.
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -1002,11 +1012,12 @@ rewrite of those patterns is.
 - **Suggested rewrites.** PLAN-80 names two. Whether the compiler should
   also name the policy declaration that would permit the flow, where the
   specification has one, is not decided.
-- **Where the lock lives and what a lineage is.** PLAN-8 puts one lock
-  beside a pattern's source. How a lineage is named, and how a pattern that
-  is copied starts a new one, has to agree with
-  [Data model](05-data-model.md) and
-  [Lifecycle and migration](13-lifecycle-and-migration.md).
+- **What a lineage is.** A lock names its lineage, and a bundle saved with
+  no lineage starts one (LIFE-57). The default is that the compiler derives
+  the new lineage's identifier from entropy passed as an option of the
+  compile, so that the compiler stays a function of its input (PLAN-90).
+  Whether a lineage should instead be minted by the space, as a row's
+  identity is, has to agree with [Data model](05-data-model.md).
 - **The canonical encoding's byte format.** PLAN-55 states its properties.
   The format itself is written with the `ir` crate.
 - **Structured control flow against a flat form.** PLAN-32 chooses

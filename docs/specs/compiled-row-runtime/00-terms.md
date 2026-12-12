@@ -43,9 +43,13 @@ defined once, here or in the module that owns it, and the module is named.
 - **Execution profile.** The fuel cost table, the Unicode and time-zone
   data, the source of mathematical functions, and the regular-expression
   dialect a plan runs under, each by version ([04](04-core-execution.md)).
-- **Lock.** The file committed beside a pattern's source that records the
-  permanent identifier of every relation, field, allocation site, and
-  exported view the pattern has had ([03](03-compiler-and-plan.md)).
+- **Lock.** The part of a pattern's bundle that records the permanent
+  identifier of every relation, field, allocation site, and exported view
+  the pattern has had. It is a file beside the source where the source is
+  in a repository ([03](03-compiler-and-plan.md)).
+- **Source record.** What links a plan to the bundle it was compiled from:
+  the bundle's identity, the module and the export that declare the
+  pattern, and the compiler's version ([03](03-compiler-and-plan.md)).
 - **Bundle.** What one compile reads: a pattern's source modules, the
   entry module's name, and the lock ([03](03-compiler-and-plan.md)).
 - **Checker.** The part of the compiler that reports every construct of a
