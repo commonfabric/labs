@@ -629,10 +629,17 @@ error: this write to a field anyone in the space may read reveals whether
   checking, resolution, and label derivation, and it needs no lowering and
   no engine. It reports on every body the checker accepts, so a handler is
   checked even when another body of its module is not yet in the language.
-- **PLAN-86.** The checker takes the flow decision as a parameter. The
-  decision is the kernel's (PLAN-79). While today's runtime is also in use,
-  a caller may pass that runtime's flow decision, so that a pattern running
-  there gets diagnostics that match the refusals it would get there.
+- **PLAN-86.** The compiler's flow decision is the kernel's and no other
+  (PLAN-79). A pattern that runs on today's runtime is not written in this
+  language, and the compiler cannot type it (LANG-99). Such patterns are
+  reported on by the _transition checker_: a TypeScript program in
+  `base/pattern-compiler/` that types a pattern with the TypeScript
+  compiler, takes today's runtime's flow decision as a parameter, and
+  reports the diagnostics of PLAN-76 to PLAN-84, so that a pattern running
+  there gets diagnostics that match the refusals it would get there. The
+  transition checker emits no plan and gains no feature. A change to the
+  rules of this section is made in the compiler and not in it, and it is
+  removed with today's runtime at the cutover.
 
 ### The interface
 
@@ -760,27 +767,34 @@ is the first part of the compiler to exist.
 
 ### The census
 
-The census is the checker, and where a module is accepted the whole
-compiler, run over every pattern that `deno task cfcheck` compiles.
+A census is a count of a checker's results over a set of patterns. There
+are two. The _language census_ runs the compiler over every pattern
+written in the language, and says which of them compile to a plan that
+runs. The _transition census_ runs the transition checker (PLAN-86) over
+every pattern that `deno task cfcheck` compiles, and says how large the
+rewrite of those patterns is.
 
-- **PLAN-71.** The census has no classifier of its own. Its figures are
-  counts of the compiler's own results.
-- **PLAN-72.** The census counts each executable body exactly once,
+- **PLAN-71.** A census has no classifier of its own. Its figures are
+  counts of its checker's own results.
+- **PLAN-72.** A census counts each executable body exactly once,
   including a handler or a derived value declared inside a pattern
   function. A test asserts the total against an independent count of the
   bodies in a fixture.
-- **PLAN-73.** The census fails when it is given no files, and its report
+- **PLAN-73.** A census fails when it is given no files, and its report
   states which directories it read.
-- **PLAN-74.** The census reports, per module: accepted or rejected; each
-  rejected construct by class; keys built from strings; lists encoded in
-  strings; handlers that take identity, time, or clearance from an event;
-  fields redirected after the fact that their owner's types do not declare
-  as references; handlers that write a field they were passed; sub-patterns
-  with state applied to a derived collection; and standard-library members
-  used and not supported.
-- **PLAN-75.** For each accepted module the census runs the plan verifier
-  and the plain-evaluation test, so "accepted" means the plan runs and
-  agrees with its source.
+- **PLAN-74.** Each census reports, per module, accepted or rejected, and
+  each rejected construct by class. The transition census also reports
+  keys built from strings; lists encoded in strings; handlers that take
+  identity, time, or clearance from an event; fields redirected after the
+  fact that their owner's types do not declare as references; handlers
+  that write a field they were passed; sub-patterns with state applied to
+  a derived collection; and standard-library members used and not
+  supported.
+- **PLAN-75.** For each module it accepts, the language census runs the
+  plan verifier and the plain-evaluation test, so "accepted" means the plan
+  runs and agrees with its source. The transition census produces no plan,
+  and its record says "accepted by the transition checker" and never
+  "accepted".
 
 ## Failure modes this design rules out
 
@@ -840,10 +854,12 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   wrote. The fixtures include an array literal, element access, a `switch`,
   a `try`, a closure, an unknown method, an object literal, a helper with an
   early return, `1 + 0.5`, and a mixed `number` and `bigint` sum.
-- **T-PLAN-2. The corpus.** Every pattern `deno task cfcheck` compiles is
-  given to the compiler. Each is rejected with errors, or its plan passes
-  the verifier and plain evaluation. No pattern compiles to a plan that
-  does not run.
+- **T-PLAN-2. The corpus.** Every pattern in the tree that is written in
+  the language is given to the compiler. Each is rejected with errors, or
+  its plan passes the verifier and plain evaluation. No pattern compiles to
+  a plan that does not run. A pattern of today's runtime given to the
+  compiler is rejected with an error at its first import that is neither a
+  module of its bundle nor the authoring module.
 - **T-PLAN-3. Shapes equal recomputation.** For each row of the lowering
   table, the recognized operator and the `Apply` form of the same source
   give the same rows, order, and labels on generated collections.
@@ -887,8 +903,9 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   source, with the same stored rows and the same core, changes the order
   the view returns.
 - **T-PLAN-12. The census.** On a fixture with a known number of bodies,
-  including nested ones, the census counts each once. On no files it fails.
-  Its counts equal the counts of the compiler's results on the same files.
+  including nested ones, each census counts each body once. On no files it
+  fails. Its counts equal the counts of its checker's results on the same
+  files.
 - **T-PLAN-13. Branches.** For each construct of PLAN-32, a handler that
   chooses a path on a field the caller may not read, and then writes,
   returns, or faults, passes the paired-worlds test. A local assigned in
@@ -917,7 +934,9 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   legal for some callers compiles, and for each of a set of callers the
   reference interpreter and the executor give the same decision. Each
   refusal among them records a site whose influences in the debug section
-  name the same lookup.
+  name the same lookup. The transition checker gives the same three
+  verdicts, and names the same lookup and write, on the three handlers
+  written against today's runtime.
 - **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
   value written, a confidential value that selects the destination, and a
   confidential value that decides whether the site runs through an `if`, a

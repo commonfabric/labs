@@ -48,9 +48,12 @@ defined once, here or in the module that owns it, and the module is named.
   exported view the pattern has had ([03](03-compiler-and-plan.md)).
 - **Bundle.** What one compile reads: a pattern's source modules, the
   entry module's name, and the lock ([03](03-compiler-and-plan.md)).
-- **Checker.** The program that reports every construct of a pattern's
-  source that is outside the language. Run over every pattern in the tree,
-  it is the _census_ ([03](03-compiler-and-plan.md)).
+- **Checker.** The part of the compiler that reports every construct of a
+  pattern's source that is outside the language. Its results counted over
+  a set of patterns are a _census_ ([03](03-compiler-and-plan.md)).
+- **Transition checker.** The TypeScript program that reports on patterns
+  that run on today's runtime, which the compiler cannot type. It emits no
+  plan and is removed at the cutover ([03](03-compiler-and-plan.md)).
 
 ## Data
 
