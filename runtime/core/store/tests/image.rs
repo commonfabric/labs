@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
-use commonfabric_core_ir::plan::{LineageId, RelationId};
+use commonfabric_core_ir::plan::{LineageId, PlanTable, RelationId};
 use commonfabric_core_store::{
     image::{
-        DeltaBatch, Error, FieldKind, MemoryImage, OrderColumn, OrderKey, PositionDelta, Positions,
+        DeltaBatch, FieldKind, MemoryImage, OrderColumn, OrderKey, PositionDelta, Positions,
         ReferenceLabels, RelationColumnSpec, Root, Row, RowChange, Slot, Window,
     },
     schema::{Index, RelationKey, Value, key::Kind},
@@ -33,14 +33,14 @@ fn id(number: u32) -> [u8; 32] {
 fn score_row(number: u32, score: i64) -> Row {
     Row {
         id: id(number),
-        fields: BTreeMap::from([(SCORE, Value::Int(score))]),
+        fields: PlanTable::from([(SCORE, Value::Int(score))]),
         ..Row::default()
     }
 }
 
 fn score_spec() -> RelationColumnSpec {
     RelationColumnSpec {
-        fields: BTreeMap::from([(SCORE, FieldKind::Value(Kind::Int))]),
+        fields: PlanTable::from([(SCORE, FieldKind::Value(Kind::Int))]),
         ..RelationColumnSpec::default()
     }
 }
@@ -60,7 +60,7 @@ fn batch(batch: u64, changes: impl IntoIterator<Item = RowChange>) -> DeltaBatch
             generation: 4,
             batch,
             space_position: batch,
-            partitions: BTreeMap::new(),
+            partitions: PlanTable::new(),
         },
         changes: changes.into_iter().collect(),
     }
@@ -253,7 +253,7 @@ fn store_37_deletion_preserves_the_historical_row_and_never_reuses_its_slot() {
 fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
     let mut image = MemoryImage::new(positions(0));
     let source_spec = RelationColumnSpec {
-        fields: BTreeMap::from([(REF, FieldKind::Ref(TARGET))]),
+        fields: PlanTable::from([(REF, FieldKind::Ref(TARGET))]),
         ..RelationColumnSpec::default()
     };
     let labels = ReferenceLabels {
@@ -263,9 +263,9 @@ fn store_36_resolves_reference_slots_on_load_delete_reinsert_and_eviction() {
     };
     let source = Row {
         id: id(11),
-        fields: BTreeMap::from([(REF, Value::Ref(id(97)))]),
-        field_labels: BTreeMap::from([(REF, 3)]),
-        reference_labels: BTreeMap::from([(REF, labels)]),
+        fields: PlanTable::from([(REF, Value::Ref(id(97)))]),
+        field_labels: PlanTable::from([(REF, 3)]),
+        reference_labels: PlanTable::from([(REF, labels)]),
         ..Row::default()
     };
     install(&mut image, RELATION, &source_spec, [source.clone()]);
@@ -369,7 +369,7 @@ fn store_34_target_delete_and_reinsert_leave_one_hundred_thousand_references_sha
     let mut image = MemoryImage::new(positions(0));
     install(&mut image, TARGET, &score_spec(), [score_row(0, 7)]);
     let spec = RelationColumnSpec {
-        fields: BTreeMap::from([(REF, FieldKind::Ref(TARGET))]),
+        fields: PlanTable::from([(REF, FieldKind::Ref(TARGET))]),
         ..RelationColumnSpec::default()
     };
     install(
@@ -378,7 +378,7 @@ fn store_34_target_delete_and_reinsert_leave_one_hundred_thousand_references_sha
         &spec,
         (0..100_000).map(|number| Row {
             id: id(number),
-            fields: BTreeMap::from([(REF, Value::Ref(id(0)))]),
+            fields: PlanTable::from([(REF, Value::Ref(id(0)))]),
             ..Row::default()
         }),
     );
@@ -413,7 +413,7 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
     fn ordered_row(number: u32, score: Option<i64>, class: u32) -> Row {
         let mut row = Row {
             id: id(number),
-            visibility: BTreeMap::from([(ORDERED, class)]),
+            visibility: PlanTable::from([(ORDERED, class)]),
             ..Row::default()
         };
         if let Some(score) = score {
@@ -499,8 +499,11 @@ fn store_39_builds_index_on_first_window_and_updates_only_affected_paths() {
     );
 }
 
+#[cfg(feature = "server")]
 #[test]
 fn store_46_and_47_stage_abort_and_retain_exact_positions() {
+    use commonfabric_core_store::image::Error;
+
     let mut initial = positions(0);
     initial.partitions.insert(12, 14);
     let mut image = MemoryImage::new(initial.clone());
@@ -538,7 +541,7 @@ fn store_46_and_47_stage_abort_and_retain_exact_positions() {
         RELATION,
         Row {
             id: id(1),
-            fields: BTreeMap::from([(SCORE, Value::Bool(true))]),
+            fields: PlanTable::from([(SCORE, Value::Bool(true))]),
             ..Row::default()
         },
     ));
@@ -574,6 +577,7 @@ fn store_46_and_47_stage_abort_and_retain_exact_positions() {
     assert!(reader.retain_for_snapshot(&staged_positions).is_none());
 }
 
+#[cfg(feature = "server")]
 #[test]
 fn store_40_and_47_pin_the_current_root_at_an_unchanged_position() {
     let mut image = MemoryImage::new(positions(0));
@@ -600,6 +604,7 @@ fn store_40_and_47_pin_the_current_root_at_an_unchanged_position() {
     assert_eq!(image.total_bytes(), baseline);
 }
 
+#[cfg(feature = "server")]
 #[test]
 fn store_41_and_42_account_for_positions_and_snapshot_registrations_without_relations() {
     let mut initial = positions(0);
@@ -642,7 +647,7 @@ fn t_store_18_accounts_for_buffers_until_the_last_root_drops() {
     let arena = image.accounting();
     let baseline = arena.total_bytes();
     let spec = RelationColumnSpec {
-        fields: BTreeMap::from([(SCORE, FieldKind::Value(Kind::Bytes))]),
+        fields: PlanTable::from([(SCORE, FieldKind::Value(Kind::Bytes))]),
         ..RelationColumnSpec::default()
     };
     install(
@@ -651,7 +656,7 @@ fn t_store_18_accounts_for_buffers_until_the_last_root_drops() {
         &spec,
         (0..2_000).map(|number| Row {
             id: id(number),
-            fields: BTreeMap::from([(SCORE, Value::Bytes(vec![42; 1_024]))]),
+            fields: PlanTable::from([(SCORE, Value::Bytes(vec![42; 1_024]))]),
             ..Row::default()
         }),
     );
@@ -777,7 +782,7 @@ fn t_store_10_concurrent_readers_see_only_complete_durable_batches() {
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod server {
-    use std::{path::Path, sync::mpsc, thread};
+    use std::{collections::BTreeMap, path::Path, sync::mpsc, thread};
 
     use commonfabric_core_ir::plan::{
         Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef,

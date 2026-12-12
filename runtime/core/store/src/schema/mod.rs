@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::{LineageId, RelationId};
 use commonfabric_core_oplib::text::Text;
+#[cfg(any(feature = "server", test))]
 use serde::{Deserialize, Serialize};
 
 /// A relation identifier within its plan lineage.
@@ -34,7 +35,8 @@ pub enum Index {
 }
 
 /// A present row value. Missing fields are omitted from records and rows.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
 pub enum Value {
     Unit,
     Bool(bool),
@@ -45,16 +47,22 @@ pub enum Value {
         coefficient: i64,
         scale: u32,
     },
-    Text(#[serde(with = "serde_bytes")] Vec<u8>),
-    Bytes(#[serde(with = "serde_bytes")] Vec<u8>),
+    Text(#[cfg_attr(any(feature = "server", test), serde(with = "serde_bytes"))] Vec<u8>),
+    Bytes(#[cfg_attr(any(feature = "server", test), serde(with = "serde_bytes"))] Vec<u8>),
     Ref([u8; 32]),
     Enum(u32),
     Record(BTreeMap<u32, Value>),
-    Union(u32, #[serde(with = "presence")] Option<Box<Value>>),
-    Array(#[serde(with = "presence::array")] Vec<Option<Value>>),
+    Union(
+        u32,
+        #[cfg_attr(any(feature = "server", test), serde(with = "presence"))] Option<Box<Value>>,
+    ),
+    Array(
+        #[cfg_attr(any(feature = "server", test), serde(with = "presence::array"))]
+        Vec<Option<Value>>,
+    ),
     Vector(Vec<u32>),
     /// A reference or scalar whose canonical bytes are supplied by its type.
-    Opaque(#[serde(with = "serde_bytes")] Vec<u8>),
+    Opaque(#[cfg_attr(any(feature = "server", test), serde(with = "serde_bytes"))] Vec<u8>),
 }
 
 impl Value {
@@ -70,6 +78,7 @@ impl Value {
 }
 
 // Each optional position has an explicit tag in the compound wire format.
+#[cfg(any(feature = "server", test))]
 mod presence {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 

@@ -525,3 +525,17 @@ impl HeaderColumns {
             + self.occurrence.bytes()
     }
 }
+
+#[test]
+fn compound_image_slots_hold_the_canonical_messagepack_bytes() {
+    let arena = MemoryAccounting::default();
+    let mut column = Column::new(FieldKind::Value(Kind::Compound));
+    let value = Value::Array(vec![None, Some(Value::Unit), Some(Value::number(-0.0))]);
+    let slot = Slot(CHUNK_ROWS as u32);
+    column.set(&arena, slot, Some(&value), false).unwrap();
+    let Column::Var(_, data) = &column else {
+        panic!("Expected a variable-width column");
+    };
+    assert_eq!(data.get(slot).unwrap(), rmp_serde::to_vec(&value).unwrap());
+    assert_eq!(column.value(slot), Some(value));
+}
