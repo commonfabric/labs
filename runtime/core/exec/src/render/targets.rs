@@ -80,13 +80,13 @@ impl Target {
     }
 }
 
-pub(crate) fn hole_targets(node: &TemplateNode) -> BTreeMap<HoleId, Target> {
-    let mut targets = BTreeMap::new();
+pub(crate) fn hole_targets(node: &TemplateNode) -> PlanTable<HoleId, Target> {
+    let mut targets = PlanTable::new();
     target_holes(node, &mut targets);
     targets
 }
 
-fn target_holes(node: &TemplateNode, targets: &mut BTreeMap<HoleId, Target>) {
+fn target_holes(node: &TemplateNode, targets: &mut PlanTable<HoleId, Target>) {
     let (attributes, children) = match node {
         TemplateNode::Element {
             attributes,

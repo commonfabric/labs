@@ -1,16 +1,13 @@
 //! Declarative render snapshots and incremental change lists.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::{collections::HashSet, rc::Rc};
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
 use crate::{Datum, Refusal, Value, eval::OutputRow};
 
 /// A mounted instance or the implicit instance of an active region.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum InstanceRef {
     Explicit(u32),
     Region(Box<InstanceRef>, u32),
@@ -36,7 +33,7 @@ pub struct Registration {
     pub plan: PlanHash,
     pub id: TemplateId,
     pub definition: TemplateDef,
-    pub constants: BTreeMap<ConstantId, Literal>,
+    pub constants: PlanTable<ConstantId, Literal>,
 }
 
 /// A command consumed by the host renderer.
@@ -105,7 +102,7 @@ impl RenderBatch {
 pub(crate) struct Scene {
     pub plan: PlanHash,
     pub root: Option<Node>,
-    pub registrations: BTreeMap<TemplateId, Registration>,
+    pub registrations: PlanTable<TemplateId, Registration>,
 }
 
 #[derive(Clone)]
@@ -132,7 +129,7 @@ impl Scene {
             next: &Node,
             template: TemplateId,
             holes: &PlanKeys<HoleId>,
-            definitions: &BTreeMap<TemplateId, Registration>,
+            definitions: &PlanTable<TemplateId, Registration>,
         ) {
             if current.template != next.template {
                 return;
@@ -227,9 +224,9 @@ pub(crate) fn scene(
     let mut builder = Builder {
         plan,
         hash,
-        registrations: BTreeMap::new(),
-        targets: BTreeMap::new(),
-        applications: BTreeMap::new(),
+        registrations: PlanTable::new(),
+        targets: PlanTable::new(),
+        applications: PlanTable::new(),
         read,
         show_hole,
         budget: 65_536,
@@ -251,9 +248,9 @@ pub(crate) fn scene(
 struct Builder<'p, 'r, 's> {
     plan: &'p ExecutablePlan,
     hash: PlanHash,
-    registrations: BTreeMap<TemplateId, Registration>,
-    targets: BTreeMap<TemplateId, BTreeMap<HoleId, Target>>,
-    applications: BTreeMap<(TemplateId, usize), Rc<PlanTable<InputId, Binding>>>,
+    registrations: PlanTable<TemplateId, Registration>,
+    targets: PlanTable<TemplateId, PlanTable<HoleId, Target>>,
+    applications: PlanTable<(TemplateId, usize), Rc<PlanTable<InputId, Binding>>>,
     read: &'r mut ReadView<'s>,
     show_hole: &'r mut ShowHole<'s>,
     budget: usize,
@@ -270,16 +267,19 @@ impl Builder<'_, '_, '_> {
             return Err(Refusal::Limit);
         }
         let definition = self.plan.templates.get(&id).ok_or(Refusal::Missing)?;
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.registrations.entry(id) {
-            let mut constants = BTreeMap::new();
+        if !self.registrations.contains_key(&id) {
+            let mut constants = PlanTable::new();
             collect_constants(self.plan, &definition.root, &mut constants);
             self.targets.insert(id, hole_targets(&definition.root));
-            entry.insert(Registration {
-                plan: self.hash,
+            self.registrations.insert(
                 id,
-                definition: definition.clone(),
-                constants,
-            });
+                Registration {
+                    plan: self.hash,
+                    id,
+                    definition: definition.clone(),
+                    constants,
+                },
+            );
         }
         let mut node = Node {
             template: id,
@@ -359,7 +359,7 @@ impl Builder<'_, '_, '_> {
             } => {
                 let rows = (self.read)(*view, Some(window))?;
                 let mut list = Vec::with_capacity(rows.len());
-                let mut seen = BTreeSet::new();
+                let mut seen = HashSet::new();
                 for row in &rows {
                     if !seen.insert(row.id) {
                         return Err(Refusal::InvalidInput);
@@ -369,12 +369,13 @@ impl Builder<'_, '_, '_> {
                 node.lists.push(list);
             }
             TemplateNode::Application { sub_plan, bindings } => {
-                let capture = self
-                    .applications
-                    .entry((node.template, node.slots.len()))
-                    .or_insert_with(|| Rc::new(bindings.clone()));
-                node.slots
-                    .push(Slot::Application(*sub_plan, capture.clone()));
+                let key = (node.template, node.slots.len());
+                let capture = self.applications.get(&key).cloned().unwrap_or_else(|| {
+                    let capture = Rc::new(bindings.clone());
+                    self.applications.insert(key, capture.clone());
+                    capture
+                });
+                node.slots.push(Slot::Application(*sub_plan, capture));
             }
             TemplateNode::MemberView {
                 member,
@@ -411,7 +412,7 @@ pub(crate) use targets::{Target, hole_targets};
 fn collect_constants(
     plan: &ExecutablePlan,
     node: &TemplateNode,
-    values: &mut BTreeMap<ConstantId, Literal>,
+    values: &mut PlanTable<ConstantId, Literal>,
 ) {
     let (attributes, children) = match node {
         TemplateNode::Element {

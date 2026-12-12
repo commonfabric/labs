@@ -12,7 +12,7 @@ use super::{
     storage::{Allocation, Directory, Map, MemoryAccounting},
 };
 
-type Chunks<T> = Directory<T, 6>;
+type Chunks<T> = Directory<T>;
 
 impl Slot {
     fn chunk(self) -> u32 {
@@ -210,7 +210,11 @@ impl VarColumn {
         let start = chunk.start(offset);
         let end = chunk.ends[offset];
         let replacement = bytes.unwrap_or_default();
-        chunk.bytes.splice(start..end, replacement.iter().copied());
+        if start == chunk.bytes.len() {
+            chunk.bytes.extend_from_slice(replacement);
+        } else {
+            chunk.bytes.splice(start..end, replacement.iter().copied());
+        }
         for end_offset in &mut chunk.ends[offset..] {
             *end_offset = *end_offset - (end - start) + replacement.len();
         }
@@ -358,6 +362,14 @@ impl Column {
                 column.set(arena, slot, bytes.as_deref());
             }
             Self::Var(kind, column) => {
+                // Ordinary UTF-8 is already canonical text. The full codec
+                // handles isolated UTF-16 surrogates and rejects malformed keys.
+                if let (Kind::Text, Some(Value::Text(bytes))) = (*kind, value)
+                    && std::str::from_utf8(bytes).is_ok()
+                {
+                    column.set(arena, slot, Some(bytes));
+                    return Ok(());
+                }
                 let bytes = value.map(|value| kind.store(value)).transpose()?;
                 column.set(arena, slot, bytes.as_deref());
             }
@@ -376,6 +388,17 @@ impl Column {
     pub(super) fn value(&self, slot: Slot) -> Option<Value> {
         match self {
             Self::Fixed(column) => column.value(slot),
+            // Writes validate canonical text with Kind::store. VarColumn
+            // preserves those exact bytes, including unpaired surrogates.
+            Self::Var(Kind::Text, column) => {
+                column.get(slot).map(|bytes| Value::Text(bytes.to_vec()))
+            }
+            // The image contains only canonical MessagePack produced by the
+            // column writer. No second validation by re-encoding is needed.
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            Self::Var(Kind::Compound, column) => column.get(slot).map(|bytes| {
+                rmp_serde::from_slice(bytes).expect("Validated compound column bytes")
+            }),
             Self::Var(kind, column) => column
                 .get(slot)
                 .map(|bytes| kind.load(bytes).expect("Validated variable column bytes")),
@@ -421,6 +444,22 @@ impl FieldColumns {
             label: Sparse::default(),
             reference_labels: Sparse::default(),
         }
+    }
+
+    pub(super) fn set(
+        &mut self,
+        arena: &MemoryAccounting,
+        slot: Slot,
+        row: &Row,
+        id: u32,
+        was_live: bool,
+    ) -> Result<()> {
+        self.value.set(arena, slot, row.fields.get(&id), was_live)?;
+        self.label
+            .set(arena, slot, row.field_labels.get(&id).copied());
+        self.reference_labels
+            .set(arena, slot, row.reference_labels.get(&id).copied());
+        Ok(())
     }
 
     pub(super) fn bytes(&self) -> usize {

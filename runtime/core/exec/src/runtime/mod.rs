@@ -13,7 +13,7 @@ commonfabric_core_oplib::select_build! {
     full {
         #[cfg(test)]
         mod rows;
-        type RowTable<V> = BTreeMap<RowKey, V>;
+        pub(crate) type RowTable<V> = std::collections::BTreeMap<RowKey, V>;
     }
 }
 
@@ -25,7 +25,6 @@ pub use world::*;
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::TimedLabel;
-use std::collections::BTreeMap;
 
 /// Read observations used to rebase optimistic events.
 #[derive(Default, Clone, Debug, Eq, PartialEq)]
@@ -33,7 +32,7 @@ pub struct Observations {
     pub rows: PlanKeys<RowKey>,
     pub fields: PlanTable<(RowKey, FieldId), Datum>,
     pub scans: PlanKeys<RelationId>,
-    pub allocations: BTreeMap<Id, (SiteId, u64)>,
+    pub allocations: PlanTable<Id, (SiteId, u64)>,
 }
 
 #[derive(Default)]

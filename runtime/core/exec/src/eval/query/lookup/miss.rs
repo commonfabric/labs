@@ -110,19 +110,29 @@ impl Trace {
 pub(super) struct Miss {
     pub keys: Vec<(Input, Scalar)>,
     pub targets: Vec<RowKey>,
+}
+
+/// Reuse temporary buffers across a scan. Only distinct traces, keys and
+/// reverse dependencies survive classification.
+#[derive(Default)]
+pub(super) struct Scratch<'a> {
+    slots: Vec<Symbol<'a>>,
+    locals: Vec<Option<Symbol<'a>>>,
     pub trace: Trace,
 }
 
-struct Walk<'a> {
+struct Walk<'a, 'k> {
     plan: &'a ExecutablePlan,
     world: &'a crate::World,
-    locals: Vec<Option<Symbol<'a>>>,
+    source: (&'k RowKey, &'a crate::Row),
+    locals: &'k mut [Option<Symbol<'a>>],
     miss: Miss,
+    trace: &'k mut Trace,
     arithmetic: usize,
     parameterized: bool,
 }
 
-impl<'a> Walk<'a> {
+impl<'a> Walk<'a, '_> {
     fn test(&self, value: &Symbol<'_>) -> Option<bool> {
         match value {
             Symbol::Test(b) | Symbol::Field(Value::Bool(b)) => Some(*b),
@@ -150,29 +160,30 @@ impl<'a> Walk<'a> {
         if self.plan.relations.get(&key.relation)?.scope != Scope::PerSpace {
             return None;
         }
-        let row = self.world.rows.get(key);
-        self.miss.trace.relations.push(key.relation);
-        self.miss
-            .trace
-            .labels
-            .push(row.map(|r| r.existence.clone()));
-        self.miss.targets.push(key.clone());
+        let row = if key == self.source.0 {
+            Some(self.source.1)
+        } else {
+            self.miss.targets.push(key.clone());
+            self.world.rows.get(key)
+        };
+        self.trace.relations.push(key.relation);
+        self.trace.labels.push(row.map(|r| r.existence.clone()));
         Some(row)
     }
 
     fn arm(&mut self, arm: &Arm, slots: &[Symbol<'a>]) -> Option<Symbol<'a>> {
-        let args = arm
+        let mut args = arm
             .arguments
             .iter()
             .map(|v| slots.get(v.0 as usize).cloned())
             .collect::<Option<_>>()?;
-        self.block(&arm.body, args, false)
+        self.block(&arm.body, &mut args, false)
     }
 
     fn block(
         &mut self,
         block: &Block,
-        mut slots: Vec<Symbol<'a>>,
+        slots: &mut Vec<Symbol<'a>>,
         root: bool,
     ) -> Option<Symbol<'a>> {
         use Operation::*;
@@ -226,7 +237,7 @@ impl<'a> Walk<'a> {
                     let key = Self::row(get(*row)?)?;
                     let data = self.read(&key)??;
                     let stored = data.fields.get(&FieldId(*field));
-                    self.miss.trace.labels.push(stored.map(|v| v.label.clone()));
+                    self.trace.labels.push(stored.map(|v| v.label.clone()));
                     match stored.map(|v| &*v.value) {
                         None | Some(Value::Undefined) => Symbol::Absent,
                         Some(v) => Symbol::Field(v),
@@ -240,13 +251,13 @@ impl<'a> Walk<'a> {
                 },
                 OptionalGet { value } => match get(*value)? {
                     Symbol::Field(Value::Some(inner)) => {
-                        self.miss.trace.branches.push(true);
-                        self.miss.trace.labels.push(Some(inner.label.clone()));
+                        self.trace.branches.push(true);
+                        self.trace.labels.push(Some(inner.label.clone()));
                         Symbol::Field(&inner.value)
                     }
                     Symbol::Row(key) => Symbol::Row(key.clone()),
                     Symbol::Field(v) if Scalar::new(v).is_some() => {
-                        self.miss.trace.branches.push(false);
+                        self.trace.branches.push(false);
                         Symbol::Field(v)
                     }
                     _ => return None,
@@ -308,10 +319,10 @@ impl<'a> Walk<'a> {
                 }
                 If { condition, yes, no } => {
                     let take = self.test(get(*condition)?)?;
-                    self.miss.trace.branches.push(take);
-                    self.arm(if take { yes } else { no }, &slots)?
+                    self.trace.branches.push(take);
+                    self.arm(if take { yes } else { no }, slots)?
                 }
-                Block { arm } => self.arm(arm, &slots)?,
+                Block { arm } => self.arm(arm, slots)?,
                 _ => return None,
             };
             if step.result.is_some() {
@@ -327,31 +338,42 @@ impl<'a> Walk<'a> {
     }
 }
 
-pub(super) fn classify(
-    e: &Evaluator<'_>,
+pub(super) fn classify<'a>(
+    e: &'a Evaluator<'_>,
     f: &Function,
     key: &RowKey,
+    data: &'a crate::Row,
     references: bool,
+    scratch: &mut Scratch<'a>,
 ) -> Option<Miss> {
+    let trace = &mut scratch.trace;
+    trace.labels.clear();
+    trace.relations.clear();
+    trace.branches.clear();
+    scratch.locals.clear();
+    scratch.locals.resize(f.locals.len(), None);
     let mut walk = Walk {
+        trace,
         plan: e.plan(),
         world: e.world,
-        locals: vec![None; f.locals.len()],
+        source: (key, data),
+        locals: &mut scratch.locals,
         miss: Miss::default(),
         arithmetic: 0,
         parameterized: f.body.parameters.len() > 1,
     };
-    let mut args: Vec<_> = (0..f.body.parameters.len().checked_sub(1)?)
-        .map(|i| Symbol::Input(Input::Argument(i)))
-        .collect();
+    let args = &mut scratch.slots;
+    args.clear();
+    args.extend(
+        (0..f.body.parameters.len().checked_sub(1)?).map(|i| Symbol::Input(Input::Argument(i))),
+    );
     args.push(Symbol::Row(key.clone()));
     if !references {
-        let data = e.world.rows.get(key)?;
         let mut fields = PlanTable::new();
         for field in e.plan().relations[&key.relation].fields.keys() {
             let value = data.fields.get(field)?;
             Scalar::new(&value.value)?;
-            walk.miss.trace.labels.push(Some(value.label.clone()));
+            walk.trace.labels.push(Some(value.label.clone()));
             fields.insert(field.0, value.clone());
         }
         let record = Datum::new(Value::Record(fields), data.existence.clone());
@@ -361,7 +383,6 @@ pub(super) fn classify(
     if walk.test(&result)? {
         return None;
     }
-    walk.miss.targets.retain(|k| k != key);
     walk.miss.targets.dedup();
     Some(walk.miss)
 }

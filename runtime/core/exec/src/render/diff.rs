@@ -80,7 +80,7 @@ impl Mounted {
 #[derive(Clone, Default)]
 pub(crate) struct Renderer {
     next_id: u32,
-    registered: BTreeSet<(PlanHash, TemplateId)>,
+    registered: PlanKeys<(PlanHash, TemplateId)>,
 }
 
 impl Renderer {
@@ -234,11 +234,18 @@ impl Renderer {
         desired: Vec<(Id, Node)>,
         batch: &mut RenderBatch,
     ) -> Result<Vec<(Id, Mounted)>, Refusal> {
-        let keys: BTreeSet<_> = desired.iter().map(|(key, _)| *key).collect();
-        let mut previous = BTreeMap::new();
+        // Index the desired keys once. Keep the mounts in desired
+        // order so the reverse pass can move them directly into the result.
+        let positions: PlanTable<_, _> = desired
+            .iter()
+            .enumerate()
+            .map(|(i, (key, _))| (*key, i))
+            .collect();
+        let mut retained = Vec::with_capacity(desired.len());
+        retained.resize_with(desired.len(), || None);
         for (position, (key, mounted)) in current.into_iter().enumerate() {
-            if keys.contains(&key) {
-                previous.insert(key, (position, mounted));
+            if let Some(&i) = positions.get(&key) {
+                retained[i] = Some((position, mounted));
             } else {
                 batch.changes.push(Change::ListRemove {
                     list: list.clone(),
@@ -246,16 +253,12 @@ impl Renderer {
                 });
             }
         }
-        let keep = increasing(
-            desired
-                .iter()
-                .filter_map(|(key, _)| previous.get(key).map(|(index, _)| (*index, *key))),
-        );
+        let keep = increasing(&retained);
         let mut before = None;
         let mut result = Vec::with_capacity(desired.len());
-        for (key, node) in desired.into_iter().rev() {
-            let mounted = if let Some((_, mounted)) = previous.remove(&key) {
-                if !keep.contains(&key) {
+        for (i, ((key, node), old)) in desired.into_iter().zip(retained).enumerate().rev() {
+            let mounted = if let Some((_, mounted)) = old {
+                if !keep[i] {
                     batch.changes.push(Change::ListMove {
                         list: list.clone(),
                         key,
@@ -302,26 +305,24 @@ impl Mounted {
 }
 
 /// Retains a longest subsequence already in order, minimizing list moves.
-fn increasing(items: impl Iterator<Item = (usize, Id)>) -> BTreeSet<Id> {
+fn increasing(items: &[Option<(usize, Mounted)>]) -> Vec<bool> {
     let mut ends = Vec::<(usize, usize)>::new();
-    let mut nodes = Vec::new();
-    for (position, key) in items {
-        let length = ends.partition_point(|(end, _)| *end < position);
-        let parent = length.checked_sub(1).map(|index| ends[index].1);
-        let index = nodes.len();
-        nodes.push((key, parent));
+    let mut parents = vec![None; items.len()];
+    for (i, item) in items.iter().enumerate() {
+        let Some((position, _)) = item else { continue };
+        let length = ends.partition_point(|(end, _)| end < position);
+        parents[i] = length.checked_sub(1).map(|index| ends[index].1);
         if length == ends.len() {
-            ends.push((position, index));
+            ends.push((*position, i));
         } else {
-            ends[length] = (position, index);
+            ends[length] = (*position, i);
         }
     }
-    let mut keep = BTreeSet::new();
+    let mut keep = vec![false; items.len()];
     let mut next = ends.last().map(|(_, index)| *index);
     while let Some(index) = next {
-        let (key, parent) = nodes[index];
-        keep.insert(key);
-        next = parent;
+        keep[index] = true;
+        next = parents[index];
     }
     keep
 }

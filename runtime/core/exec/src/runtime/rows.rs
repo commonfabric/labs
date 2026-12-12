@@ -17,6 +17,21 @@ pub struct RowTable<V> {
     free: Vec<usize>,
 }
 
+// Vacant slots and the order of arrival are not part of a row image.
+impl<V: PartialEq> PartialEq for RowTable<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.into_iter().eq(other)
+    }
+}
+
+impl<V: Eq> Eq for RowTable<V> {}
+
+impl<V: std::fmt::Debug> std::fmt::Debug for RowTable<V> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self).finish()
+    }
+}
+
 impl<V> Default for RowTable<V> {
     fn default() -> Self {
         Self {
@@ -149,4 +164,9 @@ fn browser_rows_preserve_key_order_and_tombstones_across_slot_reuse() {
     assert!(rows.values().eq(expected.values()));
     assert!(rows.range(key(7)..).eq(expected.range(key(7)..)));
     assert!(rows.into_iter().eq(&expected));
+    let mut reordered = RowTable::default();
+    for (key, value) in expected.iter().rev() {
+        reordered.insert(key.clone(), *value);
+    }
+    assert_eq!(rows, reordered);
 }

@@ -49,13 +49,17 @@ impl MemoryAccounting {
     ) -> binding::Result<(Positions, Arc<RelationImage>)> {
         let positions = snapshot.image_positions()?;
         let rows = snapshot.scan_relation(relation)?;
-        let loaded = self
-            .build_relation(relation, spec, rows.into_iter().map(Row::from))
-            .map_err(|error| match error {
-                Error::InvalidValue => crate::schema::key::InvalidKey.into(),
-                Error::Format(message) => binding::Error::Format(message),
-            })?;
-        Ok((positions, loaded))
+        let loaded = RelationImage::from_sorted_rows(
+            self,
+            relation,
+            spec,
+            rows.into_iter().map(Row::from).collect(),
+        )
+        .map_err(|error| match error {
+            Error::InvalidValue => crate::schema::key::InvalidKey.into(),
+            Error::Format(message) => binding::Error::Format(message),
+        })?;
+        Ok((positions, Arc::new(loaded)))
     }
 }
 

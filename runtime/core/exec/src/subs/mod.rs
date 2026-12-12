@@ -89,7 +89,7 @@ pub struct FrameSnapshot<'a> {
 /// Releases whole batches of labeled edits on a frame boundary.
 #[derive(Clone, Default)]
 pub struct SubscriptionManager {
-    entries: BTreeMap<u32, Entry>,
+    entries: PlanTable<u32, Entry>,
     renderer: Renderer,
 }
 
@@ -205,13 +205,21 @@ impl SubscriptionManager {
         request: Subscription,
         scene: Option<render::Scene>,
     ) -> Result<RenderBatch, Refusal> {
-        let entry = self.entries.entry(id).or_insert_with(|| Entry {
-            request: request.clone(),
-            rows: vec![],
-            mounted: None,
-            refused: false,
-        });
-        entry.request = request;
+        let entry = if let Some(entry) = self.entries.get_mut(&id) {
+            entry.request = request;
+            entry
+        } else {
+            self.entries.insert(
+                id,
+                Entry {
+                    request,
+                    rows: vec![],
+                    mounted: None,
+                    refused: false,
+                },
+            );
+            self.entries.get_mut(&id).ok_or(Refusal::Missing)?
+        };
         let mut batch = RenderBatch::default();
         if let Some(scene) = scene {
             self.renderer.diff(&mut entry.mounted, scene, &mut batch)?;
@@ -269,11 +277,7 @@ impl SubscriptionManager {
 }
 
 /// A binding provider affects only graphs that actually consume its values.
-fn shareable(
-    plan: &ExecutablePlan,
-    id: QueryId,
-    seen: &mut std::collections::BTreeSet<QueryId>,
-) -> bool {
+fn shareable(plan: &ExecutablePlan, id: QueryId, seen: &mut PlanKeys<QueryId>) -> bool {
     if !seen.insert(id) {
         return true;
     }

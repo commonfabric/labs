@@ -26,14 +26,14 @@ impl std::ops::Deref for BrowserBatch {
 
 #[derive(Clone, Default)]
 pub(super) struct Trees {
-    trees: BTreeMap<u32, Tree>,
+    trees: PlanTable<u32, Tree>,
     next: u32,
 }
 
 #[derive(Clone, Default)]
 struct Tree {
     composition: Composition,
-    ids: BTreeMap<u32, u32>,
+    ids: PlanTable<u32, u32>,
     active: Vec<Rc<Context>>,
 }
 
@@ -302,21 +302,21 @@ pub(super) struct Library<'a> {
     request: &'a Subscription,
     identity: &'a SpaceIdentity,
     state: &'a [SessionOverlay],
-    bases: BTreeMap<PlanHash, World>,
-    support: BTreeMap<crate::RowKey, Row>,
-    minimum: Minimum,
+    bases: PlanTable<PlanHash, World>,
+    support: crate::runtime::RowTable<Row>,
+    minimum: PlanTable<(InterfaceId, Id), (ExportFieldId, Datum)>,
     pages: Vec<Page>,
     count: Cell<usize>,
 }
 
-type Minimum = BTreeMap<(InterfaceId, Id), (ExportFieldId, Datum)>;
+type MemberText = ((InterfaceId, Id), (ExportFieldId, Datum));
 
 // A minimum value is a field of the reader's row. Keep the membership
 // and handle labels even when the field itself has a public label.
 fn member_text(
     plan: &ExecutablePlan,
     labels: &mut LabelDictionary,
-    minimum: &mut Minimum,
+    minimum: &mut Vec<MemberText>,
     existence: &TimedLabel,
     ty: TypeId,
     value: &Datum,
@@ -348,7 +348,7 @@ fn member_text(
                     .join_ids(source, &text.label)
                     .map_err(|_| Refusal::Refused)?;
             }
-            minimum.insert((*interface, *id), (export, text));
+            minimum.push(((*interface, *id), (export, text)));
             break;
         }
     }
@@ -364,8 +364,8 @@ impl<'a> Library<'a> {
         evaluator: &Evaluator<'a>,
         image: &views::Image,
     ) -> Result<Self, Refusal> {
-        let mut bases = BTreeMap::new();
-        let mut minimum = BTreeMap::new();
+        let mut bases = PlanTable::new();
+        let mut minimum = Vec::new();
         let mut pending = vec![request.plan];
         pending.extend(policy.members.values().copied());
         pending.extend(policy.children.keys().copied());
@@ -404,8 +404,10 @@ impl<'a> Library<'a> {
             if !evaluator.in_scope(key) {
                 continue;
             }
-            if parent.relations[&key.relation].scope == Scope::PerSpace {
-                support.entry(key.clone()).or_insert_with(|| row.clone());
+            if parent.relations[&key.relation].scope == Scope::PerSpace
+                && !support.contains_key(key)
+            {
+                support.insert(key.clone(), row.clone());
             }
             if !row
                 .fields
@@ -469,7 +471,7 @@ impl<'a> Library<'a> {
             identity: evaluator.identity,
             state: &core.session_local,
             bases,
-            minimum,
+            minimum: minimum.into_iter().collect(),
             pages: (0..256).map(|_| OnceCell::new()).collect(),
             count: Cell::new(0),
         })

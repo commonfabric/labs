@@ -293,7 +293,7 @@ pub struct RelationImage {
     lifetime: Arc<Allocation<Lifetime>>,
     by_id: Map<RowId, Slot>,
     header: HeaderColumns,
-    fields: Directory<FieldColumns, 8>,
+    fields: Directory<FieldColumns>,
     indexes: Arc<Allocation<Orders>>,
 }
 
@@ -581,6 +581,43 @@ impl RelationImage {
         }
     }
 
+    /// SQLite supplies rows in ID order. Populate one column at a time so
+    /// each write shares the same mutable path through the field directory.
+    #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+    pub(super) fn from_sorted_rows(
+        arena: &MemoryAccounting,
+        key: RelationKey,
+        spec: &RelationColumnSpec,
+        rows: Vec<Row>,
+    ) -> Result<Self> {
+        let mut image = Self::new(arena, key, spec)?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 && rows[i - 1].id >= row.id {
+                return Err(Error::Format(
+                    "Expected strictly increasing row identifiers",
+                ));
+            }
+            image.validate(row)?;
+            let slot =
+                Slot(u32::try_from(i).map_err(|_| Error::Format("Relation slots exhausted"))?);
+            ids.push((row.id, slot));
+            image.update_visibility(slot, Some(row));
+            image.header.set(arena, slot, row);
+        }
+        image.by_id = Map::from_sorted(arena, &ids);
+        image.lifetime.next_slot.store(rows.len() as u64, Relaxed);
+        for &(id, kind) in &image.layout.fields {
+            let column = image
+                .fields
+                .edit(id, arena, || (FieldColumns::new(kind), 0));
+            for (row, &(_, slot)) in rows.iter().zip(&ids) {
+                column.set(arena, slot, row, id, false)?;
+            }
+        }
+        Ok(image)
+    }
+
     pub(super) fn upsert(&mut self, row: &Row) -> Result<()> {
         self.validate(row)?;
         let (slot, was_live) = if let Some(slot) = self.lookup_slot(&row.id) {
@@ -605,15 +642,7 @@ impl RelationImage {
             let field = self
                 .fields
                 .edit(id, &self.arena, || (FieldColumns::new(kind), 0));
-            field
-                .value
-                .set(&self.arena, slot, row.fields.get(&id), was_live)?;
-            field
-                .label
-                .set(&self.arena, slot, row.field_labels.get(&id).copied());
-            field
-                .reference_labels
-                .set(&self.arena, slot, row.reference_labels.get(&id).copied());
+            field.set(&self.arena, slot, row, id, was_live)?;
         }
         Ok(())
     }

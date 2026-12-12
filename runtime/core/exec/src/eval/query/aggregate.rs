@@ -61,15 +61,19 @@ impl Read<'_, '_> {
                 } else {
                     &members
                 };
-                let value = if let Some(counts) = &self.grouped_counts {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(counts) = &self.grouped_counts {
                     let [first] = rows else {
                         return Err(Refusal::InvalidInput);
                     };
                     let n = counts.get(&first.id).ok_or(Refusal::Missing)?;
-                    Datum::new(Value::Int(*n), self.observation.clone())
-                } else {
-                    self.aggregate(aggregate, *ty, rows)?
-                };
+                    fields.insert(
+                        field.0,
+                        Datum::new(Value::Int(*n), self.observation.clone()),
+                    );
+                    continue;
+                }
+                let value = self.aggregate(aggregate, *ty, rows)?;
                 fields.insert(field.0, value);
             }
             let record = Datum::new(Value::Record(fields), self.observation.clone());

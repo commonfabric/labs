@@ -517,7 +517,7 @@ impl Evaluator<'_> {
             (read.read(access.source, &nonempty)?, None)
         };
         #[cfg(target_arch = "wasm32")]
-        let (rows, counts) = (read.read(access.source, &nonempty)?, None);
+        let rows = read.read(access.source, &nonempty)?;
         let mut world = crate::World {
             existence: [(*relation, observation)].into(),
             field_labels: self.world.field_labels.clone(),
@@ -550,6 +550,7 @@ impl Evaluator<'_> {
             labels,
             budget,
             counters,
+            #[cfg(not(target_arch = "wasm32"))]
             counts,
         )
         .map(Some)
