@@ -579,7 +579,7 @@ impl BrowserBindings {
         }
         let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
         let projection = worlds.project(
-            plan,
+            &verified,
             actor.principal,
             &policy,
             labels,
@@ -905,7 +905,6 @@ impl BrowserBindings {
             }
         }
         let session = browser(&self.connections, actor);
-        let mut cold = Worlds::default();
         let (projected, applied) = projection::Read {
             sites: &self.sites,
             assets: &self.assets,
@@ -917,9 +916,9 @@ impl BrowserBindings {
             policy: &policy,
             identity: self.identity.as_ref().ok_or("Missing identity")?,
             revisions: &self.revisions,
-            store: read.store(),
+            store: read.sequencer.store(),
         }
-        .project(&verified, &mut demand, &mut cold)?;
+        .project(&verified, &mut demand, read.worlds)?;
         let rows = world::rows(
             self.root.as_ref().ok_or("Missing image")?,
             plan,
@@ -1430,7 +1429,7 @@ impl Bindings for BrowserBindings {
             Some(&request),
             vec![],
             &[],
-            &mut Worlds::default(),
+            read.worlds,
         ) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };

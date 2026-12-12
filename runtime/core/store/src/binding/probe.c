@@ -257,6 +257,19 @@ static const sqlite3_io_methods methods_v2 = {
     .xShmUnmap = ShmUnmap,
 };
 
+/* Read-only relation loaders may use SQLite's mapped page path. Charge
+ * successful mappings just like reads. SQLite falls back to xRead on NULL. */
+static int Fetch(sqlite3_file *file, sqlite3_int64 offset, int size, void **page) {
+    int result = ((ObservedFile *)file)->methods->xFetch(underlying(file), offset, size, page);
+    if (result == SQLITE_OK && *page != NULL) bytes_read += (uint64_t)size;
+    return result;
+}
+
+FORWARD(Unfetch, (sqlite3_file *file, sqlite3_int64 offset, void *page),
+        (underlying(file), offset, page))
+
+static sqlite3_io_methods reader_methods;
+
 static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int flags, int *actual) {
     (void)wrapper;
     memset(file, 0, sizeof(ObservedFile));
@@ -266,6 +279,10 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
         ((ObservedFile *)file)->methods = inner->pMethods;
         ((ObservedFile *)file)->is_wal = (flags & SQLITE_OPEN_WAL) != 0;
         file->pMethods = inner->pMethods->iVersion >= 2 ? &methods_v2 : &methods_v1;
+        if ((flags & SQLITE_OPEN_READONLY) && (flags & SQLITE_OPEN_MAIN_DB) &&
+            inner->pMethods->iVersion >= 3 && inner->pMethods->xFetch && inner->pMethods->xUnfetch) {
+            file->pMethods = &reader_methods;
+        }
 #ifdef __APPLE__
         // SQLite keeps a named xOpen filename alive until xClose.
         ((ObservedFile *)file)->path = path;
@@ -286,6 +303,10 @@ int cf_store_install_probe(void) {
     original_vfs = sqlite3_vfs_find(NULL);
     if (original_vfs == NULL) return SQLITE_ERROR;
 #endif
+    reader_methods = methods_v2;
+    reader_methods.iVersion = 3;
+    reader_methods.xFetch = Fetch;
+    reader_methods.xUnfetch = Unfetch;
     vfs = *original_vfs;
     vfs.pNext = NULL;
     vfs.zName = "cf_store_observed";

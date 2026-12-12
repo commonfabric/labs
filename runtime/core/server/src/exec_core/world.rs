@@ -23,6 +23,8 @@ pub(super) struct Projection {
     pub expired: BTreeSet<RelationId>,
     head: (u64, u64),
     position: Option<commonfabric_core_kernel::MemoPosition>,
+    plan: Option<PlanHash>,
+    time: u64,
 }
 
 pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
@@ -43,16 +45,37 @@ pub(super) fn promote(
     if relations.is_empty() {
         return Ok(());
     }
-    let mut reader = store.reader()?;
-    for r in relations {
+    // Readers own independent connections. Only the writer installs a load,
+    // in relation order and after the image checks its durable position.
+    let accounting = image.accounting();
+    let prepare = |r| -> HostResult<_> {
+        let relation = key(plan, r);
         let mut columns = checked(client::storage_columns(plan, r))?;
-        columns.indexes = store.image_indexes(key(plan, r))?;
-        let loaded = reader.read(|s| {
-            image
-                .accounting()
-                .load_relation_from_snapshot(s, key(plan, r), &columns)
+        columns.indexes = store.image_indexes(relation)?;
+        let mut reader = store.relation_reader()?;
+        let arena = accounting.clone();
+        Ok(move || reader.read(|s| arena.load_relation_from_snapshot(s, relation, &columns)))
+    };
+    let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    let pending = relations.into_iter().collect::<Vec<_>>();
+    for batch in pending.chunks(width) {
+        let (&last, rest) = batch.split_last().unwrap();
+        let loaded = std::thread::scope(|scope| -> HostResult<Vec<_>> {
+            let mut tasks = Vec::new();
+            for &r in rest {
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, prepare(r)?)?);
+            }
+            let current = prepare(last)?()?;
+            let mut loaded = Vec::with_capacity(batch.len());
+            for task in tasks {
+                loaded.push(task.join().map_err(|_| "Relation loader failed")??);
+            }
+            loaded.push(current);
+            Ok(loaded)
         })?;
-        image.install_loaded_relation(loaded, &[])?;
+        for relation in loaded {
+            image.install_loaded_relation(relation, &[])?;
+        }
     }
     Ok(())
 }
@@ -131,13 +154,14 @@ impl Worlds {
 
     pub(super) fn project(
         &mut self,
-        plan: &ExecutablePlan,
+        verified: &commonfabric_core_exec::VerifiedPlan,
         p: PrincipalId,
         policy: &BrowserPolicy,
         labels: &LabelStore,
         root: &image::Root,
         overlay: Option<&OverlayView>,
     ) -> HostResult<&mut Projection> {
+        let plan = verified.executable();
         let cache_key = (plan.header.lineage, p.0);
         if self.entries.len() >= 8 && !self.entries.contains_key(&cache_key) {
             self.entries.pop_first();
@@ -150,14 +174,17 @@ impl Worlds {
             .collect::<BTreeSet<_>>();
         let entry = self.entries.entry(cache_key).or_default();
         let head = (root.positions().generation, root.positions().batch);
+        // Mark the entry invalid until all fallible updates have succeeded.
+        let position = entry.position.take();
         let rebuild = entry.head != head
             || entry.loaded != loaded
-            || entry.position != Some(policy.position)
+            || entry.plan != Some(verified.hash())
+            || entry.time > policy.time
+            || position != Some(policy.position)
             || entry.expiry.is_some_and(|t| t <= policy.time as i64);
         let mut changed = if rebuild {
             *entry = Projection::default();
             entry.dictionary.advance_positions(policy.position)?;
-            entry.position = Some(policy.position);
             entry.head = head;
             entry.dirty.extend(
                 self.touched
@@ -165,10 +192,11 @@ impl Worlds {
                     .filter(|(r, _)| r.lineage == plan.header.lineage),
             );
             entry.loaded = loaded;
-            let base = rows(root, plan, p, entry.loaded.iter().copied())?;
-            base.into_iter()
-                .filter(|r| !entry.dirty.contains(&(key(plan, r.relation), r.row.id)))
-                .collect()
+            let mut base = rows(root, plan, p, entry.loaded.iter().copied())?;
+            if !entry.dirty.is_empty() {
+                base.retain(|r| !entry.dirty.contains(&(key(plan, r.relation), r.row.id)));
+            }
+            base
         } else {
             Vec::new()
         };
@@ -200,8 +228,14 @@ impl Worlds {
                 changed.push(confirmed_row(k.relation, row));
             }
         }
+        if rebuild {
+            entry.references = changed.iter().map(|r| (r.row.id, r.relation)).collect();
+            if entry.references.len() != changed.len() {
+                return Err("Duplicate row identity".into());
+            }
+        }
         for row in &changed {
-            if entry.references.insert(row.row.id, row.relation).is_some() {
+            if !rebuild && entry.references.insert(row.row.id, row.relation).is_some() {
                 return Err("Duplicate row identity".into());
             }
             if let Some(t) = row.row.expiry {
@@ -237,6 +271,9 @@ impl Worlds {
                 &entry.references,
             ))?;
         }
+        entry.position = Some(policy.position);
+        entry.plan = Some(verified.hash());
+        entry.time = policy.time;
         Ok(entry)
     }
 }
@@ -244,6 +281,52 @@ impl Worlds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_projections_respect_expiry_in_both_time_directions_and_retry_failed_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let labels = LabelStore::open(&store).unwrap();
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let mut image = MemoryImage::new(Default::default());
+        let mut row = fixture::confirmed(1, 1).row;
+        row.expiry = Some(10);
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let relation = image
+            .accounting()
+            .build_relation(key(&source, fixture::REL), &columns, [row])
+            .unwrap();
+        image
+            .install_relation(relation, &Default::default(), &[])
+            .unwrap();
+        let mut cache = Worlds::default();
+        let principal = PrincipalId([9; 32]);
+        let mut policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        for (time, expected) in [(9, 1), (10, 0), (9, 1)] {
+            policy.time = time;
+            let projection = cache
+                .project(&plan, principal, &policy, &labels, image.sequenced(), None)
+                .unwrap();
+            assert_eq!(projection.world.rows.len(), expected);
+        }
+        // A missing class must not leave a half-built world for the retry.
+        policy.time = 8;
+        policy.bindings.insert(PolicyId(1), u32::MAX);
+        assert!(
+            cache
+                .project(&plan, principal, &policy, &labels, image.sequenced(), None)
+                .is_err()
+        );
+        policy.bindings.clear();
+        let retry = cache
+            .project(&plan, principal, &policy, &labels, image.sequenced(), None)
+            .unwrap();
+        assert_eq!(retry.world.rows.len(), 1);
+    }
 
     #[test]
     fn projections_survive_contiguous_turns_and_invalidate_on_position_gaps() {
@@ -254,7 +337,8 @@ mod tests {
             position: labels.position(),
             ..Default::default()
         };
-        let plan = fixture::fixture();
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
         let mut cache = Worlds::default();
         let at = |batch| {
             MemoryImage::new(image::Positions {
@@ -277,6 +361,17 @@ mod tests {
             .project(&plan, p, &policy, &labels, at(4).sequenced(), None)
             .unwrap();
         assert!(!after_gap.classes.contains_key(&42));
+        after_gap.classes.insert(42, after_gap.dictionary.public());
+        let mut replacement = source.clone();
+        replacement.constants[0] = Constant::Value {
+            ty: fixture::INT,
+            value: Literal::Int { value: 99 },
+        };
+        let replacement = commonfabric_core_verify::verify_plan(&replacement).unwrap();
+        let same_lineage = cache
+            .project(&replacement, p, &policy, &labels, at(4).sequenced(), None)
+            .unwrap();
+        assert!(!same_lineage.classes.contains_key(&42));
         for id in 0..20 {
             cache
                 .project(

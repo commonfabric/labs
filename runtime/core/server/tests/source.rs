@@ -13,7 +13,7 @@ mod fixture;
 #[path = "support/socket.rs"]
 mod socket;
 
-use std::{fs, path::Path, sync::Arc, time::UNIX_EPOCH};
+use std::{fs, path::Path, sync::Arc};
 
 use commonfabric_core_abi::source::{self as crab, SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_compiler::{
@@ -779,18 +779,30 @@ async fn exchange(socket: &mut Socket, request: SourceMessage) -> SourceMessage 
     SourceMessage::decode(&bytes).unwrap()
 }
 
-// The policy clock can advance between the two subscriptions or window replies.
-// Only normalize the one timestamp observed during this exchange.
-fn normalize_policy_time(ids: &mut [u8], start: u64) {
-    let end = UNIX_EPOCH.elapsed().unwrap().as_secs();
-    let mut times = ids.windows(8).enumerate().filter_map(|(i, bytes)| {
-        (start..=end)
-            .contains(&u64::from_le_bytes(bytes.try_into().unwrap()))
-            .then_some(i)
-    });
-    let offset = times.next().unwrap();
-    assert_eq!(times.next(), None);
-    ids[offset..offset + 8].fill(0);
+// The policy starts with two durable positions followed by the clock.
+// Normalize only the fixed-width clock field, even across a second boundary.
+fn normalize_policy_time(policy: &mut [u8]) {
+    policy[16..24].fill(0);
+}
+
+/// Locates the policy in this fixture's parameterless subscription.
+fn normalize_first(mut first: FirstMessage, space: u8, hash: PlanHash) -> Vec<u8> {
+    let ids = &mut first.dictionaries.identifiers;
+    assert_eq!(ids[..4], 32u32.to_le_bytes());
+    ids[4..36].fill(0);
+    let units = u32::from_le_bytes(ids[36..40].try_into().unwrap()) as usize;
+    let ids = &mut ids[40 + 2 * units..];
+    assert_eq!(ids[..4], 32u32.to_le_bytes());
+    assert_eq!(ids[4..36], [space; 32]);
+    ids[4..36].fill(0);
+    assert_eq!(ids[36..40], 32u32.to_le_bytes());
+    assert_eq!(ids[40..72], hash.0);
+    assert_eq!(ids[72..104], hash.0);
+    assert_eq!(ids[104..108], fixture::VIEW.0.to_le_bytes());
+    // No parameters or cursor, and a window count of ten.
+    assert_eq!(ids[108..118], [0, 0, 0, 0, 0, 1, 10, 0, 0, 0]);
+    normalize_policy_time(&mut ids[118..]);
+    ServerMessage::First(first).encode().unwrap()
 }
 
 #[tokio::test]
@@ -861,28 +873,21 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
             plan_hash: hash.0,
             result,
         };
-        let start = UNIX_EPOCH.elapsed().unwrap().as_secs();
         let (mut viewer, first) = connect(addr, 1, hash, 1, true).await;
         let (mut plain, baseline) = connect(addr, 2, hash, 1, true).await;
         assert_eq!(first.seq, 1);
         // Compare every byte except the session ID, space ID and policy time.
-        let normalize = |mut first: FirstMessage, space: u8| {
-            let ids = &mut first.dictionaries.identifiers;
-            assert_eq!(ids[..4], 32u32.to_le_bytes());
-            ids[4..36].fill(0);
-            let offset = ids.windows(32).position(|w| w == [space; 32]).unwrap();
-            ids[offset..offset + 32].fill(0);
-            normalize_policy_time(ids, start);
-            ServerMessage::First(first).encode().unwrap()
-        };
-        let first = normalize(first, 1);
-        let baseline = normalize(baseline, 2);
+        let first = normalize_first(first, 1, hash);
+        let baseline = normalize_first(baseline, 2, hash);
         assert_eq!(first, baseline);
         let normalize_frame = |mut message: ServerMessage| {
             let ServerMessage::Frame(frame) = &mut message else {
                 panic!("expected window frame");
             };
-            normalize_policy_time(&mut frame.dictionaries.identifiers, start);
+            let ids = &mut frame.dictionaries.identifiers;
+            assert_eq!(ids[..4], 1u32.to_le_bytes()); // One policy.
+            assert_eq!(ids[4..8], 1u32.to_le_bytes()); // Subscription ID.
+            normalize_policy_time(&mut ids[8..]);
             message.encode().unwrap()
         };
         let frame = normalize_frame(window(&mut viewer).await);

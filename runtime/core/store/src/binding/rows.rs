@@ -4,7 +4,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
 };
 
 use rusqlite::{Params, Row as SqlRow, params, params_from_iter, types::Value as Sql};
@@ -92,9 +92,17 @@ impl Snapshot<'_> {
             "SELECT {} FROM {table} ORDER BY id",
             schema.value_columns().join(", ")
         );
-        let mut blobs = BlobCache::default();
-        select_rows(self.db, &select, [], schema)?
-            .into_iter()
+        let raw = select_rows(self.db, &select, [], schema)?;
+        // Seek in primary key order so adjacent values share hot B-tree pages.
+        // Only row references may select a blob. The table also holds source.
+        let mut keys = Vec::new();
+        for row in &raw {
+            row.visit_blobs(self.catalog, &table, schema, |hash| keys.push(hash))?;
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        let mut blobs = BlobCache::load(self.db, keys)?;
+        raw.into_iter()
             .map(|raw| raw.decode_with_blobs(self.db, self.catalog, &table, schema, &mut blobs))
             .collect()
     }
@@ -473,13 +481,16 @@ impl Writer<'_> {
             let Some(prior) = previous_row(self.db, &table, id, schema)? else {
                 return Ok(false);
             };
+            let hashes = prior.blob_hashes(self.catalog, &table, schema)?;
             if self.catalog.aggregates.contains_key(&relation) {
                 let before = prior.decode(self.db, self.catalog, &table, schema)?;
                 self.update_aggregates(relation, Some(&before), None)?;
             }
             self.db
                 .execute(&format!("DELETE FROM {table} WHERE id = ?"), [id])?;
-            prior.release_blobs(self.db, self.catalog, &table, schema)?;
+            for hash in hashes {
+                release_blob(self.db, &hash)?;
+            }
             clear_row_deadlines(self.db, relation, id)?;
             Ok(true)
         })
@@ -521,7 +532,7 @@ pub(super) struct RawRow {
 
 impl RawRow {
     pub(super) fn decode(
-        &self,
+        self,
         db: &Database,
         catalog: &Catalog,
         table: &str,
@@ -531,15 +542,15 @@ impl RawRow {
     }
 
     fn decode_with_blobs(
-        &self,
+        self,
         db: &Database,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
         blobs: &mut BlobCache,
     ) -> Result<Row> {
+        let mut row = self.row;
         db.record_decode();
-        let mut row = self.row.clone();
         let layout = catalog.layout(table, Layout::payload_layout(&self.payload)?)?;
         let mut query_error = None;
         let unpacked = layout.decode(&self.payload, |hash| match blobs.get(db, hash) {
@@ -565,40 +576,40 @@ impl RawRow {
         Ok(row)
     }
 
-    pub(super) fn release_blobs(
-        &self,
-        db: &Database,
-        catalog: &Catalog,
-        table: &str,
-        schema: &Schema,
-    ) -> Result<()> {
-        for hash in self.blob_hashes(catalog, table, schema)? {
-            release_blob(db, &hash)?;
-        }
-        Ok(())
-    }
-
-    fn blob_hashes(
+    pub(super) fn blob_hashes(
         &self,
         catalog: &Catalog,
         table: &str,
         schema: &Schema,
     ) -> Result<BTreeSet<[u8; 32]>> {
         let mut hashes = BTreeSet::new();
+        self.visit_blobs(catalog, table, schema, |hash| {
+            hashes.insert(hash);
+        })?;
+        Ok(hashes)
+    }
+
+    fn visit_blobs(
+        &self,
+        catalog: &Catalog,
+        table: &str,
+        schema: &Schema,
+        mut visit: impl FnMut([u8; 32]),
+    ) -> Result<()> {
         let layout = catalog.layout(table, Layout::payload_layout(&self.payload)?)?;
         layout.slots(&self.payload, |_, _, _, slot| {
             if let Slot::External(hash) = slot {
-                hashes.insert(*hash);
+                visit(*hash);
             }
         })?;
         for (&field, bytes) in &self.columns {
             if schema.fields[&field].kind.external_column()
                 && let Slot::External(hash) = column_slot(bytes)?
             {
-                hashes.insert(*hash);
+                visit(*hash);
             }
         }
-        Ok(hashes)
+        Ok(())
     }
 }
 
@@ -887,21 +898,77 @@ fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
 
 #[derive(Default)]
 pub(crate) struct BlobCache {
-    bytes: BTreeMap<[u8; 32], Vec<u8>>,
+    bytes: HashMap<[u8; 32], Option<Vec<u8>>>,
 }
 
+type BlobEntry = ([u8; 32], Option<Vec<u8>>);
+
+const FETCH_BLOB: &str = "SELECT bytes FROM blobs WHERE hash = ?";
+
 impl BlobCache {
+    /// Shares a prepared seek across the scan and checks each distinct
+    /// content address before any of its bytes enter a row.
+    fn load(db: &Database, keys: Vec<[u8; 32]>) -> Result<Self> {
+        if keys.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut values = Vec::with_capacity(keys.len());
+        db.run(|conn| {
+            let mut statement = conn.prepare_cached(FETCH_BLOB)?;
+            for hash in keys {
+                let mut bytes = None;
+                db.visit_rows(&mut statement, [&hash], |row| {
+                    bytes = Some(row.get::<_, Vec<u8>>(0)?);
+                    Ok(false)
+                })?;
+                values.push((hash, bytes));
+            }
+            Ok(())
+        })?;
+        // Keep small loads local. Split only CPU work, never the transaction.
+        let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+        let size = values.len().div_ceil(width).max(512);
+        let mut parts = values.chunks_mut(size);
+        // A bad digest behaves like a missing blob. The row decoder reports
+        // the affected field in scan order, just as it does for a point read.
+        let check = |part: &mut [BlobEntry]| {
+            for (hash, value) in part {
+                if let Some(bytes) = value
+                    && Sha256::digest(bytes).as_slice() != hash
+                {
+                    *value = None;
+                }
+            }
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let local = parts.next().unwrap_or_default();
+            let mut tasks = Vec::new();
+            for part in parts {
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || check(part))?);
+            }
+            check(local);
+            for task in tasks {
+                task.join()
+                    .map_err(|_| Error::Format("Blob verification failed"))?;
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            bytes: values.into_iter().collect(),
+        })
+    }
+
     fn get(&mut self, db: &Database, hash: &[u8; 32]) -> Result<Option<&[u8]>> {
         let bytes = match self.bytes.entry(*hash) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let Some(bytes) = fetch_blob(db, hash)? else {
                     return Ok(None);
                 };
-                entry.insert(bytes)
+                entry.insert(Some(bytes))
             }
         };
-        Ok(Some(bytes))
+        Ok(bytes.as_deref())
     }
 }
 
@@ -928,9 +995,7 @@ pub(crate) fn load_column<'a>(
 /// Loads a blob whose bytes match its address.
 pub(crate) fn fetch_blob(db: &Database, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
     Ok(db
-        .query("SELECT bytes FROM blobs WHERE hash = ?", [hash], |row| {
-            row.get(0)
-        })?
+        .query(FETCH_BLOB, [hash], |row| row.get(0))?
         .pop()
         .filter(|bytes: &Vec<u8>| Sha256::digest(bytes).as_slice() == hash))
 }

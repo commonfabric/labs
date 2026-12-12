@@ -1591,3 +1591,76 @@ fn t_store_8_rejects_an_oversized_schema_rebuild_atomically() {
     updated.version = 1;
     store.write(|tx| tx.upsert(RELATION, &updated)).unwrap();
 }
+
+#[test]
+fn relation_scan_checks_shared_blobs_and_reads_one_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut plan = plan();
+    let fields = &mut plan.relations.get_mut(&RELATION.relation).unwrap().fields;
+    fields.insert(FieldId(80), field(3, StorageClass::Packed));
+    fields.insert(FieldId(81), field(3, StorageClass::Column));
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan).unwrap();
+    let rows = (0..520)
+        .map(|n| {
+            let mut row = row(n, GRANTED);
+            let mut bytes = vec![5; 600];
+            bytes[590..598].copy_from_slice(&n.to_le_bytes());
+            row.fields.insert(80, Value::Bytes(bytes.clone()));
+            row.fields.insert(81, Value::Bytes(bytes));
+            row
+        })
+        .collect::<Vec<_>>();
+    for chunk in rows.chunks(40) {
+        store
+            .write(|w| {
+                for row in chunk {
+                    w.upsert(RELATION, row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    let mut reader = store.relation_reader().unwrap();
+    reader.read(|s| s.image_positions()).unwrap();
+    reader.take_work();
+    reader
+        .read(|snapshot| {
+            store.write(|w| w.delete(RELATION, &rows[0].id))?;
+            assert_eq!(snapshot.scan_relation(RELATION)?, rows);
+            Ok(())
+        })
+        .unwrap();
+    // One schema version, one row per ID, and one lookup per distinct blob.
+    let work = reader.take_work();
+    assert_eq!(work.rows_read, 1 + 2 * rows.len() as u64);
+    assert_eq!(work.rows_decoded, rows.len() as u64);
+    assert!(work.bytes_read > 0);
+    assert_eq!(
+        reader.read(|s| s.scan_relation(RELATION)).unwrap(),
+        rows[1..]
+    );
+    drop(reader);
+    store.park().unwrap();
+
+    // Damage the suffix, leaving the indexed prefix intact.
+    let inspect = Connection::open(&path).unwrap();
+    inspect
+        .execute(
+            "UPDATE blobs SET bytes = CAST(substr(bytes, 1, 599) || x'00' AS BLOB)",
+            [],
+        )
+        .unwrap();
+    drop(inspect);
+    let store = Store::open(&path).unwrap();
+    assert!(
+        store
+            .relation_reader()
+            .unwrap()
+            .read(|s| s.scan_relation(RELATION))
+            .is_err()
+    );
+}
