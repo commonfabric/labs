@@ -45,7 +45,7 @@ export interface TempIdentity extends AsyncDisposable {
  * ```
  */
 export async function writeTempIdentity(
-  config: IdentityCreateConfig = {},
+  config: Omit<IdentityCreateConfig, "mldsa65Seed"> = {},
 ): Promise<TempIdentity> {
   const pkcs8 = await Identity.generateKeyFile();
   const identity = await Identity.fromKeyFile(pkcs8, config);
