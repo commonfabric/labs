@@ -181,6 +181,55 @@ describe("lowerHandlers", () => {
     }
   });
 
+  it("waits for server time even when the only write is session scoped", async () => {
+    const result = compile(
+      imports.replace("type PerSpace", "type PerSession") + `
+      interface State { stamp: PerSession<Default<number,0>> }
+      const stamp = handler<void,State>((_,state,{time})=>{state.stamp = time;});
+      export const App = pattern((state:PatternState<State>)=>({
+        stamp:stamp(state),
+        [UI]: <button onClick={stamp(state)}>{state.stamp}</button>
+      }));
+    `,
+    );
+    const root =
+      result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
+    if (root.variant !== "Element") throw new Error("Expected button");
+    expect(root.events.get("click")!.prediction.variant).toBe("ConfirmedOnly");
+    expect(result.diagnostics.some((d) => d.message.includes("server time")))
+      .toBe(true);
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
+  for (const first of [true, false]) {
+    it(`predicts only the owning selector when the button comes ${first ? "before" : "after"} its region`, async () => {
+      const button = "<button onClick={increment(state)}>Increment</button>";
+      const result = compile(
+        imports + `
+        interface State { count: Default<number,0>; other: Default<number,1> }
+        const increment = handler<void,State>((_,state)=>{state.count += 1;});
+        export const App = pattern((state: PatternState<State>)=>({
+          increment:increment(state),
+          [UI]: <section>{state.other}${first ? button : ""}
+            {state.other > 0 && <span>{state.count}{state.count + 1}{state.count + 2}</span>}
+            ${first ? "" : button}</section>
+        }));
+      `,
+      );
+      const root =
+        result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
+      if (root.variant !== "Element") throw new Error("Expected section");
+      const [event] = root.children.flatMap((child) =>
+        child.variant === "Element" ? [...child.events.values()] : []
+      );
+      expect(event.prediction).toEqual({
+        variant: "Predict",
+        holes: new Set([1]),
+      });
+      await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+    });
+  }
+
   it("routes exported session writes locally and tracks session reads of a private durable click", async () => {
     const result = compile(
       imports.replace("type PerSpace", "type PerSession") + `

@@ -9,6 +9,7 @@ import type {
   FieldType,
   HandlerDef,
   TemplateDef,
+  TemplateNode,
   TypeId,
   ViewDef,
 } from "../../plan/schema.ts";
@@ -70,9 +71,11 @@ export function assembleViews(
   const { context, queries, reserveQuery } = state;
   const { checker } = context;
   const templates = new Map<number, TemplateDef>();
-  // Each view has its own hole namespace. Index predictable events by the
-  // singleton input they update, including buttons before their display.
-  const predictions = new Map<number, Map<number, Set<number>[]>>();
+  // Bindings acquire their template only after lowering its children.
+  const predictions = new Map<EventBinding, {
+    inputs: ReadonlySet<number>;
+    holes: Set<number>;
+  }>();
   const root = 0;
   const projections = new Map<number, ViewProjection>([[root, {
     node: expression,
@@ -164,33 +167,6 @@ export function assembleViews(
     literalTypes: { string, bool, number },
     internConstant: context.internConstant,
     internTemplate(definition) {
-      const pending = predictions.get(definition.view);
-      if (pending) {
-        const columns = projections.get(definition.view)!.columns;
-        for (const [id, hole] of definition.holes) {
-          if (hole.sink.variant === "Trusted") continue;
-          const column = columns.get(hole.field)!;
-          const seen = new Set<ts.Node>();
-          const visit = (part: ts.Node): void => {
-            if (seen.has(part)) return;
-            seen.add(part);
-            if (ts.isExpression(part)) {
-              const input = context.resolveInput?.(part);
-              if (input?.singleton) {
-                for (const holes of pending.get(input.input) ?? []) {
-                  holes.add(id);
-                }
-                return;
-              }
-              const alias = initializer(context, part);
-              if (alias) return visit(alias);
-            }
-            ts.forEachChild(part, visit);
-          };
-          visit(column.node);
-          for (const guard of column.guards) visit(guard.condition);
-        }
-      }
       const id = templates.size;
       templates.set(id, definition);
       return id;
@@ -406,14 +382,7 @@ export function assembleViews(
           rewrite: "The server returns the confirmed result in a frame.",
         });
       } else if (!local) {
-        const pending = predictions.get(scope.view) ??
-          new Map<number, Set<number>[]>();
-        for (const input of writtenInputs) {
-          const events = pending.get(input) ?? [];
-          events.push(holes);
-          pending.set(input, events);
-        }
-        predictions.set(scope.view, pending);
+        predictions.set(binding, { inputs: writtenInputs, holes });
       }
       return binding;
     },
@@ -471,6 +440,68 @@ export function assembleViews(
       construct: "JSX",
       severity: "error",
     });
+  }
+  if (!predictions.size) return { views: result.views, templates };
+  // Regions intern their arms first. Predicting a selector replaces the
+  // whole arm, so its dependencies reach the parent through that selector.
+  // Only hole IDs local to the binding's template can go on the wire.
+  const dependencies = new Map<number, Set<number>>();
+  for (const [id, template] of templates) {
+    const columns = projections.get(template.view)!.columns;
+    const affected = new Map<number, Set<number>>();
+    const inputs = new Set<number>();
+    dependencies.set(id, inputs);
+    const observe = (input: number, hole: number) => {
+      inputs.add(input);
+      const holes = affected.get(input) ?? new Set<number>();
+      holes.add(hole);
+      affected.set(input, holes);
+    };
+    for (const [hole, definition] of template.holes) {
+      if (definition.sink.variant === "Trusted") continue;
+      const column = columns.get(definition.field)!;
+      const seen = new Set<ts.Node>();
+      const visit = (part: ts.Node): void => {
+        if (seen.has(part)) return;
+        seen.add(part);
+        if (ts.isExpression(part)) {
+          const input = context.resolveInput?.(part);
+          if (input?.singleton) return observe(input.input, hole);
+          const alias = initializer(context, part);
+          if (alias) return visit(alias);
+        }
+        ts.forEachChild(part, visit);
+      };
+      visit(column.node);
+      for (const guard of column.guards) visit(guard.condition);
+    }
+    const events: EventBinding[] = [];
+    const collect = (node: TemplateNode): void => {
+      if (node.variant === "Region") {
+        const arms = [...node.arms.values()];
+        if (node.default !== undefined) arms.push(node.default);
+        for (const arm of arms) {
+          for (const input of dependencies.get(arm)!) {
+            observe(input, node.selector);
+          }
+        }
+      } else if ("children" in node) {
+        if ("events" in node) {
+          for (const event of node.events.values()) events.push(event);
+        }
+        node.children.forEach(collect);
+      }
+    };
+    collect(template.root);
+    for (const event of events) {
+      const prediction = predictions.get(event);
+      if (!prediction) continue;
+      for (const input of prediction.inputs) {
+        for (const hole of affected.get(input) ?? []) {
+          prediction.holes.add(hole);
+        }
+      }
+    }
   }
   return { views: result.views, templates };
 }
