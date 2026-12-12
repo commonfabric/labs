@@ -192,6 +192,7 @@ impl<'a> Schema<'a> {
     }
 
     /// Charges dereferenced entries before following a shared declaration.
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn charge(&self, entries: usize) -> Check {
         let remaining = self.work_left.get().checked_sub(entries).ok_or(SizeLimit)?;
         self.work_left.set(remaining);
@@ -229,6 +230,7 @@ impl<'a> Schema<'a> {
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn ty(&self, id: TypeId) -> Check<&'a TypeDef> {
         self.plan.types.get(id.0 as usize).ok_or(UnknownType(id))
     }
@@ -859,11 +861,11 @@ impl<'a> Schema<'a> {
     }
 
     pub fn parameters(&self, parameters: &[Parameter]) -> Check {
-        let mut seen = std::collections::BTreeSet::new();
-        for parameter in parameters {
+        let duplicate = first_duplicate(parameters.iter().map(|parameter| parameter.id.0));
+        for (index, parameter) in parameters.iter().enumerate() {
             self.storable(parameter.ty)?;
             let ty = self.ty(parameter.ty)?;
-            require(seen.insert(parameter.id.0), InvalidParameter)?;
+            require(duplicate != Some(index), InvalidParameter)?;
             let valid = match parameter.source {
                 ParameterSource::Caller => !matches!(ty, TypeDef::Signature { .. }),
                 ParameterSource::Input { input } => self.input(input)?.ty == parameter.ty,

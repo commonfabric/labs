@@ -167,7 +167,7 @@ fn direct_array(schema: &Schema<'_>, ty: TypeId, element: TypeId) -> Check<bool>
 }
 
 impl InstructionCheck<'_, '_, '_> {
-    pub(super) fn array_origins(&self, value: Value, element: TypeId) -> u128 {
+    pub(super) fn array_origins(&self, value: &Value, element: TypeId) -> u128 {
         let writes = self.body.array_writes.borrow();
         let inserted = match value.provenance.array {
             Some(ArrayIdentity::Allocation(id)) => writes.inserted[id],
@@ -178,7 +178,7 @@ impl InstructionCheck<'_, '_, '_> {
     }
 
     /// Records direct writes and updates the origins visible through existing aliases.
-    pub(super) fn array_write(&self, array: Value, element: TypeId, inserted: u128) -> Check {
+    pub(super) fn array_write(&self, array: &Value, element: TypeId, inserted: u128) -> Check {
         let schema = self.schema();
         if !schema.contains_reference(element)? {
             return Ok(());

@@ -18,30 +18,48 @@ target="$core/target/browser"
 )
 
 input="$target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm"
-output=$(mktemp "$1.XXXXXXXX")
-trap 'rm -f "$output"' EXIT
+scratch=$(mktemp -d "$1.XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+output="$scratch/browser.wasm"
+size=$(gzip -n -9 -c <"$input" | wc -c)
+printf 'Browser Wasm (raw, gzip): Cargo (%d, %d)\n' "$(wc -c <"$input")" "$size"
+
+# Each optional stage must pay for itself on the wire. Keep Cargo's artifact
+# intact so builds can still measure the compiler output independently.
+select_smaller() {
+  local candidate=$1 label=$2 bytes
+  bytes=$(gzip -n -9 -c <"$candidate" | wc -c)
+  printf 'Browser Wasm (raw, gzip): %s (%d, %d)\n' "$label" "$(wc -c <"$candidate")" "$bytes"
+  if (( bytes <= size )); then
+    input=$candidate
+    size=$bytes
+  fi
+}
+
+if command -v python3 >/dev/null && {
+  command -v wasm-tools >/dev/null ||
+    (command -v wasm-dis >/dev/null && command -v wasm-as >/dev/null)
+}; then
+  python3 "$core/wasm/layout.py" "$input" "$scratch/layout.wasm"
+  select_smaller "$scratch/layout.wasm" layout
+fi
+
 if command -v wasm-opt >/dev/null 2>&1; then
-  # Share generic bodies, then fold identical wrappers created by the merge.
-  # Fold constants and simplify branches without the inlining and local
-  # rewrites of -Oz, which cost gzip bytes on this module.
+  # Nearby specializations already share gzip history. Merging them into
+  # parameterized functions saves raw bytes but costs wire bytes there.
+  dedup=(--duplicate-function-elimination)
+  if [[ "$input" != "$scratch/layout.wasm" ]]; then
+    dedup+=(--merge-similar-functions --duplicate-function-elimination)
+  fi
   # Folding common branch tails exposes redundant local stores and branches.
-  wasm-opt --all-features --shrink-level=2 \
-    --duplicate-function-elimination --merge-similar-functions \
-    --duplicate-function-elimination --precompute-propagate --vacuum \
+  wasm-opt --all-features --shrink-level=2 "${dedup[@]}" \
+    --precompute-propagate --vacuum \
     --remove-unused-brs --optimize-instructions --vacuum --dce \
     --code-folding --rse --vacuum --merge-blocks --precompute-propagate \
     --remove-unused-brs --optimize-instructions --vacuum --dce \
-    "$input" -o "$output"
-  raw_gzip=$(gzip -n -9 -c <"$input" | wc -c)
-  optimized_gzip=$(gzip -n -9 -c <"$output" | wc -c)
-  printf 'Browser Wasm (raw, gzip): Cargo (%d, %d), wasm-opt dedup (%d, %d)\n' \
-    "$(wc -c <"$input")" "$raw_gzip" "$(wc -c <"$output")" "$optimized_gzip"
-  # Binaryen optimizes raw instructions. CORE-17 charges the gzip wire size.
-  if (( optimized_gzip > raw_gzip )); then
-    cp "$input" "$output"
-  fi
-else
-  cp "$input" "$output"
+    "$input" -o "$scratch/dedup.wasm"
+  select_smaller "$scratch/dedup.wasm" "wasm-opt dedup"
 fi
+cp "$input" "$output"
 chmod 644 "$output"
 mv -f "$output" "$1"

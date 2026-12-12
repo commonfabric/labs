@@ -107,7 +107,7 @@ mod query;
 mod template;
 
 pub use function::*;
-pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, stable_sort_by};
+pub use map::{PlanKeys, PlanMap, PlanSet, PlanTable, first_duplicate, stable_sort_by};
 pub use policy::*;
 pub use query::*;
 pub use template::*;
@@ -404,13 +404,10 @@ tagged! {
 
 impl Literal {
     fn validate_record_fields(&self) -> Result<(), CodecError> {
-        if let Self::Record { fields } = self {
-            let mut seen = std::collections::BTreeSet::new();
-            for field in fields {
-                if !seen.insert(field.field) {
-                    return Err(CodecError::DuplicateField(field.field));
-                }
-            }
+        if let Self::Record { fields } = self
+            && let Some(index) = first_duplicate(fields.iter().map(|field| field.field))
+        {
+            return Err(CodecError::DuplicateField(fields[index].field));
         }
         Ok(())
     }

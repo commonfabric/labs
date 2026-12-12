@@ -21,7 +21,16 @@ mod search;
 mod truth;
 
 #[cfg(all(feature = "browser", not(feature = "server")))]
-pub use order::stable_sort_by;
+pub use order::{sort_unique_by, stable_sort_by};
+
+/// Sorts a table and returns whether its keys are distinct.
+#[cfg(any(not(feature = "browser"), feature = "server"))]
+pub fn sort_unique_by<T>(values: &mut [T], compare: impl Fn(&T, &T) -> std::cmp::Ordering) -> bool {
+    values.sort_by(&compare);
+    values
+        .windows(2)
+        .all(|pair| !compare(&pair[0], &pair[1]).is_eq())
+}
 
 /// Retains the input order of values that compare equal.
 #[cfg(any(not(feature = "browser"), feature = "server"))]
@@ -120,6 +129,28 @@ impl Data {
             _ => 0,
         };
         bytes_add(VALUE_HEADER, data)
+    }
+}
+
+/// Collection families callable by the bootstrap profile.
+#[derive(Clone, Copy)]
+pub(crate) enum ProfileCollection {
+    Array,
+    Record,
+}
+
+impl ProfileCollection {
+    /// Dispatches only to families that have a portable operation ID.
+    pub(crate) fn run(self, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+        checked(
+            op,
+            args,
+            fuel,
+            match self {
+                Self::Array => array::run,
+                Self::Record => record::run,
+            },
+        )
     }
 }
 

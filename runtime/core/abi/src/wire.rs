@@ -71,18 +71,22 @@ impl<'a> Reader<'a> {
         self.take(N)?.try_into().map_err(|_| Error::Encoding)
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn byte(&mut self) -> Result<u8> {
         Ok(self.fixed::<1>()?[0])
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.fixed()?))
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.fixed()?))
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn count(&mut self, max: usize, min_item_bytes: usize) -> Result<usize> {
         let count = self.u32()? as usize;
         if count > max {
