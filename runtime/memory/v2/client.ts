@@ -4152,7 +4152,8 @@ export class SpaceSession {
    *   body field a server does not know it reads past, so whether the field
    *   holds is decided by the connection that carries it, not by one asked
    *   earlier. Each of `options.requires` whose flag that connection's
-   *   server did not advertise refuses with its own code, first; then
+   *   server did not advertise, or advertised without `patternLifecycle`,
+   *   refuses with its own code, first; then
    *   `lifecycle-unsupported` when it does not advertise
    *   `patternLifecycle`. A connection lost before the answer throws a
    *   `ConnectionError`, and the verb's outcome is then unknown.
@@ -4189,11 +4190,15 @@ export class SpaceSession {
       beforeSend: () => {
         // Every flag is read off the connection the request goes out on.
         // A server that serves no lifecycle verb takes none of the fields a
-        // requirement names either, so a requirement's own refusal comes
-        // first: it is the definite answer its caller documents.
+        // requirement names either, whatever their own flags say (a server
+        // advertises them by its build, the verbs by its handler), so a
+        // requirement holds only beside `patternLifecycle`, and its own
+        // refusal comes first: it is the definite answer its caller
+        // documents.
         const flags = this.#client.serverFlags;
+        const serves = flags?.patternLifecycle === true;
         for (const requirement of requires) {
-          if (flags?.[requirement.flag] !== true) {
+          if (!serves || flags?.[requirement.flag] !== true) {
             throw lifecycleRefusal(requirement.code, requirement.message);
           }
         }
