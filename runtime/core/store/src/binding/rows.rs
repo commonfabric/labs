@@ -75,6 +75,30 @@ pub struct Window<'a> {
 }
 
 impl Snapshot<'_> {
+    /// Returns one row by primary identifier if present.
+    pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = table(relation);
+        previous_row(self.db, &table, id, schema)?
+            .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
+            .transpose()
+    }
+
+    /// Loads every row in an installed relation inside the snapshot.
+    pub fn scan_relation(&self, relation: RelationKey) -> Result<Vec<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = table(relation);
+        let select = format!(
+            "SELECT {} FROM {table} ORDER BY id",
+            schema.value_columns().join(", ")
+        );
+        let mut blobs = BlobCache::default();
+        select_rows(self.db, &select, [], schema)?
+            .into_iter()
+            .map(|raw| raw.decode_with_blobs(self.db, self.catalog, &table, schema, &mut blobs))
+            .collect()
+    }
+
     /// Returns up to the requested number of rows in one class and key range.
     pub fn window(&self, relation: RelationKey, window: Window<'_>) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
@@ -359,6 +383,15 @@ impl WindowRead<'_> {
 }
 
 impl Writer<'_> {
+    /// Returns one row by primary identifier inside the active write transaction.
+    pub fn get(&self, relation: RelationKey, id: &[u8; 32]) -> Result<Option<Row>> {
+        let schema = self.catalog.schema(relation)?;
+        let table = table(relation);
+        previous_row(self.db, &table, id, schema)?
+            .map(|raw| raw.decode(self.db, self.catalog, &table, schema))
+            .transpose()
+    }
+
     /// Inserts or replaces a row in the current transaction.
     pub fn upsert(&self, relation: RelationKey, row: &Row) -> Result<()> {
         self.row_operation(|| {

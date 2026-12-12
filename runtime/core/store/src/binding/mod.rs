@@ -25,10 +25,10 @@ use crate::schema::{Index, METADATA, RelationKey, Schema, index_id, packed::Layo
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
-    connection::Database,
     read_gate::ReadGate,
 };
 
+pub(crate) use connection::Database;
 pub use connection::Work;
 pub use rows::{ReferenceLabels, Row, RowLabels, Window};
 
@@ -354,6 +354,16 @@ impl Store {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn wal_at_high_water(&self) -> Result<bool> {
         let high_water =
             WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (self.page_size + WAL_FRAME_HEADER);
@@ -396,6 +406,21 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    #[allow(dead_code)]
+    pub(crate) fn db(&self) -> &Database {
+        self.db
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn write_op<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+        self.row_operation(|| f(self.db))
+    }
+
+    /// Returns all relation keys currently installed in the catalog.
+    pub fn relations(&self) -> Vec<RelationKey> {
+        self.catalog.schemas.keys().copied().collect()
+    }
+
     fn row_operation<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         if self.failed.get() {
             return Err(Error::WritePoisoned);
@@ -458,6 +483,18 @@ impl Reader {
 pub struct Snapshot<'a> {
     db: &'a Database,
     catalog: &'a Catalog,
+}
+
+impl Snapshot<'_> {
+    #[allow(dead_code)]
+    pub(crate) fn db(&self) -> &Database {
+        self.db
+    }
+
+    /// Returns all relation keys currently installed in the catalog.
+    pub fn relations(&self) -> Vec<RelationKey> {
+        self.catalog.schemas.keys().copied().collect()
+    }
 }
 
 fn transaction<T>(

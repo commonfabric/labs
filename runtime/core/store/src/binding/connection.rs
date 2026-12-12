@@ -73,7 +73,7 @@ impl Database {
         self.update(|work| work.transactions += 1);
     }
 
-    pub(super) fn run<'a, T>(&'a self, f: impl FnOnce(&'a Connection) -> Result<T>) -> Result<T> {
+    pub(crate) fn run<'a, T>(&'a self, f: impl FnOnce(&'a Connection) -> Result<T>) -> Result<T> {
         let before = probe::io_counts();
         let changes = self.db.total_changes();
         let result = f(&self.db);
@@ -94,15 +94,15 @@ impl Database {
         Ok(value)
     }
 
-    pub(super) fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
+    pub(crate) fn execute(&self, sql: &str, params: impl Params) -> Result<usize> {
         self.run(|db| Ok(db.prepare_cached(sql)?.execute(params)?))
     }
 
-    pub(super) fn batch(&self, sql: &str) -> Result<()> {
+    pub(crate) fn batch(&self, sql: &str) -> Result<()> {
         self.run(|db| Ok(db.execute_batch(sql)?))
     }
 
-    pub(super) fn query<T>(
+    pub(crate) fn query<T>(
         &self,
         sql: &str,
         params: impl Params,
@@ -117,7 +117,7 @@ impl Database {
     }
 
     /// Visits a statement's rows until the visitor returns false.
-    pub(super) fn scan(
+    pub(crate) fn scan(
         &self,
         sql: &str,
         params: impl Params,
