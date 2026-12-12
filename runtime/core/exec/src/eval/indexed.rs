@@ -3,7 +3,7 @@
 use crate::Refusal;
 use commonfabric_core_store::{
     image::{Cursor, RelationImage, Row},
-    schema::{Index, Value},
+    schema::{Index, RelationKey, Value},
 };
 use std::{
     cmp::Reverse,
@@ -15,8 +15,18 @@ pub enum Source<'a> {
     #[cfg(not(target_arch = "wasm32"))]
     Sqlite(
         &'a commonfabric_core_store::binding::Snapshot<'a>,
-        commonfabric_core_store::schema::RelationKey,
+        RelationKey,
     ),
+}
+
+impl Source<'_> {
+    fn relation(&self) -> RelationKey {
+        match self {
+            Source::Loaded(image) => image.relation_key(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Source::Sqlite(_, key) => *key,
+        }
+    }
 }
 
 pub struct WindowRead<'a> {
@@ -190,11 +200,7 @@ impl WindowRead<'_> {
         if self.reverse || self.after.is_some() || !self.prefix.is_empty() {
             return Err(Refusal::InvalidInput);
         }
-        let relation = match source {
-            Source::Loaded(image) => image.relation_key(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Source::Sqlite(_, key) => key,
-        };
+        let relation = source.relation();
         let input = commonfabric_core_ir::plan::ViewInput::Relation {
             relation: relation.relation,
         };
@@ -243,10 +249,134 @@ impl WindowRead<'_> {
 
 use super::{EvalCounters, Evaluator, QueryOutput};
 use commonfabric_core_ir::plan::{
-    Direction, IndexDef, Operator, QueryArgument, QueryId, RowSetMode, Scope, TypeDef, WindowAnchor,
+    Comparison, Direction, ExecutablePlan, Exit, FieldId, IndexDef, Operation, Operator,
+    OrderColumn, ParameterSource, QueryArgument, QueryId, RelationId, RowSetMode, Scope, TypeDef,
+    ValueId, WindowAnchor,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use std::collections::BTreeMap;
+
+/// A declared index whose first column is fixed by an equality. The host
+/// supplies approved classes and keeps the original predicate as a residual
+/// check. It must account for observations and skip audits outside the range.
+pub struct EqualitySeek {
+    relation: RelationKey,
+    index: Index,
+}
+
+impl EqualitySeek {
+    /// Recognizes a scan followed by a pure field-to-caller equality. Only
+    /// consumers of the filtered edge can use this restricted input.
+    pub fn parameter(plan: &ExecutablePlan, id: QueryId) -> Option<Self> {
+        let query = plan.queries.get(&id)?;
+        let [parameter] = query.parameters.as_slice() else {
+            return None;
+        };
+        let [scan, filter, ..] = query.nodes.as_slice() else {
+            return None;
+        };
+        let Operator::Scan { relation } = scan.operator else {
+            return None;
+        };
+        let Operator::Project {
+            from,
+            sources,
+            arguments,
+            function,
+            filter: true,
+            ..
+        } = &filter.operator
+        else {
+            return None;
+        };
+        if from.node.0 != 0
+            || !sources.is_empty()
+            || parameter.source != ParameterSource::Caller
+            || !query.guards.is_empty()
+            || !matches!(arguments.as_slice(), [QueryArgument::Parameter { id }] if *id == parameter.id)
+        {
+            return None;
+        }
+        let body = &plan.functions.get(function.0 as usize)?.body;
+        let [get, compare] = body.instructions.as_slice() else {
+            return None;
+        };
+        let Operation::RowGet {
+            row: ValueId(1),
+            field,
+        } = get.operation
+        else {
+            return None;
+        };
+        let (Operation::IntCompare {
+            op: Comparison::Equal,
+            left,
+            right,
+        }
+        | Operation::RefEq { left, right }) = compare.operation
+        else {
+            return None;
+        };
+        if !matches!((left.0, right.0), (2, 0) | (0, 2))
+            || !matches!(
+                body.exit,
+                Exit::Return {
+                    value: Some(ValueId(3))
+                }
+            )
+        {
+            return None;
+        }
+        Self::column(plan, relation, field)
+    }
+
+    /// Finds an ordered prefix or inverse index for a bound column.
+    pub fn column(plan: &ExecutablePlan, relation: RelationId, field: FieldId) -> Option<Self> {
+        let def = plan.relations.get(&relation)?;
+        if def.scope != Scope::PerSpace {
+            return None;
+        }
+        let index = def.indexes.iter().find_map(|(id, index)| {
+            let matches = match index {
+                IndexDef::Ordered { keys } => keys
+                    .first()
+                    .is_some_and(|k| k.column == OrderColumn::Field { field }),
+                IndexDef::Inverse { reference } => *reference == field,
+                _ => false,
+            };
+            matches.then_some(Index::Declared(id.0))
+        })?;
+        Some(Self {
+            relation: RelationKey {
+                lineage: plan.header.lineage,
+                relation,
+            },
+            index,
+        })
+    }
+
+    pub fn relation(&self) -> RelationKey {
+        self.relation
+    }
+
+    /// Reads the entire equal range, including ties beyond a window boundary.
+    pub fn read(
+        &self,
+        source: Source<'_>,
+        classes: &[u32],
+        value: Value,
+        now: i64,
+    ) -> Result<Vec<Row>, Refusal> {
+        if source.relation() != self.relation {
+            return Err(Refusal::InvalidInput);
+        }
+        let prefix = [Some(value)];
+        let mut read = WindowRead::new(self.index, u32::MAX as usize);
+        read.prefix = &prefix;
+        read.now = now;
+        read.read(source, classes)
+    }
+}
 
 /// Snapshot and the host's label dictionary at that same position.
 pub struct Access<'a> {
@@ -311,11 +441,7 @@ impl Evaluator<'_> {
         {
             return Ok(None);
         }
-        let key = match access.source {
-            Source::Loaded(image) => image.relation_key(),
-            #[cfg(not(target_arch = "wasm32"))]
-            Source::Sqlite(_, key) => key,
-        };
+        let key = access.source.relation();
         if key.lineage != self.plan.header.lineage || key.relation != *relation {
             return Err(Refusal::InvalidInput);
         }

@@ -274,33 +274,9 @@ impl Store {
         })?;
         probe::watch_wal(&db.db);
         let checkpointer = Checkpointer::start(&path, managed)?;
-        // Startup can write format migrations under the same frame budget as
-        // a batch. Make room before starting the transaction.
-        if wal_bytes_read >= wal_high_water_bytes(page_size) {
-            checkpointer.truncate()?;
-        }
         #[cfg(all(test, unix))]
         crate::park::fault::wake("format and generation")?;
-        transaction(&db, page_size, |db| {
-            db.batch(METADATA)?;
-            db.execute(
-                "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
-                [FORMAT],
-            )?;
-            let versions = db.query("SELECT v FROM meta WHERE k = 'format'", [], |row| {
-                row.get::<_, Vec<u8>>(0)
-            })?;
-            if versions.as_slice() == [b"3"] {
-                migrate_deadline_positions(db)?;
-                db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
-            } else if versions.as_slice() != [FORMAT] {
-                return Err(Error::Format("Unsupported store format"));
-            }
-            db.batch(LABEL_DEADLINES)?;
-            db.execute(
-                "INSERT OR IGNORE INTO meta (k, v) VALUES ('store_instance_id', randomblob(32))",
-                [],
-            )?;
+        let validate = |db: &Database| {
             let identity = db.identity()?;
             if generation.is_some_and(|expected| expected != identity.generation) {
                 return Err(Error::Format(
@@ -309,7 +285,39 @@ impl Store {
             }
             crate::sequencer::check_positions(db)?;
             Ok(())
-        })?;
+        };
+        // A current store with a complete head needs no migration budget.
+        // The exclusive lock covers this check and the subsequent catalog load.
+        if managed && current_metadata(&db)? {
+            validate(&db)?;
+        } else {
+            if wal_bytes_read >= wal_high_water_bytes(page_size) {
+                checkpointer.truncate()?;
+            }
+            transaction(&db, page_size, |db| {
+                db.batch(METADATA)?;
+                db.execute(
+                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
+                    [FORMAT],
+                )?;
+                let versions = db.query("SELECT v FROM meta WHERE k = 'format'", [], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })?;
+                if versions.as_slice() == [b"3"] {
+                    migrate_deadline_positions(db)?;
+                    db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
+                } else if versions.as_slice() != [FORMAT] {
+                    return Err(Error::Format("Unsupported store format"));
+                }
+                db.batch(LABEL_DEADLINES)?;
+                db.execute(
+                    "INSERT OR IGNORE INTO meta (k, v)
+                     VALUES ('store_instance_id', randomblob(32))",
+                    [],
+                )?;
+                validate(db)
+            })?;
+        }
         #[cfg(all(test, unix))]
         crate::park::fault::wake("catalog")?;
         let catalog = Catalog::load(&db)?;
@@ -477,7 +485,9 @@ impl Store {
                     db.execute("INSERT INTO layouts VALUES (?, ?, ?)", params![schema.layout, table, to_bytes(&layout)?])?;
                     catalog.layouts.insert(schema.layout, (table.clone(), layout));
                 }
+                let cover_windows = || rows::cover_windows(db, plan, key, &schema);
                 if prior == Some(&schema) {
+                    cover_windows()?;
                     continue;
                 }
                 if old.aggregates.contains_key(&key) {
@@ -492,6 +502,7 @@ impl Store {
                     }
                     Some(previous) => migrate(db, &catalog, &table, key, previous, &schema, &mut visibility)?,
                 }
+                cover_windows()?;
                 db.execute(
                     "INSERT INTO relation_schema VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET schema = excluded.schema",
                     params![key.lineage.0, key.relation.0, to_bytes(&schema)?],
@@ -581,6 +592,25 @@ impl Store {
         Ok(())
     }
 
+    /// Reads the head checked at open under the retained exclusive space lock.
+    pub(crate) fn read_head(&self) -> Result<crate::sequencer::SpacePositions> {
+        let positions = Snapshot {
+            db: &self.db,
+            catalog: &self.catalog,
+        }
+        .image_positions()?;
+        Ok(crate::sequencer::SpacePositions {
+            generation: positions.generation,
+            batch: positions.batch,
+            space_position: positions.space_position,
+            partition_positions: positions
+                .partitions
+                .iter()
+                .map(|(&part, &pos)| (part, pos))
+                .collect(),
+        })
+    }
+
     pub(crate) fn restart_wal_for_wake(&self) -> Result<()> {
         // SQLite can rebuild its shared-memory index after close, losing the
         // old backfill mark. Establish it before the new writer epoch commits
@@ -646,6 +676,28 @@ fn wal_bound_bytes(page_size: u64) -> u64 {
 
 fn wal_high_water_bytes(page_size: u64) -> u64 {
     WAL_HEADER + u64::from(BACKPRESSURE_PAGES) * (page_size + WAL_FRAME_HEADER)
+}
+
+/// Legacy sparse heads can write a verified position during validation.
+fn current_metadata(db: &Database) -> Result<bool> {
+    if db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Ok(false);
+    }
+    let ready = db.query(
+        "SELECT v FROM meta WHERE k='format'
+         AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')",
+        [],
+        |row| row.get::<_, Vec<u8>>(0),
+    )?;
+    Ok(ready.as_slice() == [FORMAT]
+        && crate::log::meta(db, "batch")? == crate::log::meta(db, "complete_log_positions")?)
 }
 
 fn migrate_deadline_positions(db: &Database) -> Result<()> {

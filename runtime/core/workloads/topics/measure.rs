@@ -172,9 +172,10 @@ impl BoardCase {
     fn sample(&mut self, sample: usize) {
         let board = &mut self.board;
         let started = Instant::now();
-        let wake = board.wake().take_work();
+        let wake = board.wake_for_read().take_work();
         let work = combined(wake, read_window(board, READER));
         self.series[0].push(started, work);
+        assert_eq!((work.syncs, work.full_syncs), (0, 0));
 
         board.accepted(&[title(
             board.topics[self.topics - 1],
@@ -297,7 +298,7 @@ fn emit_board_diagnostics(cases: &[BoardCase]) {
                 json!({
                     "kind":"diagnostic", "operation":"activity_window", "read":phase, "axis":axis,
                     "sizes": SIZES, "median_rows_pages_bytes": counts, "median_ms":median_ms,
-                    "candidate":"ordered_page: visibility-key range followed by SQLite row fetches",
+                    "candidate":"ordered_page: covering visibility and order index",
                 })
             );
         }
@@ -327,27 +328,27 @@ fn detail_diagnostics(cases: &mut [BoardCase]) {
         ]);
         for (operator, view, args) in [
             (
-                "detail_scan_filter",
+                "detail_equality",
                 DETAIL,
                 vec![commonfabric_core_exec::Value::Int(1)],
             ),
             (
-                "comments_scan_filter",
+                "comments_equality",
                 DETAIL_COMMENTS,
                 vec![reference(TOPICS, target)],
             ),
             (
-                "links_scan_filter",
+                "links_equality",
                 DETAIL_LINKS,
                 vec![reference(TOPICS, target)],
             ),
             (
-                "backlinks_scan_filter_join_distinct",
+                "backlinks_equality_join_distinct",
                 MENTIONED_BY,
                 vec![commonfabric_core_exec::Value::Int(1)],
             ),
         ] {
-            let (rows, work, evaluations) = board.read(view, &args, READER, false);
+            let (rows, work, evaluations) = board.read(view, &args, READER, true);
             let (output_rows, refusal) = match rows {
                 Ok(rows) => {
                     assert_eq!(rows.rows.len(), 1);
@@ -359,7 +360,7 @@ fn detail_diagnostics(cases: &mut [BoardCase]) {
                 "{}",
                 json!({"kind":"diagnostic","operation":operator,"topics":case.topics,
                 "rows_read":work.rows_read,"pages_read":work.pages_read,"bytes_read":work.bytes_read,
-                "rows_scanned":evaluations.rows_scanned,"output_rows":output_rows,"refusal":refusal})
+                "rows_decoded":work.rows_decoded,"rows_scanned":evaluations.rows_scanned,"output_rows":output_rows,"refusal":refusal})
             );
         }
     }

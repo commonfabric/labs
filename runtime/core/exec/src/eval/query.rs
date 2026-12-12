@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
 };
 
@@ -1548,24 +1548,41 @@ impl Read<'_, '_> {
             }
         }
         let mut output = Vec::new();
-        for l in left {
+        let index = JoinIndex::build(left, right, on);
+        for (i, l) in left.iter().enumerate() {
             let mut matched = false;
-            for r in right {
-                self.charge(1)?;
-                let mut equal = true;
-                for key in on {
-                    let l = l.field(key.left)?;
-                    let r = r.field(key.right)?;
-                    if order::values(&l.value, &r.value, &mut self.fuel)? != Ordering::Equal {
-                        equal = false;
-                        break;
+            let mut emit = |read: &mut Self, r: &OutputRow| {
+                matched = true;
+                read.charge(1)?;
+                let next = read.join_row(l, Some(r), right_type, kind, site)?;
+                read.push_row(&mut output, next)
+            };
+            if let Some((matches, cost)) = index
+                .as_ref()
+                .and_then(|index| index.probe(i, self.fuel.remaining()))
+            {
+                let before = self.fuel.remaining();
+                self.fuel.charge(cost).map_err(|_| Refusal::Limit)?;
+                for &j in matches {
+                    if let Err(error) = emit(self, &right[j]) {
+                        // A fan-out can hit the intermediate byte bound partway
+                        // through a bucket. Charge only through the failing pair.
+                        self.fuel = Fuel::new(before);
+                        for r in &right[..=j] {
+                            if join_equal(l, r, on, &mut self.fuel)? {
+                                self.charge(1)?;
+                            }
+                        }
+                        return Err(error);
                     }
                 }
-                if equal {
-                    matched = true;
-                    self.charge(1)?;
-                    let next = self.join_row(l, Some(r), right_type, kind, site)?;
-                    self.push_row(&mut output, next)?;
+            } else {
+                // Replay a partial final probe or ill-typed host input in pair
+                // order so short-circuiting and the first refusal stay exact.
+                for r in right {
+                    if join_equal(l, r, on, &mut self.fuel)? {
+                        emit(self, r)?;
+                    }
                 }
             }
             if !matched && matches!(kind, JoinKind::Left { .. }) {
@@ -1596,7 +1613,7 @@ impl Read<'_, '_> {
         );
         let mut fields = left.fields()?.clone();
         if let Some(right) = right {
-            fields.extend(right.fields()?.clone());
+            fields.extend(right.fields()?.iter().map(|(&id, v)| (id, v.clone())));
         } else {
             for field in columns(self.evaluator.plan(), right_type)?.keys() {
                 fields.insert(
@@ -1623,26 +1640,171 @@ impl Read<'_, '_> {
     }
 }
 
-fn sort_rows(rows: &mut [OutputRow], fuel: &mut Fuel) -> Result<(), Refusal> {
-    if rows.len() < 2 {
-        return Ok(());
-    }
-    let middle = rows.len() / 2;
-    sort_rows(&mut rows[..middle], fuel)?;
-    sort_rows(&mut rows[middle..], fuel)?;
-    let sorted = rows.to_vec();
-    let (left, right) = sorted.split_at(middle);
-    let (mut l, mut r) = (0, 0);
-    for row in rows {
-        if r == right.len()
-            || (l < left.len()
-                && order::compare(&left[l].order, &right[r].order, fuel)? != Ordering::Greater)
+/// Runs the reference comparison, including its short-circuit fuel charges.
+fn join_equal(
+    l: &OutputRow,
+    r: &OutputRow,
+    on: &[JoinKey],
+    fuel: &mut Fuel,
+) -> Result<bool, Refusal> {
+    fuel.charge(1).map_err(|_| Refusal::Limit)?;
+    for key in on {
+        if order::values(&l.field(key.left)?.value, &r.field(key.right)?.value, fuel)?
+            != Ordering::Equal
         {
-            *row = left[l].clone();
-            l += 1;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Borrowed equality keys for the scalar types admitted by the verifier.
+#[derive(Hash, Eq, PartialEq)]
+enum Atom<'a> {
+    Absent,
+    Integer(i64),
+    Number(u64),
+    Bytes(&'a [u8]),
+    Row(u32, Id),
+}
+
+/// Returns the key and the operand's variable comparison cost. The verifier
+/// fixes one type per key. Validate host values against the first present one.
+fn atom<'a>(value: &'a Value, sample: &mut Option<&'a Value>) -> Option<(Atom<'a>, u64)> {
+    if matches!(value, Value::Undefined) {
+        return Some((Atom::Absent, 0));
+    }
+    let mut fuel = Fuel::new(u64::MAX);
+    order::values(sample.get_or_insert(value), value, &mut fuel).ok()?;
+    let key = match value {
+        Value::Bool(v) => Atom::Integer(i64::from(*v)),
+        Value::Int(v) | Value::Time(v) | Value::Date(v) => Atom::Integer(*v),
+        Value::Decimal { coefficient, .. } => Atom::Integer(*coefficient),
+        Value::Enum(v) => Atom::Integer(i64::from(*v)),
+        Value::Number(v) => Atom::Number(if f64::from_bits(v.bits()) == 0.0 {
+            0
         } else {
-            *row = right[r].clone();
-            r += 1;
+            v.bits()
+        }),
+        Value::Reference(Reference::Row(row)) => Atom::Row(row.relation.0, row.id),
+        Value::Text(v) | Value::Principal(v) => {
+            let bytes = v.index_key();
+            return Some((Atom::Bytes(bytes), bytes.len().max(1) as u64));
+        }
+        Value::Bytes(v) | Value::Opaque(v) => return Some((Atom::Bytes(&v.0), v.0.len() as u64)),
+        _ => return None,
+    };
+    Some((key, 0))
+}
+
+/// Pair comparisons reaching one key after all earlier keys matched.
+#[derive(Clone, Default)]
+struct Prefix {
+    rows: u64,
+    present: u64,
+    bytes: u64,
+}
+
+/// Right input positions in encounter order, with one bucket and fuel cost
+/// per left row. Bucket zero denotes an absent prefix.
+struct JoinIndex {
+    matches: Vec<Vec<usize>>,
+    probes: Vec<(usize, u64)>,
+}
+
+impl JoinIndex {
+    /// Returns a whole probe only when both comparisons and emissions fit.
+    /// A partial probe must charge them in their original interleaved order.
+    fn probe(&self, i: usize, remaining: u64) -> Option<(&[usize], u64)> {
+        let (group, cost) = self.probes[i];
+        let matches = &self.matches[group];
+        (cost.checked_add(matches.len() as u64)? <= remaining).then_some((matches, cost))
+    }
+
+    /// Refines equal prefixes one column at a time. Only positions survive
+    /// refinement, so temporary storage is linear even for composite keys.
+    fn build(left: &[OutputRow], right: &[OutputRow], on: &[JoinKey]) -> Option<Self> {
+        let mut probes = vec![(1, right.len() as u64); left.len()];
+        let mut groups = vec![1; right.len()];
+        let mut size = 2;
+        for key in on {
+            let mut costs = vec![Prefix::default(); size];
+            let mut buckets = HashMap::with_capacity(right.len());
+            let mut sample = None;
+            for (row, group) in right.iter().zip(&mut groups) {
+                let (part, bytes) = atom(&row.field(key.right).ok()?.value, &mut sample)?;
+                let cost = &mut costs[*group];
+                cost.rows += 1;
+                cost.present += u64::from(part != Atom::Absent);
+                cost.bytes += bytes;
+                let next = buckets.len() + 1;
+                *group = *buckets.entry((*group, part)).or_insert(next);
+            }
+            for (row, (group, cost)) in left.iter().zip(&mut probes) {
+                if *group == 0 {
+                    continue;
+                }
+                let (part, bytes) = atom(&row.field(key.left).ok()?.value, &mut sample)?;
+                let prefix = &costs[*group];
+                *cost += prefix.rows;
+                if part != Atom::Absent {
+                    *cost += prefix.present * bytes + prefix.bytes;
+                }
+                *group = buckets.get(&(*group, part)).copied().unwrap_or(0);
+            }
+            size = buckets.len() + 1;
+        }
+        let mut matches = vec![Vec::new(); size];
+        for (i, group) in groups.into_iter().enumerate() {
+            matches[group].push(i);
+        }
+        Some(Self { matches, probes })
+    }
+}
+
+/// Sorts scan positions using the reference merge order and comparison budget.
+/// Permuting the records at the end avoids copying labels at every merge level.
+fn sort_rows(rows: &mut [OutputRow], fuel: &mut Fuel) -> Result<(), Refusal> {
+    fn merge(
+        rows: &[OutputRow],
+        indices: &mut [usize],
+        scratch: &mut [usize],
+        fuel: &mut Fuel,
+    ) -> Result<(), Refusal> {
+        if indices.len() < 2 {
+            return Ok(());
+        }
+        let (left, right) = indices.split_at_mut(indices.len() / 2);
+        merge(rows, left, scratch, fuel)?;
+        merge(rows, right, scratch, fuel)?;
+        let (mut l, mut r) = (0, 0);
+        for slot in &mut scratch[..left.len() + right.len()] {
+            if r == right.len()
+                || (l < left.len()
+                    && order::compare(&rows[left[l]].order, &rows[right[r]].order, fuel)?
+                        != Ordering::Greater)
+            {
+                *slot = left[l];
+                l += 1;
+            } else {
+                *slot = right[r];
+                r += 1;
+            }
+        }
+        indices.copy_from_slice(&scratch[..indices.len()]);
+        Ok(())
+    }
+    let mut indices = (0..rows.len()).collect::<Vec<_>>();
+    let mut destinations = vec![0; rows.len()];
+    merge(rows, &mut indices, &mut destinations, fuel)?;
+    for (to, from) in indices.into_iter().enumerate() {
+        destinations[from] = to;
+    }
+    for i in 0..rows.len() {
+        while destinations[i] != i {
+            let to = destinations[i];
+            rows.swap(i, to);
+            destinations.swap(i, to);
         }
     }
     Ok(())
@@ -1808,6 +1970,60 @@ fn numeric_order(a: Option<f64>, b: Option<f64>, direction: &Direction) -> Order
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_buckets_match_pair_order_and_short_circuit_fuel() {
+        use commonfabric_core_oplib::text::Text;
+        let label = LabelDictionary::new().public();
+        let row = |n: u8, text: Option<&str>, number: f64| {
+            let id = Id::from_bytes([n; 32]);
+            let a = text.map_or(Value::Undefined, |s| {
+                Value::Text(Text::from_utf16(&s.encode_utf16().collect::<Vec<_>>()))
+            });
+            let b = Value::Number(Number::new(number));
+            OutputRow {
+                id,
+                order: Rc::new(QueryOrder::Identity(id)),
+                record: Datum::new(
+                    Value::Record(
+                        [
+                            (0, Datum::new(a, label.clone())),
+                            (1, Datum::new(b, label.clone())),
+                        ]
+                        .into(),
+                    ),
+                    label.clone(),
+                ),
+            }
+        };
+        let rows = [
+            row(8, Some("one"), 0.0),
+            row(4, None, f64::NAN),
+            row(1, Some("one"), -0.0),
+            row(2, Some(""), 0.0),
+            row(9, Some("one"), 3.0),
+            row(5, None, f64::NAN),
+        ];
+        let keys = [0, 1].map(|field| JoinKey {
+            left: FieldId(field),
+            right: FieldId(field),
+        });
+        let index = JoinIndex::build(&rows, &rows, &keys).unwrap();
+        for (i, l) in rows.iter().enumerate() {
+            let (group, cost) = index.probes[i];
+            let mut fuel = Fuel::new(1000);
+            let pairs = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| join_equal(l, r, &keys, &mut fuel).unwrap().then_some(i))
+                .collect::<Vec<_>>();
+            assert_eq!(index.matches[group], pairs);
+            assert_eq!(cost, 1000 - fuel.remaining());
+            let total = cost + pairs.len() as u64;
+            assert_eq!(index.probe(i, total), Some((pairs.as_slice(), cost)));
+            assert!(index.probe(i, total - 1).is_none());
+        }
+    }
 
     #[test]
     fn unmatched_point_reads_sort_last_in_both_directions() {
