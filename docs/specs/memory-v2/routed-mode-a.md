@@ -96,7 +96,7 @@ clients use its `hello`, `connection.challenge`, `connection.auth`,
 
 The public endpoint accepts `/api/storage/memory` for shared connections and
 `/api/storage/memory?space=<DID>` for dedicated connections. The optional query
-contains exactly one `space` parameter with a canonical Ed25519 DID, including
+contains exactly one `space` parameter with a canonical principal DID, including
 the percent-encoded form emitted by `URLSearchParams`. Repeated parameters,
 additional fields and malformed escapes are refused. A dedicated socket denies
 frames naming another space. The URL grants no authority and never selects a
@@ -245,9 +245,13 @@ again. An open on a toolshed whose link is down is refused alone.
 
 Domains are the four ASCII bytes below. `text` is a two-byte big-endian length
 followed by 1–256 printable ASCII bytes, `blob` a two-byte length and at most
-4096 bytes, `time` an eight-byte big-endian safe unsigned Unix second, IDs are
+32,768 bytes, `time` an eight-byte big-endian safe unsigned Unix second, IDs are
 16 bytes and challenges/digests/tickets 32 bytes. A signed record appends the
-64-byte Ed25519 signature of **all preceding bytes**. DIDs must be canonical,
+signer's principal signature of **all preceding bytes**, whose length the
+signer's DID and the record's length fix as
+[`../hybrid-identity.md`](../hybrid-identity.md) ("Routed memory records")
+specifies; a signed record is at most 8,192 bytes, and a control frame at most
+32,768. DIDs must be canonical principal DIDs: ML-DSA-65 identifiers, or
 non-small-order Ed25519 `did:key` values. Trailing bytes and alternate encodings
 are refused. No field accepts a Fabric tagged-value interpretation.
 

@@ -38,10 +38,10 @@ describe("first-party requests", () => {
   });
 
   const keyfile = async (name: string) => {
-    const pkcs8 = await Identity.generatePkcs8();
+    const pkcs8 = await Identity.generateKeyFile();
     const path = `${directory}/${name}`;
     await Deno.writeFile(path, pkcs8);
-    return { path, pkcs8, did: (await Identity.fromPkcs8(pkcs8)).did() };
+    return { path, pkcs8, did: (await Identity.fromKeyFile(pkcs8)).did() };
   };
 
   describe("signedFetch", () => {

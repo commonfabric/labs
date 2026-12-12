@@ -76,10 +76,10 @@ import {
 } from "./src/join.ts";
 import {
   decodeDelegationChains,
-  type DIDKey,
   encodeDelegationChains,
   Identity,
-  isCanonicalEd25519DID,
+  isPrincipalDID,
+  type PrincipalDID,
 } from "@commonfabric/identity";
 import { feedbackEventType, recordPatternFeedback } from "./src/feedback.ts";
 import {
@@ -96,7 +96,7 @@ type CliAnswer =
 /** What one request is answered with. */
 interface HelperContext {
   client: PatternIndexClient;
-  signer: Identity<DIDKey>;
+  signer: Identity<PrincipalDID>;
   baseUrl: string;
 
   /** The membership store, when `--membership-store` named one. */
@@ -309,8 +309,12 @@ const answerRequest = async (
         };
       case "admit": {
         const { did, role } = body;
-        if (typeof did !== "string" || !isCanonicalEd25519DID(did)) {
-          return { ok: false, status: 400, error: "did must be a did:key" };
+        if (typeof did !== "string" || !isPrincipalDID(did)) {
+          return {
+            ok: false,
+            status: 400,
+            error: "did must be a principal's DID",
+          };
         }
         if (role !== undefined && !isPatternIndexAdmitRole(role)) {
           return {
@@ -417,7 +421,7 @@ const main = async (): Promise<void> => {
     Deno.exitCode = 2;
     return;
   }
-  const signer = await Identity.fromPkcs8(await Deno.readFile(identity));
+  const signer = await Identity.fromKeyFile(await Deno.readFile(identity));
   const store = membershipStore
     ? new PatternIndexStore(joinPath(membershipStore, new URL(baseUrl).host))
     : undefined;

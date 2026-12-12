@@ -516,7 +516,7 @@ describe("profileSpaceRoot()", () => {
         keyDir = await Deno.makeTempDir({ prefix: "repair-root-key-" });
         await Deno.writeFile(
           join(keyDir, "admin.key"),
-          await Identity.generatePkcs8(),
+          await Identity.generateKeyFile(),
         );
       });
 

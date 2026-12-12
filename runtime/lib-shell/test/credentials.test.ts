@@ -123,7 +123,7 @@ test("passphrase credentials carry a fresh random ID each", () => {
 test("PKCS8 keyfile import primitives round-trip into stored keyfile credential", () =>
   withMockLocalStorage(async () => {
     const identity = await Identity.generate({ implementation: "noble" });
-    const imported = await Identity.fromPkcs8(identity.toPkcs8());
+    const imported = await Identity.fromKeyFile(identity.toKeyFile());
 
     assertEquals(imported.did(), identity.did());
 

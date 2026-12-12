@@ -381,7 +381,7 @@ export function buildCrossSpaceLinkIndex(
     const candidates = candidatesMatching(space, {
       branch,
       scope,
-      like: ['%"space":"did:key:%'],
+      like: ['%"space":"did:%'],
     });
     for (const id of candidates) {
       examinedEntities++;

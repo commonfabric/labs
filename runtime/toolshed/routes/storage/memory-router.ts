@@ -1,8 +1,5 @@
 /** Private Mode A endpoint policy, enabled only by tracked deployment configuration. */
-import {
-  hasEd25519DIDShape,
-  isCanonicalEd25519DID,
-} from "@commonfabric/identity";
+import { hasPrincipalDIDShape, isPrincipalDID } from "@commonfabric/identity";
 import {
   parseUnlistedPlacement,
   type UnlistedPlacement,
@@ -88,7 +85,7 @@ function load(path: string): RouterConfig {
   const routers = new Map<string, Set<string>>();
   for (const [did, peers] of Object.entries(routedObject(value.routers))) {
     requireRouted(
-      isCanonicalEd25519DID(did) && Array.isArray(peers) && peers.length > 0 &&
+      isPrincipalDID(did) && Array.isArray(peers) && peers.length > 0 &&
         peers.length <= 4 && peers.every(isPrivateMemoryAddress),
     );
     routers.set(did, new Set(peers as string[]));
@@ -197,7 +194,7 @@ export class MemoryRouterPolicy {
     const sheds = directory.toolsheds.map((entry) => {
       const shed = routedObject(entry);
       requireRouted(
-        isCanonicalEd25519DID(shed.did) &&
+        isPrincipalDID(shed.did) &&
           (shed.delegating === undefined ||
             typeof shed.delegating === "boolean"),
       );
@@ -236,7 +233,7 @@ export class MemoryRouterPolicy {
       // A DID validated in an earlier snapshot is still canonical, and
       // validating 10,000 again would empty the identity cache.
       requireRouted(
-        (this.#listed.has(did) || isCanonicalEd25519DID(did)) &&
+        (this.#listed.has(did) || isPrincipalDID(did)) &&
           Number.isSafeInteger(placement.toolshed) &&
           typeof placement.toolshed === "number" && placement.toolshed >= 0 &&
           placement.toolshed < sheds.length &&
@@ -307,14 +304,14 @@ export class MemoryRouterPolicy {
 
   /**
    * Whether this toolshed owns `space`, which may be any string. A string
-   * the rule places must have an Ed25519 `did:key`'s shape, so no other name,
+   * the rule places must have a principal DID's shape, so no other name,
    * such as an internal cell database's, opens as a space. That check needs
    * no point decompression, so it costs nothing per turn; `creates` checks
    * the point before a store is made.
    */
   owns(space: string): boolean {
     return this.ownership(space) !== undefined &&
-      (this.#listed.has(space) || hasEd25519DIDShape(space));
+      (this.#listed.has(space) || hasPrincipalDIDShape(space));
   }
 
   /**
@@ -324,7 +321,7 @@ export class MemoryRouterPolicy {
    */
   creates(space: string): boolean {
     return !this.#listed.has(space) && this.owns(space) &&
-      isCanonicalEd25519DID(space);
+      isPrincipalDID(space);
   }
 
   /**

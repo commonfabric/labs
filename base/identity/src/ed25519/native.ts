@@ -11,9 +11,9 @@ import {
 import type {
   AsBytes,
   DIDKey,
+  Principal,
   Result,
   Signature,
-  Signer,
   Verifier,
 } from "../interface.ts";
 
@@ -27,7 +27,7 @@ import type {
 // | pkcs8  |        |    X    |
 // | spki   |   X    |         |
 
-export class NativeEd25519Signer<ID extends DIDKey> implements Signer<ID> {
+export class NativeEd25519Signer<ID extends DIDKey> implements Principal<ID> {
   /**
    * The key pair, holding handles. A `CryptoKey` is opaque and carries no
    * reachable material, and the pair around it is immutable, so the one

@@ -7,8 +7,8 @@
 
 import {
   DelegationError,
-  type DIDKey,
   type Identity,
+  type PrincipalDID,
 } from "@commonfabric/identity";
 import {
   checkIndexChain,
@@ -35,7 +35,7 @@ export interface IssueIndexDelegationOptions {
    * issues behind its own chain where the root is kept elsewhere. Not
    * needed where the root key is kept on this machine.
    */
-  identity?: Identity<DIDKey>;
+  identity?: Identity<PrincipalDID>;
 
   /** The DID the chain ends at. */
   to: string;
@@ -48,7 +48,7 @@ export interface IssueIndexDelegationOptions {
 export interface IssuedIndexDelegation {
   chain: Uint8Array[];
   command: string;
-  root: DIDKey;
+  root: PrincipalDID;
   expires: number | null;
 }
 
@@ -73,7 +73,7 @@ export async function issueIndexDelegation(
       "This machine holds no pattern-index membership: run `cf index join` first",
     );
   }
-  const to = options.to as DIDKey;
+  const to = options.to as PrincipalDID;
   const kept = await store.rootKey();
   const root = kept !== undefined && kept.did() === membership.root
     ? kept

@@ -2,7 +2,10 @@
 import { dirname, resolve } from "@std/path";
 import { Command, ValidationError } from "@cliffy/command";
 import type { Identity } from "@commonfabric/identity";
-import { type DIDKey, isDIDKey } from "@commonfabric/identity/did";
+import {
+  hasPrincipalMethod,
+  type PrincipalDID,
+} from "@commonfabric/identity/did";
 import { profileAddressee } from "@commonfabric/piece/ops";
 import {
   buildInviteLink,
@@ -219,7 +222,7 @@ function requiredInviteId(
  * alone, and a `redeemer` left out sends redemption over HTTP alone.
  */
 export type InviteStorageOpener = (
-  options: { as: Identity; apiUrl: URL; space: DIDKey },
+  options: { as: Identity; apiUrl: URL; space: PrincipalDID },
 ) => Promise<{
   session?: SpaceInviteSession;
   redeemer?: SpaceInviteRedeemer;
@@ -285,7 +288,7 @@ export function inviteStorageOpener(
  *   principal, or the identity is refused it.
  */
 export type InviteAddresseeResolver = (
-  options: { apiUrl: string; identity: string; profile: DIDKey },
+  options: { apiUrl: string; identity: string; profile: PrincipalDID },
 ) => Promise<InviteAddressee>;
 
 /**
@@ -325,7 +328,7 @@ export function buildSpaceInviteCommand(
     options: { identity?: string; apiUrl?: string; space?: string },
   ) => {
     const config = parseSpaceOptions(options);
-    if (!isDIDKey(config.space)) {
+    if (!hasPrincipalMethod(config.space)) {
       throw new ValidationError("Invitations require an explicit space DID.");
     }
     const space = config.space;
@@ -410,7 +413,7 @@ export function buildSpaceInviteCommand(
         throw new ValidationError("--max-uses must be between 1 and 1000.");
       }
       if (options.forProfile !== undefined) {
-        if (!isDIDKey(options.forProfile)) {
+        if (!hasPrincipalMethod(options.forProfile)) {
           throw new ValidationError("--for-profile must be a space DID.");
         }
         if (options.maxUses !== 1) {
@@ -429,7 +432,7 @@ export function buildSpaceInviteCommand(
         : await resolveAddressee({
           apiUrl: config.apiUrl,
           identity: config.identity,
-          profile: options.forProfile as DIDKey,
+          profile: options.forProfile as PrincipalDID,
         });
       const { request, requestFile } = await prepareInviteRequest({
         host: normalizeInviteHost(config.apiUrl),

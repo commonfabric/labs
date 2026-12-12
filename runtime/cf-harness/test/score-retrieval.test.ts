@@ -87,7 +87,7 @@ const createFixture = async (set: unknown) => {
   const queryPath = join(dir, "queries.json");
   const identityPath = join(dir, "identity.pkcs8");
   await Deno.writeTextFile(queryPath, JSON.stringify(set));
-  await Deno.writeFile(identityPath, await Identity.generatePkcs8());
+  await Deno.writeFile(identityPath, await Identity.generateKeyFile());
   return {
     dir,
     identityPath,

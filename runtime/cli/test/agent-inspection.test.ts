@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 
-import { Identity } from "@commonfabric/identity";
+import { Identity, type PrincipalDID } from "@commonfabric/identity";
 import { Runtime } from "@commonfabric/runner";
 import {
   EmulatedStorageManager,
@@ -28,7 +28,7 @@ const OTHER_HOST = "https://other.example";
 
 describe("agent-inspection", () => {
   let signer: Identity;
-  let home: `did:key:${string}`;
+  let home: PrincipalDID;
   let servers: Map<string, ReturnType<typeof newLoopbackServer>>;
   let runtimes: Map<string, Runtime>;
   let managers: EmulatedStorageManager[];

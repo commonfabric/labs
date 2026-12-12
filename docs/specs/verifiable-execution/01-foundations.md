@@ -33,7 +33,8 @@ a property that emerges from how a system is built.
 ### 1.1 Core Features
 
 - **Mandatory append-only log** maintained by a single server
-- **Multi-signer receipts** with state-based authorization (ACL + delegation) (future)
+- **Signed checkpoints** over the log, with state-based authorization (ACL +
+  delegation) (future); individual commits are never signed
 - **Contextual Flow Control (CFC)** labels on data and computations, enabling
   end-to-end integrity and confidentiality guarantees
 

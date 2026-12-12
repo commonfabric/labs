@@ -14,7 +14,7 @@
 import {
   decodeDelegation,
   type Delegation,
-  type DIDKey,
+  type PrincipalDID,
   verifyDelegation,
 } from "@commonfabric/identity";
 import { indexProofs } from "@commonfabric/pattern-index/membership";
@@ -74,7 +74,7 @@ export function chooseProfile(
  */
 export async function profileProof(
   profile: NamingProfile,
-  signer: DIDKey,
+  signer: PrincipalDID,
 ): Promise<string[]> {
   // Only the profile's own delegation to the signer is needed, so a record
   // that does not decode or verify is passed over rather than failing the

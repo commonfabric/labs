@@ -9,7 +9,7 @@
 import { fromBase64url } from "@commonfabric/bytes/base64url";
 import {
   decodeDelegation,
-  type DIDKey,
+  type PrincipalDID,
   verifyDelegation,
 } from "@commonfabric/identity";
 import type {
@@ -35,7 +35,7 @@ export interface FakePublication {
 /** One call the fake answered, as it arrived. */
 export interface FakeCall {
   fn: string;
-  signer: DIDKey;
+  signer: PrincipalDID;
   body: Record<string, unknown>;
 }
 
@@ -84,7 +84,7 @@ export class FakePatternIndex {
   readonly calls: FakeCall[] = [];
   readonly publications = new Map<string, FakePublication>();
   readonly #invites: Map<string, string>;
-  readonly #members = new Map<DIDKey, { handle: string; role: "user" }>();
+  readonly #members = new Map<PrincipalDID, { handle: string; role: "user" }>();
   readonly #options: FakePatternIndexOptions;
   readonly #lineageSeqs = new Map<string, number>();
   readonly #versions = new Map<string, string>();
@@ -95,7 +95,7 @@ export class FakePatternIndex {
   }
 
   /** Makes `did` a member's root directly, as `admitKey` would. */
-  admit(did: DIDKey, handle: string): void {
+  admit(did: PrincipalDID, handle: string): void {
     this.#members.set(did, { handle, role: "user" });
   }
 
@@ -113,7 +113,7 @@ export class FakePatternIndex {
       headers: init?.headers,
       body: init?.body,
     });
-    let signer: DIDKey;
+    let signer: PrincipalDID;
     try {
       signer = (await verifyFirstPartyHttpRequest({ request })).userDid;
     } catch {
@@ -121,7 +121,7 @@ export class FakePatternIndex {
     }
     const body = JSON.parse(String(init?.body ?? "{}"));
     this.calls.push({ fn, signer, body });
-    let root: DIDKey = signer;
+    let root: PrincipalDID = signer;
     if (Array.isArray(body.proofs)) {
       try {
         const checked = await checkIndexChain(
@@ -166,7 +166,7 @@ export class FakePatternIndex {
     }
   };
 
-  #redeem(root: DIDKey, body: Record<string, unknown>): Response {
+  #redeem(root: PrincipalDID, body: Record<string, unknown>): Response {
     const code = this.#invites.get(String(body.inviteId));
     if (code === undefined || code !== body.code) {
       return json(404, { error: "no such invite" });
@@ -182,7 +182,7 @@ export class FakePatternIndex {
   }
 
   async #moveRoot(
-    signer: DIDKey,
+    signer: PrincipalDID,
     body: Record<string, unknown>,
   ): Promise<Response> {
     const move = await decodeDelegation(

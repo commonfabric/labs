@@ -12,7 +12,7 @@ describe("identity", () => {
     it("returns the identity of the key at IDENTITY, ahead of a passphrase", async () => {
       using _log = stub(console, "log");
       const bytes = await Deno.readFile(testKey);
-      const expected = await Identity.fromPkcs8(bytes);
+      const expected = await Identity.fromKeyFile(bytes);
       const read: string[] = [];
 
       const identity = await loadIdentity(

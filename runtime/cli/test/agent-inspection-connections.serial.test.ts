@@ -18,7 +18,7 @@ describe("agent inspection connections", () => {
   it("reads and cancels a run on a second server while retaining the home deployment", async () => {
     const directory = await Deno.makeTempDir({ prefix: "agent-inspection-" });
     const identityPath = join(directory, "identity.key");
-    await Deno.writeFile(identityPath, await Identity.generatePkcs8());
+    await Deno.writeFile(identityPath, await Identity.generateKeyFile());
     const identity = await loadIdentity(identityPath);
     const homeServer = StandaloneMemoryServer.start({
       namesInstances: namesInstancesByDefault,

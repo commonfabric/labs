@@ -3722,6 +3722,12 @@ export interface CfSqliteHelpers {
   /** `did:<protocol>:<v>` per extracted value (protocol-implied normalization). */
   principal(protocol: string, of: unknown): unknown;
 
+  /**
+   * Each extracted value as a whole DID, normalized as its own method implies;
+   * one term reads a column holding principals of several methods.
+   */
+  principal(of: unknown): unknown;
+
   /** Conjunctive clauses — every term an independent requirement. */
   all(...terms: unknown[]): unknown;
 

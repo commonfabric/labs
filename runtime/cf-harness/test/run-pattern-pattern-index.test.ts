@@ -1047,6 +1047,7 @@ describe("run-pattern over the pattern index", () => {
       let recordEventSignatureCount = 0;
       const patternIndexSigner: FirstPartyHttpSigner = {
         did: () => signer.did(),
+        signatureKind: signer.signatureKind,
         async sign(payload) {
           const proof = new TextDecoder().decode(payload);
           if (!proof.includes("\npath: /recordEvent\n")) {
@@ -1093,6 +1094,7 @@ describe("run-pattern over the pattern index", () => {
       let recordEventSignatureCount = 0;
       const patternIndexSigner: FirstPartyHttpSigner = {
         did: () => signer.did(),
+        signatureKind: signer.signatureKind,
         async sign(payload) {
           const proof = new TextDecoder().decode(payload);
           if (!proof.includes("\npath: /recordEvent\n")) {

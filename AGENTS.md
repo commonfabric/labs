@@ -297,6 +297,7 @@ leaves out; read it when one fails, or before adding a check exemption.
   completing
 - `check-command-docs` — a `cf` command or shuttle verb that no live document
   describes
+- `check-key-creation` — an Ed25519 or P-256 key made outside `base/identity`
 - `check-local-program` — a program built from local files without
   `resolveLocalProgram`
 - `check-baselines-append-only` — a pattern baseline deleted rather than added

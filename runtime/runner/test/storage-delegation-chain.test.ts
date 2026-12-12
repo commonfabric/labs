@@ -8,7 +8,11 @@
 
 import { expect } from "@std/expect";
 
-import { type DIDKey, Identity, issueDelegation } from "@commonfabric/identity";
+import {
+  Identity,
+  issueDelegation,
+  type PrincipalDID,
+} from "@commonfabric/identity";
 import { aclDocId } from "@commonfabric/memory/acl";
 import { StandaloneMemoryServer } from "@commonfabric/memory/v2/standalone";
 import {
@@ -107,7 +111,7 @@ describe("storage-delegation-chain", () => {
           const factory = guestFactory(server);
           const delegation = await issueDelegation(owner, {
             aud: guest.did(),
-            sub: space as DIDKey,
+            sub: space as PrincipalDID,
             cmd: "/memory",
             pol: [],
           });
@@ -128,7 +132,7 @@ describe("storage-delegation-chain", () => {
           await expect(factory.create(space)).rejects.toThrow("lacks READ");
           const delegation = await issueDelegation(owner, {
             aud: guest.did(),
-            sub: space as DIDKey,
+            sub: space as PrincipalDID,
             cmd: "/memory",
             pol: [],
           });
@@ -150,19 +154,19 @@ describe("storage-delegation-chain", () => {
           const alice = await Identity.fromPassphrase("delegation-chain alice");
           const viaStranger = await issueDelegation(stranger, {
             aud: guest.did(),
-            sub: space as DIDKey,
+            sub: space as PrincipalDID,
             cmd: "/memory",
             pol: [],
           });
           const fromOwner = await issueDelegation(owner, {
             aud: alice.did(),
-            sub: space as DIDKey,
+            sub: space as PrincipalDID,
             cmd: "/memory",
             pol: [],
           });
           const onward = await issueDelegation(alice, {
             aud: guest.did(),
-            sub: space as DIDKey,
+            sub: space as PrincipalDID,
             cmd: "/memory",
             pol: [],
           });
@@ -192,7 +196,7 @@ describe("storage-delegation-chain", () => {
           const factory = guestFactory(server);
           const delegation = await issueDelegation(owner, {
             aud: guest.did(),
-            sub: space as DIDKey,
+            sub: space as PrincipalDID,
             cmd: "/memory",
             pol: [],
           });
@@ -213,7 +217,7 @@ describe("storage-delegation-chain", () => {
     const factory = guestFactory(server);
     const delegation = await issueDelegation(owner, {
       aud: guest.did(),
-      sub: space as DIDKey,
+      sub: space as PrincipalDID,
       cmd: "/memory",
       pol: [],
     });
@@ -248,7 +252,7 @@ describe("storage-delegation-chain", () => {
         .createSelfOwnedSpace({ delegateTo: owner.did() });
       const toGuest = await issueDelegation(owner, {
         aud: guest.did(),
-        sub: space as DIDKey,
+        sub: space as PrincipalDID,
         cmd: "/memory",
         pol: [],
         ...guestFields,
@@ -305,7 +309,7 @@ describe("storage-delegation-chain", () => {
       const held = guestFactoryHolding.delegationChainFor(space, guest.did())!;
       const onward = await issueDelegation(guest, {
         aud: third.did(),
-        sub: space as DIDKey,
+        sub: space as PrincipalDID,
         cmd: "/memory",
         pol: [],
       });

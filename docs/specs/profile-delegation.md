@@ -224,7 +224,10 @@ definite lengths everywhere, minimal-width integers, map keys ordered by length
 and then bytewise, text as UTF-8 text strings, and no tags, floats, or
 indefinite forms. The CID is a fixed prefix (version 1, the DAG-CBOR codec, the
 SHA-256 multihash header) over the digest of the envelope bytes, in base58btc.
-The varsig header for ed25519 over DAG-CBOR is a constant.
+The varsig header is one of two constants, for a bare Ed25519 signature or for
+a principal signature made with an ML-DSA-65 key
+([`hybrid-identity.md`](hybrid-identity.md)), and it must name the kind of
+signature the envelope carries.
 
 The decoder is as strict as the encoder: it accepts the closed shape and refuses
 anything else, an unknown key, a non-empty `pol`, a tag, or an indefinite length
@@ -542,12 +545,14 @@ profile and the core identity is then visible to:
 
 The first is inherent: the server must see the proof to honor it. The second and
 third are the status quo, and the design leaves them alone: the core identity
-signs commits and is the principal they record, because acting under its own
-name is what keeps the runtime at one identity.
+opens the sessions that write commits and is the principal they record, because
+acting under its own name is what keeps the runtime at one identity. No commit
+is signed on its own ([`hybrid-identity.md`](hybrid-identity.md), "What is
+signed").
 
 The step that would take the core identity out of the log is known and is not
 part of this design. The runtime would hold an intermediate key, chained from
-the core identity, and sign commits with it; the server, having verified the
+the core identity, and open sessions with it; the server, having verified the
 chain, would record that the intermediate key committed under a delegation
 rooted at the profile, and attest that record itself rather than store the
 chain. A reader of the space would then see the intermediate key and the

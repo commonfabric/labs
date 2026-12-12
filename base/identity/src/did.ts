@@ -31,6 +31,20 @@ export type DID = `did:${string}`;
 /** A decentralized identifier whose method is `key`. */
 export type DIDKey = `did:key:${string}`;
 
+/** The prefix of a DID whose method is `peer`, in its numeric algorithm 3. */
+export const DID_PEER_3_PREFIX = "did:peer:3";
+
+/** A decentralized identifier whose method is `peer`. */
+export type DIDPeer = `did:peer:${string}`;
+
+/**
+ * The DID of a principal: an Ed25519 `did:key`, or the `did:peer:3` of an
+ * ML-DSA-65 key (`docs/specs/hybrid-identity.md`). Whether a string is one is
+ * decided by `isPrincipalDID` in `@commonfabric/identity`; the type only says
+ * which methods may appear.
+ */
+export type PrincipalDID = DIDKey | DIDPeer;
+
 /** Whether `input` is a DID: a string carrying the exact prefix `did:`. */
 export function isDID(input: unknown): input is DID {
   return typeof input === "string" && input.startsWith(DID_PREFIX);
@@ -45,8 +59,8 @@ const WELL_FORMED_DID =
   /^did:[a-z0-9]+:(?:[A-Za-z0-9._:-]|%[0-9A-Fa-f]{2})*(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})$/;
 
 /**
- * The longest well-formed DID, in characters. A `did:key` over any key type
- * this repository signs with is under 60.
+ * The longest well-formed DID, in characters. Every principal's DID is under
+ * 60.
  */
 const MAX_WELL_FORMED_DID_LENGTH = 256;
 
@@ -65,6 +79,17 @@ export function isWellFormedDID(input: unknown): input is DID {
 /** Whether `input` is a DID whose method is `key`. */
 export function isDIDKey(input: unknown): input is DIDKey {
   return typeof input === "string" && input.startsWith(DID_KEY_PREFIX);
+}
+
+/**
+ * Whether `input` is a DID of a method a principal's DID has: `did:key`, or
+ * `did:peer` in its numeric algorithm 3. Nothing after the method is decoded,
+ * so a string of this shape may still name no principal; `isPrincipalDID` in
+ * `@commonfabric/identity` decides that.
+ */
+export function hasPrincipalMethod(input: unknown): input is PrincipalDID {
+  return isDIDKey(input) ||
+    (typeof input === "string" && input.startsWith(DID_PEER_3_PREFIX));
 }
 
 /** A DID split into the parts that follow its prefix. */

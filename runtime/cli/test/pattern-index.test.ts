@@ -51,9 +51,9 @@ describe("pattern-index", () => {
   beforeEach(async () => {
     dir = await Deno.makeTempDir({ prefix: "cf-pattern-index-" });
     keyPath = join(dir, "me.key");
-    const pkcs8 = await Identity.generatePkcs8();
+    const pkcs8 = await Identity.generateKeyFile();
     await Deno.writeFile(keyPath, pkcs8);
-    signer = await Identity.fromPkcs8(pkcs8);
+    signer = await Identity.fromKeyFile(pkcs8);
     index = new FakePatternIndex({ invites: { "inv-1": "secret-code" } });
     store = new PatternIndexStore(join(dir, "store"));
     rendered = [];
@@ -351,7 +351,7 @@ describe("pattern-index", () => {
       const bodies: unknown[] = [];
       await expect(
         admit(options(), "did:web:example.com", admitting(bodies)),
-      ).rejects.toThrow('"did:web:example.com" is not an ed25519 did:key.');
+      ).rejects.toThrow(`"did:web:example.com" is not a principal's DID.`);
       expect(bodies).toEqual([]);
       expect(index.calls).toEqual([]);
     });

@@ -4,6 +4,7 @@ import {
   assertNotDID,
   DID_KEY_PREFIX,
   DID_PREFIX,
+  hasPrincipalMethod,
   isDID,
   isDIDKey,
   isWellFormedDID,
@@ -51,6 +52,15 @@ test("isDIDKey accepts only the `did:key:` prefix", () => {
   assertEquals(isDIDKey("did:key"), false);
   assertEquals(isDIDKey("DID:key:z6MkExample"), false);
   assertEquals(isDIDKey(undefined), false);
+});
+
+test("hasPrincipalMethod accepts the `did:key:` and `did:peer:3` prefixes alone", () => {
+  assertEquals(hasPrincipalMethod("did:key:z6MkExample"), true);
+  assertEquals(hasPrincipalMethod("did:peer:3zQmExample"), true);
+  assertEquals(hasPrincipalMethod("did:peer:2.VzExample"), false);
+  assertEquals(hasPrincipalMethod("did:web:example.com"), false);
+  assertEquals(hasPrincipalMethod("DID:peer:3zQmExample"), false);
+  assertEquals(hasPrincipalMethod(undefined), false);
 });
 
 test("parseDID splits a DID into its method and identifier", () => {

@@ -7,9 +7,9 @@ import * as ed25519 from "@noble/ed25519";
 import type {
   AsBytes,
   DIDKey,
+  Principal,
   Result,
   Signature,
-  Signer,
   Verifier,
 } from "../interface.ts";
 import {
@@ -19,7 +19,7 @@ import {
   ED25519_ALG,
 } from "./utils.ts";
 
-export class NobleEd25519Signer<ID extends DIDKey> implements Signer<ID> {
+export class NobleEd25519Signer<ID extends DIDKey> implements Principal<ID> {
   /**
    * The key pair, holding material. Immutable through to the bytes, so
    * nothing the constructor was handed, and nothing handed out since, can

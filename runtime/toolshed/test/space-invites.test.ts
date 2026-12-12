@@ -430,7 +430,7 @@ describe("space-invites", () => {
       } finally {
         await client.close();
       }
-      const imported = await Identity.fromPkcs8(f.guest.toPkcs8(), {
+      const imported = await Identity.fromKeyFile(f.guest.toKeyFile(), {
         implementation: "noble",
       });
       expect(

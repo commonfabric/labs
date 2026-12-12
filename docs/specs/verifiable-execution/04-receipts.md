@@ -77,7 +77,11 @@ reasoning without requiring disclosure of the labeled values.
 ### 7.2 Signed Receipts (Future)
 
 A receipt can be made verifiable beyond “server said so” by attaching one or
-more signatures.
+more signatures. Individual commits are never signed
+([`hybrid-identity.md`](../hybrid-identity.md), "What is signed"), so a signed
+receipt is one a signed checkpoint covers: the checkpoint signs the log up to a
+point, over many commits, and the signature structure below is what that
+checkpoint carries.
 
 ```typescript
 // Shown at module scope.

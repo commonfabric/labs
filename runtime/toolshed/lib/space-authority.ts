@@ -1,13 +1,14 @@
 // Is a verified caller entitled to act on a space, and can this deployment
 // actually deliver if it is?
 //
-// This is the answer to the `TODO(auth)` in middlewares/first-party-http-auth.ts:
-// that middleware authenticates a `did:key` and stops. Everything below turns an
-// authenticated principal into an AUTHORIZED one, against the record that already
-// governs space access — the space's own ACL document at `of:<space DID>`
-// (memory/v2/server.ts `aclDocId`). No new trust root, no new proof format: the
-// strength here is inherited from the memory ACL, so it tightens as the platform
-// tightens (see docs/features/self-serve-ingest-channels.md).
+// This is the answer to the `TODO(auth)` in
+// middlewares/first-party-http-auth.ts: that middleware authenticates a
+// principal's DID and stops. Everything below turns an authenticated principal
+// into an AUTHORIZED one, against the record that already governs space access
+// — the space's own ACL document at `of:<space DID>` (memory/v2/server.ts
+// `aclDocId`). No new trust root, no new proof format: the strength here is
+// inherited from the memory ACL, so it tightens as the platform tightens (see
+// docs/features/self-serve-ingest-channels.md).
 //
 // TWO DIFFERENT QUESTIONS, TWO DELIBERATELY DIFFERENT RESOLUTIONS
 //
@@ -54,7 +55,8 @@ import { spaceReaderRole } from "@commonfabric/runner/cfc";
  * case-insensitive filesystem two case-variant DIDs open the SAME engine while
  * deriving DIFFERENT channel ids. This is the narrower question, asked here.
  */
-const SPACE_DID_RE = /^did:key:z[1-9A-HJ-NP-Za-km-z]{20,120}$/;
+const SPACE_DID_RE =
+  /^did:(?:key:z[1-9A-HJ-NP-Za-km-z]{20,120}|peer:3zQm[1-9A-HJ-NP-Za-km-z]{44})$/;
 
 export const isValidSpaceDid = (space: string): space is DID =>
   SPACE_DID_RE.test(space);

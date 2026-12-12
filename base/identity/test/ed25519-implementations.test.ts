@@ -22,12 +22,11 @@ import {
   ED25519_ALG,
   type Ed25519Platform,
   ed25519RawToPkcs8,
-  fromPEM,
   hasEd25519Features,
   isNativeEd25519Supported,
   pkcs8ToEd25519Raw,
-  toPEM,
 } from "../src/ed25519/utils.ts";
+import { readKeyFile } from "../src/key-file.ts";
 import { Identity } from "../src/identity.ts";
 
 const SEED = new Uint8Array(32).fill(3);
@@ -136,14 +135,15 @@ test("Ed25519Signer returns the same DID as its verifier, from either implementa
   expect(native.did()).toBe(noble.did());
 });
 
-test("Ed25519Signer.toPkcs8() returns the PEM of a noble key's seed, and throws for a native key", async () => {
-  const noble = await Ed25519Signer.fromRaw(SEED, { implementation: "noble" });
-  expect(pkcs8ToEd25519Raw(fromPEM(noble.toPkcs8()))).toEqual(SEED);
+test("Identity.toKeyFile() returns the PKCS8 PEM of a noble key's seed, and throws for a native key", async () => {
+  const noble = await Identity.fromRaw(SEED, { implementation: "noble" });
+  const { pkcs8 } = readKeyFile(noble.toKeyFile());
+  expect(pkcs8ToEd25519Raw(pkcs8!)).toEqual(SEED);
   if (!await isNativeEd25519Supported()) return;
 
-  const native = await Ed25519Signer.generate({ implementation: "webcrypto" });
-  expect(() => native.toPkcs8()).toThrow('requires "noble" implementation');
-  expect(() => native.toRaw()).toThrow('requires "noble" implementation');
+  const native = await Identity.generate({ implementation: "webcrypto" });
+  expect(() => native.toKeyFile()).toThrow("holds no seed");
+  expect(() => native.toRaw()).toThrow("holds no seed");
 });
 
 test("Ed25519Signer.generate() returns a noble signer that signs what its verifier accepts", async () => {
@@ -161,7 +161,7 @@ test("Ed25519Signer.fromKeyPair() reconstitutes either implementation from the p
   const noble = await Ed25519Signer.fromRaw(SEED, { implementation: "noble" });
   const fromMaterial = await Ed25519Signer.fromKeyPair(noble.keyPair);
   expect(fromMaterial.did()).toBe(noble.did());
-  expect(fromMaterial.toRaw()).toEqual(SEED);
+  expect(fromMaterial.keyPair.privateKeyBytes.slice()).toEqual(SEED);
   if (!await isNativeEd25519Supported()) return;
 
   const native = await Ed25519Signer.fromRaw(SEED, {
@@ -232,7 +232,7 @@ test("NobleEd25519Signer.sign() returns the failure as an error rather than thro
   expect(result.error).toBeInstanceOf(Error);
 });
 
-test("Identity.derive() throws the error its signer fails with", async () => {
+test("Identity.legacyDerivedDid() throws the error its signer fails with", async () => {
   const { keyPair } = await NobleEd25519Signer.fromRaw(SEED);
   const identity = await Identity.fromKeyPair(
     new FabricKeyPair(
@@ -242,14 +242,14 @@ test("Identity.derive() throws the error its signer fails with", async () => {
     ),
   );
 
-  await expect(identity.derive("child")).rejects.toThrow();
+  await expect(identity.legacyDerivedDid("child")).rejects.toThrow();
   expect(identity.did()).toBe((await Identity.fromRaw(SEED)).did());
 });
 
-test("Identity.toPkcs8() returns what `Identity.fromPkcs8()` reads back as the same identity", async () => {
+test("Identity.toKeyFile() returns what `Identity.fromKeyFile()` reads back as the same identity", async () => {
   const identity = await Identity.fromRaw(SEED, { implementation: "noble" });
 
-  const restored = await Identity.fromPkcs8(identity.toPkcs8());
+  const restored = await Identity.fromKeyFile(identity.toKeyFile());
 
   expect(restored.did()).toBe(identity.did());
 });
@@ -271,96 +271,4 @@ test("pkcs8ToEd25519Raw() throws for bytes of the wrong length or with another p
     "Invalid key length.",
   );
   expect(() => pkcs8ToEd25519Raw(otherPrefix)).toThrow("Invalid key prefix.");
-});
-
-//
-// PEM
-//
-
-/** A PKCS8 key file whose body carries the multibase prefix `M`. */
-const MULTIBASE_PEM = `-----BEGIN PRIVATE KEY-----
-MMC4CAQAwBQYDK2VwBCIEICWSvx4QOW+mogjWSsjInQaPpmjErsDBqf2ZOoK+Y4IO
------END PRIVATE KEY-----`;
-const MULTIBASE_PEM_DID =
-  "did:key:z6MkspRA3aXp7T1GmTo92Q33EV33oJSNDzaoKkFUV5WkW9NC";
-
-test("toPEM() writes padded base64 that a standard decoder reads, in lines of 64 characters", () => {
-  const pkcs8 = ed25519RawToPkcs8(SEED);
-  const lines = new TextDecoder().decode(toPEM(pkcs8)).split("\n");
-
-  expect(lines).toEqual([
-    "-----BEGIN PRIVATE KEY-----",
-    "MC4CAQAwBQYDK2VwBCIEIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD",
-    "-----END PRIVATE KEY-----",
-  ]);
-  expect(Uint8Array.from(atob(lines[1]), (c) => c.charCodeAt(0))).toEqual(
-    pkcs8,
-  );
-
-  const long = new Uint8Array(100).map((_, i) => i);
-  const longLines = new TextDecoder().decode(toPEM(long)).split("\n");
-  expect(longLines.map((line) => line.length)).toEqual([27, 64, 64, 8, 25]);
-  expect(longLines[3].endsWith("==")).toBe(true);
-  expect(fromPEM(toPEM(long))).toEqual(long);
-
-  const empty = new Uint8Array();
-  expect(new TextDecoder().decode(toPEM(empty))).toBe(
-    "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----",
-  );
-  expect(fromPEM(toPEM(empty))).toEqual(empty);
-});
-
-test("fromPEM() reads a body with the multibase prefix `M` as the same bytes as one without", async () => {
-  const standard = MULTIBASE_PEM.replace("\nMMC4C", "\nMC4C");
-
-  expect(fromPEM(new TextEncoder().encode(standard))).toEqual(
-    fromPEM(new TextEncoder().encode(MULTIBASE_PEM)),
-  );
-  expect((await Identity.fromPkcs8(new TextEncoder().encode(standard))).did())
-    .toBe(MULTIBASE_PEM_DID);
-  expect(
-    (await Identity.fromPkcs8(new TextEncoder().encode(MULTIBASE_PEM))).did(),
-  ).toBe(MULTIBASE_PEM_DID);
-});
-
-test("fromPEM() returns the body of the first block, ignoring text around it, and throws for input with no block", () => {
-  const pkcs8 = ed25519RawToPkcs8(SEED);
-  const pem = new TextDecoder().decode(toPEM(pkcs8));
-  const other = new TextDecoder().decode(toPEM(new Uint8Array([1, 2, 3])));
-  const body = pem.split("\n")[1];
-
-  expect(fromPEM(new TextEncoder().encode(`Key:\n${pem}\n${other}\n`)))
-    .toEqual(pkcs8);
-  expect(() =>
-    fromPEM(
-      new TextEncoder().encode(`${other.replace("AQID", "AQ-D")}\n${pem}`),
-    )
-  ).toThrow("The PEM body is not padded base64.");
-  expect(() => fromPEM(new TextEncoder().encode(body))).toThrow(
-    "The input holds no PEM private key.",
-  );
-  expect(() =>
-    fromPEM(new TextEncoder().encode(pem.replace("-----END", "----END")))
-  ).toThrow("The input holds no PEM private key.");
-});
-
-test("fromPEM() throws for a body that is not padded base64, with or without the prefix", () => {
-  const pem = new TextDecoder().decode(toPEM(new Uint8Array([1, 2, 3, 4])));
-  expect(pem).toContain("\nAQIDBA==\n");
-
-  for (
-    const body of [
-      "AAQIDBA==", // one extra character other than `M`
-      "MAQ==IDBA", // the prefix, then `=` inside the body
-      "AQ==IDBA", // `=` inside the body
-      "AQIDBA", // no padding
-      "AQIDBA=", // too little padding
-      "AQID*A==", // a character outside the alphabet
-    ]
-  ) {
-    expect(() =>
-      fromPEM(new TextEncoder().encode(pem.replace("AQIDBA==", body)))
-    )
-      .toThrow("The PEM body is not padded base64.");
-  }
 });

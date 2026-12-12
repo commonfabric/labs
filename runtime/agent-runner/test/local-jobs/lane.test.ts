@@ -1656,9 +1656,9 @@ describe("local-jobs/lane", () => {
       const identityKey = async () => {
         const dir = await Deno.makeTempDir({ prefix: "local-job-lane-" });
         const path = join(dir, "identity.key");
-        const pkcs8 = await Identity.generatePkcs8();
+        const pkcs8 = await Identity.generateKeyFile();
         await Deno.writeFile(path, pkcs8);
-        const did = (await Identity.fromPkcs8(pkcs8)).did();
+        const did = (await Identity.fromKeyFile(pkcs8)).did();
         return { dir, path, did };
       };
 

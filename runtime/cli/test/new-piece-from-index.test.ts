@@ -705,9 +705,9 @@ describe("piece new --from-index", () => {
     beforeEach(async () => {
       dir = await Deno.makeTempDir();
       keyPath = join(dir, "space.key");
-      const pkcs8 = await Identity.generatePkcs8();
+      const pkcs8 = await Identity.generateKeyFile();
       await Deno.writeFile(keyPath, pkcs8);
-      signer = await Identity.fromPkcs8(pkcs8);
+      signer = await Identity.fromKeyFile(pkcs8);
       index = new FakePatternIndex();
       server = Deno.serve(
         { hostname: "127.0.0.1", port: 0, onListen: () => {} },

@@ -284,6 +284,69 @@ describe("first-party toolshed HTTP request proofs", () => {
     ).not.toContain("alg=");
   });
 
+  describe("hybrid signers", () => {
+    const mldsa65Did = Identity.fromMldsa65Seed(
+      new Uint8Array(32).fill(41),
+    );
+
+    const signedAs = async (identity: Identity) =>
+      new Request("http://toolshed.test/api/agent-tools/web-search", {
+        method: "POST",
+        headers: await signFirstPartyHttpRequest({
+          url: new URL("http://toolshed.test/api/agent-tools/web-search"),
+          method: "POST",
+          signer: identity,
+          nowSeconds: NOW_SECONDS,
+        }),
+      });
+
+    it("accepts an ML-DSA-65 principal's proof, which names its kind", async () => {
+      const request = await signedAs(mldsa65Did);
+      expect(request.headers.get(FIRST_PARTY_HTTP_AUTH_HEADERS.auth))
+        .toContain("proof-kind=mldsa65");
+      const verified = await verifyFirstPartyHttpRequest({
+        request,
+        nowSeconds: NOW_SECONDS,
+      });
+      expect(verified.userDid).toBe(mldsa65Did.did());
+    });
+
+    it("accepts a bound Ed25519 principal's proof as that principal", async () => {
+      const bound = await Identity.fromPassphrase("toolshed http auth test", {
+        ed25519Signing: "mldsa65",
+        mldsa65Seed: new Uint8Array(32).fill(99),
+      });
+      const verified = await verifyFirstPartyHttpRequest({
+        request: await signedAs(bound),
+        nowSeconds: NOW_SECONDS,
+      });
+      expect(verified.userDid).toBe(signer.did());
+    });
+
+    it("rejects a proof whose length is not of the kind it names", async () => {
+      const request = await signedAs(mldsa65Did);
+      const auth = request.headers.get(FIRST_PARTY_HTTP_AUTH_HEADERS.auth)!;
+      request.headers.set(
+        FIRST_PARTY_HTTP_AUTH_HEADERS.auth,
+        auth.replace("proof-kind=mldsa65", "proof-kind=ed25519"),
+      );
+      await expectAuthReject(
+        request,
+        "request proof is not of the kind it names",
+      );
+    });
+
+    it("rejects a proof kind it does not know", async () => {
+      await expectAuthReject(
+        requestWithAuth(
+          validAuthHeader().replace("proof-kind=ed25519", "proof-kind=rsa"),
+          { [FIRST_PARTY_HTTP_AUTH_HEADERS.userDid]: signer.did() },
+        ),
+        "request proof is not of the kind it names",
+      );
+    });
+  });
+
   it("rejects requests without a proof", async () => {
     await expectAuthReject(
       new Request("http://toolshed.test/api/agent-tools/web-search", {
@@ -347,6 +410,7 @@ describe("first-party toolshed HTTP request proofs", () => {
       }) as BodyInit,
       signer: {
         did: () => signer.did(),
+        signatureKind: "ed25519",
         sign: () => {
           signCalled = true;
           return { ok: new Uint8Array() };
@@ -696,14 +760,14 @@ describe("first-party toolshed HTTP request proofs", () => {
         validAuthHeader().replace("proof-kind=ed25519", "proof-kind=rsa"),
         { [FIRST_PARTY_HTTP_AUTH_HEADERS.userDid]: signer.did() },
       ),
-      "unsupported first-party proof algorithm",
+      "request proof is not of the kind it names",
     );
 
     await expectAuthReject(
       requestWithAuth(validAuthHeader("did:web:example"), {
         [FIRST_PARTY_HTTP_AUTH_HEADERS.userDid]: "did:web:example",
       }),
-      "first-party auth DID must be a did:key",
+      "first-party auth DID must be a principal's DID",
     );
 
     await expectAuthReject(
@@ -790,16 +854,18 @@ describe("first-party toolshed HTTP request proofs", () => {
       method: "POST",
       signer: {
         did: () => "did:web:example",
+        signatureKind: "ed25519",
         sign: () => ({ ok: new Uint8Array() }),
       },
       nowSeconds: NOW_SECONDS,
-    }, "first-party HTTP authentication requires did:key signers");
+    }, "first-party HTTP authentication requires a principal's DID as signer");
 
     await expectSignReject({
       url: new URL("http://toolshed.test/api/agent-tools/web-search"),
       method: "POST",
       signer: {
         did: () => signer.did(),
+        signatureKind: "ed25519",
         sign: () => ({ error: new Error("signing failed") }),
       },
       nowSeconds: NOW_SECONDS,

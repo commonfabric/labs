@@ -52,7 +52,7 @@ export async function pairWithLoom(
   const { pkcs8, did } = await redeem(request);
   let identity: Identity;
   try {
-    identity = await Identity.fromPkcs8(pkcs8);
+    identity = await Identity.fromKeyFile(pkcs8);
   } catch (error) {
     throw new LoomPairingError(
       "invalid-response",

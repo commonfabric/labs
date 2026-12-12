@@ -4,7 +4,7 @@
  */
 
 import { debugStr } from "@commonfabric/data-model";
-import { isDIDKey } from "@commonfabric/identity/did";
+import { hasPrincipalMethod } from "@commonfabric/identity/did";
 import { type MemorySpace, normalizeSpaceHost } from "@commonfabric/runner";
 import { isPlainObject } from "@commonfabric/js-values/types";
 
@@ -23,9 +23,12 @@ export const validateHarnessForeignSpaces = (
   }
   const routes: Record<string, string> = {};
   for (const [space, host] of Object.entries(value)) {
-    if (!isDIDKey(space) || space === "did:key:" || /\s/.test(space)) {
+    if (
+      !hasPrincipalMethod(space) || space === "did:key:" ||
+      space === "did:peer:3" || /\s/.test(space)
+    ) {
       throw new Error(
-        debugStr`Foreign space must be a \`did:key\`: $quote${space}`,
+        debugStr`Foreign space must be a principal's DID: $quote${space}`,
       );
     }
     if (typeof host !== "string") {

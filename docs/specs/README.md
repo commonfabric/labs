@@ -24,6 +24,9 @@ decision is reversed or superseded).
 
 - [Random space identities](random-space-identities.md) (proposed; active
   deployment direction)
+- [Post-quantum identities](hybrid-identity.md) (active): ML-DSA-65 keys, their
+  `did:peer:3` identifiers, principal signatures, and the binding that moves an
+  Ed25519 principal onto an ML-DSA-65 key
 - [Common Fabric URLs](fabric-urls.md) (concept; no deployment planned)
 
 ### Pattern construction and authoring

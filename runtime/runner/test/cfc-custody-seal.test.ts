@@ -2964,6 +2964,8 @@ describe("cfc-custody-seal", () => {
       signEntryKey: Signer["sign"],
     ): Signer => ({
       did: () => identity.did(),
+      signatureKind: identity.signatureKind,
+      namedSecret: (label: string) => identity.namedSecret(label),
       verifier: identity.verifier,
       keyPair: identity.keyPair,
       sign: <T>(payload: AsBytes<T>) =>

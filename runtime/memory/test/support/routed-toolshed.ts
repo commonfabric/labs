@@ -1,6 +1,6 @@
 /** Disposable real toolshed protocol fixture for the Rust router exercise. */
 
-import { Identity, isCanonicalEd25519DID } from "@commonfabric/identity";
+import { Identity, isPrincipalDID } from "@commonfabric/identity";
 import { toFileUrl } from "@std/path";
 
 import { setModernCellRepConfig } from "@commonfabric/data-model/cell-rep";
@@ -134,7 +134,7 @@ export async function startRoutedToolshed(config: RoutedToolshedFixture) {
     acl: { mode: "enforce" },
     requireExplicitAcl: true,
     ownsSpace: (space) =>
-      isCanonicalEd25519DID(space) && ownership(space) !== undefined,
+      isPrincipalDID(space) && ownership(space) !== undefined,
     createsSpace: (space) =>
       JSON.parse(Deno.readTextFileSync(config.directory)).spaces[space] ===
         undefined,

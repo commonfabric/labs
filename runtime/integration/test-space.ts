@@ -57,8 +57,14 @@ export async function createLegacyTestSpace(
   name: string,
   options: { apiUrl?: string | URL } = {},
 ): Promise<DID> {
-  const key = await (await Identity.fromPassphrase(LEGACY_SPACE_PASSPHRASE))
-    .derive(name);
+  const root = await Identity.fromPassphrase(LEGACY_SPACE_PASSPHRASE);
+  const signed = await root.sign(new TextEncoder().encode(name));
+  if (signed.error) throw signed.error;
+  const key = await Identity.fromRaw(
+    new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new Uint8Array(signed.ok)),
+    ),
+  );
   const space = key.did();
   if (space !== await legacySpaceDid(name)) {
     throw new Error(

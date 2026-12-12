@@ -141,9 +141,9 @@ describe("pattern", () => {
     beforeEach(async () => {
       dir = await Deno.makeTempDir();
       keyPath = join(dir, "me.key");
-      const pkcs8 = await Identity.generatePkcs8();
+      const pkcs8 = await Identity.generateKeyFile();
       await Deno.writeFile(keyPath, pkcs8);
-      signer = await Identity.fromPkcs8(pkcs8);
+      signer = await Identity.fromKeyFile(pkcs8);
       index = new FakePatternIndex();
       store = new PatternIndexStore(join(dir, "store"));
       rendered = [];

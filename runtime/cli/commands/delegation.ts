@@ -1,7 +1,10 @@
 import { Command, ValidationError } from "@cliffy/command";
 import { Table } from "@cliffy/table";
-import { type DIDKey, encodeDelegationChains } from "@commonfabric/identity";
-import { isDIDKey } from "@commonfabric/identity/did";
+import {
+  encodeDelegationChains,
+  type PrincipalDID,
+} from "@commonfabric/identity";
+import { hasPrincipalMethod } from "@commonfabric/identity/did";
 import type { MemorySpace } from "@commonfabric/runner";
 
 import { cliText } from "../lib/cli-name.ts";
@@ -85,13 +88,13 @@ export async function delegationIssueAction(
     // issuer is, so the identity is loaded for signing on its own.
     const signer = await loadIdentity(config.identity);
     const space = pieces.getSpace();
-    if (!isDIDKey(space)) {
-      throw new Error(`The space ${space} is not a did:key`);
+    if (!hasPrincipalMethod(space)) {
+      throw new Error(`The space ${space} is not a principal's DID`);
     }
     const chain = await issueDelegationChain({
       signer,
       space,
-      to: options.to as DIDKey,
+      to: options.to as PrincipalDID,
       held: pieces.runtime.storageManager.delegationChainFor?.(space) ?? [],
       expiresAt,
     });

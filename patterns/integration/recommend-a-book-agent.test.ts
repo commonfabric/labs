@@ -30,10 +30,10 @@ describe("recommend-a-book visitor agent", () => {
       });
       const ownerKey = join(evidence, "owner.key");
       const visitorKey = join(evidence, "visitor.key");
-      await Deno.writeFile(ownerKey, await Identity.generatePkcs8(), {
+      await Deno.writeFile(ownerKey, await Identity.generateKeyFile(), {
         createNew: true,
       });
-      await Deno.writeFile(visitorKey, await Identity.generatePkcs8(), {
+      await Deno.writeFile(visitorKey, await Identity.generateKeyFile(), {
         createNew: true,
       });
       const owner = await loadIdentity(ownerKey);

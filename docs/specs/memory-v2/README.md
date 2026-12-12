@@ -268,8 +268,10 @@ Current implementation note:
 - a never-ACL'd populated space is temporarily authenticated-public READ/WRITE;
   a fresh space is READ-only until genesis, and malformed/ownerless/retracted
   ACL state fails closed
-- signed per-commit invocation / authorization metadata remains deferred until
-  transport-level verification lands
+- no commit is signed on its own: a commit is attributed to the session that
+  wrote it, whose opening is signed, and verifiable history will come from
+  signed checkpoints over many commits
+  ([`hybrid-identity.md`](../hybrid-identity.md), "What is signed")
 
 The semantic JSON write path itself is seq-addressed rather than hash-addressed.
 

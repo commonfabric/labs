@@ -122,7 +122,9 @@ changes, and no reliance on institutional memory.
 
 - Each space is itself a DID (often `did:key`)
 - The **initial commit** for a space establishes the root of trust
-- For full trust anchoring, the genesis commit SHOULD be signed by the space DID
+- The genesis commit is not signed, since no commit is
+  ([`hybrid-identity.md`](../hybrid-identity.md), "What is signed"); the space's
+  trust is anchored by the root delegation its own key signs
 
 ### 9.5 Verification of Authorization
 

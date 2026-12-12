@@ -1,13 +1,13 @@
 import { assertEquals, assertNotEquals, assertRejects } from "@std/assert";
 
-import { Identity } from "../src/identity.ts";
 import { legacySpaceDid } from "../src/legacy-space.ts";
 import { test } from "@commonfabric/test-support/test";
 
-test("legacySpaceDid returns the DID the published derivation gives the name", async () => {
-  const derived = await (await Identity.fromPassphrase("common user"))
-    .derive("team-lunch");
-  assertEquals(await legacySpaceDid("team-lunch"), derived.did());
+test("legacySpaceDid returns the DID the published derivation has always given the name", async () => {
+  assertEquals(
+    await legacySpaceDid("team-lunch"),
+    "did:key:z6MkhAKxuP8cXuDNjyUJ2xgmjjgENQGm7zzo5Tg3V7vyYnzr",
+  );
 });
 
 test("legacySpaceDid returns one DID per name, whoever asks", async () => {

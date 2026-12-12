@@ -49,7 +49,9 @@ describe("temp-identity", () => {
     it("writes a keyfile the identity parses back out of", async () => {
       await using temp = await writeTempIdentity();
 
-      const reloaded = await Identity.fromPkcs8(await Deno.readFile(temp.path));
+      const reloaded = await Identity.fromKeyFile(
+        await Deno.readFile(temp.path),
+      );
       expect(reloaded.did()).toBe(temp.identity.did());
     });
 

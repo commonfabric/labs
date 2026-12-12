@@ -1,5 +1,5 @@
 /** Private invitation records share the space engine's ACL transaction. */
-import { isDIDKey } from "@commonfabric/identity/did";
+import { hasPrincipalMethod } from "@commonfabric/identity/did";
 import { isPlainObject } from "@commonfabric/js-values/types";
 import {
   type ACL,
@@ -368,8 +368,8 @@ export function applyInvite(
     const { space, principal } = request;
     const now = typeof request.now === "function" ? request.now() : request.now;
     if (
-      !Number.isSafeInteger(now) || now < 0 || !isDIDKey(principal) ||
-      !isDIDKey(space)
+      !Number.isSafeInteger(now) || now < 0 || !hasPrincipalMethod(principal) ||
+      !hasPrincipalMethod(space)
     ) {
       throw new SpaceInviteError("invalid-request");
     }

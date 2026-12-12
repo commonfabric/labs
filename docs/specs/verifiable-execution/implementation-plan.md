@@ -219,12 +219,12 @@ interface Receipt {
     activity: { reads: Address[]; writes: Address[] };
     inputRefs: Reference<Fact>[];
   };
-
-  // Signature
-  signature: Signature<Receipt>;
-  issuer: DID;
 }
 ```
+
+A receipt carries no signature of its own: individual commits are never signed
+([`hybrid-identity.md`](../hybrid-identity.md), "What is signed"), and a
+receipt is verified through the signed checkpoint that covers it.
 
 **Files to modify:**
 
@@ -258,7 +258,7 @@ interface ClientCommit {
 ```typescript
 // Shown at module scope.
 interface CommitLogEntry {
-  original: SignedClientCommit;
+  original: ClientCommit;
   resolution: {
     since: number;
     commitResolutions: Map<Reference<Commit>, number>;

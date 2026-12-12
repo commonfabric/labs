@@ -28,7 +28,9 @@ describe("identity", () => {
   async function writeKeyfile(path: string): Promise<string> {
     const pkcs8 = await pkcs8FromEntropy();
     await Deno.writeTextFile(path, pkcs8);
-    const identity = await Identity.fromPkcs8(new TextEncoder().encode(pkcs8));
+    const identity = await Identity.fromKeyFile(
+      new TextEncoder().encode(pkcs8),
+    );
     return identity.did();
   }
 

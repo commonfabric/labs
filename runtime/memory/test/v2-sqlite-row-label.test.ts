@@ -580,6 +580,87 @@ test("did:key protocol does NOT normalize case (base58 is case-sensitive)", () =
   assertEquals(res.confidentiality, [user("did:key:z6MkExAmPlE")]);
 });
 
+// A column of readers holding principals of either method: Ed25519 `did:key`s
+// and ML-DSA-65 keys' `did:peer:3`s (docs/specs/hybrid-identity.md).
+const ED25519_READER =
+  "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+const MLDSA65_READER =
+  "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
+const PRINCIPAL_DIDS =
+  /did:key:z6Mk[1-9A-HJ-NP-Za-km-z]{44}|did:peer:3zQm[1-9A-HJ-NP-Za-km-z]{44}/g;
+
+function readersSpec(): RowLabelSpec {
+  return table(
+    { readers: "text" },
+    (f) => ({
+      confidentiality: principal(match(f.readers, PRINCIPAL_DIDS, { min: 1 })),
+    }),
+  ).rowLabel as RowLabelSpec;
+}
+
+function readersOf(readers: string): unknown[] {
+  const res = evaluateRowLabel(readersSpec(), { readers }, {});
+  if ("error" in res) throw new Error(res.error);
+  return res.confidentiality;
+}
+
+test("a whole-DID principal term labels a row shared with an ML-DSA-65 principal only", () => {
+  assertEquals(readersOf(MLDSA65_READER), [user(MLDSA65_READER)]);
+});
+
+test("a whole-DID principal term labels a row shared with an Ed25519 principal only", () => {
+  assertEquals(readersOf(ED25519_READER), [user(ED25519_READER)]);
+});
+
+test("a whole-DID principal term labels a row shared with principals of both methods", () => {
+  assertEquals(readersOf(`${ED25519_READER}, ${MLDSA65_READER}`), [
+    user(ED25519_READER),
+    user(MLDSA65_READER),
+  ]);
+});
+
+test("a term per method refuses a row holding only the other method's principal", () => {
+  // Why the whole-DID form exists: strict-if-present refuses each per-method
+  // term on a populated column it matches nothing in.
+  const spec = table(
+    { readers: "text" },
+    (f) => ({
+      confidentiality: all(
+        principal("key", match(f.readers, /did:key:(z6Mk\w+)/g, { group: 1 })),
+        principal(
+          "peer",
+          match(f.readers, /did:peer:(3zQm\w+)/g, { group: 1 }),
+        ),
+      ),
+    }),
+  ).rowLabel as RowLabelSpec;
+  const res = evaluateRowLabel(spec, { readers: MLDSA65_READER }, {});
+  assert("error" in res);
+  assert(res.error.includes("strict-if-present"));
+});
+
+test("a whole-DID principal term refuses a row whose matched value is not a DID", () => {
+  const spec = table(
+    { readers: "text" },
+    (f) => ({ confidentiality: principal(match(f.readers, /\S+/g)) }),
+  ).rowLabel as RowLabelSpec;
+  const res = evaluateRowLabel(spec, { readers: "z6MkNoMethod" }, {});
+  assert("error" in res);
+  assert(res.error.includes("not a whole DID"));
+});
+
+test("principal() throws for a protocol given after a match term", () => {
+  assertThrows(
+    () =>
+      principal(
+        match({ field: "readers" }, PRINCIPAL_DIDS),
+        match({ field: "readers" }, PRINCIPAL_DIDS),
+      ),
+    TypeError,
+    "takes a protocol before its match term",
+  );
+});
+
 test("empty optional field contributes nothing (cc-only / bcc-only mail is legal)", () => {
   const { confidentiality } = evalEmail({
     from: "alice@a.example",

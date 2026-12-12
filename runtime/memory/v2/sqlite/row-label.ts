@@ -21,6 +21,7 @@
 import type { FabricPlainObject, FabricValue } from "@commonfabric/api";
 import type { MutableFabricPlainObjectLayer } from "@commonfabric/data-model";
 import { CFC_ATOM_TYPE } from "@commonfabric/api/cfc";
+import { isWellFormedDID, parseDID } from "@commonfabric/identity/did";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { sqlAffinity } from "./columns.ts";
 
@@ -115,20 +116,37 @@ export function whenMatches(
 /** A reader `User(did:<protocol>:<v>)` for each extracted `v` (distributes
  *  over the match list); in an integrity position, the bare DID is the
  *  provenance subject. Normalization is protocol-implied: mailto/web lowercase+trim,
- *  did:key untouched (base58 is case-sensitive), unknown protocols identity. */
+ *  did:key untouched (base58 is case-sensitive), unknown protocols identity.
+ *
+ *  Given only a match term, each extracted value is a whole DID, whose own
+ *  method is its protocol: one term then reads a column holding principals of
+ *  more than one method, such as Ed25519 `did:key`s beside ML-DSA-65 keys'
+ *  `did:peer:3`s, which a term per method could not, since each would fail
+ *  strict-if-present on the other's values. */
 export function principal(
-  protocol: string,
-  of: { match: FabricPlainObject },
+  protocolOrOf: string | { match: FabricPlainObject },
+  of?: { match: FabricPlainObject },
 ): { principal: FabricPlainObject } {
-  if (typeof protocol !== "string" || !/^[a-z][a-z0-9.+-]*$/.test(protocol)) {
+  if (typeof protocolOrOf !== "string") {
+    if (of !== undefined) {
+      throw new TypeError("principal() takes a protocol before its match term");
+    }
+    assertMatchTerm(protocolOrOf);
+    return { principal: { of: protocolOrOf } };
+  }
+  if (!/^[a-z][a-z0-9.+-]*$/.test(protocolOrOf)) {
     throw new TypeError(
-      `principal(): invalid DID protocol ${JSON.stringify(protocol)}`,
+      `principal(): invalid DID protocol ${JSON.stringify(protocolOrOf)}`,
     );
   }
+  assertMatchTerm(of);
+  return { principal: { protocol: protocolOrOf, of } };
+}
+
+function assertMatchTerm(of: unknown): void {
   if (!isObjectNotArray(of) || !isObjectNotArray(of.match)) {
     throw new TypeError("principal() takes a match(...) term");
   }
-  return { principal: { protocol, of } };
 }
 
 /** The db's owner — the principal that created the SqliteDb cell, resolved
@@ -348,10 +366,15 @@ function validatePrincipalNode(
   node: unknown,
   columns: ReadonlySet<string>,
 ): string | undefined {
-  if (!isObjectNotArray(node) || typeof node.protocol !== "string") {
+  if (
+    !isObjectNotArray(node) ||
+    (node.protocol !== undefined && typeof node.protocol !== "string")
+  ) {
     return "malformed principal node";
   }
-  if (!/^[a-z][a-z0-9.+-]*$/.test(node.protocol)) {
+  if (
+    node.protocol !== undefined && !/^[a-z][a-z0-9.+-]*$/.test(node.protocol)
+  ) {
     return `invalid DID protocol ${JSON.stringify(node.protocol)}`;
   }
   const of = node.of;
@@ -796,11 +819,26 @@ function evalPrincipal(
   node: Record<string, unknown>,
   row: Record<string, unknown>,
 ): string[] {
-  const protocol = node.protocol as string;
+  const protocol = node.protocol as string | undefined;
   const of = node.of as { match: Record<string, unknown> };
-  return evalMatch(of.match, row).map(
-    (v) => `did:${protocol}:${normalizeForProtocol(protocol, v)}`,
-  );
+  return evalMatch(of.match, row).map((v) => {
+    if (protocol !== undefined) {
+      return `did:${protocol}:${normalizeForProtocol(protocol, v)}`;
+    }
+    // A whole DID names its own method. A value that is not one would label
+    // the row with a reader nobody is, so refuse it as strict-if-present
+    // refuses a value that matched nothing.
+    const parsed = isWellFormedDID(v) ? parseDID(v) : undefined;
+    if (parsed === undefined) {
+      return fail(
+        `principal() matched ${JSON.stringify(v)}, which is not a whole DID ` +
+          "— refusing to label the row with it",
+      );
+    }
+    return `did:${parsed.method}:${
+      normalizeForProtocol(parsed.method, parsed.id)
+    }`;
+  });
 }
 
 // A reader, as a confidentiality alternative, is the structured

@@ -93,8 +93,8 @@ describe("cli", () => {
 
   beforeEach(async () => {
     directory = await Deno.makeTempDir({ prefix: "pattern-index-cli-" });
-    const key = await Identity.generatePkcs8();
-    did = (await Identity.fromPkcs8(key)).did();
+    const key = await Identity.generateKeyFile();
+    did = (await Identity.fromKeyFile(key)).did();
     await Deno.writeFile(`${directory}/identity.key`, key);
     calls = [];
     reply = () => Response.json({ ok: true });

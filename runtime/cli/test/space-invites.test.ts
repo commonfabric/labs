@@ -46,7 +46,7 @@ async function inviteCli(
   ));
   stack.use(stub(console, "error", () => {}));
   const keyPath = `${directory}/identity.key`;
-  await Deno.writeFile(keyPath, signer.toPkcs8());
+  await Deno.writeFile(keyPath, signer.toKeyFile());
   const requests: { operation: string; body: Record<string, unknown> }[] = [];
   const outputs: string[] = [];
   stack.use(stub(console, "log", (value: string) => {
@@ -186,7 +186,7 @@ describe("space invite", () => {
     });
     const directory = await Deno.makeTempDir();
     const identity = `${directory}/identity.key`;
-    await Deno.writeFile(identity, signer.toPkcs8());
+    await Deno.writeFile(identity, signer.toKeyFile());
     const getEnv = Deno.env.get.bind(Deno.env);
     using _state = stub(
       Deno.env,
@@ -298,7 +298,7 @@ describe("space invite", () => {
     const directory = await Deno.makeTempDir();
     const identity = `${directory}/identity.key`;
     const requestFile = `${directory}/prepared.json`;
-    await Deno.writeFile(identity, signer.toPkcs8());
+    await Deno.writeFile(identity, signer.toKeyFile());
     using _output = stub(console, "log", () => {});
     using _error = stub(console, "error", () => {});
     using http = stub(globalThis, "fetch", async (input, init) => {
@@ -356,11 +356,11 @@ describe("space invite", () => {
       const otherSigner = await Identity.fromPassphrase("other CLI owner", {
         implementation: "noble",
       });
-      await Deno.writeFile(identity, otherSigner.toPkcs8());
+      await Deno.writeFile(identity, otherSigner.toKeyFile());
       await expect(run("https://fabric.example", signer.did())).rejects.toThrow(
         "request file does not match",
       );
-      await Deno.writeFile(identity, signer.toPkcs8());
+      await Deno.writeFile(identity, signer.toKeyFile());
       await Deno.writeTextFile(requestFile, "private malformed credentials");
       await expect(run("https://fabric.example", signer.did())).rejects.toThrow(
         "Invalid invitation request file",
@@ -385,7 +385,7 @@ describe("space invite", () => {
     const nonprivate = `${directory}/public.json`;
     const childDirectory = `${directory}/directory`;
     await Deno.mkdir(childDirectory, { mode: 0o700 });
-    await Deno.writeFile(identity, signer.toPkcs8());
+    await Deno.writeFile(identity, signer.toKeyFile());
     await Deno.writeTextFile(target, "private existing data", { mode: 0o600 });
     await Deno.symlink(target, symlink);
     await Deno.writeTextFile(nonprivate, "existing data", { mode: 0o644 });
@@ -439,7 +439,7 @@ describe("space invite", () => {
       const publicDirectory = `${directory}/public`;
       const requestFile = `${directory}/prepared.json`;
       const replacement = `${directory}/replacement.json`;
-      await Deno.writeFile(identity, signer.toPkcs8());
+      await Deno.writeFile(identity, signer.toKeyFile());
       await Deno.mkdir(publicDirectory, { mode: 0o755 });
       await Deno.chmod(publicDirectory, 0o755);
       const saved = {
@@ -539,7 +539,7 @@ describe("space invite", () => {
     );
     const directory = await Deno.makeTempDir();
     const identity = `${directory}/identity.key`;
-    await Deno.writeFile(identity, signer.toPkcs8());
+    await Deno.writeFile(identity, signer.toKeyFile());
     let state: string | undefined;
     const getEnv = Deno.env.get.bind(Deno.env);
     using _state = stub(Deno.env, "get", (name) => {
@@ -597,7 +597,7 @@ describe("space invite", () => {
     const directory = await Deno.makeTempDir();
     const identity = `${directory}/identity.key`;
     const requestFile = `${directory}/prepared.json`;
-    await Deno.writeFile(identity, signer.toPkcs8());
+    await Deno.writeFile(identity, signer.toKeyFile());
     const valid = {
       version: 1,
       host: "https://fabric.example",
@@ -658,7 +658,7 @@ describe("space invite", () => {
     });
     const directory = await Deno.makeTempDir();
     const identity = `${directory}/identity.key`;
-    await Deno.writeFile(identity, signer.toPkcs8());
+    await Deno.writeFile(identity, signer.toKeyFile());
     using http = stub(
       globalThis,
       "fetch",
@@ -967,7 +967,7 @@ describe("space invite", () => {
       implementation: "noble",
     });
     const keyPath = await Deno.makeTempFile();
-    await Deno.writeFile(keyPath, signer.toPkcs8());
+    await Deno.writeFile(keyPath, signer.toKeyFile());
     using fetchStub = stub(
       globalThis,
       "fetch",

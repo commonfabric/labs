@@ -49,7 +49,10 @@
 
 import { CFC_ATOM_TYPE, type CfcAtom } from "@commonfabric/api/cfc";
 import { type FabricValue, valueEqual } from "@commonfabric/data-model";
-import { isWellFormedDID } from "@commonfabric/identity/did";
+import {
+  hasPrincipalMethod,
+  isWellFormedDID,
+} from "@commonfabric/identity/did";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { yieldToEventLoop } from "@commonfabric/async/sleep";
 
@@ -107,13 +110,12 @@ export const isRespelled = (engine: Engine.Engine): boolean =>
   isMigrationDone(engine, BARE_DID_RESPELLING.name);
 
 /**
- * Whether `atom` is a bare `did:key` DID: the method every principal this
- * runtime mints is named by, in DID Core syntax. A string of another method,
- * or a malformed one, is no principal's spelling and admits no reader, so it
- * stays as stored.
+ * Whether `atom` is a bare DID of a method a principal's DID has, in DID Core
+ * syntax. A string of another method, or a malformed one, is no principal's
+ * spelling and admits no reader, so it stays as stored.
  */
 const isBareDidAtom = (atom: unknown): atom is string =>
-  isWellFormedDID(atom) && atom.startsWith("did:key:");
+  isWellFormedDID(atom) && hasPrincipalMethod(atom);
 
 /** `atom` respelled as `User{subject}` when it is a bare DID. */
 const respellAtom = (atom: CfcAtom): CfcAtom =>

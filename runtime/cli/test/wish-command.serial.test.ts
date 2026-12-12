@@ -48,9 +48,9 @@ function stubDeps(result: WishReadResult, throws?: Error): {
 
 async function makeTempKeyFile(): Promise<{ path: string; did: string }> {
   const path = await Deno.makeTempFile({ suffix: ".key" });
-  const pkcs8 = await Identity.generatePkcs8();
+  const pkcs8 = await Identity.generateKeyFile();
   await Deno.writeFile(path, pkcs8);
-  const did = (await Identity.fromPkcs8(await Deno.readFile(path))).did();
+  const did = (await Identity.fromKeyFile(await Deno.readFile(path))).did();
   return { path, did };
 }
 

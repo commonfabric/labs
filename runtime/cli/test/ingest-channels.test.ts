@@ -125,9 +125,9 @@ function expectFirstPartyProof(
 beforeAll(async () => {
   tmpRoot = await Deno.makeTempDir({ prefix: "cli-ingest-channels-" });
   const identityPath = `${tmpRoot}/id.key`;
-  const pkcs8 = await Identity.generatePkcs8();
+  const pkcs8 = await Identity.generateKeyFile();
   await Deno.writeFile(identityPath, pkcs8);
-  userDid = (await Identity.fromPkcs8(pkcs8)).did();
+  userDid = (await Identity.fromKeyFile(pkcs8)).did();
   config = { apiUrl: API_URL, identityPath };
 });
 
@@ -238,7 +238,7 @@ describe("resolveSpaceDid", () => {
     // name, not from the caller. Pin the property so a change to the
     // derivation is loud.
     const second = `${tmpRoot}/other.key`;
-    await Deno.writeFile(second, await Identity.generatePkcs8());
+    await Deno.writeFile(second, await Identity.generateKeyFile());
 
     const mine = await resolveSpaceDid(config.identityPath, "shared-name");
     const theirs = await resolveSpaceDid(second, "shared-name");

@@ -92,7 +92,7 @@ describe("agent-connections", () => {
   it("registers at home and completes a run on another host through the default result session", async () => {
     const directory = await Deno.makeTempDir({ prefix: "agent-connections-" });
     const identityPath = join(directory, "identity.key");
-    await Deno.writeFile(identityPath, await Identity.generatePkcs8());
+    await Deno.writeFile(identityPath, await Identity.generateKeyFile());
     const identity = await loadIdentity(identityPath);
     const homeIdentity = await resolveEntryIdentity(
       HOME_PATH,
@@ -251,7 +251,7 @@ describe("agent-connections", () => {
     const directory = await Deno.makeTempDir({ prefix: "agent-connections-" });
     const keyFor = async (name: string) => {
       const path = join(directory, `${name}.key`);
-      await Deno.writeFile(path, await Identity.generatePkcs8());
+      await Deno.writeFile(path, await Identity.generateKeyFile());
       return { path, did: (await loadIdentity(path)).did() };
     };
     const runner = await keyFor("runner");
@@ -314,7 +314,7 @@ describe("agent-connections", () => {
   it("keeps the home pattern environment when opening a record host", async () => {
     const directory = await Deno.makeTempDir({ prefix: "agent-connections-" });
     const identityPath = join(directory, "identity.key");
-    await Deno.writeFile(identityPath, await Identity.generatePkcs8());
+    await Deno.writeFile(identityPath, await Identity.generateKeyFile());
     const recordServer = await startHost();
     const originalEnvironment = getPatternEnvironment();
     const homeUrl = new URL("https://home.example.test");

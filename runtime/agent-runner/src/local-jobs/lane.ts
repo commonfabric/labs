@@ -242,7 +242,7 @@ const fabricReadOf = async (
 ): Promise<
   Pick<HarnessJobFabric, "maxConfidentiality" | "caveatKinds">
 > => {
-  const requester = (await Identity.fromPkcs8(
+  const requester = (await Identity.fromKeyFile(
     await Deno.readFile(fabric.identityKeyPath),
   )).did();
   return {
