@@ -2851,10 +2851,8 @@ export class CellImpl<T extends FabricValue>
             const callerOnCommit = onCommit;
             onCommit = (echoTx: IExtendedStorageTransaction) => {
               // The receipt's address derives from the event and its stream,
-              // so it names the receipt the served handling writes whether
-              // or not the speculative echo ran far enough to name it: an
-              // echo that aborted, as one whose reads were not yet loaded
-              // can, names none of its own.
+              // so it names the receipt the served handling writes even when
+              // the speculative echo aborted before its handler named it.
               echoTx.handlingReceiptLink ??= handlingReceiptLink(
                 eventId,
                 resolvedToValueLink,
