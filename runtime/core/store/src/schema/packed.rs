@@ -1,7 +1,9 @@
 //! Encodes field slots with presence bits and offsets into a packed row.
 
-use std::{collections::BTreeMap, fmt};
+use std::fmt;
 
+use commonfabric_core_ir::plan::PlanTable;
+#[cfg(feature = "server")]
 use serde::{Deserialize, Serialize};
 
 use super::{Value, key::Kind};
@@ -9,10 +11,11 @@ use super::{Value, key::Kind};
 const EXTERNAL: u32 = 1 << 31;
 
 /// The fields in a durable packed layout, in ascending identifier order.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub struct Layout {
     id: u32,
-    fields: BTreeMap<u32, Kind>,
+    fields: PlanTable<u32, Kind>,
 }
 
 /// The format check and byte offset of an invalid packed row.
@@ -42,7 +45,7 @@ pub enum Slot<'a> {
 
 impl Layout {
     /// Constructs the layout matched by this identifier in the space.
-    pub fn new(id: u32, fields: BTreeMap<u32, Kind>) -> Self {
+    pub fn new(id: u32, fields: PlanTable<u32, Kind>) -> Self {
         Self { id, fields }
     }
 
@@ -52,7 +55,7 @@ impl Layout {
     }
 
     /// Returns the field encodings in physical slot order.
-    pub fn fields(&self) -> &BTreeMap<u32, Kind> {
+    pub fn fields(&self) -> &PlanTable<u32, Kind> {
         &self.fields
     }
 
@@ -64,7 +67,7 @@ impl Layout {
     /// Packs present fields, allowing the server to externalize large values.
     pub fn encode(
         &self,
-        values: &BTreeMap<u32, Value>,
+        values: &PlanTable<u32, Value>,
         mut externalize: impl FnMut(&[u8]) -> Option<[u8; 32]>,
     ) -> Result<Vec<u8>, InvalidPacked> {
         let bitmap = self.fields.len().div_ceil(8);
@@ -197,8 +200,8 @@ impl Layout {
         &self,
         bytes: &[u8],
         mut resolve: impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
-    ) -> Result<BTreeMap<u32, Value>, InvalidPacked> {
-        let mut values = Ok(BTreeMap::new());
+    ) -> Result<PlanTable<u32, Value>, InvalidPacked> {
+        let mut values = Ok(PlanTable::new());
         self.slots(bytes, |field, kind, offset, slot| {
             if let Ok(fields) = &mut values {
                 let decoded = match slot {

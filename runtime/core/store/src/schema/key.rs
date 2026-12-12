@@ -1,14 +1,18 @@
 //! Encodes field keys with language ordering and explicit absence.
 
-use std::{fmt, io::Cursor};
+mod compound;
+
+use std::fmt;
 
 use commonfabric_core_oplib::text::Text;
+#[cfg(any(feature = "server", test))]
 use serde::{Deserialize, Serialize};
 
 use super::Value;
 
 /// Physical encoding of a column's present values.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(any(feature = "server", test), derive(Serialize, Deserialize))]
 pub enum Kind {
     Unit,
     Bool,
@@ -158,10 +162,7 @@ impl Kind {
             (
                 Self::Compound,
                 Value::Record(_) | Value::Union(..) | Value::Array(_) | Value::Vector(_),
-            ) => {
-                validate_nested(value, 0)?;
-                rmp_serde::to_vec(value).map_err(|_| InvalidKey)?
-            }
+            ) => compound::encode(value).ok_or(InvalidKey)?,
             _ => return Err(InvalidKey),
         };
         Ok(bytes)
@@ -202,14 +203,9 @@ impl Kind {
                 bytes.try_into().map_err(|_| InvalidKey)?,
             )),
             Self::Compound => {
-                let mut decoder = rmp_serde::Deserializer::new(Cursor::new(bytes));
-                decoder.set_max_depth(128);
-                let value = Value::deserialize(&mut decoder).map_err(|_| InvalidKey)?;
-                if decoder.position() != bytes.len() as u64 {
-                    return Err(InvalidKey);
-                }
-                // Serde accepts alternate representations, including nil for
-                // unit variant payloads. Only the canonical tagged form is stored.
+                let value = compound::decode(bytes).ok_or(InvalidKey)?;
+                // Re-encoding checks the root kind, nested values, field order
+                // and shortest MessagePack representation in one place.
                 if self.store(&value)? != bytes {
                     return Err(InvalidKey);
                 }
@@ -231,38 +227,4 @@ fn signed_bytes(value: i64) -> Vec<u8> {
 fn load_signed(bytes: &[u8]) -> Result<i64, InvalidKey> {
     let ordered = u64::from_be_bytes(bytes.try_into().map_err(|_| InvalidKey)?);
     Ok((ordered ^ (1 << 63)) as i64)
-}
-
-fn validate_nested(value: &Value, depth: usize) -> Result<(), InvalidKey> {
-    if depth >= 32 {
-        return Err(InvalidKey);
-    }
-    match value {
-        Value::Record(fields) => {
-            for value in fields.values() {
-                validate_nested(value, depth + 1)?;
-            }
-        }
-        Value::Array(elements) => {
-            for value in elements.iter().flatten() {
-                validate_nested(value, depth + 1)?;
-            }
-        }
-        Value::Union(_, Some(value)) => validate_nested(value, depth + 1)?,
-        Value::Text(_) => {
-            Kind::Text.store(value)?;
-        }
-        Value::Number(_) => {
-            Kind::Number.store(value)?;
-        }
-        Value::Vector(components)
-            if components
-                .iter()
-                .any(|bits| !f32::from_bits(*bits).is_finite()) =>
-        {
-            return Err(InvalidKey);
-        }
-        _ => {}
-    }
-    Ok(())
 }
