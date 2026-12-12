@@ -239,7 +239,18 @@ async fn exercise() {
             .0,
         404
     );
-    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    assert_eq!(
+        fs::read_dir(&root)
+            .unwrap()
+            .filter(|item| item
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_none_or(|ext| ext != "directory"))
+            .count(),
+        1
+    );
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert!(open_files(&root).is_empty());
     let health = format!("/spaces/{}/health", hex(&[1; 32]));

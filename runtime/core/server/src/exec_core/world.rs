@@ -9,8 +9,6 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 pub struct Worlds {
     entries: BTreeMap<(LineageId, [u8; 32]), Projection>,
     touched: BTreeSet<StoredKey>,
-    pub(super) candidates: BTreeMap<RelationId, Vec<image::Slot>>,
-    pub(super) targets: BTreeSet<(RelationId, [u8; 32])>,
 }
 
 #[derive(Default)]
@@ -18,30 +16,45 @@ pub(super) struct Projection {
     pub world: World,
     pub dictionary: LabelDictionary,
     pub classes: BTreeMap<u32, TimedLabel>,
+    loaded: BTreeSet<RelationId>,
     references: BTreeMap<[u8; 32], RelationId>,
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
     pub expired: BTreeSet<RelationId>,
+    head: (u64, u64),
     position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
-pub(super) fn load(store: &Store, assets: &PlanAssets) -> HostResult<image::MemoryImage> {
-    let mut reader = store.reader()?;
-    let mut image = image::MemoryImage::new(reader.read(|s| s.image_positions())?);
-    for asset in assets.entries.values() {
-        let plan = asset.installed.verified().executable();
-        for &r in plan.relations.keys() {
-            let mut columns = checked(client::storage_columns(plan, r))?;
-            columns.indexes = store.image_indexes(key(plan, r))?;
-            let loaded = reader.read(|s| {
-                image
-                    .accounting()
-                    .load_relation_from_snapshot(s, key(plan, r), &columns)
-            })?;
-            image.install_loaded_relation(loaded, &[])?;
-        }
+pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
+    Ok(MemoryImage::new(
+        store.reader()?.read(|s| s.image_positions())?,
+    ))
+}
+
+/// Promotes only relations required by the verified read or write set.
+pub(super) fn promote(
+    image: &mut MemoryImage,
+    store: &Store,
+    plan: &ExecutablePlan,
+    mut relations: BTreeSet<RelationId>,
+) -> HostResult<()> {
+    demand::include_targets(plan, &mut relations);
+    relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
+    if relations.is_empty() {
+        return Ok(());
     }
-    Ok(image)
+    let mut reader = store.reader()?;
+    for r in relations {
+        let mut columns = checked(client::storage_columns(plan, r))?;
+        columns.indexes = store.image_indexes(key(plan, r))?;
+        let loaded = reader.read(|s| {
+            image
+                .accounting()
+                .load_relation_from_snapshot(s, key(plan, r), &columns)
+        })?;
+        image.install_loaded_relation(loaded, &[])?;
+    }
+    Ok(())
 }
 
 pub(super) fn rows(
@@ -83,7 +96,15 @@ impl Worlds {
         }
     }
 
-    pub(super) fn committed(&mut self) {
+    pub(super) fn committed(&mut self, generation: u64, batch: u64) {
+        // Entries with a contiguous edit stream only need the observed rows.
+        self.entries.retain(|_, entry| {
+            if entry.head.0 != generation || entry.head.1.checked_add(1) != Some(batch) {
+                return false;
+            }
+            entry.head = (generation, batch);
+            true
+        });
         self.touched.clear();
     }
 
@@ -96,38 +117,34 @@ impl Worlds {
         root: &image::Root,
         overlay: Option<&OverlayView>,
     ) -> HostResult<&mut Projection> {
-        let entry = self.entries.entry((plan.header.lineage, p.0)).or_default();
-        let rebuild = entry.position != Some(policy.position)
+        let cache_key = (plan.header.lineage, p.0);
+        if self.entries.len() >= 8 && !self.entries.contains_key(&cache_key) {
+            self.entries.pop_first();
+        }
+        let loaded = plan
+            .relations
+            .keys()
+            .copied()
+            .filter(|&r| root.relation(key(plan, r)).is_some())
+            .collect::<BTreeSet<_>>();
+        let entry = self.entries.entry(cache_key).or_default();
+        let head = (root.positions().generation, root.positions().batch);
+        let rebuild = entry.head != head
+            || entry.loaded != loaded
+            || entry.position != Some(policy.position)
             || entry.expiry.is_some_and(|t| t <= policy.time as i64);
         let mut changed = if rebuild {
             *entry = Projection::default();
             entry.dictionary.advance_positions(policy.position)?;
             entry.position = Some(policy.position);
+            entry.head = head;
             entry.dirty.extend(
                 self.touched
                     .iter()
                     .filter(|(r, _)| r.lineage == plan.header.lineage),
             );
-            let mut base = rows(
-                root,
-                plan,
-                p,
-                plan.relations
-                    .keys()
-                    .copied()
-                    .filter(|r| !self.candidates.contains_key(r)),
-            )?;
-            for (&relation, slots) in &self.candidates {
-                let source = root
-                    .relation(key(plan, relation))
-                    .ok_or("Missing candidate source")?;
-                for &slot in slots {
-                    let row = source.row(slot).ok_or("Missing candidate row")?;
-                    if visible(plan, relation, &row, p) {
-                        base.push(ConfirmedRow { relation, row });
-                    }
-                }
-            }
+            entry.loaded = loaded;
+            let base = rows(root, plan, p, entry.loaded.iter().copied())?;
             base.into_iter()
                 .filter(|r| !entry.dirty.contains(&(key(plan, r.relation), r.row.id)))
                 .collect()
@@ -135,6 +152,9 @@ impl Worlds {
             Vec::new()
         };
         for (k, id) in std::mem::take(&mut entry.dirty) {
+            if !entry.loaded.contains(&k.relation) {
+                continue;
+            }
             let row_key = RowKey {
                 relation: k.relation,
                 id: Id::from_bytes(id),
@@ -198,14 +218,58 @@ impl Worlds {
                 &entry.references,
             ))?;
         }
-        if self.targets.iter().any(|&(relation, id)| {
-            !entry.world.rows.contains_key(&RowKey {
-                relation,
-                id: Id::from_bytes(id),
-            })
-        }) {
-            return Err("Missing reference target".into());
-        }
         Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projections_survive_contiguous_turns_and_invalidate_on_position_gaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("db")).unwrap();
+        let labels = LabelStore::open(&store).unwrap();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let plan = fixture::fixture();
+        let mut cache = Worlds::default();
+        let at = |batch| {
+            MemoryImage::new(image::Positions {
+                generation: 1,
+                batch,
+                ..Default::default()
+            })
+        };
+        let p = PrincipalId([9; 32]);
+        let first = cache
+            .project(&plan, p, &policy, &labels, at(1).sequenced(), None)
+            .unwrap();
+        first.classes.insert(42, first.dictionary.public());
+        cache.committed(1, 2);
+        let next = cache
+            .project(&plan, p, &policy, &labels, at(2).sequenced(), None)
+            .unwrap();
+        assert!(next.classes.contains_key(&42));
+        let after_gap = cache
+            .project(&plan, p, &policy, &labels, at(4).sequenced(), None)
+            .unwrap();
+        assert!(!after_gap.classes.contains_key(&42));
+        for id in 0..20 {
+            cache
+                .project(
+                    &plan,
+                    PrincipalId([id; 32]),
+                    &policy,
+                    &labels,
+                    at(4).sequenced(),
+                    None,
+                )
+                .unwrap();
+            assert!(cache.entries.len() <= 8);
+        }
     }
 }

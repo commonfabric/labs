@@ -186,6 +186,7 @@ fn burner() -> InstalledProgram {
 }
 
 struct Root {
+    wake: (u64, u64, u64),
     worker: ThreadId,
     batch: u64,
     row: Option<Row>,
@@ -193,6 +194,8 @@ struct Root {
 }
 
 struct Fixture {
+    now: Box<dyn Fn() -> SystemTime + Send + Sync>,
+    successor: Option<SystemTime>,
     program: InstalledProgram,
     rows: bool,
     on_run: Box<dyn Fn(SpaceId, u8) + Send + Sync>,
@@ -202,6 +205,8 @@ struct Fixture {
 impl Default for Fixture {
     fn default() -> Self {
         Self {
+            now: Box::new(SystemTime::now),
+            successor: None,
             program: burner(),
             rows: false,
             on_run: Box::new(|_, _| {}),
@@ -212,6 +217,9 @@ impl Default for Fixture {
 
 impl Core for Fixture {
     type Root = Root;
+    fn now(&self) -> SystemTime {
+        (self.now)()
+    }
 
     fn root(&self, id: SpaceId, space: &OpenSpace<'_>) -> HostResult<Root> {
         (self.on_root)(space.durable().batch);
@@ -220,7 +228,9 @@ impl Core for Fixture {
         } else {
             None
         };
+        let work = space.take_work();
         Ok(Root {
+            wake: (work.transactions, work.bytes_written, work.syncs),
             worker: thread::current().id(),
             batch: space.durable().batch,
             row,
@@ -235,7 +245,7 @@ impl Core for Fixture {
         _: &Root,
     ) -> HostResult<(Event, Option<SystemTime>)> {
         assert!(SystemTime::now() >= at);
-        Ok((event(RULE, 1), None))
+        Ok((event(RULE, 1), self.successor))
     }
 
     fn run(
@@ -867,4 +877,144 @@ fn a_root_refresh_panic_after_sync_preserves_the_receipt_and_reopens() {
         ),
         2
     );
+}
+
+#[test]
+fn a_clean_pooled_read_does_no_store_writes_and_upgrades_on_demand() {
+    let dir = TempDir::new().unwrap();
+    let runtime = start(directory(dir.path(), 1), Fixture::default(), 1);
+    receive(runtime.submit(id(0), event(NORMAL, 1)).unwrap());
+    runtime.park(id(0)).unwrap();
+    assert_eq!(
+        receive(runtime.read(id(0), |root| root.wake).unwrap()),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        receive(runtime.submit(id(0), event(NORMAL, 1)).unwrap()).batch,
+        2
+    );
+}
+
+#[test]
+fn admission_and_batch_times_survive_clock_rollback_and_park() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = TempDir::new().unwrap();
+    let time = AtomicU64::new(300);
+    let runtime = start(
+        directory(dir.path(), 1),
+        Fixture {
+            now: Box::new(move || {
+                SystemTime::UNIX_EPOCH + Duration::from_secs(time.fetch_sub(100, Ordering::SeqCst))
+            }),
+            ..Fixture::default()
+        },
+        1,
+    );
+    for batch in 1..=3 {
+        assert_eq!(
+            receive(runtime.submit(id(0), event(NORMAL, 1)).unwrap()).batch,
+            batch
+        );
+        if batch >= 2 {
+            runtime.park(id(0)).unwrap();
+        }
+    }
+    let store = Store::open(dir.path().join("0.sqlite")).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            for batch in 1..=3 {
+                let log =
+                    read_batch(snapshot, snapshot.image_positions()?.generation, batch)?.unwrap();
+                assert_eq!(log.header.coarse_time_ms, 300_000);
+                assert_eq!(log.events[0].admitted_at_ms, 300_000);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn restart_recovers_an_interrupted_park_and_the_committed_successor() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("0.sqlite.directory");
+    let mut spaces = directory(dir.path(), 1);
+    let deadline = SystemTime::now();
+    let successor = deadline + Duration::from_secs(3600);
+    spaces.reschedule(id(0), Some(deadline)).unwrap();
+    let (sent, ran) = mpsc::channel();
+    let runtime = start(
+        spaces,
+        Fixture {
+            successor: Some(successor),
+            on_run: Box::new(move |_, kind| sent.send(kind).unwrap()),
+            ..Fixture::default()
+        },
+        1,
+    );
+    assert_eq!(ran.recv_timeout(Duration::from_secs(30)).unwrap(), RULE);
+    let before_publication = std::fs::read(&path).unwrap();
+    runtime.park(id(0)).unwrap();
+    drop(runtime);
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(read()["next_due"], serde_json::json!(successor));
+    for interrupted in [false, true] {
+        if interrupted {
+            std::fs::write(&path, &before_publication).unwrap();
+        }
+        let (send, recv) = mpsc::channel();
+        let runtime = start(
+            directory(dir.path(), 1),
+            Fixture {
+                on_root: Box::new(move |head| send.send(head).unwrap()),
+                ..Fixture::default()
+            },
+            1,
+        );
+        assert_eq!(recv.try_recv().ok(), interrupted.then_some(1));
+        assert!(!runtime.is_open(id(0)));
+        assert_eq!(read()["open_mark"], false);
+        assert_eq!(read()["next_due"], serde_json::json!(successor));
+        drop(runtime);
+    }
+}
+
+#[test]
+fn failed_directory_writes_cannot_publish_a_wake_or_lose_the_open_mark() {
+    let dir = TempDir::new().unwrap();
+    let runtime = start(directory(dir.path(), 1), Fixture::default(), 1);
+    let path = dir.path().join("0.sqlite.directory");
+    let saved = dir.path().join("saved");
+    let block = || {
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    };
+    let restore = || {
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+    };
+    block();
+    assert!(
+        runtime
+            .read(id(0), |_| ())
+            .unwrap()
+            .recv()
+            .unwrap()
+            .is_err()
+    );
+    assert!(!dir.path().join("0.sqlite").exists());
+    restore();
+    assert_eq!(batch(&runtime, 0), 0);
+    block();
+    assert!(runtime.park(id(0)).is_err());
+    restore();
+    drop(runtime);
+    let read =
+        || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(read()["open_mark"], true);
+    let runtime = start(directory(dir.path(), 1), Fixture::default(), 1);
+    assert_eq!(read()["open_mark"], false);
+    assert_eq!(batch(&runtime, 0), 0);
 }

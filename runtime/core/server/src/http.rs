@@ -1,7 +1,13 @@
 //! HTTP asset delivery and the authenticated binary session endpoint.
 
 use std::{
-    collections::BTreeMap, fs, future::Future, net::SocketAddr, path::PathBuf, pin::pin, sync::Arc,
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    future::Future,
+    net::SocketAddr,
+    path::PathBuf,
+    pin::pin,
+    sync::Arc,
     time::Duration,
 };
 
@@ -59,6 +65,7 @@ const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct PlanAssets {
     pub(crate) entries: BTreeMap<PlanHash, PlanAsset>,
     order: Vec<PlanHash>,
+    libraries: BTreeSet<PlanHash>,
 }
 
 pub(crate) struct PlanAsset {
@@ -69,17 +76,75 @@ pub(crate) struct PlanAsset {
 impl PlanAssets {
     /// Loads compiled plan files, resolving imports against the supplied files.
     pub fn load(paths: &[PathBuf]) -> HostResult<Self> {
+        Self::with_libraries(paths, &[])
+    }
+
+    /// Registers additional providers without assigning them durable root state.
+    pub fn with_libraries(paths: &[PathBuf], libraries: &[PathBuf]) -> HostResult<Self> {
+        Self::bundle(
+            paths
+                .iter()
+                .chain(libraries)
+                .cloned()
+                .map(|p| (p, None))
+                .collect(),
+            None,
+            libraries,
+        )
+    }
+
+    pub(crate) fn catalog(
+        dir: &std::path::Path,
+        root: PlanHash,
+        libraries: &[PlanHash],
+    ) -> HostResult<Self> {
+        let paths = std::iter::once(root)
+            .chain(libraries.iter().copied())
+            .map(|hash| (dir.join(format!("{}.plan", hex(&hash.0))), Some(hash)))
+            .collect();
+        let mut assets = Self::bundle(paths, Some(dir), &[])?;
+        assets
+            .libraries
+            .extend(assets.entries.keys().filter(|&&h| h != root));
+        if assets.libraries.contains(&root) {
+            return Err("Root is an imported library".into());
+        }
+        Ok(assets)
+    }
+
+    fn bundle(
+        mut paths: Vec<(PathBuf, Option<PlanHash>)>,
+        dir: Option<&std::path::Path>,
+        libraries: &[PathBuf],
+    ) -> HostResult<Self> {
         let mut pending = BTreeMap::new();
-        for path in paths {
-            let bytes = fs::read(path)?;
+        let mut assets = Self::default();
+        while let Some((path, expected)) = paths.pop() {
+            if expected.is_some_and(|id| pending.contains_key(&id)) {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
             let executable = match decode_plan(&bytes) {
                 Ok(plan) => plan.executable,
                 Err(_) => decode_executable(&bytes)?,
             };
             let hash = executable_hash(&executable)?;
+            if libraries.contains(&path) {
+                assets.libraries.insert(hash);
+            }
+            if expected.is_some_and(|id| id != hash) {
+                return Err("Configured plan hash mismatch".into());
+            }
+            for sub in executable.sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target
+                    && assets.libraries.insert(hash)
+                    && let Some(dir) = dir
+                {
+                    paths.push((dir.join(format!("{}.plan", hex(&hash.0))), Some(hash)));
+                }
+            }
             pending.insert(hash, (bytes, executable));
         }
-        let mut assets = Self::default();
         while !pending.is_empty() {
             let ready = pending
                 .iter()
@@ -120,12 +185,85 @@ impl PlanAssets {
                 },
             );
         }
+        // A compiler may link an application through a provided interface.
+        // Only a unique provider can serve as a static library at that site.
+        for (&hash, asset) in &assets.entries {
+            for sub in asset.installed.verified().executable().sub_plans.values() {
+                if let SubPlanTarget::Reference { interface } = sub.target
+                    && let Some(provider) = assets.provider(interface)
+                    && provider != hash
+                {
+                    assets.libraries.insert(provider);
+                }
+            }
+        }
         Ok(assets)
+    }
+
+    pub(crate) fn provider(
+        &self,
+        interface: commonfabric_core_ir::plan::InterfaceId,
+    ) -> Option<PlanHash> {
+        let mut providers = self.entries.iter().filter(|(_, asset)| {
+            asset
+                .installed
+                .verified()
+                .executable()
+                .interface
+                .provides
+                .contains_key(&interface)
+        });
+        let (&hash, _) = providers.next()?;
+        providers.next().is_none().then_some(hash)
+    }
+
+    pub(crate) fn roots(&self) -> impl Iterator<Item = (&PlanHash, &PlanAsset)> {
+        self.entries
+            .iter()
+            .filter(|(id, _)| !self.libraries.contains(id))
+    }
+
+    pub(crate) fn root(&self, id: PlanHash) -> Option<&PlanAsset> {
+        self.entries
+            .get(&id)
+            .filter(|_| !self.libraries.contains(&id))
+    }
+
+    pub(crate) fn delivery(
+        &self,
+        roots: impl IntoIterator<Item = PlanHash>,
+        held: &[[u8; 32]],
+    ) -> HostResult<Vec<commonfabric_core_exec::client::PlanBytes>> {
+        let mut pending = roots.into_iter().collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        while let Some(hash) = pending.pop() {
+            if !seen.insert(hash) {
+                continue;
+            }
+            let asset = self.entries.get(&hash).ok_or("Unknown plan dependency")?;
+            for sub in asset.installed.verified().executable().sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target {
+                    pending.push(hash);
+                }
+            }
+        }
+        self.order
+            .iter()
+            .filter(|h| seen.contains(*h) && !held.contains(&h.0))
+            .map(|&hash| {
+                Ok(commonfabric_core_exec::client::PlanBytes {
+                    hash,
+                    bytes: encode_executable(
+                        self.entries[&hash].installed.verified().executable(),
+                    )?,
+                })
+            })
+            .collect()
     }
 
     /// Installs the verified executables when the worker opens its store.
     pub fn install(&self, store: &mut Store) -> HostResult<()> {
-        for hash in &self.order {
+        for hash in self.order.iter().filter(|h| !self.libraries.contains(h)) {
             store.install_plan(self.entries[hash].installed.verified().executable())?;
         }
         Ok(())
@@ -365,8 +503,7 @@ async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response
     };
     let instances = endpoint
         .plans
-        .entries
-        .iter()
+        .roots()
         .filter_map(|(hash, asset)| {
             let verified = asset.installed.verified();
             let (&view, _) = verified
@@ -663,11 +800,14 @@ async fn plan(State(state): State<Arc<HttpState>>, Path(file): Path<String>) -> 
     let plans = match &state.routes {
         Routes::Single(endpoint) => endpoint.plans.clone(),
         Routes::Multi { plans, .. } => {
-            if !plans.hashes.contains_key(&hash) {
+            if !plans.hashes.contains_key(&hash)
+                && !plans.imports.lock().is_ok_and(|m| m.contains_key(&hash))
+            {
                 return StatusCode::NOT_FOUND.into_response();
             }
             let plans = plans.clone();
-            let Ok(Ok(assets)) = tokio::task::spawn_blocking(move || plans.load(hash)).await else {
+            let Ok(Ok(assets)) = tokio::task::spawn_blocking(move || plans.for_asset(hash)).await
+            else {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             };
             assets

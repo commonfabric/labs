@@ -1,0 +1,225 @@
+//! Checks installer data against the verified relation and field types.
+
+use super::*;
+use commonfabric_core_exec::{Datum, Reference, RowKey};
+use serde_json::Value as Json;
+
+type Seeds = BTreeMap<(RelationKey, [u8; 32]), Row>;
+
+impl BrowserBindings {
+    pub(super) fn seed_rows(
+        &self,
+        plan: &ExecutablePlan,
+        labels: &LabelStore,
+        owner: [u8; 32],
+        state_id: impl Fn(RelationId, Option<PrincipalId>) -> [u8; 32],
+    ) -> HostResult<Seeds> {
+        let mut rows = Seeds::new();
+        let mut specs = BTreeMap::new();
+        for &[input, relation, _] in &self.seed.inputs {
+            if plan.inputs.contains_key(&InputId(input)) {
+                specs.entry(RelationId(relation)).or_insert(None);
+            }
+        }
+        for spec in &self.seed.rows {
+            let relation = RelationId(spec.relation);
+            if plan.relations.contains_key(&relation)
+                && specs.insert(relation, Some(spec)).flatten().is_some()
+            {
+                return Err("Duplicate seed relation".into());
+            }
+        }
+        let mut references = BTreeSet::new();
+        for (relation, spec) in specs {
+            let def = &plan.relations[&relation];
+            if def.scope == Scope::PerSession {
+                if spec.is_some() {
+                    return Err("Session state uses plan defaults".into());
+                }
+                continue;
+            }
+            let per_user = def.scope == Scope::PerUser;
+            let each = per_user || spec.is_some_and(|s| s.each_principal);
+            let subject_id = spec
+                .and_then(|s| s.subject.as_ref())
+                .map(|name| {
+                    self.principals
+                        .iter()
+                        .copied()
+                        .find(|p| subject(*p) == *name)
+                        .ok_or("Unknown seed principal")
+                })
+                .transpose()?;
+            if each && subject_id.is_some() {
+                return Err("Ambiguous seed principal".into());
+            }
+            let actors = if each {
+                self.principals.iter().copied().map(Some).collect()
+            } else {
+                vec![subject_id]
+            };
+            for actor in actors {
+                let id = state_id(relation, actor.filter(|_| each));
+                let k = key(plan, relation);
+                let mut row = empty(
+                    id,
+                    actor.filter(|_| each).map_or(owner, |p| p.0),
+                    actor.filter(|_| per_user).map_or(0, partition),
+                    &self.indexes[&k],
+                );
+                let public = labels.dictionary().public();
+                for (&field, column) in &def.fields {
+                    if let Some(c) = column.default {
+                        let Constant::Value { value, .. } = &plan.constants[c.0 as usize] else {
+                            return Err("Invalid state default".into());
+                        };
+                        let datum = commonfabric_core_exec::eval::constant_datum(value, &public);
+                        row.fields.insert(
+                            field.0,
+                            checked(client::encode_field(plan, column.ty.ty, &datum))?,
+                        );
+                    }
+                }
+                if let Some(spec) = spec {
+                    let name = actor.map(subject);
+                    let mut resolve = |r: RelationId| {
+                        let each = plan
+                            .relations
+                            .get(&r)
+                            .is_some_and(|d| d.scope == Scope::PerUser)
+                            || self
+                                .seed
+                                .rows
+                                .iter()
+                                .any(|s| s.relation == r.0 && s.each_principal);
+                        let target = state_id(r, actor.filter(|_| each));
+                        references.insert((key(plan, r), target));
+                        RowKey {
+                            relation: r,
+                            id: Id::from_bytes(target),
+                        }
+                    };
+                    for (&field, source) in &spec.fields {
+                        let column = def
+                            .fields
+                            .get(&FieldId(field))
+                            .ok_or("Unknown seed column")?;
+                        let datum = value(
+                            plan,
+                            column.ty.ty,
+                            source,
+                            name.as_deref(),
+                            &public,
+                            &mut resolve,
+                        )?;
+                        row.fields.insert(
+                            field,
+                            checked(client::encode_field(plan, column.ty.ty, &datum))?,
+                        );
+                    }
+                    if def
+                        .fields
+                        .iter()
+                        .any(|(id, f)| required(plan, &f.ty) && !row.fields.contains_key(&id.0))
+                    {
+                        return Err("Missing required seed column".into());
+                    }
+                    for &field in &spec.attest {
+                        if !spec.fields.contains_key(&field) {
+                            return Err("Missing attested field".into());
+                        }
+                        let subject = name
+                            .clone()
+                            .ok_or("Attestation requires an authorized subject")?;
+                        row.field_labels.insert(
+                            field,
+                            class(
+                                labels,
+                                claim(IntegrityAtom::RepresentsPrincipal { subject }),
+                            )?,
+                        );
+                    }
+                }
+                rows.insert((k, id), row);
+            }
+        }
+        if references.iter().any(|k| !rows.contains_key(k)) {
+            return Err("Unknown seed row reference".into());
+        }
+        Ok(rows)
+    }
+}
+
+fn required(plan: &ExecutablePlan, field: &FieldType) -> bool {
+    !field.optional && !matches!(plan.types[field.ty.0 as usize], TypeDef::Optional { .. })
+}
+
+fn value(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    source: &Json,
+    actor: Option<&str>,
+    label: &commonfabric_core_kernel::TimedLabel,
+    resolve: &mut impl FnMut(RelationId) -> commonfabric_core_exec::RowKey,
+) -> HostResult<Datum> {
+    let ty = &plan.types[ty.0 as usize];
+    let mut child = |ty, v: &Json| value(plan, ty, v, actor, label, resolve);
+    let result = match ty {
+        TypeDef::Optional { value } => Value::Some(child(*value, source)?),
+        TypeDef::Record { fields } => {
+            let values = source
+                .as_object()
+                .ok_or("Expected seed record")?
+                .iter()
+                .map(|(k, v)| {
+                    let id = k.parse()?;
+                    Ok((
+                        id,
+                        child(fields.get(&id).ok_or("Unknown record field")?.ty, v)?,
+                    ))
+                })
+                .collect::<HostResult<BTreeMap<_, _>>>()?;
+            if fields
+                .iter()
+                .any(|(id, f)| required(plan, f) && !values.contains_key(id))
+            {
+                return Err("Missing required seed record field".into());
+            }
+            Value::Record(values)
+        }
+        TypeDef::Array { element } => Value::Array(
+            source
+                .as_array()
+                .ok_or("Expected seed array")?
+                .iter()
+                .map(|v| child(*element, v))
+                .collect::<HostResult<_>>()?,
+        ),
+        TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        } => {
+            let id = u32::try_from(
+                source
+                    .get("row")
+                    .and_then(Json::as_u64)
+                    .ok_or("Expected seed row reference")?,
+            )?;
+            if plan.relations.get(&RelationId(id)).map(|r| r.row_type) != Some(*row_type) {
+                return Err("Invalid seed reference type".into());
+            }
+            Value::Reference(Reference::Row(resolve(RelationId(id))))
+        }
+        TypeDef::String if source.get("context").and_then(Json::as_str) == Some("subject") => {
+            Value::Text(actor.ok_or("Missing seed subject")?.into())
+        }
+        TypeDef::Principal if source.get("context").and_then(Json::as_str) == Some("principal") => {
+            Value::Principal(actor.ok_or("Missing seed principal")?.into())
+        }
+        TypeDef::String => Value::Text(source.as_str().ok_or("Expected string")?.into()),
+        TypeDef::Bool => Value::Bool(source.as_bool().ok_or("Expected boolean")?),
+        TypeDef::Number => Value::Number(Number::new(source.as_f64().ok_or("Expected number")?)),
+        TypeDef::Int => Value::Int(source.as_i64().ok_or("Expected integer")?),
+        _ => return Err("Unsupported seed value".into()),
+    };
+    Ok(Datum::new(result, label.clone()))
+}

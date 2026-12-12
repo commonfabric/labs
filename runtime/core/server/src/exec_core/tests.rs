@@ -1,0 +1,188 @@
+//! Exercises the verified catalog and the server's lazy promotion boundary.
+
+use super::{fixture::*, *};
+use crate::protocol::ViewWindow as WireWindow;
+use commonfabric_core_ir::plan::Window;
+
+fn write(dir: &std::path::Path, plan: &ExecutablePlan) -> PlanHash {
+    let hash = executable_hash(plan).unwrap();
+    let path = dir.join(format!("{}.plan", crate::auth::hex(&hash.0)));
+    std::fs::write(path, encode_executable(plan).unwrap()).unwrap();
+    hash
+}
+
+#[test]
+fn opens_metadata_and_keeps_indexed_windows_out_of_the_relation_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let unused = RelationId(57);
+    let mut extra = plan.relations[&REL].clone();
+    extra.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(plan.types[ROW.0 as usize].clone());
+    plan.relations.insert(unused, extra);
+    let order = vec![
+        OrderKey {
+            column: OrderColumn::Field { field: KEY },
+            direction: Direction::Ascending,
+        },
+        OrderKey {
+            column: OrderColumn::RowIdentity,
+            direction: Direction::Ascending,
+        },
+    ];
+    plan.relations.get_mut(&REL).unwrap().indexes.insert(
+        SearchIndexId(9),
+        IndexDef::Ordered {
+            keys: order.clone(),
+        },
+    );
+    let query = plan.queries.get_mut(&QueryId(1)).unwrap();
+    query.parameters.clear();
+    query.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Window {
+            from: query.output.clone(),
+            spec: Window {
+                order,
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(0) },
+            },
+        },
+    });
+    query.output.node = NodeId(1);
+    let hash = write(dir.path(), &plan);
+    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId(
+            crate::auth::random_key()
+                .unwrap()
+                .verifying_key()
+                .to_bytes(),
+        ),
+    };
+    let seed = serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}},{"relation":57,"fields":{"0":12}}]})).unwrap();
+    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    core.open(&mut store).unwrap();
+    let unloaded = |core: &ExecSpaceCore| {
+        for r in [REL, unused] {
+            assert!(
+                core.image
+                    .as_ref()
+                    .unwrap()
+                    .sequenced()
+                    .relation(key(&plan, r))
+                    .is_none()
+            );
+        }
+    };
+    unloaded(&core);
+    let request = SubscribeMessage {
+        sub_id: 1,
+        request_id: 1,
+        space: vec![1; 32],
+        instance: hash.0.to_vec(),
+        view: VIEW.0,
+        parameters: vec![],
+        window: WireWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    };
+    let mut labels = LabelStore::open(&store).unwrap();
+    core.prepare_view(&mut store, &labels, actor, &request)
+        .unwrap();
+    unloaded(&core);
+    let sequencer = Sequencer::open(&mut store, Default::default()).unwrap();
+    let read = CoreRead {
+        sequencer: &sequencer,
+        labels: &mut labels,
+    };
+    let ViewReply::Delivery(first) = core.subscribe(read, actor, request).unwrap() else {
+        panic!("Missing indexed delivery")
+    };
+    assert!(first.rows.len() > 4);
+    unloaded(&core);
+}
+
+#[test]
+fn catalog_follows_hashes_and_mounted_interface_children_without_extra_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let interface = InterfaceId(13);
+    let contract = MinimumInterface {
+        inputs: Default::default(),
+        outputs: Default::default(),
+        queries: Default::default(),
+        verbs: Default::default(),
+        allow_skip: false,
+    };
+    let grandchild = write(dir.path(), &fixture());
+    let mut child = fixture();
+    child.interface.provides.insert(interface, contract.clone());
+    let site = SubPlanUseId(4);
+    child.sub_plans.insert(
+        site,
+        SubPlanUse {
+            site: SiteId([13; 32]),
+            target: SubPlanTarget::Plan { hash: grandchild },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let library = write(dir.path(), &child);
+    let mut root = fixture();
+    root.interface.requires.insert(interface, contract);
+    root.sub_plans.insert(
+        site,
+        SubPlanUse {
+            site: SiteId([17; 32]),
+            target: SubPlanTarget::Reference { interface },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let template = root.templates.get_mut(&TemplateId(0)).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            template.root.clone(),
+            TemplateNode::Application {
+                sub_plan: site,
+                bindings: Default::default(),
+            },
+        ],
+    };
+    let hash = write(dir.path(), &root);
+    let assets = PlanAssets::catalog(dir.path(), hash, &[library]).unwrap();
+    assert_eq!(
+        assets.roots().map(|(&id, _)| id).collect::<Vec<_>>(),
+        vec![hash]
+    );
+    let demand = Demand::new(
+        &assets,
+        &root,
+        BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: hash.0.to_vec(),
+            plan: hash,
+            view: VIEW,
+            params: vec![],
+            window: Default::default(),
+        },
+        &BrowserPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(demand.children, BTreeSet::from([library, grandchild]));
+    let path = dir
+        .path()
+        .join(format!("{}.plan", crate::auth::hex(&grandchild.0)));
+    std::fs::write(path, encode_executable(&root).unwrap()).unwrap();
+    assert!(PlanAssets::catalog(dir.path(), hash, &[library]).is_err());
+}

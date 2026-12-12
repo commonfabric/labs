@@ -29,6 +29,8 @@ use crate::{
 pub struct Registration {
     pub space_id: String,
     pub plan_hash: String,
+    #[serde(default)]
+    pub libraries: Vec<String>,
     pub sqlite_path: PathBuf,
     pub deadline: Option<ScheduledRule>,
     pub read_only_export: Option<ExportConfig>,
@@ -94,7 +96,9 @@ impl MultiConfig {
         self.limits.validate()?;
         let mut catalog = Catalog {
             dir: self.plans_dir,
+            imports: Default::default(),
             hashes: Default::default(),
+            libraries: Default::default(),
         };
         let mut directory = SpaceDirectory::with_capacity(self.spaces.len());
         let mut paths = BTreeSet::new();
@@ -149,6 +153,18 @@ impl MultiConfig {
                 );
             }
             directory.register(id, path, schedule)?;
+            let libraries = entry
+                .libraries
+                .iter()
+                .map(|s| decode_hex(s).map(PlanHash).ok_or("Invalid library hash"))
+                .collect::<Result<Vec<_>, _>>()?;
+            if catalog
+                .libraries
+                .insert(hash, libraries.clone())
+                .is_some_and(|prior| prior != libraries)
+            {
+                return Err("Inconsistent plan bundle".into());
+            }
             catalog.hashes.entry(hash).or_default();
             spaces.push((id, hash));
         }

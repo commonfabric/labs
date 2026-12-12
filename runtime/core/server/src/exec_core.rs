@@ -1,11 +1,18 @@
 //! Installs verified instances and sequences their authenticated events.
 
 pub(crate) mod across;
-mod candidates;
 mod demand;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+mod seed;
+#[cfg(test)]
+mod tests;
 use demand::Demand;
 mod install;
 mod projection;
+mod provider;
 mod text;
 mod world;
 use commonfabric_core_exec::client::views;
@@ -58,29 +65,29 @@ use std::{
 #[serde(default, deny_unknown_fields)]
 pub struct Bootstrap {
     pub inputs: Vec<[u32; 3]>,
-    pub identities: Vec<IdentitySeed>,
-    pub names: BTreeMap<String, String>,
-    pub inline: Vec<InlineIdentity>,
+    pub rows: Vec<SeedRow>,
+    pub members: BTreeMap<u32, MemberInput>,
 }
 
-/// A per-user selection pointing at an authenticated principal record.
+/// A durable member collection ordered by a field in the minimum interface.
 #[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct IdentitySeed {
-    pub selection: [u32; 2],
+pub struct MemberInput {
+    pub collection: [u8; 32],
+    pub order: u32,
+}
+
+/// One installer-supplied row or one row per authorized principal.
+#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeedRow {
     pub relation: u32,
-    pub principal: u32,
-    pub display: Option<u32>,
-}
-
-/// Explicit operator binding for a record-valued identity selection.
-#[derive(Clone, PartialEq, serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct InlineIdentity {
-    pub selection: [u32; 2],
-    pub principal: u32,
-    pub display: u32,
-    pub subject: String,
+    #[serde(default)]
+    pub each_principal: bool,
+    pub subject: Option<String>,
+    pub fields: BTreeMap<u32, serde_json::Value>,
+    #[serde(default)]
+    pub attest: BTreeSet<u32>,
 }
 
 struct Peer {
@@ -215,8 +222,11 @@ impl BrowserBindings {
 
     fn initialize(&mut self, store: &mut Store) -> HostResult<()> {
         self.identity = Some(store.space_identity()?);
+        if !self.seed.members.is_empty() {
+            store.prepare_instances()?;
+        }
         let mut initial = Vec::new();
-        for asset in self.assets.entries.values() {
+        for (_, asset) in self.assets.roots() {
             for &principal in &self.principals {
                 for def in asset.installed.verified().executable().policies.values() {
                     initial.push(confidentiality(def, &subject(principal))?);
@@ -252,11 +262,10 @@ impl BrowserBindings {
                 )?,
             );
         }
-        for asset in self.assets.entries.values() {
+        for (_, asset) in self.assets.roots() {
             let verified = asset.installed.verified();
             let plan = verified.executable();
             let (installed_owner, descriptor) = &self.installations[&plan.header.lineage];
-            store.record_installation(plan.header.lineage, descriptor)?;
             for &relation in plan.relations.keys() {
                 let k = key(plan, relation);
                 self.indexes.insert(k, store.indexes(k)?);
@@ -276,116 +285,8 @@ impl BrowserBindings {
                 )
                 .as_bytes()
             };
-            let mut seeds = BTreeMap::new();
-            for [input, r, _] in &self.seed.inputs {
-                if !plan.inputs.contains_key(&InputId(*input)) {
-                    continue;
-                }
-                let relation = RelationId(*r);
-                let def = plan
-                    .relations
-                    .get(&relation)
-                    .ok_or("Missing state relation")?;
-                let owners = match def.scope {
-                    Scope::PerSpace => vec![None],
-                    Scope::PerUser => self.principals.iter().copied().map(Some).collect(),
-                    Scope::PerSession => continue,
-                };
-                for actor in owners {
-                    let id = state_id(relation, actor);
-                    let k = key(plan, relation);
-                    if seeds.contains_key(&(k, id)) {
-                        continue;
-                    }
-                    let mut row = empty(
-                        id,
-                        actor.map_or(*installed_owner, |p| p.0),
-                        actor.map_or(0, partition),
-                        &self.indexes[&k],
-                    );
-                    for (&col, f) in &def.fields {
-                        if let Some(c) = f.default {
-                            let Constant::Value { value, .. } = &plan.constants[c.0 as usize]
-                            else {
-                                return Err("Invalid state default".into());
-                            };
-                            row.fields.insert(
-                                col.0,
-                                checked(client::encode_field(
-                                    plan,
-                                    f.ty.ty,
-                                    &commonfabric_core_exec::eval::constant_datum(
-                                        value,
-                                        &labels.dictionary().public(),
-                                    ),
-                                ))?,
-                            );
-                        }
-                    }
-                    for spec in self.seed.inline.iter().filter(|s| s.selection[0] == *r) {
-                        let name = &spec.subject;
-                        if !self.principals.iter().any(|&p| subject(p) == *name)
-                            || actor.is_some_and(|p| subject(p) != *name)
-                        {
-                            return Err("Unregistered identity subject".into());
-                        }
-                        let display = self.seed.names.get(name).unwrap_or(name);
-                        row.fields.insert(
-                            spec.selection[1],
-                            Stored::Record(BTreeMap::from([
-                                (
-                                    spec.principal,
-                                    Stored::Opaque(Text::from(name.as_str()).index_key().to_vec()),
-                                ),
-                                (spec.display, Stored::text(&Text::from(display.as_str()))),
-                            ])),
-                        );
-                        row.field_labels.insert(
-                            spec.selection[1],
-                            class(
-                                &labels,
-                                claim(IntegrityAtom::RepresentsPrincipal {
-                                    subject: name.clone(),
-                                }),
-                            )?,
-                        );
-                    }
-                    if let Some(actor) = actor {
-                        for spec in self.seed.identities.iter().filter(|s| s.selection[0] == *r) {
-                            let name = subject(actor);
-                            let target = RelationId(spec.relation);
-                            let target_id = state_id(target, Some(actor));
-                            let tk = key(plan, target);
-                            let mut record = empty(
-                                target_id,
-                                actor.0,
-                                0,
-                                self.indexes.get(&tk).ok_or("Missing identity relation")?,
-                            );
-                            record.fields.insert(
-                                spec.principal,
-                                Stored::Opaque(Text::from(name.as_str()).index_key().to_vec()),
-                            );
-                            if let Some(field) = spec.display {
-                                let display = self.seed.names.get(&name).unwrap_or(&name);
-                                record
-                                    .fields
-                                    .insert(field, Stored::text(&Text::from(display.as_str())));
-                            }
-                            seeds.insert((tk, target_id), record);
-                            row.fields.insert(spec.selection[1], Stored::Ref(target_id));
-                            row.field_labels.insert(
-                                spec.selection[1],
-                                class(
-                                    &labels,
-                                    claim(IntegrityAtom::RepresentsPrincipal { subject: name }),
-                                )?,
-                            );
-                        }
-                    }
-                    seeds.insert((k, id), row);
-                }
-            }
+            let mut seeds = self.seed_rows(plan, &labels, *installed_owner, state_id)?;
+            store.record_installation(plan.header.lineage, descriptor)?;
             store.reader()?.read(|s| {
                 for &(relation, id) in &seeds.keys().copied().collect::<Vec<_>>() {
                     if s.get(relation, &id)?.is_some() {
@@ -491,20 +392,22 @@ fn table(
     classes.remove(&0);
     classes
         .into_iter()
-        .map(|id| {
-            let shape = labels.class_shape(id).ok_or("Missing durable class")?;
-            if !shape.exchange_units().is_empty() {
-                return Err("Non-portable label".into());
-            }
-            Ok((
-                id,
-                Label {
-                    confidentiality: shape.confidentiality().to_vec(),
-                    integrity: shape.integrity().to_vec(),
-                },
-            ))
-        })
+        .map(|id| Ok((id, portable_class(labels, id)?)))
         .collect()
+}
+
+fn portable_class(labels: &LabelStore, id: u32) -> HostResult<Label> {
+    if id == 0 {
+        return Ok(Label::default());
+    }
+    let shape = labels.class_shape(id).ok_or("Missing durable class")?;
+    if !shape.exchange_units().is_empty() {
+        return Err("Non-portable label".into());
+    }
+    Ok(Label {
+        confidentiality: shape.confidentiality().to_vec(),
+        integrity: shape.integrity().to_vec(),
+    })
 }
 
 fn policy_time(seq: &Sequencer) -> HostResult<i64> {
@@ -549,6 +452,19 @@ pub(crate) fn browser(identity: &SpaceIdentity, actor: ActingSession) -> Browser
         id: id.as_bytes().to_vec(),
         principal: subject(actor.principal),
     }
+}
+
+fn subscription(request: &SubscribeMessage, hash: PlanHash) -> HostResult<BrowserSubscription> {
+    Ok(BrowserSubscription {
+        id: request.sub_id,
+        space: request.space.clone(),
+        instance: request.instance.clone(),
+        plan: hash,
+        view: ViewId(request.view),
+        params: commonfabric_core_abi::view_parameters(&request.parameters)
+            .ok_or("Invalid parameters")?,
+        window: window(&request.window)?,
+    })
 }
 
 fn window(request: &crate::protocol::ViewWindow) -> HostResult<ViewWindow> {
@@ -951,38 +867,25 @@ impl BrowserBindings {
         let hash = PlanHash(request.instance.as_slice().try_into()?);
         let verified = self
             .assets
-            .entries
-            .get(&hash)
+            .root(hash)
             .ok_or("Unknown instance")?
             .installed
             .verified();
         let plan = verified.executable();
         let policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
-        let subscription = BrowserSubscription {
-            id: request.sub_id,
-            space: request.space,
-            instance: request.instance,
-            plan: hash,
-            view: ViewId(request.view),
-            params: commonfabric_core_abi::view_parameters(&request.parameters)
-                .ok_or("Invalid parameters")?,
-            window: window(&request.window)?,
-        };
-        let mut demand = Demand::new(plan, subscription.clone(), &policy)?;
+        let subscription = subscription(&request, hash)?;
+        let mut demand = Demand::new(&self.assets, plan, subscription.clone(), &policy)?;
         if let Some(peer) = self.peers.get(&actor.id) {
             for other in peer.demand.values().filter(|d| d.subscription.plan == hash) {
                 demand.controls.extend(other.controls.clone());
             }
         }
         let session = browser(&self.connections, actor);
-        let mut cold = candidates::cold(
-            plan,
-            &demand,
-            &policy,
-            self.root.as_ref().ok_or("Missing image")?,
-        );
+        let mut cold = Worlds::default();
         let projected = projection::Read {
             sites: &self.sites,
+            assets: &self.assets,
+            members: &self.seed.members,
             root: self.root.as_ref().ok_or("Missing image")?,
             actor,
             session: &session,
@@ -1014,18 +917,10 @@ impl BrowserBindings {
             session,
             demand: BTreeMap::new(),
         });
-        let plans = self
-            .assets
-            .entries
-            .iter()
-            .filter(|(id, _)| !request.held_plan_hashes.contains(&id.0))
-            .map(|(&hash, a)| {
-                Ok(client::PlanBytes {
-                    hash,
-                    bytes: encode_executable(a.installed.verified().executable())?,
-                })
-            })
-            .collect::<HostResult<_>>()?;
+        let plans = self.assets.delivery(
+            std::iter::once(hash).chain(demand.children.iter().copied()),
+            &request.held_plan_hashes,
+        )?;
         let pos = read.sequencer.durable();
         let first = client::First {
             policy: policy.clone(),
@@ -1081,6 +976,7 @@ impl BrowserBindings {
         let result = (|| {
             let mut classes = BTreeMap::new();
             let mut states = Vec::new();
+            let mut new_children = BTreeSet::new();
 
             let mut frame = client::Frame {
                 sequence: 1,
@@ -1162,8 +1058,11 @@ impl BrowserBindings {
                     demand.cache.park();
                 }
                 if !demand.remote.is_empty() {
+                    let previous_children = demand.children.clone();
                     let current = projection::Read {
                         sites: &self.sites,
+                        assets: &self.assets,
+                        members: &self.seed.members,
                         root,
                         actor: peer.actor,
                         session: &peer.session,
@@ -1174,6 +1073,7 @@ impl BrowserBindings {
                         store: seq.store(),
                     }
                     .project(&verified, demand, worlds)?;
+                    new_children.extend(demand.children.difference(&previous_children).copied());
                     let changes = views::diff(
                         peer.recipient.views(sub).ok_or("Missing previous output")?,
                         &current,
@@ -1212,6 +1112,7 @@ impl BrowserBindings {
             if frame.deltas.is_empty() && frame.settlements.is_empty() {
                 return Ok(FrameDelivery::default());
             }
+            frame.plans = self.assets.delivery(new_children, &[])?;
             let releases = states
                 .iter()
                 .map(|(sub, plan, policy)| {
@@ -1262,7 +1163,121 @@ impl Bindings for BrowserBindings {
     }
 
     fn load(&mut self, store: &Store) -> HostResult<Option<MemoryImage>> {
-        Ok(Some(world::load(store, &self.assets)?))
+        Ok(Some(world::load(store)?))
+    }
+
+    fn prepare_view(
+        &mut self,
+        image: &mut MemoryImage,
+        store: &mut Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> HostResult<()> {
+        let hash = PlanHash(request.instance.as_slice().try_into()?);
+        let verified = self
+            .assets
+            .root(hash)
+            .ok_or("Unknown instance")?
+            .installed
+            .verified();
+        let plan = verified.executable();
+        let policy = self.policy(
+            plan,
+            labels,
+            actor,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?,
+        )?;
+        let demand = Demand::new(&self.assets, plan, subscription(request, hash)?, &policy)?;
+        let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
+        text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
+        world::promote(image, store, plan, demand.relations.clone())?;
+        let mut required = BTreeSet::new();
+        for &view in &demand.mounted {
+            let def = &plan.views[&view];
+            let mut relations = demand::collections(plan, def.inputs.iter().cloned());
+            if let Some(QueryNode {
+                operator: Operator::Scan { relation },
+                ..
+            }) = plan.queries[&def.query].nodes.first()
+                && !plan.relations[relation].indexes.is_empty()
+                && image.sequenced().relation(key(plan, *relation)).is_none()
+                && projection::indexed(
+                    &verified,
+                    def.query,
+                    *relation,
+                    store,
+                    labels,
+                    &policy,
+                    &browser(&self.connections, actor),
+                    self.identity.as_ref().unwrap(),
+                    image.sequenced(),
+                    actor,
+                )?
+            {
+                relations.remove(relation);
+            }
+            required.extend(relations);
+        }
+        world::promote(image, store, plan, required)
+    }
+
+    fn prepare_events(
+        &mut self,
+        image: &mut MemoryImage,
+        store: &Store,
+        events: &[AdmittedRequest],
+    ) -> HostResult<()> {
+        for event in events {
+            let plan = self
+                .assets
+                .root(PlanHash(event.target.instance))
+                .ok_or("Unknown instance")?
+                .installed
+                .verified()
+                .executable();
+            let mut required = self
+                .seed
+                .inputs
+                .iter()
+                .filter(|[i, _, _]| plan.inputs.contains_key(&InputId(*i)))
+                .map(|[_, r, _]| RelationId(*r))
+                .collect::<BTreeSet<_>>();
+            let handler = if let Some(rule) = event.rule {
+                let rule = &plan.rules[&rule];
+                required.extend(demand::collections(
+                    plan,
+                    plan.queries[&rule.query].inputs.iter().cloned(),
+                ));
+                rule.handler
+            } else if VerbId(event.target.verb) == views::REFRESH {
+                continue;
+            } else {
+                plan.interface.verbs[&VerbId(event.target.verb)].handler
+            };
+            let effects = &plan.handlers[&handler].effects;
+            required.extend(&effects.reads.relations);
+            required.extend(
+                effects
+                    .reads
+                    .fields
+                    .iter()
+                    .chain(&effects.writes)
+                    .map(|f| f.relation),
+            );
+            required.extend(&effects.removes);
+            for q in &effects.reads.queries {
+                required.extend(demand::collections(
+                    plan,
+                    plan.queries[q].inputs.iter().cloned(),
+                ));
+            }
+            world::promote(image, store, plan, required)?;
+        }
+        Ok(())
     }
 
     fn publish(&mut self, root: &image::Root) {
@@ -1271,7 +1286,7 @@ impl Bindings for BrowserBindings {
 
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.initialize(store)?;
-        self.sites = text::install(store, &self.assets)?;
+        text::install(store, &self.assets, &mut self.sites, None)?;
         Ok(())
     }
     fn text_sites(&self) -> text::Sites {
@@ -1282,11 +1297,7 @@ impl Bindings for BrowserBindings {
         let supplied = self.supplied.clone();
         Box::new(move |actor, message| {
             let plan_hash = message.instance.as_slice().try_into().ok()?;
-            let verified = assets
-                .entries
-                .get(&PlanHash(plan_hash))?
-                .installed
-                .verified();
+            let verified = assets.root(PlanHash(plan_hash))?.installed.verified();
             if VerbId(message.verb) == views::REFRESH {
                 if message.evidence.is_some()
                     || message.owning_row.is_some()
@@ -1531,6 +1542,24 @@ pub trait Bindings {
     fn load(&mut self, _store: &Store) -> HostResult<Option<MemoryImage>> {
         Ok(None)
     }
+    fn prepare_view(
+        &mut self,
+        _image: &mut MemoryImage,
+        _store: &mut Store,
+        _labels: &LabelStore,
+        _actor: ActingSession,
+        _request: &SubscribeMessage,
+    ) -> HostResult<()> {
+        Ok(())
+    }
+    fn prepare_events(
+        &mut self,
+        _image: &mut MemoryImage,
+        _store: &Store,
+        _events: &[AdmittedRequest],
+    ) -> HostResult<()> {
+        Ok(())
+    }
     fn publish(&mut self, _root: &image::Root) {}
 
     fn open(&mut self, store: &mut Store) -> HostResult<()>;
@@ -1630,6 +1659,20 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         }
         Ok(())
     }
+    fn prepare_view(
+        &mut self,
+        store: &mut Store,
+        labels: &LabelStore,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+    ) -> HostResult<()> {
+        if let Some(image) = &mut self.image {
+            self.bindings
+                .prepare_view(image, store, labels, actor, request)?;
+            self.bindings.publish(image.sequenced());
+        }
+        Ok(())
+    }
     fn event_preparer(&self) -> EventPreparer {
         self.bindings.event_preparer()
     }
@@ -1664,6 +1707,11 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         resources: SpaceResources,
         events: &[AdmittedRequest],
     ) -> HostResult<BatchDelivery> {
+        if let Some(image) = &mut self.image {
+            self.bindings
+                .prepare_events(image, resources.sequencer.store(), events)?;
+            self.bindings.publish(image.sequenced());
+        }
         let requests = events
             .iter()
             .map(|e| (e.ingress(), e))
@@ -1724,7 +1772,9 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         if let Some(observer) = &self.observer {
             observer(events.len(), resources.sequencer.store().take_work());
         }
-        resources.worlds.committed();
+        resources
+            .worlds
+            .committed(report.durable.generation, report.durable.batch);
         if let Some(image) = &self.image {
             self.bindings.publish(image.sequenced());
         }

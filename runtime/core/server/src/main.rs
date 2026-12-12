@@ -49,6 +49,8 @@ mod native {
         #[serde(default)]
         plans: Vec<PathBuf>,
         #[serde(default)]
+        libraries: Vec<PathBuf>,
+        #[serde(default)]
         limits: Limits,
         #[serde(default)]
         bootstrap: Bootstrap,
@@ -129,7 +131,10 @@ mod native {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or("The space identifier must be lowercase hex")?;
-        let plans = Arc::new(PlanAssets::load(&config.plans)?);
+        let plans = Arc::new(PlanAssets::with_libraries(
+            &config.plans,
+            &config.libraries,
+        )?);
         let space = Space::start(
             SpaceConfig {
                 id: space_id,

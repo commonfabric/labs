@@ -1,7 +1,7 @@
 //! Adapts each kind of writer to the same exclusive turn and park boundary.
 
 use super::*;
-use std::path::PathBuf;
+use crate::directory::Record;
 use turn::Live;
 
 pub struct Work<'a, R> {
@@ -10,14 +10,16 @@ pub struct Work<'a, R> {
     pub(super) root: Option<&'a R>,
     pub(super) limits: &'a Limits,
     pub(super) receipts: &'a mut Vec<Receipt>,
-    pub(super) next: &'a mut Option<SystemTime>,
+    pub(super) record: &'a mut Record,
+    pub(super) worlds: &'a mut crate::exec_core::Worlds,
     pub(super) more: &'a mut bool,
 }
 
 pub trait Backend: Send + Sync + 'static {
     type Writer: Send;
     type Root: Send + Sync;
-    fn open(&self, id: SpaceId, path: PathBuf, limits: &Limits) -> HostResult<Self::Writer>;
+    const AFFINITY: bool = false;
+    fn open(&self, record: &Record, limits: &Limits) -> HostResult<Self::Writer>;
     fn process(
         &self,
         live: &mut Self::Writer,
@@ -33,8 +35,8 @@ impl<C: Core> Backend for C {
     type Root = C::Root;
     type Writer = Live;
 
-    fn open(&self, _: SpaceId, path: PathBuf, limits: &Limits) -> HostResult<Live> {
-        Ok(Live::new(path, limits))
+    fn open(&self, record: &Record, limits: &Limits) -> HostResult<Live> {
+        Ok(Live::new(record.path.clone(), limits, record.generation))
     }
 
     fn park(&self, live: &mut Option<Live>, schedule: &ParkSchedule) -> HostResult<()> {
@@ -48,23 +50,47 @@ impl<C: Core> Backend for C {
 
     fn process(&self, live: &mut Live, work: &mut Work<Self::Root>) -> HostResult<Self::Root> {
         let id = work.id;
-        let space = live.open()?;
+        if matches!(work.turn, Turn::Wake) {
+            let space = live.wake()?;
+            let head = space.durable();
+            work.record.generation = Some(head.generation);
+            if let Some((batch, next)) = work.record.pending.take()
+                && head.batch >= batch
+            {
+                work.record.next_due = next;
+            }
+            return self.root(id, space);
+        }
+        // The read lease already owns the restore journal callback.
+        let space = live.lifecycle.open_space(0, |_| unreachable!())?;
         let events = match work.turn {
             Turn::Service => unreachable!(),
-            Turn::Wake => Vec::new(),
+            Turn::Wake => unreachable!(),
             Turn::Due(at) => {
-                let (event, deadline) = self.scheduled(id, *at, work.root.unwrap())?;
+                let (mut event, deadline) = self.scheduled(id, *at, work.root.unwrap())?;
                 check(work.limits, &event)?;
                 if deadline.is_some_and(|t| t <= *at) {
                     return Err("Rule deadline must advance".into());
                 }
-                *work.next = deadline;
+                event.stamp(self.now())?;
+                work.record.pending = Some((
+                    space
+                        .durable()
+                        .batch
+                        .checked_add(1)
+                        .ok_or("Batch overflow")?,
+                    deadline,
+                ));
+                work.record.save()?;
                 vec![event]
             }
             Turn::Batch(events, _) => std::mem::take(events),
         };
         if !events.is_empty() {
-            *work.receipts = turn::commit(self, id, space, events)?;
+            *work.receipts = turn::commit(self, id, space, events, &mut live.clock)?;
+            if let Some((_, next)) = work.record.pending.take() {
+                work.record.next_due = next;
+            }
         }
         self.root(id, space)
     }

@@ -25,7 +25,6 @@ use super::{
 };
 use crate::{
     HostResult,
-    auth::hex,
     directory::SpaceId,
     exec_core::{Bootstrap, ExecSpaceCore},
     http::PlanAssets,
@@ -35,10 +34,26 @@ use crate::{
 /// Only active spaces retain verified code. Distinct hashes load independently.
 pub(crate) struct Catalog {
     pub dir: PathBuf,
+    pub libraries: BTreeMap<PlanHash, Vec<PlanHash>>,
+    pub imports: Mutex<BTreeMap<PlanHash, PlanHash>>,
     pub hashes: BTreeMap<PlanHash, Mutex<Weak<PlanAssets>>>,
 }
 
 impl Catalog {
+    pub fn for_asset(&self, hash: PlanHash) -> HostResult<Arc<PlanAssets>> {
+        let root = if self.hashes.contains_key(&hash) {
+            hash
+        } else {
+            *self
+                .imports
+                .lock()
+                .map_err(|_| "Plan cache fault")?
+                .get(&hash)
+                .ok_or("Unknown plan")?
+        };
+        self.load(root)
+    }
+
     pub fn load(&self, hash: PlanHash) -> HostResult<Arc<PlanAssets>> {
         let mut entry = self
             .hashes
@@ -49,10 +64,17 @@ impl Catalog {
         if let Some(assets) = entry.upgrade() {
             return Ok(assets);
         }
-        let path = self.dir.join(format!("{}.plan", hex(&hash.0)));
-        let assets = Arc::new(PlanAssets::load(&[path])?);
+        let assets = Arc::new(PlanAssets::catalog(
+            &self.dir,
+            hash,
+            &self.libraries[&hash],
+        )?);
         if !assets.entries.contains_key(&hash) {
             return Err("Configured plan hash mismatch".into());
+        }
+        let mut imports = self.imports.lock().map_err(|_| "Plan cache fault")?;
+        for &child in assets.entries.keys() {
+            imports.insert(child, hash);
         }
         *entry = Arc::downgrade(&assets);
         Ok(assets)
@@ -67,7 +89,7 @@ pub(crate) struct Deadline {
 
 impl Deadline {
     fn resolve(&self, id: SpaceId, assets: &PlanAssets) -> HostResult<Rule> {
-        let (&hash, asset) = assets.entries.first_key_value().ok_or("Missing plan")?;
+        let (&hash, asset) = assets.roots().next().ok_or("Missing plan")?;
         let plan = asset.installed.verified().executable();
         let rule = plan.rules.get(&self.rule).ok_or("Missing scheduled rule")?;
         let RuleTrigger::Schedule { schedule } = &rule.trigger else {
@@ -160,7 +182,10 @@ impl Backend for Browser {
     type Writer = Live;
     type Root = Root;
 
-    fn open(&self, id: SpaceId, path: PathBuf, limits: &Limits) -> HostResult<Live> {
+    const AFFINITY: bool = true;
+    fn open(&self, record: &crate::directory::Record, limits: &Limits) -> HostResult<Live> {
+        let id = record.space_id;
+        let path = record.path.clone();
         let index = self
             .spaces
             .binary_search_by_key(&id, |e| e.0)
@@ -171,6 +196,14 @@ impl Backend for Browser {
                 return Err("Missing snapshot source".into());
             }
             let store = Store::open(path)?;
+            if let Some(generation) = record.generation
+                && store
+                    .reader()?
+                    .read(|s| Ok(s.image_positions()?.generation))?
+                    != generation
+            {
+                return Err("Space restore generation mismatch".into());
+            }
             let (bound, journal) = crate::queue::journal(&store)?;
             let space = Space::open(id, store, bound, journal)?;
             let mut members = crate::plans::open(space.store(), 1)?;
@@ -191,7 +224,7 @@ impl Backend for Browser {
             self.principals.clone(),
             self.bootstrap.clone(),
         );
-        let running = Running::open(&config, &mut core, &queue)?;
+        let running = Running::open(&config, &mut core, &queue, record.generation)?;
         core.cache_members(running.store())?;
         Ok(Live::Sessions(Box::new(Writer {
             endpoint: Endpoint { queue, plans },
@@ -203,14 +236,39 @@ impl Backend for Browser {
     fn process(&self, live: &mut Live, work: &mut Work<Root>) -> HostResult<Root> {
         let live = match live {
             Live::Sessions(writer) => writer,
-            Live::Source(source) => return Ok(Root::Source(source.clone())),
+            Live::Source(source) => {
+                let generation = source
+                    .space
+                    .lock()
+                    .map_err(|_| "Source fault")?
+                    .as_ref()
+                    .ok_or("Closed source")?
+                    .durable()
+                    .generation;
+                work.record.check_generation(generation)?;
+                return Ok(Root::Source(source.clone()));
+            }
         };
         match work.turn {
-            Turn::Wake => {}
+            Turn::Wake => {
+                let generation = live
+                    .running
+                    .as_ref()
+                    .unwrap()
+                    .store()
+                    .reader()?
+                    .read(|s| Ok(s.image_positions()?.generation))?;
+                work.record.check_generation(generation)?;
+            }
             Turn::Due(_) => {
-                let rule = self.deadlines[&work.id].resolve(work.id, &live.endpoint.plans)?;
+                work.record.next_due = None;
+                let rule = self
+                    .deadlines
+                    .get(&work.id)
+                    .ok_or("Missing scheduled rule")?
+                    .resolve(work.id, &live.endpoint.plans)?;
                 if !live.endpoint.queue.schedule(&rule)? {
-                    *work.next = Some(
+                    work.record.next_due = Some(
                         std::time::SystemTime::now()
                             + Duration::from_millis(work.limits.retry_after_ms.into()),
                     );
@@ -218,11 +276,11 @@ impl Backend for Browser {
                 *work.more = true;
             }
             Turn::Service => {
-                *work.more = live
-                    .running
-                    .as_mut()
-                    .unwrap()
-                    .step(&live.endpoint.queue, &mut live.core)?;
+                *work.more = live.running.as_mut().unwrap().step(
+                    &live.endpoint.queue,
+                    &mut live.core,
+                    work.worlds,
+                )?;
             }
             _ => return Err("Unexpected browser turn".into()),
         }

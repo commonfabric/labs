@@ -12,6 +12,8 @@ use commonfabric_core_exec::{
 
 pub(super) struct Read<'a> {
     pub sites: &'a text::Sites,
+    pub assets: &'a PlanAssets,
+    pub members: &'a BTreeMap<u32, MemberInput>,
     pub root: &'a image::Root,
     pub actor: ActingSession,
     pub session: &'a BrowserSession,
@@ -81,6 +83,7 @@ impl Read<'_> {
             self.root,
             None,
         )?;
+        projection.classes.insert(0, projection.dictionary.public());
         let mut saved = BTreeMap::new();
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
@@ -128,6 +131,13 @@ impl Read<'_> {
                     &bindings,
                     &authority,
                 );
+                let provider = match provider::Provider::load(
+                    self, &evaluator, demand, snapshot, dictionary,
+                ) {
+                    Ok(provider) => provider,
+                    Err(_) => return Ok(Err(Refusal::Refused)),
+                };
+                evaluator.query_bindings = Some(&provider);
                 evaluator.postings = postings.as_ref();
                 let mut counters = EvalCounters::default();
                 let walk = views::walk(plan, request, |id, window| {
@@ -148,11 +158,13 @@ impl Read<'_> {
                     };
                     let mut evaluate = || {
                         let source = q.nodes.first().and_then(|n| match n.operator {
-                            Operator::Scan { relation } => self.root.relation(key(plan, relation)),
+                            Operator::Scan { relation } => {
+                                Some(indexed::Source::Sqlite(snapshot, key(plan, relation)))
+                            }
                             _ => None,
                         });
                         let access = source.map(|s| indexed::Access {
-                            source: indexed::Source::Loaded(s),
+                            source: s,
                             classes: &projection.classes,
                         });
                         let mut output = evaluator.read_view(
@@ -241,6 +253,9 @@ impl Read<'_> {
                         .ok_or(Refusal::Missing)?
                         .rows)
                 });
+                if walk.is_ok() {
+                    demand.children.extend(provider.dependencies(&result));
+                }
                 Ok(walk)
             })?;
             checked(walk)?;
@@ -260,4 +275,51 @@ impl Read<'_> {
         world.rows.extend(saved);
         result
     }
+}
+
+/// Asks the evaluator whether this query can run directly on the snapshot.
+/// Unsupported queries require their verified source relations in memory.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn indexed(
+    verified: &commonfabric_core_exec::VerifiedPlan,
+    query: QueryId,
+    relation: RelationId,
+    store: &Store,
+    labels: &LabelStore,
+    policy: &BrowserPolicy,
+    session: &BrowserSession,
+    identity: &SpaceIdentity,
+    root: &image::Root,
+    actor: ActingSession,
+) -> HostResult<bool> {
+    let plan = verified.executable();
+    let mut worlds = Worlds::default();
+    let projection = worlds.project(plan, actor.principal, policy, labels, root, None)?;
+    projection.classes.insert(0, projection.dictionary.public());
+    let (reader, _) = checked(policy.session(session, 0, &projection.dictionary))?;
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let evaluator = Evaluator::new(
+        verified,
+        &projection.world,
+        &reader,
+        identity,
+        &bindings,
+        &authority,
+    );
+    Ok(store.reader()?.read(|snapshot| {
+        Ok(matches!(
+            evaluator.indexed_query(
+                query,
+                indexed::Access {
+                    source: indexed::Source::Sqlite(snapshot, key(plan, relation)),
+                    classes: &projection.classes
+                },
+                &mut projection.dictionary,
+                16_777_216,
+                &mut EvalCounters::default()
+            ),
+            Ok(Some(_))
+        ))
+    })?)
 }

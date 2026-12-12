@@ -28,6 +28,11 @@ use crate::{
 pub trait Core: Send + Sync + 'static {
     type Root: Send + Sync + 'static;
 
+    /// Supplies the wall clock sampled when an event enters the FIFO.
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
     /// Materializes the read root at the current durable position.
     fn root(&self, id: SpaceId, space: &OpenSpace<'_>) -> HostResult<Self::Root>;
 
@@ -84,6 +89,16 @@ impl Event {
         })
     }
 
+    pub(super) fn stamp(&mut self, time: SystemTime) -> HostResult<()> {
+        self.input.admitted_at_ms = i64::try_from(
+            time.duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        )?
+        .saturating_mul(1000);
+        Ok(())
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.input.byte_len()
     }
@@ -101,13 +116,15 @@ pub struct Receipt {
 pub struct Live {
     pub lifecycle: SpaceLifecycle<'static>,
     journal: PathBuf,
+    pub(super) clock: i64,
 }
 
 impl Live {
-    pub fn new(path: PathBuf, limits: &Limits) -> Self {
+    pub fn new(path: PathBuf, limits: &Limits, generation: Option<u64>) -> Self {
         let mut journal = path.as_os_str().to_owned();
         journal.push(".ingress");
         let mut descriptor = ParkedSpace::new(path);
+        descriptor.generation = generation;
         descriptor.batch = BatchLimits {
             max_events: limits.max_batch_events,
             max_bytes: limits.max_batch_bytes.min(limits.max_sequencer_bytes),
@@ -115,11 +132,12 @@ impl Live {
         Self {
             lifecycle: SpaceLifecycle::new(descriptor),
             journal: journal.into(),
+            clock: 0,
         }
     }
 
     /// Uses the same durable ingress sidecar as the single-space worker.
-    pub fn open(&mut self) -> HostResult<&mut OpenSpace<'static>> {
+    pub fn wake(&mut self) -> HostResult<&OpenSpace<'static>> {
         let bound = if self.lifecycle.is_parked() {
             match fs::read(&self.journal) {
                 Ok(bytes) => {
@@ -132,7 +150,7 @@ impl Live {
             0
         };
         let journal = self.journal.clone();
-        Ok(self.lifecycle.open_space(bound, move |high| {
+        let space = self.lifecycle.open_for_read(bound, move |high| {
             let parent = journal
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -143,7 +161,17 @@ impl Live {
             file.persist(&journal).map_err(|error| error.error)?;
             File::open(parent)?.sync_all()?;
             Ok(())
-        })?)
+        })?;
+        let head = space.durable();
+        if head.batch > 0 {
+            self.clock = space
+                .read(|s| commonfabric_core_store::log::read_batch(s, head.generation, head.batch))?
+                .0
+                .ok_or("Missing durable head")?
+                .header
+                .coarse_time_ms;
+        }
+        Ok(space)
     }
 }
 
@@ -154,12 +182,15 @@ pub(super) fn commit<C: Core>(
     id: SpaceId,
     space: &mut OpenSpace<'_>,
     events: Vec<Event>,
+    clock: &mut i64,
 ) -> HostResult<Vec<Receipt>> {
     let mut queued = Vec::with_capacity(events.len());
     let mut budgets = Vec::with_capacity(events.len());
-    let now = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())? * 1000;
+
     for event in events {
         let mut input = event.input;
+        *clock = (*clock).max(input.admitted_at_ms);
+        let now = *clock;
         let Admission::New(entry) =
             space.admit(PrincipalId(input.principal), event.target, None, now, now)?
         else {
@@ -183,7 +214,7 @@ pub(super) fn commit<C: Core>(
         queued,
         &mut handler,
         BatchOptions {
-            coarse_time_ms: now,
+            coarse_time_ms: *clock,
             ..Default::default()
         },
     )?;
