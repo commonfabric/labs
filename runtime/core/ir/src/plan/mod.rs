@@ -716,5 +716,26 @@ tagged! {
     }
 }
 
+record! {
+    /// RULING-PENDING(LABEL-97). A principal's claim about one LIFE-62 upgrade.
+    /// A present bundle hash identifies the bundle shared by both plans.
+    Succession {
+        lineage: LineageId,
+        predecessor_plan_hash: PlanHash,
+        successor_plan_hash: PlanHash,
+        bundle_hash: Option<[u8; 32]>,
+        signer: [u8; 32],
+    }
+}
+
+record! {
+    /// RULING-PENDING(LABEL-97). The signature covers the canonical claim
+    /// including its domain. Decoding alone establishes no trust.
+    SuccessionStatement {
+        claim: Succession,
+        signature: [u8; 64],
+    }
+}
+
 #[cfg(test)]
 mod tests;

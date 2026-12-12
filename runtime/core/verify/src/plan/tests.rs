@@ -344,6 +344,30 @@ fn query_fixture() -> ExecutablePlan {
     plan
 }
 
+// RULING-PENDING(LABEL-97).
+#[test]
+fn t_life_15_succession_uses_the_installed_hash_and_lineage_after_reload() {
+    use crate::succession::PlanSource;
+
+    let mut plan = fixture();
+    let install = |plan: &ExecutablePlan| {
+        let bytes = encode_executable(plan).unwrap();
+        let installed = InstalledPlan::install(&bytes, executable_hash(plan).unwrap()).unwrap();
+        PlanSource::new(&installed.verified(), [5; 32])
+    };
+    let first = install(&plan);
+    plan.header.language_version += 1;
+    let second = install(&plan);
+    assert_ne!(first.plan_hash, second.plan_hash);
+    let claim = first.succession_to(&second, [7; 32]).unwrap();
+    assert_eq!(claim.lineage, plan.header.lineage);
+    assert_eq!(claim.bundle_hash, Some([5; 32]));
+    assert_eq!(
+        first.succession_to(&install(&plan), [7; 32]).unwrap(),
+        claim
+    );
+}
+
 #[test]
 fn installation_recomputes_the_canonical_hash() {
     let plan = fixture();
