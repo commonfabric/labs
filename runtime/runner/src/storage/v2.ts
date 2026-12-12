@@ -8296,6 +8296,9 @@ export class SpaceReplica
           isCurrent() ? frame : { ...frame, viewPlans: undefined },
           "integrate",
         );
+        // A document that only a replaced or released view covered leaves with
+        // the view, and a later read of it loads it again.
+        if (frame.removes.length > 0) this.#forgetRemoved(frame.removes);
       }
       this.#consumeWatchView(view);
     });

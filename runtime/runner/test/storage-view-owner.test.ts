@@ -205,6 +205,28 @@ describe("storage-view-owner", () => {
     replacement.release();
   });
 
+  it("loads again a document that left with the view that brought it", async () => {
+    const cell = runtime.getCell(space, "brought by a view", {
+      type: "string",
+    });
+    const id = cell.getAsNormalizedFullLink().id;
+    await write(id, "stored");
+    const replica = manager.open(space).replica;
+    const owner = replica.acquireViewInterests!(() => {});
+
+    // While the view covers the document, a link to it has nothing to load.
+    expect(await owner.set([interest("read", owner.nextRevision(), id)]))
+      .toBe(true);
+    expect(cell.get()).toBe("stored");
+    expect(manager.shouldPullDoc(space, id)).toBe(false);
+
+    // Once the view is gone so is the document, and a link to it loads it.
+    expect(await owner.set([])).toBe(true);
+    expect(cell.get()).toBeUndefined();
+    expect(manager.shouldPullDoc(space, id)).toBe(true);
+    owner.release();
+  });
+
   it("refuses nonempty view demand when the server does not advertise support", async () => {
     setServerExecutionConfig(false);
     const unsupported = EmulatedStorageManager.connectTo(server, {
