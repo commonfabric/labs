@@ -7841,6 +7841,40 @@ export class Server {
   }
 
   /**
+   * Whether an open by `principal` is told what this server knows of the
+   * space's key, admitted or refused: a service or delegating principal is,
+   * since a server asking about the key opens the space as one.
+   */
+  #isToldOfSpaceKeys(principal: string | undefined): boolean {
+    return principal !== undefined &&
+      (this.#isServicePrincipal(principal) ||
+        this.#isDelegatingPrincipal(principal));
+  }
+
+  /**
+   * The principal `message` authenticates, for an open refused before its
+   * authentication is judged, or `undefined` where it authenticates none. It
+   * uses up no challenge.
+   */
+  async #openerOf(
+    message: SessionOpenRequest,
+    connection: Connection,
+  ): Promise<string | undefined> {
+    const named = message.principal;
+    if (named !== undefined) {
+      return connection.hasPrincipal(named) ? named : undefined;
+    }
+    try {
+      return await this.options.authorizeSessionOpen(
+        message,
+        connection.sessionOpenAuthContext(message),
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Opens a session or resumes one. `publish`, when given, receives the
    * response to a resume whose catch-up carries documents, in the step that
    * records them as delivered (`PublishFrame`).
@@ -7866,14 +7900,21 @@ export class Server {
       if (deleted !== null) {
         // Any session still open on the space learns of the deletion too.
         this.noticeDeletedSpace(message.space);
-        // Nobody is authenticated yet, so the space's key is told to anyone.
-        return respondTypedError<SessionOpenResult>(message.requestId, {
-          ...deleted,
-          spaceKey: this.#spaceKeyStanding(
-            await this.#openEngine(message.space),
-            message.space,
-          ),
-        });
+        const told = this.#isToldOfSpaceKeys(
+          await this.#openerOf(message, connection),
+        );
+        return respondTypedError<SessionOpenResult>(
+          message.requestId,
+          told
+            ? {
+              ...deleted,
+              spaceKey: this.#spaceKeyStanding(
+                await this.#openEngine(message.space),
+                message.space,
+              ),
+            }
+            : deleted,
+        );
       }
       // An open naming a principal rests on the connection's authentication
       // of it, and uses no challenge.
@@ -7933,10 +7974,7 @@ export class Server {
           );
         }
       }
-      // A server asking about the space's key is told, admitted or not.
-      const toldOfSpaceKey = principal !== undefined &&
-        (this.#isServicePrincipal(principal) ||
-          this.#isDelegatingPrincipal(principal));
+      const toldOfSpaceKey = this.#isToldOfSpaceKeys(principal);
       // Mode A: a DID with no store here names a space nobody has created
       // here. Its own key may create it, and so may a delegating principal's
       // owner-bound open: a serving runtime that reaches the space before

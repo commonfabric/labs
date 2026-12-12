@@ -4806,7 +4806,14 @@ describe("v2-server-acl", () => {
             space,
             SERVICE,
           );
-          expect(opened.error).toEqual(deletedRefusal(space, seq));
+          // A server asking about the space's key is told of it; no one else is.
+          expect(opened.error).toEqual({
+            ...deletedRefusal(space, seq),
+            spaceKey: "retired",
+          });
+          expect(
+            (await openSession(await connect(server), space, ALICE)).error,
+          ).toEqual(deletedRefusal(space, seq));
         },
       );
     });

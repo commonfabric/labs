@@ -1355,10 +1355,15 @@ describe("v2-server-session-open-proofs", () => {
     it("keeps the key of a person who deleted their Home, before and after its store is reaped, and tells of it in the deletion's refusal", async () => {
       const directory = await Deno.makeTempDir({ prefix: "space-key-reaped-" });
       const store = `${toFileUrl(directory)}/`;
-      const acl = { mode: "enforce", delegations: true } as const;
+      const acl = {
+        mode: "enforce",
+        delegations: true,
+        delegatingDids: [bob.did()],
+      } as const;
       const standing = async (server: Server) => ({
         retired: await server.spaceKeyRetired(space.did()),
-        told: (await opensWith(server, mallory.did(), [])).error?.spaceKey,
+        told: (await opensWith(server, bob.did(), [])).error?.spaceKey,
+        stranger: (await opensWith(server, mallory.did(), [])).error?.spaceKey,
       });
       try {
         const first = createServer(store, acl);
@@ -1379,6 +1384,7 @@ describe("v2-server-session-open-proofs", () => {
           expect(await standing(first)).toEqual({
             retired: false,
             told: "person",
+            stranger: undefined,
           });
         } finally {
           await first.close();
@@ -1400,6 +1406,7 @@ describe("v2-server-session-open-proofs", () => {
           expect(await standing(second)).toEqual({
             retired: false,
             told: "active",
+            stranger: undefined,
           });
         } finally {
           await second.close();

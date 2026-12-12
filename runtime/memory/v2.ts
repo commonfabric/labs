@@ -3187,8 +3187,7 @@ export type V2Error = {
   /**
    * On a refusal of a `session.open` a service or delegating principal made,
    * what `SessionOpenResult.spaceKey` would have said, so that a memory
-   * server learns it even of a space it may not read. A deleted space's
-   * refusal, which precedes authentication, carries it for every opener.
+   * server learns it even of a space it may not read, or one deleted.
    */
   spaceKey?: SpaceKeyStanding;
 };
