@@ -211,7 +211,12 @@ export class Reader extends Frame {
     try {
       decoded = decodeULEB128(this.#buffer, start);
     } catch {
-      // Use the canonical integer reader to distinguish truncation from overflow.
+      const fifthByte = this.#buffer[start + 4] ?? 0;
+      if ((fifthByte & 0x7f) > 0x0f) {
+        this.#position = start + 5;
+        this.fail("InvalidInteger", "u32");
+      }
+      // Use `u64` to locate the first missing byte of a truncated prefix.
       u64.read(this);
       this.fail("InvalidInteger", "u32");
     }

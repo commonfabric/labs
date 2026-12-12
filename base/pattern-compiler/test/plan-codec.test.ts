@@ -346,9 +346,15 @@ describe("plan-codec", () => {
         .toThrow("InvalidInteger");
     });
 
+    it("reports `InvalidInteger` when the fifth byte overflows `u32` at EOF", () => {
+      const header = RUST_EXECUTABLE.subarray(0, 5);
+      const bytes = concat(header, Uint8Array.of(0x80, 0x80, 0x80, 0x80, 0x90));
+      expect(() => decodeExecutablePlan(bytes)).toThrow("InvalidInteger");
+    });
+
     it("reports a truncated `u32` at the first missing byte", () => {
       const header = RUST_EXECUTABLE.subarray(0, 5);
-      for (const length of [1, 4, 5]) {
+      for (const length of [1, 2, 4, 5]) {
         const bytes = concat(header, new Uint8Array(length).fill(0x80));
         expect(() => decodeExecutablePlan(bytes)).toThrow(
           new PlanCodecError("UnexpectedEnd", bytes.length),
