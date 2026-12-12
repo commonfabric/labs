@@ -9,6 +9,8 @@ pub mod binding;
 pub mod events;
 pub mod image;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod kept;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod labels;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod log;

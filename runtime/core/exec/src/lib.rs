@@ -7,6 +7,7 @@ pub mod cfc;
 pub mod client;
 pub mod demand;
 pub mod eval;
+pub mod kept;
 pub mod render;
 pub mod runtime;
 pub mod scalar;
