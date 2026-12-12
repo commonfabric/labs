@@ -1787,6 +1787,48 @@ export default pattern(() => {
       });
     }
 
+    it("refuses a space address that redirects to a user instance, changing neither instance", async () => {
+      // The served verb opens the space address it is given. A slot there
+      // that links to alice's user instance would otherwise open that
+      // instance as the serving runtime's own, outside the instance the
+      // request named and the receipt reports.
+      const { id, readPattern, pattern } = await scopedPiece(
+        BASE_PROGRAM,
+        "user",
+      );
+      const pieces = await clientPieces();
+      const slot = pieces.runtime.getCell(space, "a slot to a user instance");
+      const write = await pieces.runtime.editWithRetry((tx) =>
+        slot.withTx(tx).set(
+          pieces.runtime.getCellFromEntityId(
+            space,
+            id,
+            [],
+            undefined,
+            undefined,
+            "user",
+          ).getAsLink(),
+        )
+      );
+      expect(write.error).toBeUndefined();
+      const candidate = await patternOf({
+        program: programOf(RELEASED_SOURCE),
+      });
+
+      const refusal = await refusalOf(
+        served("setsrc", (pieces) =>
+          servedSetPieceSource(pieces, {
+            pieceId: entityRefToString(slot.entityId),
+            pattern: candidate,
+            actingUser: aliceSigner.did(),
+          })),
+      );
+
+      expect(refusal.code).toBe("piece-not-found");
+      expect(await readPattern()).toEqual(pattern);
+      expect(await spacePattern(id)).toBeUndefined();
+    });
+
     it("refuses an instance the requester does not hold", async () => {
       const { id } = await scopedPiece(BASE_PROGRAM, "user");
       const candidate = await patternOf({

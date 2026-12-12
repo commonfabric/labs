@@ -103,12 +103,19 @@ const PIECE = "abcdefghijklmnopqrstuvwxyz";
  */
 const SERVED_PIECE_ID = `fid1:${"A".repeat(43)}`;
 /**
- * A piece cell as far as reading its id goes. Its reference is built when the
+ * A piece cell as far as reading its id and its instance goes: the space
+ * instance unless `scope` names another. Its reference is built when the
  * stand-in opens it, in the cell representation active then, as a real open
  * builds one.
  */
-const servedPieceCell = () => ({
+const servedPieceCell = (scope?: unknown) => ({
   entityId: entityRefFromString(SERVED_PIECE_ID),
+  getAsNormalizedFullLink: () => ({
+    space: SPACE_DID,
+    id: `of:${SERVED_PIECE_ID}`,
+    path: [],
+    ...(scope === undefined || scope === "space" ? {} : { scope }),
+  }),
 });
 const ID = "~/.my.key";
 // The 43-character id length matches the entity ids the runtime mints, and
@@ -1866,7 +1873,7 @@ describe("cli piece parsing", () => {
             scope: unknown,
           ) => {
             opened.push([id, scope]);
-            return Promise.resolve(servedPieceCell());
+            return Promise.resolve(servedPieceCell(scope));
           },
           getResult: () => ({}),
           get: () => {

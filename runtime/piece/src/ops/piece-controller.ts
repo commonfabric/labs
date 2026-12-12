@@ -38,6 +38,7 @@ import {
   isCell,
   isCellResultForDereferencing,
   isLink,
+  isPieceReleaseOvertaken,
   isPieceSourceMoved,
   isStoredArgumentOwnData,
   isStream,
@@ -59,7 +60,6 @@ import {
   PATTERN_KEY_MOVE_COUNT,
   type PatternSetupCommitReceipt,
   PatternSetupPostCommitError,
-  PIECE_RELEASE_OVERTAKEN,
   type PieceReconciliation,
   type PieceSourceRevision,
   type PieceSourceSnapshot,
@@ -467,6 +467,19 @@ export class PieceSourceRevisionExistsError extends PieceSourceChangedError {
 }
 
 /**
+ * What loading a piece's current pattern throws when the piece carries no
+ * pattern pointer: a document running no pattern, which no pin describes. A
+ * pinned caller tells it from every other load failure by its type, and
+ * refuses the pin.
+ */
+class PieceMissingPatternError extends Error {
+  constructor() {
+    super("piece missing pattern identity");
+    this.name = "PieceMissingPatternError";
+  }
+}
+
+/**
  * The form a caller-chosen source revision id takes: 1 to 128 characters of
  * letters, digits, `.`, `_`, `:` and `-`, starting with a letter or a digit,
  * and not `none`, which `--expect-revision` reads as an empty log. A UUID is
@@ -489,6 +502,35 @@ export function isCallerSourceRevisionId(id: unknown): id is string {
 export const CALLER_SOURCE_REVISION_ID_FORM =
   "1 to 128 letters, digits, '.', '_', ':' or '-', starting with a letter " +
   "or a digit, and not 'none'";
+
+/**
+ * Helper for `checkPattern()` and `#updatePattern()`: the pin refusal a call
+ * pinned to a pattern or a revision meets over a piece running no pattern,
+ * which carries no source state for a pin to describe, or `failure` itself
+ * when the call is unpinned or the load failed for another reason.
+ */
+function noPatternPinRefusal(
+  failure: unknown,
+  pins: {
+    expectedPattern?: { identity: string; symbol: string };
+    expectedRevision?: string | null;
+  } | undefined,
+): unknown {
+  const { expectedPattern, expectedRevision } = pins ?? {};
+  if (
+    (expectedPattern === undefined && expectedRevision === undefined) ||
+    !(failure instanceof PieceMissingPatternError)
+  ) {
+    return failure;
+  }
+  return new PieceSourceChangedError(
+    expectedPattern === undefined
+      ? "The piece runs no pattern and keeps no source log for the revision " +
+        "pin this call was given."
+      : `The piece runs no pattern, not the ${expectedPattern.identity}#` +
+        `${expectedPattern.symbol} this call was given.`,
+  );
+}
 
 /**
  * Translate the transition layer's stale-source failure into the refusal a
@@ -4372,7 +4414,7 @@ export async function loadPiecePattern(
   );
   if (denied !== undefined) throw denied;
   const ref = piecePatternPointer(runtime, piece);
-  if (!ref) throw new Error("piece missing pattern identity");
+  if (!ref) throw new PieceMissingPatternError();
   const pattern = await runtime.patternManager.loadPatternByIdentity(
     ref.identity,
     ref.symbol,
@@ -5573,7 +5615,7 @@ export class PieceController<T = unknown> {
       const waivedSchema = reviewed?.waivedSchema;
       if (
         reviewed !== undefined && waivedSchema !== undefined &&
-        describeFailure(error).includes(PIECE_RELEASE_OVERTAKEN)
+        isPieceReleaseOvertaken(error)
       ) {
         // The candidate stopped being the later release while it was set
         // up, so the comparison its review left out applies after all.
@@ -5687,7 +5729,8 @@ export class PieceController<T = unknown> {
    * `options.expectedRevision` other than where the log ends, refuses with
    * {@link PieceSourceChangedError}.
    *
-   * @throws PieceSourceRevisionExistsError, PieceSourceChangedError as above.
+   * @throws PieceSourceRevisionExistsError, PieceSourceChangedError as above;
+   * a pinned check of a piece running no pattern, PieceSourceChangedError.
    */
   async checkPattern(
     program: RuntimeProgram,
@@ -5699,7 +5742,10 @@ export class PieceController<T = unknown> {
   ): Promise<PatternCompatibilityReport> {
     await this.#loadResult();
     const previous = await this
-      .#loadCurrentPatternOrPointer({ repairCache: false });
+      .#loadCurrentPatternOrPointer({ repairCache: false })
+      .catch((failure) => {
+        throw noPatternPinRefusal(failure, options);
+      });
     this.#assertCheckPreconditions(previous.ref, options);
     const candidate = await this.#pieces.runtime.patternManager.compilePattern(
       program,
@@ -5928,6 +5974,8 @@ export class PieceController<T = unknown> {
         // should rest on or answer for.
         const previous = await this.#loadCurrentPatternOrPointer({
           repairCache: options?.served === undefined,
+        }).catch((failure) => {
+          throw noPatternPinRefusal(failure, options);
         });
         const previousPattern = previous.pattern;
         const previousRef = previous.ref;

@@ -19448,6 +19448,37 @@ export const PIECE_RELEASE_OVERTAKEN =
   "being prepared";
 
 /**
+ * The error a transition marked `requireLaterRelease` throws for
+ * {@link PIECE_RELEASE_OVERTAKEN}, whose message it carries. The caller that
+ * set the requirement tells it from every other failure with
+ * {@link isPieceReleaseOvertaken}, by what threw it, never by its text.
+ */
+export class PieceReleaseOvertakenError extends Error {
+  /** Constructs the refusal; its message is {@link PIECE_RELEASE_OVERTAKEN}. */
+  constructor() {
+    super(PIECE_RELEASE_OVERTAKEN);
+    this.name = "PieceReleaseOvertakenError";
+  }
+}
+
+/**
+ * Whether `error`, or an error its `cause` chain holds, is a
+ * {@link PieceReleaseOvertakenError}.
+ */
+export function isPieceReleaseOvertaken(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (
+    let current: unknown = error;
+    current instanceof Error && !seen.has(current);
+    current = current.cause
+  ) {
+    if (current instanceof PieceReleaseOvertakenError) return true;
+    seen.add(current);
+  }
+  return false;
+}
+
+/**
  * The latest release time known for the source `resultCell` runs, `running`:
  * the latest one recorded by the revisions naming it since the piece last
  * moved to it from another source, or a later one the piece's reconciliation
@@ -19599,7 +19630,7 @@ export function applyPieceSourceTransition(
     (transition.releasedAt === undefined || knownReleasedAt === undefined ||
       knownReleasedAt >= transition.releasedAt)
   ) {
-    throw new Error(PIECE_RELEASE_OVERTAKEN);
+    throw new PieceReleaseOvertakenError();
   }
   const history = getPieceSourceRevisions(candidate);
   if (

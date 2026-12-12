@@ -2467,6 +2467,39 @@ async function resolveSlugSourceCell(
 }
 
 /**
+ * The piece a served `setsrc` or `follow` changes: the one the address opens
+ * in process, named by its own id and the scope of the instance it is. The
+ * address is resolved here once, and the request, the refresh, the receipt
+ * and the version record all name what this returns. A handle passes through
+ * resolution as typed, and an alias (a value-link slot) opens the piece it
+ * redirects to, whose instance may be at another scope than the slot's: an
+ * id sent with the slot's scope names a different instance of the piece, or
+ * none.
+ *
+ * @throws Error when the address redirects to a piece in another space,
+ * which a verb sent on this space's connection cannot name.
+ */
+async function servedSourceTarget(
+  pieces: PiecesController,
+  resolvedConfig: PieceConfig,
+): Promise<{ id: string; scope: PieceConfig["pieceScope"] }> {
+  const cell = await pieces.getPieceCell(
+    resolvedConfig.piece,
+    false,
+    undefined,
+    resolvedConfig.pieceScope,
+  );
+  const link = cell.getAsNormalizedFullLink();
+  if (link.space !== pieces.getSpace()) {
+    throw new Error(
+      `${resolvedConfig.piece} redirects to a piece in space ${link.space}; ` +
+        `address that piece in its own space.`,
+    );
+  }
+  return { id: pieceId(cell), scope: link.scope ?? "space" };
+}
+
+/**
  * The served half of `setPiecePattern`: the serving runtime replaces the
  * source and commits the update, and this connection then asks the server for
  * the piece's result, which is what makes the new source run, and reports that
@@ -2642,11 +2675,12 @@ export async function followPieceSource(
   // runtime's to commit; a client-side repoint there would commit outside
   // the served lifecycle.
   if (servesLifecycleVerbs(pieces)) {
+    const target = await servedSourceTarget(pieces, resolvedConfig);
     return await followOnServer(
       config,
       pieces,
-      resolvedConfig.piece,
-      resolvedConfig.pieceScope,
+      target.id,
+      target.scope,
       origin,
       options,
       deps,
@@ -2803,25 +2837,12 @@ export async function setPiecePattern(
   const program = await (deps.getPinnedProgramFromFile ??
     getPinnedProgramFromFile)(pieces, entry);
   if (servesLifecycleVerbs(pieces)) {
-    // The id the piece's controller carries in process, read off the cell the
-    // address opens: resolution passes a handle through as typed, so the
-    // address is not yet the id `getsrc` and `inspect` print, and a handle
-    // that is a value-link slot opens the piece it redirects to. The update
-    // is sent to that piece, so the write, the server's confirmation of it,
-    // the refresh and the receipt all name one piece.
-    const id = pieceId(
-      await pieces.getPieceCell(
-        resolvedConfig.piece,
-        false,
-        undefined,
-        resolvedConfig.pieceScope,
-      ),
-    );
+    const target = await servedSourceTarget(pieces, resolvedConfig);
     const served = await updateOnServer(
       config,
       pieces,
-      id,
-      resolvedConfig.pieceScope,
+      target.id,
+      target.scope,
       program,
       entry,
       options,
@@ -2829,11 +2850,11 @@ export async function setPiecePattern(
     );
     const patternId = served.ref.identity;
     options.onDeployed?.({
-      piece: { space: served.space, id: resolvedConfig.piece },
+      piece: { space: served.space, id: target.id },
       program,
       patternId: () => Promise.resolve(patternId),
     });
-    return { ...served, pieceId: id };
+    return { ...served, pieceId: target.id };
   }
   const piece = await pieces.get(
     resolvedConfig.piece,
@@ -2859,8 +2880,10 @@ export async function setPiecePattern(
   });
   noteWroteTo(config.space);
   const patternId = receipt.ref.identity;
+  // Recorded under the piece the controller changed, not the address: a
+  // write through an alias and one naming the piece keep one history.
   options.onDeployed?.({
-    piece: { space: receipt.space, id: resolvedConfig.piece },
+    piece: { space: receipt.space, id: piece.id },
     program,
     patternId: () => Promise.resolve(patternId),
   });
