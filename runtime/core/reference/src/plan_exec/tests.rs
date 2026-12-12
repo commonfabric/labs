@@ -1522,22 +1522,129 @@ fn certified_overwrite_stores_its_certificate_without_a_floor() {
     assert_certified_overwrite(false);
 }
 
+#[test]
+fn overwrite_with_a_sibling_certificate_satisfies_the_floor_and_stores_it() {
+    let mut fixture = Fixture::new();
+    let [previous, replacement] = ["enforcer-a", "enforcer-b"].map(|enforcer| {
+        fixture
+            .labels
+            .intern(Label {
+                integrity: vec![IntegrityAtom::PolicyCertified {
+                    policy_id: "field".into(),
+                    enforcer: Some(Atom::Service(enforcer.into())),
+                }],
+                ..Label::default()
+            })
+            .unwrap()
+    });
+    let floor = Clearance::new(
+        &make_principal(0, &[]),
+        &[IntegrityPattern::PolicyCertified {
+            policy_id: Some("field".into()),
+            enforcer: None,
+        }],
+        MemoPosition::default(),
+    );
+    assert!(floor.allows(fixture.labels.resolve(&previous).unwrap()));
+    assert!(floor.allows(fixture.labels.resolve(&replacement).unwrap()));
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .insert(FIELD, Datum::new(Value::Int(9), previous));
+    fixture
+        .world
+        .destinations
+        .get_mut(&Destination::Field(RELATION, FIELD))
+        .unwrap()
+        .integrity = Some(floor);
+
+    let replacement = Datum::new(Value::Int(17), replacement);
+    let run = overwrite_field(&mut fixture, replacement.clone());
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    let mut snapshot = fixture.world.clone();
+    run.apply_rows(&mut snapshot);
+    assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
+}
+
+#[test]
+fn certified_overwrite_accepts_restricted_admission_that_fits_the_ceiling() {
+    let mut fixture = Fixture::new();
+    let (certified, floor) = policy_certificate(&mut fixture, "field");
+    let restricted = fixture
+        .labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("owner".into())]],
+            integrity: fixture
+                .labels
+                .resolve(&certified)
+                .unwrap()
+                .integrity()
+                .to_vec(),
+        })
+        .unwrap();
+    assert!(!floor.allows(fixture.labels.resolve(&restricted).unwrap()));
+    fixture
+        .world
+        .rows
+        .get_mut(&fixture.row)
+        .unwrap()
+        .fields
+        .insert(FIELD, Datum::new(Value::Int(9), fixture.secret.clone()));
+    fixture
+        .world
+        .field_labels
+        .insert((RELATION, FIELD), fixture.secret.clone());
+    fixture.world.destinations.insert(
+        Destination::Field(RELATION, FIELD),
+        WritePolicy {
+            ceiling: fixture.secret.clone(),
+            integrity: Some(floor),
+        },
+    );
+
+    let run = overwrite_field(&mut fixture, Datum::new(Value::Int(17), certified));
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!(run.changes.len(), 1);
+    assert_eq!(run.changes[0].label, fixture.secret);
+    let mut snapshot = fixture.world.clone();
+    run.apply_rows(&mut snapshot);
+    assert_eq!(
+        snapshot.rows[&fixture.row].fields[&FIELD],
+        Datum::new(Value::Int(17), restricted)
+    );
+}
+
 /// Checks admission and the stored label for a certified replacement.
 fn assert_certified_overwrite(requires_floor: bool) {
     let mut fixture = Fixture::new();
     let (certified, floor) = policy_certificate(&mut fixture, "field");
-    fixture.world.existence.insert(RELATION, certified.clone());
-    fixture
-        .world
-        .existence_ceilings
-        .insert(RELATION, certified.clone());
-    fixture.world.rows.get_mut(&fixture.row).unwrap().existence = certified.clone();
     fixture
         .world
         .destinations
         .get_mut(&Destination::Field(RELATION, FIELD))
         .unwrap()
         .integrity = requires_floor.then_some(floor);
+
+    let replacement = Datum::new(Value::Int(17), certified);
+    let run = overwrite_field(&mut fixture, replacement.clone());
+    assert_eq!(run.result.as_ref().unwrap().label, fixture.public);
+    let mut snapshot = fixture.world.clone();
+    run.apply_rows(&mut snapshot);
+    assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
+}
+
+/// Runs a field overwrite whose row lookup carries the attempted certificate.
+fn overwrite_field(fixture: &mut Fixture, replacement: Datum) -> Run {
+    let certified = &replacement.label;
+    fixture.world.existence.insert(RELATION, certified.clone());
+    fixture
+        .world
+        .existence_ceilings
+        .insert(RELATION, certified.clone());
+    fixture.world.rows.get_mut(&fixture.row).unwrap().existence = certified.clone();
 
     let mut plan = plan();
     let mut body = Body::new(&[OTHER, INT]);
@@ -1552,13 +1659,7 @@ fn assert_certified_overwrite(requires_floor: bool) {
     let write = handler(&mut plan, body.finish(ret(1)), &[]);
     let mut link = fixture.link();
     link.label = certified.clone();
-    let replacement = Datum::new(Value::Int(17), certified);
-
-    let run = fixture.run(&plan, write, vec![link, replacement.clone()], 128);
-    assert_eq!(run.result.as_ref().unwrap().label, fixture.public);
-    let mut snapshot = fixture.world.clone();
-    run.apply_rows(&mut snapshot);
-    assert_eq!(snapshot.rows[&fixture.row].fields[&FIELD], replacement);
+    fixture.run(&plan, write, vec![link, replacement], 128)
 }
 
 #[test]

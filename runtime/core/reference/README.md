@@ -70,13 +70,14 @@ creations, removals, collection edits, instance requests, sent events, and
 effect requests. Every staged source and the previous label of each replaced
 field contribute to the label of the atomic admission decision. Replacing a
 field requires admission confidentiality to fit the field's declared label
-joined with the relation's existence label. Under CFC §8.12.4.1, the floor
-checks the attempted write's integrity, and the stored replacement carries that
-integrity alongside admission confidentiality. The interpreter also checks that
-the replacement preserves the evidence readers of the existing field can
-require. A fault discards the whole batch. `Run::apply_rows` advances an
-in-memory snapshot for a subsequent event. The host owns transaction delivery,
-including dispatch of staged sent events.
+joined with the relation's existence label. Under CFC §8.12.4.1, a declared
+write-side floor checks the attempted write's integrity, so sibling certificates
+that satisfy the same floor can replace each other. The stored replacement
+carries the attempted integrity alongside admission confidentiality. For fields
+without a declared floor, the interpreter conservatively preserves the evidence
+readers of the existing field can require (LABEL-92). A fault discards the whole
+batch. `Run::apply_rows` advances an in-memory snapshot for a subsequent event.
+The host owns transaction delivery, including dispatch of staged sent events.
 
 Direct queries recompute from the snapshot and the overlay. The reference
 evaluates scans, reference lookups, point reads, filters, maps, joins, groups,

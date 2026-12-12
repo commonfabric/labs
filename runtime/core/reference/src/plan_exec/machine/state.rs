@@ -203,12 +203,13 @@ impl Machine<'_, '_, '_> {
         Ok(())
     }
 
+    /// Checks writer fit and returns whether the destination declares a floor.
     fn admit(
         &mut self,
         destination: &Destination,
         label: &TimedLabel,
         site: &InstructionSite,
-    ) -> Step<()> {
+    ) -> Step<bool> {
         let policy = self
             .environment
             .world
@@ -226,13 +227,13 @@ impl Machine<'_, '_, '_> {
             None => true,
         }) && self.labels.can_write_ids(label, &policy.ceiling)?
             && match &policy.integrity {
-                Some(floor) => self.labels.can_access_id(floor, label)?,
+                Some(floor) => self.labels.satisfies_integrity_id(floor, label)?,
                 None => true,
             };
         if !allowed {
             return Err(RunFault::WriteRefused(site.clone()).into());
         }
-        Ok(())
+        Ok(policy.integrity.is_some())
     }
 
     /// Checks the whole batch under the dependencies of atomic admission.
@@ -249,7 +250,7 @@ impl Machine<'_, '_, '_> {
             }
         }
         let attempted = self.operation_label()?;
-        // Prior field evidence can decide whether the whole batch publishes.
+        // Prior field labels bound the observation of atomic admission.
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(world, key, *field)
@@ -268,7 +269,7 @@ impl Machine<'_, '_, '_> {
             self.charge(1)?;
             if let Change::Set(key, field, value) = &mut entry.change {
                 let label = self.joined(overwrite.as_ref(), &value.label)?;
-                self.admit(&entry.destination, &label, &entry.site)?;
+                let has_integrity_floor = self.admit(&entry.destination, &label, &entry.site)?;
                 // A replacement can reveal admission to readers of the old
                 // field, even if the write ceiling accepts the new label.
                 let declared = world
@@ -277,9 +278,11 @@ impl Machine<'_, '_, '_> {
                     .ok_or(RunFault::PolicyUnavailable)?;
                 let existence = self.relation_existence(key.relation)?;
                 let readable_at = self.labels.join_ids(declared, &existence)?;
-                if !self.labels.can_write_ids(&entry.label, &readable_at)?
-                    || !self.preserves_field_integrity(key, *field, &label)?
-                {
+                if !self.labels.can_write_ids(&entry.label, &readable_at)? {
+                    return Err(RunFault::WriteRefused(entry.site.clone()).into());
+                }
+                // RULING-NEEDED: LABEL-92
+                if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
                 value.label = label;

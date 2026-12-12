@@ -207,12 +207,16 @@ pub struct ReadFault {
     pub label: TimedLabel,
 }
 
-/// The operation, its policy position, and the label the commit checked.
+/// A staged operation, its destination, and its instruction site.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Staged {
     pub change: Change,
     pub destination: Destination,
     pub site: InstructionSite,
+
+    /// Operation label joined with the admission observation at commit. For
+    /// [`Change::Set`], the value label carries the integrity checked against
+    /// the write-side floor.
     pub label: TimedLabel,
 }
 
