@@ -1,0 +1,568 @@
+//! Runs native analysis and isolated compilation on the same requests.
+//! Fixtures come from the TypeScript CLI with `--init-lock` on each main entry.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+use commonfabric_core_compiler::{
+    emit::{EmitError, emit, new_plan},
+    isolated::{Failure, read_frame},
+    lock::{Declarations, Edits, LockError},
+    *,
+};
+use commonfabric_core_ir::plan::{LineageId, TypeDef, decode_executable, executable_hash};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, time::Duration};
+
+fn request(source: &str) -> CompileRequest {
+    CompileRequest {
+        entry: "main.tsx".into(),
+        modules: BTreeMap::from([("main.tsx".into(), source.into())]),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Limits::default(),
+    }
+}
+
+fn child() -> SubprocessCompiler {
+    SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"))
+}
+
+fn parity(req: &CompileRequest) -> CompileResponse {
+    let local = compile_in_process(req);
+    let isolated = child()
+        .compile_isolated(req, Duration::from_secs(10), 256 << 20)
+        .unwrap();
+    assert_eq!(local.encode().unwrap(), isolated.encode().unwrap());
+    local
+}
+
+fn success(req: &CompileRequest) -> Analysis {
+    match parity(req) {
+        CompileResponse::Analyzed { analysis, .. } => analysis,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn rejected(req: &CompileRequest) -> Diagnostic {
+    match parity(req) {
+        CompileResponse::Rejected(mut errors) => errors.remove(0),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn survey(name: &str, entry: &str, source: &str, json: &str) {
+    let lock = PlanLock::parse(json).unwrap();
+    assert_eq!(lock.to_json().unwrap(), json);
+    let declarations = Declarations {
+        relations: lock
+            .relations
+            .active
+            .iter()
+            .map(|(k, id)| (k.clone(), lock.fields[id].active.keys().cloned().collect()))
+            .collect(),
+        derived_sites: lock.derived_sites.active.keys().cloned().collect(),
+        handlers: lock.handlers.active.keys().cloned().collect(),
+        views: lock.views.active.keys().cloned().collect(),
+        templates: lock.templates.active.keys().cloned().collect(),
+        exports: lock.exports.active.keys().cloned().collect(),
+        policies: lock.policies.active.keys().cloned().collect(),
+    };
+    let (fresh, _) = LockMode::Init
+        .reconcile(None, &lock.lineage, &declarations, BTreeMap::new())
+        .unwrap();
+    assert_eq!(fresh, lock);
+    let mut req = request(source);
+    req.entry = entry.into();
+    req.modules = BTreeMap::from([(entry.into(), source.into())]);
+    req.lock = Some(lock);
+    req.lock_mode = LockMode::Check;
+    if name == "topics" {
+        req.modules.insert(
+            "ui.tsx".into(),
+            include_str!("../../../../base/pattern-language/survey/topics/ui.tsx").into(),
+        );
+    }
+    let analysis = success(&req);
+    let expected = req.lock.take().unwrap();
+    req.lock_mode = LockMode::Init;
+    let CompileResponse::Analyzed { lineage, .. } = parity(&req) else {
+        panic!("initialization failed")
+    };
+    assert_eq!(lineage, expected.lineage);
+    assert_eq!(analysis.len(), req.modules.len());
+    for (file, module) in analysis {
+        eprintln!(
+            "{name}/{file} {} symbols, {} references",
+            module.symbols,
+            module.references.len()
+        );
+        assert!(module.symbols > 10);
+        assert_eq!(module.imports, [AUTHORING_MODULE]);
+        assert!(
+            module
+                .references
+                .iter()
+                .any(|r| r.export == "pattern" && r.called)
+        );
+        assert!(
+            module
+                .references
+                .iter()
+                .any(|r| r.export == "handler" && r.called)
+        );
+    }
+}
+
+macro_rules! survey_case {
+    ($test:ident,$name:literal,$entry:literal) => {
+        #[test]
+        fn $test() {
+            survey(
+                $name,
+                $entry,
+                include_str!(concat!(
+                    "../../../../base/pattern-language/survey/",
+                    $name,
+                    "/",
+                    $entry
+                )),
+                include_str!(concat!("fixtures/", $name, ".plan.lock")),
+            );
+        }
+    };
+}
+
+survey_case!(lunch_poll, "lunch-poll", "main.tsx");
+survey_case!(topics, "topics", "main.ts");
+survey_case!(fabrichat, "fabrichat", "main.tsx");
+survey_case!(home, "home", "main.tsx");
+
+#[test]
+fn aliases_follow_symbols_across_reexports_and_shadowing() {
+    let mut req =
+        request("import {p as q} from './lib'; const x=y; const y=q; x(); function f(x){x()}");
+    req.modules.insert(
+        "lib/index.ts".into(),
+        "export {default as p} from '../b.ts'".into(),
+    );
+    req.modules.insert(
+        "b.ts".into(),
+        "import * as a from './a'; const make=a.start; export default make;".into(),
+    );
+    req.modules.insert(
+        "a.ts".into(),
+        "export {pattern as start} from '@commonfabric/pattern-language'".into(),
+    );
+    let analysis = success(&req);
+    let calls: Vec<_> = analysis[&req.entry]
+        .references
+        .iter()
+        .filter(|r| r.called)
+        .map(|r| r.export.as_str())
+        .collect();
+    assert_eq!(calls, ["pattern"]);
+}
+
+#[test]
+fn child_failure_is_separate_from_a_source_diagnostic() {
+    let req = request("export const x=0");
+    assert!(matches!(
+        child().compile_isolated(&req, Duration::ZERO, 256 << 20),
+        Err(Failure::Timeout)
+    ));
+    assert!(matches!(
+        child().compile_isolated(&req, Duration::from_secs(10), 1),
+        Err(Failure::MemoryLimit)
+    ));
+    assert!(matches!(
+        SubprocessCompiler::new("/usr/bin/false").compile_isolated(
+            &req,
+            Duration::from_secs(10),
+            256 << 20
+        ),
+        Err(Failure::Crashed)
+    ));
+    success(&req);
+}
+
+#[test]
+fn direct_emission_is_canonical_and_verified() {
+    let mut plan = new_plan(LineageId([1; 32]));
+    plan.types.push(TypeDef::Unit);
+    let result = emit(&plan).unwrap();
+    assert_eq!(decode_executable(&result.bytes).unwrap(), plan);
+    assert_eq!(result.hash, executable_hash(&plan).unwrap());
+    plan.header.format_version = 999;
+    assert!(matches!(emit(&plan), Err(EmitError::Invalid(_))));
+}
+
+#[test]
+fn bundle_hash_covers_entry_sources_and_optional_lock() {
+    let mut b = SourceBundle {
+        entry: "a.ts".into(),
+        modules: BTreeMap::from([("z.tsx".into(), "é".into()), ("a.ts".into(), "".into())]),
+        lock: None,
+    };
+    let initial = b.hash().unwrap();
+    let bytes = b.encode().unwrap();
+    assert_eq!(
+        bytes,
+        b"CFSB\x01\x93\xa4a.ts\x82\xa4a.ts\xa0\xa5z.tsx\xa2\xc3\xa9\xc0"
+    );
+    assert_eq!(initial, <[u8; 32]>::from(Sha256::digest(&bytes)));
+    assert_eq!(SourceBundle::decode(&bytes, initial).unwrap(), b);
+    b.entry = "z.tsx".into();
+    assert_ne!(initial, b.hash().unwrap());
+    b.entry = "a.ts".into();
+    b.modules.insert("a.ts".into(), "abc".into());
+    let changed = b.hash().unwrap();
+    assert_ne!(initial, changed);
+    b.lock = Some(PlanLock::parse(include_str!("fixtures/home.plan.lock")).unwrap());
+    assert_ne!(changed, b.hash().unwrap());
+    let bytes = b.encode().unwrap();
+    assert_eq!(SourceBundle::decode(&bytes, b.hash().unwrap()).unwrap(), b);
+    assert_eq!(
+        SourceBundle::decode(&bytes, changed),
+        Err(WireError::HashMismatch)
+    );
+}
+
+#[test]
+fn duplicate_unsorted_trailing_or_oversized_frames_are_refused() {
+    for bytes in [
+        &b"CFSB\x01\x93\xa4a.ts\x82\xa4a.ts\xa0\xa4a.ts\xa0\xc0"[..],
+        b"CFSB\x01\x93\xa4a.ts\x82\xa4z.ts\xa0\xa4a.ts\xa0\xc0",
+        b"CFSB\x01\x93\xa4a.ts\x81\xa4a.ts\xa0\xc0\x00",
+    ] {
+        assert_eq!(
+            SourceBundle::decode(bytes, Sha256::digest(bytes).into()),
+            Err(WireError::Invalid)
+        );
+    }
+    assert!(matches!(
+        read_frame(&[255; 4][..]),
+        Err(Failure::Protocol(WireError::TooLarge))
+    ));
+    assert!(read_frame(&[0, 0, 0, 2, 1][..]).is_err());
+    let req = request("");
+    assert_eq!(CompileRequest::decode(&req.encode().unwrap()).unwrap(), req);
+}
+
+#[test]
+fn diagnostics_report_the_offending_module_and_utf16_location() {
+    let mut req = request("import './bad';");
+    req.modules
+        .insert("bad.ts".into(), "// line one\nconst bad = ;".into());
+    let error = rejected(&req);
+    assert_eq!(
+        (
+            error.file.as_str(),
+            error.rule.as_str(),
+            error.line,
+            error.column
+        ),
+        ("bad.ts", "parse", 2, 13)
+    );
+    req.modules
+        .insert("bad.ts".into(), "const a=1; const a=2;".into());
+    assert_eq!(rejected(&req).rule, "scope");
+}
+
+#[test]
+fn closed_import_graph_rejects_missing_external_and_cyclic_edges() {
+    for spec in [
+        "../escape",
+        "https://example.org/a.ts",
+        "/a.ts",
+        "./missing",
+        "bare",
+    ] {
+        assert_eq!(
+            rejected(&request(&format!("import '{spec}'"))).rule,
+            "PLAN-3"
+        );
+    }
+    let mut req = request("import { absent } from './part'");
+    req.modules
+        .insert("part.ts".into(), "export const other=0".into());
+    assert_eq!(rejected(&req).rule, "PLAN-4");
+    req.modules
+        .insert("part.ts".into(), "export * from './main.tsx'".into());
+    assert!(rejected(&req).message.contains("cyclic"));
+    for source in [
+        "import(someName)",
+        "import('./missing')",
+        "type T=import('./missing').T",
+    ] {
+        assert_eq!(rejected(&request(source)).rule, "PLAN-3");
+    }
+}
+
+#[test]
+fn paths_and_limits_precede_any_parse() {
+    for path in [
+        "../main.ts",
+        "a/../b.ts",
+        "./a.ts",
+        "C:/a.ts",
+        "/a.ts",
+        "a//b.ts",
+        "a\0.ts",
+        "a\\b.ts",
+        "a.js",
+    ] {
+        let mut req = request("const =");
+        req.modules.insert(path.into(), "".into());
+        assert_eq!(rejected(&req).rule, "PLAN-3");
+    }
+    let mut req = request("const =");
+    req.limits.max_modules = 0;
+    assert_eq!(rejected(&req).rule, "D16");
+    req.limits = Limits {
+        work_budget: 1,
+        ..Default::default()
+    };
+    assert_eq!(rejected(&req).rule, "D16");
+    req.limits = Limits {
+        max_total_bytes: 6,
+        ..Default::default()
+    };
+    assert_eq!(rejected(&req).rule, "D16");
+    let mut large = request(&" ".repeat(128 * 1024));
+    large.limits.max_total_bytes = 5;
+    assert_eq!(rejected(&large).rule, "D16");
+    let mut req = request("const =");
+    req.modules.insert("z.ts".into(), "(".repeat(20000));
+    assert_eq!(rejected(&req).rule, "D16");
+}
+
+#[test]
+fn nested_expressions_are_checked_before_parsing() {
+    let mut req = request("const a='((((('; /* ((( */ const b= (1);");
+    req.limits.max_nesting_depth = 1;
+    success(&req);
+    for source in ["((1))", "[[]]", "const s=`x${(1)}`", "type T=A<B<C>>"] {
+        req.modules.insert(req.entry.clone(), source.into());
+        assert_eq!(rejected(&req).rule, "D16");
+    }
+    assert_eq!(rejected(&request(&"!".repeat(20000))).rule, "D16");
+}
+
+#[test]
+fn lock_modes_preserve_lineage_and_require_explicit_creation() {
+    let mut req = request("const a=true");
+    for mode in [LockMode::Check, LockMode::Update] {
+        req.lock_mode = mode;
+        assert_eq!(rejected(&req).rule, "PLAN-11");
+    }
+    req.lock_mode = LockMode::Init;
+    req.lock = Some(PlanLock::new("0".repeat(64)).unwrap());
+    assert_eq!(rejected(&req).rule, "PLAN-11");
+    req.lock_mode = LockMode::Check;
+    success(&req);
+    req.lock_mode = LockMode::Update;
+    success(&req);
+    req.lock.as_mut().unwrap().version = 2;
+    assert_eq!(rejected(&req).rule, "PLAN-11");
+}
+
+#[test]
+fn lock_parser_rejects_corrupt_namespaces() {
+    let json = include_str!("fixtures/lunch-poll.plan.lock");
+    for changed in [
+        json.replace("1936927154", "3842450623"),
+        json.replacen("\"active\"", "\"active\": {}, \"active\"", 1),
+        json.replacen("\"name\":", "\"n\\u0061me\": 5, \"name\":", 1),
+        json.replacen("\"487392666\"", "\"999\"", 1),
+        json.replacen("\"version\": 1", "\"version\": 2", 1),
+        json.replacen("\"version\": 1", "\"version\": 1, \"extra\": 1", 1),
+    ] {
+        assert!(PlanLock::parse(&changed).is_err());
+    }
+}
+
+#[test]
+fn strict_check_reports_changes_and_renames_keep_site_and_field_ids() {
+    let lineage = "a".repeat(64);
+    let mut decl = Declarations {
+        relations: vec![("r".into(), vec!["field".into()])],
+        derived_sites: vec!["site".into()],
+        ..Default::default()
+    };
+    let (first, _) = LockMode::Init
+        .reconcile(None, &lineage, &decl, BTreeMap::new())
+        .unwrap();
+    let id = first.relations.active["r"];
+    let field = first.fields[&id].active["field"];
+    let reconcile =
+        |mode: LockMode, d: &Declarations, edits| mode.reconcile(Some(&first), &lineage, d, edits);
+    assert_eq!(
+        reconcile(LockMode::Check, &decl, BTreeMap::new())
+            .unwrap()
+            .0,
+        first
+    );
+    decl.derived_sites[0] = "new".into();
+    decl.relations[0].1[0] = "other".into();
+    assert!(matches!(
+        reconcile(LockMode::Check, &decl, BTreeMap::new()),
+        Err(LockError::Changes(_))
+    ));
+    assert!(matches!(
+        reconcile(LockMode::Update, &decl, BTreeMap::new()),
+        Err(LockError::Ambiguous(_))
+    ));
+    let rename = |from: &str, to: &str| Edits {
+        renames: vec![(from.into(), to.into())],
+        ..Default::default()
+    };
+    let edits = BTreeMap::from([
+        (format!("fields/{id}"), rename("field", "other")),
+        ("derivedSites".into(), rename("site", "new")),
+    ]);
+    let (second, diff) = reconcile(LockMode::Update, &decl, edits).unwrap();
+    assert_eq!(diff.renamed.len(), 2);
+    assert_eq!(second.fields[&id].active["other"], field);
+    assert_eq!(first.site_id("site"), second.site_id("new"));
+    let (retired, _) =
+        reconcile(LockMode::Update, &Declarations::default(), BTreeMap::new()).unwrap();
+    assert_eq!(retired.relations.retired, [id]);
+    assert_eq!(retired.fields[&id].retired, [field]);
+    assert_eq!(
+        PlanLock::parse(&retired.to_json().unwrap()).unwrap(),
+        retired
+    );
+    let (third, _) = LockMode::Update
+        .reconcile(Some(&retired), &lineage, &decl, BTreeMap::new())
+        .unwrap();
+    assert_ne!(third.relations.active["r"], id);
+    assert_eq!(third.fields[&id].retired, [field]);
+}
+
+#[test]
+fn star_and_namespace_reexports_track_the_original_symbol() {
+    let mut req = request(
+        "import * as all from './barrel'; const alias=all.api.handler; alias(); all.pattern();",
+    );
+    req.modules.insert(
+        "barrel.ts".into(),
+        "export * from './a'; export * as api from './a';".into(),
+    );
+    req.modules.insert(
+        "a.ts".into(),
+        "export * from '@commonfabric/pattern-language'".into(),
+    );
+    let a = success(&req);
+    let calls: Vec<_> = a[&req.entry]
+        .references
+        .iter()
+        .filter(|r| r.called)
+        .map(|r| r.export.as_str())
+        .collect();
+    assert_eq!(calls, ["handler", "pattern"]);
+}
+
+#[test]
+fn deadline_covers_blocked_stdin_and_output_limit_stops_a_noisy_child() {
+    // Both stand-ins take a single numeric argument, like the real child.
+    // A request larger than the pipe buffer blocks a synchronous writer.
+    let large = request(&" ".repeat(512 * 1024));
+    assert!(matches!(
+        SubprocessCompiler::new("/bin/sleep").compile_isolated(
+            &large,
+            Duration::from_millis(50),
+            30
+        ),
+        Err(Failure::Timeout)
+    ));
+    assert!(matches!(
+        SubprocessCompiler::new("/usr/bin/yes").compile_isolated(
+            &large,
+            Duration::from_secs(10),
+            30
+        ),
+        Err(Failure::Protocol(WireError::TooLarge))
+    ));
+    success(&request("export {}"));
+}
+
+#[test]
+fn jsx_and_prefix_depth_precede_oxc() {
+    for text in [
+        "<div><span><i/></span></div>",
+        "!!!true",
+        "new new new A",
+        "void void void 1",
+    ] {
+        let mut req = request(text);
+        req.limits.max_nesting_depth = 2;
+        assert_eq!(rejected(&req).rule, "D16");
+    }
+}
+
+#[test]
+fn destructured_namespace_and_default_exports_keep_identity() {
+    let mut req = request(
+        "import * as lib from './lib'; const {language: {pattern: p}} = lib; const A = p(); function f(p){p()}",
+    );
+    req.modules.insert(
+        "lib.ts".into(),
+        "export * as language from '@commonfabric/pattern-language'".into(),
+    );
+    assert_eq!(success(&req)[&req.entry].pattern_names, ["A"]);
+}
+
+#[test]
+fn changes_to_limits_and_modes_leave_source_identity_alone() {
+    let mut req = request("export {}");
+    req.lock = Some(PlanLock::new("9".repeat(64)).unwrap());
+    req.lock_mode = LockMode::Update;
+    let hash = req.bundle_hash().unwrap();
+    req.lock_mode = LockMode::Check;
+    req.limits.work_budget -= 1;
+    assert_eq!(req.bundle_hash().unwrap(), hash);
+    assert_eq!(parity(&req), compile_in_process(&req));
+}
+
+#[test]
+fn explicit_retirement_probes_past_a_reservation_in_another_namespace() {
+    let lineage = "f".repeat(64);
+    let decl = Declarations {
+        handlers: vec!["h".into()],
+        ..Default::default()
+    };
+    let (mut lock, _) = LockMode::Init
+        .reconcile(None, &lineage, &decl, BTreeMap::new())
+        .unwrap();
+    let candidate = lock.handlers.active.remove("h").unwrap();
+    lock.exports.retired.push(candidate);
+    lock.handlers.active.insert("old".into(), 42);
+    let edits = BTreeMap::from([(
+        "handlers".into(),
+        Edits {
+            retire: vec!["old".into()],
+            ..Default::default()
+        },
+    )]);
+    let (lock, _) = LockMode::Update
+        .reconcile(Some(&lock), &lineage, &decl, edits)
+        .unwrap();
+    assert_eq!(lock.handlers.active["h"], candidate + 1);
+    assert_eq!(lock.handlers.retired, [42]);
+    assert_eq!(lock.exports.retired, [candidate]);
+}
+
+#[test]
+fn positions_use_utf16_columns_across_crlf_and_unicode_line_breaks() {
+    let error = rejected(&request(
+        "// heading\r\n// comment\u{2028}'😀'; import 'missing'",
+    ));
+    assert_eq!((error.line, error.column), (3, 14));
+}
+
+#[test]
+fn valid_bundle_with_an_invalid_nonentry_file_has_no_partial_result() {
+    let mut req = request("export const a = 0;");
+    req.modules.insert("bad.ts".into(), "const = ;".into());
+    assert_eq!(rejected(&req).file, "bad.ts");
+}
