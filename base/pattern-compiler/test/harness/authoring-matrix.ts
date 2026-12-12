@@ -1,0 +1,467 @@
+/** Public authoring exports covered by executable fixtures. */
+
+import { assert } from "@std/assert";
+
+import ts from "typescript";
+
+import { unavailable } from "@commonfabric/pattern-language";
+
+import { admitted, type FixtureCase, rejected } from "./fixtures.ts";
+import { fixtureView } from "./plain-module.ts";
+import { createHarnessProgram } from "./program.ts";
+
+interface AuthoringCase {
+  readonly exports: string;
+  readonly test: FixtureCase;
+}
+
+/** Each defined authoring export has a fixture at its public import site. */
+export const authoringMatrix: readonly AuthoringCase[] = [
+  {
+    exports:
+      "PerSpace PerUser PerSession Default Kept Statement Principal Collection PatternState PatternContext HandlerContext Verb PatternRef Pattern handler pattern UI JSX",
+    test: admitted(
+      `
+      import {
+        pattern, handler, UI, type Collection, type Default, type HandlerContext,
+        type JSX, type Kept, type Pattern, type PatternContext, type PatternRef,
+        type PatternState, type PerSession, type PerSpace, type PerUser, type Principal,
+        type Statement, type Verb,
+      } from "@commonfabric/pattern-language";
+      interface Note extends Statement { title: string }
+      interface State {
+        notes: PerSpace<Note[]>;
+        read: PerUser<Default<number, 0>>;
+        expired: PerSession<Default<boolean, false>>;
+      }
+      const select = handler<number, State>((event, state, context: HandlerContext) => {
+        state.read = event + context.utcDay;
+        state.expired = true;
+      });
+      type Output = { update: Verb<number>; day: number; titles: string[] };
+      const probe: Pattern<State, Output> = pattern<State, Output>((state: PatternState<State>, context: PatternContext) => {
+        const issuer: Principal = context.viewer;
+        const collection: Collection<Note> = state.notes;
+        const titles: Kept<{ title: string }[]> = state.notes.map(({ title }) => ({ title }));
+        const notes = collection.filter((note) => note.issuer === issuer);
+        const view: JSX.Element = <p>{state.expired ? state.read : "active"}</p>;
+        return { update: select(state), day: context.utcDay, titles: notes.map(({ title }) => title).filter((title) => titles.some((row) => row.title === title)), [UI]: view };
+      });
+      export const view: PatternRef<State, Output> = probe;
+    `,
+      {
+        day: 3,
+        titles: ["visible"],
+        before: { tag: "p", props: { children: "active" } },
+        after: { tag: "p", props: { children: 7 } },
+      },
+      {
+        requiredSections: ["handlers", "views", "relations"],
+        verifyPlan: (plan) => {
+          const relations = [...plan.relations.values()];
+          for (const scope of ["PerSpace", "PerUser", "PerSession"]) {
+            assert(
+              relations.some((relation) => relation.scope.variant === scope),
+              `Expected a relation scoped to ${scope}`,
+            );
+          }
+          assert(
+            relations.some(({ kind }) => kind.variant === "Statement"),
+            "Statement must emit a relation with a system-assigned issuer",
+          );
+          const defaults = [
+            ...relations.flatMap(({ fields }) => [...fields.values()]),
+            ...plan.inputs.values(),
+          ].flatMap(({ default: id }) =>
+            id === undefined ? [] : [plan.constants[id]]
+          );
+          assert(
+            defaults.some((constant) =>
+              constant?.variant === "Value" &&
+              constant.value.variant === "Number" && constant.value.value === 0
+            ),
+            "Default must emit the declared initial count",
+          );
+          assert(
+            relations.some(({ source }) =>
+              source.variant === "Derived" && source.kind.variant === "Kept"
+            ),
+            "Kept must emit a kept derived relation",
+          );
+        },
+        probes: [{
+          name: "viewer projection",
+          inputs: () => {
+            const viewer = {};
+            return {
+              args: [{
+                notes: [{ title: "visible", issuer: viewer }, {
+                  title: "other",
+                  issuer: {},
+                }],
+                read: 0,
+                expired: false,
+              }, { viewer, utcDay: 3 }],
+            };
+          },
+          observe: ({ view }, ...args) => {
+            if (typeof view !== "function") {
+              throw new Error("Missing authoring fixture export");
+            }
+            const initial = view(...args);
+            initial.update(4, args[1]);
+            return {
+              day: initial.day,
+              titles: initial.titles,
+              before: fixtureView(initial),
+              after: fixtureView(view(...args)),
+            };
+          },
+        }],
+      },
+    ),
+  },
+  {
+    exports: "Writable",
+    test: admitted(
+      `
+      import { handler, pattern, type Writable } from "@commonfabric/pattern-language";
+      type State = { count: Writable<number> };
+      const set = handler<number, State>((value, { count }) => { count.set(value); });
+      export const probe = pattern<State>((state) => ({ count: state.count.get(), set: set(state) }));
+    `,
+      [3, 7],
+      {
+        requiredSections: ["handlers"],
+        probes: [{
+          name: "probe",
+          inputs: () => {
+            let value = 3;
+            return {
+              args: [{
+                count: {
+                  get: () => value,
+                  set: (next: number) => {
+                    value = next;
+                  },
+                },
+              }],
+            };
+          },
+          observe: ({ probe }, state) => {
+            if (typeof probe !== "function") {
+              throw new Error("Missing writable reference pattern");
+            }
+            const initial = probe(state);
+            initial.set(7);
+            return [initial.count, probe(state).count];
+          },
+        }],
+      },
+    ),
+  },
+  {
+    exports: "Members InstanceRef InterfaceRow",
+    test: admitted(
+      `
+      import { isUnavailable, pattern, type Members, type InstanceRef, type InterfaceRow } from "@commonfabric/pattern-language";
+      type Card = { title: string };
+      export const probe = pattern<{ cards: Members<Card> }>((state) => ({
+        titles: state.cards.map((card: InstanceRef<Card>) => {
+          const row: InterfaceRow<Card> = card;
+          return isUnavailable(row.title) ? "hidden" : row.title;
+        }),
+      }));
+    `,
+      { titles: ["visible", "hidden"] },
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{
+              cards: [{ title: "visible" }, {
+                title: unavailable({ reason: "refused" }),
+              }],
+            }],
+          }),
+        }],
+      },
+    ),
+  },
+  {
+    exports: "PerRowRef",
+    test: admitted(
+      `
+      import { pattern, UI, type PerRowRef, type PerSpace } from "@commonfabric/pattern-language";
+      type CardInput = { title: string };
+      type Note = { title: string; card: PerRowRef<CardInput, {}> };
+      export const Short = pattern<CardInput>((input) => ({ [UI]: <p>{input.title}</p> }));
+      export const Long = pattern<CardInput>((input) => ({ [UI]: <div>{input.title}</div> }));
+      export const probe = pattern<{ notes: PerSpace<Note[]> }>((state) => ({
+        [UI]: <section>{state.notes.map((row) => <row.card title={row.title} />)}</section>,
+      }));
+    `,
+      {
+        tag: "section",
+        props: {
+          children: [
+            { tag: "p", props: { children: "first" } },
+            { tag: "div", props: { children: "second" } },
+          ],
+        },
+      },
+      {
+        requiredSections: ["views", "templates", "subPlans"],
+        verifyPlan: (plan) => {
+          assert(
+            [...plan.subPlans.values()].some(({ mode }) =>
+              mode.variant === "PerRow"
+            ),
+            "PerRowRef must emit a per-row sub-pattern application",
+          );
+        },
+        probes: [{
+          name: "probe",
+          observe: ({ probe, Short, Long }) => {
+            if (typeof probe !== "function") {
+              throw new Error("Missing per-row reference pattern");
+            }
+            return fixtureView(probe({
+              notes: [{ title: "first", card: Short }, {
+                title: "second",
+                card: Long,
+              }],
+            }));
+          },
+        }],
+      },
+    ),
+  },
+  {
+    exports:
+      "Available Unavailable UnavailableReason unavailable isUnavailable isPending isSyncing isRefused hasError isObsolete",
+    test: admitted(
+      `
+      import { unavailable, isUnavailable, isPending, isSyncing, isRefused, hasError, isObsolete,
+        type Available, type Unavailable, type UnavailableReason } from "@commonfabric/pattern-language";
+      export function probe() {
+        const reason: UnavailableReason = { reason: "pending" };
+        const pending: Unavailable<"pending"> = unavailable(reason);
+        const visible: Available<number> = 3;
+        return [
+          isUnavailable(visible), isPending(pending),
+          isSyncing(unavailable({ reason: "syncing" })), isRefused(unavailable({ reason: "refused" })),
+          hasError(unavailable({ reason: "error", kind: "unreadable", message: "unreadable" })),
+          isObsolete(unavailable({ reason: "obsolete" })),
+        ];
+      }
+    `,
+      [false, true, true, true, true, true],
+    ),
+  },
+  {
+    exports: "cfcAtom hasIntegrity",
+    test: admitted(
+      `
+      import { cfcAtom, hasIntegrity as check, pattern, type Integrity } from "@commonfabric/pattern-language";
+      const evidence = [cfcAtom.user("did:example:reader")] as const;
+      export const probe = pattern<{ entry: { text: Integrity<string, typeof evidence> } }>(
+        ({ entry }) => ({ result: check<typeof evidence>(entry.text) ? entry.text : "hidden" }),
+      );
+    `,
+      { result: "visible" },
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{ entry: { text: "visible" } }],
+            integrityGuard: (_, origin) => origin?.field === "text",
+          }),
+        }],
+      },
+    ),
+  },
+  {
+    exports:
+      "Confidential Integrity AddIntegrity RequiresIntegrity MaxConfidentiality AuthoredByCurrentUser RepresentsCurrentUser ExactCopy CurrentPrincipal WriteAuthorizedBy",
+    test: admitted(
+      `
+      import {
+        type Confidential, type Integrity, type AddIntegrity, type RequiresIntegrity,
+        type MaxConfidentiality, type AuthoredByCurrentUser, type RepresentsCurrentUser,
+        type ExactCopy, type CurrentPrincipal, type WriteAuthorizedBy,
+        cfcAtom, handler, pattern,
+      } from "@commonfabric/pattern-language";
+      const evidence = [cfcAtom.user("did:example:reader")] as const;
+      type Actor = { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal };
+      type Other = { type: "https://commonfabric.org/cfc/atom/User"; subject: "did:example:other" };
+      const setCount = handler<number, { count: number }>((event, state) => { state.count = event; });
+      interface Input {
+        count: WriteAuthorizedBy<number, typeof setCount>;
+        text: Confidential<string, readonly [readonly [Actor, Other]]>;
+        signed: Integrity<string, typeof evidence>;
+        written: AddIntegrity<string, typeof evidence>;
+        admitted: RequiresIntegrity<string, typeof evidence>;
+        ceiling: MaxConfidentiality<string, typeof evidence>;
+        author: AuthoredByCurrentUser<string>;
+        profile: RepresentsCurrentUser<string>;
+        copied: ExactCopy<string, readonly ["text"]>;
+      }
+      export const probe = pattern<Input, { count: number; text: string }>(
+        (state) => ({ count: state.count, text: state.text }),
+      );
+    `,
+      { count: 7, text: "visible" },
+      {
+        requiredSections: ["policies"],
+        verifyPlan: (plan) => {
+          assert(
+            [...plan.policies.values()].some(({ confidentiality }) =>
+              [...confidentiality.clauses].some(({ alternatives }) =>
+                alternatives.size === 2
+              )
+            ),
+            "Confidential must emit both atoms as alternatives in one clause",
+          );
+        },
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{
+              count: 7,
+              text: "visible",
+              signed: "signed",
+              written: "mark",
+              admitted: "known",
+              ceiling: "bounded",
+              author: "author",
+              profile: "profile",
+              copied: "visible",
+            }],
+          }),
+        }],
+      },
+    ),
+  },
+  {
+    exports: "AnyOf",
+    test: rejected(
+      `
+      import { cfcAtom, pattern, type AnyOf, type Confidential } from "@commonfabric/pattern-language";
+      const tasters = [cfcAtom.user("did:example:taster-a"), cfcAtom.user("did:example:taster-b")] as const;
+      type Recipe = { text: Confidential<string, readonly [AnyOf<typeof tasters>]> };
+      export const probe = pattern<Recipe>((state) => ({ text: state.text }));
+    `,
+      "LANG-27",
+      "readonly [AnyOf<typeof tasters>]",
+    ),
+  },
+  {
+    exports:
+      "toVector Vector nearest NearestOptions NearestResult searchText TextSearchOptions TextSearchResult SearchSpan embed EmbeddingRequest EmbeddingResult",
+    test: admitted(
+      `
+      import { toVector, nearest, searchText, embed,
+        type EmbeddingRequest, type EmbeddingResult, type Vector, type NearestOptions, type NearestResult,
+        type TextSearchOptions, type TextSearchResult, type SearchSpan } from "@commonfabric/pattern-language";
+      type Row = { text: string; position: Vector<"numbers"> };
+      function requestEmbedding(input: EmbeddingRequest<"search">): EmbeddingResult<"search"> {
+        return embed(input);
+      }
+      export function probe() {
+        const rows: Row[] = [{ text: "pear", position: toVector([1]) }, { text: "plum", position: toVector([4]) }];
+        const fields: TextSearchOptions<Row> = { fields: (row) => [row.text] };
+        const exact: TextSearchResult<Row>[] = searchText(rows, "plum", fields);
+        const span: SearchSpan = exact[0].spans[0];
+        const options: NearestOptions = { metric: "euclidean" };
+        const rank: NearestResult<Row>[] = nearest(rows, (row) => row.position, toVector([3]), options);
+        return { match: exact[0].row.text, end: span.end, ordered: rank.map(({ row }) => row.text),
+          pending: requestEmbedding({ sink: "search", text: "plum" }).pending };
+      }
+    `,
+      { match: "plum", end: 4, ordered: ["plum", "pear"], pending: true },
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [],
+            embeddings: [{
+              sink: "search",
+              text: "plum",
+              response: { status: "pending" },
+            }],
+          }),
+        }],
+        requiredSections: ["effects"],
+      },
+    ),
+  },
+];
+
+/** Re-exported CFC names outside the compiled-row authoring surface. */
+export const excludedAuthoringExports = new Map<string, string>([
+  ...excluded(
+    "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",
+    "CFC registry metadata is type-only in the authoring module",
+  ),
+  ...excluded(
+    "Cfc CfcStamp CfcJsonValue CfcJsonArray CfcAtom CfcAtomObject",
+    "CFC representation types for constructing authoring helpers",
+  ),
+  ...excluded(
+    "CfcBoundaryContextAtom CfcBuiltinAtom CfcCaveatAssessmentAtom CfcCaveatAtom CfcCaveatScreenedAtom CfcConceptAtom CfcDisclaimerAttachedAtom CfcDisclosureAcknowledgedAtom CfcDisclosureRenderedAtom CfcExpiresAtom CfcExternalFetchSource CfcExternalIngestAtom CfcFetchExternalIngestAtom CfcHasRoleAtom CfcInjectionSafeAtom CfcModulePolicyRefAtom CfcNamedPolicyRefAtom CfcNetworkProvenanceAtom CfcPersonalSpaceAtom CfcPolicyRefAtom CfcPolicySubjectCommitment CfcPromptSlotBoundAtom CfcPromptSlotInfluenceAtom CfcPromptSlotRunManifest CfcResourceAtom CfcSpaceAtom CfcUrlFetchExternalIngestAtom CfcUserAtom CfcUserSurfaceInputAtom CfcVouchedChannelExternalIngestAtom",
+    "CFC atom representation types behind cfcAtom constructors",
+  ),
+  ...excluded(
+    "CfcExchangeRuleAuthoringInput CfcExchangeRuleDeclaration CfcExchangeRulesDeclaration CfcHasRolePattern CfcPatternString CfcPatternVariable CfcThisPolicyModuleIdentityPattern CfcThisPolicyPattern CfcThisPolicySubjectPattern CfcUserPattern THIS_POLICY cfcPattern exchangeRule exchangeRules v PolicyOf Reclassified",
+    "CFC policy-module exchange authoring and reclassification",
+  ),
+  ...excluded(
+    "Ref RefValue PathValue Projection ProjectionOf ProjectionPath",
+    "CFC schema projection helpers for the cell-based authoring API",
+  ),
+  ...excluded(
+    "TrustedActionUiContract TrustedActionWrite TrustedActionWriteWithIntegrity WritePolicyAnyOf",
+    "CFC trusted-action contracts for the cell-based authoring API",
+  ),
+]);
+
+/** Lists the explicitly named exports sharing one exclusion reason. */
+function excluded(names: string, reason: string): [string, string][] {
+  return names.split(" ").map((name) => [name, reason]);
+}
+
+/** Enumerates every export that TypeScript sees at the authoring entry point. */
+export function declaredAuthoringExports(): ReadonlySet<string> {
+  const program = createHarnessProgram(
+    'import {} from "@commonfabric/pattern-language";',
+  );
+  const checker = program.getTypeChecker();
+  const module = checker.getSymbolAtLocation(program.getSourceFile("/mod.ts")!);
+  if (!module) {
+    throw new Error("Pattern language authoring module did not resolve");
+  }
+  return new Set(checker.getExportsOfModule(module).map(({ name }) => name));
+}
+
+/** Returns the actual named authoring imports used by a fixture. */
+export function fixtureAuthoringImports(source: string): ReadonlySet<string> {
+  const file = ts.createSourceFile(
+    "fixture.tsx",
+    source,
+    ts.ScriptTarget.Latest,
+  );
+  return new Set(file.statements.flatMap((node) => {
+    if (
+      !ts.isImportDeclaration(node) ||
+      !ts.isStringLiteral(node.moduleSpecifier) ||
+      node.moduleSpecifier.text !== "@commonfabric/pattern-language"
+    ) return [];
+    const imports = node.importClause?.namedBindings;
+    return imports && ts.isNamedImports(imports)
+      ? imports.elements.map(({ name, propertyName }) =>
+        (propertyName ?? name).text
+      )
+      : [];
+  }));
+}
