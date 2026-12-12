@@ -568,7 +568,7 @@ pub(super) fn decode(
         }
         (
             TypeDef::Reference {
-                kind: RefKind::Verb { .. },
+                kind: RefKind::Verb { .. } | RefKind::Instance { .. },
             },
             S::Ref(id),
         ) => Value::Reference(Reference::Handle(parse_id(&id))),

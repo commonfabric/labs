@@ -11,19 +11,28 @@ subdirectory.
 ```sh
 deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/lunch-poll.json
 deno run -A runtime/row-client/scripts/two-browser.ts
+deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify
+deno run -A runtime/row-client/scripts/home-browser.ts --verify
 ```
 
-The optional `--bootstrap` JSON file supplies the server's numeric installation
-bindings. The build resolves singleton inputs from the emitted lock. A supplied
-`inputs` array replaces those bindings. Profile selection, principal and display
-columns are explicit in `identities`. Omit it for a module without identity
-seeds.
+The server descriptor lists root executables in `plans` and dependencies in
+`libraries`. The optional `--bootstrap` file supplies plan-typed `rows` with
+numeric relation and field IDs. A supplied `inputs` array replaces the singleton
+bindings derived from the compiler lock.
 
-The development page selects a signer with `?viewer=0` or `?viewer=1`. It
-verifies the first image against the selected DID and fetched plan. Development
-identities last for one server process. Use provisioned keys for stable
-identities across restarts. The browser test creates its own temporary space on
-a dynamically assigned loopback port.
+The development shell selects a signer with `?viewer=0` or `?viewer=1` and
+includes the first delivery, registered components and worker assets in the
+navigation response. The worker verifies the first paint before adopting it.
+Development signers last for one server process.
+
+Both survey launchers compile the source module and start a disposable loopback
+server. The fixture loader resolves signer indices and loads ordered rows and
+tagged values against the compiled schema. Pass `--serve` to keep it running.
+With `--verify`, Chrome checks two viewers, including message windows, quotes
+and thread children in FabriChat, and owner tabs, the overview child and visitor
+redaction in Home. Add `--extended` to also exercise the private conversation
+editor or favorite removal. These checks fail if the server refuses the
+corresponding projection or write.
 
 The compiler test compares the current executable's handler and query traces
 with the reference. To replay the 97,704-byte compiler fixture under its
@@ -101,6 +110,15 @@ prediction metadata stay opaque to the renderer.
   automatic instance as `{ instance: parent, region: index }`; that address
   refers to the current arm. Explicit mounts into a region or slot use their
   assigned instance ID.
+
+A slot mount names its parent instance and slot number. The worker resolves
+application sites and member handles against the installed plans, including
+plans arriving with a later frame. A member without the requested exported view
+receives a `Minimum` command carrying the reader's text field. The renderer
+inserts a text node at the anchor. List moves preserve the mounted subtree.
+Removal retires its listeners and event targets. Child handlers can update
+session state and their own bound user fields in the browser session. The host
+does not persist library writes.
 
 ## Applying changes
 

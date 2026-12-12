@@ -40,6 +40,12 @@ export type Change =
     readonly templateKey: TemplateKey;
     readonly parent: MountParent;
   }
+  | {
+    readonly kind: "Minimum";
+    readonly instance: InstanceRef;
+    readonly slot: number;
+    readonly text?: string;
+  }
   | { readonly kind: "Unmount"; readonly instance: InstanceRef }
   | {
     readonly kind: "SetHole";

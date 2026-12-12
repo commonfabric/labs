@@ -54,6 +54,7 @@ interface MountSlot {
 }
 
 interface Slot extends MountSlot {
+  minimum?: DomNode;
   readonly kind: "slot";
 }
 
@@ -233,6 +234,19 @@ export class Renderer {
     switch (change.kind) {
       case "Mount":
         return this.#mount(change, report);
+      case "Minimum": {
+        const slot = this.#instance(change.instance)?.slots[change.slot];
+        if (!slot?.anchor.parentNode) return "unknown-target";
+        if (slot.child) return "invalid-change";
+        slot.minimum?.parentNode?.removeChild(slot.minimum);
+        slot.minimum = change.text === undefined
+          ? undefined
+          : this.#document.createTextNode(change.text);
+        if (slot.minimum) {
+          slot.anchor.parentNode.insertBefore(slot.minimum, slot.anchor);
+        }
+        return;
+      }
       case "Refused":
         this.#options.onRefused?.(change);
         return;
@@ -295,7 +309,12 @@ export class Renderer {
     if (this.#instances.has(change.instance)) return "invalid-change";
     const destination = this.#destination(change.parent);
     if (!destination) return "unknown-target";
-    if (destination.slot?.child) return "invalid-change";
+    if (
+      destination.slot?.child ||
+      (destination.slot?.kind === "slot" && destination.slot.minimum)
+    ) {
+      return "invalid-change";
+    }
     const prepared = this.#prepare(change.instance, change.templateKey, report);
     if (typeof prepared === "string") return prepared;
     if (prepared) this.#attach(prepared, destination, report);

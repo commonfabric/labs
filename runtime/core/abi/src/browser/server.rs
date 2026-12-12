@@ -38,6 +38,25 @@ fn positions(write: &mut Writer, space: u64, user: Option<u64>) -> Result<()> {
 
 use super::evidence::encode as binary;
 
+fn slots(meta: &mut Writer, p: &BrowserPolicy) -> Result<()> {
+    count(meta, p.children.len())?;
+    for (hash, inputs) in &p.children {
+        meta.bytes(&hash.0)?;
+        count(meta, inputs.len())?;
+        for (input, field) in inputs {
+            meta.u32(input.0)?;
+            meta.u32(field.relation.0)?;
+            meta.u32(field.field.0)?;
+        }
+    }
+    count(meta, p.members.len())?;
+    for (id, hash) in &p.members {
+        meta.bytes(id.as_bytes())?;
+        meta.bytes(&hash.0)?;
+    }
+    Ok(())
+}
+
 fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
     write.u64(p.position.policy)?;
     write.u64(p.position.grants)?;
@@ -240,7 +259,7 @@ fn first(
     message: &First,
     labels: &[(u32, Label)],
     support: &[ConfirmedRow],
-    changes: Option<&commonfabric_core_exec::render::RenderBatch>,
+    changes: Option<&commonfabric_core_exec::client::BrowserBatch>,
     views: &Changes,
 ) -> Result<Vec<u8>> {
     let request = message.request_id;
@@ -282,6 +301,10 @@ fn first(
         meta.u32(count)?;
     }
     policy(&mut meta, &message.policy)?;
+    let p = &message.policy;
+    if !p.children.is_empty() || !p.members.is_empty() {
+        slots(&mut meta, p)?;
+    }
     let mut write = Writer::frame();
     write.byte(4)?;
     write.u64(message.sequence)?;
@@ -323,9 +346,17 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
         .collect::<Vec<_>>();
     if !policies.is_empty() {
         count(&mut table, policies.len())?;
-        for (id, p) in policies {
+        for &(id, p) in &policies {
             table.u32(id)?;
             policy(&mut table, p)?;
+        }
+        if policies
+            .iter()
+            .any(|(_, p)| !p.children.is_empty() || !p.members.is_empty())
+        {
+            for (_, p) in policies {
+                slots(&mut table, p)?;
+            }
         }
     }
     tables(&mut write, &message.plans, &table.finish(), labels)?;

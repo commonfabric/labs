@@ -16,6 +16,8 @@ use crate::{
 
 mod image;
 mod prediction;
+mod slots;
+pub use slots::BrowserBatch;
 pub mod views;
 use commonfabric_core_ir::identity::Id;
 pub use prediction::{AllocationCause, Target};
@@ -30,6 +32,10 @@ pub use image::{
 pub struct BrowserPolicy {
     /// Instance inputs bound to singleton state columns.
     pub inputs: PlanTable<InputId, FieldUse>,
+    /// Verified library hashes and their instance state columns.
+    pub children: PlanTable<PlanHash, PlanTable<InputId, FieldUse>>,
+    /// The installed provider for each member handle.
+    pub members: PlanTable<Id, PlanHash>,
     pub position: MemoPosition,
     pub time: u64,
     pub partition: u32,
@@ -159,6 +165,7 @@ pub struct Event {
 #[derive(Default)]
 pub struct Submission {
     pub render: RenderBatch,
+    pub children: Vec<render::Command>,
     pub event: Option<Event>,
 }
 
@@ -210,6 +217,7 @@ pub struct BrowserCore {
     snapshots: PlanMap<u32, Snapshot>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: SubscriptionManager,
+    trees: slots::Trees,
     pending: Vec<Pending>,
     session_local: Vec<SessionOverlay>,
     staged: RenderBatch,
@@ -406,6 +414,7 @@ impl BrowserCore {
         advance(&mut self.watermarks, &snapshot);
         let replaced = self.snapshots.insert(id, snapshot);
         if replaced.is_some() {
+            self.trees.remove(id);
             let batch = self.subscriptions.unsubscribe(id);
             self.staged.append(batch);
         }
@@ -637,7 +646,11 @@ impl BrowserCore {
             }
             snapshot.support = support;
             snapshot.deadlines = deadlines;
-            if let Some(policy) = policy {
+            if let Some(mut policy) = policy {
+                // A viewer policy refresh can omit static compiler bindings.
+                if policy.children.is_empty() {
+                    policy.children = std::mem::take(&mut snapshot.policy.children);
+                }
                 snapshot.policy = policy;
             }
             if let Some(id) = request_id {
@@ -657,6 +670,11 @@ impl BrowserCore {
         }
         for (old, new) in rekeys {
             for &subscription in self.snapshots.keys() {
+                // Composition owns its own keyed diff. Apply provisional rekeys
+                // only to subscriptions using the standalone renderer.
+                if self.trees.contains(subscription) {
+                    continue;
+                }
                 self.staged
                     .append(self.subscriptions.rekey(subscription, old, new));
             }
@@ -742,23 +760,40 @@ impl BrowserCore {
         publish: impl FnOnce(Submission) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         let time = seconds(now_ms)?;
-        let (id, mount) = self
-            .subscriptions
-            .mounted(&gesture.instance)
-            .ok_or(Refusal::Missing)?;
-        let (plan, template, row) = (mount.plan, mount.template, mount.row.clone());
+        let mut gesture = gesture;
+        let (id, plan, template, row, child) =
+            if let Some((id, mount)) = self.subscriptions.mounted(&gesture.instance) {
+                (id, mount.plan, mount.template, mount.row.clone(), None)
+            } else {
+                let child = self.trees.event(&mut gesture, &self.plans)?;
+                (
+                    child.id,
+                    child.plan,
+                    TemplateId(0),
+                    child.row.clone(),
+                    Some(child),
+                )
+            };
         let browser = self.session.clone().ok_or(Refusal::Missing)?;
-        let request = self.snapshots[&id].request.clone();
+        let mut request = self.snapshots[&id].request.clone();
         let installed = self.plans[&plan].clone();
         let verified = installed.verified();
-        let definition = &verified.executable().templates[&template];
-        let (event_type, binding) =
-            render::event_binding(&definition.root, &mut (gesture.binding as usize))
-                .ok_or(Refusal::Missing)?;
-        if event_type != &gesture.event_type {
-            return Err(Refusal::Refused);
-        }
-        let session_local = binding.prediction == Prediction::SessionLocal
+        let binding = if let Some(child) = &child {
+            request.instance = child.instance.clone();
+            request.plan = plan;
+            &child.binding
+        } else {
+            let definition = &verified.executable().templates[&template];
+            let (event_type, binding) =
+                render::event_binding(&definition.root, &mut (gesture.binding as usize))
+                    .ok_or(Refusal::Missing)?;
+            if event_type != &gesture.event_type {
+                return Err(Refusal::Refused);
+            }
+            binding
+        };
+        let session_local = child.is_some()
+            || binding.prediction == Prediction::SessionLocal
             || matches!(binding.target,
         EventBindingTarget::Handler{handler} if verified.executable().handlers[&handler].exported_verb.is_none());
         if !session_local && self.pending.len() >= MAX_PENDING {
@@ -769,7 +804,12 @@ impl BrowserCore {
         policy.time = policy.time.max(time as u64);
         let (session, _) = policy.session(&browser, time, &self.labels)?;
         let mut candidates = self.pending.clone();
-        let mut world = self.world(&request, &policy)?;
+        let mut world = if let Some(source) = &child {
+            policy.inputs = policy.children.get(&plan).cloned().unwrap_or_default();
+            source.world.clone()
+        } else {
+            self.world(&request, &policy)?
+        };
         let authority = PlanTable::new();
         let bindings = PlanTable::new();
         let mut failed = PlanSet::new();
@@ -953,10 +993,22 @@ impl BrowserCore {
             &target,
         );
         let event = if session_local {
-            if !edits
-                .iter()
-                .all(|entry| prediction::local(verified.executable(), entry))
-            {
+            for entry in &edits {
+                if prediction::local(verified.executable(), entry) {
+                    continue;
+                }
+                // A library's own bound user fields are private to this
+                // mounted session. Never apply writes to captured space rows.
+                if child.is_some()
+                    && let RowChange::Set(key, field, _) = &entry.change
+                    && verified.executable().relations[&key.relation].scope == Scope::PerUser
+                    && world
+                        .inputs
+                        .values()
+                        .any(|(row, id)| row == key && id == field)
+                {
+                    continue;
+                }
                 return Err(Refusal::Refused);
             }
             let inputs = views::session_fields(
@@ -980,11 +1032,15 @@ impl BrowserCore {
             );
             let mut values = PlanTable::new();
             for entry in &edits {
-                if let RowChange::Set(key, field, value) = &entry.change
-                    && inputs.contains(&FieldUse {
-                        relation: key.relation,
-                        field: *field,
-                    })
+                let RowChange::Set(key, field, value) = &entry.change else {
+                    continue;
+                };
+                let input = FieldUse {
+                    relation: key.relation,
+                    field: *field,
+                };
+                if inputs.contains(&input)
+                    && !views::guarded_editor(verified.executable(), &policy, &world, &input)
                 {
                     values.insert((key.clone(), *field), value.clone());
                 }
@@ -1055,16 +1111,23 @@ impl BrowserCore {
             })
         };
         let mut subscriptions = self.subscriptions.clone();
-        let mut immediate = RenderBatch::default();
+        let mut trees = self.trees.clone();
+        let mut render = BrowserBatch {
+            roots: self.staged.clone(),
+            ..Default::default()
+        };
         let result = self
-            .refresh(&mut subscriptions, &mut immediate, now_ms)
+            .refresh(&mut subscriptions, &mut trees, &mut render, now_ms)
             .and_then(|()| {
-                let mut render = self.staged.clone();
-                render.append(immediate);
-                publish(Submission { render, event })
+                publish(Submission {
+                    render: render.roots,
+                    children: render.children,
+                    event,
+                })
             });
         if result.is_ok() {
             self.subscriptions = subscriptions;
+            self.trees = trees;
             self.last_event = ordinal;
             if session_local {
                 let overlay = self.session_local.pop().expect("published overlay");
@@ -1104,8 +1167,19 @@ impl BrowserCore {
         })
     }
 
-    /// Releases accumulated changes and checks current display clearance again.
+    /// Standalone renderers cannot apply slot commands. Refuse without
+    /// advancing so a composed client can publish the complete frame.
     pub fn tick(&mut self, now_ms: f64) -> Result<RenderBatch, Refusal> {
+        self.tick_with(now_ms, |batch| {
+            if !batch.children.is_empty() {
+                return Err(Refusal::Missing);
+            }
+            Ok(batch.roots)
+        })
+    }
+
+    /// Releases root and child commands under the same display clearance.
+    pub fn tick_composed(&mut self, now_ms: f64) -> Result<BrowserBatch, Refusal> {
         self.tick_with(now_ms, Ok)
     }
 
@@ -1113,13 +1187,18 @@ impl BrowserCore {
     pub fn tick_with<R>(
         &mut self,
         now_ms: f64,
-        publish: impl FnOnce(RenderBatch) -> Result<R, Refusal>,
+        publish: impl FnOnce(BrowserBatch) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
         seconds(now_ms)?;
         let mut subscriptions = self.subscriptions.clone();
-        let mut batch = self.staged.clone();
-        self.refresh(&mut subscriptions, &mut batch, now_ms)?;
+        let mut trees = self.trees.clone();
+        let mut batch = BrowserBatch {
+            roots: self.staged.clone(),
+            ..Default::default()
+        };
+        self.refresh(&mut subscriptions, &mut trees, &mut batch, now_ms)?;
         let result = publish(batch)?;
+        self.trees = trees;
         self.subscriptions = subscriptions;
         self.staged = RenderBatch::default();
         Ok(result)
@@ -1131,6 +1210,7 @@ impl BrowserCore {
     }
 
     fn remove_subscription(&mut self, id: u32) -> RenderBatch {
+        self.trees.remove(id);
         self.snapshots.remove(&id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
@@ -1304,7 +1384,8 @@ impl BrowserCore {
     fn refresh(
         &mut self,
         subscriptions: &mut SubscriptionManager,
-        batch: &mut RenderBatch,
+        trees: &mut slots::Trees,
+        batch: &mut BrowserBatch,
         now_ms: f64,
     ) -> Result<(), Refusal> {
         let Some(browser) = self.session.clone() else {
@@ -1349,7 +1430,10 @@ impl BrowserCore {
                 window: request.window.clone(),
             };
             if stale {
-                batch.append(subscriptions.browser_scene(request.id, sub, None)?);
+                trees.remove(request.id);
+                batch
+                    .roots
+                    .append(subscriptions.browser_scene(request.id, sub, None)?);
                 continue;
             }
             let mut world = self.world(&request, &policy)?;
@@ -1385,6 +1469,42 @@ impl BrowserCore {
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
             let mut scene = compose(&world, &mut self.labels, &mut self.counters);
+            if scene.is_some()
+                && (!verified.executable().sub_plans.is_empty()
+                    || !verified.executable().interface.requires.is_empty()
+                    || !verified.executable().interface.provides.is_empty())
+            {
+                world.rows.retain(|key, _| !support.contains(&key.id));
+                let mut evaluator = Evaluator::new(
+                    &verified, &world, &session, &identity, &bindings, &authority,
+                );
+                evaluator.delivered = Some(&delivered);
+                let mut roots = subscriptions.browser_scene(request.id, sub.clone(), scene)?;
+                let mut labels = std::mem::take(&mut self.labels);
+                let mut counters = std::mem::take(&mut self.counters);
+                let result =
+                    slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, views)
+                        .and_then(|library| {
+                            trees.refresh(
+                                slots::Paint {
+                                    id: request.id,
+                                    sub: &sub,
+                                    evaluator: &evaluator,
+                                    library,
+                                    labels: &mut labels,
+                                    counters: &mut counters,
+                                },
+                                &mut roots,
+                                &mut batch.children,
+                            )
+                        });
+                self.labels = labels;
+                self.counters = counters;
+                result?;
+                batch.roots.append(roots);
+                continue;
+            }
+            trees.remove(request.id);
             let mut failed = PlanSet::new();
             for event in self.pending.iter().filter(|p| same_target(&request, p)) {
                 if event
@@ -1409,7 +1529,9 @@ impl BrowserCore {
                     current.predict(&next, event.template, &event.holes);
                 }
             }
-            batch.append(subscriptions.browser_scene(request.id, sub, scene)?);
+            batch
+                .roots
+                .append(subscriptions.browser_scene(request.id, sub, scene)?);
         }
         Ok(())
     }

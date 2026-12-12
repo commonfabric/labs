@@ -111,7 +111,42 @@ fn empty_scan() {
     emit(encode_first(&release.first(&first, &[], &[], true).unwrap()).unwrap());
 }
 
+#[path = "../../exec/tests/client/list.rs"]
+mod list;
+
+fn slots() {
+    let (plan, first) = list::list();
+    let verified = verify_plan(&plan).unwrap();
+    let release = Release {
+        plan: &verified,
+        policy: &first.policy,
+        session: &first.session,
+    };
+    let initial = release.first(&first, &[], &[], true).unwrap();
+    let mut recipient = Recipient::new(first.session.clone());
+    recipient.admit(&initial).unwrap();
+    emit(encode_first(&initial).unwrap());
+    for sequence in 2..=4 {
+        let frame = list::reorder(first.policy.clone(), sequence);
+        let releases = [(
+            1,
+            Release {
+                plan: &verified,
+                policy: frame.deltas[0].policy.as_ref().unwrap(),
+                session: &first.session,
+            },
+        )]
+        .into();
+        let checked = CheckedFrame::check(&frame, &[], &recipient, &releases).unwrap();
+        emit(encode_frame(&checked).unwrap());
+        recipient = checked.into_recipient();
+    }
+}
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--slots") {
+        return slots();
+    }
     component();
     empty_scan();
     let plan = fixture();

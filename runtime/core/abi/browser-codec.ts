@@ -81,6 +81,8 @@ function parent(read: FrameReader): MountParent {
       return { kind: "root" };
     case 1:
       return { kind: "list-item", list: listRef(read) };
+    case 2:
+      return { kind: "slot", instance: instance(read), slot: read.u32() };
     default:
       throw new TypeError("Invalid parent tag");
   }
@@ -246,6 +248,13 @@ function change(read: FrameReader): Change {
         kind: "Refused",
         event: optional(read, () => read.identifier()),
         reason: "refused",
+      };
+    case 9:
+      return {
+        kind: "Minimum",
+        instance: instance(read),
+        slot: read.u32(),
+        text: optional(read, () => read.text()),
       };
     default:
       throw new TypeError("Invalid render command tag");

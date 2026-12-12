@@ -126,9 +126,9 @@ export class FrameWriter {
   #view = new DataView(this.#bytes.buffer);
   #offset = 0;
 
-  /** Constructs an instance with the CRAB header already written. */
-  constructor() {
-    this.bytes(header);
+  /** Nested payloads share the enclosing frame header. */
+  constructor(format: "frame" | "payload" = "frame") {
+    if (format === "frame") this.bytes(header);
   }
 
   /** Writes a byte. */

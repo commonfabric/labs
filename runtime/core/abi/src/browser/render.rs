@@ -58,14 +58,63 @@ fn optional_number(write: &mut Writer, id: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn batch(write: &mut Writer, batch: &RenderBatch) -> Result<()> {
+pub(super) fn batch(
+    write: &mut Writer,
+    batch: &commonfabric_core_exec::client::BrowserBatch,
+) -> Result<()> {
+    commands(write, batch, &batch.children)
+}
+
+pub(super) fn plain(write: &mut Writer, batch: &RenderBatch) -> Result<()> {
+    commands(write, batch, &[])
+}
+
+use commonfabric_core_exec::render::Command;
+
+pub(super) fn commands(
+    write: &mut Writer,
+    batch: &RenderBatch,
+    children: &[Command],
+) -> Result<()> {
     super::count(write, batch.templates.len())?;
     for template in &batch.templates {
         registration(write, template)?;
     }
-    super::count(write, batch.changes.len())?;
+    super::count(write, batch.changes.len() + children.len())?;
     for change in &batch.changes {
         self::change(write, change)?;
+    }
+    for command in children {
+        match command {
+            Command::Render(c) => change(write, c)?,
+            Command::MountSlot {
+                instance: id,
+                plan,
+                template,
+                parent,
+                ..
+            } => {
+                write.byte(0)?;
+                write.u32(*id)?;
+                write.bytes(&plan.0)?;
+                write.u32(template.0)?;
+                write.byte(2)?;
+                instance(write, &parent.instance)?;
+                write.u32(parent.slot)?;
+            }
+            Command::Minimum { parent, text } => {
+                write.byte(9)?;
+                instance(write, &parent.instance)?;
+                write.u32(parent.slot)?;
+                write.byte(u8::from(text.is_some()))?;
+                if let Some(datum) = text {
+                    let commonfabric_core_exec::Value::Text(value) = &*datum.value else {
+                        return Err(Error::Encoding);
+                    };
+                    write.text(&value.to_utf16())?;
+                }
+            }
+        }
     }
     Ok(())
 }
