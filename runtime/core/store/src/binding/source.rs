@@ -216,36 +216,65 @@ impl Store {
 
     /// Reads signed statements in installation order, independently of signing order.
     pub fn successions(&self, lineage: LineageId) -> Result<Vec<SuccessionStatement>> {
-        if !has_history(&self.db)? {
-            return Ok(Vec::new());
-        }
-        self.db
-            .query(
-                "SELECT statement FROM plan_history WHERE lineage = ? AND statement IS NOT NULL
-             ORDER BY position",
-                [lineage.0],
-                |row| row.get::<_, Vec<u8>>(0),
-            )?
-            .into_iter()
-            .map(|bytes| {
-                let statement = SuccessionStatement::decode(&bytes)?;
-                if statement.claim.lineage != lineage {
-                    return Err(Error::Format("Mismatched succession lineage"));
+        let mut statements = Vec::new();
+        let mut previous = None;
+        self.visit_history(lineage, |plan, bundle, signed| {
+            if let Some(bytes) = signed {
+                let statement = SuccessionStatement::decode(bytes)?;
+                let claim = &statement.claim;
+                let Some((prior, prior_bundle)) = previous else {
+                    return Err(Error::Format("Succession has no predecessor"));
+                };
+                if claim.lineage != lineage
+                    || claim.predecessor_plan_hash != prior
+                    || claim.successor_plan_hash != plan
+                    || claim
+                        .bundle_hash
+                        .is_some_and(|hash| hash != prior_bundle || hash != bundle)
+                {
+                    return Err(Error::Format("Succession differs from the installed hop"));
                 }
-                Ok(statement)
-            })
-            .collect()
+                statements.push(statement);
+            }
+            // An unsigned install still determines the next hop's predecessor.
+            previous = Some((plan, bundle));
+            Ok(())
+        })?;
+        Ok(statements)
     }
 
     /// Returns the ordered plan and bundle identities written by source installs.
     pub fn succession_history(&self, lineage: LineageId) -> Result<Vec<(PlanHash, Hash)>> {
+        let mut versions = Vec::new();
+        self.visit_history(lineage, |plan, bundle, _| {
+            versions.push((plan, bundle));
+            Ok(())
+        })?;
+        Ok(versions)
+    }
+
+    fn visit_history(
+        &self,
+        lineage: LineageId,
+        mut visit: impl FnMut(PlanHash, Hash, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
         if !has_history(&self.db)? {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        self.db.query(
-            "SELECT plan, bundle FROM plan_history WHERE lineage = ? ORDER BY position",
+        let mut expected = 0;
+        self.db.scan(
+            "SELECT position, plan, bundle, statement FROM plan_history WHERE lineage = ? ORDER BY position",
             [lineage.0],
-            |row| Ok((PlanHash(row.get(0)?), row.get(1)?)),
+            |row| {
+                if row.get::<_, i64>(0)? != expected {
+                    return Err(Error::Format("Nonconsecutive plan history"));
+                }
+                expected += 1;
+                let signed = row.get_ref(3)?.as_blob_or_null()
+                    .map_err(|_| Error::Format("Invalid succession bytes"))?;
+                visit(PlanHash(row.get(1)?), row.get(2)?, signed)?;
+                Ok(true)
+            },
         )
     }
 
@@ -416,14 +445,33 @@ fn prepare_history(db: &Database) -> Result<()> {
 /// Records the writer's order independently of any signer or trust decision.
 fn record_install(db: &Database, lineage: LineageId, hash: PlanHash, bundle: Hash) -> Result<()> {
     prepare_history(db)?;
-    let last = db.query(
-        "SELECT position, plan, bundle FROM plan_history WHERE lineage = ? ORDER BY position DESC LIMIT 1",
-        [lineage.0], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Hash>(1)?, row.get::<_, Hash>(2)?)),
-    )?.pop();
-    if let Some((position, plan, old)) = last
-        && plan == hash.0
+    let last = db
+        .query(
+            "SELECT position, plan, bundle, statement FROM plan_history
+             WHERE lineage = ? ORDER BY position DESC LIMIT 1",
+            [lineage.0],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Hash>(1)?,
+                    row.get::<_, Hash>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                ))
+            },
+        )?
+        .pop();
+    if let Some((position, plan, old, signed)) = &last
+        && *plan == hash.0
     {
-        if old != bundle {
+        if *old != bundle {
+            if let Some(bytes) = signed
+                && SuccessionStatement::decode(bytes)?
+                    .claim
+                    .bundle_hash
+                    .is_some()
+            {
+                return Err(Error::Format("Cannot replace a signed succession bundle"));
+            }
             db.execute(
                 "UPDATE plan_history SET bundle = ? WHERE lineage = ? AND position = ?",
                 params![bundle, lineage.0, position],
@@ -435,7 +483,8 @@ fn record_install(db: &Database, lineage: LineageId, hash: PlanHash, bundle: Has
         "INSERT INTO plan_history VALUES (?, ?, ?, ?, NULL)",
         params![
             lineage.0,
-            last.map_or(0, |(position, _, _)| position + 1),
+            last.map_or(Some(0), |(position, ..)| position.checked_add(1))
+                .ok_or(Error::Format("Plan history position overflow"))?,
             hash.0,
             bundle
         ],

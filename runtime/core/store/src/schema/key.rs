@@ -195,6 +195,8 @@ impl Kind {
                 coefficient: load_signed(bytes)?,
                 scale,
             },
+            #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+            Self::Text if str::from_utf8(bytes).is_ok() => Value::Text(bytes.to_vec()),
             Self::Text => Value::text(&Text::from_index_key(bytes).map_err(|_| InvalidKey)?),
             Self::Bytes => Value::Bytes(bytes.to_vec()),
             Self::Opaque => Value::Opaque(bytes.to_vec()),

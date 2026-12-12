@@ -201,6 +201,16 @@ impl Layout {
         bytes: &[u8],
         mut resolve: impl FnMut(&[u8; 32]) -> Option<Vec<u8>>,
     ) -> Result<PlanTable<u32, Value>, InvalidPacked> {
+        self.decode_with(bytes, |hash, kind| {
+            resolve(hash).map(|value| kind.load(&value))
+        })
+    }
+
+    pub(crate) fn decode_with(
+        &self,
+        bytes: &[u8],
+        mut resolve: impl FnMut(&[u8; 32], Kind) -> Option<Result<Value, super::key::InvalidKey>>,
+    ) -> Result<PlanTable<u32, Value>, InvalidPacked> {
         let mut values = Ok(PlanTable::new());
         self.slots(bytes, |field, kind, offset, slot| {
             if let Ok(fields) = &mut values {
@@ -208,12 +218,9 @@ impl Layout {
                     Slot::Inline(bytes) => {
                         kind.load(bytes).map_err(|_| invalid(offset, "value bytes"))
                     }
-                    Slot::External(hash) => resolve(hash)
+                    Slot::External(hash) => resolve(hash, kind)
                         .ok_or_else(|| invalid(offset, "external value"))
-                        .and_then(|bytes| {
-                            kind.load(&bytes)
-                                .map_err(|_| invalid(offset, "value bytes"))
-                        }),
+                        .and_then(|value| value.map_err(|_| invalid(offset, "value bytes"))),
                 };
                 match decoded {
                     Ok(value) => {
