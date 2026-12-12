@@ -265,6 +265,7 @@ impl Offer {
                 lineage,
                 bundle_hash,
                 analysis,
+                executable: _,
             } => (lineage, bundle_hash, analysis),
         };
         if request.bundle_hash().ok() != Some(bundle_hash) {
