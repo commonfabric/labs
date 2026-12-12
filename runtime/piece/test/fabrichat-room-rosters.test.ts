@@ -67,6 +67,13 @@ const peopleSchema = {
   },
 } as const;
 
+/** Whether `read` is of `room`'s own `participants`, a link to its roster. */
+const readsParticipantsOf = (room: Cell<unknown>, read: string): boolean => {
+  const { space, id } = room.getAsNormalizedFullLink();
+  return read.startsWith(`${space}/${id}/`) &&
+    read.endsWith("/value/participants");
+};
+
 /** `event` as the renderer delivers a click on `surface`'s `action`. */
 const trusted = (
   event: Record<string, unknown>,
@@ -153,9 +160,7 @@ describe("fabrichat-room-rosters", () => {
     const runs = new Map<string, number>();
     for (const node of owners.runtime.scheduler.getGraphSnapshot().nodes) {
       const room = [...rooms, unadopted].find((each) =>
-        (node.reads ?? []).some((read) =>
-          read.startsWith(`${each.space}/`) && read.includes("/roster")
-        )
+        (node.reads ?? []).some((read) => readsParticipantsOf(each, read))
       );
       if (room === undefined) continue;
       runs.set(
