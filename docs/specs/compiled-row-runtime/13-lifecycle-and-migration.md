@@ -30,13 +30,16 @@ A plan names its relations, fields, verbs, exported views, and sites by
 permanent identifiers, and a reader and a writer agree by identifier
 ([DATA-6](05-data-model.md)).
 
-- **LIFE-1.** Each pattern has a _lock_: a file committed beside its
-  source that maps every relation, field, verb, exported view, and site the
-  pattern has ever had to its identifier. The compiler reads the lock,
-  assigns an identifier to anything new, and writes the addition.
+- **LIFE-1.** Each pattern has a _lock_, which maps every relation, field,
+  verb, exported view, and site the pattern has ever had to its
+  identifier. The lock is part of the pattern's bundle, and a file
+  committed beside the source where the source is in a repository. The
+  compiler reads the lock, assigns an identifier to anything new, and
+  returns the addition.
 - **LIFE-2.** A lock only grows. An identifier is never reused and never
   given a different meaning. A repository check refuses a change that
-  removes or alters an entry.
+  removes or alters an entry, and a save refuses a lock that does
+  (LIFE-56).
 - **LIFE-3.** A rename keeps the identifier. It is recorded by a tool that
   edits the lock, and a reviewer sees it. When a field disappears from
   the source and a field of a compatible type appears, the compiler asks for
@@ -76,6 +79,78 @@ permanent identifiers, and a reader and a writer agree by identifier
 - **LIFE-9.** Indexes, derived relations, and anything a verifier checks are
   built from all rows by the migration. None depends on which rows happened
   to be read.
+
+### Saving a pattern
+
+A pattern is saved to a space as its source, and the space keeps the
+source with the plan.
+
+- **LIFE-54.** A pattern is saved by sending the server its bundle, in a
+  `save` message ([Client and rendering](09-client-and-rendering.md#the-protocol)).
+  The server compiles the bundle (SERVER-50 to SERVER-55). Where the
+  compile reports no error, the server admits one event to the space's
+  queue that installs what the compile emitted: the plan, the plan of each
+  sub-pattern, the bundle with the lock the compile returned, and each
+  plan's source record and debug section (PLAN-96). The server installs
+  the plan it compiled. A plan hash that a client sends with a bundle is a
+  claim, and where it differs from the hash of the compiled plan the save
+  is refused with both hashes and the server's compiler version. A
+  compile that reports an error admits no event and changes nothing.
+- **LIFE-55.** The event holds the compile's result, and the batch log
+  records it. A replay of the log installs the recorded plans and bundles
+  and runs no compiler, so a replay does not depend on which version of
+  the compiler a server has.
+- **LIFE-56.** Where the space holds no plan of the bundle's lineage, the
+  event installs the plan. Where it holds one, the event is a plan upgrade
+  (LIFE-10), and the bundle's lock extends the lock of the bundle the
+  space holds for that lineage: every entry of the stored lock is in it,
+  unchanged. A save whose lock does not extend it is refused (LIFE-12).
+  Where the compile gives the plan the space already runs, as it does
+  when only a comment changed (PLAN-57), the event replaces the bundle and
+  the source record and changes no plan, no instance, and no row.
+- **LIFE-57.** A bundle whose lock names no lineage starts one, and the
+  lock the save returns names it. A copy of a pattern is its bundle with
+  the lineage removed from the lock, saved again. The copy shares no
+  identifier and no state with the pattern it was copied from.
+- **LIFE-58.** A plan may be installed with no bundle. A plan written by
+  hand has none, and neither has a plan a space read from another space
+  (DATA-72). Such a plan has no source record, and a `source` request for
+  it says so. Nothing else about the plan, its instances, or what it may
+  do differs, in any space.
+- **LIFE-59.** A save, and any other event that upgrades the plan of a
+  lineage a space holds, is admitted when its acting principal is the
+  space's owner. From any other principal it is refused and changes
+  nothing, whatever that principal may write in the space. The core
+  decides this when the event runs, as it decides any write. The compile
+  that came before it is bounded per principal (SERVER-53). A plan that a
+  space installs because an instance is made from a pattern reference
+  (DATA-72) is not a save, and what admits it is the write that makes the
+  instance.
+- **LIFE-60.** An upgrade is also to be admitted from a principal who is
+  not the owner where a _successor version_ of the plan the space runs is
+  available: a later plan of the same lineage. How a successor version is
+  published, how a space learns that one is available, and what such an
+  upgrade has to show are not specified. Until they are, a server admits
+  an upgrade from the owner only. The decision of LIFE-59 is made in one
+  place, from the acting principal, the space, the lineage, and the plan
+  offered, so that the rule for successor versions is added there and
+  nowhere else, and no other requirement relies on the owner being the
+  only principal who upgrades a plan.
+- **LIFE-61.** A plan may be compiled again from the bundle a space holds
+  for it, by a later version of the compiler, or for a later format or
+  execution profile (PLAN-13). The result is installed as a plan upgrade
+  (LIFE-10), by an event that LIFE-59 admits. It is never installed
+  because a space was opened, a server started, or a compiler changed.
+  The upgrade keeps the stored bundle, so the source records of the two
+  plans name one bundle and differ in the compiler's version.
+- **LIFE-62.** A space records, for each plan that an upgrade installed,
+  the plan it replaced and whether the two have one bundle. The
+  _succession_ of a lineage in a space is that chain, from the first plan
+  of the lineage the space ran to the plan it runs. The upgrade's event
+  writes it, the space keeps it as long as it keeps the lineage, and a
+  `bundle` message and the inspector return it with a plan's source
+  record. It is a record of what the space did. It is not a statement of
+  trust, and what carries trust from a plan to its successor is LABEL-97.
 
 ### Plan upgrades
 
@@ -290,13 +365,15 @@ and a case that shows it:
   rows, labels, and the batch log, and it is the core's.
 - **LIFE-51.** The inspector shows rows with their labels expanded through
   the dictionary, the batch log, events and their outcomes, plans and their
-  hashes, instances, bindings, overrides, and the outbox.
+  hashes, each plan's source record and the modules of its bundle,
+  instances, bindings, overrides, and the outbox.
 - **LIFE-52.** An address a tool accepts or prints for a row or a field is
   accepted by the repository's reference parser.
 - **LIFE-53.** These commands exist: check a pattern against the language
-  and report each rejected construct; run the census; rehearse the
-  transition on copies and print its report; rehearse a plan upgrade and
-  report its changes. Each is described in a live document.
+  and report each rejected construct; run the census; save a pattern's
+  bundle to a space; fetch the bundle of a plan a space holds; rehearse
+  the transition on copies and print its report; rehearse a plan upgrade
+  and report its changes. Each is described in a live document.
 
 ## Failure modes this design rules out
 
@@ -387,6 +464,39 @@ and a case that shows it:
   inspector's output for a space equals what the server reads for an
   operator. Every address a tool prints is accepted by the reference
   parser.
+- **T-LIFE-13. Saving a pattern.** A bundle of an entry module and two
+  modules it imports is saved to a space. The space then holds the plan,
+  each module, the lock the compile returned, and a source record for the
+  plan and for each sub-plan. Compiling the fetched bundle with the
+  compiler version a record names gives that plan's bytes. A save whose
+  claimed plan hash differs is refused with both hashes. A save whose
+  compile reports an error admits no event. Saving the same modules with
+  one comment changed keeps the plan's hash, every instance, and every
+  row, and replaces the bundle. A save whose lock lacks an entry of the
+  stored lock is refused. After a restart, and after a replay of the log
+  on a server with no compiler, the space holds the same plans, bundles,
+  and records. A bundle saved with its lineage removed installs a second
+  pattern that shares no relation and no state with the first. The same
+  plan installed in another space with no bundle gives the same outcome
+  for every event of a generated sequence.
+- **T-LIFE-14. Who may save.** A save by the space's owner is admitted. A
+  save and an upgrade by a principal who may write every relation of the
+  pattern, and who is not the owner, are refused, and the space's plans,
+  bundles, and rows are unchanged. A principal who is not the owner makes
+  an instance from a pattern reference where the pattern's rules allow it,
+  and the space installs the plan. The check that decides who may upgrade
+  is called from one site, and a build that calls it from a second fails
+  the test.
+- **T-LIFE-15. Recompilation.** A space holds a plan saved by one version
+  of the compiler. A server whose compiler gives other bytes for the same
+  bundle opens the space: the space runs the plan it held, and no event
+  was admitted. The owner's upgrade then compiles the stored bundle again
+  and installs the result. State follows identifiers (LIFE-11), both
+  source records name one bundle, and the succession reads the first plan,
+  then the second, marked as having one bundle. A second recompilation
+  and an upgrade from changed source extend the chain, the second marked
+  as having two bundles. After a restart, and after a replay of the log,
+  the chain is the same.
 - **T-LIFE-12. One switch.** The transition is run while clients send
   events. Every event admitted before the stop is in the copies, and an
   event sent after the stop is refused with an outcome. When the owner says
@@ -434,6 +544,10 @@ are parked until the milestone on lifecycle.
   ruling and is not designed.
 - **Who writes the parity map,** and how an original test written against
   today's interfaces is shown to have a faithful counterpart.
+- **Successor versions.** The owner has ruled that an upgrade is also
+  allowed where a successor version is available (LIFE-60). How a
+  successor version is published and found, who may apply it, and how it
+  relates to a succession statement (LABEL-97) are not designed.
 - **The retention of the batch log** sets how far undo and recovery reach,
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.

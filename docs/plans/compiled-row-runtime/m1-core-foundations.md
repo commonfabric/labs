@@ -178,7 +178,8 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
 - **Tests.** Generated functions over generated inputs, including the
   operation library's edge cases.
 - **Done when.** The harness runs in continuous integration, and the
-  WebAssembly build is produced there and compared with the committed one.
+  WebAssembly build is produced there twice, compared byte for byte, and
+  its size reported.
 
 ## Gate
 
@@ -188,5 +189,5 @@ runs a plan through the reference interpreter. M1.9 needs all of them.
 - The operation library passes its vectors in both builds.
 - The kernel passes the shared vectors, and today's implementation passes
   the same ones, or each difference is filed as a finding.
-- The WebAssembly build is within the ceiling M0.4 set (T-CORE-16), and its
-  size is recorded.
+- Two WebAssembly builds of one commit are equal (T-CORE-16), and the
+  build's size is recorded.

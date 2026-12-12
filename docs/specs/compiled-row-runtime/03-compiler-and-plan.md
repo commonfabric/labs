@@ -4,12 +4,14 @@ Module 03 of [the compiled row runtime](README.md). It says how pattern
 source becomes a plan: the compiler's stages, every section of a plan, the
 representation of function bodies, how a plan is identified, what the
 compiler reports, and how the compiler is run over the existing patterns.
-Review it with knowledge of compilers and of the TypeScript compiler's API.
+Review it with knowledge of compilers, of Rust, and of TypeScript's syntax
+and types.
 
 ## Scope
 
-The compiler is a TypeScript program in `base/pattern-compiler/`. It runs at
-build time and is not trusted (D16). What it accepts is defined by
+The compiler is a Rust crate, `compiler`, in the workspace at
+`runtime/core/`, beside the core and outside it (CORE-106). It is not
+trusted (D16). What it accepts is defined by
 [Pattern language](02-pattern-language.md). What it emits is checked, before
 anything runs it, by the plan verifier in
 [Core execution](04-core-execution.md), which also defines the meaning of
@@ -27,14 +29,15 @@ a template means on screen is in
 
 ### Stages
 
-The compiler takes a pattern's modules and its _lock_, and emits one plan
-and a list of diagnostics.
+The compiler takes a _bundle_, which is a pattern's modules and its _lock_
+(PLAN-91), and emits the pattern's plan, the plan of each sub-pattern the
+modules declare, and a list of diagnostics.
 
 | Stage | What it does | What it can report |
 | --- | --- | --- |
-| 1. Type-check | Runs the TypeScript type checker over the pattern's modules against the authoring types | TypeScript's own errors |
+| 1. Parse and type | Parses each module, resolves every name to its declaration, and gives every expression a type by [the language's typing rules](02-pattern-language.md#types-and-inference) | Syntax errors, names that do not resolve, and type errors |
 | 2. Check | Walks every executable body and every declaration, and tests each construct against the language | Every construct outside the language, with its location and a typed rewrite |
-| 3. Resolve | Resolves every call and every special function by the checker's symbols, closes the call graph, converts closures to functions with explicit captures, and infers each function's effects through its helpers | Unresolved calls, captures that change, effects where none are allowed |
+| 3. Resolve | Resolves every call and every special function by the declarations stage 1 found, closes the call graph, converts closures to functions with explicit captures, and infers each function's effects through its helpers | Unresolved calls, captures that change, effects where none are allowed |
 | 4. Lower | Turns declarations into relations and policies, derived values into operators, bodies into the function representation, and JSX into templates | Shapes that have no operator are lowered to the recomputing form, with a cost notice |
 | 5. Derive | Computes each function's declared reads, writes, and effects, each view's inputs, each element's identity, each label derivation, and the static verdict of each sink site | Untraceable identities, and flows the declarations forbid, each with the reads that cause it |
 | 6. Emit | Encodes the plan canonically and computes its hash | Nothing |
@@ -44,27 +47,88 @@ and a list of diagnostics.
   with errors.
 - **PLAN-2.** The compiler reads a pattern's body symbolically. It never
   runs pattern code, at build time or later.
-- **PLAN-3.** The output is a function of the source modules and the lock.
-  Two runs on two machines, in two directories, give the same bytes.
-- **PLAN-4.** Every name the compiler acts on is a symbol the type checker
-  resolved in its lexical scope. The compiler holds no table of names, and
-  no behavior follows from the spelling of a helper, a type, a relation, or
-  a field, or from the order of declarations.
-- **PLAN-5.** The set of operations that write is defined once, in the
-  authoring types, as the methods of collections, rows, and field
-  references that the standard library table marks as writes. The checker,
-  the effect inference, the lowering, and the census read that one
-  definition.
+- **PLAN-3.** The output is a function of the bundle, the compile's
+  options, and the compiler's version. Two runs of one version on two
+  machines, in two directories, give the same bytes.
+- **PLAN-4.** Every name the compiler acts on is resolved to its
+  declaration, by lexical scope and by the imports and exports of the
+  bundle's modules. A function or a type the language gives special meaning
+  is an export of the authoring module, and the compiler recognizes it by
+  that declaration, through any chain of imports, exports, and aliases. The
+  compiler holds no table of the names a pattern declares, and no behavior
+  follows from the spelling of a helper, a type, a relation, or a field
+  that a pattern declares, or from the order of declarations.
+- **PLAN-5.** The language has one table, in the compiler crate. It lists
+  each export of the authoring module, each member of the standard library
+  the language supports, and each component a template can bind, with its
+  types, the operation of the operation library it lowers to, and whether
+  it writes. The checker, the effect inference, the lowering, and the
+  census read that one table, and the compiler's command-line program
+  prints it in a canonical form. The declarations an author's editor reads,
+  in `base/pattern-language/`, are held to the table by T-LANG-20.
 - **PLAN-6.** An analysis the compiler performs is consumed by a check or by
   the plan. An analysis whose result nothing reads is removed.
 - **PLAN-7.** The plan the compiler emits passes the plan verifier. A plan
   the verifier rejects is a defect in the compiler, and the compiler's test
   suite runs the verifier on everything it emits.
 
+### The compiler as a function
+
+- **PLAN-90.** The compiler is a function of bytes. Its input is a bundle
+  and the compile's options. Its output is the plan, the plan of each
+  sub-pattern the bundle declares, the lock as the compile changed it, the
+  diagnostics, and a debug section for each plan. It reads no file, no
+  environment variable, no clock, no network, no store, and no key. A tool
+  that compiles files reads them into a bundle first.
+- **PLAN-91.** A _bundle_ is what one compile reads: the source modules,
+  each named by a _specifier_ and held as the bytes of its text, the
+  specifier of the entry module, and the lock. A specifier is a path
+  relative to the bundle's root, with `/` between its segments and no
+  segment that is `.` or `..`. The bundle holds every module the entry
+  module reaches through imports, apart from the authoring module, and no
+  other module. An import resolves to a module of the bundle or to the
+  authoring module, and to nothing else.
+- **PLAN-92.** A bundle has one canonical encoding, specified with the `ir`
+  crate: the specifier of each module with the SHA-256 hash of the module's
+  bytes, sorted by the bytes of the specifiers, then the entry's specifier,
+  then the hash of the lock's bytes. A bundle's identity is the SHA-256
+  hash of that encoding. No byte of a module is changed when it enters a
+  bundle, so two texts that differ in a line ending or in a comment are
+  two modules.
+- **PLAN-93.** A third-party crate does two jobs in the compiler: it turns
+  a module's text into a syntax tree, and it resolves lexical scopes. The
+  types, the check, the lowering, and every rule of the language are the
+  compiler crate's own code. Each such crate is pinned to an exact version
+  (CORE-3), because it decides the bytes of a plan, and the compiler's
+  version changes when the pin does.
+- **PLAN-94.** Every size in a bundle is checked against a stated limit
+  before the compiler allocates for it or parses it: the bytes of a module,
+  the bytes of the bundle, the number of modules, and the depth of nesting
+  in a module, which a scan of the module's tokens finds before the parser
+  runs. The compiler counts its own work against a stated budget. A bundle
+  over a limit, and a compile over its budget, end in an error of the
+  class "Limit exceeded". No bundle makes the compiler panic, overflow its
+  stack, or run without bound.
+- **PLAN-95.** The compiler encodes a plan with the codec of the `ir` crate
+  and has no encoder of its own. It calls the plan verifier on the bytes it
+  emitted, and the kernel's flow decision (CORE-99), each as one function.
+  What it emits for a function's declared reads, writes, and label
+  derivations it computes with its own code, so a defect in the compiler
+  and a defect in the verifier are two defects.
+- **PLAN-96.** Each plan a compile emits has a _source record_: the
+  identity of the bundle, the specifier of the module and the name of the
+  export that declare the plan's pattern, and the compiler's version. A
+  bundle that is stored holds the lock the compile returned. Compiling a
+  stored bundle again with the version its record names therefore changes
+  no lock and gives the plan the record belongs to, byte for byte, and
+  anyone who holds the bundle can check that.
+
 ### The lock
 
 Identifiers that have to stay the same while source changes are kept in a
-_lock_: a file beside the pattern's source, committed with it.
+_lock_. The lock is part of the pattern's bundle (PLAN-91). Where the
+source is kept in a repository, the lock is a file beside it, committed
+with it.
 
 - **PLAN-8.** The lock records the pattern's _lineage_, which is the
   sequence of plans compiled from one pattern as it changes, and within it
@@ -81,8 +145,9 @@ _lock_: a file beside the pattern's source, committed with it.
   retired.
 - **PLAN-11.** A compile that would change the lock fails unless it is asked
   to update the lock, and the change to the lock is then part of the
-  reviewed change. A compiler change that would renumber an unchanged
-  pattern fails the same check.
+  reviewed change. A save returns the lock as the compile changed it to
+  whoever saved (LIFE-54). A compiler change that would renumber an
+  unchanged pattern fails the same check.
 - **PLAN-12.** A site has a permanent identifier that the lock records
   ([LIFE-4](13-lifecycle-and-migration.md)). The compiler matches a site to
   its entry by the declaration that contains it and by what the site
@@ -574,10 +639,17 @@ error: this write to a field anyone in the space may read reveals whether
   checking, resolution, and label derivation, and it needs no lowering and
   no engine. It reports on every body the checker accepts, so a handler is
   checked even when another body of its module is not yet in the language.
-- **PLAN-86.** The checker takes the flow decision as a parameter. The
-  decision is the kernel's (PLAN-79). While today's runtime is also in use,
-  a caller may pass that runtime's flow decision, so that a pattern running
-  there gets diagnostics that match the refusals it would get there.
+- **PLAN-86.** The compiler's flow decision is the kernel's and no other
+  (PLAN-79). A pattern that runs on today's runtime is not written in this
+  language, and the compiler cannot type it (LANG-99). Such patterns are
+  reported on by the _transition checker_: a TypeScript program in
+  `base/pattern-compiler/` that types a pattern with the TypeScript
+  compiler, takes today's runtime's flow decision as a parameter, and
+  reports the diagnostics of PLAN-76 to PLAN-84, so that a pattern running
+  there gets diagnostics that match the refusals it would get there. The
+  transition checker emits no plan and gains no feature. A change to the
+  rules of this section is made in the compiler and not in it, and it is
+  removed with today's runtime at the cutover.
 
 ### The interface
 
@@ -641,10 +713,14 @@ reports a cost and does not.
 | --- | --- | --- |
 | Outside the language | A statement, an expression, a declaration, or a JSX form is not in the language | Error |
 | Unsupported method | A standard-library member is not in the table | Error |
-| Unresolved type | A type is `any`, is not resolved, or is asserted without proof | Error |
-| Unresolved name | A call, an identifier, a field, a component, or an event target does not resolve | Error |
+| Unresolved type | A type is `any`, is asserted without proof, or is one the typing rules give an expression no type for (LANG-99) | Error |
+| Type error | An expression's type is not assignable where it is used (LANG-104) | Error |
+| Syntax error | A module's text does not parse as TypeScript and JSX | Error |
+| Limit exceeded | A module, a bundle, a depth of nesting, or the compile's work is over a stated limit (PLAN-94) | Error |
+| Unresolved name | A call, an identifier, a field, a component, an event target, or an import does not resolve | Error |
 | Unresolved policy | A policy value does not resolve to a constant, or cannot be carried exactly | Error |
 | Mixed numbers | An operation has operands of two numeric types | Error |
+| `null` in stored state | A row type, an input, an output, an event's type, or a query's parameters includes `null`, or an expression whose type includes `null` is an order key or a grouping value (LANG-96, CORE-91) | Error |
 | Ambiguous absence | A field that may hold no value is read through a row that may not exist | Error |
 | Write to a copy | An assignment to a binding destructured from a row | Error |
 | Built identity | A reference would be made from data, or `issuer` or an identifier is assigned | Error |
@@ -664,9 +740,10 @@ reports a cost and does not.
   an empty string, not a null constant, not a default operand, not the left
   operand of an operator it does not know, not a guessed field position,
   not a different target, and not a fixed value for the time.
-- **PLAN-62.** The lowering is written so that the TypeScript compiler
-  checks this: each switch over syntax kinds is exhaustive, and its default
-  arm has the type of an error.
+- **PLAN-62.** The lowering is written so that the Rust compiler checks
+  this: each `match` over the kinds of a syntax node names every kind and
+  has no wildcard arm. A kind that a new version of the parser adds
+  therefore fails the build until it is lowered or made an error.
 - **PLAN-63.** An error names the construct, gives the file, line, and
   column, and where one exists gives the typed rewrite that is in the
   language.
@@ -700,27 +777,34 @@ is the first part of the compiler to exist.
 
 ### The census
 
-The census is the checker, and where a module is accepted the whole
-compiler, run over every pattern that `deno task cfcheck` compiles.
+A census is a count of a checker's results over a set of patterns. There
+are two. The _language census_ runs the compiler over every pattern
+written in the language, and says which of them compile to a plan that
+runs. The _transition census_ runs the transition checker (PLAN-86) over
+every pattern that `deno task cfcheck` compiles, and says how large the
+rewrite of those patterns is.
 
-- **PLAN-71.** The census has no classifier of its own. Its figures are
-  counts of the compiler's own results.
-- **PLAN-72.** The census counts each executable body exactly once,
+- **PLAN-71.** A census has no classifier of its own. Its figures are
+  counts of its checker's own results.
+- **PLAN-72.** A census counts each executable body exactly once,
   including a handler or a derived value declared inside a pattern
   function. A test asserts the total against an independent count of the
   bodies in a fixture.
-- **PLAN-73.** The census fails when it is given no files, and its report
+- **PLAN-73.** A census fails when it is given no files, and its report
   states which directories it read.
-- **PLAN-74.** The census reports, per module: accepted or rejected; each
-  rejected construct by class; keys built from strings; lists encoded in
-  strings; handlers that take identity, time, or clearance from an event;
-  fields redirected after the fact that their owner's types do not declare
-  as references; handlers that write a field they were passed; sub-patterns
-  with state applied to a derived collection; and standard-library members
-  used and not supported.
-- **PLAN-75.** For each accepted module the census runs the plan verifier
-  and the plain-evaluation test, so "accepted" means the plan runs and
-  agrees with its source.
+- **PLAN-74.** Each census reports, per module, accepted or rejected, and
+  each rejected construct by class. The transition census also reports
+  keys built from strings; lists encoded in strings; handlers that take
+  identity, time, or clearance from an event; fields redirected after the
+  fact that their owner's types do not declare as references; handlers
+  that write a field they were passed; sub-patterns with state applied to
+  a derived collection; and standard-library members used and not
+  supported.
+- **PLAN-75.** For each module it accepts, the language census runs the
+  plan verifier and the plain-evaluation test, so "accepted" means the plan
+  runs and agrees with its source. The transition census produces no plan,
+  and its record says "accepted by the transition checker" and never
+  "accepted".
 
 ## Failure modes this design rules out
 
@@ -780,10 +864,12 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   wrote. The fixtures include an array literal, element access, a `switch`,
   a `try`, a closure, an unknown method, an object literal, a helper with an
   early return, `1 + 0.5`, and a mixed `number` and `bigint` sum.
-- **T-PLAN-2. The corpus.** Every pattern `deno task cfcheck` compiles is
-  given to the compiler. Each is rejected with errors, or its plan passes
-  the verifier and plain evaluation. No pattern compiles to a plan that
-  does not run.
+- **T-PLAN-2. The corpus.** Every pattern in the tree that is written in
+  the language is given to the compiler. Each is rejected with errors, or
+  its plan passes the verifier and plain evaluation. No pattern compiles to
+  a plan that does not run. A pattern of today's runtime given to the
+  compiler is rejected with an error at its first import that is neither a
+  module of its bundle nor the authoring module.
 - **T-PLAN-3. Shapes equal recomputation.** For each row of the lowering
   table, the recognized operator and the `Apply` form of the same source
   give the same rows, order, and labels on generated collections.
@@ -791,7 +877,9 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   row type, and field (with the lock updated), and reordering every
   declaration, gives a plan with the same behavior on a generated sequence
   of events. Giving a pattern's own type the spelling of a policy type
-  changes nothing.
+  changes nothing. Importing a function of the authoring module under
+  another name, or through an export of one of the pattern's own modules,
+  gives the same plan hash.
 - **T-PLAN-5. Determinism.** The same source and lock compiled in two
   directories on two machines give identical bytes. Adding a comment or
   moving the file gives the same hash. Changing one instruction gives
@@ -825,8 +913,9 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   source, with the same stored rows and the same core, changes the order
   the view returns.
 - **T-PLAN-12. The census.** On a fixture with a known number of bodies,
-  including nested ones, the census counts each once. On no files it fails.
-  Its counts equal the counts of the compiler's results on the same files.
+  including nested ones, each census counts each body once. On no files it
+  fails. Its counts equal the counts of its checker's results on the same
+  files.
 - **T-PLAN-13. Branches.** For each construct of PLAN-32, a handler that
   chooses a path on a field the caller may not read, and then writes,
   returns, or faults, passes the paired-worlds test. A local assigned in
@@ -855,7 +944,9 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   legal for some callers compiles, and for each of a set of callers the
   reference interpreter and the executor give the same decision. Each
   refusal among them records a site whose influences in the debug section
-  name the same lookup.
+  name the same lookup. The transition checker gives the same three
+  verdicts, and names the same lookup and write, on the three handlers
+  written against today's runtime.
 - **T-PLAN-20. Kinds of influence.** One fixture each for a confidential
   value written, a confidential value that selects the destination, and a
   confidential value that decides whether the site runs through an `if`, a
@@ -875,6 +966,17 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   replacement character in the other, have different canonical bytes and
   different hashes, in the compiler, the native build, and the WebAssembly
   build. Each constant decodes to the string it was.
+- **T-PLAN-24. The compiler as a function.** A compile run with an empty
+  environment, in an empty directory, and with no network gives the bytes
+  T-PLAN-5 expects. An import of a specifier the bundle lacks, a specifier
+  with a `..` segment, and a module that no import reaches each fail with
+  an error that names the import or the module. A module over the size
+  limit, a bundle over the module count, an expression nested past the
+  depth limit, and a compile past its work budget each end in "Limit
+  exceeded", and the process that ran them compiles the next bundle. A
+  generator of arbitrary bytes and of mutated modules runs for a stated
+  time and causes no panic. A build of the compiler with a wildcard arm
+  added to a `match` over syntax kinds fails its lint.
 
 ## Interfaces to other modules
 
@@ -882,8 +984,8 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   accepts.
 - [Core execution](04-core-execution.md) defines the meaning of the function
   representation, the verifier's checks, fuel, and the operation library
-  that `lib` instructions name. The `ir` crate holds the plan's types and
-  its canonical encoding.
+  that `lib` instructions name. The `ir` crate holds the plan's types, its
+  canonical encoding, and the bundle's.
 - [Data model](05-data-model.md) defines relations, references, instances,
   bindings, and the identity of an element.
 - [Store and commit](06-store-and-commit.md) stores plans in the `plans`
@@ -910,11 +1012,12 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
 - **Suggested rewrites.** PLAN-80 names two. Whether the compiler should
   also name the policy declaration that would permit the flow, where the
   specification has one, is not decided.
-- **Where the lock lives and what a lineage is.** PLAN-8 puts one lock
-  beside a pattern's source. How a lineage is named, and how a pattern that
-  is copied starts a new one, has to agree with
-  [Data model](05-data-model.md) and
-  [Lifecycle and migration](13-lifecycle-and-migration.md).
+- **What a lineage is.** A lock names its lineage, and a bundle saved with
+  no lineage starts one (LIFE-57). The default is that the compiler derives
+  the new lineage's identifier from entropy passed as an option of the
+  compile, so that the compiler stays a function of its input (PLAN-90).
+  Whether a lineage should instead be minted by the space, as a row's
+  identity is, has to agree with [Data model](05-data-model.md).
 - **The canonical encoding's byte format.** PLAN-55 states its properties.
   The format itself is written with the `ir` crate.
 - **Structured control flow against a flat form.** PLAN-32 chooses
@@ -931,6 +1034,10 @@ compiler, run over every pattern that `deno task cfcheck` compiles.
   workload requires them.
 - **Compile time.** No target is set here. A target, if one is needed,
   belongs in [Targets and measurement](01-targets-and-measurement.md).
-- **Reuse of the existing transformers.** The compiler needs the TypeScript
-  type checker, as the transformers in `base/ts-transformers` do. Which of
-  their analyses it shares is decided when the checker is written.
+- **A WebAssembly build of the compiler.** PLAN-90 leaves the compiler
+  nothing of the operating system to depend on, so it can be built for a
+  browser or for a JavaScript tool. No requirement asks for that build,
+  and neither build of the core contains the compiler (CORE-106).
+- **The compiler's limits.** The limits and the budget of PLAN-94 are set
+  from the rewritten patterns and the chat extensions, with a stated
+  margin, when the compiler first compiles them.

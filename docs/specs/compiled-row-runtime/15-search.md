@@ -687,16 +687,16 @@ which the owner has ruled.
 - **Where the embedding model runs.** A model in the server's process sends
   no text outside it. A connector to a service is simpler. The choice is
   the owner's.
-- **What sqlite-vec is for.** sqlite-vec has not reached version 1.0, and
-  its documentation advises against partitions of fewer than about a
-  hundred vectors, which many small contribution classes, or a filter by a
-  value with many values, would make. Its search of a `vec0` table is
-  itself a scan of each partition read, so what it saves is loading the
-  vectors into the memory image, and not the scan. If the floor of M0
-  shows small partitions to be a problem, or shows no gain over reading
-  the vectors from an ordinary table, the vectors are stored as values in
-  an ordinary table and the core scans them, which SEARCH-25 already
-  defines for a loaded relation.
+- **What sqlite-vec is for.** sqlite-vec has not reached version 1.0, and its
+  documentation advises against partitions of fewer than about a hundred
+  vectors, which many small contribution classes, or a filter by a value with
+  many values, would make. Its search of a `vec0` table is itself a scan of
+  each partition read, so what it saves is loading the vectors into the memory
+  image, and not the scan. The default is to use sqlite-vec. If the floor of
+  M0 at 1,000 classes misses, or shows no gain over reading the vectors from
+  an ordinary table, the miss is reported to the owner with its counts and
+  looked into. Nothing falls back by itself to an ordinary table, which
+  SEARCH-25 defines and which stays the alternative the owner can choose.
 - **Storing a vector twice.** SEARCH-33 keeps a vector in the response and
   in the index. Whether the response can refer to the index's copy is not
   decided.

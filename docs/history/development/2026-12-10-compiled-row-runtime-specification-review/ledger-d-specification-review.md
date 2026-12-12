@@ -71,7 +71,7 @@ mechanism that an owner's ruling of the same day removed.
   reference elsewhere already names.
 - Answer: The reserved bound is also written to the directory's journal before a
   block is used, and a restored space resumes above the journal's bound
-  (SERVER-48, STORE-70, T-SERVER-14).
+  (SERVER-48, STORE-13, T-SERVER-14).
 
 ### D-005 An event accepted on evidence cannot be replayed
 - Source: review 6279704602, comment 4872225445.

@@ -39,8 +39,10 @@ An implementer never reviews or measures its own work package.
    open question that states a default builds the default. One that
    depends on an open question with no default does not start, and it is
    reported to the owner. One that
-   depends on a row of "Rulings needed" starts, builds what the row's
-   requirement proposes, and marks the site.
+   depends on a parked or an open row of "Rulings needed" starts, builds
+   what the row's requirement proposes, and marks the site as rule 7 of
+   [the plan](README.md) says. One that depends on a row the owner has
+   ruled builds the ruling, with no marker.
 4. Create the milestone's integration branch from `main`.
 
 ## A work package brief
@@ -105,6 +107,10 @@ itself.
    `cargo fmt --check`, `cargo clippy` with warnings as errors, and
    `cargo test` for both builds.
 8. Live documents the change touches are updated in the same pull request.
+9. From M1 on, the marker script of [M0.8](m0-controls-and-floors.md)
+   passes: every site built on an unruled row is marked, and no marker
+   names a requirement that no unruled row cites. The packages of M0
+   write no engine code and have no site to mark.
 
 A subagent's statement that something works is not one of these.
 
@@ -117,119 +123,29 @@ of the specification is named neither by a work package nor here.
 
 | Test | Written in |
 | --- | --- |
-| T-CLIENT-1, T-CLIENT-7, T-CLIENT-13 | M8.3 |
-| T-CLIENT-2, T-CLIENT-10 | M8.2 |
-| T-CLIENT-3, T-CLIENT-4, T-CLIENT-5, T-CLIENT-19 | M8.4 |
-| T-CLIENT-6, T-CLIENT-11, T-CLIENT-14 | M8.1 |
-| T-CLIENT-8, T-CLIENT-9 | M8.5 |
-| T-CLIENT-12 | M8.6 |
-| T-CLIENT-15 | M8.5, for the WebAssembly build and for the JavaScript of the whole client |
-| T-CLIENT-17, T-CLIENT-18 | M8.7 |
-| T-CLIENT-20 | M8.3 for a text field, M8.5 for the first screen, M8.6 for evidence |
-| T-CORE-1 | M1.4 |
-| T-CORE-2, T-CORE-3, T-CORE-6 | M1.5, M7.7 |
-| T-CORE-4 | M3.3 |
-| T-CORE-5 | M3.4 |
-| T-CORE-7, T-CORE-12 | M1.9 |
-| T-CORE-8 | M6.5, M8.4 |
-| T-CORE-9 | M3.8, M8.4 |
-| T-CORE-10 | M1.8 |
-| T-CORE-11 | M1.3, M1.9 |
-| T-CORE-13 | M2.3, M9.2 |
-| T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
-| T-CORE-15 | M2.2 |
-| T-CORE-16 | M0.4, M1.9 |
-| T-CORE-17 | M3.4, with M7.4 for what the compiler reports about the handler |
-| T-EFFECT-1, T-EFFECT-2, T-EFFECT-4 | M9.2 |
-| T-EFFECT-3, T-EFFECT-14 | M9.3 |
-| T-EFFECT-5, T-EFFECT-6, T-EFFECT-7, T-EFFECT-8, T-EFFECT-9, T-EFFECT-16 | M9.4 |
-| T-EFFECT-10 | M9.5 |
-| T-EFFECT-11, T-EFFECT-12, T-EFFECT-13, T-EFFECT-15 | M9.6 |
-| T-EFFECT-17 | M9.7 |
-| T-LABEL-5, T-LABEL-24 | M5.1 |
-| T-LABEL-6 | L.3, M7.2 |
-| T-LABEL-9, T-LABEL-17, T-LABEL-20, T-LABEL-22, T-LABEL-23 | M2.5, M3.4 |
-| T-LABEL-11 | M8.6 |
-| T-LABEL-12, T-LABEL-13, T-LABEL-25 | M3.4, M4.1 |
-| T-LABEL-16 | M3.6, M8.6 |
-| T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
-| T-LABEL-19 | M11.1 |
-| T-LABEL-21 | M2.5, M4.8 |
-| T-LABEL-26 | M1.6 |
-| T-LABEL-27 | M3.6 |
-| T-LANG-1 | L.1, L.3 |
-| T-LANG-2, T-LANG-3 | The language lane's L.7 on plain evaluation alone, and M7.1 against the engine |
-| T-LANG-4 | L.3 |
-| T-LANG-5 | L.7, M7.1 |
-| T-LANG-6 | M1.2, M7.4 |
-| T-LANG-7 | M3.2, M7.4 |
-| T-LANG-8 | M7.4 |
-| T-LANG-9 | M7.9 |
-| T-LANG-10 | L.2, M7.2 |
-| T-LANG-11, T-LANG-13 | M5.1, M8.1 |
-| T-LANG-12 | M5.2, M7.6 |
-| T-LANG-14, T-LANG-15 | L.3, M7.3 |
-| T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
-| T-LANG-17 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
-| T-PLAN-1 | M7.1 |
-| T-PLAN-2, T-PLAN-11, T-PLAN-18 | M7.9 |
-| T-PLAN-3, T-PLAN-17 | M7.3 |
-| T-PLAN-4, T-PLAN-5, T-PLAN-14 | M7.1 |
-| T-PLAN-6 | M1.5 |
-| T-PLAN-7 | M7.3, M7.7 |
-| T-PLAN-8 | M7.7 |
-| T-PLAN-9 | M7.5 |
-| T-PLAN-10 | M7.2 |
-| T-PLAN-13 | M7.4, M7.8 |
-| T-PLAN-15 | M7.4, M9.2 |
-| T-PLAN-23 | M1.1 |
-| T-SEARCH-2 | The language lane's L.6 for the vectors, and M4.9 for the tokenizer in both builds |
-| T-SEARCH-11 | M8.4 |
-| T-SEARCH-14 | M6.2 |
-| T-SERVER-1, T-SERVER-3, T-SERVER-4, T-SERVER-5, T-SERVER-6, T-SERVER-9, T-SERVER-11 | M3.6 |
-| T-SERVER-7 | M6.4 |
-| T-SERVER-8 | M6.5 |
-| T-SERVER-10 | M6.3, M9.2, M10.3 |
-| T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
-| T-SERVER-13 | M3.6 |
-| T-SERVER-14 | M11.3 |
-| T-SERVER-15 | M2.7, M6.5 |
-| T-STORE-1, T-STORE-3, T-STORE-6, T-STORE-19 | M2.3 |
-| T-STORE-4, T-STORE-5 | M2.2 |
-| T-STORE-7 | M2.1 |
-| T-STORE-10, T-STORE-18, T-STORE-21 | M2.4 |
-| T-STORE-14, T-STORE-15 | M2.7, M11.3 |
-| T-STORE-16 | M2.6 |
-| T-STORE-17 | M2.1 |
-| T-STORE-20 | M2.7 |
-| T-STORE-22 | M2, in the package that writes the event record, and M8.6 for evidence of a gesture |
-| T-STORE-23, T-STORE-24 | M2.1 |
-| T-TGT-2, T-TGT-3, T-TGT-9 | M0.8 |
-| T-TGT-5 | M0.6 |
-| T-TGT-6, T-TGT-12 | M0.2 |
-| T-TGT-10 | M3.3 |
-| T-TGT-11 | M0.1, M5.7 |
-| T-TGT-13 | M6.6 |
 | T-VERIFY-1 | M1.3 for the string comparison, with M1.9 for the two builds. M3.1 for the branch label and the batch. M4.1 for the capped window and the missing input. M10.1 for the mirror. |
 | T-VERIFY-2 | M1.5, and M7.7 for the checks it adds |
 | T-VERIFY-3 | M1.4 |
 | T-VERIFY-4 | M0.4, as a task beside the Rust checks |
-| T-VIEW-2, T-VIEW-5 | M4.2 |
-| T-VIEW-3, T-VIEW-17 | M4.4 |
-| T-VIEW-4, T-VIEW-14 | M4.1, M4.7 |
-| T-VIEW-6, T-VIEW-11, T-VIEW-12 | M4.7 |
-| T-VIEW-8, T-VIEW-18 | M4.5 |
-| T-VIEW-9 | M3.5, M4.1 |
-| T-VIEW-15 | M6.3 |
-| T-VIEW-16 | M4.8 |
-| T-VIEW-19 | M4.6 |
+| T-LANG-2, T-LANG-3 | The language lane's L.7 on plain evaluation alone, and M7.1 against the engine |
+| T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
+| T-LANG-17 | The language lane's L.11 for the compile errors, and M8.2 for the bakery example in a browser |
+| T-PLAN-23 | M1.1 |
+| T-CORE-17 | M5.1 writes it. M3.3 owns the point read in the executor, and M7.8 the plan's statement of how a handler reads each collection (PLAN-89). |
+| T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |
+| T-SERVER-12 | M3.6, with the setup tool that seeds the slice |
+| T-LABEL-11 | M8.6 |
+| T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
+| T-STORE-22 | M2, in the package that writes the event record, and M8.6 for evidence of a gesture |
+| T-STORE-23, T-STORE-24 | M2.1 |
 | T-VIEW-21, T-VIEW-23 | M4.1 |
 | T-VIEW-22 | M4.1, with M3.4 for the audit record |
-| T-XSPACE-2, T-XSPACE-3, T-XSPACE-5, T-XSPACE-10 | M6.2 |
-| T-XSPACE-6, T-XSPACE-13 | M6.3 |
-| T-XSPACE-7, T-XSPACE-8, T-XSPACE-14 | M10.4 |
-| T-XSPACE-11 | M10.2 |
-| T-XSPACE-12 | M10.1, M10.6 |
+| T-TGT-13 | M6.6 |
+| T-CLIENT-15 | M8.5, for the WebAssembly build and for the JavaScript of the whole client |
+| T-CLIENT-20 | M8.3 for a text field, M8.5 for the first screen, M8.6 for evidence |
+| T-SEARCH-2 | The language lane's L.6 for the vectors, and M4.9 for the tokenizer in both builds |
+| T-SEARCH-11 | M8.4 |
+| T-SEARCH-14 | M6.2 |
 
 ## Pull requests
 
@@ -329,8 +245,8 @@ Stop, report, and wait when any of these happens. Do not choose and go on.
 When a gate holds or fails, the coordinator writes a record under
 `docs/history/` that states: what was built, by work package; which tests
 exist; the figures, by reference to the performance record; every choice made
-without the specification and where it was written into it; and what is not
-done. It then checks off the milestone in [the plan](README.md) and each work
+without the specification and where it was written into it; the marker
+script's list of sites built on unruled rows; and what is not done. It then checks off the milestone in [the plan](README.md) and each work
 package in the milestone file.
 
 A failed gate is recorded the same way. The owner decides what follows.

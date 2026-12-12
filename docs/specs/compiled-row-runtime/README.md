@@ -63,7 +63,7 @@ knowledge a review needs.
 | [00 Terms](00-terms.md) | The vocabulary every module uses | Everyone, once |
 | [01 Targets and measurement](01-targets-and-measurement.md) | Latency and work targets, how a figure is taken, controls, floors, and the gate | Performance work and the benchmark harness |
 | [02 Pattern language](02-pattern-language.md) | What an author writes: types that declare state, handlers, derived values, views, sub-patterns, effects | Pattern authoring and the existing pattern corpus |
-| [03 Compiler and plan](03-compiler-and-plan.md) | The compiler, the plan format, the function representation, plan identity, static flow checking, diagnostics | The TypeScript compiler API and the current transformers |
+| [03 Compiler and plan](03-compiler-and-plan.md) | The compiler, the plan format, the function representation, plan identity, static flow checking, diagnostics | Compilers, Rust, and TypeScript's syntax and types |
 | [04 Core execution](04-core-execution.md) | The Rust core: verifier, reference interpreter, executor, fuel, the operation library, the two builds | Rust, interpreters, and WebAssembly |
 | [05 Data model](05-data-model.md) | Entities, records, statements, references, identity, scopes, instances, row-owned state, where a value comes from | The data model and how patterns compose |
 | [06 Store and commit](06-store-and-commit.md) | SQLite layout, the sequencer, batches, event identity, the log, the memory image, parking, recovery | Storage, SQLite, and durability |
@@ -76,11 +76,12 @@ knowledge a review needs.
 | [13 Lifecycle and migration](13-lifecycle-and-migration.md) | Schema and plan changes, undo, branches, recovery, the one transition from today's runtime, tools | Pattern updates and operations |
 | [14 Verification](14-verification.md) | The tests that define what correct means, the rules every test follows, and the catalog of each module's tests | Testing and continuous integration |
 | [15 Search](15-search.md) | Full-text search ranked by relevance, nearest neighbors among embedding vectors, their indexes in SQLite through FTS5 and sqlite-vec, and embeddings | Search ranking, SQLite, and the embedding services |
+| [16 Chat extensions: a conformance workload](16-chat-extensions-workload.md) | One workload in full: a chat that holds message kinds and reaction kinds its source does not name, with the scenarios and the counts a run must pass | Pattern authors, and anyone checking that the design composes |
 
 Dependencies run in one direction. 02 and 03 depend on 05. 04 depends on 03.
 06, 07, and 08 depend on 04 and 05. 09 to 12 depend on 06 to 08. 15 depends
 on 06 to 08 and 10. 13 depends on all of them. 01 and 14 state what every
-module is held to.
+module is held to. 16 states no requirement and exercises 02 to 09.
 
 Two documents sit beside the specification:
 
@@ -118,7 +119,7 @@ open to review.
 | D13 | A person's gestures are delivered without a per-pattern cap, with a bound per principal. Input a machine paces stays capped. Deltas to cleared viewers are released on a frame tick. | Ruled |
 | D14 | A derived value may issue only an effect that is safe to repeat. An effect that changes the outside world leaves from a handler's commit. | Ruled |
 | D15 | The server host is its own Rust process. Services that are not about spaces stay where they are and are reached as connectors. | Ruled |
-| D16 | The compiler is TypeScript, runs at build time, and is not trusted. The plan verifier in the core is what an installation trusts. | Ruled |
+| D16 | The compiler is a Rust crate beside the core and outside it. It runs in a tool, in the server's process, or in a child process of the server, and it is not trusted. The plan verifier in the core is what an installation trusts. | Ruled |
 | D17 | Work proceeds one end-to-end slice at a time, with controls and floors recorded first, and no latency is reported for a slice before its meaning tests pass. | Proposed |
 | D18 | The compiler checks flows statically and reports a forbidden one at the write, with the reads that caused it. The kernel gives the verdict, the check at run time stays, and a refusal at run time is explained from the same source locations. The check is built in the language lane and reports on patterns running on today's runtime first. | Ruled |
 | D19 | The deployment moves to this engine once, with every space at the same time. Data is carried for a few kinds of pattern the owner chooses, on a best effort, by a tool that is an ordinary client. Nothing in the design exists for the move, and the deployment does not move back. | Ruled |

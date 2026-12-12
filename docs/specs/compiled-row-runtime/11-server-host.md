@@ -11,7 +11,8 @@ counted. Review it with knowledge of the server and its deployment.
 The server host is its own Rust process (D15), the `server` crate of
 `runtime/core/`. It carries bytes and decides scheduling. It holds no
 meaning: it parses no row, evaluates no function, and makes no label
-decision.
+decision. The compiler it runs is a function of bytes (PLAN-90), and the
+host reads nothing of a compile's result beyond its envelope (SERVER-54).
 
 What the core does behind its entry points is in
 [Core execution](04-core-execution.md). What a commit writes is in
@@ -25,7 +26,7 @@ in [Effects and agents](10-effects-and-agents.md).
 
 ### The process
 
-One process serves many spaces. Its threads are of four kinds:
+One process serves many spaces. Its threads are of five kinds:
 
 | Threads | What they do | What they never do |
 | --- | --- | --- |
@@ -33,6 +34,7 @@ One process serves many spaces. Its threads are of four kinds:
 | Space workers | Run a space's turn: take its queued events as one batch, run them, commit | Run two turns of one space at once |
 | Readers | Serve `read` at a durable position from the memory image or from SQLite | Wait for a space worker |
 | Timer | Fire the frame tick, due rules, lease renewals, and idle parking | Run pattern code |
+| Compile workers | Compile a bundle a session sent, or start and watch the child process that compiles it | Enter the core, or run inside a space's turn |
 
 - **SERVER-1.** A space with queued work is one entry on a shared run queue.
   Any space worker may take it. A flag on the space keeps two workers from
@@ -155,6 +157,52 @@ no second way to write.
   messages are rows written in the commit that caused them. After a restart
   the server reads them back before it admits anything new for the space.
 
+### Compiling
+
+The server compiles the bundles that sessions send it. The compiler is not
+trusted for what a plan means in either mode below, because the core
+verifies every plan before it installs it (D16). The two modes differ in
+what the server's own process relies on.
+
+- **SERVER-50.** The server compiles in one of two modes, set by
+  configuration. In the _isolated_ mode each compile runs in a child
+  process that the server starts for that one compile and that ends with
+  it. In the _in-process_ mode a compile runs on a compile worker's thread
+  in the server's process. The isolated mode is the default. The
+  in-process mode is for a server whose one operator writes every bundle
+  it compiles, and for tests.
+- **SERVER-51.** Both modes run the same compiler on the same bytes and
+  return the same bytes (PLAN-3). The child process is the `compiler`
+  crate's program. It reads the bundle and the options from its standard
+  input and writes the result to its standard output, each in the encoding
+  the `abi` crate defines. It is started with an empty environment and
+  with no open file or socket apart from those two, and on the platforms
+  the server is deployed on the operating system denies it the file
+  system and the network.
+- **SERVER-52.** The server checks a bundle's sizes against the limits of
+  PLAN-94 before it queues the compile. In the isolated mode the server
+  also sets the child a memory limit and a deadline, in processor time and
+  in elapsed time, and ends a child that passes either. In the in-process
+  mode the bounds are the compiler's own counts (PLAN-94) and a thread
+  stack of a stated size. A compile that is ended, and a child that ends
+  by a signal, with a failure status, or with a result that does not
+  decode, give the session an error result that names the limit or says
+  that the compiler failed. Neither changes a space or another compile.
+- **SERVER-53.** Compiles wait in one bounded queue and run on the compile
+  workers, whose number is configuration. No compile runs on a network
+  thread, a space worker, a reader, or the timer, and none runs inside a
+  space's turn. Each principal has a bound on its compiles per minute and
+  on its compiles in the queue. A compile over a bound, and one that
+  arrives at a full queue, is answered `busy` with a time to retry.
+- **SERVER-55.** A `save` reaches a space's queue only after its compile
+  has reported no error. The compile runs first, on the compile workers.
+  The event that follows is admitted as any event is (SERVER-20) and
+  holds the compile's result, so a space's turn runs no compiler.
+- **SERVER-54.** The host reads only the envelope of a compile's result:
+  whether it succeeded, and the length of each part. It sends the
+  diagnostics to the session that sent the bundle and to no other, and it
+  passes a plan to `install_plan` as it passes any plan.
+
 ### The directory
 
 The _directory_ is a small database for the whole server. It lets the server
@@ -204,6 +252,8 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
 | SQLite reports corruption | The space is marked damaged in the directory, serves nothing, and an operator is alerted. The server repairs nothing by itself. |
 | A space exceeds its memory budget | The core drops relations and parks views. If that is not enough, new loads get `busy`. |
 | An entry into the core runs past the bound its fuel implies | The watchdog records a defect with the request identifier. |
+| The compiler's child process passes its memory limit or its deadline, or ends abnormally | The server ends it, and the session gets the error result of SERVER-52. No space is involved. |
+| The compiler panics in the in-process mode | The panic is caught on the compile worker, with the same result. A stack overflow or an abort there ends the server process, which is why the mode is not the default (SERVER-50). |
 | The host meets an error it does not name | It is reported, with its request identifier, and the request fails. It is not caught and ignored. |
 
 - **SERVER-36.** A fault in one space changes nothing for another space.
@@ -227,6 +277,7 @@ relies on are taken outside the code they measure:
 | Kernel lookups | The kernel's entry |
 | Queue depth, wait in queue, batch size, wait on the run queue | The scheduler |
 | Memory held per space | The allocator, by space |
+| Compiles queued, run, and ended by a limit, with the time and the memory of each | The compile pool |
 
 - **SERVER-39.** Each request's time is split by phase: wait in queue, run,
   check, write, sync, compute deltas, send. The phases come from a monotonic
@@ -244,7 +295,9 @@ relies on are taken outside the code they measure:
   the environment. Every setting has a stated default: the data directory,
   the listen address, the server's keys, the thread counts, the memory
   budget, the idle time before parking, the batch caps, the queue bounds,
-  the rates per principal, the tick period, and the lease lengths. An
+  the rates per principal, the tick period, the lease lengths, the compile
+  mode, the number of compile workers, the bound of the compile queue, and
+  the limits and the deadline of a compile. An
   experimental setting is registered in
   [the registry of experimental options](../../development/EXPERIMENTAL_OPTIONS.md).
 - **SERVER-43.** On disk the server keeps the directory and one database
@@ -374,9 +427,23 @@ relies on are taken outside the code they measure:
 - **T-SERVER-15. Kill.** The process is killed at random moments under load.
   After each restart every acknowledged event is present, no event is half
   applied, and no ingress identifier is reused.
+- **T-SERVER-16. Compiling.** One bundle compiled in the isolated mode and
+  in the in-process mode gives the same bytes. A build of the compiler
+  that opens a file, opens a socket, reads an environment variable,
+  allocates past the memory limit, loops without end, and ends by a signal
+  is run as the child, once for each. Each attempt fails or is ended, the
+  session receives the error result, and the server serves its next
+  request. With 93 spaces open and the compile queue kept full of the
+  largest bundle the limits allow, the 95th percentile of a durable event
+  in each space stays within the multiple T-SERVER-2 states. A principal
+  over its bound is answered `busy` while another principal's compile
+  runs. No session receives the diagnostics of a bundle another session
+  sent.
 
 ## Interfaces to other modules
 
+- [Compiler and plan](03-compiler-and-plan.md) defines the compiler the
+  host runs, the bundle it reads, and its limits.
 - [Core execution](04-core-execution.md) defines the entry points the host
   calls and the fuel that bounds each entry.
 - [Store and commit](06-store-and-commit.md) defines admission, the batch,

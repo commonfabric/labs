@@ -157,6 +157,14 @@ struct Packed<'a> {
   types and offsets. A row names its layout, so a decoder finds a field by
   its identifier through the layout and walks no schema. A change that adds
   a field adds a layout and rewrites no row.
+- **STORE-81.** A field that holds no value is SQL `NULL` in a column of
+  its own and a cleared presence bit in the packed column, at every depth
+  of a nested record. Nothing else is stored as `NULL` in a field's
+  column, so `NULL` there always means no value. A key-encoded column of a
+  field a view orders on is never `NULL`: a row with no value has the
+  key's leading mark (CORE-91), so the index holds it and a window reads
+  it last. An opaque value is stored as its bytes, whatever `null` it
+  holds inside.
 - **STORE-78.** A row is not limited to scalar fields. A nested record
   that is one field (DATA-68) is stored as one value in the packed column,
   and so is a tagged union and an array of values. A nested field with an
@@ -172,6 +180,14 @@ struct Packed<'a> {
   a shared pointer outside its chunk, so a change to one row copies no
   other row's large value. No pattern, query, or client can ask whether a
   hash is present.
+- **STORE-82.** A bundle is stored as its canonical encoding and its
+  modules, each a value in `blobs` under its hash, whatever its length. A
+  module that two bundles list is stored once, and it is counted as held
+  by each bundle that lists it. A plan's row holds its source record, and
+  a bundle is kept while a source record names it. The bundle, the source
+  records, and the debug sections are written in the transaction of the
+  event that installs the plan. Opening a space, waking it, running a
+  handler, and serving a subscription read no module and no bundle.
 - **STORE-10.** Every fixed-width quantity in the stored format has a stated
   range. The encoder returns an error for a value outside the range, for a
   field identifier the layout lacks, and for any input the decoder would
@@ -201,31 +217,24 @@ CREATE TABLE change_index (
   op INTEGER NOT NULL,  -- entered or left this key
   PRIMARY KEY (relation, idx, part, vis, key, position, id)
 ) WITHOUT ROWID;
-CREATE TABLE change_index_blobs (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL)
-  WITHOUT ROWID;
 CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
                          bytes BLOB NOT NULL) WITHOUT ROWID;
-CREATE TABLE label_deadlines (
-  lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
-  class INTEGER NOT NULL, position INTEGER NOT NULL, binding BLOB NOT NULL,
-  PRIMARY KEY (lineage, relation, row_id, class, position)
-) WITHOUT ROWID;
 ```
 
 | Table | Holds | Meaning owned by |
 | --- | --- | --- |
-| `meta` | Format version, database instance identifier, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per index and visibility class | This module |
+| `meta` | Format version, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per index and visibility class | This module |
 | `partitions` | Each user partition and its position | This module |
 | `layouts` | Packed-column layouts | This module |
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `batch_log` | One record per batch | This module |
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
-| `change_index_blobs` | Counts of retained change entries that reference each large key value. Each hash holds one reference in `blobs`. | This module |
-| `blobs` | Large values, each stored once (STORE-76) | This module |
-| `label_dict`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
-| `label_deadlines` | Exact deadline bindings for a label class at a specific position in a row | [08](08-labels-and-policy.md) |
-| `policies`, `grants` | Declared policies keyed by lineage and policy ID, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
-| `plans` | Executables by hash, retained when installed or used in replay | [03](03-compiler-and-plan.md) |
+| `blobs` | Large values, each stored once (STORE-76), and the modules and encodings of bundles (STORE-82) | This module |
+| `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
+| `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
+| `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82) | [03](03-compiler-and-plan.md) |
+| `text_ops` | The committed edits of each text field: the row, the field, the version, the changes, and the position | [05](05-data-model.md) |
+| `anchors` | Each stored anchor by the text field it names, with its offset and side | [05](05-data-model.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
 | `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |
 | `outbox` | Effect requests not yet settled | [10](10-effects-and-agents.md) |
@@ -235,13 +244,6 @@ CREATE TABLE label_deadlines (
 There is no table of superseded rows and no table of view checkpoints.
 Prior values are in the batch log. The only durable state a view has is a
 derived relation.
-
-Each deadline position encodes the slot kind in the high 32 bits and the
-field or index identifier in the low 32 bits. The low bits are zero for
-row-wide labels and owner-index visibility. A row write removes its prior
-bindings in the same transaction and writes the exact bindings supplied for
-the new row. Store format 4 carries forward format 3 class-wide bindings at
-position `-1` until the row is next written.
 
 - **STORE-12.** The label dictionary, the policies, and the grants are
   written in the same transaction as the first row that uses them, and are
@@ -328,20 +330,16 @@ handler's fuel is bounded, so the time one batch can take is bounded.
   Writes to different rows or columns both apply. Writes to the same column
   apply in batch order.
 - **STORE-22.** A handler that must not overwrite a value the person did not
-  see states a guard on the row version or absence its event carries. The
-  observation is against durable state at the start of the batch. A guard
-  fails if a preceding event in the batch has changed the row or if the
-  guarded version exceeds the row's durable partition position at batch
-  start. A failed guard refuses that event only.
+  see states a guard on the row version its event carries. A failed guard
+  refuses that event only.
 - **STORE-23.** Every effect of an event is in its overlay: row writes,
   removals, minted identifiers and their ordinals, increments of an
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
-  of the same events committed one at a time in the same order, with the
-  batch's guard decisions (STORE-22). A rule that fires for the latest state
-  fires once for the batch (VIEW-64).
+  of the same events committed one at a time in the same order. A rule that
+  fires for the latest state fires once for the batch (VIEW-64).
 - **STORE-25.** A handler that reads a derived relation sees it as its
   predecessors in the batch left it. The executor applies pending changes to
   a derived relation before a handler in the batch reads it.
@@ -392,7 +390,6 @@ keeps.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
-  The destination retains the executables it uses in the replay transaction.
 - **STORE-72.** A batch admitted behind a fence records its remote basis,
   in the batch's own transaction. Nothing of a batch is released before the
   batch is durable (XSPACE-12).
@@ -493,9 +490,9 @@ A _position_ is a point in a space's order of commits.
   ([XSPACE-14](12-across-spaces-and-servers.md#two-commits)).
 - **STORE-70.** A space has a _generation_, stored in `meta`. It is raised
   when the space's file is restored from a backup
-  ([Server host](11-server-host.md), SERVER-46). An absent generation is zero.
-  A position means something only within one generation. A session, a mirror,
-  and a remote basis each name the generation with the position, and a position
+  ([Server host](11-server-host.md), SERVER-46). A position means something
+  only within one generation: a session, a mirror, and a remote basis each
+  name the generation with the position, and a position
   of an earlier generation is refused.
 - **STORE-47.** A read that uses both the memory image and SQLite runs at
   one position. It opens a read transaction, reads the positions from
@@ -594,6 +591,16 @@ around it.
   `partitions` equal those of the last record in `batch_log`. A full
   integrity check of the file runs on a schedule and not on a wake, because
   its cost grows with the file.
+
+- **STORE-79.** Each committed edit of a text field is a row of
+  `text_ops`, written in the batch's transaction with the row's new text
+  and version. The store keeps a field's edits for at least the retention
+  window of the batch log, and an edit stated against an earlier version
+  than the oldest kept is refused as stale. Recovery needs nothing of this
+  table that the batch log does not hold.
+- **STORE-80.** Several edits to one text field in one batch write the
+  row's text once. The row holds the whole text, and the cost of a commit
+  grows with the text's length, which the shared-note workload measures.
 
 ### Retention
 
@@ -752,11 +759,25 @@ after the database is closed and reopened.
   trimmed the file returns to a stated size. In paired worlds that differ
   only in whether a withheld row holds the same bytes, every observation
   of a viewer is the same.
+- **T-STORE-25. Edits of a text field.** After a crash at each step of a
+  commit that holds edits, the text, the version, the kept edits, and the
+  anchors agree with each other and with the batch log. Fifty edits to one
+  field in one batch write its row once. An edit against a version older
+  than the oldest kept edit is refused, and one against the oldest kept is
+  accepted.
 - **T-STORE-24. Visibility classes.** A relation holds 5,000 rows whose
   existence, order key, or reference is withheld from a viewer and 50 the
   viewer may read. A window of 50 through each index reads a number of
   entries proportional to 50. A viewer who may read one field of a row and
   not another finds the row.
+- **T-STORE-26. Bundles.** Two saved versions of a pattern that differ in
+  one of five modules store six modules. A bundle whose stated hash for a
+  module differs from the module's bytes is refused. Opening the space,
+  waking it, an event to a verb of the pattern, and a subscription's first
+  screen read no page that holds a module, by the count of pages read.
+  After a kill between a save's compile and its commit, the space holds
+  the earlier plan and the earlier bundle, or the new plan and the new
+  bundle, and never one of each.
 
 ## Interfaces to other modules
 

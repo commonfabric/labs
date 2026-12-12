@@ -85,8 +85,9 @@ dedicated worker.
   one.
 - **CLIENT-12.** The size of the WebAssembly build on the wire, and the time
   from fetching it to its first entry, are budgets. CORE-17 enforces the size
-  as a ceiling in continuous integration, and the ceiling is not raised to
-  make a change pass. The JavaScript a client loads before its first screen,
+  as a ceiling in continuous integration from the client milestone on, and
+  reports it before then. The ceiling is not raised to make a change
+  pass. The JavaScript a client loads before its first screen,
   the kept components included, has a ceiling in bytes of its own,
   compressed and not, enforced the same way. The build is loaded with the
   shell, compiled while it
@@ -114,6 +115,10 @@ open.
 | `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33 |
 | `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
+| `save` | Client to server | A request identifier, the space, a bundle, the compile's options, and optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)) |
+| `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
+| `source` | Client to server | A request identifier, the space, and the hash of a plan |
+| `bundle` | Server to client | The response to a `source`: the plan's source record, its bundle, and its debug section, or a statement that the plan has none |
 
 - **CLIENT-14.** Server messages to one session carry consecutive sequence
   numbers. The client applies each exactly once and in order. It drops a
@@ -153,6 +158,18 @@ open.
 - **CLIENT-23.** A `window` message moves a list's window. The server answers
   with a delta from the old window to the new one, found by a seek in an
   index.
+
+- **CLIENT-86.** No `first`, `frame`, or `stream` message carries a
+  bundle, a module, a source record, or a debug section. The server sends
+  them only in a `bundle` message, in response to a `source` request that
+  names a plan by its hash, and only to a session that may receive that
+  plan (LABEL-96). The bytes of a first screen are the same whether the
+  plans it carries have bundles or not.
+- **CLIENT-87.** The browser build holds no compiler (CORE-106). A client
+  that edits a pattern sends its bundle in a `save`, and shows the
+  diagnostics of the `saved` message at their locations. A `save` can be
+  answered `busy`, as SERVER-53 states, and the client sends it again
+  after the stated time.
 
 An event ends in one of five outcomes, and the client acts on each:
 
@@ -338,6 +355,43 @@ the only source of confirmed state.
   predicted and which holes of the template the prediction covers.
 - **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
   only.
+
+### A shared editor
+
+- **CLIENT-81.** An editor bound to a text field (DATA-81) keeps its
+  document in the component (CLIENT-11). A person's change is applied in
+  the editor at once and sent as an edit event stated against the last
+  version the client has confirmed. Edits made while one is unconfirmed
+  are sent together in the next event. An unconfirmed edit is a pending
+  event like any other (CLIENT-42 to CLIENT-51): it is shown, it is
+  confirmed or refused by the server's outcome, and it is never dropped
+  without a report.
+- **CLIENT-82.** A client that has an editor on a text field is sent that
+  field's changes as edits with their versions, and not as the whole text.
+  The editor maps them over its own unconfirmed edits, by the mapping of
+  DATA-82, which the core in the browser supplies. Every other reader of
+  the field is sent its value.
+- **CLIENT-83.** An editor draws a highlight for each range its host
+  passes, between the offsets the core gives for the range's anchors,
+  mapped over the editor's unconfirmed edits. It never decides where an
+  anchor is and never writes one. Elements the host places beside the text
+  name a range and are laid out beside its first line.
+- **CLIENT-84.** A selection event from an editor carries its offsets, the
+  version they are stated against, and whether unconfirmed edits lie
+  before them. A handler makes anchors from it (DATA-85).
+- **CLIENT-85.** Carets, selections, and who is present are _presence_:
+  shared between sessions and never stored. A session joins the room of a
+  text field, publishes one record, and receives the records of the
+  others. The server host relays the records outside the core and outside
+  the queue of events, keeps each member's latest record in memory only,
+  and forgets it when the session leaves. A session is admitted to a
+  field's room only while it may read that field, at the field's label,
+  and is removed when it no longer may. The host stamps each record with
+  the session's principal. A selection in a record is stated against a
+  version of the field, is shown when the receiver reaches that version,
+  and is discarded when the receiver has passed it without the edits to
+  map it. A failure of presence clears carets and never makes the editor
+  read-only.
 
 ### Session-scope rows
 
@@ -680,6 +734,17 @@ process, with the registered `cf-*` components.
   new plan in one request, mounts the changed views again, and leaves the
   refused action unapplied with a message to the person.
 
+- **T-CLIENT-21. Two editors.** Two browsers type into one text field at
+  the same offset and at different offsets, with one of them delayed by a
+  generated amount: both end with the same text, no keystroke is lost, and
+  neither caret jumps. A comment's highlight stays on its words while the
+  other person types before, inside, and after it, and collapses when its
+  words are deleted. A selection made while the other person's edit is in
+  flight anchors the selected words. Text composed with an input method is
+  sent once, when the composition ends. A client that reconnects with
+  unconfirmed edits sends them and they are kept. Each sees the other's
+  caret, a session that loses read access to the field stops receiving
+  carets, and with presence refused both can still type.
 - **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
   cards in one list show the same amount. Evidence signed for a gesture on
   the first is sent with an event that names the second, and is refused.
@@ -689,6 +754,13 @@ process, with the registered `cf-*` components.
   before the HTTP response of the first screen leaves the client at the
   later state. A subscription from a running worker receives no filled
   change list.
+- **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
+  1 MiB, and its plan is installed in a second space with no bundle. The
+  bytes of the first screen, and of every `frame` of one recorded session,
+  are equal in the two spaces. A `source` request returns the bundle byte
+  for byte in the first space and says that the plan has none in the
+  second. A client changes one module, sends a `save`, and shows the
+  server's diagnostic at the line it names.
 
 ## Interfaces to other modules
 
@@ -735,14 +807,12 @@ One further item is open. It is also in that table:
 
 - **The budget for the WebAssembly build.** The core holds the verifier, the
   executor, the kernel, and the operation library, so it is larger than an
-  interpreter alone. The ceiling on its compressed size is set before the
-  core is written (CORE-17), in
-  [M0](../../plans/compiled-row-runtime/m0-controls-and-floors.md), from
-  the cold-open target. Whether the core fits under it is not known until
-  [M1](../../plans/compiled-row-runtime/m1-core-foundations.md) builds it.
-  A core that does not fit is a result for the owner, and the ceiling is
-  not raised to fit it. The budget for the time to the first entry is
-  fixed after M1 measures it.
+  interpreter alone. Its size is reported from the first build on, and the
+  ceiling on its compressed size is set in
+  [M8](../../plans/compiled-row-runtime/m8-client.md) from the cold-open
+  target (CORE-17). A core that does not fit is a result for the owner, and
+  the ceiling is not raised to fit it. The budget for the time to the first
+  entry is fixed after M1 measures it.
 - **How many handlers can be predicted.** CLIENT-49 and CLIENT-50 predict a
   handler from the rows a client holds. How many handlers in the pattern
   corpus that covers, and how large their support rows are, is counted by the
@@ -758,10 +828,11 @@ One further item is open. It is also in that table:
 - **Worker hop and the one-frame target.** A gesture crosses to the worker
   and back before the screen changes. T-CLIENT-18 measures whether that fits
   one frame at the 95th percentile on the reference client.
-- **A realtime channel.** State that is shared between sessions and never
-  stored, such as cursors and who is present, needs a new realtime system.
-  It is required and has no design here. CLIENT-78 leaves the guest's side
-  of it to that design.
+- **Presence beyond a text field.** CLIENT-85 gives presence for a text
+  field's editors. Pointers on a canvas, who is looking at a list, and a
+  guest frame's own facets (CLIENT-78) would be further kinds of record in
+  rooms named by something other than a text field. What names such a
+  room, and who is admitted, is not designed.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.

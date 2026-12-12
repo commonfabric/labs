@@ -43,7 +43,8 @@ The core is one Cargo workspace at `runtime/core/`. Its crates:
 | `exec` | The executor, operators, views, demand, rules | `ir`, `oplib`, `kernel`, `store`, `verify` |
 | `abi` | The entry points over bytes | All of the above |
 | `wasm` | The browser build's export shim | `abi` |
-| `server` | The server host binary | `abi` |
+| `compiler` | The pattern compiler of [Compiler and plan](03-compiler-and-plan.md), as a library and as a command-line program. It is not part of the core. | `ir`, `oplib`, `kernel`, `verify` |
+| `server` | The server host binary | `abi`, `compiler` |
 
 The workspace also holds members that are never part of a shipped build:
 `floors` (hand-written floors for
@@ -55,6 +56,11 @@ The workspace also holds members that are never part of a shipped build:
   does not depend on `reference`. The two share `ir`, `oplib`, and `kernel`
   and nothing else. A check in continuous integration reads the workspace's
   dependency graph and fails on any other edge between them.
+- **CORE-106.** The _core_ is the crates from `ir` to `wasm` in the table.
+  The `compiler` crate is outside it: no crate of the core depends on
+  `compiler`, neither WebAssembly build contains it, and its third-party
+  crates are dependencies of `compiler` alone. The check of CORE-1 fails on
+  an edge from a crate of the core to `compiler`.
 - **CORE-2.** Every crate forbids unsafe code with `#![forbid(unsafe_code)]`,
   with two exceptions: the crate that binds SQLite for `store`, and the
   export shim in `wasm`. A `forbid` cannot be lifted for one item, so each
@@ -89,7 +95,10 @@ The workspace also holds members that are never part of a shipped build:
 
 An installation trusts the core, the host's authentication of sessions, and
 SQLite. It does not trust the compiler (D16), a plan, a client, or the
-reference interpreter's absence of defects.
+reference interpreter's absence of defects. A server that runs the
+compiler in its own process also relies on the compiler and on the parser
+it uses to leave the process's memory intact and the process running. A
+server that compiles in a child process relies on neither (SERVER-50).
 
 - **CORE-8.** The lattice, the label dictionary, and a principal's clearance
   are state of the core, computed by the kernel from stored policy and
@@ -131,15 +140,19 @@ browser (D1). Both builds are held to one result for one input.
   `exec`, the memory image of `store`, and `abi`. It does not contain the
   SQLite binding or the server host. A second WebAssembly build that adds
   `reference` exists for tests only.
-- **CORE-17.** The browser build has a size ceiling in bytes, which
-  [Client and rendering](09-client-and-rendering.md) sets as part of the
-  first screen's budget. Continuous integration fails a change that exceeds
-  it. The ceiling is not raised to make a change pass. It is a number that
-  is set, with the owner's agreement, before the first crate of the core
-  is written, from the bytes the cold-open target leaves for the build. It
-  is not the size the first build happens to have.
-- **CORE-18.** Continuous integration produces the WebAssembly build and
-  compares it, byte for byte, with the committed one.
+- **CORE-17.** The browser build's size in bytes, compressed and not, is
+  reported by continuous integration for every change, with the difference
+  from the base. Until the client milestone, the report fails nothing. The
+  ceiling is set then, with the owner's agreement, from the bytes the
+  cold-open target leaves for the build
+  ([Client and rendering](09-client-and-rendering.md)), and not from the
+  size the build happens to have. From then on continuous integration
+  fails a change that exceeds it, and the ceiling is not raised to make a
+  change pass.
+- **CORE-18.** Continuous integration builds the WebAssembly build twice,
+  from a pinned toolchain, and fails when the two differ in any byte. No
+  build is committed until the client milestone, which decides between a
+  committed build and a published build with its hash committed.
 - **CORE-19.** The two builds make the same observations on one recorded
   sequence of calls ([The four tests](#the-four-tests)).
 
@@ -195,6 +208,12 @@ that `abi` defines.
   (CORE-47) and the compiler's static flow check
   ([PLAN-79](03-compiler-and-plan.md#static-flow-checking)) call this one
   function, in the build each of them runs in.
+- **CORE-107.** The core stores a bundle, a source record, and a debug
+  section as bytes. It computes each module's hash and the bundle's
+  identity from the bytes it is given, and refuses a bundle whose stated
+  hashes differ (PLAN-92). It parses no module. No decision of the
+  verifier, the kernel, or the executor reads a bundle, a source record,
+  or a debug section.
 - **CORE-100.** A refused commit check puts the function and instruction of
   the refused site, and the identifiers of the two labels, into the refusal
   record that [LABEL-88](08-labels-and-policy.md#observations) governs.
@@ -393,7 +412,12 @@ branch label, and what the callee adds stays after it returns.
   faults, the event that caused it is refused with it and nothing of
   either is committed, and the refusal names the sent event's site
   (LABEL-88). Sent events that send again run the same way, within the
-  originating event's fuel. A sent event whose target is in another space
+  originating event's fuel. Evidence of a person's gesture that the
+  originating event carries is given to the commit check of a sent event,
+  for the value and the destination the evidence names and for nothing
+  else (LABEL-76), so a gesture on one instance's surface can release a
+  write that another instance's handler makes for it (LABEL-94). A sent
+  event whose target is in another space
   is a separate event there
   ([Across spaces and servers](12-across-spaces-and-servers.md)). This
   requirement is proposed, and is a row of
@@ -591,7 +615,19 @@ then evaluated as something else.
   zeros equal, strings by code point, integers and decimals by value, and
   false before true. Rows that are equal in every order key are ordered by
   their identifier's bytes, which is deterministic and carries no meaning.
-  Sorting is stable.
+  Sorting is stable. A field that holds no value comes after every value
+  of its type, in an ascending sort and in a descending one, as
+  `toSorted` places `undefined` whatever its comparator. An index key
+  therefore holds a leading mark that puts the rows with no value in a
+  range of their own, which a window reads last in either direction.
+  `null` has no place in an order: an order key, a grouping value, an
+  index key, and a distinct value are stored types and never hold it
+  (LANG-96), and ordering by an expression whose type includes `null` is a
+  compile error.
+- **CORE-105.** A value in the function representation has one of two
+  empty tags, `undefined` or `null`, and they are different values with
+  different canonical encodings. A field of a row has no tag for `null`:
+  its layout holds a value or a mark that it has none.
 
 **Data that changes.** Calendar and time zone operations, where the
 language has them, read a snapshot of the time zone database whose hash is
@@ -732,7 +768,8 @@ which CORE-20, CORE-21, and CORE-61 remove.
   between `reference` and `exec` or `store`. The server binary and the
   shipped WebAssembly build do not contain `reference`. Unsafe code appears
   only in the two stated modules. No shipped crate contains an identifier
-  that a workload declares.
+  that a workload declares. No crate of the core depends on `compiler`,
+  and neither WebAssembly build contains it.
 - **T-CORE-2. Verifier mutations.** For each check CORE-28 to CORE-51, a
   valid plan with one mutation that breaks that check is rejected, and the
   rejection names that check. The suite includes a field identifier mapped
@@ -798,8 +835,10 @@ which CORE-20, CORE-21, and CORE-61 remove.
   only in the confidential item give the same outcome, label, and fuel. The
   same handler written with a lookup by a title field carries the labels of
   the titles of the rows considered.
-- **T-CORE-16. Size.** The shipped WebAssembly build is within its ceiling,
-  and equals the committed build byte for byte.
+- **T-CORE-16. Size.** Two builds of the WebAssembly build from one commit
+  are equal byte for byte, and each change reports the build's size. From
+  the client milestone on, the shipped build is within its ceiling and
+  equals the pinned one.
 
 ## Interfaces to other modules
 
@@ -843,16 +882,15 @@ verifier admits the derivation.
   plain-evaluation test compare strings with a supplied comparator and not
   with the engine's own `<`.
 - **Approximated mathematical functions.** Under CORE-84 the engine's result
-  can differ from a JavaScript engine's in the last place. Whether such a
-  function may decide membership or order in a view is not settled.
+  can differ from a JavaScript engine's in the last place. Such a function
+  may decide membership and order in a view: the one pinned implementation
+  gives the same bits in both builds, which is what a view needs. The
+  plain-evaluation test compares such results with a stated tolerance.
 - **The limits.** The fuel limit, the memory limit of a run, the size limit
   of a value, the call depth limit, and the verifier's size limits are set
   from measurement in the first milestone that has an executor. Proposed
   starting points are a run of at most one millisecond on the reference
   hardware, 16 MiB per run, and 4 MiB per value.
-- **A committed WebAssembly build.** CORE-18 compares against a committed
-  binary. The alternative is to publish the build from continuous
-  integration and commit only its hash.
 - **Rows in the browser.** CORE-16 leaves SQLite out of the browser build.
   Whether a browser keeps rows across page loads is a question for
   [Client and rendering](09-client-and-rendering.md).

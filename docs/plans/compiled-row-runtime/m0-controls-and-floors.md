@@ -19,7 +19,9 @@ not all end where the targets end.
 ## Work packages
 
 Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
-0.5 needs 0.1, 0.2, and 0.3. 0.7 needs 0.6. 0.8 needs all of them.
+0.5 needs 0.1, 0.2, 0.3, and 0.6, because the controls are taken on the
+reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
+0.6. 0.8 needs all of them.
 
 ### M0.1 The harness runs under the target conditions
 
@@ -73,20 +75,6 @@ Packages 0.1 to 0.4 and 0.6 own different files and run at the same time.
   can report, at 100, 1,000, and 10,000 rows of unrelated history.
 - **Done when.** Every row has a benchmark or a recorded reason.
 
-The server operations below have no current-runtime counterpart (TGT-16).
-The search and mixed-kind absence decisions are in the target specification.
-
-| Server target without a counterpart | Reason |
-| --- | --- |
-| Read a parked view that has not changed | There is no persisted parked-view position that can establish currency without reading the inputs. |
-| Bring a parked view up to date with 50 changes that concern it, among 10,000 commits that do not | There is no persisted parked view with a change index for relevant commits. |
-| Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning. A `skip` read that owes an audit record is a durable event and has that target (VIEW-10). | There is no one-shot view contract without retained operator state, a subscription, or a write. |
-| Read from a mirror of a remote projection, held under a current lease | There is no leased remote projection with the specified revocation and currency contract. |
-| A write on a remote server, until a local view or rule has been updated from it and committed | There is no server-to-server projection delta that drives a local durable view or rule. |
-| A read that reaches 1 to 20 spaces on remote servers, through several hops, from parked or cold views | There is no multi-hop remote-space read with a single parallel remote stage. |
-| The same when the remote spaces start parked on disk | There is no remote-space read that wakes parked spaces and returns their projections in one stage. |
-| A commit that depends on remote state being current | There is no cross-server read-currency fence coupled to the local durable commit. |
-
 ### M0.4 The Rust workspace and its checks
 
 - [ ] **Goal.** `runtime/core/` is a Cargo workspace with a pinned toolchain
@@ -103,11 +91,11 @@ The search and mixed-kind absence decisions are in the target specification.
 - **Tests.** A deliberately misformatted file and a clippy warning each fail
   the workflow.
 - **Out of scope.** Any engine code.
-- **Rules.** The ceiling on the WebAssembly build's size (CORE-17) is
-  proposed here from the cold-open target and the bytes the first screen
-  already carries. The check reports gzip bytes and warns above the
-  proposed budget. CI enables enforcement after the owner approves the
-  ceiling based on measured artifact sizes.
+- **Rules.** The WebAssembly build's size, compressed and not, is reported on
+  every pull request from this package on, with the difference from the base
+  commit's sizes, and fails nothing (CORE-17). The build is made twice and the
+  two are compared byte for byte (CORE-18). The ceiling is set in
+  [M8](m8-client.md).
 - **Done when.** A pull request that touches only `runtime/core/` runs the
   Rust checks and no more of the existing lanes than its change requires.
 
@@ -116,14 +104,15 @@ The search and mixed-kind absence decisions are in the target specification.
 - [ ] **Goal.** Today's runtime's figure for every end-to-end target and
       every server operation with a counterpart is taken at one commit,
       with median, 95th percentile, and sample counts, by benchmarks that
-      the results script of M0.8 runs.
+      run from one command. M0.8's results script, which is written
+      after this package, calls that command.
 - **Read first.** TGT-1, TGT-6, TGT-8, TGT-11, TGT-12, TGT-37.
 - **Role.** Measurer.
 - **Rules.** This package writes no record of its own. A figure is held in
   one record (TGT-37), and for the controls that record is M0.8's.
 - **Done when.** Every control runs from one command under the stated
   conditions, and the measurer has written, for each figure, what it
-  exercises and what it leaves out, in the form M0.8's record takes.
+  exercises and what it leaves out, in the form TGT-37 gives a record.
 
 ### M0.6 The reference machine
 
@@ -132,9 +121,23 @@ The search and mixed-kind absence decisions are in the target specification.
 - **Read first.** "Reference hardware", TGT-10, T-TGT-5.
 - **Files owned.** A document under `docs/development/` that names the
   machine and gives the procedure, and the test.
-- **Out of scope.** Choosing the machine. The owner chooses. This package
-  proposes candidates with their measured sync times.
-- **Done when.** The owner has chosen, and the test passes on that machine.
+- **Tests.** T-TGT-5, as two checks. The device-level check traces the
+  storage device while the store's sync call runs, and passes when each
+  call sends the device a command to flush its write cache: `F_FULLFSYNC`
+  on macOS, and a flush or a forced-unit-access write seen in the block
+  layer's trace on Linux. The power-loss check runs a writer that appends
+  numbered records, syncs after each, and reports each number to a second
+  machine only after the sync returns. Power to the machine is cut at a
+  random moment by a switched outlet, 20 times. After each restart every
+  number the second machine received is in the file. Where power cannot
+  be cut, as on a hosted machine, the document says so, the device-level
+  check stands alone, and the record states that the power-loss check was
+  not run.
+- **Rules.** The machine is the host the controls of this milestone run
+  on. The document records its processor, memory, storage, operating
+  system, and the measured time of its sync call.
+- **Done when.** The document names the machine, and the test passes on
+  it.
 
 ### M0.7 Floors
 
@@ -173,6 +176,12 @@ The search and mixed-kind absence decisions are in the target specification.
   | F21 | One transaction that writes one row, its 200 words to an FTS5 table, and its vector to a `vec0` table, with one sync |
   | F22 | Replacing the 200 words of one row of F18's table in FTS5, by its `delete` command given the row's number and the text as it was indexed, which is the old words after the header of the class the row was in (SEARCH-15, SEARCH-16), with `secure-delete` set and with its class's statistics, in one transaction and with no sync |
   | F23 | The same 100,000 vectors as values in an ordinary table led by class, the viewer's 50,000 read from the file and scanned in Rust with the arithmetic of SEARCH-23 |
+  | F24 | Delivering 50 plans: reading 50 verified plans of the workload's median size from SQLite by hash, sending them in one response, and decoding and checking each in a browser |
+  | F25 | Comparing two stored shapes of 20 fields each, field by field, by name, type, and the two marks of DATA-34 |
+  | F26 | One edit to a text of 100,000 characters held in SQLite, in a transaction of its own without a sync: writing the changed text and one record of the edit, and moving the anchors after the edit's offset among 400, found through an index on text and offset |
+  | F29 | Inserting two anchors into a table of 400 with an index on text and offset, in a transaction of its own without a sync |
+  | F27 | Applying one remote change to a CodeMirror document of 100,000 characters in a browser, with 200 highlighted ranges, to the next frame |
+  | F28 | Relaying one message of 100 bytes from one socket to four others in one server process, and drawing one caret in a CodeMirror document in the receiving browser |
 
 - **The floor of each target.** Every row of the target tables has a floor
   or a sum of floors (TGT-18). The results script prints the sum beside
@@ -180,50 +189,50 @@ The search and mixed-kind absence decisions are in the target specification.
 
   | Target | Its floor |
   | --- | --- |
-  | Cold open of an existing Home or room | F16-browser + F9-single + F1-sqlite + F17 |
-  | First-time Home creation | F16-browser + F14 + F7 + F17 |
-  | Shared edit, second viewer | F16-browser + F5-native + F6 + F15 |
-  | Shared edit, local feedback | F5-wasm + F15 |
-  | Shared edit, durable confirmation | F16-browser + F5-native + F6 |
-  | Shared edit, convergence | F16-browser + F5-native + F6 + F15c |
-  | One event: its handler, its CFC check, and one incremental derivation step | F5-native |
-  | The same, through the durable commit | F5-native + F6 |
-  | A burst of 100 concurrent events aimed at one pattern, until all are durably settled, with no commit rolled back for a conflict | 100 × F5-native + F7 |
-  | A two-hop join or walk over 2,000 rows, with no state kept for it | F3-single |
-  | The CFC check of a commit with 800 reads and 200 writes | F4 |
-  | Read a 50-row window of a maintained view | F1-memory |
-  | Read a board summary of about 200 rows from a maintained view | F2-200 |
-  | Read a parked view that has not changed | F11 |
-  | Bring a parked view up to date with 50 changes that concern it, among 10,000 commits that do not | F12 |
-  | Read a cold view once over 1,000 rows already in memory, writing nothing durable and retaining no heap after returning. A `skip` read that owes an audit record is a durable event and has that target (VIEW-10). | F2-1000 |
-  | Wake a space parked on disk, and return a read or fire a rule | F9-single + F1-sqlite |
-  | A join across two spaces, or following a statement into another space | F3-cross |
-  | A rule in one space fired by a commit in another, through both durable commits | 2 × F5-native + F8 |
-  | Read a summary and its labels from 100 spaces in parallel | F13 |
-  | The same when all 100 spaces start parked on local solid-state storage | F9-parallel |
-  | Read from a mirror of a remote projection, held under a current lease | F1-memory |
-  | A write on a remote server, until a local view or rule has been updated from it and committed | 0.5 × F16-servers + F5-native + F6 |
-  | A read that reaches 1 to 20 spaces on remote servers, through several hops, from parked or cold views | F16-servers + F13-20 |
-  | The same when the remote spaces start parked on disk | F16-servers + F9-parallel-20 |
-  | A commit that depends on remote state being current | F16-servers + F5-native + F6 |
-  | A 20-row window of a text search for three words over 100,000 rows of about 200 words each, of which up to 10,000 match, with no state kept for it | F18-100000-10-classes |
-  | The same window of a maintained text search, after a commit that changes a searched field in a class the view reads | F22-100000-10-classes + F18-100000-10-classes |
-  | A 20-row window of a nearest search over 50,000 vectors of 768 dimensions, with the relation in memory | F19-100000-10-classes |
-  | The same with the relation not loaded, through the vector index | F20-100000-10-classes or F23-100000-10-classes |
-  | One event that writes a searched field of about 200 words and the row's vector, through the durable commit | F5-native + F21 |
-  | Cold open of a list of 1,000 messages of 10 plans, from navigation to an interactive first screen of 50 messages | F16-browser + F9-single + F1-sqlite + F17 |
-  | The same when the 50 messages are of 50 plans and the client holds none of them | F16-browser + F9-single + F1-sqlite + F17 |
-  | Read a 50-row window of a maintained board of 10,000 topics, each of a different plan, ordered by a field of the interface | F1-memory |
-  | Wake that board from parked on disk, and return its first window | F9-single + F1-sqlite |
-  | One event that changes a topic's title, through the durable commit, with the board's order updated | F5-native + F6 |
-  | Adding a topic of a plan the space does not hold, where the process holds the verified plan by its hash, through the shape check and the durable commit | 0.001 × F14 + F5-native + F6 |
-  | Shared edit of a topic of a plan the second viewer's client does not hold, from the author's gesture to the second viewer seeing the board's row change | F16-browser + F5-native + F6 + F15 |
-
-  The stored-vector equation uses F20 for sqlite-vec or F23 for an ordinary
-  table, as chosen in M4.10. F15c times one fan-out through the last layout
-  completion in three browsers. The sum of their individual layout times
-  is reported separately. Plan loading, delivery, compilation, and shape
-  checking belong to the mixed-kind engine measurements.
+  | Cold open of an existing Home or room | F16 + F9 + F1 in SQLite + F17 |
+  | First-time Home creation | F16 + F14 + F7 + F17 |
+  | Shared edit, second viewer | F16 + F5 + F6 + F15 |
+  | Shared edit, local feedback | F5 in the WebAssembly build + F15 |
+  | Shared edit, durable confirmation | F16 + F5 + F6 |
+  | Shared edit, convergence | F16 + F5 + F6 + F15c. F15c is F15 taken in three browsers at once: one fan-out, timed to the last browser's completion, for each sample. The three browsers draw at the same time, so their work is not summed. The summed work is reported beside it. |
+  | One event | F5 |
+  | One event through the durable commit | F5 + F6 |
+  | A burst of 100 concurrent events | 100 × F5 + F7 |
+  | A two-hop join or walk over 2,000 rows | F3 within one set of arrays |
+  | The CFC check of 800 reads and 200 writes | F4 |
+  | A 50-row window of a maintained view | F1 in memory |
+  | A board summary of about 200 rows | F2 over 200 rows |
+  | A parked view that has not changed | F11 |
+  | A parked view brought up to date with 50 changes | F12 |
+  | A cold view read once over 1,000 rows | F2 over 1,000 rows |
+  | Waking a space parked on disk | F9 for one file + F1 in SQLite |
+  | A join across two spaces | F3 across two sets of arrays |
+  | A rule fired across spaces, through both commits | 2 × F5 + F8 |
+  | A summary from 100 spaces in parallel | F13 |
+  | The same with all 100 spaces parked | F9 for 100 files |
+  | A read from a mirror under a current lease | F1 in memory |
+  | A write on a remote server, until a local view is updated and committed | Half of F16 between servers + F5 + F6 |
+  | A read that reaches 1 to 20 remote spaces | F16 between servers + F13 over 20 |
+  | The same with the remote spaces parked | F16 between servers + F9 for 20 files |
+  | A commit that depends on remote state being current | F16 between servers + F5 + F6 |
+  | A text search window over 100,000 rows, with no state kept for it | F18 |
+  | The same window of a maintained text search, after a commit that changes a searched field | F22 + F18 |
+  | A nearest window over 50,000 vectors in memory | F19 |
+  | The same through the vector index | F20, or F23 where the vectors are an ordinary table (M4.10) |
+  | One event that writes a searched field and its vector | F5 + F21 |
+  | Cold open of a list of 1,000 messages of 10 plans | F16 + F9 + F1 in SQLite + F17 + F24 taken with 10 plans |
+  | The same when the 50 messages are of 50 plans and the client holds none of them | F16 + F9 + F1 in SQLite + F17 + F24. The plans come in the same response, so no round trip is added. |
+  | Read a 50-row window of a maintained board of 10,000 topics, each of a different plan | F1 in memory |
+  | Wake that board from parked on disk, and return its first window | F9 for one file + F1 in SQLite |
+  | One event that changes a topic's title, through the durable commit, with the board's order updated | F5 + F6 |
+  | Adding a topic of a plan the space does not hold | F5 + F6 + F25 |
+  | Shared edit of a topic of a plan the second viewer's client does not hold | F16 + F5 + F6 + F15 |
+  | A person's own keystroke shown in their editor | F27, for a local change |
+  | An edit, durable on the server, with the anchors after it moved | F26 + F6. F6 is the event's row, the log record, and the sync. |
+  | One person's edit shown in another person's editor | F16 + F26 + F6 + F27 |
+  | A comment added on a selection, shown to both with its highlight | F16 + F5 + F6 + F29 + F27. The comment writes one row and two anchors and changes no text. |
+  | Cold open of the note to an editor that accepts typing | F16 + F9 + F1 in SQLite + F17 |
+  | A caret shown in another person's editor | F16 + F28. Nothing is stored, so no commit is in the floor. |
 
 - **Search floors at many classes.** F18 is also taken with its readable
   rows in 1,000 classes of 100 rows each, and F19, F20, and F23 with their
@@ -246,11 +255,21 @@ The search and mixed-kind absence decisions are in the target specification.
       and writes one table. The milestone's record is that table with its
       notes, and it is the one record that holds M0's figures (TGT-37).
 - **Read first.** TGT-11, TGT-12, TGT-37, T-TGT-1.
-- **Files owned.** The results script and its output format.
+- **Files owned.** The results script and its output format, and the
+  marker script: it lists every `RULING-PENDING(...)` marker in the new
+  runtime's source with its file and line, and fails on a marker whose
+  identifier no parked or open row of "Rulings needed" cites, and on a
+  built requirement of such a row that has no marker.
 - **Tests.** T-TGT-1: the script fails if a target row lacks a floor or
   its sum of floors from M0.7's table, lacks a control where one exists,
   or lacks its counts. A row for today's runtime carries the counts that
-  runtime can report, and names each count it cannot.
+  runtime can report, and names each count it cannot. The marker script
+  has tests of its own over a fixture tree and a fixture table of rows: it
+  passes when every marker names a requirement an unruled row cites and
+  every built requirement of such a row is marked; it fails, naming the
+  file and line, on a marker with an unknown identifier, on one whose row
+  the owner has ruled, and on a malformed marker; and it fails, naming the
+  requirement, when a built requirement of an unruled row has no marker.
 - **Done when.** The record is under
   `docs/history/development/performance/`, is listed in
   `docs/history/INDEX.md`, and says for each figure what it exercises and

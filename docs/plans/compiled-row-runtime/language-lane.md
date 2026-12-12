@@ -7,6 +7,11 @@ It also builds the static flow check, whose diagnostics reach authors of
 patterns on today's runtime before any engine exists. It emits no plans.
 Lowering to plans is [M7](m7-compiler.md), which starts after Gate A.
 
+The lane builds two checkers. The transition checker is a TypeScript
+program that reports on patterns of today's runtime (PLAN-86). The
+compiler's own parser, type checker, and checker are Rust, in the
+`compiler` crate, and M7 adds the lowering to them.
+
 Specification:
 [Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md),
 and the checker part of
@@ -23,12 +28,14 @@ compiler exists.
 
 ## Work packages
 
-L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1 and
-L.4. L.6 can start with L.2. L.7 needs L.1 and, for
-each workload, the hand-written plan of the milestone that builds it:
-[M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the
-board, and [M5](m5-rows-and-composition.md) for the room and the Home. L.8
-needs L.3, and L.9 needs L.8.
+L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1, L.4,
+and L.10. L.6 starts with L.2 and generates its search vectors when L.2's
+reference implementations are merged. L.10 needs L.1 and L.2. L.7 needs L.1
+and, for each workload, the hand-written plan of the milestone that builds it:
+[M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the board,
+and [M5](m5-rows-and-composition.md) for the room and the Home. L.8 needs L.3,
+and L.9 needs L.8. L.11 needs L.2 and the Cargo workspace of
+[M0.4](m0-controls-and-floors.md), and L.5 needs L.11.
 
 ### L.1 Four patterns written in the language
 
@@ -56,6 +63,23 @@ needs L.3, and L.9 needs L.8.
 - **Done when.** Each `NEEDS.md` lists every construct the pattern used, by
   kind, and every place the author wanted something the language lacks.
 
+### L.10 The chat extensions written in the language
+
+- [ ] **Goal.** Every pattern of
+      [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      as a source file in the proposed language, each a module of its
+      own that type-checks alone. [M7.9](m7-compiler.md) compiles them.
+- **Needs.** L.1 and L.2.
+- **Files owned.** `base/pattern-language/survey/chat-extensions/`, one
+  file per pattern, with a `NEEDS.md`.
+- **Rules.** L.1's rules. The chat's source imports none of the other
+  files and holds no list, switch, or table of kinds. Each kind states its
+  own read and write rules.
+- **Tests.** Each file type-checks against the authoring types of L.2.
+- **Done when.** `NEEDS.md` lists every place a pattern wanted something
+  the language lacks, and each such place is a finding against
+  [the pattern language](../../specs/compiled-row-runtime/02-pattern-language.md).
+
 ### L.2 The authoring types
 
 - [ ] **Goal.** `base/pattern-language/` exports the types and functions an
@@ -67,21 +91,26 @@ needs L.3, and L.9 needs L.8.
       ([SEARCH-5](../../specs/compiled-row-runtime/15-search.md#what-an-author-writes)).
 - **Read first.** Pattern language: declarations by type, policy in types.
   [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#policy-representation).
-- **Files owned.** `base/pattern-language/`.
+- **Files owned.** `base/pattern-language/`, apart from
+  `base/pattern-language/survey/`, which L.1 and L.10 own.
 - **Tests.** Type-level tests: "either of two tasters, until Friday" is
   expressible as one clause with two alternatives and a separate expiry;
   authorship, represented principal, and authorized writer are three
   distinct types; an integrity requirement carries typed parameters. The
-  search functions pass the tokenizer and distance vectors of L.6.
+  search functions have tests of their own, written by hand from the cases
+  T-SEARCH-1 lists: rows, order, scores, distances, spans, labels, and
+  refusals. L.6 generates its search vectors from these functions
+  afterward, so this package does not wait for L.6.
 - **Done when.** The package is a workspace member, and L.1's sources import
   only from it.
 
-### L.3 The strict checker
+### L.3 The transition checker
 
-- [ ] **Goal.** A checker in `base/pattern-compiler/` reads a pattern's
-      source with the TypeScript type checker and reports every construct
-      outside the language, with its location and the typed rewrite that
-      would bring it in.
+- [ ] **Goal.** The transition checker (PLAN-86), in
+      `base/pattern-compiler/`, types a pattern of today's runtime with
+      the TypeScript compiler and reports every construct outside the
+      language, with its location and the typed rewrite that would bring
+      it in.
 - **Read first.** Compiler and plan: stages, diagnostics, the checker.
   Pattern language: typing rules, the standard library table, what is
   excluded.
@@ -89,21 +118,24 @@ needs L.3, and L.9 needs L.8.
 - **Tests.** One fixture per rule, accepted and rejected. A fixture that
   renames every helper and reorders every declaration gets the same report.
   A policy value given through a constant that does not resolve is reported.
-- **Out of scope.** Lowering. The checker produces no plan.
-- **Done when.** L.1's four patterns pass with no report.
+- **Out of scope.** Lowering. The transition checker produces no plan,
+  and it is not the checker that decides what the language accepts, which
+  is L.11's.
+- **Done when.** Its report on a fixture pattern of today's runtime names
+  each construct of the fixture that is outside the language, and L.4 can
+  run it over the tree.
 
 ### L.4 The census
 
-- [ ] **Goal.** The checker has run over every pattern that
+- [ ] **Goal.** The transition checker has run over every pattern that
       `deno task cfcheck` compiles, and a record says how large the rewrite
-      is. This is the census of the checker alone. The census with the
-      whole compiler, in which an accepted module is one whose plan
-      verifies and agrees with its source (PLAN-75), is
-      [M7](m7-compiler.md)'s.
+      is. This is the transition census. The language census, in which an
+      accepted module is one whose plan verifies and agrees with its
+      source (PLAN-75), is [M7](m7-compiler.md)'s.
 - **Read first.** Compiler and plan: the census, PLAN-71 to PLAN-74.
 - **Role.** Measurer for the run; an implementer for the script.
-- **Rules.** The record says "accepted by the checker" and never
-  "accepted" or "compiles", because no plan exists yet. The script has no
+- **Rules.** The record says "accepted by the transition checker" and
+  never "accepted" or "compiles", because it produces no plan. The script has no
   classifier of its own (PLAN-71). It counts each executable body exactly
   once, including a handler or a derived value declared inside a pattern
   function (PLAN-72). It fails when it is given no files, and its report
@@ -125,13 +157,18 @@ needs L.3, and L.9 needs L.8.
 
 ### L.5 The language's definition
 
-- [ ] **Goal.** The Pattern language module is revised from L.1's needs and
-      L.4's counts, and its open questions are answered by the owner.
+- [ ] **Goal.** The Pattern language module is revised from L.1's and
+      L.10's needs and L.4's counts, and its open questions are answered
+      by the owner.
+- **Needs.** L.1, L.4, L.10, and L.11.
 - **Files owned.**
   `docs/specs/compiled-row-runtime/02-pattern-language.md`.
-- **Done when.** The module's "Open questions" holds nothing that L.1 or
-  L.4 could have answered, the four patterns are updated to the revised
-  language, and the checker accepts them.
+- **Done when.** The module's "Open questions" holds nothing that L.1,
+  L.4, or L.10 could have answered, every finding in a `NEEDS.md` is
+  answered in the module or decided by the owner, each "Unresolved type"
+  that L.11 reports on code TypeScript accepts is answered by a rule or a
+  recorded decision, and the four patterns and the chat extensions are
+  updated to the revised language and accepted by the compiler's checker.
 
 ### L.6 Vectors for the standard library
 
@@ -149,7 +186,8 @@ needs L.3, and L.9 needs L.8.
   with characters outside the basic plane, unpaired surrogates, numbers at
   the edges of exact integers, negative zero, and not-a-number. The search
   tokenizer's and the distance arithmetic's vectors are generated from the
-  reference implementations of L.2, and cover what T-SEARCH-2 lists.
+  reference implementations of L.2, which are therefore merged first, and
+  cover what T-SEARCH-2 lists.
 - **Done when.** The operation library of
   [M1](m1-core-foundations.md) can be tested against them in both builds.
 
@@ -166,7 +204,8 @@ needs L.3, and L.9 needs L.8.
 - **Rules.** The harness supplies string comparison, a table of labels
   per row for reads that require integrity, and wrapper values with a
   reason for unavailable inputs, as Verification says, and nothing else of
-  the engine.
+  the engine. The plain-evaluation halves of T-VIEW-24 and T-LABEL-29 are
+  written here.
 - **Out of scope.** The operations of [M6](m6-many-spaces.md) across
   spaces. They have no pattern source in L.1, and M6 holds them with the
   recomputation and paired-worlds tests.
@@ -178,10 +217,10 @@ needs L.3, and L.9 needs L.8.
 
 ### L.8 The static flow check for handler writes
 
-- [ ] **Goal.** The checker reports a handler write that the pattern's
-      declarations forbid, at the write, with the read that caused it. It
-      runs from `deno task cfcheck` and `cf check` on patterns that run on
-      today's runtime.
+- [ ] **Goal.** The transition checker reports a handler write that the
+      pattern's declarations forbid, at the write, with the read that
+      caused it. It runs from `deno task cfcheck` and `cf check` on
+      patterns that run on today's runtime.
 - **Read first.** Compiler and plan:
   [static flow checking](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking),
   label derivations.
@@ -192,9 +231,9 @@ needs L.3, and L.9 needs L.8.
 - **Files owned.** `base/pattern-compiler/src/flow/` and its tests. The
   wiring in the command that runs the checker.
 - **Rules.** The check holds no rule about which label flows to which. It
-  takes the flow decision as a parameter (PLAN-86): the caller passes
-  today's runtime's decision now, and the kernel's `check_flows` once
-  [M1.7](m1-core-foundations.md) has it. `base/` imports nothing from
+  takes the flow decision as a parameter (PLAN-86), and the caller passes
+  today's runtime's decision. The compiler's own flow check, which asks
+  the kernel, is [M7.8](m7-compiler.md)'s. `base/` imports nothing from
   `runtime/` for this. The check tracks, for each write, what influenced
   the value, the destination, and whether the write runs, through helper
   calls. A site gets a static verdict only when none of the conditions of
@@ -222,9 +261,10 @@ needs L.3, and L.9 needs L.8.
 
 ### L.9 The static flow check for queries, and the site of a refusal
 
-- [ ] **Goal.** The check covers what a query or a view reveals through
-      membership, order, and counts. A refusal at run time on today's
-      runtime is explained from the same influences.
+- [ ] **Goal.** The transition checker's flow check covers what a query
+      or a view reveals through membership, order, and counts. A refusal
+      at run time on today's runtime is explained from the same
+      influences.
 - **Read first.** Compiler and plan: PLAN-48, PLAN-82, PLAN-84. Labels and
   policy: projections, LABEL-88.
 - **Files owned.** `base/pattern-compiler/src/flow/`, and the part of the
@@ -238,12 +278,44 @@ needs L.3, and L.9 needs L.8.
   header and an index entry, lists the sites found in queries and links to
   L.8's record. L.8's record is not edited.
 
+### L.11 The compiler's checker
+
+- [ ] **Goal.** The `compiler` crate reads a bundle, parses its modules,
+      resolves every name, types every expression by the language's rules,
+      and reports every construct outside the language. It emits no plan.
+- **Needs.** L.2, and the Cargo workspace of
+  [M0.4](m0-controls-and-floors.md).
+- **Read first.** Pattern language: "Types and inference", "Typing rules",
+  the standard library table, what is excluded. Compiler and plan:
+  "Stages", "The compiler as a function", "Diagnostics", "The checker".
+  Core execution: CORE-106.
+- **Files owned.** `runtime/core/compiler/`, apart from `src/lower/`,
+  `src/flow/`, and `src/bundle/`, which [M7](m7-compiler.md) owns. Until
+  M7.10, a bundle is read by a helper in this package's tests.
+- **Rules.** A third-party crate parses and resolves scopes and does
+  nothing else, and it is pinned to an exact version (PLAN-93). The
+  language's table is one table in this crate, and the crate's program
+  prints it (PLAN-5). The checker rejects what its rules cannot type and
+  never substitutes a wider type (LANG-99). Each `match` over syntax
+  kinds names every kind (PLAN-62). No input makes the crate panic or
+  overflow its stack (PLAN-94).
+- **Tests.** T-LANG-20 and T-LANG-21, written first. T-LANG-4, and the
+  compile errors of T-LANG-17. The parts of T-PLAN-1 and T-PLAN-4 that
+  need no lowering. T-PLAN-24's generator of arbitrary bytes and its lint.
+- **Out of scope.** Lowering, the flow check, bundles from files, and
+  compiling in a server, which are M7's.
+- **Done when.** L.1's four patterns and L.10's sources pass with no
+  report, and T-LANG-20 holds over them and over every fixture.
+
 ## Gate
 
+- The compiler's checker accepts the four workload patterns and the chat
+  extensions, and agrees with the TypeScript compiler on them (T-LANG-20).
 - The static flow check passes T-PLAN-19's three acceptance cases,
   T-PLAN-20, and T-PLAN-22, and its records over the tree exist.
-- The four workload patterns are written in the language with nothing
-  encoded around it.
+- The four workload patterns and the chat extensions of L.10 are written
+  in the language with nothing encoded around it, and L.5 has answered
+  every finding of their `NEEDS.md` files.
 - The census finds no existing pattern that needs something the language, a
   guest frame, or a connector cannot express, or each such case has a
   decision by the owner.

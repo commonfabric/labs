@@ -53,12 +53,14 @@ milestones 0 to 6.
       The result is recorded, and a person decides whether the work
       continues.
 - [ ] [The language lane](language-lane.md), beside M0 to M6. The language
-      survey, the strict checker, the static flow check with its diagnostics
-      for patterns on today's runtime, and the language's definition. It
-      emits no plans before Gate A.
+      survey, the transition checker and its static flow check, with
+      their diagnostics for patterns on today's runtime, the compiler's
+      own checker in Rust, and the language's definition. It emits no
+      plans before Gate A.
 - [ ] [M7 The compiler](m7-compiler.md). Lowering to plans, the complete plan
-      verifier, the plain-evaluation test, and the four workload patterns
-      compiled from source and holding Gate A's targets.
+      verifier, the plain-evaluation test, the four workload patterns
+      compiled from source and holding Gate A's targets, and a pattern
+      saved to a server as its source and compiled there.
 - [ ] [M8 The client](m8-client.md). Templates from JSX, bindings for the
       existing components, pending events, and trusted actions.
 - [ ] [M9 Effects and agents](m9-effects-and-agents.md). Sinks, requests
@@ -78,7 +80,7 @@ milestones 0 to 6.
 | --- | --- | --- |
 | Measurement | M0, then the benchmark work packages of each milestone | Today's runtime, then each milestone's output |
 | Core | M1, M2, M3, M4, M5, M6 in order | The lane's previous milestone |
-| Language | The language lane, then M7 | Nothing, then Gate A |
+| Language | The language lane, then M7 | The Cargo workspace of M0 for the compiler's checker, then Gate A |
 | Client | The browser part of M3, then M8 | The entry points from M1 |
 | Outside | M9, M10 | Gate A, and M7 for compiled workloads |
 | Lifecycle | M11, M12 | M7 and M8 |
@@ -94,9 +96,11 @@ those need are parked
 
 No ruling holds up a milestone. A row with no ruling is built as the
 specification proposes and marked. When the workloads hold their targets,
-and again after M12, the owner goes through every row that has no ruling,
-with the measurements, the survey's findings, and the list of marked
-sites, and rules on each. Code that a ruling contradicts is changed then.
+and again before [M12](m12-cutover.md), the owner goes through every row
+that has no ruling, with the measurements, the survey's findings, and the
+list of marked sites, and rules on each. Code that a ruling contradicts is
+changed then. The cutover does not start while a marker names a row with
+no ruling, unless the owner records for that row that it moves as built.
 
 ## Rules that hold for every milestone
 
@@ -122,10 +126,16 @@ These come from
 6. **Nothing is keyed on a name.** No behavior depends on how an author
    spelled an identifier, named a relation, or ordered declarations.
 7. **A CFC decision without a ruling is built as proposed and marked.**
-   Work does not stop for a ruling. A site built on a row of "Rulings
-   needed" that has no ruling carries a marker naming the row, and the
-   owner rules on every such row after the build, with the measurements
-   and the patterns written by then.
+   Work does not stop for a ruling. This holds for the rows of "Rulings
+   needed" that are parked or open. A row the owner has ruled is built as
+   ruled and carries no marker. A site built on an unruled row carries
+   `RULING-PENDING(` and the identifier of the proposed requirement `)`,
+   never admits what the proposal would refuse, and is behind a setting
+   that is off by default where the proposal relaxes a rule. The marker
+   script of [M0.8](m0-controls-and-floors.md) runs at every gate, and a
+   gate does not hold when it fails. The owner rules on every such row
+   after the build, with the measurements and the patterns written by
+   then, and each ruling is filed under the correspondence procedure.
 8. **A subagent's report is not evidence.** The coordinator runs the tests
    and reads the diff before a work package is marked done.
 9. **The specification changes in the same pull request** as the code that

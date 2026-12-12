@@ -13,9 +13,10 @@ Needs: [M7](m7-compiler.md) and [M8](m8-client.md). M11.7 also needs
 or runs an agent. Before M11.4 and M11.7 start, the owner gives the carry
 list and the list of patterns to rewrite
 ([LIFE-29](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#the-transition)).
-Undo, recovery, and branch-local policy are built as their rows of
+Undo, recovery, and branch-local policy each have a row of
 [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed)
-propose, and marked.
+with no ruling. Each is built as its row's requirement proposes, and each
+site is marked.
 
 ## Why the rewrite is held to the originals' tests
 
@@ -29,6 +30,7 @@ act and who may see.
 ## Work packages
 
 M11.1 first. M11.2 to M11.6 own different modules and run at the same time.
+M11.8 needs M11.2.
 M11.7 is many small packages, one per pattern or group, and starts when
 M11.1's parity harness and M11.6's skill exist.
 
@@ -145,7 +147,9 @@ M11.1's parity harness and M11.6's skill exist.
   connects to, so a tool pointed at today's runtime takes its existing
   path unchanged until M12.5 removes that path.
   `deno task check-command-docs` and `deno task check-completion-slots`
-  hold after each change.
+  hold after each change. `cf` saves a pattern's bundle to a space and
+  fetches the bundle of a plan a space holds (LIFE-53), and the inspector
+  shows each plan's source record and modules (LIFE-51).
 - **Tests.** T-LIFE-11.
 
 ### M11.6 Where rewrites live, and the rewrite skill
@@ -192,9 +196,32 @@ M11.1's parity harness and M11.6's skill exist.
 - **Baselines.** `deno task check-baselines-append-only` and
   `deno task check-pattern-tiers` hold.
 
+### M11.8 Recompilation, and trust in a successor
+
+- [ ] **Goal.** A plan is compiled again from the bundle its space holds
+      and installed as an upgrade, the space records each lineage's
+      succession, and a statement that names a plan holds for its
+      successors where `successor_trust` is on.
+- **Needs.** M11.2.
+- **Read first.** Lifecycle and migration: LIFE-59 to LIFE-62. Labels and
+  policy: LABEL-97, "Settings for proposed relaxations", and the open row
+  on trust in a successor.
+  [The correspondence procedure](../../development/cfc-spec-correspondence.md),
+  to classify the change before writing it.
+- **Files owned.** `runtime/core/exec/src/upgrade/succession/`, and the
+  kernel's check of a chain of succession statements.
+- **Rules.** LABEL-97 has no ruling. It is built as proposed, each site is
+  marked `RULING-PENDING(LABEL-97)`, and it is behind `successor_trust`,
+  which is off unless a deployment sets it. No plan is recompiled because
+  a space opened or a server started (LIFE-61). How a successor version
+  is published and found is not built (LIFE-60).
+- **Tests.** T-LIFE-15 and T-LABEL-32.
+
 ## Gate
 
 - M11.1 passes.
+- A plan recompiled from its stored bundle is installed as an upgrade with
+  its succession recorded (T-LIFE-15).
 - Every pattern on the owner's list is rewritten and passes its original's
   tests.
 - The transition has run on a copy of each of the team's real spaces, with

@@ -114,8 +114,12 @@ screen. A defect in any layer shows here, at a size where it can be found.
   correspondence gate, and the check sites in `runtime/core/exec/`.
 - **Rules.** Each kernel function is written from the specification's
   pseudocode. A pull request here says which class of change it is under
-  the correspondence procedure. What needs a ruling is built as proposed
-  and marked.
+  the correspondence procedure. What a parked or an open row of
+  "Rulings needed" proposes is built as proposed under rule 7 of
+  [the plan](README.md): marked with `RULING-PENDING`, never admitting
+  what the proposal would refuse, and off by default where it relaxes a
+  rule. Each such row is filed as a specs pull request when the owner
+  rules on it, and the cutover waits for that.
 - **Tests.** T-LABEL-1 for this workload, T-LABEL-2, T-LABEL-3, T-LABEL-10,
   T-LABEL-15.
 - **Done when.** M3.1's paired-worlds tests pass in the reference

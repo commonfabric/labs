@@ -21,7 +21,9 @@ the database is closed and reopened.
 ## Work packages
 
 M2.1 comes first. M2.2 to M2.5 own different modules of the `store` crate
-and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
+and run at the same time. M2.6 needs M2.3. M2.7 needs M2.2, M2.3, and M2.6,
+because it kills the process at each step of admission, of a batch, and
+of a park. M2.8 needs all of them.
 
 ### M2.1 The schema and the binding
 
@@ -77,7 +79,8 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
   its handlers' own writes, and beside them the batch writes one log record
   in all and one `events` row for each event. Index entries and
   change-index entries are counted apart. One hundred queued events perform
-  one transaction and one sync.
+  one transaction and one sync. M2.6 takes the same count for the first
+  batch after a park and a wake.
 
 ### M2.4 The memory image
 
@@ -118,11 +121,12 @@ and run at the same time. M2.6 and M2.7 need M2.3. M2.8 needs all of them.
       needs.
 - **Read first.** Store and commit: parking and waking.
 - **Files owned.** `runtime/core/store/src/park/`.
-- **Tests.** T-STORE-12. After a park the process holds no memory for the
-  space, by measurement and not by a counter the store reports, and no file
-  descriptor and no lock. A wake reads a number of pages that is the same
-  at three history sizes. A wake that is made to fail at each of its steps
-  leaves the space parked, with no lock held, no connection open, and
+- **Tests.** T-STORE-12. The first batch after a park and a wake performs one
+  transaction and one sync (T-STORE-2). After a park the process holds no
+  memory for the space, by measurement and not by a counter the store reports,
+  and no file descriptor and no lock. A wake reads a number of pages that is
+  the same at three history sizes. A wake that is made to fail at each of its
+  steps leaves the space parked, with no lock held, no connection open, and
   nothing in memory, and a retry succeeds (STORE-59).
 
 ### M2.7 Recovery

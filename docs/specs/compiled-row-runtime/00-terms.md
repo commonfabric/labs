@@ -43,12 +43,21 @@ defined once, here or in the module that owns it, and the module is named.
 - **Execution profile.** The fuel cost table, the Unicode and time-zone
   data, the source of mathematical functions, and the regular-expression
   dialect a plan runs under, each by version ([04](04-core-execution.md)).
-- **Lock.** The file committed beside a pattern's source that records the
-  permanent identifier of every relation, field, allocation site, and
-  exported view the pattern has had ([03](03-compiler-and-plan.md)).
-- **Checker.** The program that reports every construct of a pattern's
-  source that is outside the language. Run over every pattern in the tree,
-  it is the _census_ ([03](03-compiler-and-plan.md)).
+- **Lock.** The part of a pattern's bundle that records the permanent
+  identifier of every relation, field, allocation site, and exported view
+  the pattern has had. It is a file beside the source where the source is
+  in a repository ([03](03-compiler-and-plan.md)).
+- **Source record.** What links a plan to the bundle it was compiled from:
+  the bundle's identity, the module and the export that declare the
+  pattern, and the compiler's version ([03](03-compiler-and-plan.md)).
+- **Bundle.** What one compile reads: a pattern's source modules, the
+  entry module's name, and the lock ([03](03-compiler-and-plan.md)).
+- **Checker.** The part of the compiler that reports every construct of a
+  pattern's source that is outside the language. Its results counted over
+  a set of patterns are a _census_ ([03](03-compiler-and-plan.md)).
+- **Transition checker.** The TypeScript program that reports on patterns
+  that run on today's runtime, which the compiler cannot type. It emits no
+  plan and is removed at the cutover ([03](03-compiler-and-plan.md)).
 
 ## Data
 
@@ -155,6 +164,13 @@ defined once, here or in the module that owns it, and the module is named.
   syncing, refused, error, or obsolete. A computation that reads it does
   not run, and a guard is the one way to read the reason
   ([07](07-queries-views-and-rules.md)).
+- **Text field.** A field several people edit at once. It reads as a
+  string and is written by edits that the core integrates in order
+  ([05](05-data-model.md)).
+- **Anchor.** A position in a text field that the core moves with every
+  edit. A range is two anchors.
+- **Presence.** Carets, selections, and who is present: shared between
+  sessions and never stored ([09](09-client-and-rendering.md)).
 - **Interface relation.** One row per member of a collection of instances,
   holding the interface fields its reader lists, orders, filters, or
   searches by, so that a listing reads no member's plan
@@ -213,8 +229,9 @@ defined once, here or in the module that owns it, and the module is named.
   meaning of the function representation.
 - **Executor.** The part of the core that serves requests. It evaluates
   operators over columns for batches of rows.
-- **Compiler.** The build-time program that turns pattern source into a plan.
-  It is not trusted.
+- **Compiler.** The program that turns pattern source into a plan. It is a
+  Rust crate beside the core and outside it, and it is not trusted
+  ([03](03-compiler-and-plan.md)).
 
 ## The screen
 

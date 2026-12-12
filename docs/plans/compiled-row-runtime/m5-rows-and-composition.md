@@ -39,13 +39,15 @@ the same number of rows to open as a room with 120.
 3. M5.6 runs with them. Its ruling is in.
 4. M5.9 needs M5.4 and M5.5. M5.11 needs M5.2 to M5.4 and M5.6. M5.12
    needs M5.6, M5.11, and [M4.12](m4-views-and-demand.md).
-5. M5.7, M5.8, and M5.10 take the figures.
+5. M5.13 needs M5.2 and runs beside the others.
+6. M5.7, M5.8, and M5.10 take the figures.
+7. M5.14 runs last, when M5.9 to M5.13 are merged.
 
 ## Work packages
 
 ### M5.1 Tests for composition
 
-- [ ] **Goal.** T-DATA-4 to T-DATA-22 exist. Those a package below names
+- [ ] **Goal.** T-DATA-4 to T-DATA-23 exist. Those a package below names
       fail against M4's engine. The others (T-DATA-4, T-DATA-5, T-DATA-13,
       T-DATA-16, and T-DATA-19 to T-DATA-21) are written here too, and each
       either fails or is recorded as already passing.
@@ -247,6 +249,44 @@ the same number of rows to open as a room with 120.
 - **Files owned.** `runtime/core/exec/src/label_test/`.
 - **Tests.** T-LABEL-29 and T-LABEL-30.
 
+### M5.13 Shared text and anchors
+
+- [ ] **Goal.** A text field with a version, edits that the core maps
+      through the edits committed since their version, anchors and ranges
+      that move in the edit's transaction, and anchors made from a
+      selection at an old version.
+- **Needs.** M5.2, and M2 for the tables.
+- **Read first.** Data model: "Shared text". Store and commit: STORE-79,
+  STORE-80. Labels and policy: LABEL-95, built as proposed and marked.
+- **Files owned.** `runtime/core/exec/src/text/`, and the `text_ops` and
+  `anchors` tables in `runtime/core/store/`.
+- **Rules.** The mapping is written from the specification and compared
+  with CodeMirror's change sets on generated edits. It is the same code in
+  both builds, because the client maps with it too.
+- **Tests.** T-DATA-23 and T-STORE-25. The server row of the shared-text
+  targets, with rows and bytes written per edit at each size.
+
+### M5.14 The chat extensions on the server
+
+- [ ] **Goal.** The chat, its ten message kinds and Sticker, the two
+      reaction kinds and Quote, Note, Planner, and Installer as plans
+      written by hand, and the server run of
+      [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      passing.
+- **Needs.** M5.9 to M5.13.
+- **Read first.** The whole of that module.
+- **Files owned.** `runtime/core/workloads/chat-extensions/`.
+- **Rules.** Each plan is in a file of its own, and the chat's file names
+  none of the others. A scenario is driven by events sent for each person,
+  never by a write to stored state. Each condition is checked by an
+  assertion on an identity, a count, or a stored value, and the run prints
+  the record the module's "Recording a run" lists. The suite runs with
+  both settings off and with both on. A condition that fails is filed
+  against the requirement the module's table cites for it, and is not
+  made to pass by changing the workload.
+- **Tests.** T-VERIFY-5, for the server run.
+- **Role.** One implementer.
+
 ### M5.7 The room's plan and figures
 
 - [ ] **Goal.** A FabriChat room as a plan written by hand, with message
@@ -296,5 +336,9 @@ the same number of rows to open as a room with 120.
 - The server rows of the mixed-kind targets hold at each number of plans,
   and a listing of 10,000 members of 10,000 plans loads no member plan.
 - M5.6 is merged.
+- M5.13 is merged with T-DATA-23 and T-STORE-25 passing, and an edit of
+  the shared note is durable within its target.
+- M5.14 is merged, and the server run of the chat extensions passes with
+  both settings off and with both on (T-VERIFY-5).
 - M5.11 is merged with T-DATA-22 passing, and M5.12 with T-LABEL-29 and
   T-LABEL-30 passing.

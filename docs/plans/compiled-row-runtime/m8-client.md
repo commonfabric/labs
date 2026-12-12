@@ -15,7 +15,8 @@ pending-event work can start after Gate A.
 
 M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
 the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
-M8.7 last.
+M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
+[M7.12](m7-compiler.md). M8.7 last.
 
 ### M8.1 Tests in browsers
 
@@ -117,7 +118,8 @@ M8.7 last.
 ### M8.8 The UI package and the shell without the replaced packages
 
 - [ ] **Goal.** `runtime/ui` and the shell's views build with no import of
-      `runtime-client`, `runner`, or `html`.
+      `runtime-client`, `runner`, or `html`, apart from the components
+      listed for removal.
 - **Read first.** The overview's table of what is replaced and what is
   kept. Client and rendering: CLIENT-9 to CLIENT-12.
 - **Files owned.** A new interface package in `base/` that names a handle
@@ -127,11 +129,64 @@ M8.7 last.
 - **Rules.** Today's renderer provides the interface from cells, and the
   new client provides it from the core, so a component has one source and
   both runtimes use it until M12. A component that exists only to show a
-  cell or a piece is listed for removal and is not moved. Nothing here
+  cell or a piece is not moved. It is named in a removal list kept beside
+  the check, keeps its imports while today's runtime uses it, and is
+  deleted with that runtime in [M12](m12-cutover.md). The list only
+  shrinks: the check fails when a file is added to it after this package
+  merges. Beside each file the list records the imports of replaced
+  packages the file has, and the check fails when a listed file imports
+  anything from them that its entry does not record. Nothing here
   changes what a component does under today's runtime.
 - **Done when.** A check fails on an import of a replaced package from
-  either tree, and every component's existing tests pass under today's
+  either tree by a file that is not on the removal list, and every
+  component's existing tests pass under today's
   renderer through the interface.
+
+### M8.9 The shared editor and presence
+
+- [ ] **Goal.** `cf-code-editor` bound to a text field: local edits as
+      pending events, remote edits delivered as edits and mapped over the
+      pending ones, highlights and margin rows from ranges, selections
+      that carry a version, and presence rooms relayed by the server host.
+- **Needs.** M8.3, M8.4, and [M5.13](m5-rows-and-composition.md).
+- **Read first.** Client and rendering: "A shared editor".
+- **Files owned.** `runtime/row-client/src/bindings/editor/`, and the
+  presence relay in `runtime/core/server/src/presence/`. Changes to
+  `runtime/ui/src/v2/components/cf-code-editor/` are limited to what the
+  binding needs.
+- **Rules.** The editor's existing features (prose Markdown, mentions,
+  backlinks, mathematics) keep their tests. The shared note is written by
+  hand as a plan with its comments.
+- **Tests.** T-CLIENT-21, and the end-to-end rows of the shared-text
+  targets.
+
+### M8.10 The chat extensions in browsers
+
+- [ ] **Goal.** Every scenario and every condition of
+      [the chat extensions workload](../../specs/compiled-row-runtime/16-chat-extensions-workload.md)
+      passing in browsers, on plans compiled from source.
+- **Needs.** M8.2 to M8.6 and M8.9, [M7.9](m7-compiler.md), and
+  [M5.14](m5-rows-and-composition.md). The suite uses templates, pending
+  events, the first screen, and the trusted surface of R4's confirmation,
+  as well as the shared editor.
+- **Files owned.** The browser suite under
+  `runtime/row-client/test/chat-extensions/`.
+- **Rules.** A browser per person, through the proxy, with Bea's
+  connection delayed by a varying amount in the S scenarios. No session
+  reloads where a scenario says so. The suite waits on events and never
+  on a time. It runs with both settings off and with both on.
+- **Tests.** T-VERIFY-5, for the browser run.
+- **Role.** One implementer.
+
+### M8.11 Source on demand
+
+- [ ] **Goal.** The browser host sends `save` and `source`, shows the
+      diagnostics of a `saved` message at their locations, and receives
+      no source it did not ask for.
+- **Needs.** [M7.12](m7-compiler.md).
+- **Read first.** Client and rendering: CLIENT-86 and CLIENT-87.
+- **Files owned.** `runtime/row-client/src/source/`.
+- **Tests.** T-CLIENT-22.
 
 ### M8.7 The figures
 
@@ -143,12 +198,20 @@ M8.7 last.
 
 - M8.1 passes.
 - Every end-to-end target holds on compiled patterns in browsers.
+- M8.10 is merged, and the browser run of the chat extensions passes
+  every condition with both settings off and with both on (T-VERIFY-5).
+- M8.9 is merged with T-CLIENT-21 passing, and the shared-text targets
+  hold with five people typing.
 - The three end-to-end rows of
   [the mixed-kind targets](../../specs/compiled-row-runtime/01-targets-and-measurement.md#mixed-kind-targets)
   hold in browsers on the mixed list and the mixed board. These two run
   from the hand-written plans of [M5.10](m5-rows-and-composition.md),
   because their member plans are generated and the language lane writes
   no source for them.
+- The ceiling on the WebAssembly build's size is set with the owner
+  (CORE-17) and enforced. The build is pinned one of two ways, and which
+  is decided here: committed, or published with its hash committed
+  (CORE-18).
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
