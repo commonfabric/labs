@@ -18,6 +18,15 @@ pub struct Member {
     pub plan: PlanHash,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod interface;
+#[cfg(not(target_arch = "wasm32"))]
+pub use interface::*;
+#[cfg(not(target_arch = "wasm32"))]
+mod search;
+#[cfg(not(target_arch = "wasm32"))]
+pub use search::*;
+
 struct Export {
     fields: FieldMap,
     allow_skip: bool,

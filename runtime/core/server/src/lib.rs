@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod plans;
 pub mod protocol;
 
 #[cfg(not(target_arch = "wasm32"))]

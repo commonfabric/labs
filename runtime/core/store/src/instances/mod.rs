@@ -15,10 +15,27 @@ use crate::{
     schema::{RelationKey, Value},
 };
 
+mod interface;
+pub use interface::*;
+
 const SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS pattern_references(
+CREATE TABLE IF NOT EXISTS pattern_refs(
     id INTEGER PRIMARY KEY, payload BLOB NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS pattern_gestures(
+    destination BLOB, actor BLOB, ingress INTEGER,
+    PRIMARY KEY(destination,actor,ingress)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pattern_installs(
+    destination BLOB PRIMARY KEY, slot INTEGER NOT NULL, label INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS instance_labels(
+    instance BLOB PRIMARY KEY, label INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS pattern_versions(
+    lineage BLOB, hash BLOB, revision INTEGER NOT NULL,
+    PRIMARY KEY(lineage,hash), UNIQUE(lineage,revision)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS instances(
     id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL
 ) WITHOUT ROWID;
@@ -134,7 +151,13 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 impl Store {
     /// Installs the space's composition tables before opening readers.
     pub fn prepare_instances(&mut self) -> Result<()> {
-        self.write(|writer| writer.write_op(|db| db.batch(SCHEMA)))
+        self.write(|writer| writer.write_op(|db| {
+            if !db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pattern_references'", [], |_| Ok(()))?.is_empty() {
+                db.batch("ALTER TABLE pattern_references RENAME TO pattern_refs")?;
+            }
+            db.batch(SCHEMA)?;
+            db.batch(interface::SCHEMA)
+        }))
     }
 }
 
@@ -218,6 +241,7 @@ impl Writer<'_> {
                     |row| row.get::<_, [u8; 32]>(0),
                 )? {
                     db.execute("DELETE FROM bindings WHERE instance=?", [child])?;
+                    db.execute("DELETE FROM instance_labels WHERE instance=?", [child])?;
                     db.execute("DELETE FROM instances WHERE id=?", [child])?;
                     pending.push(Id::from_bytes(child));
                 }
@@ -362,11 +386,11 @@ impl Writer<'_> {
         self.write_op(|db| {
             let payload = encode(pattern)?;
             db.execute(
-                "INSERT OR IGNORE INTO pattern_references(payload) VALUES(?)",
+                "INSERT OR IGNORE INTO pattern_refs(payload) VALUES(?)",
                 [&payload],
             )?;
             db.query(
-                "SELECT id FROM pattern_references WHERE payload=?",
+                "SELECT id FROM pattern_refs WHERE payload=?",
                 [payload],
                 |row| row.get(0),
             )?
@@ -431,12 +455,180 @@ impl Snapshot<'_> {
     pub fn pattern_reference(&self, slot: i64) -> Result<Option<PatternReference>> {
         self.db()
             .query(
-                "SELECT payload FROM pattern_references WHERE id=?",
+                "SELECT payload FROM pattern_refs WHERE id=?",
                 [slot],
                 |row| row.get::<_, Vec<u8>>(0),
             )?
             .pop()
             .map(|bytes| decode(&bytes))
             .transpose()
+    }
+}
+
+impl PatternReference {
+    /// Binds a reviewed action to the entire portable value, including suppliers.
+    pub fn digest(&self) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+        Ok(Sha256::digest(encode(self)?).into())
+    }
+}
+
+impl Writer<'_> {
+    pub fn pattern_reference(&self, slot: i64) -> Result<Option<PatternReference>> {
+        self.db()
+            .query("SELECT payload FROM pattern_refs WHERE id=?", [slot], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })?
+            .pop()
+            .map(|bytes| decode(&bytes))
+            .transpose()
+    }
+
+    /// Records an admitted location separately from the interned value.
+    pub fn place_pattern(
+        &self,
+        event: &crate::events::AdmittedEvent,
+        slot: i64,
+        label: LabelClassId,
+    ) -> Result<()> {
+        let destination = Id::from_bytes(event.target().instance);
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO pattern_gestures VALUES(?,?,?)",
+                params![destination.as_bytes(), event.principal().0, event.ingress()],
+            )?;
+            if db.execute(
+                "INSERT INTO pattern_installs SELECT ?,id,? FROM pattern_refs WHERE id=?
+                ON CONFLICT(destination) DO UPDATE SET slot=excluded.slot,label=excluded.label",
+                params![destination.as_bytes(), label, slot],
+            )? != 1
+            {
+                return Err(Error::Format("Unknown pattern reference"));
+            }
+            Ok(())
+        })
+    }
+
+    pub fn label_instance(&self, instance: Id, label: LabelClassId) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO instance_labels VALUES(?,?)",
+                params![instance.as_bytes(), label],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Registers the first installation or checks an already recognized version.
+    pub fn register_pattern(&self, reference: &PatternReference) -> Result<()> {
+        let hash = PlanHash(reference.hash);
+        if self.current_pattern(reference)? != hash || !self.has_plan(hash)? {
+            return Err(Error::Format("Unexpected installed pattern"));
+        }
+        self.write_op(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO pattern_versions VALUES(?,?,0)",
+                params![reference.lineage, reference.hash],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Returns the inputs an upgrade must preserve, including partial bindings.
+    pub fn bound_inputs(&self, lineage: LineageId) -> Result<std::collections::BTreeSet<InputId>> {
+        let mut inputs = std::collections::BTreeSet::new();
+        self.db()
+            .scan("SELECT payload FROM pattern_refs", [], |row| {
+                let reference: PatternReference = decode(&row.get::<_, Vec<u8>>(0)?)?;
+                if reference.lineage == lineage.0 {
+                    inputs.extend(reference.inputs.into_keys().map(InputId));
+                }
+                Ok(true)
+            })?;
+        Ok(inputs)
+    }
+
+    /// Advances only along a host-verified chain of compatible upgrades.
+    pub fn advance_pattern(
+        &self,
+        lineage: LineageId,
+        previous: Option<PlanHash>,
+        hash: PlanHash,
+    ) -> Result<()> {
+        self.write_op(|db| {
+            let current = db.query(
+                "SELECT hash,revision FROM pattern_versions WHERE lineage=? ORDER BY revision DESC LIMIT 1",
+                [lineage.0],
+                |r|Ok((PlanHash(r.get(0)?),r.get::<_,i64>(1)?)),
+            )?.pop();
+            if current.map(|v| v.0) != previous || !self.has_plan(hash)? {
+                return Err(Error::Format("Unexpected pattern version"));
+            }
+            db.execute(
+                "INSERT INTO pattern_versions VALUES(?,?,?)",
+                params![lineage.0,hash.0,current.map_or(0,|v|v.1+1)],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+impl Snapshot<'_> {
+    pub fn placed_pattern(&self, destination: Id) -> Result<Option<(i64, LabelClassId)>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT slot,label FROM pattern_installs WHERE destination=?",
+                [destination.as_bytes()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .pop())
+    }
+
+    pub fn instance_label(&self, instance: Id) -> Result<Option<LabelClassId>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT label FROM instance_labels WHERE instance=?",
+                [instance.as_bytes()],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    pub fn current_pattern(&self, reference: &PatternReference) -> Result<PlanHash> {
+        current_pattern(self.db(), reference)
+    }
+}
+
+impl Writer<'_> {
+    pub fn current_pattern(&self, reference: &PatternReference) -> Result<PlanHash> {
+        current_pattern(self.db(), reference)
+    }
+}
+
+/// An unknown version cannot displace a space's current installation.
+fn current_pattern(db: &Database, reference: &PatternReference) -> Result<PlanHash> {
+    let current = db
+        .query(
+            "SELECT hash FROM pattern_versions WHERE lineage=? ORDER BY revision DESC LIMIT 1",
+            [reference.lineage],
+            |r| Ok(PlanHash(r.get(0)?)),
+        )?
+        .pop();
+    if let Some(hash) = current {
+        if db
+            .query(
+                "SELECT 1 FROM pattern_versions WHERE lineage=? AND hash=?",
+                params![reference.lineage, reference.hash],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Err(Error::Format("Pattern requires an upgrade"));
+        }
+        Ok(hash)
+    } else {
+        Ok(PlanHash(reference.hash))
     }
 }
