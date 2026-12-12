@@ -206,7 +206,7 @@ export async function launch(
 ) {
   const args = parseArgs(Deno.args, {
     boolean: ["serve", "verify", "extended", "cache-assets", "quote-first"],
-    string: ["port", "dev-origin"],
+    string: ["port", "dev-origin", "out"],
     collect: ["dev-origin"],
     unknown() {
       throw new Error("Unknown demo argument.");
@@ -229,7 +229,11 @@ export async function launch(
       "Choose `--verify` or `--serve [--port PORT] [--dev-origin ORIGIN]...`. Both accept `--cache-assets`.",
     );
   }
-  const dir = await Deno.makeTempDir();
+  if (args.out !== undefined && (!args.out || args.serve || args.verify)) {
+    throw new Error("Use `--out DIR` alone to prepare a space fixture.");
+  }
+  const dir = args.out ?? await Deno.makeTempDir();
+  if (args.out) await Deno.mkdir(dir, { recursive: false });
   try {
     const [server, ...params] = await build(
       join(root, "base/pattern-language/survey", survey, "main.tsx"),
@@ -239,6 +243,7 @@ export async function launch(
       args["cache-assets"],
       pattern,
     );
+    if (args.out) return;
     const { fixture } = await buildFixture(
       dir,
       join(root, "runtime/row-client/demo/fixtures.rs"),
@@ -306,7 +311,7 @@ export async function launch(
       await Promise.all([status, drain]);
     }
   } finally {
-    await Deno.remove(dir, { recursive: true });
+    if (!args.out) await Deno.remove(dir, { recursive: true });
   }
 }
 

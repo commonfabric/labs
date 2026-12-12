@@ -90,6 +90,7 @@ export async function openSession(
       const bytes = plans.blob();
       if (key === instance.planHash && sha256(bytes).toHex() === key) {
         return {
+          planHash: key,
           frame,
           request,
           sub,

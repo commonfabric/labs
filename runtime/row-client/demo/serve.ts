@@ -11,9 +11,12 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 
 import { parseArgs } from "@std/cli/parse-args";
-import { dirname, join } from "@std/path";
+import { dirname, fromFileUrl, join, resolve } from "@std/path";
+
+import { sha256 } from "@commonfabric/content-hash";
 
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
+import { buildFixture } from "../scripts/native-fixture.ts";
 import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
 import {
@@ -23,6 +26,7 @@ import {
 } from "../src/protocol/mod.ts";
 import { developmentOrigins } from "./origins.ts";
 import { openSession, type SessionSigners } from "./session.ts";
+import { spaceIndex, spaceRoutes } from "./space.ts";
 import { binarySocket, handshake } from "./ws-deflate.ts";
 
 // Deno supplies origin headers through its extended socket constructor.
@@ -97,28 +101,34 @@ function shellRequest(input: IncomingMessage) {
   return new Request(base + input.url, { headers });
 }
 
-/** A development navigation selects a signer. Only its cookie can resume it. */
-async function handler(
-  native: string,
-  dir: string,
-  origins: ReadonlyMap<string, string>,
-  cacheAssets: boolean,
-  signers?: SessionSigners,
-) {
-  const authorities = new Set(origins.values());
+/** Reads only the public resources shared by all routes on this listener. */
+async function browserBuild(dir: string) {
+  const read = (name: string) => Deno.readFile(join(dir, "public", name));
+  return await Promise.all([
+    read("commonfabric_core_wasm.wasm"),
+    read("worker.js"),
+    read("main.js"),
+  ]);
+}
+
+/** Requires one consistent browser build before starting any database. */
+async function sharedBuild(routes: readonly { dir: string }[]) {
+  const build = await browserBuild(routes[0].dir);
+  if (routes.length === 1) return build;
+  const hashes = build.map((bytes) => sha256(bytes).toHex());
+  for (const { dir } of routes.slice(1)) {
+    const other = await browserBuild(dir);
+    if (other.some((bytes, i) => sha256(bytes).toHex() !== hashes[i])) {
+      throw new Error("Rebuild all instances with the same browser assets.");
+    }
+  }
+  return build;
+}
+
+/** Prepares a route from its own compiler manifest and private backend. */
+async function installation(dir: string, native: string) {
   const { root, plans } = JSON.parse(
     await Deno.readTextFile(join(dir, "manifest.json")),
-  );
-  const assets = join(dir, "public");
-  const bytes = await Deno.readFile(
-    join(assets, "commonfabric_core_wasm.wasm"),
-  );
-  const module = await WebAssembly.compile(bytes);
-  const shell = prepareShell(
-    bytes,
-    await Deno.readFile(join(assets, "worker.js")),
-    await Deno.readFile(join(assets, "main.js")),
-    cacheAssets,
   );
   // Instance columns belong to the compiler lock and are common to all sessions.
   const libraries: { hash: string; inputs: number[][] }[] = plans.slice(1);
@@ -131,6 +141,26 @@ async function handler(
     columns.u32(0);
   }
   const bindings = columns.finish();
+  return { native, root, plans, bindings };
+}
+
+/** A development navigation selects a signer. Only its cookie can resume it. */
+async function handler(
+  routes: { path: string; name: string; dir: string; native: string }[],
+  build: Awaited<ReturnType<typeof browserBuild>>,
+  origins: ReadonlyMap<string, string>,
+  cacheAssets: boolean,
+  space: string | undefined,
+  viewerCount: number,
+  signers?: SessionSigners,
+) {
+  const authorities = new Set(origins.values());
+  const module = await WebAssembly.compile(build[0]);
+  const shell = prepareShell(...build, cacheAssets);
+  const installed = new Map<string, Awaited<ReturnType<typeof installation>>>();
+  for (const route of routes) {
+    installed.set(route.path, await installation(route.dir, route.native));
+  }
   const sessions = new Map<string, ReturnType<typeof relay>>();
   return async (input: IncomingMessage, browser?: Duplex) => {
     const request = shellRequest(input);
@@ -145,7 +175,7 @@ async function handler(
     const url = new URL(request.url);
     const asset = shell.assets.get(url.pathname);
     if (asset && !browser) return asset(request);
-    if (url.pathname !== "/") {
+    if (browser) {
       // A proxy can preserve Host or rewrite it to the listener. Only the
       // listener itself has an implicit HTTP origin.
       const origin = request.headers.get("origin");
@@ -153,13 +183,13 @@ async function handler(
         (local
           ? origin === url.origin || origins.has(origin)
           : origins.get(origin) === host);
-      if (!allowed || !browser) return new Response(null, { status: 403 });
+      if (!allowed) return new Response(null, { status: 403 });
       const session = sessions.get(url.pathname);
       if (!session) return new Response(null, { status: 404 });
       return session.connect(request, browser);
     }
     if (
-      browser || request.headers.get("sec-fetch-mode") !== "navigate" ||
+      request.headers.get("sec-fetch-mode") !== "navigate" ||
       request.headers.get("sec-fetch-dest") !== "document" ||
       !["none", "same-origin"].includes(
         request.headers.get("sec-fetch-site") ?? "",
@@ -168,6 +198,20 @@ async function handler(
       return new Response(null, { status: 403 });
     }
     const viewer = Number(url.searchParams.get("viewer"));
+    if (space) {
+      if (
+        !Number.isInteger(viewer) || viewer < 0 || viewer >= viewerCount ||
+        url.searchParams.has("instance")
+      ) {
+        return new Response(null, { status: 400 });
+      }
+      if (url.pathname === "/") {
+        return spaceIndex(space, routes, viewerCount, viewer);
+      }
+    }
+    const route = installed.get(url.pathname);
+    if (!route) return new Response(null, { status: 404 });
+    const { native, root, plans, bindings } = route;
     const hash = url.searchParams.has("instance")
       ? plans[Number(url.searchParams.get("instance"))]?.hash
       : root;
@@ -181,7 +225,7 @@ async function handler(
       signers,
     );
     const generation = crypto.randomUUID();
-    const live = "/live/" + generation;
+    const live = (space ? url.pathname : "") + "/live/" + generation;
     const session = relay(socket, () => sessions.delete(live));
     sessions.set(live, session);
     const window = prerenderWindow();
@@ -231,36 +275,21 @@ function nativeServer() {
   return new URL("debug/commonfabric-row-server", target);
 }
 
-/** Reserves the configured port for the shell and keeps the native port private. */
-export async function serve(signers?: SessionSigners) {
-  const args = parseArgs(Deno.args, {
-    string: ["dev-origin", "dev-principals", "_"],
-    collect: ["dev-origin"],
-    boolean: ["cache-assets"],
-    unknown(arg) {
-      if (arg.startsWith("-")) throw new Error("Unknown shell option.");
-      return true;
-    },
-  });
-  const [path] = args._;
-  if (!path || args._.length !== 1) {
-    throw new Error("Expected one config path.");
-  }
-  const { dev_origins, ...config } = JSON.parse(await Deno.readTextFile(path));
-  const origins = developmentOrigins(args["dev-origin"], dev_origins);
-  const principals = args["dev-principals"];
-  const match = typeof config.listen === "string" &&
-    /^127\.0\.0\.1:(\d+)$/.exec(config.listen);
-  if (!match || Number(match[1]) > 65535) {
-    throw new Error("Expected a loopback listener");
-  }
+/** Keeps each native listener private and ties its lifetime to the shell. */
+async function startNative(
+  resources: AsyncDisposableStack,
+  config: object,
+  principals: string | undefined,
+  command: string | URL,
+) {
   const local = await Deno.makeTempFile();
+  resources.defer(() => Deno.remove(local));
   await Deno.writeTextFile(
     local,
     JSON.stringify({ ...config, listen: "127.0.0.1:0" }),
   );
   const child = new Deno.Command(
-    nativeServer(),
+    command,
     {
       args: principals === undefined
         ? [local]
@@ -275,8 +304,7 @@ export async function serve(signers?: SessionSigners) {
   const stop = () => {
     if (running) child.kill("SIGTERM");
   };
-  Deno.addSignalListener("SIGTERM", stop);
-  Deno.addSignalListener("SIGINT", stop);
+
   const ready = Promise.withResolvers<string>();
   let listening = false;
   let log = "";
@@ -299,58 +327,147 @@ export async function serve(signers?: SessionSigners) {
       },
     }),
   );
-  try {
-    const handle = await handler(
-      await ready.promise,
-      dirname(path),
-      origins,
-      args["cache-assets"],
-      signers,
-    );
-    const server = createServer(async (input, output) => {
-      try {
-        const response = (await handle(input))!;
-        const body = await response.bytes();
-        output.writeHead(response.status, Object.fromEntries(response.headers));
-        output.end(body);
-      } catch (error) {
-        console.error(error);
-        output.writeHead(500).end();
-      }
-    });
-    server.on("upgrade", async (input, socket, head) => {
-      socket.on("error", () => socket.destroy());
-      try {
-        if (head.length) socket.unshift(head);
-        const denied = await handle(input, socket);
-        if (denied) {
-          socket.end(
-            "HTTP/1.1 " + denied.status + " Rejected\r\n" +
-              "Connection: close\r\nContent-Length: 0\r\n\r\n",
-          );
-        }
-      } catch (error) {
-        console.error(error);
-        socket.destroy();
-      }
-    });
-    server.on("error", (error) => {
-      console.error(error);
-      Deno.exitCode = 1;
-      stop();
-    });
-    server.listen(Number(match[1]), "127.0.0.1", () => {
-      const address = server.address();
-      if (address && typeof address === "object") {
-        console.error("Row shell listening on 127.0.0.1:" + address.port);
-      }
-    });
-    await child.status;
-    server.close();
-  } finally {
+  resources.defer(async () => {
     stop();
-    await Promise.all([child.status, drain, Deno.remove(local)]);
+    await Promise.all([child.status, drain]);
+  });
+  return { native: await ready.promise, status: child.status };
+}
+
+/** Reserves the configured port for the shell and keeps the native port private. */
+export async function serve(signers?: SessionSigners, argv = Deno.args) {
+  const args = parseArgs(argv, {
+    string: ["dev-origin", "dev-principals", "_"],
+    collect: ["dev-origin"],
+    boolean: ["cache-assets"],
+    unknown(arg) {
+      if (arg.startsWith("-")) throw new Error("Unknown shell option.");
+      return true;
+    },
+  });
+  const [path] = args._;
+  if (!path || args._.length !== 1) {
+    throw new Error("Expected one config path.");
   }
+  const { dev_origins, ...config } = JSON.parse(await Deno.readTextFile(path));
+  const origins = developmentOrigins(args["dev-origin"], dev_origins);
+  const principals = args["dev-principals"];
+  const match = typeof config.listen === "string" &&
+    /^127\.0\.0\.1:(\d+)$/.exec(config.listen);
+  if (!match || Number(match[1]) > 65535) {
+    throw new Error("Expected a loopback listener");
+  }
+  const multi = Object.hasOwn(config, "instances");
+  const routes = multi
+    ? spaceRoutes(dirname(path), config.space, config.instances)
+    : [{ path: "/", name: "", dir: dirname(path), fixture: false }];
+  const count = signers?.viewers.length ?? Number(principals ?? 2);
+  if (multi && (!Number.isInteger(count) || count < 1 || count > 64)) {
+    throw new Error("Expected between 1 and 64 development viewers.");
+  }
+  const build = await sharedBuild(routes);
+  await using resources = new AsyncDisposableStack();
+  const shutdown = Promise.withResolvers<void>();
+  const stop = () => shutdown.resolve();
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    Deno.addSignalListener(signal, stop);
+    resources.defer(() => Deno.removeSignalListener(signal, stop));
+  }
+  let fixture: { dir: string; command: string } | undefined;
+  if (routes.some((route) => route.fixture)) {
+    if (count !== 2 || signers) {
+      throw new Error("Fixtures require two development viewers.");
+    }
+    const dir = await Deno.makeTempDir();
+    resources.defer(() => Deno.remove(dir, { recursive: true }));
+    const loader = await buildFixture(
+      dir,
+      fromFileUrl(new URL("./fixtures.rs", import.meta.url)),
+    );
+    fixture = { dir, command: loader.fixture };
+  }
+  const running = [];
+  const databases = new Set<string>();
+  for (const route of routes) {
+    const settings = multi
+      ? JSON.parse(await Deno.readTextFile(join(route.dir, "server.json")))
+      : config;
+    if (route.fixture && fixture) {
+      // Seeded rows refer to the ephemeral signers of this launch.
+      settings.database = join(fixture.dir, running.length + ".db");
+    }
+    if (multi) {
+      const database = resolve(settings.database);
+      if (databases.has(database)) {
+        throw new Error("Each instance needs its own database.");
+      }
+      databases.add(database);
+    }
+    // Only the outer shell accepts proxy origins.
+    delete settings.dev_origins;
+    const child = await startNative(
+      resources,
+      settings,
+      multi && !signers ? String(count) : principals,
+      route.fixture && fixture ? fixture.command : nativeServer(),
+    );
+    running.push({ ...route, ...child });
+  }
+  const handle = await handler(
+    running,
+    build,
+    origins,
+    args["cache-assets"],
+    multi ? config.space : undefined,
+    count,
+    signers,
+  );
+  const server = createServer(async (input, output) => {
+    try {
+      const response = (await handle(input))!;
+      const body = await response.bytes();
+      output.writeHead(response.status, Object.fromEntries(response.headers));
+      output.end(body);
+    } catch (error) {
+      console.error(error);
+      output.writeHead(500).end();
+    }
+  });
+  server.on("upgrade", async (input, socket, head) => {
+    socket.on("error", () => socket.destroy());
+    try {
+      if (head.length) socket.unshift(head);
+      const denied = await handle(input, socket);
+      if (denied) {
+        socket.end(
+          "HTTP/1.1 " + denied.status + " Rejected\r\n" +
+            "Connection: close\r\nContent-Length: 0\r\n\r\n",
+        );
+      }
+    } catch (error) {
+      console.error(error);
+      socket.destroy();
+    }
+  });
+  server.on("error", (error) => {
+    console.error(error);
+    Deno.exitCode = 1;
+    stop();
+  });
+  server.listen(Number(match[1]), "127.0.0.1", () => {
+    const address = server.address();
+    if (address && typeof address === "object") {
+      console.error("Row shell listening on 127.0.0.1:" + address.port);
+    }
+  });
+  resources.defer(() => {
+    server.close();
+  });
+  const exit = await Promise.race([
+    shutdown.promise,
+    ...running.map((route) => route.status),
+  ]);
+  if (exit) throw new Error("Native server exited with code " + exit.code);
 }
 
 if (import.meta.main) await serve();

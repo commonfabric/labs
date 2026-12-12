@@ -305,6 +305,7 @@ export async function importTopics(
   dir: string,
   topics: SnapshotTopic[],
   exercise?: (origin: string) => Promise<void>,
+  compiler: "ts" | "rust" = "ts",
 ) {
   const database = resolve(dir, "space.sqlite");
   await Deno.mkdir(dir, { recursive: true });
@@ -316,6 +317,9 @@ export async function importTopics(
     dir,
     "127.0.0.1:0",
     resolve(root, "runtime/row-client/demo/topics.json"),
+    false,
+    undefined,
+    compiler,
   );
   const config = args.at(-1)!;
   const plan = resolve(dir, "topics.plan");
@@ -368,14 +372,20 @@ export async function importTopics(
 }
 
 if (import.meta.main) {
-  const { snapshot, out, limit } = parseArgs(Deno.args, {
-    string: ["snapshot", "out", "limit"],
+  const { snapshot, out, limit, compiler } = parseArgs(Deno.args, {
+    string: ["snapshot", "out", "limit", "compiler"],
+    default: { compiler: "ts" },
   });
+  if (compiler !== "rust" && compiler !== "ts") {
+    throw new Error("Expected `--compiler=rust` or `--compiler=ts`.");
+  }
   if (!snapshot || !out) {
     throw new Error("Expected --snapshot FILE --out DIR [--limit N]");
   }
   await importTopics(
     out,
     await readTopics(snapshot, limit === undefined ? undefined : Number(limit)),
+    undefined,
+    compiler,
   );
 }

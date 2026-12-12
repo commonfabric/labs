@@ -3,7 +3,7 @@
 import { parseArgs } from "@std/cli/parse-args";
 import { fromFileUrl, resolve } from "@std/path";
 
-import { buildShell } from "../src/boot/assets.ts";
+import { buildShell, scriptData } from "../src/boot/assets.ts";
 import type { BrowserArtifact, BrowserLock } from "./browser-artifact.ts";
 import { compileRust } from "./rust-compiler.ts";
 
@@ -214,10 +214,16 @@ export async function build(
   const { js, worker } = await buildShell();
   await Deno.writeFile(resolve(assets, "main.js"), js);
   await Deno.writeFile(resolve(assets, "worker.js"), worker);
-  // The snapshot importer launches the native server directly.
+  // A static page can subscribe to a different installed executable by index.
+  const rootPlan = plans[0];
+  const editors = "localEditors" in rootPlan
+    ? scriptData({ hash: rootPlan.hash, localEditors: rootPlan.localEditors })
+    : "{}";
   await Deno.writeTextFile(
     resolve(assets, "index.html"),
-    '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',
+    '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main>' +
+      `<script id="editors" type="application/json">${editors}</script>` +
+      '<script type=module src="/main.js"></script>',
   );
   const config = resolve(output, "server.json");
   await Deno.writeTextFile(

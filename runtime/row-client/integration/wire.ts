@@ -25,7 +25,7 @@ export async function withProxy<T>(
       request += chunk.toString("latin1");
       if (!request.includes("\r\n\r\n")) return;
       browser.off("data", headers);
-      if (request.startsWith("GET /live/")) {
+      if (/^GET \/(?:[^/ ]+\/[^/ ]+\/)?live\//.test(request)) {
         const inbound: Buffer[] = [];
         const outbound: Buffer[] = [];
         streams.set(request.split(" ")[1], { inbound, outbound });
