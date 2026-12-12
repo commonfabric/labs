@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+commonfabric-core-exec = { path = "../exec" }
+commonfabric-core-store = { path = "../store", default-features = false }
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-oplib = { path = "../oplib" }

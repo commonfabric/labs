@@ -1,4 +1,4 @@
-# Compiled-row M1 byte ABI
+# Compiled-row byte ABI
 
 The Rust library and WebAssembly exports use the same v1 frames. A frame starts
 with the five bytes `CRAB\x01`. The called entry point determines the rest of
@@ -127,3 +127,8 @@ boundaries.
 
 From the repository root, run the replay and UTF-16 mutant check with
 `bash runtime/core/tests/two_builds/run.sh`.
+
+## Browser exports
+
+The [browser wire contract](browser-wire.md) describes session deliveries,
+gestures, frame ticks, and render batches.

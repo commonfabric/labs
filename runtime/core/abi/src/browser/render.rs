@@ -1,0 +1,342 @@
+//! Binary representation of the renderer's template and change IR.
+
+use commonfabric_core_exec::{
+    Datum,
+    render::{Change, InstanceRef, ListRef, Parent, Registration, RenderBatch},
+};
+use commonfabric_core_ir::{identity::Id, plan::*};
+
+use super::{Reader, Writer, output_value};
+use crate::{Error, Result};
+
+pub(super) fn read_instance(read: &mut Reader<'_>, depth: usize) -> Result<InstanceRef> {
+    if depth >= 32 {
+        return Err(Error::Limit);
+    }
+    match read.byte()? {
+        0 => Ok(InstanceRef::Explicit(read.u32()?)),
+        1 => Ok(InstanceRef::Region(
+            Box::new(read_instance(read, depth + 1)?),
+            read.u32()?,
+        )),
+        _ => Err(Error::Encoding),
+    }
+}
+
+fn instance(write: &mut Writer, instance: &InstanceRef) -> Result<()> {
+    match instance {
+        InstanceRef::Explicit(id) => {
+            write.byte(0)?;
+            write.u32(*id)
+        }
+        InstanceRef::Region(parent, region) => {
+            write.byte(1)?;
+            self::instance(write, parent)?;
+            write.u32(*region)
+        }
+    }
+}
+
+fn list_ref(write: &mut Writer, list: &ListRef) -> Result<()> {
+    instance(write, &list.instance)?;
+    write.u32(list.list)
+}
+
+fn optional_id(write: &mut Writer, id: &Option<Id>) -> Result<()> {
+    write.byte(u8::from(id.is_some()))?;
+    if let Some(id) = id {
+        write.bytes(id.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn optional_number(write: &mut Writer, id: Option<u32>) -> Result<()> {
+    write.byte(u8::from(id.is_some()))?;
+    if let Some(id) = id {
+        write.u32(id)?;
+    }
+    Ok(())
+}
+
+pub(super) fn batch(write: &mut Writer, batch: &RenderBatch) -> Result<()> {
+    write.len(batch.templates.len())?;
+    for template in &batch.templates {
+        registration(write, template)?;
+    }
+    write.len(batch.changes.len())?;
+    for change in &batch.changes {
+        self::change(write, change)?;
+    }
+    Ok(())
+}
+
+fn change(write: &mut Writer, change: &Change) -> Result<()> {
+    match change {
+        Change::Mount {
+            instance,
+            plan,
+            template,
+            parent,
+        } => {
+            write.byte(0)?;
+            write.u32(*instance)?;
+            write.bytes(&plan.0)?;
+            write.u32(template.0)?;
+            match parent {
+                Parent::Root => write.byte(0),
+                Parent::ListItem(list) => {
+                    write.byte(1)?;
+                    list_ref(write, list)
+                }
+            }
+        }
+        Change::Unmount { instance: target } => {
+            write.byte(1)?;
+            instance(write, target)
+        }
+        Change::SetHole {
+            instance: target,
+            hole,
+            value,
+        } => {
+            write.byte(2)?;
+            instance(write, target)?;
+            write.u32(hole.0)?;
+            output_value(write, &value.value, 0)
+        }
+        Change::SetRegion {
+            instance: target,
+            region,
+            arm,
+        } => {
+            write.byte(3)?;
+            instance(write, target)?;
+            write.u32(*region)?;
+            optional_number(write, *arm)
+        }
+        Change::ListInsert {
+            list,
+            key,
+            before,
+            item,
+        } => {
+            write.byte(4)?;
+            list_ref(write, list)?;
+            write.bytes(key.as_bytes())?;
+            optional_id(write, before)?;
+            write.u32(*item)
+        }
+        Change::ListMove { list, key, before } => {
+            write.byte(5)?;
+            list_ref(write, list)?;
+            write.bytes(key.as_bytes())?;
+            optional_id(write, before)
+        }
+        Change::ListRemove { list, key } => {
+            write.byte(6)?;
+            list_ref(write, list)?;
+            write.bytes(key.as_bytes())
+        }
+        Change::Rekey { list, from, to } => {
+            write.byte(7)?;
+            list_ref(write, list)?;
+            write.bytes(from.as_bytes())?;
+            write.bytes(to.as_bytes())
+        }
+        Change::Refused { event } => {
+            write.byte(8)?;
+            write.byte(u8::from(event.is_some()))?;
+            if let Some(event) = event {
+                super::blob_out(write, event)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
+    write.bytes(&registration.plan.0)?;
+    write.u32(registration.id.0)?;
+    write.u32(registration.definition.view.0)?;
+    node(write, &registration.definition.root)?;
+    write.len(registration.definition.holes.len())?;
+    for (id, hole) in &registration.definition.holes {
+        write.u32(id.0)?;
+        write.u32(hole.field.0)?;
+        write.u32(hole.ty.0)?;
+        match &hole.sink {
+            SinkClass::Text => write.byte(0)?,
+            SinkClass::Attribute => write.byte(1)?,
+            SinkClass::Url => write.byte(2)?,
+            SinkClass::Style => write.byte(3)?,
+            SinkClass::Trusted { policy } => {
+                write.byte(4)?;
+                write.u32(policy.0)?;
+            }
+            SinkClass::ComponentProperty { property } => {
+                write.byte(5)?;
+                write.text(&property.to_utf16())?;
+            }
+        }
+    }
+    write.len(registration.constants.len())?;
+    let labels = commonfabric_core_kernel::LabelDictionary::new();
+    let label = labels.public();
+    for (id, value) in &registration.constants {
+        write.u32(id.0)?;
+        let value = constant(value, &label)?;
+        output_value(write, &value.value, 0)?;
+    }
+    Ok(())
+}
+
+fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
+    match node {
+        TemplateNode::Element {
+            tag,
+            attributes,
+            children,
+            events,
+        }
+        | TemplateNode::Component {
+            component: tag,
+            properties: attributes,
+            children,
+            events,
+        } => {
+            write.byte(if matches!(node, TemplateNode::Element { .. }) {
+                0
+            } else {
+                7
+            })?;
+            write.text(&tag.to_utf16())?;
+            write.len(attributes.len())?;
+            for (name, attr) in attributes {
+                write.text(&name.to_utf16())?;
+                match attr {
+                    Attribute::Constant { value } => {
+                        write.byte(0)?;
+                        write.u32(value.0)?;
+                    }
+                    Attribute::Hole { hole } => {
+                        write.byte(1)?;
+                        write.u32(hole.0)?;
+                    }
+                }
+            }
+            write.len(events.len())?;
+            for (name, binding) in events {
+                write.text(&name.to_utf16())?;
+                event(write, binding)?;
+            }
+            child_nodes(write, children)
+        }
+        TemplateNode::Text { value } => {
+            write.byte(1)?;
+            write.text(&value.to_utf16())
+        }
+        TemplateNode::Hole { hole } => {
+            write.byte(2)?;
+            write.u32(hole.0)
+        }
+        TemplateNode::Region {
+            selector,
+            arms,
+            default,
+        } => {
+            write.byte(3)?;
+            write.u32(selector.0)?;
+            write.len(arms.len())?;
+            for (tag, arm) in arms {
+                write.u32(*tag)?;
+                write.u32(arm.0)?;
+            }
+            optional_number(write, default.map(|id| id.0))
+        }
+        TemplateNode::List { view, item, .. } => {
+            write.byte(4)?;
+            write.u32(view.0)?;
+            write.u32(item.0)
+        }
+        TemplateNode::Application { sub_plan, .. } => {
+            write.byte(5)?;
+            write.u32(sub_plan.0)
+        }
+        TemplateNode::Fragment { children } => {
+            write.byte(6)?;
+            child_nodes(write, children)
+        }
+        TemplateNode::MemberView {
+            member,
+            interface,
+            view,
+        } => {
+            write.byte(8)?;
+            write.u32(member.0)?;
+            write.u32(interface.0)?;
+            write.u32(view.0)
+        }
+    }
+}
+
+fn child_nodes(write: &mut Writer, children: &[TemplateNode]) -> Result<()> {
+    write.len(children.len())?;
+    for child in children {
+        node(write, child)?;
+    }
+    Ok(())
+}
+
+fn event(write: &mut Writer, binding: &EventBinding) -> Result<()> {
+    match binding.target {
+        EventBindingTarget::Handler { handler } => {
+            write.byte(0)?;
+            write.u32(handler.0)?;
+        }
+        EventBindingTarget::VerbRef { .. } => write.byte(1)?,
+        EventBindingTarget::FieldRef { .. } => write.byte(2)?,
+    }
+    write.u32(binding.argument_row_type.0)?;
+    write.len(binding.arguments.len())?;
+    for (field, arg) in &binding.arguments {
+        write.u32(field.0)?;
+        match arg {
+            EventArgument::Column { field } => {
+                write.byte(0)?;
+                write.u32(field.0)?;
+            }
+            EventArgument::Compute { function } => {
+                write.byte(1)?;
+                write.u32(function.0)?;
+            }
+            EventArgument::Handle { name } => {
+                write.byte(2)?;
+                write.text(&name.to_utf16())?;
+            }
+            EventArgument::Constant { value } => {
+                write.byte(3)?;
+                write.u32(value.0)?;
+            }
+            EventArgument::Payload { name } => {
+                write.byte(4)?;
+                write.text(&name.to_utf16())?;
+            }
+        }
+    }
+    match &binding.prediction {
+        Prediction::ConfirmedOnly => write.byte(0),
+        Prediction::Predict { holes } => {
+            write.byte(1)?;
+            write.len(holes.len())?;
+            for hole in holes {
+                write.u32(hole.0)?;
+            }
+            Ok(())
+        }
+        Prediction::SessionLocal => write.byte(2),
+    }
+}
+
+fn constant(value: &Literal, label: &commonfabric_core_kernel::TimedLabel) -> Result<Datum> {
+    Ok(commonfabric_core_exec::eval::constant_datum(value, label))
+}

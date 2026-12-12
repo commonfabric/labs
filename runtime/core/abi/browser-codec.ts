@@ -1,0 +1,462 @@
+/** Adapts the browser CRAB payloads to the row-client host and renderer. */
+
+import {
+  type Bytes,
+  decodeClientMessage,
+  FrameReader,
+  FrameWriter,
+} from "../../row-client/src/protocol/mod.ts";
+import type {
+  HostCoreCodec,
+  RenderBatch,
+  SubmitResult,
+} from "../../row-client/src/host/core-codec.ts";
+import type {
+  Attribute,
+  Change,
+  EventArgument,
+  EventBinding,
+  Hole,
+  InstanceRef,
+  ListRef,
+  MountParent,
+  RenderEvent,
+  SinkClass,
+  TemplateNode,
+} from "../../row-client/src/render/mod.ts";
+
+function optional<T>(read: FrameReader, parse: () => T): T | undefined {
+  return read.bool() ? parse() : undefined;
+}
+
+function entries<K, V>(
+  read: FrameReader,
+  key: () => K,
+  value: () => V,
+): Map<K, V> {
+  const items = read.list(() => [key(), value()] as const);
+  const values = new Map(items);
+  if (values.size !== items.length) throw new TypeError("Duplicate field");
+  return values;
+}
+
+function instance(read: FrameReader, depth = 0): InstanceRef {
+  if (depth >= 32) throw new RangeError("Instance path too long");
+  const tag = read.u8();
+  if (tag === 0) return read.u32();
+  if (tag === 1) {
+    return { instance: instance(read, depth + 1), region: read.u32() };
+  }
+  throw new TypeError("Invalid instance tag");
+}
+
+function writeInstance(
+  write: FrameWriter,
+  target: InstanceRef,
+  depth = 0,
+): void {
+  if (depth >= 32) throw new RangeError("Instance path too long");
+  if (typeof target === "number") {
+    write.u8(0);
+    write.u32(target);
+  } else {
+    write.u8(1);
+    writeInstance(write, target.instance, depth + 1);
+    write.u32(target.region);
+  }
+}
+
+function listRef(read: FrameReader): ListRef {
+  return { instance: instance(read), list: read.u32() };
+}
+
+function rowId(read: FrameReader): string {
+  return read.bytes(32).toHex();
+}
+
+function parent(read: FrameReader): MountParent {
+  switch (read.u8()) {
+    case 0:
+      return { kind: "root" };
+    case 1:
+      return { kind: "list-item", list: listRef(read) };
+    default:
+      throw new TypeError("Invalid parent tag");
+  }
+}
+
+function value(read: FrameReader, depth = 0): unknown {
+  if (depth >= 32) throw new RangeError("Value nesting too deep");
+  switch (read.u8()) {
+    case 0:
+      return undefined;
+    case 1:
+      return read.bool();
+    case 2:
+      return BigInt.asIntN(64, read.u64());
+    case 3:
+      return read.f64();
+    case 4:
+      return read.text();
+    case 5:
+      return read.blob();
+    case 6:
+      return null;
+    case 7:
+      return read.u32();
+    case 8:
+      return read.list(() => value(read, depth + 1));
+    case 9:
+      return Object.fromEntries(
+        entries(read, () => read.u32(), () => value(read, depth + 1)),
+      );
+    case 10:
+      return { relation: read.u32(), id: rowId(read) };
+    case 11:
+      return Object.fromEntries(
+        entries(read, () => read.text(), () => value(read, depth + 1)),
+      );
+    case 12:
+      return { tag: read.u32(), payload: value(read, depth + 1) };
+    case 13:
+      return { coefficient: BigInt.asIntN(64, read.u64()), scale: read.u32() };
+    case 14:
+    case 15:
+      return BigInt.asIntN(64, read.u64());
+    case 16:
+      return new Map(
+        read.list(() => [value(read, depth + 1), value(read, depth + 1)]),
+      );
+    case 17: {
+      const origin = optional(read, () => rowId(read));
+      const components = Uint32Array.from(read.list(() => read.u32()));
+      return { origin, components: new Float32Array(components.buffer) };
+    }
+    case 18:
+      return ["pending", "syncing", "refused", "error", "obsolete"][read.u8()];
+    default:
+      throw new TypeError("Invalid value tag");
+  }
+}
+
+function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
+  if (depth >= 32) throw new RangeError("Value nesting too deep");
+  if (value === undefined) {
+    write.u8(0);
+  } else if (typeof value === "boolean") {
+    write.u8(1);
+    write.bool(value);
+  } else if (typeof value === "bigint") {
+    if (BigInt.asIntN(64, value) !== value) {
+      throw new RangeError("Integer outside i64");
+    }
+    write.u8(2);
+    write.u64(BigInt.asUintN(64, value));
+  } else if (typeof value === "number") {
+    write.u8(3);
+    write.f64(value);
+  } else if (typeof value === "string") {
+    write.u8(4);
+    write.text(value);
+  } else if (Array.isArray(value)) {
+    write.u8(8);
+    write.list(value, (item: unknown) => writeValue(write, item, depth + 1));
+  } else {
+    throw new TypeError("Invalid gesture value");
+  }
+}
+
+function change(read: FrameReader): Change {
+  const before = () => {
+    const key = optional(read, () => rowId(read));
+    return key === undefined ? {} : { before: key };
+  };
+  switch (read.u8()) {
+    case 0:
+      return {
+        kind: "Mount",
+        instance: read.u32(),
+        templateKey: { planHash: rowId(read), templateId: read.u32() },
+        parent: parent(read),
+      };
+    case 1:
+      return { kind: "Unmount", instance: instance(read) };
+    case 2:
+      return {
+        kind: "SetHole",
+        instance: instance(read),
+        hole: read.u32(),
+        value: value(read),
+      };
+    case 3:
+      return {
+        kind: "SetRegion",
+        instance: instance(read),
+        region: read.u32(),
+        arm: optional(read, () => read.u32()),
+      };
+    case 4:
+      return {
+        kind: "ListInsert",
+        list: listRef(read),
+        key: rowId(read),
+        ...before(),
+        item: read.u32(),
+      };
+    case 5:
+      return {
+        kind: "ListMove",
+        list: listRef(read),
+        key: rowId(read),
+        ...before(),
+      };
+    case 6:
+      return { kind: "ListRemove", list: listRef(read), key: rowId(read) };
+    case 7:
+      return {
+        kind: "Rekey",
+        list: listRef(read),
+        from: rowId(read),
+        to: rowId(read),
+      };
+    case 8:
+      return {
+        kind: "Refused",
+        event: optional(read, () => read.identifier()),
+        reason: "refused",
+      };
+    default:
+      throw new TypeError("Invalid render command tag");
+  }
+}
+
+function attribute(read: FrameReader): Attribute {
+  switch (read.u8()) {
+    case 0:
+      return { kind: "Constant", value: read.u32() };
+    case 1:
+      return { kind: "Hole", hole: read.u32() };
+    default:
+      throw new TypeError("Invalid attribute tag");
+  }
+}
+
+function argument(read: FrameReader): EventArgument {
+  switch (read.u8()) {
+    case 0:
+      return { kind: "Column", field: read.u32() };
+    case 1:
+      return { kind: "Compute", function: read.u32() };
+    case 2:
+      return { kind: "Handle", name: read.text() };
+    case 3:
+      return { kind: "Constant", value: read.u32() };
+    case 4:
+      return { kind: "Payload", name: read.text() };
+    default:
+      throw new TypeError("Invalid argument tag");
+  }
+}
+
+function binding(read: FrameReader): EventBinding {
+  const tag = read.u8();
+  let target: EventBinding["target"];
+  switch (tag) {
+    case 0:
+      target = { kind: "Handler", handler: read.u32() };
+      break;
+    case 1:
+      target = { kind: "VerbRef", reference: undefined };
+      break;
+    case 2:
+      target = { kind: "FieldRef", reference: undefined };
+      break;
+    default:
+      throw new TypeError("Invalid binding tag");
+  }
+  const argument_row_type = read.u32();
+  const args = entries(read, () => read.u32(), () => argument(read));
+  let prediction: EventBinding["prediction"];
+  switch (read.u8()) {
+    case 0:
+      prediction = { kind: "ConfirmedOnly" };
+      break;
+    case 1:
+      prediction = {
+        kind: "Predict",
+        holes: new Set(read.list(() => read.u32())),
+      };
+      break;
+    case 2:
+      prediction = { kind: "SessionLocal" };
+      break;
+    default:
+      throw new TypeError("Invalid prediction tag");
+  }
+  return {
+    target,
+    argument_row_type,
+    arguments: args,
+    prediction,
+    lookups: [],
+    session_reads: new Set(),
+  };
+}
+
+function node(read: FrameReader, depth = 0): TemplateNode {
+  if (depth >= 64) throw new RangeError("Template nesting too deep");
+  const children = () => read.list(() => node(read, depth + 1));
+  const tag = read.u8();
+  switch (tag) {
+    case 0:
+    case 7: {
+      const name = read.text();
+      const attributes = entries(
+        read,
+        () => read.text(),
+        () => attribute(read),
+      );
+      const events = entries(read, () => read.text(), () => binding(read));
+      return tag === 0
+        ? {
+          kind: "Element",
+          tag: name,
+          attributes,
+          events,
+          children: children(),
+        }
+        : {
+          kind: "Component",
+          component: name,
+          properties: attributes,
+          events,
+          children: children(),
+        };
+    }
+    case 1:
+      return { kind: "Text", value: read.text() };
+    case 2:
+      return { kind: "Hole", hole: read.u32() };
+    case 3: {
+      const selector = read.u32();
+      const arms = entries(read, () => read.u32(), () => read.u32());
+      const fallback = optional(read, () => read.u32());
+      return {
+        kind: "Region",
+        selector,
+        arms,
+        ...(fallback === undefined ? {} : { default: fallback }),
+      };
+    }
+    case 4:
+      return {
+        kind: "List",
+        view: read.u32(),
+        item: read.u32(),
+        window: undefined,
+        key: undefined,
+      };
+    case 5:
+      return { kind: "Application", sub_plan: read.u32(), bindings: new Map() };
+    case 6:
+      return { kind: "Fragment", children: children() };
+    case 8:
+      return {
+        kind: "MemberView",
+        member: read.u32(),
+        interface: read.u32(),
+        view: read.u32(),
+      };
+    default:
+      throw new TypeError("Invalid template node tag");
+  }
+}
+
+function sink(read: FrameReader): SinkClass {
+  switch (read.u8()) {
+    case 0:
+      return { kind: "Text" };
+    case 1:
+      return { kind: "Attribute" };
+    case 2:
+      return { kind: "Url" };
+    case 3:
+      return { kind: "Style" };
+    case 4:
+      return { kind: "Trusted", policy: read.u32() };
+    case 5:
+      return { kind: "ComponentProperty", property: read.text() };
+    default:
+      throw new TypeError("Invalid sink tag");
+  }
+}
+
+function hole(read: FrameReader): Hole {
+  return { field: read.u32(), ty: read.u32(), sink: sink(read) };
+}
+
+function batch(read: FrameReader): RenderBatch {
+  const templates = read.list(() => {
+    const key = { planHash: rowId(read), templateId: read.u32() };
+    const view = read.u32();
+    const root = node(read);
+    const holes = entries(read, () => read.u32(), () => hole(read));
+    const constants = entries(read, () => read.u32(), () => value(read));
+    return { key, definition: { view, root, holes }, constants };
+  });
+  return { templates, changes: read.list(() => change(read)) };
+}
+
+function gestures(
+  write: FrameWriter,
+  values: Readonly<Record<string, unknown>>,
+) {
+  write.list(Object.entries(values), ([name, value]) => {
+    write.text(name);
+    writeValue(write, value);
+  });
+}
+
+/** Encodes and decodes the browser core's v1 payloads for RowClientHost. */
+export const browserCoreCodec: HostCoreCodec = {
+  encodeGesture(event: RenderEvent): Bytes {
+    const write = new FrameWriter();
+    writeInstance(write, event.instance);
+    write.u32(event.bindingIndex);
+    write.text(event.eventType);
+    gestures(write, event.handles);
+    gestures(write, event.payload ?? {});
+    return write.finish();
+  },
+
+  decodeSubmit(payload: Bytes): SubmitResult {
+    const read = new FrameReader(payload, "payload");
+    const render = batch(read);
+    if (!read.bool()) {
+      read.end();
+      return render;
+    }
+    const subId = read.u32();
+    const event = decodeClientMessage(read.blob());
+    read.end();
+    if (event.kind !== "event") throw new TypeError("Expected core event");
+    return { ...render, subId, event };
+  },
+
+  decodeChanges(payload: Bytes): RenderBatch {
+    const read = new FrameReader(payload, "payload");
+    const render = batch(read);
+    read.end();
+    return render;
+  },
+
+  decodeHeldPlanHashes(payload: Bytes): readonly string[] {
+    const read = new FrameReader(payload, "payload");
+    const hashes = read.list(() => rowId(read));
+    read.end();
+    if (hashes.some((hash, index) => index > 0 && hashes[index - 1]! >= hash)) {
+      throw new TypeError("Unsorted or duplicate plan hashes");
+    }
+    return hashes;
+  },
+};

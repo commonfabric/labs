@@ -1,0 +1,18 @@
+[package]
+name = "commonfabric-core-exec"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+commonfabric-core-ir = { path = "../ir" }
+commonfabric-core-kernel = { path = "../kernel" }
+commonfabric-core-oplib = { path = "../oplib" }
+commonfabric-core-reference = { path = "../reference" }
+commonfabric-core-verify = { path = "../verify" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-store = { path = "../store" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+commonfabric-core-store = { path = "../store", default-features = false }

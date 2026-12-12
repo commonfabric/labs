@@ -1,0 +1,383 @@
+//! Evaluation of verified plans over one authenticated snapshot.
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_reference::plan_exec::{
+    Environment, LibraryOp, Run, SnapshotReader, Staged, interpret, interpret_handler,
+};
+
+use crate::{Datum, Refusal, RowKey, Value, VerifiedPlan, World, cfc::Session};
+
+mod library;
+mod order;
+mod query;
+mod types;
+
+pub use query::{OutputRow, QueryOutput};
+
+/// Work measured by the caller of the recomputing evaluator.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EvalCounters {
+    pub rows_scanned: u64,
+    pub rows_returned: u64,
+    pub lookups: u64,
+    pub function_steps: u64,
+    pub query_evaluations: u64,
+}
+
+/// One row's version and the label of the writes that advanced it.
+pub struct RowVersion {
+    pub version: i64,
+    pub label: TimedLabel,
+}
+
+/// An optimistic precondition on the version of a row.
+pub struct VersionGuard {
+    pub row: RowKey,
+    pub expected: i64,
+}
+
+/// Authenticated reads of bindings that belong to other plan instances.
+pub trait QueryBindings {
+    /// Resolves one input's parameters against the current snapshot.
+    fn input(
+        &self,
+        input: InputId,
+        parameters: &BTreeMap<ParameterId, Datum>,
+    ) -> Result<QueryOutput, Refusal>;
+
+    /// Resolves a point reference within a field-owned collection.
+    fn collection_point(&self, field: &FieldUse, reference: &Datum)
+    -> Result<QueryOutput, Refusal>;
+
+    /// Resolves sub-pattern and member projections for the supplied input rows.
+    fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal>;
+}
+
+/// Snapshot inputs resolved by the authenticated execution host.
+pub struct Evaluator<'a> {
+    plan: &'a ExecutablePlan,
+    pub world: &'a World,
+    pub session: &'a Session,
+    pub identity: &'a SpaceIdentity,
+    pub reader: Option<&'a dyn SnapshotReader>,
+    pub query_bindings: Option<&'a dyn QueryBindings>,
+    pub bindings: &'a BTreeMap<InputId, Vec<OutputRow>>,
+    pub policies: Option<&'a BTreeMap<PolicyId, TimedLabel>>,
+    pub writer_authority: &'a BTreeMap<RelationId, TimedLabel>,
+    library: BTreeMap<LibraryOpId, LibraryOp>,
+}
+
+impl<'a> Evaluator<'a> {
+    /// Starts an evaluator from a verifier-issued handle.
+    pub fn new(
+        plan: &VerifiedPlan<'a>,
+        world: &'a World,
+        session: &'a Session,
+        identity: &'a SpaceIdentity,
+        bindings: &'a BTreeMap<InputId, Vec<OutputRow>>,
+        writer_authority: &'a BTreeMap<RelationId, TimedLabel>,
+    ) -> Self {
+        Self {
+            plan: plan.executable(),
+            world,
+            session,
+            identity,
+            bindings,
+            policies: None,
+            writer_authority,
+            reader: None,
+            query_bindings: None,
+            library: library::bootstrap(),
+        }
+    }
+
+    /// Returns the verified executable used for this snapshot.
+    pub fn plan(&self) -> &'a ExecutablePlan {
+        self.plan
+    }
+
+    /// Computes one query, using caller arguments in the declared signature order.
+    pub fn query(
+        &self,
+        query: QueryId,
+        arguments: &[Datum],
+        labels: &mut LabelDictionary,
+        budget: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<QueryOutput, Refusal> {
+        query::recompute(self, query, arguments, labels, budget, counters)
+    }
+
+    pub(crate) fn view_label(
+        &self,
+        expr: &LabelExpr,
+        query: QueryId,
+        args: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> Result<TimedLabel, Refusal> {
+        match expr {
+            LabelExpr::Dynamic => Ok(labels.public()),
+            LabelExpr::Declared { policy } => self
+                .policies
+                .and_then(|labels| labels.get(policy))
+                .cloned()
+                .ok_or(Refusal::Refused),
+            LabelExpr::Field { field } => self
+                .world
+                .field_labels
+                .get(&(field.relation, field.field))
+                .cloned()
+                .ok_or(Refusal::Refused),
+            LabelExpr::Existence { relation } => self
+                .world
+                .existence
+                .get(relation)
+                .cloned()
+                .ok_or(Refusal::Refused),
+            LabelExpr::Context { value } => match value {
+                ContextValue::Principal => Ok(self.session.principal_label()),
+                ContextValue::Time => Ok(labels.public()),
+                _ => self
+                    .world
+                    .context
+                    .get(value)
+                    .map(|value| value.label.clone())
+                    .ok_or(Refusal::Refused),
+            },
+            LabelExpr::Param { parameter } => {
+                let definition = self.plan().queries.get(&query).ok_or(Refusal::Refused)?;
+                let mut caller = args.iter();
+                for param in &definition.parameters {
+                    let value = match param.source {
+                        ParameterSource::Caller => caller.next().cloned(),
+                        _ => self.session.parameter(&param.source, labels).or_else(|| {
+                            self.world.query_parameters.get(&(query, param.id)).cloned()
+                        }),
+                    };
+                    if param.id == *parameter {
+                        return value.map(|value| value.label).ok_or(Refusal::Refused);
+                    }
+                }
+                Err(Refusal::Refused)
+            }
+            LabelExpr::Join { terms } => {
+                let mut result = None;
+                for term in terms {
+                    let operand = self.view_label(term, query, args, labels)?;
+                    result = Some(match result {
+                        Some(previous) => labels
+                            .join_ids(&previous, &operand)
+                            .map_err(|_| Refusal::Refused)?,
+                        None => operand,
+                    });
+                }
+                Ok(result.unwrap_or_else(|| labels.public()))
+            }
+        }
+    }
+
+    /// Checks preconditions against versions resolved at the evaluator's snapshot.
+    pub fn check_versions(
+        &self,
+        guards: &[VersionGuard],
+        versions: &BTreeMap<RowKey, RowVersion>,
+        labels: &mut LabelDictionary,
+    ) -> Result<(), Refusal> {
+        for guard in guards {
+            let seen = versions.get(&guard.row).ok_or(Refusal::Refused)?;
+            if !labels
+                .can_access_id(self.session.clearance(), &seen.label)
+                .map_err(|_| Refusal::Refused)?
+                || seen.version != guard.expected
+            {
+                return Err(Refusal::Refused);
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs an event and returns its admitted overlay to the transaction owner.
+    pub fn handler(
+        &self,
+        handler: HandlerId,
+        args: Vec<Datum>,
+        ingress: u64,
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Result<Vec<Staged>, Refusal> {
+        let definition = self.plan().handlers.get(&handler).ok_or(Refusal::Missing)?;
+        if let Some(policy) = definition
+            .exported_verb
+            .and_then(|verb| self.plan().interface.verbs.get(&verb))
+            .and_then(|verb| verb.caller_requirements)
+        {
+            let label = self
+                .policies
+                .and_then(|labels| labels.get(&policy))
+                .ok_or(Refusal::Refused)?;
+            if !labels
+                .can_access_id(self.session.clearance(), label)
+                .map_err(|_| Refusal::Refused)?
+            {
+                return Err(Refusal::Refused);
+            }
+        }
+        self.check_arguments(definition.function, &args)?;
+        let mut world = self.world.clone();
+        self.session.context(&mut world, labels);
+        self.bind_viewer(&mut world, labels);
+        let run = interpret_handler(
+            self.plan(),
+            handler,
+            args,
+            &self.environment(&world, ingress),
+            labels,
+            budget,
+        )
+        .map_err(|_| Refusal::Refused)?;
+        crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
+        for entry in &run.changes {
+            use commonfabric_core_reference::plan_exec::Destination;
+            let relation = match entry.destination {
+                Destination::Field(relation, _) | Destination::Membership(relation) => relation,
+                _ => continue,
+            };
+            let def = &self.plan().relations[&relation];
+            if let Some(authority) = self.writer_authority.get(&relation) {
+                if !labels
+                    .can_access_id(self.session.clearance(), authority)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    return Err(Refusal::Refused);
+                }
+            } else if def.policies.authorized_writers.is_some() {
+                return Err(Refusal::Refused);
+            }
+        }
+        Ok(run.changes)
+    }
+
+    /// Runs a verified pure function against this snapshot.
+    pub(crate) fn function(
+        &self,
+        function: FunctionId,
+        args: Vec<Datum>,
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Result<Run, Refusal> {
+        let definition = self
+            .plan()
+            .functions
+            .get(function.0 as usize)
+            .ok_or(Refusal::Missing)?;
+        if definition.kind != FunctionKind::Pure {
+            return Err(Refusal::Refused);
+        }
+        let contextual;
+        let world = if definition.effects.context.is_empty() {
+            self.world
+        } else {
+            let mut world = self.world.clone();
+            self.session.context(&mut world, labels);
+            contextual = world;
+            &contextual
+        };
+        interpret(
+            self.plan(),
+            function,
+            args,
+            &self.environment(world, 0),
+            labels,
+            budget,
+        )
+        .map_err(|_| Refusal::Refused)
+    }
+
+    pub(crate) fn check_arguments(
+        &self,
+        function: FunctionId,
+        args: &[Datum],
+    ) -> Result<(), Refusal> {
+        let function = self
+            .plan()
+            .functions
+            .get(function.0 as usize)
+            .ok_or(Refusal::Missing)?;
+        if function.body.parameters.len() != args.len() {
+            return Err(Refusal::InvalidInput);
+        }
+        function
+            .body
+            .parameters
+            .iter()
+            .zip(args)
+            .try_for_each(|(ty, value)| types::check(self.plan(), *ty, value))
+    }
+
+    fn bind_viewer(&self, world: &mut World, labels: &LabelDictionary) {
+        for (id, query) in &self.plan().queries {
+            for param in &query.parameters {
+                if let Some(value) = self.session.parameter(&param.source, labels) {
+                    world.query_parameters.insert((*id, param.id), value);
+                }
+            }
+        }
+    }
+
+    fn environment<'b>(&'b self, world: &'b World, ingress: u64) -> Environment<'b> {
+        Environment {
+            world,
+            clearance: self.session.clearance(),
+            library: &self.library,
+            identity: self.identity,
+            ingress,
+            reader: self.reader,
+        }
+    }
+
+    /// Reads and labels a verified data constant.
+    pub fn constant(&self, id: ConstantId, labels: &LabelDictionary) -> Result<Datum, Refusal> {
+        let Some(Constant::Value { value, .. }) = self.plan().constants.get(id.0 as usize) else {
+            return Err(Refusal::InvalidInput);
+        };
+        Ok(constant_datum(value, &labels.public()))
+    }
+}
+
+/// Converts a portable literal into a labeled value.
+pub fn constant_datum(value: &Literal, label: &TimedLabel) -> Datum {
+    let child = |value: &Literal| constant_datum(value, label);
+    let value = match value {
+        Literal::Unit | Literal::None => Value::Undefined,
+        Literal::Bool { value } => Value::Bool(*value),
+        Literal::Int { value } => Value::Int(*value),
+        Literal::Number { value } => Value::Number(*value),
+        Literal::String { value } => Value::Text(value.clone()),
+        Literal::Decimal { coefficient, scale } => Value::Decimal {
+            coefficient: *coefficient,
+            scale: *scale,
+        },
+        Literal::Bytes { value } => Value::Bytes(value.clone()),
+        Literal::Time { ticks } => Value::Time(*ticks),
+        Literal::Date { days } => Value::Date(*days),
+        Literal::Opaque { value } => Value::Opaque(value.clone()),
+        Literal::Enum { tag } => Value::Enum(*tag),
+        Literal::Record { fields } => {
+            Value::Record(fields.iter().map(|f| (f.field, child(&f.value))).collect())
+        }
+        Literal::Array { elements } => Value::Array(elements.iter().map(child).collect()),
+        Literal::Union { tag, payload } => Value::Union {
+            tag: *tag,
+            payload: child(payload),
+        },
+        Literal::Some { value } => Value::Some(child(value)),
+        Literal::Vector { origin, components } => Value::Vector {
+            origin: origin.clone(),
+            components: components.clone(),
+        },
+    };
+    Datum::new(value, label.clone())
+}
