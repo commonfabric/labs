@@ -5,10 +5,10 @@ use std::collections::BinaryHeap;
 
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{
-    Fuel,
-    vector::{Prepared, Vector},
+    Fault, Fuel,
+    vector::{Metric, Prepared, Vector},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, MAIN_DB, OptionalExtension, params};
 
 use crate::binding::{self, Snapshot};
 
@@ -136,9 +136,12 @@ impl Query {
                         };
                         for (i, (position, row, key)) in column.rows.iter().enumerate() {
                             let values = &column.components[i * dimension..(i + 1) * dimension];
-                            scan.score(branch, *position, *key, values.iter().copied(), || {
-                                Ok(row.clone())
-                            })?;
+                            let distance = scan.prepared.distance(
+                                target.source(),
+                                values.iter().copied(),
+                                &mut scan.fuel,
+                            )?;
+                            scan.consider(branch, *position, *key, distance, || Ok(row.clone()))?;
                         }
                     }
                 }
@@ -181,6 +184,11 @@ impl Query {
         let mut vectors = if scan.is_some()
             && let Some(origin) = index.origin(db, target)?
         {
+            // Use the binding's observed mapped reads for bulk scans. SQLite
+            // serves newer pages from the WAL in the same snapshot.
+            if db.is_readonly(MAIN_DB)? {
+                db.pragma_update(Some(MAIN_DB), "mmap_size", 256 * 1024 * 1024)?;
+            }
             let table = index.table(origin);
             Some(db.prepare_cached(&format!(
                 "SELECT v.ord,v.key_label,v.vec,r.relation,r.id
@@ -210,16 +218,20 @@ impl Query {
                 if blob.len() != target.components().len() * 4 {
                     return Err(binding::Error::Format("Wrong stored vector dimension").into());
                 }
-                let components = blob
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|v| f32::from_le_bytes(*v));
-                scan.score(
+                let components = blob.as_chunks::<4>().0;
+                let distance = match index.metric {
+                    Metric::Euclidean => Some(euclidean(target, components, &mut scan.fuel)?),
+                    Metric::Cosine => scan.prepared.distance(
+                        target.source(),
+                        components.iter().map(|v| f32::from_le_bytes(*v)),
+                        &mut scan.fuel,
+                    )?,
+                };
+                scan.consider(
                     branch,
                     u64::from_be_bytes(row.get(0)?),
                     row.get(1)?,
-                    components,
+                    distance,
                     || {
                         Ok(RowKey {
                             relation: row.get(3)?,
@@ -234,22 +246,19 @@ impl Query {
 }
 
 impl Scan<'_> {
-    fn score(
+    /// Merges a scored row into the window, resolving its identity only
+    /// when the distance can qualify.
+    fn consider(
         &mut self,
         source: usize,
         position: u64,
         key: u32,
-        values: impl ExactSizeIterator<Item = f32>,
+        distance: Option<f64>,
         row: impl FnOnce() -> Result<RowKey>,
     ) -> Result<()> {
         self.work.rows_read += 1;
         self.work.vectors_read += 1;
-        let Some(distance) = self.prepared.distance(
-            self.query.target.as_ref().unwrap().source(),
-            values,
-            &mut self.fuel,
-        )?
-        else {
+        let Some(distance) = distance else {
             return Ok(());
         };
         let keep = self.query.offset.saturating_add(self.query.limit);
@@ -280,5 +289,85 @@ impl Scan<'_> {
             *worst = Candidate(cursor, key);
         }
         Ok(())
+    }
+}
+
+/// Scores a stored row of the target's origin. Grouping by eight exposes
+/// SEARCH-23's independent lanes to the compiler. Each product rounds
+/// before addition, and the final tree matches `oplib::vector`.
+fn euclidean(
+    target: &Vector,
+    components: &[[u8; 4]],
+    fuel: &mut Fuel,
+) -> std::result::Result<f64, Fault> {
+    fuel.charge(target.source().len().max(1) as u64)?;
+    fuel.charge(components.len().max(1) as u64)?;
+    let mut lanes = [0.0; 8];
+    let (blocks, tail) = components.as_chunks::<8>();
+    let (targets, last) = target.components().as_chunks::<8>();
+    for (block, target) in blocks.iter().zip(targets) {
+        for i in 0..8 {
+            let delta = f64::from(f32::from_le_bytes(block[i])) - f64::from(target[i]);
+            lanes[i] += delta * delta;
+        }
+    }
+    for (lane, (value, target)) in lanes.iter_mut().zip(tail.iter().zip(last)) {
+        let delta = f64::from(f32::from_le_bytes(*value)) - f64::from(*target);
+        *lane += delta * delta;
+    }
+    let [a, b, c, d, e, f, g, h] = lanes;
+    let distance = (((a + b) + (c + d)) + ((e + f) + (g + h))).sqrt();
+    distance.is_finite().then_some(distance).ok_or(Fault::Range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_oplib::vector::distance;
+
+    #[test]
+    fn stored_euclidean_matches_oplib_bits_and_fuel_for_every_tail_length() {
+        for n in (0..=33).chain(761..=777) {
+            let vector = |seed: i32| {
+                let values = (0..n)
+                    .map(|i| {
+                        let scale = 2f64.powi((i * 13 + seed) % 47 - 23);
+                        f64::from((i * 71 + seed * 13) % 101 - 50) * scale / 7.0
+                    })
+                    .collect::<Vec<_>>();
+                Vector::new("numbers", &values, &mut Fuel::new(u64::MAX)).unwrap()
+            };
+            let target = vector(5);
+            for seed in 0..37 {
+                let row = vector(seed);
+                let bytes = row
+                    .components()
+                    .iter()
+                    .map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>();
+                let mut reference = Fuel::new(u64::MAX);
+                let expected = distance(&row, &target, Metric::Euclidean, &mut reference)
+                    .unwrap()
+                    .unwrap();
+                let mut fuel = Fuel::new(u64::MAX);
+                Prepared::new(&target, Metric::Euclidean, &mut fuel).unwrap();
+                let actual = euclidean(&target, &bytes, &mut fuel).unwrap();
+                assert_eq!(actual.to_bits(), expected.to_bits(), "n={n} seed={seed}");
+                assert_eq!(fuel.remaining(), reference.remaining());
+            }
+        }
+    }
+
+    #[test]
+    fn stored_euclidean_rejects_nonfinite_values_in_blocks_and_tails() {
+        let mut fuel = Fuel::new(u64::MAX);
+        let target = Vector::new("numbers", &[0.; 9], &mut fuel).unwrap();
+        for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for i in [0, 7, 8] {
+                let mut row = [[0; 4]; 9];
+                row[i] = invalid.to_le_bytes();
+                assert_eq!(euclidean(&target, &row, &mut fuel), Err(Fault::Range));
+            }
+        }
     }
 }
