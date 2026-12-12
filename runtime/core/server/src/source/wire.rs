@@ -4,8 +4,31 @@ use commonfabric_core_abi::source::{self as crab, SaveResult, SourceResult};
 
 use super::*;
 
+/// Captures the authorized source and its chain at one queue position.
+pub(crate) struct Fetched {
+    pub record: StoredSourceBundle,
+    pub history: Vec<crab::Installation>,
+}
+
+impl Fetched {
+    pub(super) fn read(store: &Store, hash: PlanHash) -> Result<Self, SaveError> {
+        let record = super::read(store, hash)?;
+        let mut prior = None;
+        let history = store
+            .source_history(hash)?
+            .into_iter()
+            .map(|(plan, bundle_hash)| crab::Installation {
+                plan_hash: plan.0,
+                bundle_hash,
+                same_bundle: prior.replace(bundle_hash) == Some(bundle_hash),
+            })
+            .collect();
+        Ok(Self { record, history })
+    }
+}
+
 /// Preserves the exact module and lock bytes of a file-backed manifest.
-pub(crate) fn fetched(record: StoredSourceBundle) -> Result<SourceResult, SaveError> {
+pub(crate) fn fetched(Fetched { record, history }: Fetched) -> Result<SourceResult, SaveError> {
     let bundle = if let Some(files) = record.files {
         crab::SourceBundle {
             entry: files.entry,
@@ -33,15 +56,30 @@ pub(crate) fn fetched(record: StoredSourceBundle) -> Result<SourceResult, SaveEr
                 .map_err(|_| SaveError::InvalidSource)?,
         }
     };
-    Ok(SourceResult::Found {
-        bundle_hash: record.bundle_hash,
-        bundle,
-        compiler_version: record.compiler_version,
-        declaration: Some(crab::Declaration {
-            module: record.entry,
-            export: record.export,
-        }),
-        debug: record.debug,
+    let declaration = Some(crab::Declaration {
+        module: record.entry,
+        export: record.export,
+    });
+    let bundle_hash = record.bundle_hash;
+    let compiler_version = record.compiler_version;
+    let debug = record.debug;
+    Ok(if history.len() > 1 {
+        SourceResult::FoundWithHistory {
+            bundle_hash,
+            bundle,
+            compiler_version,
+            declaration,
+            debug,
+            history,
+        }
+    } else {
+        SourceResult::Found {
+            bundle_hash,
+            bundle,
+            compiler_version,
+            declaration,
+            debug,
+        }
     })
 }
 
@@ -101,16 +139,16 @@ impl<'a> PatternService<'a> {
             Ok(saved) => match saved.lock.to_json() {
                 Ok(lock) => SaveResult::Accepted {
                     plan_hash: saved.source.plan_hash.0,
-                    sub_plan_hashes: vec![],
+                    sub_plan_hashes: saved.sub_plan_hashes.into_iter().map(|h| h.0).collect(),
                     lock: lock.into_bytes(),
                     diagnostics: vec![],
                 },
                 Err(_) => SaveResult::Fault,
             },
-            Err(SaveError::Mismatch(hash)) => SaveResult::Mismatch {
+            Err(SaveError::Mismatch(hash, compiler_version)) => SaveResult::Mismatch {
                 expected_plan_hash: expected.expect("comparison requested"),
                 plan_hash: hash.0,
-                compiler_version: self.emitter.version().into(),
+                compiler_version,
             },
             Err(SaveError::Diagnostics(errors)) if !errors.is_empty() => SaveResult::Rejected {
                 diagnostics: errors

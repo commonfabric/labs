@@ -85,3 +85,67 @@ fn bounds_the_complete_message_in_both_directions() {
     bundle.lock = Some(frame);
     assert_eq!(message.encode(), None);
 }
+
+#[test]
+fn source_history_preserves_install_order_and_checks_same_bundle_bits() {
+    use commonfabric_core_abi::source::{Installation, SourceResult};
+    let legacy = &vectors()[10];
+    let SourceMessage::SourceReply {
+        seq,
+        request_id,
+        plan_hash,
+        result:
+            SourceResult::Found {
+                bundle_hash,
+                bundle,
+                compiler_version,
+                declaration,
+                debug,
+            },
+    } = SourceMessage::decode(legacy).unwrap()
+    else {
+        panic!()
+    };
+    let history = vec![
+        Installation {
+            plan_hash: [1; 32],
+            bundle_hash: [2; 32],
+            same_bundle: false,
+        },
+        Installation {
+            plan_hash: [3; 32],
+            bundle_hash: [2; 32],
+            same_bundle: true,
+        },
+        Installation {
+            plan_hash,
+            bundle_hash,
+            same_bundle: false,
+        },
+    ];
+    let message = SourceMessage::SourceReply {
+        seq,
+        request_id,
+        plan_hash,
+        result: SourceResult::FoundWithHistory {
+            bundle_hash,
+            bundle,
+            compiler_version,
+            declaration,
+            debug,
+            history,
+        },
+    };
+    let mut bytes = message.encode().unwrap();
+    assert_eq!(bytes[50], 3);
+    assert_eq!(bytes[51..legacy.len()], legacy[51..]);
+    assert_eq!(bytes.len(), legacy.len() + 4 + 3 * 65);
+    assert_eq!(SourceMessage::decode(&bytes), Some(message));
+    for n in 0..bytes.len() {
+        assert!(SourceMessage::decode(&bytes[..n]).is_none());
+    }
+    for bit in [1, 2] {
+        *bytes.last_mut().unwrap() = bit;
+        assert!(SourceMessage::decode(&bytes).is_none());
+    }
+}

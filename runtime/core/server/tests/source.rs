@@ -19,8 +19,7 @@ use commonfabric_core_abi::Core;
 use commonfabric_core_abi::source::{self as crab, SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
-    SourceBundle,
-    emit::{Artifact, emit},
+    SourceBundle, emit::emit,
 };
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_server::{
@@ -241,6 +240,12 @@ async fn source_visibility() {
     assert_eq!(response["lock"], json!(large.lock));
     assert_eq!(response["entry"], "main.ts");
     assert_eq!(response["compiler_version"], "compiler-1");
+    assert_eq!(
+        response["history"],
+        json!([{
+            "plan_hash": hex(&hash.0), "bundle_hash": hex(&source.bundle_hash), "same_bundle": false,
+        }])
+    );
     assert_eq!(response["bundle_hash"], hex(&source.bundle_hash));
     let (status, body) = get_with_bearer(addr, &path(2, hash), Some(&missing)).await;
     assert_eq!(status, 404);
@@ -348,7 +353,7 @@ fn request() -> CompileRequest {
 // Supply a versioned fixture for source-only modules to exercise succession.
 struct FixtureEmitter(u8);
 
-impl PlanEmitter for FixtureEmitter {
+impl FixtureEmitter {
     fn version(&self) -> &str {
         if self.0 == 1 {
             "compiler-1"
@@ -356,14 +361,16 @@ impl PlanEmitter for FixtureEmitter {
             "compiler-2"
         }
     }
+}
 
+impl PlanEmitter for FixtureEmitter {
     fn emit(
         &self,
         request: &CompileRequest,
         lineage: &str,
         analysis: &Analysis,
         _: Option<Box<CompiledPlan>>,
-    ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>> {
+    ) -> Result<Box<CompiledPlan>, Vec<Diagnostic>> {
         assert_eq!(std::thread::current().name(), Some("row-compile"));
         assert!(analysis.contains_key(&request.entry));
         let lock = request
@@ -385,7 +392,28 @@ impl PlanEmitter for FixtureEmitter {
             artifact.bytes = encode_executable(&plan).unwrap();
             artifact.hash = executable_hash(&plan).unwrap();
         }
-        Ok((artifact, lock))
+        let frame = encode_plan(&Plan {
+            executable: plan,
+            debug: Some(DebugInfo {
+                compiler_version: self.version().into(),
+                files: vec![],
+                spans: vec![],
+                diagnostics: vec![],
+                author_names: Default::default(),
+                influences: Default::default(),
+            }),
+        })
+        .unwrap();
+        Ok(Box::new(CompiledPlan {
+            root: "entry#default".into(),
+            links: vec![],
+            plan_hash: artifact.hash.0,
+            debug_frame: frame[artifact.bytes.len()..].to_vec(),
+            plan_bytes: artifact.bytes,
+            updated_lock: lock,
+            diagnostics: vec![],
+            flows: vec![],
+        }))
     }
 }
 
@@ -662,17 +690,13 @@ async fn a_paused_recompile_leaves_the_writer_free_and_cannot_replace_a_newer_sa
     }
 
     impl PlanEmitter for Paused {
-        fn version(&self) -> &str {
-            "compiler-2"
-        }
-
         fn emit(
             &self,
             request: &CompileRequest,
             lineage: &str,
             analysis: &Analysis,
             executable: Option<Box<CompiledPlan>>,
-        ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>> {
+        ) -> Result<Box<CompiledPlan>, Vec<Diagnostic>> {
             self.ready.lock().unwrap().take().unwrap().send(()).unwrap();
             self.resume.lock().unwrap().recv().unwrap();
             FixtureEmitter(2).emit(request, lineage, analysis, executable)
@@ -814,6 +838,25 @@ fn poll_rows(compiled: &CompiledPlan, plan: &ExecutablePlan) -> serde_json::Valu
     ])
 }
 
+fn singleton_inputs(lock: &PlanLock) -> Vec<[u32; 3]> {
+    // Bind both the value and state inputs of each singleton from the
+    // compiler's lock. The collection relations have their own row keys.
+    let mut inputs = Vec::new();
+    for (name, &relation) in &lock.relations.active {
+        if let Some((pattern, _)) = name.split_once('/')
+            && !pattern.contains('.')
+        {
+            for (name, &field) in &lock.fields[&relation].active {
+                for kind in ["input", "state"] {
+                    let input = lock.exports.active[&format!("{kind}:{pattern}.{name}")];
+                    inputs.push([input, relation, field]);
+                }
+            }
+        }
+    }
+    inputs
+}
+
 /// Saves the source with an isolated compiler, then restarts using its exact
 /// executable and checks LABEL-96 through both source transports.
 async fn survey(survey: Survey) {
@@ -842,7 +885,18 @@ async fn survey(survey: Survey) {
         limits: Default::default(),
     };
     let frame = request.encode().unwrap();
-    let response = pool.submit(owner, &frame).unwrap().await.unwrap().unwrap();
+    let saved = service.save(owner, &frame).await.unwrap();
+    let checked = CompileRequest {
+        lock: Some(saved.lock.clone()),
+        lock_mode: LockMode::Check,
+        ..request.clone()
+    };
+    let response = pool
+        .submit(owner, &checked.encode().unwrap())
+        .unwrap()
+        .await
+        .unwrap()
+        .unwrap();
     let CompileResponse::Analyzed {
         executable: Some(compiled),
         ..
@@ -850,7 +904,6 @@ async fn survey(survey: Survey) {
     else {
         panic!("Expected a compiled survey")
     };
-    let saved = service.save(owner, &frame).await.unwrap();
     assert_eq!(saved.source.plan_hash.0, compiled.plan_hash);
     assert_eq!(saved.lock, compiled.updated_lock);
     let hash = saved.source.plan_hash;
@@ -867,7 +920,7 @@ async fn survey(survey: Survey) {
             .collect(),
         lock: saved.lock.to_json().unwrap().into_bytes(),
     };
-    let manifest = files.record(NativeEmitter.version()).unwrap();
+    let manifest = files.record(env!("CARGO_PKG_VERSION")).unwrap();
     assert_eq!(stored.files.as_ref(), Some(&files));
     assert_eq!(stored.bytes, manifest.bytes);
     assert_eq!(stored.bundle_hash, manifest.bundle_hash);
@@ -882,21 +935,7 @@ async fn survey(survey: Survey) {
     );
     store.park().unwrap();
 
-    // Bind both the value and state inputs of each singleton from the
-    // compiler's lock. The collection relations have their own row keys.
-    let mut inputs = Vec::new();
-    for (name, &relation) in &saved.lock.relations.active {
-        if let Some((pattern, _)) = name.split_once('/')
-            && !pattern.contains('.')
-        {
-            for (name, &field) in &saved.lock.fields[&relation].active {
-                for kind in ["input", "state"] {
-                    let input = saved.lock.exports.active[&format!("{kind}:{pattern}.{name}")];
-                    inputs.push([input, relation, field]);
-                }
-            }
-        }
-    }
+    let inputs = singleton_inputs(&saved.lock);
     let ui = saved.lock.views.active[&format!("{}.[UI]", compiled.root)];
     let rows = match survey {
         Survey::LunchPoll => poll_rows(&compiled, plan),
@@ -975,7 +1014,7 @@ async fn survey(survey: Survey) {
                     module: stored.entry.clone(),
                     export: stored.export.clone()
                 }),
-                debug: None,
+                debug: Some(compiled.debug_frame.clone()),
             }
         }
     );
@@ -1159,12 +1198,26 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
             large.modules.values().map(String::len).sum::<usize>(),
             1 << 20
         );
+        let mut history = Vec::new();
         let mut source = None;
         let mut spaces = vec![];
         for n in [1, 2] {
             let path = root.join(format!("{n}.sqlite"));
             let mut store = Store::open(&path).unwrap();
             if n == 1 {
+                for value in [101, 102] {
+                    let mut prior = plan.clone();
+                    prior.constants[0] = Constant::Value {
+                        ty: fixture::INT,
+                        value: Literal::Int { value },
+                    };
+                    let record = install_with_bundle(&mut store, &prior, &bundle());
+                    history.push(crab::Installation {
+                        plan_hash: executable_hash(&prior).unwrap().0,
+                        bundle_hash: record.bundle_hash,
+                        same_bundle: value == 102,
+                    });
+                }
                 source = Some(install_with_bundle(&mut store, &plan, &large));
             } else {
                 store.install_plan_with_source(&plan, None).unwrap();
@@ -1174,6 +1227,11 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
                 .push(json!({"space_id":hex(&[n;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}));
         }
         let source = source.unwrap();
+        history.push(crab::Installation {
+            plan_hash: hash.0,
+            bundle_hash: source.bundle_hash,
+            same_bundle: false,
+        });
         let config = serde_json::from_value(json!({
             "spaces":spaces,"plans_dir":root,"workers":1,"readers":1,"idle_ms":0
         }))
@@ -1225,7 +1283,8 @@ async fn t_client_22_websocket_fetch_is_scoped_to_live_demand_and_shares_view_se
             exchange(&mut viewer, fetch(1)).await,
             reply(
                 3,
-                SourceResult::Found {
+                SourceResult::FoundWithHistory {
+                    history,
                     bundle_hash: source.bundle_hash,
                     bundle: crab::SourceBundle {
                         entry: source.entry.clone(),
@@ -1323,7 +1382,7 @@ async fn websocket_save(executable: Option<std::path::PathBuf>) {
     let compile = CompileConfig {
         mode: CompileMode::Isolated,
         executable,
-        per_minute: 4,
+        per_minute: 5,
         ..Default::default()
     };
     let task = tokio::spawn(commonfabric_core_server::http::serve_multi_with_compiler(
@@ -1381,7 +1440,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     else {
         panic!("{mismatch:?}")
     };
-    assert_eq!(compiler_version, "commonfabric-core-compiler");
+    assert_eq!(compiler_version, env!("CARGO_PKG_VERSION"));
     let request = save(24, text, None);
     owner
         .send(Message::Binary(request.encode().unwrap().into()))
@@ -1413,15 +1472,47 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         seq: 6, request_id: 25, result: SaveResult::Accepted { plan_hash: saved, .. }
     } if saved == plan_hash)
     );
+    let linked = composites::mixed_board();
+    let result = exchange(
+        &mut owner,
+        SourceMessage::SavePattern {
+            request_id: 26,
+            space: vec![1; 32],
+            expected_plan_hash: None,
+            lock_mode: crab::LockMode::Init,
+            bundle: crab::SourceBundle {
+                entry: linked.entry,
+                modules: linked.modules,
+                lock: None,
+            },
+        },
+    )
+    .await;
+    let SourceMessage::SavePatternResult {
+        seq: 7,
+        request_id: 26,
+        result: SaveResult::Accepted {
+            sub_plan_hashes, ..
+        },
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    assert_eq!(sub_plan_hashes.len(), 1);
     assert!(
-        matches!(exchange(&mut owner, save(26, text, None)).await, SourceMessage::SavePatternResult {
-        seq: 7, request_id: 26, result: SaveResult::Busy { retry_after_ms }
+        matches!(exchange(&mut owner, save(27, text, None)).await, SourceMessage::SavePatternResult {
+        seq: 8, request_id: 27, result: SaveResult::Busy { retry_after_ms }
     } if retry_after_ms > 0)
     );
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     let store = Store::open(&path).unwrap();
     assert!(store.source_bundle(PlanHash(declined)).unwrap().is_none());
+    let linked = store
+        .source_bundle(PlanHash(sub_plan_hashes[0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(linked.export, "CardRow");
     let saved = store.source_bundle(PlanHash(plan_hash)).unwrap().unwrap();
     let files = saved.files.expect("file-backed manifest");
     assert_eq!(
@@ -1436,7 +1527,9 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
         .map(|(k, v)| (k, String::from_utf8(v).unwrap()))
         .collect();
     let decoded_entry = files.entry;
-    assert_eq!(saved.compiler_version, "commonfabric-core-compiler");
+    assert_eq!(saved.compiler_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(saved.export, "App");
+    assert_eq!(saved.debug.as_ref().unwrap().len(), 64);
     let plan = store
         .retained_plans()
         .unwrap()
@@ -1472,7 +1565,7 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
             module: saved.entry,
             export: saved.export,
         }),
-        debug: None,
+        debug: saved.debug,
     };
     fetch_reopened(&root, hash, &plan, expected).await;
 }
@@ -1672,4 +1765,329 @@ async fn t_life_15_and_t_label_32_signed_recompile_and_upgrade_survive_restart()
     let mut revoked = history.trust(&endorsements);
     revoked.successor_trust = true;
     assert!(!revoked.endorses(&Crypto, to.0));
+}
+
+#[path = "../../compiler/tests/fixtures/composites.rs"]
+mod composites;
+
+#[tokio::test]
+async fn home_saves_and_fetches_imports() {
+    composite(composites::home(), "Home", &["Item", "Summary"]).await;
+}
+
+#[tokio::test]
+async fn fabrichat_saves_and_fetches_imports() {
+    composite(composites::fabrichat(), "FabriChat", &["Bubble", "Thread"]).await;
+}
+
+#[tokio::test]
+async fn mixed_list_saves_and_fetches_imports() {
+    composite(
+        composites::mixed_list(),
+        "MixedList",
+        &["NoteRow", "TaskRow"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mixed_board_saves_and_fetches_shared_import_once() {
+    composite(composites::mixed_board(), "MixedBoard", &["CardRow"]).await;
+}
+
+async fn composite(mut request: CompileRequest, name: &str, imports: &[&str]) {
+    use commonfabric_core_store::sequencer::{BatchLimits, Sequencer};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("space.sqlite");
+    let owner = principal(1);
+    let pool = pool(CompileMode::Isolated);
+    let space = start(&root);
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let saved = service
+        .save(owner, &request.encode().unwrap())
+        .await
+        .unwrap();
+    let hash = saved.source.plan_hash;
+    assert_eq!(saved.sub_plan_hashes.len(), imports.len());
+    request.lock = Some(saved.lock.clone());
+    request.lock_mode = LockMode::Check;
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = commonfabric_core_compiler::compile_in_process(&request)
+    else {
+        panic!("checked compile")
+    };
+    assert_eq!(hash.0, compiled.plan_hash);
+    assert_eq!(compiled.root, format!("entry#{name}"));
+    assert_eq!(
+        saved.sub_plan_hashes,
+        compiled
+            .links
+            .iter()
+            .map(|link| PlanHash(link.plan_hash))
+            .collect::<Vec<_>>()
+    );
+    space.shutdown().await.unwrap();
+    drop(pool);
+
+    let store = Store::open(&path).unwrap();
+    let plans = store.retained_plans().unwrap();
+    assert_eq!(plans.len(), 1 + imports.len());
+    assert_eq!(
+        store.succession_history(saved.source.lineage).unwrap(),
+        [(hash, saved.source.bundle_hash)]
+    );
+    let mut replica = Store::open(root.join("replica.sqlite")).unwrap();
+    let mut replay = Sequencer::open(&mut replica, BatchLimits::default()).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let pos = snapshot.image_positions()?;
+            assert_eq!(pos.batch, 1);
+            let log =
+                commonfabric_core_store::log::read_batch(snapshot, pos.generation, 1)?.unwrap();
+            assert_eq!(log.events.len(), 1);
+            assert_eq!(log.events[0].principal, owner.0);
+            assert_eq!(log.events[0].plan_hash, hash.0);
+            let report = replay.replay_source_batch(snapshot, pos.generation, 1)?;
+            assert_eq!(report.accepted, 1);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(replica.retained_plans().unwrap(), plans);
+    let mut expected = Vec::new();
+    for plan in &plans {
+        let id = executable_hash(plan).unwrap();
+        let bytes = encode_executable(plan).unwrap();
+        let source = store.source_bundle(id).unwrap().unwrap();
+        assert_eq!(replica.source_bundle(id).unwrap().as_ref(), Some(&source));
+        assert_eq!(source.compiler_version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(source.bundle_hash, saved.source.bundle_hash);
+        let (module, export, debug) = if id == hash {
+            ("main.tsx", name, &compiled.debug_frame)
+        } else {
+            let link = compiled
+                .links
+                .iter()
+                .find(|link| link.plan_hash == id.0)
+                .unwrap();
+            let export = link.root.strip_prefix("library.tsx#").unwrap();
+            assert!(imports.contains(&export));
+            ("library.tsx", export, &link.debug_frame)
+        };
+        assert_eq!(source.entry, module);
+        assert_eq!(source.export, export);
+        assert!(!debug.is_empty());
+        assert_eq!(source.debug.as_ref(), Some(debug));
+        fs::write(root.join(format!("{}.plan", hex(&id.0))), bytes).unwrap();
+        expected.push((id, source));
+    }
+    store.park().unwrap();
+
+    let public = root.join("public");
+    fs::create_dir(&public).unwrap();
+    let config = serde_json::from_value(json!({
+        "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}],
+        "plans_dir":root,"workers":1,"readers":1,"idle_ms":0,
+        "bootstrap":{"inputs":singleton_inputs(&saved.lock)}
+    }))
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel();
+    let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
+        let _ = done.await;
+    }));
+    let view = saved.lock.views.active[&format!("entry#{name}.[UI]")];
+    let (mut viewer, _) = connect_view(addr, 7, hash, 1, false, view).await;
+    for (id, source) in expected {
+        let response = exchange(
+            &mut viewer,
+            SourceMessage::FetchSource {
+                request_id: 48,
+                space: vec![7; 32],
+                plan_hash: id.0,
+            },
+        )
+        .await;
+        let SourceMessage::SourceReply {
+            plan_hash,
+            result:
+                SourceResult::Found {
+                    bundle_hash,
+                    bundle,
+                    declaration: Some(declaration),
+                    compiler_version,
+                    debug,
+                },
+            ..
+        } = response
+        else {
+            panic!("fetch {response:?}")
+        };
+        assert_eq!(plan_hash, id.0);
+        assert_eq!(bundle_hash, saved.source.bundle_hash);
+        assert_eq!(bundle.modules, request.modules);
+        assert_eq!(bundle.entry, request.entry);
+        assert_eq!(
+            bundle.lock,
+            Some(saved.lock.to_json().unwrap().into_bytes())
+        );
+        assert_eq!(declaration.module, source.entry);
+        assert_eq!(declaration.export, source.export);
+        assert_eq!(debug, source.debug);
+        assert_eq!(compiler_version, source.compiler_version);
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn independent_initial_label_saves_allocate_distinct_lineages() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::Isolated);
+    let space = start(dir.path());
+    let owner = principal(1);
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let label = r#"import {pattern, type PatternState, UI} from "@commonfabric/pattern-language";
+export const Label = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s.title}</div>}));"#;
+    let mut lineages = std::collections::BTreeSet::new();
+    for field in ["title", "other", "title"] {
+        let input = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), label.replace("title", field))].into(),
+            lock: None,
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let saved = service.save(owner, &input.encode().unwrap()).await.unwrap();
+        assert_eq!(saved.lock.lineage, hex(&saved.source.lineage.0));
+        assert!(lineages.insert(saved.lock.lineage));
+    }
+    space.shutdown().await.unwrap();
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    assert_eq!(store.retained_plans().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn recompile_follows_the_root_declaration_through_a_reexport() {
+    let dir = tempfile::tempdir().unwrap();
+    let space = start(dir.path());
+    let owner = principal(1);
+    let pool = pool(CompileMode::InProcess);
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let mut input = composites::home();
+    input.entry = "entry.ts".into();
+    input.modules.insert(
+        input.entry.clone(),
+        "export { Home as default } from './main';".into(),
+    );
+    let saved = service.save(owner, &input.encode().unwrap()).await.unwrap();
+    let again = service
+        .recompile_plan(owner, saved.source.plan_hash)
+        .await
+        .unwrap();
+    assert_eq!(again.source, saved.source);
+    assert_eq!(again.sub_plan_hashes, saved.sub_plan_hashes);
+    assert!(matches!(
+        service
+            .recompile_plan(owner, saved.sub_plan_hashes[0])
+            .await,
+        Err(SaveError::InvalidSource)
+    ));
+    space.shutdown().await.unwrap();
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let root = store
+        .source_bundle(saved.source.plan_hash)
+        .unwrap()
+        .unwrap();
+    assert_eq!(root.entry, "main.tsx");
+    assert_eq!(root.export, "Home");
+    assert_eq!(root.files.unwrap().entry, "entry.ts");
+}
+
+#[tokio::test]
+async fn invalid_linked_outputs_never_reach_the_event_log() {
+    struct Corrupt(fn(&mut CompiledPlan));
+    impl PlanEmitter for Corrupt {
+        fn emit(
+            &self,
+            _: &CompileRequest,
+            _: &str,
+            _: &Analysis,
+            compiled: Option<Box<CompiledPlan>>,
+        ) -> Result<Box<CompiledPlan>, Vec<Diagnostic>> {
+            let mut compiled = compiled.unwrap();
+            self.0(&mut compiled);
+            Ok(compiled)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let space = start(dir.path());
+    let owner = principal(1);
+    let pool = pool(CompileMode::InProcess);
+    let frame = composites::home().encode().unwrap();
+    for emitter in [
+        Corrupt(|p| p.links.clear()),
+        Corrupt(|p| p.links[0].plan_hash[0] ^= 1),
+        Corrupt(|p| p.links[0].debug_frame[0] ^= 1),
+        Corrupt(|p| p.links[0].root = "absent.ts#Item".into()),
+    ] {
+        let service = PatternService::new(&space, owner, &pool, Arc::new(emitter)).unwrap();
+        assert!(matches!(
+            service.save(owner, &frame).await,
+            Err(SaveError::InvalidOutput)
+        ));
+    }
+    space.shutdown().await.unwrap();
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    assert!(store.retained_plans().unwrap().is_empty());
+    assert_eq!(
+        store
+            .reader()
+            .unwrap()
+            .read(|s| Ok(s.image_positions()?.batch))
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn oversize_save_leaves_the_space_writer_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = principal(1);
+    let space = Space::start(
+        SpaceConfig {
+            id: vec![7; 32],
+            database: dir.path().join("space.sqlite"),
+            limits: commonfabric_core_server::queue::Limits {
+                max_sequencer_bytes: 32,
+                ..Default::default()
+            },
+        },
+        ExecSpaceCore::new(
+            Arc::new(PlanAssets::default()),
+            vec![owner],
+            Bootstrap::default(),
+        ),
+    )
+    .unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
+    let frame = composites::home().encode().unwrap();
+    assert!(matches!(
+        service.save(owner, &frame).await,
+        Err(SaveError::Compile(
+            commonfabric_core_server::compile::CompileError::SizeLimit
+        ))
+    ));
+    assert!(matches!(
+        service.recompile_plan(owner, PlanHash([0; 32])).await,
+        Err(SaveError::NoSource)
+    ));
+    space.shutdown().await.unwrap();
 }

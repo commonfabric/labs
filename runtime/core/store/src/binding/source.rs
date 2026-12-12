@@ -87,7 +87,7 @@ impl SourceFiles {
 
 /// File digests checked once for the entire save, before the SQL transaction.
 pub(super) struct CheckedBundle<'a> {
-    record: &'a SourceBundleRecord,
+    pub(super) record: &'a SourceBundleRecord,
     files: BTreeMap<Hash, &'a [u8]>,
 }
 
@@ -253,6 +253,21 @@ impl Store {
         Ok(versions)
     }
 
+    /// Reads the lineage of a retained declaration, including an import
+    /// whose root owns the installation history.
+    pub fn source_history(&self, hash: PlanHash) -> Result<Vec<(PlanHash, Hash)>> {
+        let bytes = self
+            .db
+            .query(
+                "SELECT executable FROM plans WHERE hash = ?",
+                [hash.0],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?
+            .pop()
+            .ok_or(Error::Format("Missing source executable"))?;
+        self.succession_history(decode_executable(&bytes)?.header.lineage)
+    }
+
     fn visit_history(
         &self,
         lineage: LineageId,
@@ -285,7 +300,7 @@ impl Store {
     }
 }
 
-fn existing_visibility(
+pub(super) fn existing_visibility(
     _: crate::schema::RelationKey,
     _: crate::schema::Index,
     _: &super::Row,
@@ -403,7 +418,7 @@ fn has_history(db: &Database) -> Result<bool> {
 
 /// Migrates on the first source write so opening a space never reads history.
 /// Only a unique retained version identifies a legacy predecessor unambiguously.
-fn prepare_history(db: &Database) -> Result<()> {
+pub(super) fn prepare_history(db: &Database) -> Result<()> {
     if has_history(db)? {
         return Ok(());
     }
@@ -443,8 +458,12 @@ fn prepare_history(db: &Database) -> Result<()> {
 }
 
 /// Records the writer's order independently of any signer or trust decision.
-fn record_install(db: &Database, lineage: LineageId, hash: PlanHash, bundle: Hash) -> Result<()> {
-    prepare_history(db)?;
+pub(super) fn record_install(
+    db: &Database,
+    lineage: LineageId,
+    hash: PlanHash,
+    bundle: Hash,
+) -> Result<()> {
     let last = db
         .query(
             "SELECT position, plan, bundle, statement FROM plan_history
@@ -499,7 +518,7 @@ pub(super) fn link(
     checked: &CheckedBundle<'_>,
 ) -> Result<()> {
     let record = checked.record;
-    record_install(db, item.plan.header.lineage, hash, record.bundle_hash)?;
+
     let has_files = !checked.files.is_empty();
     let (previous, previous_debug, had_files) = db
         .query(

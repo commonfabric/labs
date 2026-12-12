@@ -1791,6 +1791,16 @@ impl<B: Bindings> ExecSpaceCore<B> {
 }
 
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
+    fn pattern_image(&mut self) -> Option<&mut MemoryImage> {
+        self.image.as_mut()
+    }
+
+    fn pattern_committed(&mut self) {
+        if let Some(image) = &self.image {
+            self.bindings.publish(image.sequenced());
+        }
+    }
+
     fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
         self.bindings.may_receive_plan(actor, hash)
     }

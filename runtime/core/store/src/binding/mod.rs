@@ -9,13 +9,14 @@ mod read_gate;
 mod retention;
 mod rows;
 mod source;
+mod source_event;
 
 #[cfg(test)]
 mod event_crash_tests;
 
 use std::{
     borrow::Cow,
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet},
     fmt, io,
     path::{Path, PathBuf},
@@ -49,6 +50,7 @@ pub(crate) use rows::{
 };
 pub use rows::{ReferenceLabels, Row, RowLabels, ScanBatch, ScanHeader, Window};
 pub use source::{SourceBundleRecord, SourceFiles, SourcePlan, StoredSourceBundle};
+pub use source_event::SourceInstall;
 
 const WAL_HEADER: u64 = 32;
 const WAL_FRAME_HEADER: u64 = 24;
@@ -210,8 +212,6 @@ impl Catalog {
         visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
     ) -> Result<PlanHash> {
         let schemas = Schema::derive(plan).map_err(Error::Format)?;
-        let executable = encode_executable(plan)?;
-        let hash = executable_hash(plan)?;
         for (relation, mut schema) in schemas {
             let key = RelationKey {
                 lineage: plan.header.lineage,
@@ -276,6 +276,12 @@ impl Catalog {
                 self.aggregates.entry(def.source).or_default().push(def);
             }
         }
+        Self::retain(db, plan)
+    }
+
+    fn retain(db: &Database, plan: &ExecutablePlan) -> Result<PlanHash> {
+        let executable = encode_executable(plan)?;
+        let hash = executable_hash(plan)?;
         db.execute(
             "INSERT OR IGNORE INTO plans (hash, executable) VALUES (?, ?)",
             params![hash.0, executable],
@@ -673,24 +679,7 @@ impl Store {
         let source = source
             .map(|(record, files)| record.validate(plans, files))
             .transpose()?;
-        let catalog = self.transact(|db, old| {
-            let mut catalog = old.clone();
-            for item in plans {
-                let hash = catalog.install(db, item.plan, &mut visibility)?;
-                if let Some(source) = &source {
-                    source::link(db, hash, item, source)?;
-                }
-            }
-            // Keep the marker durable across a crash before the next park.
-            // Both kinds of installation leave the same WAL work on wake.
-            db.execute(
-                "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
-                [],
-            )?;
-            Ok(catalog)
-        })?;
-        self.catalog = catalog;
-        Ok(())
+        self.write(|writer| writer.install(&[], plans, source.as_ref(), &mut visibility))
     }
 
     /// Commits a batch of relation writes atomically.
@@ -699,6 +688,7 @@ impl Store {
             let writer = Writer {
                 db,
                 catalog,
+                installed: OnceCell::new(),
                 failed: Cell::new(false),
                 enqueued_internal: RefCell::new(BTreeSet::new()),
             };
@@ -706,12 +696,16 @@ impl Store {
             if writer.failed.get() {
                 return Err(Error::WritePoisoned);
             }
-            Ok(value)
+            Ok((value, writer.installed.into_inner()))
         });
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
         }
-        result
+        let (value, installed) = result?;
+        if let Some(catalog) = installed {
+            self.catalog = catalog;
+        }
+        Ok(value)
     }
 
     /// Opens a separate read-only connection to the same space.
@@ -952,6 +946,8 @@ fn migrate_deadline_positions(db: &Database) -> Result<()> {
 pub struct Writer<'a> {
     db: &'a Database,
     catalog: &'a Catalog,
+    // A schema change becomes visible only after its transaction commits.
+    installed: OnceCell<Catalog>,
     failed: Cell<bool>,
 
     /// Internal events inserted by this transaction and eligible in a later batch.
@@ -959,6 +955,47 @@ pub struct Writer<'a> {
 }
 
 impl Writer<'_> {
+    /// Stages one complete schema change for publication after sync.
+    fn install(
+        &self,
+        imports: &[SourcePlan<'_>],
+        plans: &[SourcePlan<'_>],
+        source: Option<&source::CheckedBundle<'_>>,
+        visibility: &mut impl FnMut(RelationKey, Index, &Row) -> Result<crate::LabelClassId>,
+    ) -> Result<()> {
+        self.write_op(|db| {
+            let mut catalog = self.catalog.clone();
+            // An import supplies code to the root instance. It has no separate
+            // durable layout and does not supersede another declaration.
+            if let Some(source) = source {
+                source::prepare_history(db)?;
+                for item in imports {
+                    let hash = Catalog::retain(db, item.plan)?;
+                    source::link(db, hash, item, source)?;
+                }
+            }
+            for item in plans {
+                let hash = catalog.install(db, item.plan, visibility)?;
+                if let Some(source) = source {
+                    source::record_install(
+                        db,
+                        item.plan.header.lineage,
+                        hash,
+                        source.record.bundle_hash,
+                    )?;
+                    source::link(db, hash, item, source)?;
+                }
+            }
+            db.execute(
+                "INSERT OR IGNORE INTO meta VALUES ('plans_pending_checkpoint', x'01')",
+                [],
+            )?;
+            self.installed
+                .set(catalog)
+                .map_err(|_| Error::Format("Multiple schema changes in one batch"))
+        })
+    }
+
     #[allow(dead_code)]
     pub(crate) fn db(&self) -> &Database {
         self.db

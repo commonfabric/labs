@@ -111,15 +111,19 @@ pub(super) struct AdmissionState {
 }
 
 impl AdmissionState {
+    pub(super) fn now(&self) -> HostResult<i64> {
+        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let now = i64::try_from(elapsed.as_secs())?.saturating_mul(1_000);
+        Ok(now.max(self.last_time))
+    }
+
     pub fn admit(
         &mut self,
         session: ActingSession,
         event: &EventMessage,
         target: EventTarget,
     ) -> HostResult<(Option<Admission>, i64)> {
-        let elapsed = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        let now = i64::try_from(elapsed.as_secs())?.saturating_mul(1_000);
-        let now = now.max(self.last_time);
+        let now = self.now()?;
         if self.lookups >= MAX_CACHED_ADMISSIONS {
             self.events.clear_completed_retries();
             self.lookups = 0;

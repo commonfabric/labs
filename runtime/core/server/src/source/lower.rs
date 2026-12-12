@@ -1,9 +1,6 @@
 //! Adapts the compile pool's executable for independent server verification.
 
-use commonfabric_core_compiler::{
-    Analysis, CompileRequest, CompiledPlan, Diagnostic, PlanLock, Severity, emit::Artifact,
-};
-use commonfabric_core_ir::plan::PlanHash;
+use commonfabric_core_compiler::{Analysis, CompileRequest, CompiledPlan, Diagnostic, Severity};
 
 use super::PlanEmitter;
 
@@ -11,17 +8,13 @@ use super::PlanEmitter;
 pub struct NativeEmitter;
 
 impl PlanEmitter for NativeEmitter {
-    fn version(&self) -> &str {
-        "commonfabric-core-compiler"
-    }
-
     fn emit(
         &self,
         request: &CompileRequest,
         _: &str,
         _: &Analysis,
         executable: Option<Box<CompiledPlan>>,
-    ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>> {
+    ) -> Result<Box<CompiledPlan>, Vec<Diagnostic>> {
         let Some(compiled) = executable else {
             return Err(vec![Diagnostic {
                 file: request.entry.clone(),
@@ -32,12 +25,6 @@ impl PlanEmitter for NativeEmitter {
                 message: "A save requires one entry pattern.".into(),
             }]);
         };
-        Ok((
-            Artifact {
-                bytes: compiled.plan_bytes,
-                hash: PlanHash(compiled.plan_hash),
-            },
-            compiled.updated_lock,
-        ))
+        Ok(compiled)
     }
 }

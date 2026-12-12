@@ -18,7 +18,7 @@ use std::{
 
 use commonfabric_core_store::{
     binding::Work,
-    events::{Admission, IngressId, PrincipalId},
+    events::{Admission, AdmittedEvent, EventTarget, IngressId, PrincipalId},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc};
@@ -320,6 +320,39 @@ impl Queue {
     pub fn is_ready(&self) -> bool {
         let state = self.state.lock().expect("queue lock");
         !state.stopping && !state.done
+    }
+
+    /// Reserves the save's ingress under the same lock that orders invocations.
+    pub(crate) fn install(
+        &self,
+        actor: PrincipalId,
+        hash: commonfabric_core_ir::plan::PlanHash,
+        size: usize,
+        command: impl FnOnce(AdmittedEvent, i64) -> PatternCommand,
+    ) -> Result<(), SaveError> {
+        let mut state = self.state.lock().expect("queue lock");
+        if state.done || state.stopping || self.full(&state, size) {
+            return Err(SaveError::Busy);
+        }
+        let admission = state.admission.as_mut().ok_or(SaveError::Busy)?;
+        let now = admission.now().map_err(|_| SaveError::Busy)?;
+        let target = EventTarget {
+            instance: hash.0,
+            verb: 0,
+            owning_row: None,
+        };
+        let Some(Admission::New(entry)) = admission.events.admit(actor, target, None, now, now)?
+        else {
+            self.wake.notify_one();
+            return Err(SaveError::Busy);
+        };
+        admission.last_time = now;
+        state.queued_bytes += size;
+        state
+            .pending
+            .push_back(Pending::Pattern(command(entry, now), size));
+        self.wake.notify_one();
+        Ok(())
     }
 
     /// Orders source reads and verified installations with subscription changes.
