@@ -78,6 +78,15 @@ pub struct BatchDelivery {
 
 /// A trusted compiled-row execution adapter for one space.
 pub trait SpaceCore {
+    /// Grants source access only for plans this session may receive (LABEL-96).
+    fn may_receive_plan(
+        &self,
+        _actor: ActingSession,
+        _hash: commonfabric_core_ir::plan::PlanHash,
+    ) -> bool {
+        false
+    }
+
     /// Installs verified executables and initializes the core's durable state.
     fn open(&mut self, _store: &mut Store) -> HostResult<()> {
         Ok(())
@@ -282,6 +291,10 @@ impl Running {
                 .supply_ingress(block);
         }
 
+        if let Turn::Pattern(command) = turn {
+            command.run(store, core);
+            return Ok(true);
+        }
         if let Turn::View(request) = &turn
             && let ClientMessage::Subscribe(message) = &request.message
             && message.space == queue.id
@@ -305,6 +318,7 @@ impl Running {
             worlds,
         };
         match turn {
+            Turn::Pattern(_) => unreachable!(),
             Turn::Stop => return Ok(false),
             Turn::ReserveIngress => {}
             Turn::Closed(closed) => {

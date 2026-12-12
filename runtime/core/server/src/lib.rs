@@ -21,6 +21,8 @@ pub mod queue;
 pub mod runtime;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod session;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod source;
 
 /// A failure reported to the host operator.
 #[cfg(not(target_arch = "wasm32"))]

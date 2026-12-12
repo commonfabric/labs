@@ -38,10 +38,22 @@ pub(super) fn key(n: u8) -> SigningKey {
 }
 
 pub(super) async fn get(addr: SocketAddr, path: &str) -> (u16, Vec<u8>) {
+    get_with_bearer(addr, path, None).await
+}
+
+pub(super) async fn get_with_bearer(
+    addr: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+) -> (u16, Vec<u8>) {
+    let auth = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
+            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
+                .as_bytes(),
         )
         .await
         .unwrap();
@@ -61,13 +73,7 @@ pub(super) async fn receive(socket: &mut Socket) -> ServerMessage {
     ServerMessage::decode(&bytes).unwrap()
 }
 
-pub(super) async fn connect(
-    addr: SocketAddr,
-    n: u8,
-    hash: PlanHash,
-    signer: u8,
-    paint: bool,
-) -> (Socket, FirstMessage) {
+pub(super) async fn authenticate(addr: SocketAddr, n: u8, signer: u8) -> Socket {
     let mut request = format!("ws://{addr}/spaces/{}/ws", hex(&[n; 32]))
         .into_client_request()
         .unwrap();
@@ -81,6 +87,17 @@ pub(super) async fn connect(
         .proof(&key(signer), &did(&key(99).verifying_key()))
         .unwrap();
     socket.send(Message::Text(proof.into())).await.unwrap();
+    socket
+}
+
+pub(super) async fn connect(
+    addr: SocketAddr,
+    n: u8,
+    hash: PlanHash,
+    signer: u8,
+    paint: bool,
+) -> (Socket, FirstMessage) {
+    let mut socket = authenticate(addr, n, signer).await;
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,

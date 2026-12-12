@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     pin::pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -56,6 +56,7 @@ use crate::{
         browser::{Browser, Catalog, Endpoint, Root},
     },
     session::{Outbound, Session},
+    source::{PatternCommand, SaveError, decode_bundle},
 };
 
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
@@ -247,11 +248,11 @@ impl PlanAssets {
             .filter_map(|hash| self.instance(*hash).map(|asset| (hash, asset)))
     }
 
-    pub(crate) fn delivery(
+    /// Resolves the plans a client without a cache would receive (LABEL-96).
+    pub(crate) fn delivery_hashes(
         &self,
         roots: impl IntoIterator<Item = PlanHash>,
-        held: &[[u8; 32]],
-    ) -> HostResult<Vec<commonfabric_core_exec::client::PlanBytes>> {
+    ) -> HostResult<BTreeSet<PlanHash>> {
         let mut pending = roots.into_iter().collect::<Vec<_>>();
         let mut seen = BTreeSet::new();
         while let Some(hash) = pending.pop() {
@@ -265,6 +266,15 @@ impl PlanAssets {
                 }
             }
         }
+        Ok(seen)
+    }
+
+    pub(crate) fn delivery(
+        &self,
+        roots: impl IntoIterator<Item = PlanHash>,
+        held: &[[u8; 32]],
+    ) -> HostResult<Vec<commonfabric_core_exec::client::PlanBytes>> {
+        let seen = self.delivery_hashes(roots)?;
         self.order
             .iter()
             .filter(|h| seen.contains(*h) && !held.contains(&h.0))
@@ -303,7 +313,16 @@ enum Routes {
     },
 }
 
+#[derive(Clone)]
+struct SourceSession {
+    queue: Arc<Queue>,
+    session: Arc<Session>,
+}
+
 struct HttpState {
+    sources: Mutex<BTreeMap<[u8; 32], SourceSession>>,
+    // Bound large bundles waiting for serialization across all spaces.
+    source_reads: Semaphore,
     // Bound the number of transport lookups queued on the reader pool.
     lookups: Arc<Semaphore>,
     compiler: Arc<CompilePool>,
@@ -442,6 +461,7 @@ async fn listen(
     let stopping = CancellationToken::new();
     let scoped = Router::new()
         .route("/api/bootstrap", get(bootstrap))
+        .route("/api/source/{hash}", get(source))
         .route("/health", get(health))
         .route("/ws", get(websocket));
     let router = match routes {
@@ -449,6 +469,8 @@ async fn listen(
         Routes::Multi { .. } => Router::new().nest("/spaces/{space}", scoped),
     };
     let state = Arc::new(HttpState {
+        sources: Mutex::default(),
+        source_reads: Semaphore::new(8),
         compiler,
         compile_frame,
         compile_slots: Arc::new(Semaphore::new(slots)),
@@ -852,7 +874,8 @@ async fn websocket(
                 let _ = timeout(WRITE_DEADLINE, socket.send(Message::Close(None))).await;
                 return;
             };
-            let connection = Connection {
+            let mut connection = Connection {
+                source_token: None,
                 queue,
                 session,
                 state,
@@ -881,6 +904,7 @@ async fn authenticate(
 }
 
 struct Connection {
+    source_token: Option<[u8; 32]>,
     state: Arc<HttpState>,
     target: Option<(SpaceId, commonfabric_core_exec::client::BrowserSession)>,
     queue: Arc<Queue>,
@@ -889,6 +913,13 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        if let Some(token) = self.source_token {
+            self.state
+                .sources
+                .lock()
+                .expect("source sessions")
+                .remove(&token);
+        }
         self.queue.disconnect(&self.session);
         self.notify();
     }
@@ -901,7 +932,25 @@ impl Connection {
         }
     }
 
-    async fn run(&self, mut socket: WebSocket, mut output: mpsc::Receiver<Outbound>) {
+    /// Issues a bearer only on explicit request over the signed connection.
+    /// The token identifies the session. The worker checks its live demand.
+    fn source_token(&mut self) -> Option<String> {
+        if self.source_token.is_none() {
+            let mut token = [0; 32];
+            getrandom::fill(&mut token).ok()?;
+            self.state.sources.lock().expect("source sessions").insert(
+                token,
+                SourceSession {
+                    queue: self.queue.clone(),
+                    session: self.session.clone(),
+                },
+            );
+            self.source_token = Some(token);
+        }
+        self.source_token.map(|token| hex(&token))
+    }
+
+    async fn run(&mut self, mut socket: WebSocket, mut output: mpsc::Receiver<Outbound>) {
         loop {
             tokio::select! {
                 biased;
@@ -960,6 +1009,13 @@ impl Connection {
                                 }
                             }
                         }
+                        Some(Ok(Message::Text(text))) if text == "source-token" => {
+                            let Some(token) = self.source_token() else { break };
+                            let send = socket.send(Message::Text(token.into()));
+                            if !matches!(timeout(WRITE_DEADLINE, send).await, Ok(Ok(()))) {
+                                break;
+                            }
+                        }
                         Some(Ok(Message::Ping(bytes))) => {
                             let send = socket.send(Message::Pong(bytes));
                             if !matches!(timeout(WRITE_DEADLINE, send).await, Ok(Ok(()))) {
@@ -973,6 +1029,126 @@ impl Connection {
             }
         }
     }
+}
+
+/// GET /api/source/{hash} under the same space prefix as /ws. Authorization
+/// uses the bearer returned by sending the text frame `source-token`.
+async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: HeaderMap) -> Response {
+    let refused = || {
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"status":"refused"})),
+        )
+            .into_response()
+    };
+    let Some(token) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(crate::auth::decode_hex::<32>)
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Some(SourceSession { queue, session }) = state
+        .sources
+        .lock()
+        .expect("source sessions")
+        .get(&token)
+        .cloned()
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(target) = state.target(&path) else {
+        return refused();
+    };
+    if target.is_some_and(|id| queue.id != id) {
+        return refused();
+    }
+    let Some(hash) = path
+        .get("hash")
+        .and_then(|value| crate::auth::decode_hex(value))
+        .map(PlanHash)
+    else {
+        return refused();
+    };
+    let Ok(_permit) = state.source_reads.try_acquire() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (reply, result) = tokio::sync::oneshot::channel();
+    if queue
+        .pattern(
+            PatternCommand::Fetch {
+                session,
+                hash,
+                reply,
+            },
+            32,
+        )
+        .is_err()
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    if let (Routes::Multi { pool, .. }, Some(id)) = (&state.routes, target) {
+        pool.notify(id);
+    }
+    let response = match result.await {
+        Ok(Ok(record)) => state
+            .lookup(move || source_response(hash, record))
+            .await
+            .unwrap_or_else(|_| StatusCode::SERVICE_UNAVAILABLE.into_response()),
+        Ok(Err(SaveError::Refused)) => refused(),
+        Ok(Err(SaveError::NoSource)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"status":"no_source"})),
+        )
+            .into_response(),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    ([(header::CACHE_CONTROL, "no-store")], response).into_response()
+}
+
+/// Returns source text directly when the compiler codec is available. Opaque
+/// bundles and file manifests also retain their exact stored representation.
+fn source_response(
+    hash: PlanHash,
+    record: commonfabric_core_store::binding::StoredSourceBundle,
+) -> Response {
+    #[derive(Serialize)]
+    struct Record<'a> {
+        status: &'static str,
+        plan_hash: String,
+        entry: &'a str,
+        compiler_version: &'a str,
+        bundle_hash: String,
+        export: &'a str,
+        debug: Option<&'a [u8]>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bytes: Option<&'a [u8]>,
+        #[serde(flatten)]
+        contents: serde_json::Value,
+    }
+
+    let bundle = decode_bundle(&record).ok();
+    let opaque = bundle.is_none() || record.files.is_some();
+    let contents = if let Some(bundle) = bundle {
+        serde_json::json!({"modules":bundle.modules,"lock":bundle.lock,"root":bundle.entry})
+    } else if let Some(files) = &record.files {
+        serde_json::json!({"modules":files.modules,"lock":files.lock,"root":files.entry})
+    } else {
+        serde_json::json!({})
+    };
+    Json(Record {
+        status: "ok",
+        plan_hash: hex(&hash.0),
+        entry: &record.entry,
+        compiler_version: &record.compiler_version,
+        bundle_hash: hex(&record.bundle_hash),
+        export: &record.export,
+        debug: record.debug.as_deref(),
+        bytes: opaque.then_some(&record.bytes),
+        contents,
+    })
+    .into_response()
 }
 
 async fn plan(State(state): State<Arc<HttpState>>, Path(file): Path<String>) -> Response {

@@ -11,7 +11,8 @@ use std::{
 };
 
 use commonfabric_core_compiler::{
-    CompileRequest, Limits, SubprocessCompiler, compile_in_process, isolated::Failure,
+    CompileRequest, CompileResponse, Limits, SubprocessCompiler, compile_in_process,
+    isolated::Failure,
 };
 use commonfabric_core_store::events::PrincipalId;
 use serde::{Deserialize, Serialize};
@@ -93,8 +94,7 @@ pub type CompileResult = Result<Vec<u8>, CompileError>;
 
 struct Job {
     principal: PrincipalId,
-    request: CompileRequest,
-    reply: oneshot::Sender<CompileResult>,
+    run: Box<dyn FnOnce(&Shared) + Send>,
 }
 
 #[derive(Default)]
@@ -267,6 +267,19 @@ impl CompilePool {
         principal: PrincipalId,
         frame: &[u8],
     ) -> Result<oneshot::Receiver<CompileResult>, CompileError> {
+        self.submit_with(principal, frame, |_, response| {
+            response.encode().map_err(|_| CompileError::CompilerFailed)
+        })
+    }
+
+    /// Finishes the compiler result on its worker under the same admission
+    /// and cancellation rules as the standalone compile endpoint.
+    pub(crate) fn submit_with<T: Send + 'static>(
+        &self,
+        principal: PrincipalId,
+        frame: &[u8],
+        finish: impl FnOnce(CompileRequest, CompileResponse) -> Result<T, CompileError> + Send + 'static,
+    ) -> Result<oneshot::Receiver<Result<T, CompileError>>, CompileError> {
         let config = &self.shared.config;
         // Reject a busy sender before decoding another frame. Recheck
         // under the enqueue lock because other sessions share its quota.
@@ -284,8 +297,16 @@ impl CompilePool {
         quota.queued += 1;
         queue.jobs.push_back(Job {
             principal,
-            request,
-            reply,
+            run: Box::new(move |worker| {
+                if !reply.is_closed() {
+                    let result = catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let response = worker.compile(&request)?;
+                        finish(request, response)
+                    }))
+                    .unwrap_or(Err(CompileError::CompilerFailed));
+                    let _ = reply.send(result);
+                }
+            }),
         });
         self.shared.ready.notify_one();
         Ok(receiver)
@@ -353,15 +374,11 @@ impl Shared {
                 queue.quotas.get_mut(&job.principal).unwrap().queued -= 1;
                 job
             };
-            if !job.reply.is_closed() {
-                let result = catch_unwind(|| self.compile(&job.request))
-                    .unwrap_or(Err(CompileError::CompilerFailed));
-                let _ = job.reply.send(result);
-            }
+            (job.run)(self);
         }
     }
 
-    fn compile(&self, request: &CompileRequest) -> CompileResult {
+    fn compile(&self, request: &CompileRequest) -> Result<CompileResponse, CompileError> {
         let response = match &self.child {
             Some(child) => child
                 .compiler
@@ -377,7 +394,7 @@ impl Shared {
                 })?,
             None => compile_in_process(request),
         };
-        response.encode().map_err(|_| CompileError::CompilerFailed)
+        Ok(response)
     }
 }
 

@@ -24,6 +24,18 @@ pub(super) struct State {
 impl BrowserBindings {
     pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
         let existing = store.reader()?.read(|s| Ok(s.relations()))?;
+        // A saved plan can have a schema before it has an instance.
+        // Only a prior installation or stored rows require instance bindings.
+        let has_rows = |lineage| {
+            store.reader()?.read(|s| {
+                for key in existing.iter().filter(|r| r.lineage == lineage) {
+                    if !s.live_classes(*key, Index::Owner, i64::MIN)?.is_empty() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+        };
         let mut pending = BTreeMap::new();
         for row in &self.seed.rows {
             if !self.assets.roots().any(|(_, asset)| {
@@ -50,6 +62,8 @@ impl BrowserBindings {
                 store.check_layout(plan)?;
                 if let Some(prior) = &previous {
                     owner = prior.owner;
+                } else if !has_rows(lineage)? {
+                    getrandom::fill(&mut owner)?;
                 } else {
                     // An unregistered database may have singleton IDs minted
                     // under the sole retained executable. Adopt that owner once.
@@ -157,8 +171,15 @@ impl BrowserBindings {
                 return Err("Conflicting instance lineages".into());
             }
         }
-        if existing.iter().any(|r| !pending.contains_key(&r.lineage)) {
-            return Err("Missing installed lineage".into());
+        let omitted = existing
+            .iter()
+            .map(|r| r.lineage)
+            .filter(|lineage| !pending.contains_key(lineage))
+            .collect::<BTreeSet<_>>();
+        for lineage in omitted {
+            if store.installation(lineage)?.is_some() || has_rows(lineage)? {
+                return Err("Missing installed lineage".into());
+            }
         }
         self.installations = pending;
         Ok(())
@@ -199,8 +220,8 @@ pub enum UpgradeAuthority {
 pub fn authorize_pattern_upgrade(
     actor: PrincipalId,
     space: PatternSpace,
-    _lineage: LineageId,
-    _offered: PlanHash,
+    _lineage: impl Into<Option<LineageId>>,
+    _offered: impl Into<Option<PlanHash>>,
 ) -> Result<UpgradeAuthority, RefusalReason> {
     if actor == space.owner {
         Ok(UpgradeAuthority::Owner)
@@ -210,6 +231,17 @@ pub fn authorize_pattern_upgrade(
 }
 
 impl PatternSpace {
+    /// Preflights a request before compilation and checks the concrete offer
+    /// again at the writer's durable prefix.
+    pub(crate) fn authorize(
+        self,
+        actor: PrincipalId,
+        offer: Option<(LineageId, PlanHash)>,
+    ) -> Result<UpgradeAuthority, RefusalReason> {
+        let (lineage, hash) = offer.unzip();
+        authorize_pattern_upgrade(actor, self, lineage, hash)
+    }
+
     /// Stages a save or upgrade in the event's overlay only after admission.
     /// An instance made from a reference uses its own write (DATA-72).
     pub fn stage_upgrade(
@@ -222,11 +254,9 @@ impl PatternSpace {
         ) -> binding::Result<EventOverlay>,
     ) -> binding::Result<EventOverlay> {
         let plan = offered.verified();
-        match authorize_pattern_upgrade(
+        match self.authorize(
             PrincipalId(event.principal),
-            self,
-            plan.executable().header.lineage,
-            plan.hash(),
+            Some((plan.executable().header.lineage, plan.hash())),
         ) {
             Ok(authority) => stage(authority, offered),
             Err(reason) => Ok(EventOverlay::new(EventOutcome::Refused(reason))),
