@@ -646,8 +646,13 @@ export default pattern<{ title: string; settings: string | Record<string, string
           patternLifecycleOrigins: _origins,
           patternLifecycleScopes: _scopes,
           ...older
-        } = current;
-        let flags: MemoryProtocolFlags | undefined = current;
+        } = { ...current, patternLifecycle: true };
+        // A server serving the lifecycle verbs advertises `patternLifecycle`,
+        // which `getMemoryProtocolFlags()` leaves to the handler.
+        let flags: MemoryProtocolFlags | undefined = {
+          ...current,
+          patternLifecycle: true,
+        };
         const answers: unknown[] = [];
         await createServed(
           {

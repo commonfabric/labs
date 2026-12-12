@@ -1704,7 +1704,9 @@ describe("cli piece parsing", () => {
     // honors the revision pin and the revision id as the served verb does.
     const log = ["revision-1"];
     const bodies: Record<string, unknown>[] = [];
-    const flags: Record<string, boolean> = {};
+    // A server that serves the lifecycle verbs, and does not say it takes
+    // the revision fields yet.
+    const flags: Record<string, boolean> = { patternLifecycle: true };
     const refuse = (code: string, message: string) =>
       Promise.reject(
         Object.assign(new Error(message), {
@@ -6262,7 +6264,7 @@ describe("cli piece parsing", () => {
   });
 
   it("checkPiecePattern() refuses `revision-unsupported` for a revision flag on a serving deployment that does not take them, before reading the piece", async () => {
-    const flags: Record<string, unknown> = {};
+    const flags: Record<string, unknown> = { patternLifecycle: true };
     const read = new Error("read the piece");
     const deps = {
       loadPieces: () =>
@@ -6274,6 +6276,7 @@ describe("cli piece parsing", () => {
             },
           },
           getSpace: () => SPACE_DID,
+          getPieceCell: () => Promise.resolve(servedPieceCell()),
           get: () => Promise.reject(read),
         } as any),
       resolvePieceAddress: () => Promise.resolve(PIECE),
@@ -6301,6 +6304,91 @@ describe("cli piece parsing", () => {
     expect(await check({})).toBe(read);
     flags.patternLifecycleRevisions = true;
     expect(await check({ revisionId: "cfs-1" })).toBe(read);
+  });
+
+  it("gives `checkPiecePattern()` and `setPiecePattern()` one verdict for each served deployment's flags and each update's fields", async () => {
+    // The check previews the update: for the same flags, target and options
+    // it refuses with the code the update is refused with before sending, or
+    // passes where the update is sent. Rows are cases where the two once
+    // disagreed, the last of them a server with no lifecycle handler, which
+    // advertises the field flags its build has beside
+    // `patternLifecycle: false`.
+
+    const row = async (
+      flags: Record<string, boolean>,
+      options: Parameters<typeof checkPiecePattern>[2],
+      scope?: "user",
+    ) => {
+      const passed = new Error("passed");
+      const deps = {
+        loadPieces: () =>
+          Promise.resolve({
+            runtime: {
+              experimental: { serverExecution: true },
+              storageManager: {
+                serverFlags: () => Promise.resolve({ ...flags }),
+                runPatternLifecycle: () => Promise.reject(passed),
+              },
+            },
+            getSpace: () => SPACE_DID,
+            getPieceCell: () => Promise.resolve(servedPieceCell(scope)),
+            get: () => Promise.reject(passed),
+          } as any),
+        resolvePieceAddress: () => Promise.resolve(PIECE),
+        getPinnedProgramFromFile: () => Promise.resolve({} as any),
+      };
+      const config = {
+        apiUrl: API_URL,
+        space: SPACE,
+        identity: ID,
+        piece: PIECE,
+      };
+      const verdict = (error: unknown) =>
+        error === passed
+          ? "passed"
+          : error instanceof ServedLifecycleError
+          ? error.code
+          : String(error);
+      return {
+        check: await checkPiecePattern(
+          config,
+          { mainPath: "/main.tsx" },
+          options,
+          deps,
+        )
+          .then(() => "returned", verdict),
+        update: await setPiecePattern(
+          config,
+          { mainPath: "/main.tsx" },
+          options,
+          deps,
+        )
+          .then(() => "returned", verdict),
+      };
+    };
+    const both = (verdict: string) => ({ check: verdict, update: verdict });
+    const serving = { patternLifecycle: true };
+    const revisions = { ...serving, patternLifecycleRevisions: true };
+
+    expect(await row(serving, {})).toEqual(both("passed"));
+    expect(await row(serving, { revisionId: "cfs-1" }))
+      .toEqual(both("revision-unsupported"));
+    expect(await row(revisions, { expectedRevision: "revision-1" }))
+      .toEqual(both("passed"));
+    // A scoped piece on a deployment whose verbs take no scope.
+    expect(await row(revisions, {}, "user"))
+      .toEqual(both("scope-unsupported"));
+    // Revisions before scope, in both (#10535 round 1, finding 5).
+    expect(await row(serving, { expectedRevision: "revision-1" }, "user"))
+      .toEqual(both("revision-unsupported"));
+    // No handler: the field flags are no answer (#10535 round 4, finding 1).
+    const unserved = {
+      patternLifecycle: false,
+      patternLifecycleRevisions: true,
+    };
+    expect(await row(unserved, { expectedRevision: "revision-1" }))
+      .toEqual(both("revision-unsupported"));
+    expect(await row(unserved, {})).toEqual(both("lifecycle-unsupported"));
   });
 
   it("ends a `setsrc --check` refused `revision-unsupported` with the update's exit status for it", async () => {

@@ -197,6 +197,18 @@ export type PatternLifecycleRequirement = {
 };
 
 /**
+ * Whether a connection whose server advertised `flags` takes the
+ * pattern-lifecycle field `flag` names: only beside `patternLifecycle`, since
+ * a server advertises the fields by its build and the verbs by its handler,
+ * and one that serves no verb takes no field. The connection a request goes
+ * out on decides by this, and so do the probes that answer early.
+ */
+export const patternLifecycleTakes = (
+  flags: Partial<MemoryProtocolFlags> | null | undefined,
+  flag: keyof MemoryProtocolFlags,
+): boolean => flags?.patternLifecycle === true && flags[flag] === true;
+
+/**
  * A `ServedRequestRefusal` raised before a request is sent, shaped as the
  * server's own refusal arrives: `.code` names the reason.
  */
@@ -4196,9 +4208,8 @@ export class SpaceSession {
         // refusal comes first: it is the definite answer its caller
         // documents.
         const flags = this.#client.serverFlags;
-        const serves = flags?.patternLifecycle === true;
         for (const requirement of requires) {
-          if (!serves || flags?.[requirement.flag] !== true) {
+          if (!patternLifecycleTakes(flags, requirement.flag)) {
             throw lifecycleRefusal(requirement.code, requirement.message);
           }
         }

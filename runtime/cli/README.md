@@ -1875,8 +1875,13 @@ command sends nothing to it, refuses as `revision-unsupported`, and ends with
 exit status 5, which no other `cf` refusal uses: every retry against that
 deployment is refused the same way. The flag is checked on the connection the
 update goes out on, so a deployment that answered one connection with it and the
-sending one without it is refused too. `--check` with either flag asks the
-deployment too, and refuses the same way before reading the piece.
+sending one without it is refused too, and so is a server that advertises it but
+serves no lifecycle verb (`patternLifecycle` false). `--check` runs the
+validation the update runs before it sends, in the same order: the target (a
+piece in another space is refused), then on a serving deployment the revision
+flag, the scope flag for a piece addressed at a scope, and whether the server
+serves lifecycle verbs at all. It refuses with the update's code and exit
+status, before reading the piece.
 
 `--json` prints the receipt on stdout as JSON in place of the success line:
 `piece` (the piece's id), `patternIdentity`, `symbol`, `revisionId`, `seq`,

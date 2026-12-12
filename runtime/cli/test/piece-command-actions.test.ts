@@ -1316,6 +1316,7 @@ describe("piece-command-actions", () => {
         storageManager: Object.assign(servedStorage, {
           serverFlags: () =>
             Promise.resolve({
+              patternLifecycle: true,
               patternLifecycleScopes: true,
               patternLifecycleOrigins: true,
             }),
@@ -1422,6 +1423,7 @@ describe("piece-command-actions", () => {
         storageManager: Object.assign(servedStorage, {
           serverFlags: () =>
             Promise.resolve({
+              patternLifecycle: true,
               patternLifecycleScopes: true,
               patternLifecycleOrigins: true,
             }),

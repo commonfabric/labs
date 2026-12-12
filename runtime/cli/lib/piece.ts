@@ -34,6 +34,7 @@ import {
   patternIndexStoreRoot,
 } from "@commonfabric/pattern-index/store";
 import type { UnservedReason } from "@commonfabric/memory/v2";
+import { patternLifecycleTakes } from "@commonfabric/memory/v2/client";
 import {
   ownerReleaseByIntentRequest,
   ownerReleaseByIntentSignature,
@@ -190,7 +191,7 @@ import {
   followPieceOnServer,
   instantiatePieceOnServer,
   type LifecycleClientConfig,
-  refuseUntakenRevisions,
+  refuseUnsendableSetsrc,
   ServedLifecycleError,
   type ServedPieceScope,
   setPieceSourceOnServer,
@@ -1947,16 +1948,29 @@ function lifecycleClient(pieces: PiecesController): LifecycleClientConfig {
         ? storageManager.runPatternLifecycle(space, verb, body)
         : storageManager.runPatternLifecycle(space, verb, body, { requires });
     },
+    // Each answers as the connection that sends the verb decides
+    // (`patternLifecycleTakes`): a field is taken only beside
+    // `patternLifecycle`.
     takesOrigins: async (space) => {
       const flags = await storageManager?.serverFlags?.(space);
       return flags === undefined
         ? undefined
-        : flags?.patternLifecycleOrigins === true;
+        : patternLifecycleTakes(flags, "patternLifecycleOrigins");
     },
     takesScopes: async (space) =>
-      (await storageManager?.serverFlags?.(space))?.patternLifecycleScopes,
+      patternLifecycleTakes(
+        await storageManager?.serverFlags?.(space),
+        "patternLifecycleScopes",
+      ),
     takesRevisions: async (space) =>
-      (await storageManager?.serverFlags?.(space))?.patternLifecycleRevisions,
+      patternLifecycleTakes(
+        await storageManager?.serverFlags?.(space),
+        "patternLifecycleRevisions",
+      ),
+    servesLifecycle: async (space) => {
+      const flags = await storageManager?.serverFlags?.(space);
+      return flags === undefined ? undefined : flags?.patternLifecycle === true;
+    },
   };
 }
 
@@ -2852,10 +2866,16 @@ export async function setPiecePattern(
     pieces,
     deps,
   );
+  // Served: the target, the program, then what the deployment takes (in
+  // `setPieceSourceOnServer`). In process: the program, then the target.
+  // `checkPiecePattern` validates in the same order, lane by lane.
+  const servedTarget = servesLifecycleVerbs(pieces)
+    ? await servedSourceTarget(pieces, resolvedConfig)
+    : undefined;
   const program = await (deps.getPinnedProgramFromFile ??
     getPinnedProgramFromFile)(pieces, entry);
-  if (servesLifecycleVerbs(pieces)) {
-    const target = await servedSourceTarget(pieces, resolvedConfig);
+  if (servedTarget !== undefined) {
+    const target = servedTarget;
     const served = await updateOnServer(
       config,
       pieces,
@@ -2944,27 +2964,32 @@ export async function checkPiecePattern(
     pieces,
     deps,
   );
-  if (
-    servesLifecycleVerbs(pieces) &&
-    (options.expectedRevision !== undefined || options.revisionId !== undefined)
-  ) {
-    // The update would refuse before sending; a check that passed here would
-    // promise an update this deployment cannot be sent.
-    await refuseUntakenRevisions(
-      lifecycleClient(pieces),
-      pieces.getSpace(),
-      "so the update would not be sent.",
-    );
-  }
+  // The validation the update runs before it reads the piece's source, in
+  // its order, lane by lane (`setPiecePattern`): served, the target, the
+  // program, and the fields the update would be sent with; in process, the
+  // program and then the target. A check that passed a step the update
+  // fails would promise an update that is refused.
+  const target = servesLifecycleVerbs(pieces)
+    ? await servedSourceTarget(pieces, resolvedConfig)
+    : undefined;
   const program = await (deps.getPinnedProgramFromFile ??
     getPinnedProgramFromFile)(pieces, entry);
+  if (target !== undefined) {
+    await refuseUnsendableSetsrc(lifecycleClient(pieces), pieces.getSpace(), {
+      revisions: options.expectedRevision !== undefined ||
+        options.revisionId !== undefined,
+      scope: servedScope(target.scope) !== undefined,
+      origin: false,
+    }, "so the update would not be sent.");
+  }
   const piece = await pieces.get(
     resolvedConfig.piece,
     false,
     undefined,
     resolvedConfig.pieceScope,
   );
-  // The target the update would refuse, this refuses.
+  // The cell the review reads is validated as the update validates the cell
+  // it writes.
   sourceTarget(pieces, piece.getCell(), resolvedConfig.piece);
   // The preconditions are compared with the state the review reads, so the
   // verdict is about the piece they describe.

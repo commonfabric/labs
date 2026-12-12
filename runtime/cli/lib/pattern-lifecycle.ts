@@ -31,7 +31,8 @@ export interface LifecycleClientConfig {
 
   /**
    * Whether the lifecycle verbs of the deployment serving `space` take an
-   * origin, as its memory server advertises (`patternLifecycleOrigins`);
+   * origin, as its memory server advertises (`patternLifecycleOrigins`, beside
+   * `patternLifecycle`);
    * `undefined` where the connection cannot ask. Only a `false` refuses
    * early. What decides whether a `setsrc` carrying an origin is sent is the
    * connection it goes out on (`session`'s `requires`), which refuses it
@@ -41,7 +42,8 @@ export interface LifecycleClientConfig {
 
   /**
    * Whether the `setsrc` and `follow` verbs of the deployment serving `space`
-   * take a scope, as its memory server advertises (`patternLifecycleScopes`).
+   * take a scope, as its memory server advertises (`patternLifecycleScopes`, beside
+   * `patternLifecycle`).
    * A verb addressed at a scope is sent only when this answers `true`: a
    * server that takes none changes the piece's space instance instead.
    */
@@ -50,11 +52,21 @@ export interface LifecycleClientConfig {
   /**
    * Whether the `setsrc` verb of the deployment serving `space` takes a
    * revision pin and a revision id, as its memory server advertises
-   * (`patternLifecycleRevisions`). A `setsrc` carrying either is sent only
+   * (`patternLifecycleRevisions`, beside
+   * `patternLifecycle`). A `setsrc` carrying either is sent only
    * when this answers `true`: a server that takes neither drops them, and
    * would write unpinned under an id of its own.
    */
   takesRevisions?: (space: MemorySpace) => Promise<boolean | undefined>;
+
+  /**
+   * Whether the memory server of the deployment serving `space` serves the
+   * lifecycle verbs at all (`patternLifecycle`); `undefined` where the
+   * connection cannot ask. Only a `false` refuses early. A server that
+   * serves none takes none of the fields the three answers above name,
+   * whatever their own flags say, and those answer `false` for it.
+   */
+  servesLifecycle?: (space: MemorySpace) => Promise<boolean | undefined>;
 }
 
 /** The scope a served verb names a piece's requester instance at. */
@@ -282,6 +294,44 @@ export async function refuseUntakenRevisions(
   }
 }
 
+/** What a `setsrc` carrying an origin to a deployment that takes none is told. */
+const SETSRC_ORIGIN_REFUSAL =
+  "This deployment does not record an origin with `setsrc` yet, so the " +
+  "update was not sent.";
+
+/**
+ * Refuses, before anything is sent, a `setsrc` the deployment serving `space`
+ * says it would not take, as {@link setPieceSourceOnServer} sends it with
+ * `fields`: a revision pin or id (`revision-unsupported`), a scope
+ * (`scope-unsupported`), an origin (`origin-unsupported`), in that order, and
+ * then a deployment that says it serves no lifecycle verb
+ * (`lifecycle-unsupported`), the order the connection that sends the update
+ * refuses in. The update runs this, and so does `setsrc --check` with the
+ * fields the update would carry, so a check passes no update this refuses.
+ * `consequence` ends a revision refusal's message.
+ */
+export async function refuseUnsendableSetsrc(
+  config: LifecycleClientConfig,
+  space: MemorySpace,
+  fields: { revisions: boolean; scope: boolean; origin: boolean },
+  consequence?: string,
+): Promise<void> {
+  if (fields.revisions) {
+    await refuseUntakenRevisions(config, space, consequence);
+  }
+  if (fields.scope) await refuseUntakenScope(config, space, "setsrc");
+  if (fields.origin) {
+    await refuseUntakenOrigin(config, space, SETSRC_ORIGIN_REFUSAL);
+  }
+  if (await config.servesLifecycle?.(space) === false) {
+    throw new ServedLifecycleError(
+      "lifecycle-unsupported",
+      "This deployment's memory server serves no lifecycle verb, so the " +
+        "update would not be sent.",
+    );
+  }
+}
+
 /**
  * Create a piece in `space` from `program`, or from a `pattern` the space
  * already holds (a request-key retry names the one its receipt recorded),
@@ -392,26 +442,22 @@ export async function setPieceSourceOnServer(
 }> {
   const revisions = input.expectedRevision !== undefined ||
     input.revisionId !== undefined;
-  const originRefusal =
-    "This deployment does not record an origin with `setsrc` yet, so the " +
-    "update was not sent.";
-  // The revision flags first, as `setsrc --check` asks them: a deployment
-  // too old for them is answered `revision-unsupported` by both, whatever
-  // else the request carries.
-  if (revisions) await refuseUntakenRevisions(config, input.space);
-  if (input.scope !== undefined) {
-    await refuseUntakenScope(config, input.space, "setsrc");
-  }
-  if (input.origin !== undefined) {
-    await refuseUntakenOrigin(config, input.space, originRefusal);
-  }
+  // `setsrc --check` runs this same refusal with the fields this update
+  // carries, so the two answer alike.
+  await refuseUnsendableSetsrc(config, input.space, {
+    revisions,
+    scope: input.scope !== undefined,
+    origin: input.origin !== undefined,
+  });
   // And again on the connection the update goes out on, which a mixed
   // deployment may not have negotiated alike: a field its server does not
   // take, it reads past.
   const requires = [
     ...(revisions ? [revisionsRequirement()] : []),
     ...(input.scope === undefined ? [] : [scopeRequirement("setsrc")]),
-    ...(input.origin === undefined ? [] : [originRequirement(originRefusal)]),
+    ...(input.origin === undefined
+      ? []
+      : [originRequirement(SETSRC_ORIGIN_REFUSAL)]),
   ];
   return await call(config, "setsrc", {
     space: input.space,
