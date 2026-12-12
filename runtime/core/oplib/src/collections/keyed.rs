@@ -121,18 +121,15 @@ fn execute(op: &str, arguments: Vec<Data>, map: bool, fuel: &mut Fuel) -> Result
         }
         (_, "has" | "delete" | "get", 1) if map || op != "get" => {
             let name = key(&mut args.next().unwrap(), fuel)?;
+            let entry = entries
+                .index
+                .get(&name)
+                .and_then(|&position| entries.ordered[position].take());
             match op {
-                "get" => entries
-                    .index
-                    .get(&name)
-                    .and_then(|&position| entries.ordered[position].take())
-                    .map_or(UNDEFINED, |(_, value)| value),
-                "has" => boolean(entries.index.contains_key(&name)),
+                "get" => entry.map_or(UNDEFINED, |(_, value)| value),
+                "has" => boolean(entry.is_some()),
                 _ => {
-                    let removed = entries
-                        .index
-                        .get(&name)
-                        .is_some_and(|&position| entries.ordered[position].take().is_some());
+                    let removed = entry.is_some();
                     let part = if map { "entries" } else { "values" };
                     array_with_part(entries.values(map), boolean(removed), part)
                 }

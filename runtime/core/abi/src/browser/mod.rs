@@ -140,11 +140,7 @@ impl Core {
         }
         match tag {
             4 => {
-                let id = read.u32()?;
-                let request = read.u32()?;
-                if request == 0 {
-                    return Err(Error::Arguments);
-                }
+                let (id, request) = subscription_request(&mut read)?;
                 let (space_position, user_position) = positions(&mut read)?;
                 let plans = plans(blob(&mut read)?)?;
                 let mut metadata = Reader::payload(blob(&mut read)?);
@@ -165,13 +161,12 @@ impl Core {
                     tail.finish()?;
                     changes
                 };
-                let support = first_rows(blob(&mut read)?)?;
+                let support = payload_list(blob(&mut read)?, row)?;
                 let changes = optional_blob(&mut read)?;
                 read.finish()?;
                 let session = BrowserSession {
                     id: identifier(&mut metadata)?.to_vec(),
-                    principal: String::from_utf16(&read_text(&mut metadata)?.to_utf16())
-                        .map_err(|_| Error::Encoding)?,
+                    principal: evidence::Binary::read(&mut metadata)?,
                 };
                 let space = identifier(&mut metadata)?.to_vec();
                 let instance = identifier(&mut metadata)?.to_vec();
@@ -320,18 +315,13 @@ impl Core {
                     let mut allocations = Vec::new();
                     let outcome = match read.byte()? {
                         0 => {
-                            let bytes = blob(read)?;
-                            if !bytes.is_empty() {
-                                let mut reader = Reader::payload(bytes);
-                                allocations = list(&mut reader, |read| {
-                                    Ok(Allocation {
-                                        site: SiteId(read.fixed()?),
-                                        ordinal: read.u64()?,
-                                        confirmed: read.fixed()?,
-                                    })
-                                })?;
-                                reader.finish()?;
-                            }
+                            allocations = payload_list(blob(read)?, |read| {
+                                Ok(Allocation {
+                                    site: SiteId(read.fixed()?),
+                                    ordinal: read.u64()?,
+                                    confirmed: read.fixed()?,
+                                })
+                            })?;
                             Outcome::Committed
                         }
                         1 => {
@@ -367,11 +357,7 @@ impl Core {
                     .map_err(refusal)?;
             }
             6 => {
-                let sub = read.u32()?;
-                let request = read.u32()?;
-                if request == 0 {
-                    return Err(Error::Arguments);
-                }
+                let (sub, request) = subscription_request(&mut read)?;
                 let busy = boolean(&mut read)?;
                 if busy {
                     read.u32()?;
@@ -454,6 +440,16 @@ fn optional<T>(
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 fn optional_blob<'a>(read: &mut Reader<'a>) -> Result<Option<&'a [u8]>> {
     boolean(read)?.then(|| blob(read)).transpose()
+}
+
+#[cfg_attr(target_arch = "wasm32", inline(never))]
+fn subscription_request(read: &mut Reader) -> Result<(u32, u32)> {
+    let subscription = read.u32()?;
+    let request = read.u32()?;
+    if request == 0 {
+        return Err(Error::Arguments);
+    }
+    Ok((subscription, request))
 }
 
 #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -562,21 +558,25 @@ use evidence::decode as decode_binary;
 fn read_slots(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {
     policy.children = table(extra, 36, |r| {
         let hash = PlanHash(r.fixed()?);
-        let inputs = table(r, 12, |r| {
-            Ok((
-                InputId(r.u32()?),
-                FieldUse {
-                    relation: RelationId(r.u32()?),
-                    field: FieldId(r.u32()?),
-                },
-            ))
-        })?;
+        let inputs = policy_inputs(r)?;
         Ok((hash, inputs))
     })?;
     policy.members = table(extra, 64, |r| {
         Ok((id_from_bytes(&r.fixed()?), PlanHash(r.fixed()?)))
     })?;
     Ok(())
+}
+
+fn policy_inputs(read: &mut Reader) -> Result<PlanTable<InputId, FieldUse>> {
+    table(read, 12, |r| {
+        Ok((
+            InputId(r.u32()?),
+            FieldUse {
+                relation: RelationId(r.u32()?),
+                field: FieldId(r.u32()?),
+            },
+        ))
+    })
 }
 
 fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
@@ -589,15 +589,7 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let access = decode_binary(read)?;
     let bindings = table(read, 8, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
     let floors = table(read, 8, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
-    let inputs = table(read, 12, |r| {
-        Ok((
-            InputId(r.u32()?),
-            FieldUse {
-                relation: RelationId(r.u32()?),
-                field: FieldId(r.u32()?),
-            },
-        ))
-    })?;
+    let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
         inputs,
         position,
@@ -610,24 +602,18 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     })
 }
 
-fn labels(bytes: &[u8]) -> Result<Vec<(u32, commonfabric_core_kernel::Label)>> {
+fn payload_list<T>(bytes: &[u8], entry: fn(&mut Reader) -> Result<T>) -> Result<Vec<T>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
     let mut read = Reader::payload(bytes);
-    let result = list(&mut read, |read| Ok((read.u32()?, decode_binary(read)?)))?;
+    let result = list(&mut read, entry)?;
     read.finish()?;
     Ok(result)
 }
 
-fn first_rows(bytes: &[u8]) -> Result<Vec<ConfirmedRow>> {
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut read = Reader::payload(bytes);
-    let result = list(&mut read, row)?;
-    read.finish()?;
-    Ok(result)
+fn labels(bytes: &[u8]) -> Result<Vec<(u32, commonfabric_core_kernel::Label)>> {
+    payload_list(bytes, |read| Ok((read.u32()?, decode_binary(read)?)))
 }
 
 fn row(read: &mut Reader<'_>) -> Result<ConfirmedRow> {
@@ -697,7 +683,7 @@ fn stored(read: &mut Reader<'_>, depth: usize) -> Result<schema::Value> {
             read.u32()?,
             optional(read, |read| stored(read, depth + 1))?.map(Box::new),
         ),
-        12 => S::Vector(list(read, |read| read.u32())?),
+        12 => S::Vector(entries(read, 4, |read| read.u32())?),
         13 => S::Opaque(blob(read)?.to_vec()),
         _ => return Err(Error::Encoding),
     })

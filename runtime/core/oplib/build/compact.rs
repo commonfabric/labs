@@ -6,24 +6,46 @@ use unicode_normalization::char::{
     canonical_combining_class, compose, decompose_canonical, decompose_compatible,
 };
 
-/// Each occupied page indexes up to 32 length-prefixed UTF-8 replacements.
-/// The final offset bounds the last page.
+/// Each page restarts the delta stream. Adjacent scalars often have
+/// identical marks and consecutive base letters in their decompositions.
 #[derive(Default)]
 struct Mapping {
     pages: Vec<(u16, u16)>,
     bytes: Vec<u8>,
+    previous: [i32; 18],
+    key: u8,
 }
 
 impl Mapping {
-    fn add(&mut self, c: char, replacement: &str) {
+    fn add(&mut self, c: char, replacement: impl Iterator<Item = char> + Clone) {
         let page = (c as u32 >> 5) as u16;
         if self.pages.last().is_none_or(|entry| entry.0 != page) {
             self.pages
                 .push((page, self.bytes.len().try_into().unwrap()));
+            self.previous.fill(0);
+            self.key = 0;
         }
-        self.bytes.push(c as u8 & 31);
-        self.bytes.push(replacement.len().try_into().unwrap());
-        self.bytes.extend_from_slice(replacement.as_bytes());
+        let key = c as u8 & 31;
+        // Five bits for the key gap and three for the length, with
+        // an extra byte for the few long compatibility expansions.
+        let len = replacement.clone().count();
+        assert!((1..=self.previous.len()).contains(&len));
+        self.bytes
+            .push((key - self.key) | (((len - 1).min(7) as u8) << 5));
+        if len >= 8 {
+            self.bytes.push(len as u8);
+        }
+        self.key = key;
+        for (i, scalar) in replacement.enumerate() {
+            let delta = scalar as i32 - self.previous[i];
+            self.previous[i] = scalar as i32;
+            let mut value = ((delta << 1) ^ (delta >> 31)) as u32;
+            while value >= 128 {
+                self.bytes.push(value as u8 | 128);
+                value >>= 7;
+            }
+            self.bytes.push(value as u8);
+        }
     }
 
     fn write(mut self, out: &mut String, name: &str) {
@@ -60,7 +82,7 @@ pub(super) fn generate() {
         let mut buffer = [0; 4];
         let original: &str = c.encode_utf8(&mut buffer);
         if nfd != original {
-            canonical.add(c, &nfd);
+            canonical.add(c, nfd.chars());
             // Only reversible canonical decompositions form NFC pairs.
             // A multi-step composition uses the composed prefix as its starter.
             let mut parts = nfd.chars();
@@ -71,20 +93,23 @@ pub(super) fn generate() {
                 && compose(starter, last) == Some(c)
             {
                 assert!(!last.is_ascii());
-                // Each Unicode scalar fits in 21 bits.
-                compositions.push((starter as u64) << 42 | (last as u64) << 21 | c as u64);
+                compositions.push((starter, last, c));
             }
         }
         if nfkd != nfd {
-            compatibility.add(c, &nfkd);
+            compatibility.add(c, nfkd.chars());
         }
     }
     let mut output = String::new();
     compositions.sort_unstable();
-    writeln!(output, "const COMPOSITIONS: &[u64] = &{compositions:?};").unwrap();
+    let mut pairs = Mapping::default();
+    for (starter, last, composed) in compositions {
+        pairs.add(starter, [last, composed].into_iter());
+    }
+    pairs.write(&mut output, "COMPOSITIONS");
     canonical.write(&mut output, "CANONICAL");
     compatibility.write(&mut output, "COMPATIBILITY");
-    writeln!(output, "const CLASSES: &[u32] = &{classes:?};").unwrap();
+    property(&mut output, "CLASSES", classes);
     casing(&mut output);
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("compact.rs");
     fs::write(out, output).unwrap();
@@ -95,6 +120,26 @@ fn breakpoint(runs: &mut Vec<u32>, c: char, value: u8) {
     if runs.last().is_none_or(|&last| last as u8 != value) {
         runs.push((c as u32) << 8 | u32::from(value));
     }
+}
+
+/// Indexes only pages containing a transition. The low byte of the
+/// scalar and its property fit together in one word.
+fn property(output: &mut String, name: &str, runs: Vec<u32>) {
+    let mut pages = Vec::new();
+    let mut values = Vec::new();
+    for run in runs {
+        let page = (run >> 16) as u16;
+        if pages.last().is_none_or(|&(key, _)| key != page) {
+            pages.push((page, u16::try_from(values.len()).unwrap()));
+        }
+        values.push(run as u16);
+    }
+    pages.push((u16::MAX, values.len().try_into().unwrap()));
+    writeln!(
+        output,
+        "const {name}: Runs = Runs {{ pages: &{pages:?}, values: &{values:?} }};"
+    )
+    .unwrap();
 }
 
 /// Extracts the three contexts relevant to final sigma from Rust's default
@@ -110,60 +155,24 @@ fn sigma_context(c: char) -> u8 {
     }
 }
 
-/// Single-scalar case conversions often advance in parallel over a whole
-/// alphabet, or every second scalar for alternating upper/lower pairs.
-#[derive(Default)]
-struct Case {
-    ranges: Vec<(u32, u32, u32, u32)>,
-    expansions: Mapping,
-}
-
-impl Case {
-    fn add(&mut self, c: char, mut mapped: impl Iterator<Item = char>) {
-        let first = mapped.next().unwrap();
-        if let Some(second) = mapped.next() {
-            let text: String = [first, second].into_iter().chain(mapped).collect();
-            self.expansions.add(c, &text);
-        } else if first != c {
-            let (point, target) = (c as u32, first as u32);
-            if let Some((start, end, base, step)) = self.ranges.last_mut()
-                && point - *end <= 2
-                && (*start == *end || point - *end == *step)
-                && target == *base + (point - *start)
-            {
-                *step = point - *end;
-                *end = point;
-            } else {
-                self.ranges.push((point, point, target, 1));
-            }
-        }
-    }
-
-    fn write(self, output: &mut String, name: &str) {
-        self.expansions.write(output, name);
-        writeln!(
-            output,
-            "const {name}_RANGES: &[(u32,u32,u32,u32)] = &{:?};",
-            self.ranges
-        )
-        .unwrap();
-    }
-}
-
 fn casing(output: &mut String) {
     assert_eq!(char::UNICODE_VERSION, (17, 0, 0));
-    let mut upper = Case::default();
-    let mut lower = Case::default();
+    let mut upper = Mapping::default();
+    let mut lower = Mapping::default();
     let mut contexts = Vec::new();
     for c in char::MIN..=char::MAX {
         breakpoint(&mut contexts, c, sigma_context(c));
         if c.is_ascii() {
             continue;
         }
-        upper.add(c, c.to_uppercase());
-        lower.add(c, c.to_lowercase());
+        if c.to_uppercase().ne([c]) {
+            upper.add(c, c.to_uppercase());
+        }
+        if c.to_lowercase().ne([c]) {
+            lower.add(c, c.to_lowercase());
+        }
     }
     upper.write(output, "UPPER");
     lower.write(output, "LOWER");
-    writeln!(output, "const CONTEXTS: &[u32] = &{contexts:?};").unwrap();
+    property(output, "CONTEXTS", contexts);
 }

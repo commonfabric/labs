@@ -9,6 +9,7 @@ enum LabelParameters<'a> {
 }
 
 impl Schema<'_> {
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
         let mut editors = editors::Editors::default();
         self.exports()?;
@@ -68,7 +69,7 @@ impl Schema<'_> {
             )?;
             let (params, _) = self.function_signature(handler.function)?;
             self.effect_summary(&verb.effects, params, false)?;
-            cover(self, &verb.effects, &handler.effects, params, |param| {
+            cover(self, &verb.effects, &handler.effects, params, &|param| {
                 Ok((1_u128 << param.0, None))
             })?;
             self.optional_policy(verb.caller_requirements)?;
@@ -341,22 +342,19 @@ impl Schema<'_> {
     ) -> Check {
         match node {
             TemplateNode::Element {
+                tag,
                 attributes,
                 children,
                 events,
                 ..
             }
             | TemplateNode::Component {
+                component: tag,
                 properties: attributes,
                 children,
                 events,
                 ..
             } => {
-                let tag = match node {
-                    TemplateNode::Element { tag, .. } => tag,
-                    TemplateNode::Component { component, .. } => component,
-                    _ => unreachable!(),
-                };
                 for event in events.values() {
                     self.event_binding(template, event, row)?;
                 }
@@ -471,25 +469,12 @@ impl Schema<'_> {
         loop {
             match self.ty(id)? {
                 TypeDef::Optional { value } | TypeDef::Available { value } => id = *value,
-                ty => {
-                    return Ok(matches!(
-                        ty,
-                        TypeDef::Unit
-                            | TypeDef::Bool
-                            | TypeDef::Int
-                            | TypeDef::Number
-                            | TypeDef::String
-                            | TypeDef::Principal
-                            | TypeDef::Time
-                            | TypeDef::Date
-                            | TypeDef::Enum { .. }
-                            | TypeDef::UnavailableReason
-                    ));
-                }
+                ty => return Ok(kind::accepts(ty, kind::NATIVE)),
             }
         }
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn event_binding(&self, template: &TemplateDef, event: &EventBinding, row: TypeId) -> Check {
         let argument = self.row(event.argument_row_type)?;
         let handler = match &event.target {
@@ -722,23 +707,23 @@ impl Schema<'_> {
         for policy in self.plan.policies.values() {
             self.confidentiality(&policy.confidentiality)?;
             self.integrity(&policy.integrity)?;
-            require(
-                policy
-                    .authorship
-                    .as_ref()
-                    .is_none_or(|atom| atom.kind == atom_kind::AUTHORED_BY)
-                    && policy
-                        .represented_principal
-                        .as_ref()
-                        .is_none_or(|atom| atom.kind == atom_kind::REPRESENTS_PRINCIPAL),
-                InvalidPolicy,
-            )?;
-            for atom in policy
-                .authorship
-                .iter()
-                .chain(&policy.represented_principal)
-            {
-                self.atom(atom)?;
+            let roles = [
+                (&policy.authorship, atom_kind::AUTHORED_BY),
+                (
+                    &policy.represented_principal,
+                    atom_kind::REPRESENTS_PRINCIPAL,
+                ),
+            ];
+            for (atom, kind) in roles {
+                require(
+                    atom.as_ref().is_none_or(|atom| atom.kind == kind),
+                    InvalidPolicy,
+                )?;
+            }
+            for (atom, _) in roles {
+                if let Some(atom) = atom {
+                    self.atom(atom)?;
+                }
             }
             if let Some(writers) = &policy.authorized_writers {
                 self.confidentiality(writers)?;
@@ -771,33 +756,31 @@ impl Schema<'_> {
             }
         }
         for (target, expr) in &self.plan.labels {
-            match target {
-                LabelTarget::OperatorColumn { query, node, field } => {
-                    let query = self.query(*query)?;
-                    let node = query.nodes.get(node.0 as usize).ok_or(InvalidLabelTarget)?;
-                    self.row_field(node.row_type, *field)?;
-                    self.label(expr, LabelParameters::Query(&query.parameters))?;
-                }
-                LabelTarget::ElementOrder { query, node }
+            let parameters = match target {
+                LabelTarget::OperatorColumn { query, node, .. }
+                | LabelTarget::ElementOrder { query, node }
                 | LabelTarget::ElementExistence { query, node } => {
                     let query = self.query(*query)?;
-                    require((node.0 as usize) < query.nodes.len(), InvalidLabelTarget)?;
-                    self.label(expr, LabelParameters::Query(&query.parameters))?;
+                    let node = query.nodes.get(node.0 as usize).ok_or(InvalidLabelTarget)?;
+                    if let LabelTarget::OperatorColumn { field, .. } = target {
+                        self.row_field(node.row_type, *field)?;
+                    }
+                    LabelParameters::Query(&query.parameters)
                 }
                 LabelTarget::TemplateExistence { template, node } => {
                     let (template, size) =
                         lookup(&template_sizes, *template, UnknownTemplate(*template))?;
                     require((*node as usize) < *size, InvalidLabelTarget)?;
                     let query = self.query(self.view(template.view)?.query)?;
-                    self.label(expr, LabelParameters::Query(&query.parameters))?;
+                    LabelParameters::Query(&query.parameters)
                 }
                 LabelTarget::EffectRequest { effect } => {
                     let (params, _) = self.function_signature(self.effect(*effect)?.request)?;
-                    self.label(expr, LabelParameters::Positional(params.len()))?;
+                    LabelParameters::Positional(params.len())
                 }
                 LabelTarget::FunctionResult { function } => {
                     let (params, _) = self.function_signature(*function)?;
-                    self.label(expr, LabelParameters::Positional(params.len()))?;
+                    LabelParameters::Positional(params.len())
                 }
                 LabelTarget::SinkValue { site }
                 | LabelTarget::SinkDestination { site }
@@ -825,12 +808,10 @@ impl Schema<'_> {
                         ),
                         InvalidLabelTarget,
                     )?;
-                    self.label(
-                        expr,
-                        LabelParameters::Positional(function.body.parameters.len()),
-                    )?;
+                    LabelParameters::Positional(function.body.parameters.len())
                 }
-            }
+            };
+            self.label(expr, parameters)?;
         }
         Ok(())
     }

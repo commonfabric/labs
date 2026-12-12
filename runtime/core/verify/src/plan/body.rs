@@ -360,6 +360,7 @@ impl<'p> Body<'_, 'p> {
         Ok(())
     }
 
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn instruction(
         &self,
         check: &InstructionCheck<'_, '_, 'p>,
@@ -394,9 +395,12 @@ impl<'p> Body<'_, 'p> {
                     locals[index].ok_or(UninitializedLocal(*local))?
                 }
             }
-            Operation::Block { arm } => {
-                self.arms(check, [(arm.as_ref(), None)].into_iter(), locals, frames)?
-            }
+            Operation::Block { arm } => self.arms(
+                check,
+                &mut [(arm.as_ref(), None)].into_iter(),
+                locals,
+                frames,
+            )?,
             Operation::If { condition, yes, no } => {
                 check.operand(*condition, &TypeDef::Bool)?;
                 let refinements = match check.value(*condition)?.tag {
@@ -405,7 +409,7 @@ impl<'p> Body<'_, 'p> {
                 };
                 self.arms(
                     check,
-                    [yes.as_ref(), no.as_ref()].into_iter().zip(refinements),
+                    &mut [yes.as_ref(), no.as_ref()].into_iter().zip(refinements),
                     locals,
                     frames,
                 )?
@@ -424,7 +428,8 @@ impl<'p> Body<'_, 'p> {
                 )?;
                 self.arms(
                     check,
-                    arms.iter()
+                    &mut arms
+                        .iter()
                         .map(|(&tag, arm)| (arm, Some((*value, tag))))
                         .chain(default.as_deref().map(|arm| (arm, None))),
                     locals,
@@ -470,7 +475,7 @@ impl<'p> Body<'_, 'p> {
     fn arms(
         &self,
         check: &InstructionCheck<'_, '_, 'p>,
-        arms: impl Iterator<Item = (&'p Arm, Option<(ValueId, u32)>)>,
+        arms: &mut dyn Iterator<Item = (&'p Arm, Option<(ValueId, u32)>)>,
         locals: &mut Locals,
         frames: &mut Vec<Frame<'p>>,
     ) -> Check<Provenance> {
@@ -641,7 +646,7 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
             &self.body.function.effects,
             &target.effects,
             parameters,
-            |param| {
+            &|param| {
                 values
                     .get(param.0 as usize)
                     .map(|value| (value.provenance.origins, Some(value.ty)))

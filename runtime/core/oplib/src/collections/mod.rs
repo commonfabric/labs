@@ -3,6 +3,7 @@
 use crate::{Fault, Fuel, value::ScalarValue};
 
 mod array;
+pub(crate) use array::ArrayOp;
 mod callback;
 mod json;
 mod keyed;
@@ -135,22 +136,16 @@ impl Data {
 /// Collection families callable by the bootstrap profile.
 #[derive(Clone, Copy)]
 pub(crate) enum ProfileCollection {
-    Array,
-    Record,
+    Array(ArrayOp),
+    Record(&'static str),
 }
 
 impl ProfileCollection {
-    /// Dispatches only to families that have a portable operation ID.
-    pub(crate) fn run(self, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
-        checked(
-            op,
-            args,
-            fuel,
-            match self {
-                Self::Array => array::run,
-                Self::Record => record::run,
-            },
-        )
+    pub(crate) fn run(self, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+        checked(self, args, fuel, |family, args, fuel| match family {
+            Self::Array(op) => array::run(op, args, fuel),
+            Self::Record(op) => record::run(op, args, fuel),
+        })
     }
 }
 
@@ -159,7 +154,7 @@ pub fn run(family: Family, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result
     checked(op, args, fuel, |op, args, fuel| match family {
         Family::Boolean => truth::run(op, args),
         Family::Json => json::run(op, args, fuel),
-        Family::Array => array::run(op, args, fuel),
+        Family::Array => array::run(ArrayOp::named(op), args, fuel),
         Family::Map => keyed::map(op, args, fuel),
         Family::Set => keyed::set(op, args, fuel),
         Family::Record => record::run(op, args, fuel),
@@ -191,11 +186,11 @@ pub fn run_text(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     })
 }
 
-fn checked(
-    op: &str,
+fn checked<O>(
+    op: O,
     args: Vec<Data>,
     fuel: &mut Fuel,
-    execute: impl FnOnce(&str, Vec<Data>, &mut Fuel) -> Result<Data>,
+    execute: impl FnOnce(O, Vec<Data>, &mut Fuel) -> Result<Data>,
 ) -> Result<Data> {
     if args.is_empty() {
         fuel.charge(1)?;

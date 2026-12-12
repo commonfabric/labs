@@ -1884,6 +1884,55 @@ fn rejects_operand_changes_and_unproven_optional_projections() {
 }
 
 #[test]
+fn fixed_signatures_report_the_first_bad_operand_before_the_result() {
+    let mut plan = fixture();
+    plan.functions[2].body.instructions = vec![
+        instruction(
+            Some(INT),
+            Operation::Constant {
+                constant: ConstantId(0),
+            },
+        ),
+        instruction(Some(INT), Operation::IntNegate { value: ValueId(0) }),
+        instruction(
+            Some(BOOL),
+            Operation::IntCompare {
+                op: Comparison::Equal,
+                left: ValueId(0),
+                right: ValueId(1),
+            },
+        ),
+    ];
+    mutation(&plan, ResultType, |plan| {
+        plan.functions[2].body.instructions[2].result = Some(INT);
+    });
+    for (left, right, error) in [
+        (0, 8, UndefinedValue(ValueId(8))),
+        (7, 8, UndefinedValue(ValueId(7))),
+    ] {
+        mutation(&plan, error, |plan| {
+            plan.functions[2].body.instructions[2] = instruction(
+                None,
+                Operation::IntCompare {
+                    op: Comparison::Equal,
+                    left: ValueId(left),
+                    right: ValueId(right),
+                },
+            );
+        });
+    }
+    mutation(&plan, OperandType, |plan| {
+        plan.functions[2].body.instructions[2] = instruction(
+            None,
+            Operation::BoolEq {
+                left: ValueId(0),
+                right: ValueId(8),
+            },
+        );
+    });
+}
+
+#[test]
 fn admits_typed_library_operations_for_the_bootstrap_profile() {
     use BootstrapLibraryOp::*;
 

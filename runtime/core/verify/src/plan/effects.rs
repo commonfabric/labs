@@ -58,7 +58,7 @@ impl Schema<'_> {
                 &handler.effects,
                 &function.effects,
                 parameters,
-                |param| Ok((1_u128 << param.0, None)),
+                &|param| Ok((1_u128 << param.0, None)),
             )?;
             if let Some(verb) = handler.exported_verb {
                 require(
@@ -138,21 +138,20 @@ impl Schema<'_> {
         for field in effects.reads.fields.iter().chain(&effects.writes) {
             self.field_use(field)?;
         }
-        for (&param, fields) in &effects.reads.through_parameters {
-            let ty = parameter_type(params, param)?;
-            let reference = self.reference(ty)?;
-            if binding_reference(reference) {
-                binding_obligation(self, &effects.reads, param, ty)?;
-            } else {
-                for &field in fields {
-                    self.reference_field(reference, field, false)?;
+        for (uses, write) in [
+            (&effects.reads.through_parameters, false),
+            (&effects.writes_through_parameters, true),
+        ] {
+            for (&param, fields) in uses {
+                let ty = parameter_type(params, param)?;
+                let reference = self.reference(ty)?;
+                if !write && binding_reference(reference) {
+                    binding_obligation(self, &effects.reads, param, ty)?;
+                } else {
+                    for &field in fields {
+                        self.reference_field(reference, field, write)?;
+                    }
                 }
-            }
-        }
-        for (&param, fields) in &effects.writes_through_parameters {
-            let reference = self.reference(parameter_type(params, param)?)?;
-            for &field in fields {
-                self.reference_field(reference, field, true)?;
             }
         }
         for &query in &effects.reads.queries {
@@ -350,7 +349,7 @@ pub(super) fn cover(
     caller: &EffectSummary,
     callee: &EffectSummary,
     parameters: &[TypeId],
-    origin: impl Fn(ParameterId) -> Check<(u128, Option<TypeId>)>,
+    origin: &dyn Fn(ParameterId) -> Check<(u128, Option<TypeId>)>,
 ) -> Check {
     let read = &callee.reads;
     let formal = read
