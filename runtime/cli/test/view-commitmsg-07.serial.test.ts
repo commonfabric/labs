@@ -300,6 +300,33 @@ test("realGit: fallback merge handles insertions around added and empty content"
   }
 });
 
+test("realGit: fallback merge applies edits beside and after a workspace change", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    await git(root, ["init", "-q"]);
+    const runner = realGit(root);
+    const path = `${root}/selected.txt`;
+    // The workspace changed `B` to `X`; the edits leave that line alone.
+    const committed = "A\nB\nC\nD\n";
+    const before = "A\nX\nC\nD\n";
+    assertEquals(
+      runner.applyFileChanges(committed, before, "A\nX\nZ\nD\n", path),
+      "A\nB\nZ\nD\n",
+    );
+    assertEquals(
+      runner.applyFileChanges(committed, before, "A\nX\nC\nE\n", path),
+      "A\nB\nC\nE\n",
+    );
+    // With no workspace change, the edited text is the result.
+    assertEquals(
+      runner.applyFileChanges(before, before, "A\nY\nC\nD\n", path),
+      "A\nY\nC\nD\n",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 test({
   name:
     "realGit: reports a reference lock created after Git publishes the amend",

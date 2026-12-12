@@ -23,6 +23,12 @@ export interface FileBlameRequest {
   /** Text to attribute in place of the file's own content, as the bytes a
    * save would write. Lines it changes are attributed to no commit. */
   readonly contents?: Uint8Array;
+
+  /** The object, full or abbreviated, that the file must be as of
+   * {@link rev}. A request that names an object must also name a commit. When
+   * the file is another object there, or is missing there, no line is
+   * attributed. */
+  readonly object?: string;
 }
 
 /** A commit, attributed as a single line to its own author and author time. */
@@ -38,6 +44,9 @@ export interface CommitBlameRequest {
 
   /** Always absent: a commit request has no text of its own. */
   readonly contents?: never;
+
+  /** Always absent: a commit request names no file. */
+  readonly object?: never;
 }
 
 /** Where one displayed line comes from, for the blame column. */
@@ -76,11 +85,12 @@ export const BLAME_WIDTH = 20;
 
 /** Identifies the file a request attributes, whatever text it attributes. */
 export function blameKey(request: BlameRequest): string {
-  return `${request.cwd}\0${request.path ?? ""}\0${request.rev ?? ""}`;
+  return [request.cwd, request.path, request.rev, request.object].join("\0");
 }
 
 /** A function that runs `git blame` for a request, resolving to one entry
- * per line of the file, or one entry for a commit, each committed line linked
+ * per line of the file, none when the file is not the object the request
+ * names, or one entry for a commit, each committed line linked
  * to its commit's page when the repository has a remote on GitHub. It rejects
  * with git's message when git fails, for example because the file is not
  * tracked, and when its signal aborts, which stops git. */
@@ -127,7 +137,17 @@ async function blame(
   env: Record<string, string>,
   signal: AbortSignal,
 ): Promise<BlameLine[]> {
-  const { path, rev } = request;
+  const { path, rev, object } = request;
+  if (object !== undefined) {
+    if (rev === undefined) throw new Error("No revision to find an object at");
+    const found = await gitOutput(
+      request.cwd,
+      ["rev-parse", "--verify", "--quiet", `${rev}:./${path}`],
+      env,
+      signal,
+    );
+    if (!found.startsWith(object)) return [];
+  }
   const [args, parse] = path === undefined
     ? [
       [

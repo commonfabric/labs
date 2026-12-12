@@ -348,6 +348,46 @@ describe("blame", () => {
       }
     });
 
+    it("attributes a file only when it is the object the request names", async () => {
+      const { root } = await repository();
+      try {
+        const object = async (rev: string) =>
+          (await git(root, ["rev-parse", `${rev}:f.ts`])).trim().slice(0, 7);
+        const head = await object("HEAD");
+        const named = await runBlame({
+          cwd: root,
+          path: "f.ts",
+          rev: "HEAD",
+          object: head,
+        });
+        expect(named.map((line) => line.author)).toEqual([
+          "Alice",
+          "Bob",
+          "Alice",
+        ]);
+        expect(
+          await runBlame({
+            cwd: root,
+            path: "f.ts",
+            rev: "HEAD",
+            object: await object("HEAD~"),
+          }),
+        ).toEqual([]);
+        expect(
+          await runBlame({
+            cwd: root,
+            path: "g.ts",
+            rev: "HEAD",
+            object: head,
+          }),
+        ).toEqual([]);
+        await expect(runBlame({ cwd: root, path: "f.ts", object: head }))
+          .rejects.toThrow("No revision to find an object at");
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
     it("attributes a commit to its own author and author time", async () => {
       const { root } = await repository();
       try {
@@ -1022,7 +1062,8 @@ describe("blame", () => {
         const session = await diffSession(root, show);
         expect(blameOf(session, "+const b = 20;")).toBe("168d Bob");
         expect(blameOf(session, " const a = 1;")).toBe("2y Alice");
-        expect(blameOf(session, "-const b = 2;")).toBeNull();
+        // A removed line is attributed as of the commit's parent.
+        expect(blameOf(session, "-const b = 2;")).toBe("2y Alice");
       } finally {
         await Deno.remove(root, { recursive: true });
       }
@@ -1070,11 +1111,17 @@ describe("blame", () => {
         await git(root, ["add", "g.ts"]);
         await git(root, ["commit", "-q", "-m", "add g"], carol());
         await git(root, ["rm", "-q", "g.ts"]);
-        await git(root, ["commit", "-q", "-m", "remove g"], carol());
+        await git(root, ["commit", "-q", "-m", "remove g"], {
+          ...carol(),
+          GIT_AUTHOR_NAME: "Dan",
+          GIT_AUTHOR_EMAIL: "dan@example.com",
+        });
         const log = await git(root, ["log", "-p", "--format=medium", "-2"]);
         const session = await diffSession(root, log);
         expect(blameOf(session, "+const g = 1;")).toBe("20d Carol");
-        expect(blameOf(session, "-const g = 1;")).toBeNull();
+        // The line removed with the file is its author's, not the remover's.
+        expect(blameOf(session, "-const g = 1;")).toBe("20d Carol");
+        expect(blameOf(session, "    remove g")).toBe("20d Dan");
       } finally {
         await Deno.remove(root, { recursive: true });
       }
@@ -1249,6 +1296,42 @@ describe("blame", () => {
       }
     });
 
+    it("blames each copy of a merge's removed lines as of the parent it names", async () => {
+      const { root, path } = await repository();
+      try {
+        const main = (await git(root, ["branch", "--show-current"])).trim();
+        await git(root, ["switch", "-q", "-c", "side", "HEAD~"]);
+        await Deno.writeTextFile(
+          path,
+          "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+        );
+        await git(root, ["commit", "-q", "-am", "side"], carol());
+        await git(root, ["switch", "-q", main]);
+        await git(
+          root,
+          ["merge", "-q", "--no-ff", "-m", "merge", "side"],
+          carol(),
+        );
+        // The copy against the side branch removes `const b = 2;`, which only
+        // the second parent has at that line.
+        for (
+          const format of [
+            ["--format=medium"],
+            ["--oneline"],
+            ["--format=medium", "--parents"],
+          ]
+        ) {
+          const log = await git(root, ["log", "-p", "-m", "-1", ...format]);
+          const session = await diffSession(root, log);
+          expect(blameOf(session, "+const d = 4;")).toBe("20d Carol");
+          expect(blameOf(session, "-const b = 2;")).toBe("2y Alice");
+          expect(blameOf(session, "+const b = 20;")).toBe("168d Bob");
+        }
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
     it("ends a commit's attribution at a merge's combined diff", async () => {
       const { root, path } = await repository();
       try {
@@ -1324,15 +1407,19 @@ describe("blame", () => {
     it("says so when it turns on with no line in view to blame", async () => {
       const { root, path } = await repository();
       try {
-        // A removed file sorts first, so the screen holds only its removed
-        // lines, which have nothing to blame; the edited file below does.
-        const removed = join(root, "a.ts");
-        await Deno.writeTextFile(removed, "removed\n".repeat(20));
-        await git(root, ["add", "a.ts"]);
-        await git(root, ["commit", "-q", "-m", "a"], carol());
-        await Deno.remove(removed);
+        // The first file is in neither the working tree nor the checked-out
+        // commit, so the screen holds only its added lines, which have nothing
+        // to blame; the edited file below does.
         await Deno.writeTextFile(path, "const a = 1;\nconst b = 21;\n");
-        const diff = await git(root, ["diff"]);
+        const diff = [
+          "diff --git a/a.ts b/a.ts",
+          "new file mode 100644",
+          "--- /dev/null",
+          "+++ b/a.ts",
+          "@@ -0,0 +1,20 @@",
+          ..."+added\n".repeat(20).split("\n").slice(0, -1),
+          await git(root, ["diff"]),
+        ].join("\n");
         const ws = realWorkspace(root);
         const { doc, edit } = buildDiffDocument(diff, parseDiff(diff)!, ws);
         const session = new Session(
@@ -1396,6 +1483,66 @@ describe("blame", () => {
         const session = await diffSession(root, diff);
         expect(blameOf(session, "+const c = 30;")).toBe("uncommitted");
         expect(blameOf(session, " const b = 20;")).toBe("168d Bob");
+        // A removed line is attributed as of the checked-out commit.
+        expect(blameOf(session, "-const c = 3;")).toBe("2y Alice");
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
+    it("blames the lines of a file removed from the working tree or the index", async () => {
+      const { root, path } = await repository();
+      try {
+        await Deno.remove(path);
+        const unstaged = await diffSession(root, await git(root, ["diff"]));
+        expect(blameOf(unstaged, "-const a = 1;")).toBe("2y Alice");
+        expect(blameOf(unstaged, "-const b = 20;")).toBe("168d Bob");
+        await git(root, ["rm", "-q", "f.ts"]);
+        const staged = await diffSession(
+          root,
+          await git(root, ["diff", "--cached"]),
+        );
+        expect(blameOf(staged, "-const b = 20;")).toBe("168d Bob");
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
+    it("blames no removed line of a diff from other than the checked-out commit", async () => {
+      const { root, path } = await repository();
+      try {
+        // The checked-out commit has `const b = 2;` at the line the diff
+        // removes it from, but it is Carol's line there, and the file there
+        // is not the one the diff compares with.
+        await Deno.writeTextFile(
+          path,
+          "const a = 1;\nconst b = 2;\nconst c = 30;\n",
+        );
+        await git(root, ["commit", "-q", "-am", "revert"], carol());
+        await Deno.writeTextFile(path, "const a = 1;\nconst c = 3;\n");
+        const session = await diffSession(
+          root,
+          await git(root, ["diff", "HEAD~2"]),
+        );
+        expect(blameOf(session, "-const b = 2;")).toBeNull();
+        const current = await diffSession(root, await git(root, ["diff"]));
+        expect(blameOf(current, "-const b = 2;")).toBe("20d Carol");
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    });
+
+    it("blames no removed line of a file the checked-out commit lacks", async () => {
+      const { root } = await repository();
+      try {
+        const added = join(root, "n.ts");
+        await Deno.writeTextFile(added, "const n = 1;\n");
+        await git(root, ["add", "n.ts"]);
+        await Deno.writeTextFile(added, "const n = 2;\n");
+        const session = await diffSession(root, await git(root, ["diff"]));
+        expect(session.view().message).toBe("Blame on");
+        expect(blameOf(session, "-const n = 1;")).toBeNull();
+        expect(blameOf(session, "+const n = 2;")).toBe("uncommitted");
       } finally {
         await Deno.remove(root, { recursive: true });
       }
@@ -1428,12 +1575,15 @@ describe("blame", () => {
         session.view();
         expect(session.displayDoc().lines.slice(0, 8).map((l) => l.text))
           .not.toContain("+++ b/g.ts");
-        expect(session.takeBlameLoads().map((load) => load.request.path))
-          .toEqual(["f.ts"]);
+        const loads = () =>
+          session.takeBlameLoads().map(({ request }) => [
+            request.path,
+            request.rev,
+          ]);
+        expect(loads()).toEqual([["f.ts", "HEAD"], ["f.ts", undefined]]);
         press(session, "G");
         session.view();
-        expect(session.takeBlameLoads().map((load) => load.request.path))
-          .toEqual(["g.ts"]);
+        expect(loads()).toEqual([["g.ts", "HEAD"], ["g.ts", undefined]]);
       } finally {
         await Deno.remove(root, { recursive: true });
       }
@@ -1461,6 +1611,9 @@ describe("blame", () => {
         expect(blameOf(session, " const a = 1;")).toBeNull();
         expect(blameOf(session, "+const b = 99;")).toBeNull();
         expect(blameOf(session, "+const c = 3;")).toBe("2y Alice");
+        // Neither removed line is in the checked-out commit at its line.
+        expect(blameOf(session, "-const b = 0;")).toBeNull();
+        expect(blameOf(session, "-const c = 0;")).toBeNull();
       } finally {
         await Deno.remove(root, { recursive: true });
       }
