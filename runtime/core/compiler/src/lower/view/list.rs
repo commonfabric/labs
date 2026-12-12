@@ -2,12 +2,22 @@
 //! and the final projection of item holes and event arguments.
 use super::*;
 
+#[derive(Default)]
 struct Pipeline {
     nodes: Vec<QueryNode>,
     inputs: Set<ViewInput>,
     parameters: Vec<Parameter>,
-    scans: Map<RelationId, QueryEdge>,
+    scans: Map<(RelationId, TypeId), QueryEdge>,
     trace: Trace,
+}
+
+pub(super) struct VectorOutput {
+    pub nodes: Vec<QueryNode>,
+    pub inputs: Set<ViewInput>,
+    pub parameters: Vec<Parameter>,
+    pub edge: QueryEdge,
+    pub value: Value,
+    pub mapped: bool,
 }
 
 impl Pipeline {
@@ -18,12 +28,12 @@ impl Pipeline {
     }
 
     fn scan(&mut self, relation: RelationId, ty: TypeId) -> QueryEdge {
-        if let Some(edge) = self.scans.get(&relation) {
+        if let Some(edge) = self.scans.get(&(relation, ty)) {
             return edge.clone();
         }
         self.inputs.insert(ViewInput::Relation { relation });
         let edge = self.add(ty, Operator::Scan { relation });
-        self.scans.insert(relation, edge.clone());
+        self.scans.insert((relation, ty), edge.clone());
         edge
     }
 
@@ -120,7 +130,14 @@ impl<'a> Lower<'a, '_> {
             ));
             return Ok(pipe.parameter(p));
         }
-        if let Expression::NumericLiteral(n) = e.get_inner_expression() {
+        let literal = match e.get_inner_expression() {
+            Expression::Identifier(id) => self
+                .graph
+                .target(&base.file, id)
+                .and_then(|key| self.graph.initializer(&key)),
+            expr => Some(expr),
+        };
+        if let Some(Expression::NumericLiteral(n)) = literal {
             let ty = self.ty(TypeDef::Number);
             return Ok(QueryArgument::Constant {
                 id: self.constant(
@@ -134,12 +151,331 @@ impl<'a> Lower<'a, '_> {
         Err(base.fail("use an input or literal list argument"))
     }
 
+    fn pipeline_labels(&mut self, query: QueryId, pipe: &mut Pipeline) -> Option<InstructionSite> {
+        let mut last = None;
+        for (i, n) in pipe.nodes.iter().enumerate() {
+            let node = NodeId(i as u32);
+            if let TypeDef::Row { fields } = &self.plan.types[n.row_type.0 as usize] {
+                for &field in fields.keys() {
+                    self.plan.labels.insert(
+                        LabelTarget::OperatorColumn { query, node, field },
+                        LabelExpr::Dynamic,
+                    );
+                }
+            }
+            self.plan.labels.insert(
+                LabelTarget::ElementExistence { query, node },
+                LabelExpr::Dynamic,
+            );
+            self.plan.labels.insert(
+                LabelTarget::ElementOrder { query, node },
+                LabelExpr::Dynamic,
+            );
+            let function = match n.operator {
+                Operator::Project { function, .. }
+                | Operator::Map { function, .. }
+                | Operator::RecomputedSearch { function, .. } => function,
+                Operator::Sort { compare, .. } => compare,
+                _ => continue,
+            };
+            let fun = &self.plan.functions[function.0 as usize];
+            pipe.inputs.extend(
+                fun.effects
+                    .reads
+                    .relations
+                    .iter()
+                    .map(|&relation| ViewInput::Relation { relation }),
+            );
+            last = fun
+                .body
+                .instructions
+                .len()
+                .checked_sub(1)
+                .map(|i| InstructionSite {
+                    function,
+                    block_path: vec![],
+                    instruction: i as u32,
+                });
+        }
+        last
+    }
+
+    /// Recognizes a direct stored key by its callback binding. Computed keys
+    /// and non-input targets keep the general ranker.
+    fn vector_window(
+        &mut self,
+        pipe: &mut Pipeline,
+        e: &'a Expression<'a>,
+    ) -> Result<Option<QueryEdge>> {
+        let Some((base, _)) = self.projection.as_ref() else {
+            return Ok(None);
+        };
+        let window = match e.get_inner_expression() {
+            Expression::Identifier(id) => self
+                .graph
+                .symbol(&base.file, id)
+                .and_then(|key| self.graph.initializer(&key)),
+            expr => Some(expr),
+        };
+        let Some(Expression::CallExpression(slice)) = window else {
+            return Ok(None);
+        };
+        if !matches!(self.graph.operation(&base.file,slice)?, Ty::Method(_,n) if n=="slice")
+            || slice.arguments.len() != 2
+        {
+            return Ok(None);
+        }
+        let Some(Expression::CallExpression(search)) = slice
+            .callee
+            .as_member_expression()
+            .map(|m| m.object().get_inner_expression())
+        else {
+            return Ok(None);
+        };
+        if !matches!(self.graph.operation(&base.file,search)?,Ty::Author(n) if n=="nearest") {
+            return Ok(None);
+        }
+        let arg = |i: usize| {
+            search
+                .arguments
+                .get(i)?
+                .as_expression()
+                .map(Expression::get_inner_expression)
+        };
+        let (Some(rows), Some(key), Some(target)) = (arg(0), arg(1), arg(2)) else {
+            return Ok(None);
+        };
+        let Some(Expression::StaticMemberExpression(key)) = self.direct_key(&base.file, key) else {
+            return Ok(None);
+        };
+        let Some(Binding::Field(name)) = self.binding(base, rows) else {
+            return Ok(None);
+        };
+        let slot = &self.state[&name];
+        let relation = slot.relation;
+        let rel = &self.plan.relations[&relation];
+        let row_type = rel.row_type;
+        let Some(&column) = self.lock.fields[&relation.0]
+            .active
+            .get(key.property.name.as_str())
+        else {
+            return Ok(None);
+        };
+        let field = FieldId(column);
+        let def = &rel.fields[&field];
+        let Some(Binding::Field(goal)) = self.binding(base, target) else {
+            return Ok(None);
+        };
+        let vector = base.slots[&goal].ty;
+        if slot.field.is_some()
+            || def.ty.optional
+            || def.ty.ty != vector
+            || !matches!(
+                self.plan.types[vector.0 as usize],
+                TypeDef::Vector {
+                    source: VectorSource::Numbers
+                }
+            )
+        {
+            return Ok(None);
+        }
+        let metric = self.vector_metric(base, search)?;
+        let Some(path) = self.sites.get(&(base.file.clone(), search.span.start)) else {
+            return Ok(None);
+        };
+        let index = SearchIndexId(self.lock.derived_sites.active[path]);
+        let site = self
+            .lock
+            .site_id(path)
+            .map_err(|_| base.fail("missing vector index site"))?;
+        pipe.trace.insert(self.influence(
+            base,
+            &name,
+            rows.span(),
+            rel.policies.existence,
+            rel.policies.write_ceiling != rel.policies.declared_floor,
+        ));
+        pipe.trace.insert(self.influence(
+            base,
+            key.property.name.as_str(),
+            key.span,
+            def.floor,
+            def.write_ceiling.is_some(),
+        ));
+        let file = base.file.clone();
+        let mut bounds = Vec::new();
+        for a in &slice.arguments {
+            let Some(bound) = a.as_expression() else {
+                return Ok(None);
+            };
+            let Ok(argument) = self.list_argument(pipe, bound) else {
+                return Ok(None);
+            };
+            bounds.push(argument);
+        }
+        let target = self.list_argument(pipe, target)?;
+        self.plan
+            .relations
+            .get_mut(&relation)
+            .unwrap()
+            .indexes
+            .insert(
+                index,
+                IndexDef::Vector {
+                    site,
+                    key: field,
+                    metric: metric.clone(),
+                    filter: None,
+                },
+            );
+        let from = pipe.scan(relation, row_type);
+        let from = pipe.add(
+            row_type,
+            Operator::Nearest {
+                from,
+                index,
+                target: target.clone(),
+            },
+        );
+        let mut bounds = bounds.into_iter();
+        let spec = self.window(bounds.next(), bounds.next());
+        let from = pipe.add(row_type, Operator::Window { from, spec });
+
+        let (hit, function) = self.project_hit(&file, row_type, field, vector, metric)?;
+        Ok(Some(pipe.add(
+            hit,
+            Operator::Project {
+                from,
+                sources: vec![],
+                arguments: vec![target],
+                function,
+                filter: false,
+                first: false,
+            },
+        )))
+    }
+
+    // Nearest retains row identity and distance order. Only the selected
+    // rows need an authored hit record and its numeric distance.
+    fn project_hit(
+        &mut self,
+        file: &str,
+        row_type: TypeId,
+        field: FieldId,
+        vector: TypeId,
+        metric: Metric,
+    ) -> Result<(TypeId, FunctionId)> {
+        let number = self.ty(TypeDef::Number);
+        let hit = self.record_type(
+            vec!["distance".into(), "row".into()],
+            [(0, field_type(number)), (1, field_type(row_type))].into(),
+        );
+        let mut f = self.frame(file, true);
+        let goal = f.param(vector);
+        let row = f.param(row_type);
+        let key = f.push(
+            vector,
+            Operation::RowGet { row: row.id, field },
+            Trace::new(),
+        );
+        let distance = f.push(
+            number,
+            Operation::Distance {
+                left: key.id,
+                right: goal.id,
+                metric,
+            },
+            Trace::new(),
+        );
+        let result = self.value_record(&mut f, hit, &[distance, row]);
+        f.block.exit = Exit::Return {
+            value: Some(result.id),
+        };
+        Ok((hit, self.finish(f, hit, false)?))
+    }
+
+    pub(super) fn vector_output(
+        &mut self,
+        f: &mut Frame,
+        e: &'a Expression<'a>,
+        query: QueryId,
+    ) -> Result<Option<VectorOutput>> {
+        if self.projection.is_none() {
+            return Ok(None);
+        }
+        let mut pipe = Pipeline::default();
+        let (window, map, count) = match e.get_inner_expression() {
+            Expression::StaticMemberExpression(m) if m.property.name == "length" => {
+                (&m.object, None, true)
+            }
+            Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?,Ty::Method(_,n) if n=="map") =>
+            {
+                let Some(m) = c.callee.as_member_expression() else {
+                    return Ok(None);
+                };
+                (m.object(), Some(c.as_ref()), false)
+            }
+            _ => (e, None, false),
+        };
+        let Some(mut edge) = self.vector_window(&mut pipe, window)? else {
+            return Ok(None);
+        };
+        let hit = edge.row_type;
+        if let Some(map) = map {
+            edge = self.project(&mut pipe, edge, map, None)?;
+        }
+        // Returning the materialized row exposes its columns in addition to
+        // the key used to rank it. Scalar projections track their own reads.
+        if !count {
+            for &(relation, row) in pipe.scans.keys() {
+                if edge.row_type == hit || edge.row_type == row {
+                    let rel = &self.plan.relations[&relation];
+                    for (name, id) in &self.lock.fields[&relation.0].active {
+                        let column = &rel.fields[&FieldId(*id)];
+                        pipe.trace.insert(self.influence(
+                            f,
+                            name,
+                            e.span(),
+                            column.floor,
+                            column.write_ceiling.is_some(),
+                        ));
+                    }
+                }
+            }
+        }
+        self.pipeline_labels(query, &mut pipe);
+        *f = Frame::empty(&f.file, f.id, true);
+        let ty = if map.is_some() {
+            edge.row_type
+        } else {
+            self.ty(TypeDef::Array {
+                element: edge.row_type,
+            })
+        };
+        let mut value = f.param(ty);
+        if count {
+            value = self.array_length(f, value);
+        }
+        value.trace = pipe.trace;
+        Ok(Some(VectorOutput {
+            nodes: pipe.nodes,
+            inputs: pipe.inputs,
+            parameters: pipe.parameters,
+            edge,
+            value,
+            mapped: map.is_some(),
+        }))
+    }
+
     fn list_source(
         &mut self,
         pipe: &mut Pipeline,
         e: &'a Expression<'a>,
         depth: usize,
     ) -> Result<QueryEdge> {
+        if let Some(edge) = self.vector_window(pipe, e)? {
+            return Ok(edge);
+        }
         let (base, _) = self.projection.as_ref().unwrap();
         if depth > 64 {
             return Err(base.fail("list pipeline too deep"));
@@ -403,59 +739,14 @@ impl<'a> Lower<'a, '_> {
             }
             return Ok(TemplateNode::Fragment { children });
         }
-        let mut pipe = Pipeline {
-            nodes: vec![],
-            inputs: Set::new(),
-            parameters: vec![],
-            scans: Map::new(),
-            trace: Trace::new(),
-        };
+        let mut pipe = Pipeline::default();
         let from = self.list_source(&mut pipe, source, 0)?;
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
         let query = QueryId(view.0);
-        let mut last = None;
-        for (i, n) in pipe.nodes.iter().enumerate() {
-            let node = NodeId(i as u32);
-            if let TypeDef::Row { fields } = &self.plan.types[n.row_type.0 as usize] {
-                for &field in fields.keys() {
-                    self.plan.labels.insert(
-                        LabelTarget::OperatorColumn { query, node, field },
-                        LabelExpr::Dynamic,
-                    );
-                }
-            }
-            self.plan.labels.insert(
-                LabelTarget::ElementExistence { query, node },
-                LabelExpr::Dynamic,
-            );
-            self.plan.labels.insert(
-                LabelTarget::ElementOrder { query, node },
-                LabelExpr::Dynamic,
-            );
-            let function = match n.operator {
-                Operator::Project { function, .. }
-                | Operator::Map { function, .. }
-                | Operator::RecomputedSearch { function, .. } => function,
-                Operator::Sort { compare, .. } => compare,
-                _ => continue,
-            };
-            let fun = &self.plan.functions[function.0 as usize];
-            pipe.inputs.extend(
-                fun.effects
-                    .reads
-                    .relations
-                    .iter()
-                    .map(|&relation| ViewInput::Relation { relation }),
-            );
-            last = Some(InstructionSite {
-                function,
-                block_path: vec![],
-                instruction: (fun.body.instructions.len() - 1) as u32,
-            });
-        }
+        let last = self.pipeline_labels(query, &mut pipe);
         self.sinks.push(Sink {
             destination: Trace::new(),
-            site: last.unwrap(),
+            site: last.ok_or_else(|| f.fail("missing list projection"))?,
             at: self.graph.error(&f.file, c.span, "D18", "list"),
             name: format!("list {}", view.0),
             value: pipe.trace,

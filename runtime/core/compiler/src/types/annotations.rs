@@ -88,11 +88,13 @@ impl<'a> Checker<'a, '_> {
                     let T::Literal(n) = c.annotation(&i.index_type)? else {
                         return Err(c.bad(s, "write a constant field name"));
                     };
-                    if let Some(field) = obj.fields().and_then(|fields| fields.get(&n)) {
+                    let n = std::str::from_utf8(n.index_key())
+                        .map_err(|_| c.bad(s, "expected a Unicode field name"))?;
+                    if let Some(field) = obj.fields().and_then(|fields| fields.get(n)) {
                         c.budget.charge(&c.file, field.attributes.len())?;
                         c.attributes.extend_from_slice(&field.attributes);
                     }
-                    c.member(obj, &n, s)?
+                    c.member(obj, n, s)?
                 }
                 TSTypeQuery(q) => {
                     let TSTypeQueryExprName::IdentifierReference(id) = &q.expr_name else {
@@ -318,12 +320,14 @@ impl<'a> Checker<'a, '_> {
                         let T::Literal(k) = key else {
                             return Err(self.bad(s, "write literal keys"));
                         };
+                        let k = std::str::from_utf8(k.index_key())
+                            .map_err(|_| self.bad(s, "expected a Unicode field name"))?;
                         if n == "Pick" && !fs.contains_key(k) {
                             return Err(self.error(s, "unknown Pick key"));
                         }
                         names.insert(k);
                     }
-                    fs.retain(|k, _| names.contains(k) == (n == "Pick"));
+                    fs.retain(|k, _| names.contains(k.as_str()) == (n == "Pick"));
                 }
                 for f in fs.values_mut() {
                     match n {

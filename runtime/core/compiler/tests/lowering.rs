@@ -1203,3 +1203,212 @@ fn a_guarded_selection_cannot_narrow_a_second_use_of_the_collection() {
         assert_eq!(narrowed, output.name.current == "chosen".into());
     }
 }
+
+#[test]
+fn independent_initial_saves_replay_only_the_supplied_lineage() {
+    let mut req = request(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Label=pattern((s:PatternState<{name:string}>)=>({name:s.name}));
+    "#,
+    );
+    let legacy = req.encode().unwrap();
+    assert_eq!(CompileRequest::decode(&legacy).unwrap(), req);
+    let mut hashes = vec![];
+    for seed in [0x17, 0xb2] {
+        req.lock_mode = LockMode::InitWithLineage([seed; 32]);
+        let decoded = CompileRequest::decode(&req.encode().unwrap()).unwrap();
+        assert_eq!(decoded, req);
+        let (a, plan) = accepted(&decoded);
+        assert_eq!(plan.header.lineage.0, [seed; 32]);
+        assert_eq!(a.updated_lock.lineage, format!("{seed:02x}").repeat(32));
+        let CompileResponse::Analyzed {
+            lineage,
+            executable: Some(again),
+            ..
+        } = compile_in_process(&req)
+        else {
+            panic!()
+        };
+        assert_eq!(lineage, a.updated_lock.lineage);
+        assert_eq!(again, a);
+        hashes.push(a.plan_hash);
+        req.lock = Some(a.updated_lock.clone());
+        refused(&req, "PLAN-11");
+        for mode in [LockMode::Check, LockMode::Update] {
+            req.lock_mode = mode;
+            let (replay, _) = accepted(&req);
+            assert_eq!(replay.plan_bytes, a.plan_bytes);
+            assert_eq!(replay.updated_lock, a.updated_lock);
+        }
+        req.lock = None;
+    }
+    assert_ne!(hashes[0], hashes[1]);
+}
+
+#[test]
+fn jsx_entities_decode_once_in_text_and_quoted_attributes() {
+    use commonfabric_core_ir::plan::{Attribute, Constant, Literal, TemplateNode, Text};
+    let (_, plan) = accepted(&request(
+        r#"
+        import {pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+        export const Copy=pattern((s:PatternState<{x:string}>)=>({
+            [UI]:<div title="&quot;Tom &amp; Jerry&apos;s&#33; &amp;amp;">Tom &amp; Jerry &lt;3 &gt; &#65;&#x1F600; &amp;lt; &unknown;{"&amp;"}</div>
+        }));
+    "#,
+    ));
+    let TemplateNode::Element {
+        attributes,
+        children,
+        ..
+    } = &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(&children[0],TemplateNode::Text{value} if value == &Text::from("Tom & Jerry <3 > A😀 &lt; &unknown;"))
+    );
+    let Attribute::Constant { value } = attributes[&Text::from("title")] else {
+        panic!()
+    };
+    assert!(
+        matches!(&plan.constants[value.0 as usize],Constant::Value{value:Literal::String{value},..} if value == &Text::from("\"Tom & Jerry's! &amp;"))
+    );
+    assert!(plan.constants.iter().any(|c|matches!(c,Constant::Value{value:Literal::String{value},..} if value == &Text::from("&amp;"))));
+}
+
+#[path = "fixtures/vectors.rs"]
+mod vectors;
+
+#[test]
+fn vector_windows_declare_a_metric_and_a_locked_index_per_call_site() {
+    use commonfabric_core_ir::plan::*;
+    let mut req = request(vectors::SOURCE);
+    let (a, p) = accepted(&req);
+    let relation = RelationId(a.updated_lock.relations.active["entry#Results.items"]);
+    let key = FieldId(a.updated_lock.fields[&relation.0].active["x"]);
+    let rel = &p.relations[&relation];
+    assert_eq!(
+        p.types[rel.fields[&key].ty.ty.0 as usize],
+        TypeDef::Vector {
+            source: VectorSource::Numbers
+        }
+    );
+    assert_eq!(rel.indexes.len(), 4);
+    let mut indexes = std::collections::BTreeSet::new();
+    for q in p.queries.values() {
+        let [scan, nearest, window, project, ..] = &q.nodes[..] else {
+            continue;
+        };
+        assert_eq!(scan.operator, Operator::Scan { relation });
+        let Operator::Nearest {
+            index, ref from, ..
+        } = nearest.operator
+        else {
+            panic!()
+        };
+        assert_eq!(from.node, NodeId(0));
+        assert!(indexes.insert(index));
+        let IndexDef::Vector {
+            key: column,
+            ref metric,
+            site,
+            ..
+        } = rel.indexes[&index]
+        else {
+            panic!()
+        };
+        assert_eq!(column, key);
+        let path = a
+            .updated_lock
+            .derived_sites
+            .active
+            .iter()
+            .find(|(_, id)| **id == index.0)
+            .unwrap()
+            .0;
+        assert_eq!(a.updated_lock.site_id(path).unwrap(), site);
+        assert!(
+            matches!(&window.operator, Operator::Window{from,spec} if from.node==NodeId(1) && spec.anchor==WindowAnchor::Slice)
+        );
+        let Operator::Project {
+            function, ref from, ..
+        } = project.operator
+        else {
+            panic!()
+        };
+        assert_eq!(from.node, NodeId(2));
+        assert!(
+            p.functions[function.0 as usize]
+                .body
+                .instructions
+                .iter()
+                .any(|i| matches!(&i.operation,Operation::Distance{metric:m,..} if m==metric))
+        );
+    }
+    assert_eq!(indexes.len(), 4);
+    let mut ops = p.functions.iter().flat_map(|f| &f.body.instructions);
+    assert!(
+        ops.clone()
+            .any(|i| matches!(i.operation, Operation::ToVector { .. }))
+    );
+    assert!(!ops.any(|i| matches!(
+        i.operation,
+        Operation::SearchRanks { .. } | Operation::RowScan { .. } | Operation::ArraySlice { .. }
+    )));
+    req.lock = Some(a.updated_lock);
+    req.lock_mode = LockMode::Check;
+    assert_eq!(accepted(&req).0.plan_bytes, a.plan_bytes);
+}
+
+#[test]
+fn scalar_array_calls_keep_all_operands_at_the_library_boundary() {
+    use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+    let (_, plan) = accepted(&request(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Calls = pattern((s:PatternState<{n:number}>)=>({
+            at:[1,2].at(-1), includes:[1,2].includes(1,s.n), nan:[0/0].includes(0/0)
+        }));
+    "#,
+    ));
+    let calls = plan
+        .functions
+        .iter()
+        .flat_map(|f| &f.body.instructions)
+        .filter_map(|i| match &i.operation {
+            Operation::Library { op, arguments, .. } => Some((op.0, arguments.len())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(calls.contains(&(Op::ArrayAt as u32, 2)));
+    assert!(calls.contains(&(Op::ArrayIncludes as u32, 3)));
+    assert!(calls.contains(&(Op::ArrayIncludes as u32, 2)));
+}
+
+#[test]
+fn lone_surrogates_and_replacement_characters_have_distinct_plan_constants() {
+    use commonfabric_core_ir::plan::{Constant, Literal};
+    let (_, plan) = accepted(&request(
+        r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        export const Units = pattern((s:PatternState<{n:number}>)=>({
+            surrogate:'\uD800', replacement:'\uFFFD', mixed:'\uD800�\uDC00'
+        }));
+    "#,
+    ));
+    let units = plan
+        .constants
+        .iter()
+        .filter_map(|c| match c {
+            Constant::Value {
+                value: Literal::String { value },
+                ..
+            } => Some(value.to_utf16()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    for expected in [vec![0xd800], vec![0xfffd], vec![0xd800, 0xfffd, 0xdc00]] {
+        assert!(units.contains(&expected));
+    }
+}

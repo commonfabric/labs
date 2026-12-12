@@ -182,7 +182,9 @@ impl<'a> Checker<'a, '_> {
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?,
                             want,
                         )?,
-                        Some(JSXAttributeValue::StringLiteral(l)) => T::Literal(literal(l)),
+                        Some(JSXAttributeValue::StringLiteral(l)) => {
+                            T::Literal(crate::frontend::jsx_attribute(l))
+                        }
                         Some(JSXAttributeValue::Element(x)) => c.jsx(x)?,
                         Some(JSXAttributeValue::Fragment(x)) => {
                             c.children(&x.children)?;

@@ -23,12 +23,20 @@ and debug frame for each link. `manifest.json` lists the files, plan hashes,
 flow counts and links in installation order. Append a plan's debug frame to its
 executable to decode it with `decode_plan`.
 
-By default each run initializes a fresh lock. Choose one flag for a durable
-lock, which may be the output directory's `root.lock`.
+Choose one flag for a durable lock. Its path may be the output directory's
+`root.lock`.
 
-- `--init-lock FILE` creates a lock and refuses to overwrite one.
+- `--init-lock FILE` uses 32 fresh random bytes for the lineage and refuses to
+  overwrite an existing lock.
 - `--lock FILE` reconciles an existing lock and saves changes.
 - `--check-lock FILE` rejects declaration changes and leaves the lock untouched.
+
+For independent saves, pass `LockMode::InitWithLineage([u8; 32])` with a fresh
+identity from the caller. Reusing that input reproduces the same plan. Use
+`Check` or `Update` with the returned lock to preserve identity. Plain
+`LockMode::Init` and the CLI without a lock flag derive a deterministic
+compatibility lineage from the pattern names. Two independent saves with the
+same names would share that lineage.
 
 With no arguments the binary runs one isolated request using framed standard
 input and output. The filesystem mode calls `compile_in_process` directly.
@@ -59,8 +67,9 @@ applications.
 
 Run `cargo test --offline -p commonfabric-core-compiler --test survey` from
 `runtime/core`. The tests read the survey files from
-`base/pattern-language/survey`. Topics has two entry points. Each run checks
-both files and lowers the selected entry's reachable modules.
+`base/pattern-language/survey`. Topics has two entry points. Each run collects
+and checks the selected entry's reachable modules. The compiler rejects a bundle
+with surplus modules under PLAN-91.
 
 Lunch Poll (`main.tsx`), Topics (`main.ts`), and Topics UI (`ui.tsx`) produce
 verified executables. The tests compare the canonical bytes, plan hash, lock,

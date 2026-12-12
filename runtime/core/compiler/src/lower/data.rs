@@ -140,8 +140,19 @@ impl<'a> Lower<'a, '_> {
                     v.trace,
                 ))
             }
-            TypeDef::Reference { .. } => {
-                let (relation, row) = self.resolve_row(f, v)?;
+            TypeDef::Row { .. } | TypeDef::Reference { .. } => {
+                let (relation, row) =
+                    if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Row { .. }) {
+                        let (&relation, _) = self
+                            .plan
+                            .relations
+                            .iter()
+                            .find(|(_, r)| r.row_type == v.ty)
+                            .ok_or_else(|| f.fail("unknown materialized row"))?;
+                        (relation, v)
+                    } else {
+                        self.resolve_row(f, v)?
+                    };
                 let field = FieldId(
                     *self.lock.fields[&relation.0]
                         .active
@@ -306,7 +317,7 @@ impl<'a> Lower<'a, '_> {
             let text = crate::frontend::literal(l);
             let tag = cases
                 .iter()
-                .find(|(_, n)| n.index_key() == text.as_bytes())
+                .find(|(_, n)| **n == text)
                 .map(|(t, _)| *t)
                 .ok_or_else(|| f.fail("unknown enum literal"))?;
             let constant = self.constant(ty, Literal::Enum { tag });
@@ -409,6 +420,80 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Tests a value without replacing the operand returned by short circuiting.
+    pub(super) fn truthy(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
+        use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+        let boolean = self.ty(TypeDef::Bool);
+        match self.plan.types[v.ty.0 as usize] {
+            TypeDef::Optional { value } => {
+                let some = f.push(
+                    boolean,
+                    Operation::OptionalIsSome { value: v.id },
+                    v.trace.clone(),
+                );
+                if matches!(self.plan.types[value.0 as usize], TypeDef::Reference { .. }) {
+                    return Ok(some);
+                }
+                let mut yes = self.branch_frame(f, 0)?;
+                let no = self.branch_frame(f, 1)?;
+                let inner = yes.push(
+                    value,
+                    Operation::OptionalGet { value: v.id },
+                    v.trace.clone(),
+                );
+                let test = self.truthy(&mut yes, inner)?;
+                Ok(f.push(
+                    boolean,
+                    Operation::If {
+                        condition: some.id,
+                        yes: Box::new(yes.arm(boolean, Some(test.id))),
+                        no: Box::new(no.arm(boolean, Some(some.id))),
+                    },
+                    v.trace,
+                ))
+            }
+            TypeDef::Bool => Ok(v),
+            TypeDef::Number | TypeDef::String => {
+                // abs(x) > 0 rejects NaN and both signed zeros.
+                let op = if self.plan.types[v.ty.0 as usize] == TypeDef::Number {
+                    Op::MathAbs
+                } else {
+                    Op::StringLength
+                };
+                let magnitude = self.library(f, op, TypeDef::Number, vec![v]);
+                let zero = self.literal(
+                    f,
+                    TypeDef::Number,
+                    Literal::Number {
+                        value: Number::new(0.),
+                    },
+                );
+                self.binary(f, magnitude, ">", zero)
+            }
+            TypeDef::Int => {
+                let zero = self.literal(f, TypeDef::Int, Literal::Int { value: 0 });
+                Ok(f.push(
+                    boolean,
+                    Operation::IntCompare {
+                        op: Comparison::NotEqual,
+                        left: v.id,
+                        right: zero.id,
+                    },
+                    v.trace,
+                ))
+            }
+            TypeDef::Reference { .. }
+            | TypeDef::Record { .. }
+            | TypeDef::Array { .. }
+            | TypeDef::Vector { .. } => {
+                let mut yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
+                yes.trace = v.trace;
+                Ok(yes)
+            }
+            _ => Err(f.fail("unsupported truth value")),
+        }
+    }
+
     pub(super) fn logical(
         &mut self,
         f: &mut Frame,
@@ -417,106 +502,82 @@ impl<'a> Lower<'a, '_> {
         right: &'a Expression<'a>,
         span: Span,
     ) -> Result<Value> {
-        // For ||, absence and a present falsy scalar both select the
-        // fallback. Normalize absence before testing the scalar so the
-        // fallback is evaluated once, on the selected branch only.
-        if op == "||"
-            && let TypeDef::Optional { value } = self.plan.types[left.ty.0 as usize]
-        {
-            let zero = match self.plan.types[value.0 as usize] {
-                TypeDef::Number => Some(Literal::Number {
-                    value: Number::new(0.),
-                }),
-                TypeDef::String => Some(Literal::String { value: "".into() }),
-                TypeDef::Bool => Some(Literal::Bool { value: false }),
-                _ => None,
-            };
-            if let Some(zero) = zero {
-                let test = f.push(
-                    self.ty(TypeDef::Bool),
-                    Operation::OptionalIsSome { value: left.id },
-                    left.trace.clone(),
-                );
-                let mut yes = self.branch_frame(f, 0)?;
-                let mut no = self.branch_frame(f, 1)?;
-                let got = yes.push(
-                    value,
-                    Operation::OptionalGet { value: left.id },
-                    left.trace.clone(),
-                );
-                let constant = self.constant(value, zero);
-                let empty = no.push(value, Operation::Constant { constant }, Trace::new());
-                let normalized = f.push(
-                    value,
-                    Operation::If {
-                        condition: test.id,
-                        yes: Box::new(yes.arm(value, Some(got.id))),
-                        no: Box::new(no.arm(value, Some(empty.id))),
-                    },
-                    left.trace,
-                );
-                return self.logical(f, normalized, op, right, span);
-            }
-        }
-        if self.plan.types[left.ty.0 as usize] == TypeDef::Bool && op != "??" {
-            let mut arms = [Some(right), None];
-            if op == "||" {
-                arms.swap(0, 1)
-            }
-            return self.choose(f, left, arms, span);
-        }
-        let mut yes = self.branch_frame(f, 0)?;
-        let mut no = self.branch_frame(f, 1)?;
-        let mut trace = left.trace.clone();
-        no.branch.extend(trace.clone());
-        let other = self.expr(&mut no, right)?;
-        trace.extend(other.trace.clone());
-        let (cond, first) = match self.plan.types[left.ty.0 as usize] {
-            TypeDef::Optional { value } => {
-                let cond = f.push(
-                    self.ty(TypeDef::Bool),
-                    Operation::OptionalIsSome { value: left.id },
-                    left.trace.clone(),
-                );
-                let first = yes.push(value, Operation::OptionalGet { value: left.id }, left.trace);
-                (cond, first)
-            }
-            TypeDef::String | TypeDef::Number if op == "||" => {
-                let zero = if self.plan.types[left.ty.0 as usize] == TypeDef::Number {
-                    self.literal(
-                        f,
-                        TypeDef::Number,
-                        Literal::Number {
-                            value: Number::new(0.),
-                        },
-                    )
-                } else {
-                    self.literal(f, TypeDef::String, Literal::String { value: "".into() })
-                };
-                (self.binary(f, left.clone(), "!==", zero)?, left)
-            }
-            _ => return Err(f.fail("invalid logical operands")),
-        };
-        // The condition may have introduced new parent slots.
-        let ty = if matches!(
-            self.plan.types[other.ty.0 as usize],
-            TypeDef::Optional { .. }
+        if matches!(
+            self.plan.types[left.ty.0 as usize],
+            TypeDef::Reference { .. }
         ) {
-            other.ty
-        } else {
-            first.ty
-        };
-        let first = self.cast_value(&mut yes, first, ty)?;
-        let other = self.cast_value(&mut no, other, ty)?;
-        if !f.pure {
-            f.branch.extend(no.branch.iter().cloned())
+            return if op == "&&" {
+                self.expr(f, right)
+            } else {
+                Ok(left)
+            };
         }
+        let condition = if op == "??" {
+            if !matches!(
+                self.plan.types[left.ty.0 as usize],
+                TypeDef::Optional { .. }
+            ) {
+                return Ok(left);
+            }
+            f.push(
+                self.ty(TypeDef::Bool),
+                Operation::OptionalIsSome { value: left.id },
+                left.trace.clone(),
+            )
+        } else {
+            self.truthy(f, left.clone())?
+        };
+        let and = op == "&&";
+        let mut keep = self.branch_frame(f, u32::from(and))?;
+        let mut evaluate = self.branch_frame(f, u32::from(!and))?;
+        evaluate.branch.extend(left.trace.iter().cloned());
+        let mut trace = left.trace.clone();
+        let other = if self.undefined(f, right) {
+            let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+            evaluate.push(ty, Operation::OptionalNone, Trace::new())
+        } else {
+            self.expr(&mut evaluate, right)?
+        };
+        trace.extend(other.trace.clone());
+        let absent_ref = and
+            && matches!(self.plan.types[left.ty.0 as usize],TypeDef::Optional{value}
+            if matches!(self.plan.types[value.0 as usize],TypeDef::Reference{..}));
+        let ty = if absent_ref {
+            self.optional(other.ty)
+        } else if and
+            && matches!(
+                self.plan.types[left.ty.0 as usize],
+                TypeDef::Optional { .. }
+            )
+        {
+            left.ty
+        } else {
+            other.ty
+        };
+        let first = if absent_ref {
+            keep.push(ty, Operation::OptionalNone, Trace::new())
+        } else if op == "??" && left.ty != ty {
+            keep.push(ty, Operation::OptionalGet { value: left.id }, left.trace)
+        } else {
+            self.cast_value(&mut keep, left, ty)?
+        };
+        let other = self.cast_value(&mut evaluate, other, ty)?;
+        if !f.pure {
+            f.branch.extend(evaluate.branch.iter().cloned());
+        }
+        let keep = Box::new(keep.arm(ty, Some(first.id)));
+        let evaluate = Box::new(evaluate.arm(ty, Some(other.id)));
+        let (yes, no) = if and {
+            (evaluate, keep)
+        } else {
+            (keep, evaluate)
+        };
         Ok(f.push(
             ty,
             Operation::If {
-                condition: cond.id,
-                yes: Box::new(yes.arm(ty, Some(first.id))),
-                no: Box::new(no.arm(ty, Some(other.id))),
+                condition: condition.id,
+                yes,
+                no,
             },
             trace,
         ))

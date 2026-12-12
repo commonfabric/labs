@@ -138,11 +138,7 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     let selected = entry(&graph, &patterns)?;
     let sequence = order(&patterns, &selected)?;
     composition::storage(&mut patterns, &sequence, &mut decl)?;
-    let lineage = req
-        .lock
-        .as_ref()
-        .map(|l| l.lineage.clone())
-        .unwrap_or_else(|| lock::default_lineage(graph.analysis, file));
+    let lineage = req.lineage(graph.analysis);
     for name in &mut decl.policies {
         if let Some(path) = name.strip_suffix(":Confidential") {
             *name = schema::policy_path(req.lock.as_ref(), path, "Confidential");
@@ -215,7 +211,7 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             l.handlers
                 .insert(key.clone(), HandlerId(l.lock.handlers.active[name]));
         }
-        l.schema(&root, rows)?;
+        l.schema(&root, rows, root == selected)?;
         for (key, name, callback, ts) in handlers {
             l.graph.budget.charge(&key.0, 128 * (1 + l.state.len()))?;
             let id = HandlerId(l.lock.handlers.active[&name]);

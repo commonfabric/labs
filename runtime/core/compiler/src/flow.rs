@@ -285,10 +285,10 @@ pub(crate) fn derive(
                 Operation::FieldGet { reference } | Operation::FieldSet { reference, .. } => {
                     let ty = types[reference.0 as usize];
                     let TypeDef::Reference {
-                        kind: RefKind::Writable { field, .. },
+                        kind: RefKind::Writable { field, .. } | RefKind::FieldRef { field, .. },
                     } = plan.types[ty.0 as usize]
                     else {
-                        return Err(Error::error("", "PLAN-45", "unresolved writable parameter"));
+                        return Err(Error::error("", "PLAN-45", "unresolved field parameter"));
                     };
                     let through = if matches!(ins.operation, Operation::FieldGet { .. }) {
                         &mut effects.reads.through_parameters

@@ -428,9 +428,17 @@ impl<'a> Lower<'a, '_> {
             .get(name)
             .ok_or_else(|| f.fail("unbound state field"))?;
         if f.pure {
-            return Ok(Value { trace, ..v.clone() });
+            if !matches!(
+                self.plan.types[v.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::FieldRef { .. }
+                }
+            ) {
+                return Ok(Value { trace, ..v.clone() });
+            }
+        } else {
+            f.branch.extend(trace.iter().cloned());
         }
-        f.branch.extend(trace.iter().cloned());
         let ty = self.read_type(&def.ty.clone());
         Ok(f.push(ty, Operation::FieldGet { reference: v.id }, trace))
     }
@@ -697,7 +705,7 @@ impl<'a> Lower<'a, '_> {
                 f,
                 TypeDef::String,
                 Literal::String {
-                    value: crate::frontend::literal(l).as_str().into(),
+                    value: crate::frontend::literal(l),
                 },
             )),
             Expression::UnaryExpression(u) => {
@@ -734,7 +742,7 @@ impl<'a> Lower<'a, '_> {
                     let name = crate::frontend::literal(l);
                     let tag = cases
                         .iter()
-                        .find(|(_, text)| text.index_key() == name.as_bytes())
+                        .find(|(_, text)| **text == name)
                         .map(|(&tag, _)| tag)
                         .ok_or_else(|| f.fail("unknown enum literal"))?;
                     let constant = self.constant(left.ty, Literal::Enum { tag });
@@ -749,19 +757,7 @@ impl<'a> Lower<'a, '_> {
                 if self.plan.types[v.ty.0 as usize] == TypeDef::String {
                     return Ok(self.library(f, Op::StringLength, TypeDef::Number, vec![v]));
                 }
-                let int = self.ty(TypeDef::Int);
-                let len = f.push(int, Operation::ArrayLen { array: v.id }, v.trace);
-                let number = self.ty(TypeDef::Number);
-                Ok(f.push(
-                    number,
-                    Operation::Convert {
-                        from: NumericType::Int,
-                        to: NumericType::Number,
-                        value: len.id,
-                        loss: ConversionLoss::Fault,
-                    },
-                    len.trace,
-                ))
+                Ok(self.array_length(f, v))
             }
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
@@ -841,9 +837,19 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::ConditionalExpression(c) => {
                 let condition = self.expr(f, &c.test)?;
-                self.choose(f, condition, [Some(&c.consequent), Some(&c.alternate)], s)
+                self.choose(f, condition, [&c.consequent, &c.alternate], s)
             }
             Expression::LogicalExpression(l) => {
+                if l.operator.as_str() == "&&" && self.undefined(f, &l.left) {
+                    let ty = self.scalar(&self.graph.checked(&f.file, s)?.clone())?;
+                    return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
+                }
+                if l.operator.as_str() != "&&"
+                    && (self.undefined(f, &l.left)
+                        || matches!(l.left.get_inner_expression(), Expression::NullLiteral(_)))
+                {
+                    return self.expr(f, &l.right);
+                }
                 let left = self.expr(f, &l.left)?;
                 self.logical(f, left, l.operator.as_str(), &l.right, s)
             }
@@ -892,12 +898,27 @@ impl<'a> Lower<'a, '_> {
         Ok(inner)
     }
 
-    // An omitted arm returns the left operand of a short-circuit expression.
-    pub(super) fn choose(
+    pub(super) fn array_length(&mut self, f: &mut Frame, v: Value) -> Value {
+        let int = self.ty(TypeDef::Int);
+        let len = f.push(int, Operation::ArrayLen { array: v.id }, v.trace);
+        let number = self.ty(TypeDef::Number);
+        f.push(
+            number,
+            Operation::Convert {
+                from: NumericType::Int,
+                to: NumericType::Number,
+                value: len.id,
+                loss: ConversionLoss::Fault,
+            },
+            len.trace,
+        )
+    }
+
+    fn choose(
         &mut self,
         f: &mut Frame,
         condition: Value,
-        branches: [Option<&'a Expression<'a>>; 2],
+        branches: [&'a Expression<'a>; 2],
         span: Span,
     ) -> Result<Value> {
         if self.plan.types[condition.ty.0 as usize] != TypeDef::Bool {
@@ -905,9 +926,7 @@ impl<'a> Lower<'a, '_> {
                 .graph
                 .error(&f.file, span, "PLAN-61", "use a boolean condition"));
         }
-        let missing = branches
-            .iter()
-            .any(|e| e.is_some_and(|e| self.undefined(f, e)));
+        let missing = branches.iter().any(|e| self.undefined(f, e));
         let mut trace = condition.trace.clone();
         let mut result = None;
         let mut arms = vec![];
@@ -915,13 +934,11 @@ impl<'a> Lower<'a, '_> {
         for (index, branch) in branches.into_iter().enumerate() {
             let mut inner = self.branch_frame(f, index as u32)?;
             inner.branch.extend(condition.trace.iter().cloned());
-            let v = match branch {
-                Some(e) if self.undefined(f, e) => {
-                    let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
-                    inner.push(ty, Operation::OptionalNone, Trace::new())
-                }
-                Some(e) => self.expr(&mut inner, e)?,
-                None => condition.clone(),
+            let v = if self.undefined(f, branch) {
+                let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+                inner.push(ty, Operation::OptionalNone, Trace::new())
+            } else {
+                self.expr(&mut inner, branch)?
             };
             let v = if missing {
                 let ty = self.optional(v.ty);
@@ -1355,7 +1372,7 @@ impl<'a> Lower<'a, '_> {
                         f,
                         TypeDef::String,
                         Literal::String {
-                            value: crate::frontend::literal(message).as_str().into(),
+                            value: crate::frontend::literal(message),
                         },
                     );
                     f.block.exit = Exit::Fault { reason: reason.id };

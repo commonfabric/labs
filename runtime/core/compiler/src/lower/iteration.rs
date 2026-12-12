@@ -498,15 +498,60 @@ impl<'a> Lower<'a, '_> {
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
             return Err(f.fail(&format!("unsupported method {name} on {receiver:?}")));
         };
-        if name == "join" {
+        let scalar = matches!(
+            self.plan.types[element.0 as usize],
+            TypeDef::Number | TypeDef::String | TypeDef::Bool | TypeDef::Int | TypeDef::Unit
+        );
+        if name == "join" || (scalar && matches!(name.as_str(), "at" | "includes")) {
             let mut values = vec![array];
             for e in args {
                 values.push(self.expr(f, e)?)
             }
-            return Ok(self.library(f, Op::ArrayJoin, TypeDef::String, values));
+            let (op, result) = match name.as_str() {
+                "at" => (Op::ArrayAt, TypeDef::Optional { value: element }),
+                "includes" => (Op::ArrayIncludes, TypeDef::Bool),
+                _ => (Op::ArrayJoin, TypeDef::String),
+            };
+            return Ok(self.library(f, op, result, values));
         }
         if name == "at" {
-            let index = self.expr(f, args[0])?;
+            // Row handles and other opaque values cannot cross the library
+            // boundary. Normalize the index before the typed array read.
+            let raw = self.expr(f, args[0])?;
+            let index = self.library(f, Op::MathTrunc, TypeDef::Number, vec![raw]);
+            let zero = self.literal(
+                f,
+                TypeDef::Number,
+                Literal::Number {
+                    value: Number::new(0.),
+                },
+            );
+            let nan = self.library(f, Op::NumberIsNaN, TypeDef::Bool, vec![index.clone()]);
+            let yes = self.branch_frame(f, 0)?;
+            let no = self.branch_frame(f, 1)?;
+            let index = f.push(
+                index.ty,
+                Operation::If {
+                    condition: nan.id,
+                    yes: Box::new(yes.arm(index.ty, Some(zero.id))),
+                    no: Box::new(no.arm(index.ty, Some(index.id))),
+                },
+                index.trace,
+            );
+            let negative = self.binary(f, index.clone(), "<", zero)?;
+            let mut yes = self.branch_frame(f, 0)?;
+            let no = self.branch_frame(f, 1)?;
+            let length = self.array_length(&mut yes, array.clone());
+            let relative = self.binary(&mut yes, length, "+", index.clone())?;
+            let index = f.push(
+                index.ty,
+                Operation::If {
+                    condition: negative.id,
+                    yes: Box::new(yes.arm(index.ty, Some(relative.id))),
+                    no: Box::new(no.arm(index.ty, Some(index.id))),
+                },
+                index.trace,
+            );
             array.trace.extend(index.trace);
             return Ok(f.push(
                 self.optional(element),
@@ -593,7 +638,21 @@ impl<'a> Lower<'a, '_> {
         }
         let arg = args.first().ok_or_else(|| f.fail("missing callback"))?;
         let probe = if name == "includes" {
-            Some(self.expr(f, arg)?)
+            let value = self.expr(f, arg)?;
+            if let Some(start) = args.get(1) {
+                let start = self.expr(f, start)?;
+                array.trace.extend(start.trace);
+                array = f.push(
+                    array.ty,
+                    Operation::ArraySlice {
+                        array: array.id,
+                        start: start.id,
+                        end: None,
+                    },
+                    array.trace,
+                );
+            }
+            Some(value)
         } else {
             None
         };

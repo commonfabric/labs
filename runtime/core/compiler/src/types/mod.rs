@@ -56,7 +56,7 @@ pub(crate) enum Ty {
     Number,
     Int,
     String,
-    Literal(String),
+    Literal(commonfabric_core_ir::plan::Text),
     Numeric(String),
     Boolean(bool),
     Undefined,
@@ -95,6 +95,21 @@ pub(crate) enum Ty {
     Method(Rc<Ty>, String),
 }
 use Ty as T;
+
+fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
+    match std::str::from_utf8(text.index_key()) {
+        Ok(s) => serde_json::to_string(s).unwrap(),
+        Err(_) => {
+            let escaped: String = text
+                .to_utf16()
+                .iter()
+                .map(|unit| format!("\\u{unit:04x}"))
+                .collect();
+            format!("\"{escaped}\"")
+        }
+    }
+}
+
 impl Ty {
     // Mutable collections require the same row shape in both directions.
     // A narrower handler state may omit policies enforced by the stored row.
@@ -177,9 +192,7 @@ impl Ty {
                     .map(|(name, field)| {
                         let name = serde_json::Value::String(name.clone());
                         let ty = match &field.ty {
-                            T::Literal(value) if tagged => {
-                                serde_json::Value::String(value.clone()).to_string()
-                            }
+                            T::Literal(value) if tagged => literal_shape(value),
                             t => t.shape(),
                         };
                         format!("{name}:{ty}")
@@ -201,7 +214,7 @@ impl Ty {
                 let mut items = xs
                     .iter()
                     .map(|t| match t {
-                        T::Literal(s) => serde_json::Value::String(s.clone()).to_string(),
+                        T::Literal(s) => literal_shape(s),
                         _ => t.shape_in_union(true),
                     })
                     .collect::<Vec<_>>();
@@ -566,7 +579,8 @@ impl<'a> Checker<'a, '_> {
                 | T::Verb(x)
                 | T::Set(x)
                 | T::Method(x, _) => c.charge_type(x)?,
-                T::Literal(s) | T::Numeric(s) => c.budget.charge(&c.file, s.len())?,
+                T::Literal(s) => c.budget.charge(&c.file, s.index_key().len())?,
+                T::Numeric(s) => c.budget.charge(&c.file, s.len())?,
                 _ => {}
             }
             Ok(())

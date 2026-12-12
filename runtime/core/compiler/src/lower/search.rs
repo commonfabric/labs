@@ -82,37 +82,45 @@ impl<'a> Lower<'a, '_> {
             .unwrap())
     }
 
-    fn direct_columns(&self, file: &str, key: &'a Expression<'a>) -> bool {
+    // Recognize direct projections by symbol so a captured row with the
+    // same field name cannot be mistaken for the candidate.
+    pub(super) fn direct_key(
+        &self,
+        file: &str,
+        key: &'a Expression<'a>,
+    ) -> Option<&'a Expression<'a>> {
         let Expression::ArrowFunctionExpression(arrow) = key.get_inner_expression() else {
-            return false;
+            return None;
         };
         let body = Body::arrow(arrow);
         let [param] = body.params.items.as_slice() else {
-            return false;
+            return None;
         };
-        let Some(row) = param
-            .pattern
-            .get_binding_identifier()
-            .and_then(|p| p.symbol_id.get())
-        else {
-            return false;
-        };
-        let Some(Expression::ArrayExpression(fields)) =
-            body.returned().map(Expression::get_inner_expression)
-        else {
-            return false;
-        };
-        body.body.statements.len() == 1
-            && !fields.elements.is_empty()
-            && fields.elements.iter().all(|field| {
-                let Some(Expression::StaticMemberExpression(member)) =
-                    field.as_expression().map(Expression::get_inner_expression)
-                else {
-                    return false;
-                };
-                matches!(member.object.get_inner_expression(),Expression::Identifier(id)
+        let row = param.pattern.get_binding_identifier()?.symbol_id.get()?;
+        if body.body.statements.len() != 1 {
+            return None;
+        }
+        let direct = |expr: &Expression| {
+            let Expression::StaticMemberExpression(member) = expr.get_inner_expression() else {
+                return false;
+            };
+            matches!(member.object.get_inner_expression(),Expression::Identifier(id)
                 if self.graph.sources[file].refs.get(&id.span.start)==Some(&row))
-            })
+        };
+        let key = body.returned()?.get_inner_expression();
+        match key {
+            Expression::ArrayExpression(fields)
+                if !fields.elements.is_empty()
+                    && fields
+                        .elements
+                        .iter()
+                        .all(|field| field.as_expression().is_some_and(direct)) =>
+            {
+                Some(key)
+            }
+            _ if direct(key) => Some(key),
+            _ => None,
+        }
     }
 
     fn set_index(&mut self, f: &mut Frame, local: LocalId, value: ValueId) -> Result<()> {
@@ -247,6 +255,19 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
+        if name == "toVector" {
+            let numbers = self.expr(f, args[0])?;
+            let ty = self.ty(TypeDef::Vector {
+                source: VectorSource::Numbers,
+            });
+            return Ok(f.push(
+                ty,
+                Operation::ToVector {
+                    numbers: numbers.id,
+                },
+                numbers.trace,
+            ));
+        }
         if name == "embed" {
             let opts = options(f, args[0])?;
             let Some(Expression::StringLiteral(s)) = opts.get("sink") else {
@@ -257,7 +278,9 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(
                 ty,
                 Operation::Embedding {
-                    sink: crate::frontend::literal(s),
+                    sink: std::str::from_utf8(crate::frontend::literal(s).index_key())
+                        .map_err(|_| f.fail("invalid embedding sink"))?
+                        .to_owned(),
                     text: text.id,
                 },
                 text.trace,
@@ -269,6 +292,21 @@ impl<'a> Lower<'a, '_> {
         let rows = self.expr(f, args[0])?;
         let target = self.expr(f, args[if name == "searchText" { 1 } else { 2 }])?;
         self.rank(f, c, rows, target, false)
+    }
+
+    pub(super) fn vector_metric(&self, f: &Frame, c: &'a CallExpression<'a>) -> Result<Metric> {
+        let opts = c
+            .arguments
+            .get(3)
+            .and_then(Argument::as_expression)
+            .map(|e| options(f, e))
+            .transpose()?
+            .unwrap_or_default();
+        match opts.get("metric") {
+            Some(Expression::StringLiteral(l)) if l.value == "euclidean" => Ok(Metric::Euclidean),
+            None | Some(Expression::StringLiteral(_)) => Ok(Metric::Cosine),
+            _ => Err(f.fail("use a literal metric")),
+        }
     }
 
     pub(super) fn rank(
@@ -318,15 +356,7 @@ impl<'a> Lower<'a, '_> {
                 },
             )
         } else {
-            let opts = arg(3)
-                .map(|e| options(f, e))
-                .transpose()?
-                .unwrap_or_default();
-            let metric = match opts.get("metric") {
-                Some(Expression::StringLiteral(l)) if l.value == "euclidean" => Metric::Euclidean,
-                None | Some(Expression::StringLiteral(_)) => Metric::Cosine,
-                _ => return Err(f.fail("use a literal metric")),
-            };
+            let metric = self.vector_metric(f, c)?;
             let key = arg(1).ok_or_else(|| f.fail("missing vector projection"))?;
             let Expression::ArrowFunctionExpression(a) = key else {
                 return Err(f.fail("expected a vector callback"));
@@ -347,7 +377,10 @@ impl<'a> Lower<'a, '_> {
         // Computed keys retain the ordinary array map. The postings reader
         // accepts only direct field reads on the row being ranked.
         let direct = indexed
-            && self.direct_columns(&f.file, key)
+            && matches!(
+                self.direct_key(&f.file, key),
+                Some(Expression::ArrayExpression(_))
+            )
             && matches!(
                 self.plan.types[row.0 as usize],
                 TypeDef::Reference {
