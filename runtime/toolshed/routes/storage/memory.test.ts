@@ -18,10 +18,12 @@ import {
 import env from "@/env.ts";
 import { identity } from "@/lib/identity.ts";
 import {
+  askSpaceKeyStandingWith,
   closeMemory,
   type MemoryEnvironment,
   memoryServer,
   openMemory,
+  spaceKeyStandingElsewhere,
 } from "@/routes/storage/memory.ts";
 import { MemoryRouterPolicy } from "@/routes/storage/memory-router.ts";
 import { connects } from "@/test/support/connects.ts";
@@ -94,6 +96,25 @@ describe("memory", () => {
       }
       expect(rejection.message).toBe("Memory cleanup failed");
       expect(rejection.errors).toEqual([listenerFailure, serverFailure]);
+    });
+  });
+
+  describe("spaceKeyStandingElsewhere()", () => {
+    it("throws until an asker is set, then answers a DID through it and nothing for a space that is no DID", async () => {
+      // One test, since the asker, once set, stays set for the process.
+      const space = (await Identity.generate()).did();
+      expect(() => spaceKeyStandingElsewhere(space)).toThrow(
+        "cannot yet ask another about a space's key",
+      );
+
+      const asked: string[] = [];
+      askSpaceKeyStandingWith((did) => {
+        asked.push(did);
+        return Promise.resolve("retired");
+      });
+      expect(await spaceKeyStandingElsewhere(space)).toBe("retired");
+      expect(await spaceKeyStandingElsewhere("not-a-did")).toBeUndefined();
+      expect(asked).toEqual([space]);
     });
   });
 

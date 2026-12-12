@@ -9,6 +9,8 @@ import {
   findSpaceDeletion,
   open,
   read,
+  recordedRootDelegation,
+  recordRootDelegation,
   serverSeq,
 } from "../v2/engine.ts";
 import {
@@ -123,6 +125,22 @@ describe("reap", () => {
     expect(rows(out, "constructor")).toEqual([]);
     expect(rows(out, "sqliteX")).toEqual([]);
     expect(rows(out, "snapshot")).toEqual([]);
+  });
+
+  it("keeps the root delegation a space records, and records none for a space that had none", async () => {
+    await build();
+    await reapStore({ store, out });
+    expect(rows(out, "root_delegation")).toEqual([]);
+    await Deno.remove(out);
+
+    const engine = await open({ url: toFileUrl(store) });
+    recordRootDelegation(engine, "bafy-root");
+    close(engine);
+    await reapStore({ store, out });
+
+    const reaped = await open({ url: toFileUrl(out) });
+    opened.push(reaped);
+    expect(recordedRootDelegation(reaped)).toBe("bafy-root");
   });
 
   it("removes every invocation and authorization row when the deletion commit references none", async () => {

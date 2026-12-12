@@ -206,6 +206,7 @@ test("memory v2 engine bootstraps the revision schema", async () => {
         "op_integrated",
         "op_submission",
         "revision",
+        "root_delegation",
         "scheduler_basis",
         "snapshot",
       ],

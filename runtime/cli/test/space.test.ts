@@ -11,9 +11,17 @@ import { Database } from "@db/sqlite";
 import { clonePaths } from "@commonfabric/state-inspector";
 import { argv, cf, exists, stripAnsi } from "./utils.ts";
 import { REAP_SPACE, reapSpaceStore } from "./space-reap-store.ts";
-import { join, toFileUrl } from "@std/path";
+import { dirname, fromFileUrl, join, toFileUrl } from "@std/path";
 import { applyCommit, close, open } from "@commonfabric/memory/v2/engine";
-import { cellDatabaseFilePrefix } from "@commonfabric/memory/v2/storage-path";
+import {
+  cellDatabaseFilePrefix,
+  resolveMemoryEngineStoreRootUrl,
+  resolveSpaceStoreUrl,
+} from "@commonfabric/memory/v2/storage-path";
+import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
+import { type DIDKey, Identity, issueDelegation } from "@commonfabric/identity";
+import { encodeDagCbor } from "@commonfabric/identity/dag-cbor";
+import { delegationRecordId } from "@commonfabric/runner";
 import { describe, it } from "@commonfabric/test-support/test";
 
 /**
@@ -1143,5 +1151,149 @@ describe("cf space", () => {
       expect(result.code).not.toBe(0);
       expect(text(result.stderr)).toContain("is not a clone directory");
     });
+  });
+});
+
+describe("cf space record-roots", () => {
+  /** Writes `operations` to `space`'s store in `store` as one commit. */
+  async function commitTo(
+    store: string,
+    space: DIDKey,
+    commit: Record<string, unknown>,
+  ): Promise<void> {
+    // The layout a memory server given `store` as MEMORY_DIR writes.
+    const url = resolveSpaceStoreUrl(
+      resolveMemoryEngineStoreRootUrl(toFileUrl(`${store}/`)),
+      space,
+    );
+    await Deno.mkdir(dirname(fromFileUrl(url)), { recursive: true });
+    const engine = await open({ url });
+    try {
+      applyCommit(engine, {
+        sessionId: "s:a",
+        commit: {
+          localSeq: 1,
+          reads: { confirmed: [], pending: [] },
+          ...commit,
+        },
+      } as never);
+    } finally {
+      close(engine);
+    }
+  }
+
+  it("records a profile's root from a record another server holds, across runs that exchange files", async () => {
+    const root = await Deno.makeTempDir({ prefix: "cf-space-record-roots-" });
+    try {
+      const profiles = `${root}/profiles`;
+      const homes = `${root}/homes`;
+      await Deno.mkdir(profiles);
+      await Deno.mkdir(homes);
+      // A profile created before its genesis could name its root, on one
+      // server, and its creator's record of the root, on another.
+      const key = await Identity.generate();
+      const creator = await Identity.generate();
+      const space = key.did();
+      await commitTo(profiles, space, {
+        spaceKind: "profile",
+        operations: [{
+          op: "set",
+          id: `of:${space}`,
+          value: { value: { [space]: "OWNER" } },
+        }],
+      });
+      const delegation = await issueDelegation(key, {
+        aud: creator.did(),
+        sub: space,
+        cmd: "/memory",
+        pol: [],
+      });
+      // A second profile whose key issued two roots, so neither is its own.
+      const twiceKey = await Identity.generate();
+      const twice = twiceKey.did();
+      await commitTo(profiles, twice, {
+        spaceKind: "profile",
+        operations: [{
+          op: "set",
+          id: `of:${twice}`,
+          value: { value: { [twice]: "OWNER" } },
+        }],
+      });
+      const rootOf = (key: Identity) =>
+        issueDelegation(key, {
+          aud: creator.did(),
+          sub: key.did(),
+          cmd: "/memory",
+          pol: [],
+        });
+      const twiceRoots = [await rootOf(twiceKey), await rootOf(twiceKey)];
+      await commitTo(homes, creator.did(), {
+        operations: [{
+          op: "set",
+          id: delegationRecordId(space),
+          value: {
+            value: { delegations: [new FabricBytes(delegation.bytes)] },
+          },
+        }, {
+          op: "set",
+          id: delegationRecordId(twice),
+          value: {
+            value: {
+              delegations: twiceRoots.map(({ bytes }) =>
+                new FabricBytes(bytes)
+              ),
+            },
+          },
+        }],
+      });
+
+      const first = await cf(
+        argv`space record-roots ${profiles} --out ${root}/1 --before-cut-over`,
+      );
+      expect(first.code).toBe(0);
+      expect(text(first.stdout)).toContain(`missing    ${space}`);
+      expect(text(first.stdout)).toContain(`missing    ${twice}`);
+      expect(text(first.stdout)).toContain("found      0 root delegation(s)");
+      const second = await cf(
+        argv`space record-roots ${homes} --in ${root}/1 --out ${root}/2 --before-cut-over --json`,
+      );
+      expect(second.code).toBe(0);
+      expect(JSON.parse(second.stdout.join("\n"))).toMatchObject({
+        recorded: [],
+        found: 3,
+      });
+      // A run not told the deployment is before cut-over records nothing.
+      const unstated = await cf(
+        argv`space record-roots ${profiles} --in ${root}/2 --json`,
+      );
+      expect(unstated.code).not.toBe(0);
+      expect(text(unstated.stderr)).toContain("--before-cut-over");
+      const third = await cf(
+        argv`space record-roots ${profiles} --in ${root}/2 --before-cut-over`,
+      );
+      expect(third.code).toBe(0);
+      expect(text(third.stdout)).toContain(
+        `recorded   ${space} ${delegation.cid}`,
+      );
+      expect(text(third.stdout)).toContain(`ambiguous  ${twice}`);
+      expect(text(third.stdout)).not.toContain("missing ");
+
+      // A file no run wrote is refused.
+      await Deno.writeTextFile(`${root}/bogus`, "not a file --out wrote");
+      const refused = await cf(
+        argv`space record-roots ${homes} --in ${root}/bogus --before-cut-over`,
+      );
+      expect(refused.code).not.toBe(0);
+      expect(text(refused.stderr)).toContain("is not a file --out wrote");
+      // So is a DAG-CBOR file of another shape.
+      await Deno.writeFile(`${root}/shape`, encodeDagCbor({ roots: 1 }));
+      const misshapen = await cf(
+        argv`space record-roots ${homes} --in ${root}/shape --before-cut-over`,
+      );
+      expect(misshapen.code).not.toBe(0);
+      expect(text(misshapen.stderr)).toContain("is not a file --out wrote");
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
   });
 });

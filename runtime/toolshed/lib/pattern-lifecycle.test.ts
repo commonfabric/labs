@@ -185,6 +185,7 @@ describe("pattern-lifecycle verbs (transport half)", () => {
         operatorDid: operator.did(),
         serviceDids: [],
         hostsSpace: () => true,
+        spaceKeyRetired: () => Promise.resolve(false),
         aclMode: "enforce",
       },
       host: () => host && servedLifecycleRunner(host, operator),

@@ -95,12 +95,18 @@ export const genesisAcl = async (
   factory: LoopbackSessionFactory,
   spaceIdentity: Identity,
   acl: Record<string, "READ" | "WRITE" | "OWNER">,
+  declarations: { spaceKind?: string } = {},
 ): Promise<void> => {
   const space = spaceIdentity.did() as MemorySpace;
-  const { client, session } = await factory.create(space, spaceIdentity, {});
+  const { client, session } = await factory.create(
+    space,
+    spaceIdentity,
+    declarations,
+  );
   try {
     const aclId = `of:${space}`;
     await session.transact({
+      ...declarations,
       localSeq: 1,
       reads: {
         confirmed: [{ id: aclId, path: toDocumentPath([]), seq: 0 }],

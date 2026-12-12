@@ -88,6 +88,8 @@ const KEPT: ReadonlyMap<string, string> = new Map([
   ],
   ["head", `branch = '' AND id = :acl AND scope_key = 'space'`],
   ["branch", `name = ''`],
+  // The space's root delegation, which keeps its key retired.
+  ["root_delegation", `singleton = 1`],
 ]);
 
 /** The quoted name of `table`, for SQL. */

@@ -55,6 +55,7 @@ describe("ingest-channels.handlers", () => {
       operatorDid: operator.did(),
       serviceDids: [],
       hostsSpace: () => true,
+      spaceKeyRetired: () => Promise.resolve(false),
       apiUrl: "https://ich-test.invalid",
     };
     await genesisAcl(factory, spaceIdentity, {

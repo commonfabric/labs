@@ -106,6 +106,7 @@ const depsOver = (
     serviceDids,
     aclMode: "enforce",
     readAcl: (target) => Promise.resolve(aclOf(target)),
+    spaceKeyRetired: () => Promise.resolve(false),
   }),
 });
 

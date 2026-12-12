@@ -115,6 +115,7 @@ describe("ingest-channels control plane", () => {
       operatorDid: operator.did(),
       serviceDids: [],
       hostsSpace: () => true,
+      spaceKeyRetired: () => Promise.resolve(false),
       apiUrl: "https://ic-test.invalid",
     };
     // Alice owns the space; the operator can write into it. This is the

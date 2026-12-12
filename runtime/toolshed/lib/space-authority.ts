@@ -106,6 +106,13 @@ export interface SpaceAuthorityDeps {
   readAcl?: (space: string) => Promise<unknown>;
 
   /**
+   * Whether `did` is the retired key of a space the memory server holds,
+   * which signs nothing any more (`Server.spaceKeyRetired`), so that a
+   * caller signing with it is refused here as its sessions are there.
+   */
+  spaceKeyRetired: (did: string) => Promise<boolean>;
+
+  /**
    * The deployment's `MEMORY_ACL_MODE`. Load-bearing for the operator-write
    * PREDICTION only: the memory server short-circuits authorization entirely
    * when this is `off` (`#authorizeMessageWithEngine`), so predicting a denial
@@ -166,6 +173,20 @@ export type SpaceWriterAuthority =
 /** The message of the denial for a space whose ACL could not be read. */
 export const ACL_UNREADABLE_MESSAGE =
   "Could not read the space's ACL. Try again.";
+
+/**
+ * Helper for the authorization checks, which returns why `callerDid` is
+ * refused for being a retired space key, or `undefined` when it is not.
+ */
+async function retiredSpaceKey(
+  deps: SpaceAuthorityDeps,
+  callerDid: string,
+): Promise<string | undefined> {
+  return !deps.serviceDids.includes(callerDid) &&
+      await deps.spaceKeyRetired(callerDid)
+    ? "caller signs with a space's retired key, which signs nothing after genesis"
+    : undefined;
+}
 
 /** The denial for a space whose ACL could not be read. */
 const unreadable = (
@@ -242,6 +263,8 @@ export async function authorizeSpaceWriter(
   }
   const { acl } = read;
   if (acl === null) return deny("space has no ACL (never initialized)");
+  const retired = await retiredSpaceKey(deps, callerDid);
+  if (retired !== undefined) return deny(retired);
   const role = spaceReaderRole(acl, callerDid, deps.serviceDids);
   if (role !== "owner" && role !== "writer") {
     return deny(`caller role on ${space} is ${role ?? "none"}, need writer`);
@@ -367,6 +390,8 @@ export async function authorizeSpaceOwner(
       `caller holds ${acl[callerDid as DID] ?? "no"} grant, not OWNER`,
     );
   }
+  const retired = await retiredSpaceKey(deps, callerDid);
+  if (retired !== undefined) return deny(retired);
 
   // The caller has now proven ownership, so deployment detail below is theirs
   // by right. Skipped entirely unless the deployment actually enforces — see

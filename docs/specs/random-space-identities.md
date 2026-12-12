@@ -57,7 +57,11 @@ arithmetic.
   survives an indeterminate submission so that the same transaction can be
   submitted again, and it is destroyed the moment the commit is known to have
   landed. It is never stored, returned, logged, or used after that.
-- After genesis, the space DID has no implicit owner or repair capability.
+- After genesis, the space DID has no implicit owner or repair capability,
+  and the memory server holding the space refuses a session the space key
+  signs, in any space, and every delegation it issued but a self-owned
+  space's root delegation
+  ([profile delegation](profile-delegation.md#the-root-delegation-is-recorded)).
   Ordinary access-control grants determine access.
 
 ## Creating a space
@@ -290,7 +294,10 @@ reads a reaped store as a deleted space, not as a corrupt one.
   tombstone, and refuses any other.
 - It keeps the deletion commit and what that commit needs to stand: the commit's
   own row in the commit log, the invocation and authorization rows it
-  references, and the deletion tombstone's revision and head rows. The server
+  references, and the deletion tombstone's revision and head rows. It also
+  keeps the space's root delegation, if it records one, so that the space's key
+  stays retired
+  ([profile-delegation.md](profile-delegation.md#the-root-delegation-is-recorded)). The server
   sequence is the highest `seq` in the commit log, so keeping the deletion
   commit keeps it at that commit's `seq`. The space therefore goes on refusing
   every principal as deleted, its refusal names the same `aclRevision` as

@@ -277,6 +277,25 @@ describe("meeting-rooms", () => {
       expect(allocations()).toHaveLength(1);
     });
 
+    it("refuses a room for a space whose own retired key asks for it, and records nothing", async () => {
+      // A profile-shaped space names its own DID its owner, but its key signs
+      // nothing after genesis.
+      const storage = LoopbackStorageManager.connect(server, { as: alice });
+      let space: DID;
+      try {
+        ({ space } = await storage.createSelfOwnedSpace({
+          delegateTo: alice.did(),
+          spaceKind: "profile",
+        }));
+      } finally {
+        await storage.close();
+      }
+      await expect(
+        rooms().ensure(space, { ...proposal(), candidate: { space } }),
+      ).rejects.toThrow(MeetingRoomError);
+      expect(allocations()).toHaveLength(0);
+    });
+
     it("propagates unreadable allocation storage without creating a space", async () => {
       await Deno.writeTextFile(path, "not a SQLite database");
       const read = stub(server, "readDocument");

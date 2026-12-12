@@ -96,31 +96,32 @@ owner, and destroys the key. Profile creation under this design runs a distinct
 path:
 
 1. Generate the profile key.
-2. Sign the genesis commit with it. The access list is
-   `{ [profileDID]: "OWNER", "*": "WRITE" }`. The core identity is not in it.
-   The genesis declares `spaceKind: "profile"` and reserves the profile as the
-   space's root, as today.
-3. Sign the delegation (next section) with the profile key, once the genesis
-   commit is confirmed, and drop the key: the delegation is the one other thing
-   it ever signs.
+2. Sign the delegation (next section) with the profile key: the one thing it
+   signs besides the genesis commit.
+3. Sign the genesis commit with it, and drop the key once the commit is
+   confirmed. The access list is `{ [profileDID]: "OWNER", "*": "WRITE" }`.
+   The core identity is not in it. The genesis declares `spaceKind: "profile"`,
+   reserves the profile as the space's root, as today, and carries the
+   delegation's bytes as the space's root delegation ("The root delegation is
+   recorded" below).
 4. Record the delegation beside the profile link in the Home space, in the same
    commit that records the link.
 
-The ordering matters at one point. The delegation is signed before the key is
-dropped and held in memory until the Home commit records it, because a profile
-whose genesis landed and whose delegation was lost is a space nobody can open
-with more than visitor access: it is owned by a key no one holds and delegated
-to no one. A process that stops between steps 3 and 4 abandons the space,
-exactly as a process that stops mid-creation abandons a space today; it costs
-one access-control document and is reachable by nobody, and the creation is
-started again.
+The ordering matters at one point. The delegation is held in memory until the
+Home commit records it, because a profile whose genesis landed and whose
+delegation was lost is a space nobody can open with more than visitor access:
+it is owned by a key no one holds and delegated to no one. A process that stops
+between steps 3 and 4 abandons the space, exactly as a process that stops
+mid-creation abandons a space today; it costs one access-control document and
+is reachable by nobody, and the creation is started again.
 
 Steps 2 and 3 are the design's departure from the random-space-identities rules:
 the key signs two things rather than one, and the space's listed owner is a
-principal nobody holds. The second is already how the protocol treats a space
-DID after genesis ("it holds what the ACL grants it, like any other principal"),
-so the server needs no new rule for it. What the access list says is that the
-profile owns itself; what the delegation says is who may act on that.
+principal nobody holds. The server holds the key to exactly those two things:
+past genesis it refuses an open the key signs, and admits a delegation the key
+issued only when it is the one the genesis declared. What the access list says
+is that the profile owns itself; what the delegation says is who may act on
+that.
 
 The genesis commit must be submitted through a session opened as the profile
 key, because genesis is admitted only from the space identity or a service
@@ -141,6 +142,149 @@ profile key.
 - **The profile signing anything else.** Verified-identity assertions, roster
   membership, or any later "the profile says" claim would have to be signed by
   the core identity under the delegation, as everything is today.
+
+### The root delegation is recorded
+
+Anyone who holds a space key after its work is done could sign a second
+delegation from the profile to a key of their own, with no expiry, and a server
+that checked only signatures would grant it the profile's OWNER as it grants
+the real one. That includes a process that kept the key instead of dropping it,
+anyone it leaked to, and, if it ever becomes possible to recover an Ed25519
+private key from its public key, anyone who knows the space's DID. So the
+server holds the key of every space whose key is not a person's identity to
+what it signed while it existed.
+
+A space's key is a person's identity where the space declares no kind, its
+store records no root delegation, and either its access list or the access
+list its genesis wrote makes the space's own DID OWNER, as a Home's does (its
+DID is its user's identity, and a user who later hands ownership to someone
+else keeps their key), or it has no access list, as a space older than access
+lists has not. Since a Home is recognized by its current access list,
+an owner who names a space's own DID OWNER makes that key a person's again, as
+any grant trusts the key it names. In every other space, once it has history,
+the key is **retired**, and the server holds it to that wherever it would act,
+in its own space or any other space the same server holds:
+
+- a `session.open` signed by a retired key is refused, whatever an access
+  list grants that key, and the session the key opened to commit its
+  space's genesis holds nothing once the genesis has landed: every request
+  it makes is refused, and under `enforce` the access-list sweep that
+  follows the genesis ends it, as it ends the creating session of a space
+  whose list does not name its key;
+- a proof chain holding a delegation issued by a retired key is refused,
+  except in the key's own space for the space's root delegation, below;
+- an invitation operation by a retired key (`Server.invite`) is refused;
+- in the key's own space, a delegation it issued is admitted only if it is
+  the space's **root delegation**, which can only be a chain's first link.
+  Only a space that owns itself, whose access list makes its own DID OWNER,
+  has one; in any other space, such as one a service initialized for its own
+  use, every delegation the space's key appears to have issued is refused.
+
+The root delegation is the one the space's genesis commit carries in its
+`rootDelegation` field, as its bytes. The genesis is the one commit the space
+key makes, so the declaration is the key's own statement, and nothing about a
+session needs to bind it. The server admits the field only on that genesis, in
+every access-list mode. Before it opens the space's store, it refuses a value
+that is not a delegation the space's own key issued over the space, covering a
+session open and never expiring, and whose signature verifies, as `cf space
+record-roots` requires below. It records the delegation's CID in the space's
+store (the `root_delegation` table) in the transaction that applies the genesis.
+`StorageManager.createSelfOwnedSpace` declares it. The key signs the delegation
+before the genesis, which then carries it; a genesis that fails leaves a
+delegation over a space that has no history, which every server refuses, and
+whose genesis nobody can make, since the key is gone.
+
+A space that owns itself, declares a kind, and whose genesis declares no root,
+every such space created before the field existed among them, has its root
+delegation recorded in the same table by one of two routes, whichever comes
+first:
+
+- the first delegation issued by the space's key that an admitted
+  `session.open` presents is recorded once the session has opened, with
+  nothing run between the check and the record, and every later delegation
+  from that key must match it. The runtime presents a profile's root
+  delegation on every open of the profile.
+- `cf space record-roots --before-cut-over <store>...` records, for every space
+  in the memory stores it is given that owns itself, declares a kind and records
+  no root, the delegation the space's own key issued over it, never expiring,
+  found in the record its creator keeps
+  (under the cause `{ delegations: <space DID> }`, whose document id is the
+  same in every space). A memory server may run on the stores meanwhile. The record may be on another server than the
+  space; runs on each server exchange what they found and what is still missing
+  through files: every server's stores are run with `--out`, then again with
+  `--in` naming every file the first round wrote and `--out` once more, then a
+  last time with `--in` naming the second round's files. The command reports
+  every space that still has no root. Without `--before-cut-over`, its statement
+  that the deployment has not passed the post-quantum identity plan's cut-over,
+  it records nothing. A space that declares no kind is left alone: a Home looks
+  the same, and a Home's user can issue a delegation over the Home, whose holder
+  could write it where a creator's record is read.
+
+None of this applies under the `off` access-list mode, which controls no
+access. A space with no history has a key about to sign its genesis, so the
+key may open a session there; a chain holding a delegation it issued is
+refused, since the key has issued nothing an open could present before its
+genesis.
+A served run acts for the principal of the session whose event it handles, so
+refusing the key's sessions keeps it from acting through one. The toolshed's
+own checks of a caller against a space's access list, for ingest channels,
+webhooks, integrations, pattern deployment and meeting rooms, ask the memory
+server the same question (`Server.spaceKeyRetired`) and refuse a caller signing
+as a retired key.
+
+Only the server holding a key's space can tell whether the key is retired. In
+a deployment that spreads spaces across toolsheds (routed Mode A), a toolshed
+that meets a key whose space another toolshed holds, named by the access list
+of the space being opened or signing a delegation in its chain, asks that
+toolshed through its own runtime's connection to the space. The open it makes
+carries no binding and creates nothing. To a service or delegating principal,
+admitted or refused, the open reports `spaceKey`: `"retired"`, or `"person"`
+when the key is a person's for good, since the space's genesis made it its
+own OWNER and it declares no kind and records no root, none of which changes.
+A toolshed remembers the keys reported persons' and asks again about any
+other. A key the access list does not name holds only what everyone holds, so
+no toolshed is asked about it, and a question that cannot be answered refuses
+the open.
+
+Whether a space that owns itself is a Home is decided in one place,
+`ownsItselfByDelegation` in `runtime/memory/v2/genesis-root.ts`: a space that
+declares a kind or records a root delegation is not one, for the deletion
+rule, the serving binding, the executor's root ensure, and the retirement of
+its key alike. A self-owned space that declares no kind and was created
+before its genesis could name its root delegation is therefore still a Home:
+nothing distinguishes it from one that a record holder could not forge. Only
+`inSpace(..., { selfOwned: true })` without a `spaceKind` creates such a
+space, and the profiles the product creates all declare one.
+
+Two keys are not retired where they could act: the key of such a space, which is
+taken for a person's, and, on a person's own toolshed (`MEMORY_DELEGATING_DIDS`,
+which joins no deployment's directory), the key of a space another server holds,
+since that toolshed has no other toolshed to ask. The post-quantum identity
+plan's cut-over (top/4229) covers both. Until cut-over, nobody can recover an
+Ed25519 private key from its public key. The plan has no signature made with an
+Ed25519 key alone count anywhere after cut-over. A principal then signs only
+through a key set bound to its Ed25519 key before cut-over. A delegation signed
+with an Ed25519 key alone counts only where a server recorded verifying it
+before cut-over. That record is a separate one from the root delegation's: the
+root records which delegation the space's key issued, and the record of
+verification decides whether it counts after cut-over. Every root is a
+delegation verified before cut-over, since each of the three points that record
+one verifies its signature there: the genesis that carries it, the admitted
+`session.open` that first presents it, and `cf space record-roots`, which runs
+only when told that the deployment has not passed cut-over. In the plan, a
+server records each as verified at the same point.
+
+In the plan, the record that decides a principal's binding refuses a binding for
+any principal whose DID is a space whose store records a root delegation, since
+that delegation is the only thing the space's key legitimately signs. A copy of
+such a key, forged or kept instead of discarded, therefore binds nothing, and
+after cut-over acts nowhere, whichever server it reaches. A space that owns
+itself records its root if it was created since its genesis could name the root,
+whatever kind it declares, or if it is older and declares a kind, at its first
+admitted open or through `cf space record-roots`. An older one that declares no
+kind records none, as above, and its key binds as a person's would; the profiles
+the product creates have declared a kind from the first, so only a pattern
+outside the product could have created one.
 
 ## The delegation
 
@@ -437,6 +581,9 @@ verifies the signature as it does now, then, when `prf` is present:
 6. Each proof's `pol` is empty, until the fifth phase evaluates one.
 7. The chain links: `proofs[i].aud === proofs[i + 1].iss` for each `i`, and
    `proofs[last].aud === invocation.iss`.
+8. A proof whose `iss` is the requested space, in a space whose key is not a
+   person's identity, is the space's root delegation ("The root delegation is
+   recorded").
 
 A chain that fails any of these is refused with a permanent `AuthorizationError`
 naming the step. An expired proof is not retriable: a fresh handshake does not
@@ -661,10 +808,13 @@ of this design.
    selfOwned: true, spaceKind: "profile" })` creates a space
    whose access list grants its own DID OWNER and the creator nothing
    (`StorageManager.createSelfOwnedSpace`); the key signs one delegation to the
-   creator after its genesis commit and before it is dropped; the calling space
-   records the delegation beside the allocation, in the list under
-   `{ delegations: <space DID> }`, in the transaction that appends the profile
-   link; the creating runtime holds the delegation from then on, so the commit
+   creator, which its genesis commit declares as the space's root delegation,
+   and is dropped once the genesis is confirmed; the server refuses the key's
+   every other signature past genesis, and records the root delegation of a
+   space whose genesis declares none the first time an open presents it; the
+   calling space records the delegation beside the allocation, in the list
+   under `{ delegations: <space DID> }`, in the transaction that appends the
+   profile link; the creating runtime holds the delegation from then on, so the commit
    placing the profile and the copy of its pattern into the space rest on it
    and not on the wildcard grant; and `Runtime.loadProfileDelegations` holds
    every recorded delegation at startup. The server reads a self-owned space's
@@ -799,7 +949,11 @@ of this design.
 | Build the signed open with `prf` and proofs | `runtime/runner/src/storage/v2-remote-session.ts`, `createSignedSessionOpenAuth` |
 | Keep the chain across reopens | `runtime/memory/v2/client.ts`, the session's reopen descriptor |
 | Delegation store, keyed by space DID | `runtime/runner/src/storage/v2.ts`, storage manager mount |
-| Sign genesis as the profile key; issue the delegation; destroy the key | the profile creation path (`profile-create.tsx`) and `StorageManager.createSpace` |
+| Sign genesis as the profile key; issue the delegation; destroy the key | the profile creation path (`profile-create.tsx`) and `StorageManager.createSelfOwnedSpace` |
+| Declare the root delegation at genesis; refuse the space key's other signatures; record the root a genesis does not declare | `StorageManager.createSelfOwnedSpace` in `runtime/runner/src/storage/v2.ts`; `#ownKeyIsPerson`, `spaceKeyRetired`, `#retiredKeyRefusal`, `#rootDelegationCheck`, `#onRetiredKey`, the genesis check, and the genesis transaction in `runtime/memory/v2/server.ts`; `genesisAclNamesSpaceOwner` and `ownsItselfByDelegation` in `runtime/memory/v2/genesis-root.ts`; the `root_delegation` table in `runtime/memory/v2/engine.ts`; `authorizeSpaceOwner` and `authorizeSpaceWriter` in `runtime/toolshed/lib/space-authority.ts`, and `MeetingRooms` in `runtime/toolshed/lib/meeting-rooms.ts` |
+| Ask the server holding a key's space what the key is | `#spaceKeyStanding` and the `spaceKeyStandingElsewhere` option in `runtime/memory/v2/server.ts`; `StorageManager.spaceKeyStanding` in `runtime/runner/src/storage/v2.ts`; `askSpaceKeyStandingWith` in `runtime/toolshed/routes/storage/memory.ts`, called at startup by `runtime/toolshed/index.ts` |
+| Record existing roots from creators' records | `backfillRootDelegations` in `runtime/memory/v2/root-delegation-backfill.ts`; `cf space record-roots` in `runtime/cli/commands/space.ts` |
+| Confirm a genesis whose answer was lost | `#hasHistory` in `runtime/runner/src/storage/v2.ts` |
 | Record the delegation beside the profile link | the Home default pattern's `profiles` entries |
 | Evaluate a chain's policy and command path over the operations that name documents | `runtime/memory/v2/session-open-auth.ts` and `runtime/memory/v2/server.ts`, once those operations carry their arguments and proofs |
 | Admit the policy subset in a delegation; the one policy evaluator | `checkPayload` in `base/identity/src/delegation.ts`, and a policy module beside it |

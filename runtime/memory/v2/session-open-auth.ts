@@ -361,6 +361,9 @@ export type VerifiedProofChain = {
   /** The chain's issuers, root first. */
   issuers: string[];
 
+  /** The chain's proofs, decoded, in the same order as `issuers`. */
+  proofs: Delegation[];
+
   /**
    * The unix second the chain stops holding, the earliest `exp` among its
    * proofs; absent when none expires. The session is held to it after
@@ -371,6 +374,36 @@ export type VerifiedProofChain = {
 
 const proofError = (step: string): Error =>
   authorizationError(`memory session.open proofs refused: ${step}`);
+
+/**
+ * Whether `delegation` has a root delegation's shape: a space's own key
+ * issued it over that space, it covers a session open, it holds from the
+ * moment it was issued, and it never expires
+ * (`docs/specs/profile-delegation.md`, "The root delegation is recorded").
+ */
+export const hasRootDelegationShape = (
+  { payload: { iss, sub, cmd, nbf, exp } }: Delegation,
+): boolean =>
+  iss === sub && nbf === undefined && exp === null &&
+  delegationCovers(cmd, SESSION_OPEN_COMMAND);
+
+/**
+ * The delegation `bytes` encode when it has a root delegation's shape
+ * ({@link hasRootDelegationShape}) and its signature verifies; otherwise
+ * `undefined`.
+ */
+export const rootDelegationOf = async (
+  bytes: Uint8Array,
+): Promise<Delegation | undefined> => {
+  try {
+    const delegation = await decodeDelegation(bytes);
+    if (!hasRootDelegationShape(delegation)) return undefined;
+    await verifyDelegation(delegation);
+    return delegation;
+  } catch {
+    return undefined;
+  }
+};
 
 /**
  * Verifies the proof chain a `session.open` presents, and returns what it
@@ -484,6 +517,7 @@ export const verifySessionOpenProofs = async (
   return {
     rootIssuer: chain[0].payload.iss,
     issuers: chain.map(({ payload }) => payload.iss),
+    proofs: chain,
     ...(expiresAt === undefined ? {} : { expiresAt }),
   };
 };

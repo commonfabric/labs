@@ -29,7 +29,10 @@
 
 import { Command, ValidationError } from "@cliffy/command";
 import { basename, dirname, toFileUrl } from "@std/path";
-import { configuredStorePath } from "@commonfabric/memory/v2/storage-path";
+import {
+  configuredStorePath,
+  resolveMemoryEngineStoreRootUrl,
+} from "@commonfabric/memory/v2/storage-path";
 import {
   CompactionRefused,
   compactStore,
@@ -51,6 +54,15 @@ import {
   stageReap,
 } from "@commonfabric/memory/v2/reap";
 import type { CellScope } from "@commonfabric/memory/v2";
+import { backfillRootDelegations } from "@commonfabric/memory/v2/root-delegation-backfill";
+import {
+  type DagCborValue,
+  decodeDagCbor,
+  encodeDagCbor,
+  isDagCborMap,
+} from "@commonfabric/identity/dag-cbor";
+import { isDID } from "@commonfabric/identity/did";
+import { delegationRecordId } from "@commonfabric/runner";
 import {
   clonePaths,
   contentFingerprint,
@@ -944,6 +956,98 @@ export const space = new Command()
       return;
     }
     return runReap(store, options);
+  })
+  /* space record-roots */
+  .command(
+    "record-roots <store...:string>",
+    "Record the root delegation of every space in the memory stores (each a " +
+      "directory of space stores, as MEMORY_DIR names one) that owns itself " +
+      "and records none yet, from the delegation records the stores hold. A " +
+      "memory server may run on the stores meanwhile. A space whose record " +
+      "is on another server is recorded across runs exchanging --out and " +
+      '--in files (docs/specs/profile-delegation.md, "The root delegation ' +
+      'is recorded").',
+  )
+  .option(
+    "--in <path:string>",
+    "A file another run wrote with --out: its root delegations are recorded " +
+      "where their spaces are held here, and the records of its missing " +
+      "spaces are looked for. May be given more than once.",
+    { collect: true },
+  )
+  .option(
+    "--out <path:string>",
+    "Write the root delegations found and the spaces still missing one, as a " +
+      "DAG-CBOR map of `roots` (their bytes) and `missing` (their DIDs), for " +
+      "a run on another server. Never overwritten.",
+  )
+  .option(
+    "--before-cut-over",
+    "State that the deployment has not passed the post-quantum identity " +
+      "cut-over, after which a root delegation, signed with an Ed25519 key " +
+      "alone, no longer counts. Without it the command records nothing.",
+  )
+  .option("--json", "Print the result as JSON.")
+  .action(async (options, ...stores) => {
+    if (options.beforeCutOver !== true) {
+      throw new ValidationError(
+        "record-roots records root delegations only before cut-over: " +
+          "give --before-cut-over to state that the deployment has not passed it",
+      );
+    }
+    const inputs = (options.in ?? []).map((path) => {
+      const bytes = Deno.readFileSync(path);
+      let value: DagCborValue;
+      try {
+        value = decodeDagCbor(bytes);
+      } catch {
+        throw new ValidationError(`${path} is not a file --out wrote`);
+      }
+      const roots = isDagCborMap(value) ? value.roots : undefined;
+      const missing = isDagCborMap(value) ? value.missing : undefined;
+      if (
+        !Array.isArray(roots) || !Array.isArray(missing) ||
+        !roots.every((bytes) => bytes instanceof Uint8Array) ||
+        !missing.every(isDID)
+      ) {
+        throw new ValidationError(`${path} is not a file --out wrote`);
+      }
+      return { roots, missing };
+    });
+    const result = await backfillRootDelegations({
+      stores: stores.map((store) =>
+        resolveMemoryEngineStoreRootUrl(
+          toFileUrl(`${Deno.realPathSync(store)}/`),
+          { singleFileMode: false },
+        )
+      ),
+      recordId: delegationRecordId,
+      beforeCutOver: true,
+      roots: inputs.flatMap(({ roots }) => roots),
+      lookFor: inputs.flatMap(({ missing }) => missing),
+    });
+    if (options.out !== undefined) {
+      Deno.writeFileSync(
+        options.out,
+        encodeDagCbor({ roots: result.found, missing: result.missing }),
+        { createNew: true },
+      );
+    }
+    out(!!options.json, {
+      recorded: result.recorded,
+      missing: result.missing,
+      ambiguous: result.ambiguous,
+      found: result.found.length,
+    }, () => {
+      for (const { space, cid } of result.recorded) {
+        console.log(`recorded   ${space} ${cid}`);
+      }
+      for (const space of result.missing) console.log(`missing    ${space}`);
+      for (const space of result.ambiguous) {
+        console.log(`ambiguous  ${space}`);
+      }
+      console.log(`found      ${result.found.length} root delegation(s)`);
+    });
   })
   /* space create */
   .command("create", buildCreateSpaceCommand("space create"))

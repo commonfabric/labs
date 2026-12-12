@@ -35,6 +35,7 @@ const authorityOver = (runtime: Runtime): SpaceAuthorityDeps => ({
   runtime,
   operatorDid: "did:key:z6MkOperatorOfNoSpace",
   serviceDids: [],
+  spaceKeyRetired: () => Promise.resolve(false),
 });
 
 // Golden cell id for cause "location/2026-07-01" — pins the cross-repo cell

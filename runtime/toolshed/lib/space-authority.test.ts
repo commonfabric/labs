@@ -138,6 +138,7 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
     operatorDid: operator.did(),
     serviceDids: [] as readonly string[],
     hostsSpace: () => true,
+    spaceKeyRetired: (target: string) => server.spaceKeyRetired(target),
   });
 
   beforeEach(async () => {
@@ -246,6 +247,48 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
       details.add(denial.logDetail);
     }
     expect(details.size).toBe(3);
+  });
+
+  it("refuses a caller signing with the key of a space that owns itself and declares a kind, in that space and another, and admits one signing as a Home's", async () => {
+    // A profile-shaped space: its access list makes its own DID OWNER, and it
+    // declares a kind, so its key signs nothing after genesis.
+    await genesisAcl(factory, spaceIdentity, {
+      [space]: "OWNER",
+      [operator.did()]: "WRITE",
+    }, { spaceKind: "profile" });
+    // Another space that grants the profile's DID OWNER and everyone WRITE.
+    const other = await Identity.fromPassphrase("space-authority-other");
+    await genesisAcl(factory, other, {
+      [space]: "OWNER",
+      "*": "WRITE",
+    });
+    const denials = [
+      await authorizeSpaceOwner(deps(), space, space),
+      await authorizeSpaceWriter(deps(), space, space),
+      await authorizeSpaceOwner(deps(), other.did(), space),
+      await authorizeSpaceWriter(deps(), other.did(), space),
+    ];
+    for (const denial of denials) {
+      assert(!denial.ok);
+      expect(denial.kind).toBe("not-owner");
+      expect(denial.logDetail).toBe(
+        "caller signs with a space's retired key, which signs nothing after genesis",
+      );
+    }
+    // The wildcard still admits anyone else as a writer there.
+    expect((await authorizeSpaceWriter(deps(), other.did(), mallory.did())).ok)
+      .toBe(true);
+
+    // The same access list with no kind is a Home, whose key is its user's.
+    const home = await Identity.fromPassphrase("space-authority-home");
+    await genesisAcl(factory, home, {
+      [home.did()]: "OWNER",
+      [operator.did()]: "WRITE",
+    });
+    expect((await authorizeSpaceOwner(deps(), home.did(), home.did())).ok)
+      .toBe(true);
+    expect((await authorizeSpaceWriter(deps(), home.did(), home.did())).ok)
+      .toBe(true);
   });
 
   it("admits an owner and a writer, and refuses a reader", async () => {

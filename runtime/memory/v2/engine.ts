@@ -802,6 +802,17 @@ CREATE TABLE IF NOT EXISTS instance_name_mark (
   FOREIGN KEY (commit_seq) REFERENCES "commit"(seq)
 );
 
+-- The space's root delegation (docs/specs/profile-delegation.md, "The root
+-- delegation is recorded"): the CID of the one delegation the space's own key
+-- issued before it was discarded. At most one row, which the memory server
+-- writes with the genesis commit that names it or, for a space whose genesis
+-- names none, the first time an admitted session.open presents a delegation
+-- that key issued. Nothing updates or deletes it.
+CREATE TABLE IF NOT EXISTS root_delegation (
+  singleton  INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+  cid        TEXT    NOT NULL
+);
+
 COMMIT;
 `;
 
@@ -1313,6 +1324,16 @@ VALUES (1, :commit_seq)
 const SELECT_INSTANCE_NAME_MARK = `
 SELECT 1 AS marked
 FROM instance_name_mark
+`;
+
+const INSERT_ROOT_DELEGATION = `
+INSERT OR IGNORE INTO root_delegation (singleton, cid)
+VALUES (1, :cid)
+`;
+
+const SELECT_ROOT_DELEGATION = `
+SELECT cid
+FROM root_delegation
 `;
 
 /**
@@ -2253,6 +2274,7 @@ const STATEMENTS = {
   insertInstanceNameMark: INSERT_INSTANCE_NAME_MARK,
   insertInvocation: INSERT_INVOCATION,
   insertRevision: INSERT_REVISION,
+  insertRootDelegation: INSERT_ROOT_DELEGATION,
   insertSnapshot: INSERT_SNAPSHOT,
   selectActiveOperationFields: SELECT_ACTIVE_OPERATION_FIELDS,
   selectAtSeqLocal: SELECT_AT_SEQ_LOCAL,
@@ -2276,6 +2298,7 @@ const STATEMENTS = {
   selectLatestSnapshot: SELECT_LATEST_SNAPSHOT,
   selectLatestSnapshotBelow: SELECT_LATEST_SNAPSHOT_BELOW,
   selectRevisionRow: SELECT_REVISION_ROW,
+  selectRootDelegation: SELECT_ROOT_DELEGATION,
   selectNextSeq: SELECT_NEXT_SEQ,
   selectPatchConflicts: SELECT_PATCH_CONFLICTS,
   selectPatchConflictsExcludingSession:
@@ -3811,6 +3834,20 @@ export const recordInstanceNameMark = (
     commit_seq: commitSeq,
   }) > 0;
 };
+
+/**
+ * Records `cid` as the space's root delegation, the one delegation its own
+ * key issued, unless the store already records one.
+ */
+export const recordRootDelegation = (engine: Engine, cid: string): void => {
+  engine.statement("insertRootDelegation").run({ cid });
+};
+
+/** The CID of the space's root delegation the store records, if any. */
+export const recordedRootDelegation = (engine: Engine): string | undefined =>
+  (engine.statement("selectRootDelegation").get() as
+    | { cid: string }
+    | undefined)?.cid;
 
 /** Highest authored commit through a captured head, excluding bookkeeping. */
 export const authoredSeqThrough = (

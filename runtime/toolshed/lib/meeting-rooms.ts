@@ -198,7 +198,10 @@ export class MeetingRooms {
       if (!isValidSpaceDid(space)) throw new Error("Invalid created space DID");
     }
     const acl = await this.#server.readDocument(space, aclDocId(space));
-    if (!isExplicitSpaceOwner(acl?.value, principal)) {
+    if (
+      !isExplicitSpaceOwner(acl?.value, principal) ||
+      await this.#server.spaceKeyRetired(principal)
+    ) {
       throw new MeetingRoomError("not-owner");
     }
     await this.#server.flushSpace(space);
