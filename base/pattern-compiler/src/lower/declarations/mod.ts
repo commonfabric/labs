@@ -1,0 +1,1547 @@
+/** Declaration lowering and permanent identities for compiled row plans. */
+
+import ts from "typescript";
+
+import { utf8Compare } from "@commonfabric/text/utf8";
+
+import {
+  type CheckDiagnostic,
+  diagnostic,
+  type Report,
+} from "../../check/diagnostic.ts";
+import { SchemaChecks } from "../../check/schema.ts";
+import {
+  bodyOf,
+  forEachReturnExpression,
+  signatureTypeBindings,
+  symbolAt,
+  Symbols,
+  walk,
+} from "../../check/symbols.ts";
+import {
+  createPlanLock,
+  deriveSiteId,
+  type LockDeclarations,
+  type LockRename,
+  type LockRetirement,
+  type PlanLock,
+  PlanLockAmbiguityError,
+  PlanLockChangeError,
+  reconcilePlanLock,
+  serializePlanLock,
+} from "../../plan/lock.ts";
+import type {
+  Constant,
+  ConstantId,
+  ExportFieldId,
+  ExportQueryId,
+  FieldDef,
+  FieldUse,
+  InputDef,
+  InputId,
+  InterfaceId,
+  LabelExpr,
+  LabelTarget,
+  LineageId,
+  NestedMember,
+  PolicyDef,
+  PolicyId,
+  QueryId,
+  RefKind,
+  RelationDef,
+  RelationId,
+  Scope,
+  SiteId,
+  TypeDef,
+  TypeId,
+  VerbId,
+} from "../../plan/schema.ts";
+import {
+  canonicalKey,
+  lowerPolicy,
+  type PolicyRole,
+  policySources,
+  validatePolicyConstants,
+  writerSymbols,
+} from "./policies.ts";
+import {
+  alternatives,
+  arrayElement,
+  authoredModules,
+  bindingDeclaration,
+  bindingName,
+  brand,
+  properties,
+  type Property,
+  type SourceType,
+  typeArguments,
+} from "./source.ts";
+import { childPath, fieldBrand, typeTables, unionCases } from "./types.ts";
+
+/** A declaration error with its exact authored span. */
+export type LowerDiagnostic = CheckDiagnostic;
+
+/** Inputs to declaration lowering. */
+export interface LowerDeclarationsOptions {
+  readonly modules?: readonly ts.SourceFile[];
+  readonly lineage: LineageId;
+  readonly lock?: PlanLock;
+  readonly updateLock?: boolean;
+  readonly renames?: readonly LockRename[];
+  readonly retire?: readonly LockRetirement[];
+  /** Qualified paths of nested fields selected for columns by query lowering. */
+  readonly indexedFields?: ReadonlySet<string>;
+  /** Named effects whose IDs can appear in a stored vector type. */
+  readonly effectByName?: ReadonlyMap<string, number>;
+  /** Minimum interfaces supplied by composition lowering for typed references. */
+  readonly interfaceByType?: ReadonlyMap<
+    ts.Type,
+    { readonly id: InterfaceId; readonly owner?: TypeId }
+  >;
+  /** Additional permanent sites discovered by later lowering stages. */
+  readonly sites?: ReadonlyMap<string, ts.Node>;
+}
+
+/** The declared bindings used to build executable label derivations. */
+export type DeclarationLabelTarget =
+  | LabelTarget
+  | {
+    readonly variant: "Relation";
+    readonly relation: RelationId;
+    readonly role: PolicyRole;
+  }
+  | {
+    readonly variant: "Field";
+    readonly field: FieldUse;
+    readonly role: PolicyRole;
+  }
+  | {
+    readonly variant: "Input";
+    readonly input: InputId;
+    readonly role: PolicyRole;
+  };
+
+interface PatternDeclaration {
+  readonly call: ts.CallExpression;
+  readonly path: string;
+  readonly name: string;
+  readonly state: SourceType;
+  readonly outputs: ReadonlyMap<string, "output" | "query" | "verb">;
+}
+
+interface FieldDeclaration extends Property {
+  readonly path: string;
+}
+
+interface NestedDeclaration {
+  readonly path: string;
+  readonly source: SourceType;
+  readonly members: readonly NestedMember[];
+  readonly root: FieldDeclaration;
+  readonly optional: boolean;
+}
+
+interface RowDeclaration {
+  readonly path: string;
+  readonly name: string;
+  readonly source: SourceType;
+  readonly scope: Scope;
+  readonly fields: readonly FieldDeclaration[];
+  readonly subject?: string;
+  readonly ownerPath?: string;
+  readonly collection?: SourceType;
+  readonly kept?: ts.VariableDeclaration;
+  readonly storage: boolean;
+}
+
+interface KeptDeclaration {
+  readonly relation: RelationId;
+  readonly query: QueryId;
+  readonly site: SiteId;
+  readonly declaration: ts.VariableDeclaration;
+}
+
+/** Authored declarations and their executable identities for later passes. */
+export interface DeclarationSymbols {
+  readonly authoring: Symbols;
+  readonly patternCall: ts.CallExpression | undefined;
+  readonly stateType: ts.Type | undefined;
+  readonly patterns: ReadonlyMap<string, PatternDeclaration>;
+  readonly relationByName: ReadonlyMap<string, RelationId>;
+  readonly relationBySymbol: ReadonlyMap<ts.Symbol, RelationId>;
+  readonly relationByPath: ReadonlyMap<string, RelationId>;
+  readonly rowByRelation: ReadonlyMap<RelationId, ts.Type>;
+  readonly fieldByPath: ReadonlyMap<string, FieldUse>;
+  readonly inputByName: ReadonlyMap<string, InputId>;
+  readonly inputByPath: ReadonlyMap<string, InputId>;
+  readonly policyById: ReadonlyMap<PolicyId, PolicyDef>;
+  readonly exportFieldByPath: ReadonlyMap<string, ExportFieldId>;
+  readonly exportQueryByPath: ReadonlyMap<string, ExportQueryId>;
+  readonly verbByPath: ReadonlyMap<string, VerbId>;
+  readonly handlerBySymbol: ReadonlyMap<ts.Symbol, number>;
+  readonly siteByPath: ReadonlyMap<string, SiteId>;
+  readonly keptByPath: ReadonlyMap<string, KeptDeclaration>;
+}
+
+/** The declaration sections and append-only interners shared with later passes. */
+export interface LoweredDeclarations {
+  readonly types: readonly TypeDef[];
+  readonly constants: readonly Constant[];
+  readonly relations: Map<RelationId, RelationDef>;
+  readonly inputs: Map<InputId, InputDef>;
+  readonly policies: Map<PolicyId, PolicyDef>;
+  readonly labels: Map<DeclarationLabelTarget, LabelExpr>;
+  readonly lock: PlanLock;
+  readonly lockChanged: boolean;
+  readonly symbols: DeclarationSymbols;
+  readonly diagnostics: readonly LowerDiagnostic[];
+  /** Interns a stored type; reports and throws on an unsupported type. */
+  internType(type: ts.Type, location?: ts.Node): TypeId;
+  /** Interns an already typed plan constant. */
+  internConstant(value: Constant): ConstantId;
+}
+
+/** Lowers the authored pattern declarations against one lineage's lock. */
+export function lowerDeclarations(
+  program: ts.Program,
+  options: LowerDeclarationsOptions,
+): LoweredDeclarations {
+  if (options.lineage.length !== 32) {
+    throw new TypeError("Expected a 32-byte pattern lineage.");
+  }
+  if (
+    !(program.getCompilerOptions().strictNullChecks ??
+      program.getCompilerOptions().strict)
+  ) {
+    throw new TypeError(
+      "Declaration lowering requires TypeScript strict null checking.",
+    );
+  }
+  const authoring = new Symbols(program);
+  const checker = authoring.checker;
+  const modules = options.modules ?? authoredModules(program, checker);
+  const diagnostics: LowerDiagnostic[] = [];
+  const received = new Set<string>();
+  const report: Report = (node, rule, message, rewrite) => {
+    const entry = diagnostic(
+      node.getSourceFile(),
+      node.getStart(),
+      node.getEnd(),
+      rule,
+      message,
+      rewrite,
+    );
+    const key = canonicalKey(entry);
+    if (!received.has(key)) {
+      received.add(key);
+      diagnostics.push(entry);
+    }
+  };
+  const primaryFile = modules[0] ??
+    program.getSourceFile(program.getRootFileNames()[0]) ??
+    ts.createSourceFile("<pattern>", "", ts.ScriptTarget.Latest);
+  const initial = options.lock ?? createPlanLock(options.lineage.toHex());
+  const relations = new Map<RelationId, RelationDef>();
+  const inputs = new Map<InputId, InputDef>();
+  const policies = new Map<PolicyId, PolicyDef>();
+  const labels = new Map<DeclarationLabelTarget, LabelExpr>();
+  const patterns = new Map<string, PatternDeclaration>();
+  const rows = new Map<string, RowDeclaration>();
+  const nodeByPath = new Map<string, ts.Node>(options.sites);
+  const relationByPath = new Map<string, RelationId>();
+  const rowByRelation = new Map<RelationId, ts.Type>();
+  const owners = new Map<string, string>();
+  const fieldByPath = new Map<string, FieldUse>();
+  const inputByPath = new Map<string, InputId>();
+  const exportFieldByPath = new Map<string, ExportFieldId>();
+  const exportQueryByPath = new Map<string, ExportQueryId>();
+  const verbByPath = new Map<string, VerbId>();
+  const handlerBySymbol = new Map<ts.Symbol, number>();
+  const siteByPath = new Map<string, SiteId>();
+  const keptByPath = new Map<string, KeptDeclaration>();
+  const relationAliases: [string, RelationId][] = [];
+  const relationSymbols: [ts.Symbol, RelationId][] = [];
+  const inputAliases: [string, InputId][] = [];
+  const handlers = new Map<string, ts.Symbol>();
+  const exports = new Map<
+    string,
+    { key: string; kind: "input" | "output" | "query" | "verb" }
+  >();
+  const stateFields = new Map<string, FieldDeclaration>();
+  const rowTypes = new Map<string, TypeId>();
+  const rowPathsBySymbol = new Map<ts.Symbol, Set<string>>();
+  const nestedByRow = new Map<string, Map<string, NestedDeclaration>>();
+  const policySites = new Map<string, SourceType>();
+  const writableTargets = new Map<string, string>();
+  const eventTargets = new Map<string, string>();
+  const rowCollections = new Set<string>();
+  const checkerSchema = new SchemaChecks(
+    authoring,
+    (node, rule, message, rewrite) => {
+      if (
+        ["LANG-9", "LANG-96", "LANG-97", "LANG-98", "LANG-83"].includes(rule)
+      ) {
+        report(node, rule, message, rewrite);
+      }
+    },
+    new Set(modules),
+  );
+  let lock = initial;
+  let lockChanged = false;
+
+  const fail = (node: ts.Node, error: unknown, rule = "PLAN-61") =>
+    report(
+      node,
+      rule,
+      error instanceof Error ? error.message : String(error),
+      "Use a resolved authoring type with a portable declaration.",
+    );
+  const at = <T>(node: ts.Node, run: () => T, rule?: string): T | undefined => {
+    try {
+      return run();
+    } catch (error) {
+      fail(node, error, rule);
+    }
+  };
+  const patternOrder = () =>
+    [...patterns.values()].sort((a, b) => utf8Compare(a.path, b.path));
+
+  const tables = typeTables({
+    symbols: authoring,
+    effectByName: options.effectByName ?? new Map(),
+    reference,
+    fieldType(source, path, optional) {
+      return {
+        ty: lowerType(source, path, false),
+        optional,
+        requiresIntegrity: policyAt(path, "requirement"),
+      };
+    },
+  });
+  const sortedRows = () =>
+    [...rows.values()].sort((a, b) => utf8Compare(a.path, b.path));
+
+  discover();
+  if (!diagnostics.length) {
+    let next: PlanLock | undefined;
+    try {
+      next = assignLock();
+    } catch (error) {
+      const first = error instanceof PlanLockChangeError
+        ? error.diff.added[0]?.name ?? error.diff.renamed[0]?.to
+        : error instanceof PlanLockAmbiguityError
+        ? error.added[0]
+        : undefined;
+      fail(
+        (first && nodeByPath.get(first)) || patternOrder()[0]?.call ||
+          primaryFile,
+        error,
+        "PLAN-11",
+      );
+    }
+    if (next) {
+      lock = next;
+      lockChanged = !options.lock ||
+        serializePlanLock(initial) !== serializePlanLock(lock);
+      emit();
+    }
+  }
+  if (diagnostics.length) {
+    lock = initial;
+    lockChanged = false;
+    for (
+      const table of [
+        relations,
+        inputs,
+        policies,
+        labels,
+        relationByPath,
+        rowByRelation,
+        fieldByPath,
+        inputByPath,
+        exportFieldByPath,
+        exportQueryByPath,
+        verbByPath,
+        handlerBySymbol,
+        siteByPath,
+        keptByPath,
+      ]
+    ) table.clear();
+    tables.types.length = 0;
+    tables.constants.length = 0;
+    relationAliases.length = 0;
+    relationSymbols.length = 0;
+    inputAliases.length = 0;
+  }
+  diagnostics.sort((a, b) =>
+    utf8Compare(a.file, b.file) || a.start.offset - b.start.offset ||
+    a.end.offset - b.end.offset || utf8Compare(a.rule, b.rule) ||
+    utf8Compare(a.message, b.message)
+  );
+  const primary =
+    patternOrder().find(({ call }) => call.getSourceFile() === primaryFile) ??
+      patternOrder()[0];
+  return {
+    types: tables.types,
+    constants: tables.constants,
+    inputs,
+    relations,
+    policies,
+    labels,
+    lock,
+    lockChanged,
+    diagnostics,
+    symbols: {
+      authoring,
+      patternCall: primary?.call,
+      stateType: primary?.state.type,
+      patterns,
+      relationByName: uniqueNames(relationAliases),
+      relationBySymbol: uniqueNames(relationSymbols),
+      relationByPath,
+      rowByRelation,
+      fieldByPath,
+      inputByName: uniqueNames(inputAliases),
+      inputByPath,
+      policyById: policies,
+      exportFieldByPath,
+      exportQueryByPath,
+      verbByPath,
+      handlerBySymbol,
+      siteByPath,
+      keptByPath,
+    },
+    internType(
+      type,
+      location = type.aliasSymbol?.declarations?.[0] ??
+        type.getSymbol()?.declarations?.[0] ?? primary?.call ?? primaryFile,
+    ) {
+      if (diagnostics.length) {
+        throw new Error("Declaration lowering has errors.");
+      }
+      try {
+        return lowerType({ type, node: location }, "<type>");
+      } catch (error) {
+        fail(location, error);
+        throw error;
+      }
+    },
+    internConstant(value) {
+      if (diagnostics.length) {
+        throw new Error("Declaration lowering has errors.");
+      }
+      return tables.addConstant(value);
+    },
+  };
+
+  /** Gathers stable paths before reconciling the lock. */
+  function discover(): void {
+    const calls: ts.CallExpression[] = [];
+    for (const file of modules) {
+      walk(file, (node) => {
+        if (!ts.isCallExpression(node)) return;
+        const kind = authoring.callName(node);
+        if (kind !== "pattern" && kind !== "handler") return;
+        checkerSchema.boundary(node, kind);
+        if (kind === "pattern") {
+          calls.push(node);
+          return;
+        }
+        const name = bindingName(node);
+        if (!name) return;
+        const declaration = bindingDeclaration(node);
+        const symbol = declaration && ts.isVariableDeclaration(declaration) &&
+          symbolAt(checker, declaration.name);
+        if (symbol) {
+          const key = modulePath(file) + "#" + name;
+          handlers.set(key, symbol);
+          nodeByPath.set(key, node);
+        }
+      });
+    }
+    for (const call of calls) at(call, () => discoverPattern(call));
+    const processed = new Set<string>();
+    for (const row of sortedRows()) {
+      for (const field of row.fields) {
+        processed.add(field.path);
+        at(field.node, () => discoverField(field, field.path, row, field));
+      }
+    }
+    for (const field of stateFields.values()) {
+      if (!processed.has(field.path) && !rowCollections.has(field.path)) {
+        at(field.node, () => collectPolicy(field, field.path), "LANG-27");
+      }
+    }
+    for (const path of options.indexedFields ?? []) {
+      if (
+        !stateFields.has(path) &&
+        !sortedRows().some((row) =>
+          row.fields.some((field) => field.path === path) ||
+          nestedByRow.get(row.path)?.has(path)
+        )
+      ) fail(primaryFile, new Error(`Unresolved indexed field \`${path}\`.`));
+    }
+    if (!calls.length) {
+      report(
+        primaryFile,
+        "PLAN-61",
+        "No authoring `pattern` declaration resolves in the supplied modules.",
+        "Declare a pattern using `pattern` from `@commonfabric/pattern-language`.",
+      );
+    }
+  }
+
+  /** Inventories one pattern's state, exported names, and kept declarations. */
+  function discoverPattern(call: ts.CallExpression): void {
+    const name = bindingName(call);
+    if (!name) {
+      throw new Error("A pattern declaration requires a stable binding name.");
+    }
+    const path = modulePath(call.getSourceFile()) + "#" + name;
+    if (patterns.has(path)) {
+      throw new Error(`Ambiguous pattern declaration \`${path}\`.`);
+    }
+    const body = call.arguments[0] && bodyOf(checker, call.arguments[0]);
+    const stateArgument = call.typeArguments?.[0];
+    const binding = signatureTypeBindings(
+      checker,
+      checker.getResolvedSignature(call),
+      new Map(),
+    );
+    const resolvedInput = [...binding.values()][0];
+    const parameter = body?.parameters[0];
+    const annotated = parameter && checker.getTypeAtLocation(parameter);
+    const stateType = stateArgument
+      ? checker.getTypeFromTypeNode(stateArgument)
+      : (annotated && authoring.isType(annotated, "PatternState")
+        ? typeArguments(annotated, checker)[0]
+        : undefined) ??
+        resolvedInput;
+    if (
+      !stateType ||
+      !(stateType.flags & ts.TypeFlags.Object) && !stateType.isIntersection()
+    ) {
+      throw new Error("The pattern input must resolve to a declared record.");
+    }
+    if (!body) {
+      throw new Error("The pattern body must resolve to an authored function.");
+    }
+    const state = {
+      type: stateType,
+      node: stateArgument ?? parameter?.type ?? parameter ?? call,
+    };
+    const outputs = new Map<string, "output" | "query" | "verb">();
+    const addOutputs = (source: SourceType) => {
+      for (const field of properties(source, authoring)) {
+        const kind = brand(field.type, "verb", authoring)
+          ? "verb"
+          : field.type.getCallSignatures().length &&
+              !authoring.isType(field.type, "PatternRef")
+          ? "query"
+          : "output";
+        if (outputs.has(field.name) && outputs.get(field.name) !== kind) {
+          fail(
+            field.node,
+            new Error(
+              `Export \`${field.name}\` has conflicting declaration kinds.`,
+            ),
+          );
+          continue;
+        }
+        outputs.set(field.name, kind);
+        const key = childPath(path, field.name);
+        exports.set(`${kind}:${key}`, { key, kind });
+        nodeByPath.set(`${kind}:${key}`, field.node);
+      }
+    };
+    const explicitOutput = call.typeArguments?.[1] ?? body.type;
+    if (explicitOutput) {
+      addOutputs({
+        type: checker.getTypeFromTypeNode(explicitOutput),
+        node: explicitOutput,
+      });
+    } else {
+      forEachReturnExpression(body, (expression) => {
+        const type = checker.getTypeAtLocation(expression);
+        for (const part of alternatives(type)) {
+          addOutputs({ type: part, node: expression });
+        }
+      });
+    }
+    patterns.set(path, { call, path, name, state, outputs });
+    const singletons = new Map<string, FieldDeclaration[]>();
+    for (const property of properties(state, authoring)) {
+      const key = childPath(path, property.name);
+      const field = { ...property, path: key };
+      stateFields.set(key, field);
+      exports.set(`input:${key}`, { key, kind: "input" });
+      nodeByPath.set(`input:${key}`, field.node);
+      at(field.node, () => {
+        const element = collectionElement(field.type);
+        const scope = scopeOf(field);
+        if (element) {
+          addCollection(key, field.name, field, element, scope);
+        } else if (
+          !checker.getNonNullableType(field.type).getCallSignatures().length ||
+          brand(checker.getNonNullableType(field.type), "verb", authoring)
+        ) {
+          const singleton = `${path}/${scope.variant}`;
+          const fields = singletons.get(singleton) ?? [];
+          fields.push(field);
+          singletons.set(singleton, fields);
+        }
+      });
+    }
+    for (const [key, fields] of singletons) {
+      const scope = scopeOf(fields[0]);
+      addRow({
+        path: key,
+        name: scope.variant,
+        source: state,
+        fields,
+        scope,
+        storage: true,
+      });
+    }
+    walk(body.body, (node) => {
+      if (!ts.isVariableDeclaration(node) || !node.type || !isKept(node.type)) {
+        return;
+      }
+      at(node, () => {
+        if (
+          !ts.isIdentifier(node.name) || !node.initializer ||
+          !(node.parent.flags & ts.NodeFlags.Const)
+        ) {
+          throw new Error(
+            "Kept requires a named constant initialized with a derived collection.",
+          );
+        }
+        const type = checker.getTypeFromTypeNode(node.type!);
+        const element = arrayElement(type, checker);
+        if (
+          !element ||
+          !(element.flags & ts.TypeFlags.Object) &&
+            !element.isUnionOrIntersection()
+        ) {
+          throw new Error("Kept requires a derived collection of records.");
+        }
+        const source = { type, node: node.type! };
+        const key = `${path}/kept:${node.name.text}`;
+        addCollection(key, node.name.text, source, element, {
+          variant: "PerSpace",
+        }, node);
+        nodeByPath.set(key, node);
+      }, "LANG-83");
+    });
+  }
+
+  /** Gives module paths a common relative root, independent of checkout path. */
+  function modulePath(file: ts.SourceFile): string {
+    const root = primaryFile.fileName.replaceAll("\\", "/").split("/").slice(
+      0,
+      -1,
+    );
+    for (const module of modules) {
+      const parent = module.fileName.replaceAll("\\", "/").split("/").slice(
+        0,
+        -1,
+      );
+      while (root.some((part, index) => parent[index] !== part)) root.pop();
+    }
+    return file.fileName.replaceAll("\\", "/").split("/").slice(root.length)
+      .join("/");
+  }
+
+  function scopeOf(source: SourceType): Scope {
+    const type = fieldBrand(source, "scope", authoring);
+    if (!type) return { variant: "PerSpace" };
+    if (type.isStringLiteral()) {
+      switch (type.value) {
+        case "space":
+          return { variant: "PerSpace" };
+        case "user":
+          return { variant: "PerUser" };
+        case "session":
+          return { variant: "PerSession" };
+      }
+    }
+    throw new Error(
+      "The field's scope must resolve to PerSpace, PerUser, or PerSession.",
+    );
+  }
+
+  /** Resolves aliases of the erased Kept declaration. */
+  function isKept(node: ts.TypeNode, active = new Set<ts.Symbol>()): boolean {
+    if (ts.isParenthesizedTypeNode(node)) return isKept(node.type, active);
+    if (!ts.isTypeReferenceNode(node)) return false;
+    const symbol = symbolAt(checker, node.typeName);
+    if (authoring.isNamed(symbol, "Kept")) return true;
+    if (!symbol || active.has(symbol)) return false;
+    const alias = symbol.declarations?.find(ts.isTypeAliasDeclaration);
+    return !!alias && isKept(alias.type, new Set(active).add(symbol));
+  }
+
+  /** Finds a row declaration in a type without treating a nested record as one. */
+  function namesOf(type: ts.Type): ts.Symbol[] {
+    const names = [type.aliasSymbol, type.getSymbol()].filter((
+      symbol,
+    ): symbol is ts.Symbol =>
+      !!symbol?.declarations?.some((decl) =>
+        !authoring.isAuthoringDeclaration(decl) &&
+        (ts.isInterfaceDeclaration(decl) || ts.isTypeAliasDeclaration(decl))
+      )
+    );
+    if (type.isUnionOrIntersection()) {
+      for (const name of type.types.flatMap(namesOf)) names.push(name);
+    }
+    return [...new Set(names)];
+  }
+
+  function collectionElement(type: ts.Type): ts.Type | undefined {
+    for (const part of alternatives(type)) {
+      const item = arrayElement(part, checker);
+      if (
+        item && alternatives(item).every((entry) =>
+          (entry.flags & ts.TypeFlags.Object || entry.isIntersection()) &&
+          !terminal(entry)
+        ) && (namesOf(item).length || authoring.isType(item, "Statement") ||
+          authoring.isType(part, "Collection"))
+      ) {
+        return item;
+      }
+    }
+  }
+
+  /** Declares the fields of a collection, including the row shape of a tagged union. */
+  function rowFields(source: SourceType, path: string): FieldDeclaration[] {
+    const resolved = {
+      ...source,
+      type: checker.getNonNullableType(source.type),
+    };
+    const branches = alternatives(resolved.type);
+    if (branches.length === 1) {
+      return properties(resolved, authoring).map((property) => ({
+        ...property,
+        path: childPath(path, property.name),
+      }));
+    }
+    const ordered = unionCases(branches, resolved, authoring);
+    const sets = ordered.map(({ type }) =>
+      properties({ ...resolved, type }, authoring)
+    );
+    const names = [
+      ...new Set(sets.flatMap((fields) => fields.map((field) => field.name))),
+    ].sort(utf8Compare);
+    return names.map((name) => {
+      const members = sets.flatMap((fields) =>
+        fields.filter((field) => field.name === name)
+      );
+      const [field] = members;
+      const common = resolved.type.getProperty(name);
+      if (
+        !common &&
+        members.some((other) =>
+          !checker.isTypeAssignableTo(field.type, other.type) ||
+          !checker.isTypeAssignableTo(other.type, field.type)
+        )
+      ) {
+        throw new Error(
+          `Row field \`${name}\` needs a shared type across the cases that declare it. Put the alternatives in a tagged value field.`,
+        );
+      }
+      return {
+        ...field,
+        type: common ? checker.getTypeOfSymbol(common) : field.type,
+        optional: members.length !== sets.length ||
+          members.some((field) => field.optional),
+        path: childPath(path, name),
+      };
+    });
+  }
+
+  /** Adds a relation and records the symbols whose references can use its row. */
+  function addRow(row: RowDeclaration, bindSymbol = false): void {
+    if (rows.has(row.path)) {
+      throw new Error(`Ambiguous relation declaration \`${row.path}\`.`);
+    }
+    rows.set(row.path, row);
+    nodeByPath.set(row.path, row.source.node);
+    for (const field of row.fields) nodeByPath.set(field.path, field.node);
+    if (bindSymbol) {
+      for (const symbol of namesOf(row.source.type)) {
+        const paths = rowPathsBySymbol.get(symbol) ?? new Set();
+        paths.add(row.path);
+        rowPathsBySymbol.set(symbol, paths);
+      }
+    }
+  }
+
+  function addCollection(
+    path: string,
+    name: string,
+    source: SourceType,
+    element: ts.Type,
+    scope: Scope,
+    kept?: ts.VariableDeclaration,
+  ): void {
+    const row = { ...source, type: element };
+    const fields = rowFields(row, path);
+    const statement = authoring.isType(element, "Statement");
+    const candidates = statement
+      ? fields.filter((field) =>
+        field.name !== "issuer" && !field.optional &&
+        namesOf(field.type).length &&
+        !!(field.type.flags & ts.TypeFlags.Object ||
+          field.type.isIntersection()) &&
+        !arrayElement(field.type, checker)
+      )
+      : [];
+    const subject = candidates.length === 1
+      ? candidates[0]
+      : candidates.find((field) => field.name === "subject");
+    if (statement && !subject) {
+      throw new Error(
+        "Statement requires one unambiguous row reference as its subject.",
+      );
+    }
+    const scoped = new Map<Scope["variant"], FieldDeclaration[]>();
+    const core: FieldDeclaration[] = [];
+    for (const field of fields) {
+      const scopeBrand = fieldBrand(field, "scope", authoring);
+      const fieldScope = scopeBrand ? scopeOf(field) : scope;
+      if (fieldScope.variant === scope.variant) {
+        core.push(field);
+      } else {
+        if (field === subject || statement && field.name === "issuer") {
+          throw new Error(
+            "A statement's subject and issuer must share the statement's scope.",
+          );
+        }
+        const fields = scoped.get(fieldScope.variant) ?? [];
+        fields.push(field);
+        scoped.set(fieldScope.variant, fields);
+      }
+    }
+    addRow({
+      path,
+      name,
+      source: row,
+      fields: core,
+      scope,
+      subject: subject?.name,
+      collection: source,
+      kept,
+      storage: true,
+    }, !kept);
+    for (const [variant, fields] of scoped) {
+      if (kept) {
+        throw new Error(
+          "A kept row cannot declare separate writable scope state.",
+        );
+      }
+      const key = `${path}/${variant}`;
+      const owner = {
+        ...fields[0],
+        ...row,
+        name: "@owner",
+        path: childPath(key, "@owner"),
+        optional: false,
+      };
+      owners.set(owner.path, path);
+      addRow({
+        path: key,
+        name: key,
+        source: row,
+        fields: [owner, ...fields],
+        scope: { variant },
+        ownerPath: owner.path,
+        storage: true,
+      });
+    }
+    if (subject && !rowPath(subject.type, subject.path)) {
+      const key = `${subject.path}/row`;
+      addRow({
+        path: key,
+        name: subject.name,
+        source: subject,
+        fields: rowFields(subject, key),
+        scope,
+        storage: false,
+      }, true);
+    }
+    rowCollections.add(path);
+    at(source.node, () => collectPolicy(source, path), "LANG-27");
+  }
+
+  function collectPolicy(source: SourceType, path: string): void {
+    if (policySources(source.type, authoring).length) {
+      validatePolicyConstants(source.node, authoring);
+      policySites.set(path, source);
+    }
+  }
+
+  /** Inspects field boundaries, collecting nested columns and reference targets. */
+  function discoverField(
+    source: SourceType,
+    path: string,
+    row: RowDeclaration,
+    root: FieldDeclaration,
+    members: readonly NestedMember[] = [],
+    optional = root.optional,
+    active = new Set<ts.Type>(),
+  ): void {
+    if (active.has(source.type) || owners.has(path)) return;
+    if (members.length && fieldBrand(source, "scope", authoring)) {
+      throw new Error(
+        "A packed nested field cannot introduce a separate scope. Declare the field directly on the row.",
+      );
+    }
+    const seen = new Set(active).add(source.type);
+    at(source.node, () => collectPolicy(source, path), "LANG-27");
+    if (
+      members.length &&
+      (policySites.has(path) || options.indexedFields?.has(path))
+    ) {
+      const nested = nestedByRow.get(row.path) ?? new Map();
+      nested.set(path, { path, source, members, root, optional });
+      nestedByRow.set(row.path, nested);
+    }
+    const type = checker.getNonNullableType(source.type);
+    if (type.flags & ts.TypeFlags.Never) return;
+    if (authoring.isType(type, "Writable")) {
+      const value = type.getProperty("get") &&
+        checker.getTypeOfSymbol(type.getProperty("get")!)
+          .getCallSignatures()[0];
+      if (!value) throw new Error("Writable requires a resolved value type.");
+      const key = `${path}/target`;
+      const field = {
+        ...root,
+        path: childPath(key, "value"),
+        name: "value",
+        type: checker.getReturnTypeOfSignature(value),
+        optional: false,
+      };
+      addRow({
+        path: key,
+        name: key,
+        source,
+        fields: [field],
+        scope: scopeOf(source),
+        storage: false,
+      });
+      writableTargets.set(path, key);
+      discoverField(field, field.path, row, root, [], false, seen);
+      return;
+    }
+    if (brand(type, "verb", authoring)) {
+      const signature = type.getCallSignatures()[0];
+      const parameter = signature?.parameters[0];
+      if (!parameter) throw new Error("Verb must have a resolved event type.");
+      const event = { ...source, type: checker.getTypeOfSymbol(parameter) };
+      const key = `${path}/event`;
+      const fields = event.type.flags & ts.TypeFlags.Void
+        ? []
+        : rowFields(event, key);
+      addRow({
+        path: key,
+        name: key,
+        source: event,
+        fields,
+        scope: { variant: "PerSpace" },
+        storage: false,
+      });
+      eventTargets.set(path, key);
+      for (const field of fields) {
+        discoverField(field, field.path, row, root, [], field.optional, seen);
+      }
+      return;
+    }
+    if (
+      compositionKind(type) || rowPath(type, path) ||
+      rowCollections.has(path) || terminal(type)
+    ) {
+      return;
+    }
+    const element = collectionElement(type);
+    if (element) {
+      if (row.fields.some((field) => field.path === path) && row.storage) {
+        addCollection(path, root.name, source, element, scopeOf(source));
+        for (const field of rows.get(path)!.fields) {
+          discoverField(
+            field,
+            field.path,
+            rows.get(path)!,
+            field,
+            [],
+            field.optional,
+            seen,
+          );
+        }
+      }
+      return;
+    }
+    const item = arrayElement(type, checker);
+    if (item) {
+      discoverField(
+        { ...source, type: item },
+        `${path}[]`,
+        row,
+        root,
+        [],
+        false,
+        seen,
+      );
+      return;
+    }
+    if (type.isUnion()) {
+      if (
+        type.types.every((part) =>
+          part.flags &
+            (ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLiteral) ||
+          part.isIntersection() && part.types.some((value) =>
+              value.flags &
+              (ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLiteral)
+            )
+        )
+      ) return;
+      unionCases(type.types, { ...source, type }, authoring).forEach(
+        (entry, tag) => {
+          discoverField(
+            entry,
+            `${path}[${entry.key}]`,
+            row,
+            root,
+            [...members, { variant: "UnionCase", tag }],
+            true,
+            seen,
+          );
+        },
+      );
+      return;
+    }
+    if (type.getCallSignatures().length) return;
+    properties({ ...source, type }, authoring).forEach((field, slot) =>
+      discoverField(
+        field,
+        childPath(path, field.name),
+        row,
+        root,
+        [...members, { variant: "RecordField", slot }],
+        optional || field.optional,
+        seen,
+      )
+    );
+  }
+
+  function terminal(type: ts.Type): boolean {
+    const parts = type.isIntersection() ? type.types : [type];
+    return parts.some((part) =>
+      !!(part.flags &
+        (ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike |
+          ts.TypeFlags.BigIntLike |
+          ts.TypeFlags.BooleanLike | ts.TypeFlags.Void | ts.TypeFlags.Never)) ||
+      part.getSymbol()?.name === "Uint8Array" &&
+        authoring.librarySymbol(part.getSymbol()) ||
+      ["Principal", "Vector", "Opaque", "Time", "Date", "Decimal", "Int"].some((
+        name,
+      ) => authoring.isType(part, name))
+    );
+  }
+
+  /** Matches a row reference in its pattern, or a unique row shared by modules. */
+  function rowPath(type: ts.Type, path: string): string | undefined {
+    const names = namesOf(type);
+    const candidates = new Set(
+      names.flatMap((name) => [...rowPathsBySymbol.get(name) ?? []]),
+    );
+    if (candidates.has(path)) return path;
+    const pattern = [...patterns.keys()].find((key) =>
+      path.startsWith(key + ".") || path.startsWith(key + "/")
+    );
+    const local = [...candidates].filter((candidate) =>
+      pattern &&
+      (candidate.startsWith(pattern + ".") ||
+        candidate.startsWith(pattern + "/"))
+    );
+    const paths = local.length ? local : [...candidates];
+    if (paths.length > 1) {
+      const sameShape = paths.filter((candidate) =>
+        rows.get(candidate)?.source.type === type
+      );
+      if (sameShape.length === 1) return sameShape[0];
+      const sameRow = paths.every((candidate) =>
+        rows.get(candidate)?.source.type === rows.get(paths[0])?.source.type
+      );
+      if (!sameRow) {
+        throw new Error(
+          `Ambiguous row reference \`${checker.typeToString(type)}\`.`,
+        );
+      }
+      return paths.sort(utf8Compare)[0];
+    }
+    return paths[0];
+  }
+
+  function assignLock(): PlanLock {
+    if (initial.lineage !== options.lineage.toHex()) {
+      throw new Error("The plan lock belongs to a different lineage.");
+    }
+    const declarations: LockDeclarations = {
+      relations: sortedRows().map((row) => ({
+        name: row.path,
+        fields: [
+          ...row.fields.map((field) => lockFieldName(row, field.path)),
+          ...[...nestedByRow.get(row.path)?.keys() ?? []].map((path) =>
+            lockFieldName(row, path)
+          ),
+        ],
+      })),
+      handlers: [...handlers.keys()],
+      exports: [
+        ...exports.keys(),
+        ...Object.keys(initial.exports.active).filter((path) =>
+          !/^(input|output|query|verb):/u.test(path)
+        ),
+      ],
+      policies: [...policySites].flatMap(([path, source]) =>
+        policySources(source.type, authoring).map(({ role }) =>
+          `${path}:${role}`
+        )
+      ),
+      views: Object.keys(initial.views.active),
+      templates: Object.keys(initial.templates.active),
+      derivedSites: [
+        ...new Set([
+          ...(options.sites
+            ? options.sites.keys()
+            : Object.keys(initial.derivedSites.active).filter((path) =>
+              !path.includes("/kept:")
+            )),
+          ...sortedRows().filter((row) => row.kept).map((row) => row.path),
+        ]),
+      ],
+    };
+    const result = reconcilePlanLock(initial, declarations, {
+      updateLock: options.updateLock ?? false,
+      renames: options.renames,
+      retire: options.retire,
+    }).lock;
+    if (!options.lock && !options.updateLock) {
+      throw new Error(
+        "PLAN-11 requires a lock update to initialize this pattern lineage.",
+      );
+    }
+    return result;
+  }
+
+  function policyAt(path: string, role: PolicyRole): PolicyId | undefined {
+    const key = `${path}:${role}`;
+    return Object.hasOwn(lock.policies.active, key)
+      ? lock.policies.active[key]
+      : undefined;
+  }
+
+  function lowerType(
+    source: SourceType,
+    path: string,
+    optional = true,
+  ): TypeId {
+    try {
+      return tables.lower(source, path, optional);
+    } catch (error) {
+      at(source.node, () => {
+        throw error;
+      });
+      throw error;
+    }
+  }
+
+  /** Recognizes composition references by their resolved authoring symbol. */
+  function compositionKind(
+    type: ts.Type,
+  ): "Members" | "Instance" | "PatternRef" | "PerRowRef" | undefined {
+    if (authoring.isType(type, "Members")) return "Members";
+    if (authoring.isType(type, "InstanceRef")) return "Instance";
+    if (authoring.isType(type, "PerRowRef")) return "PerRowRef";
+    if (
+      authoring.isType(type, "PatternRef") || authoring.isType(type, "Pattern")
+    ) return "PatternRef";
+  }
+
+  function reference(source: SourceType, path: string): RefKind | undefined {
+    const type = source.type;
+    const variant = compositionKind(type);
+    if (variant) {
+      const contract = options.interfaceByType?.get(type);
+      if (!contract) {
+        throw new Error(
+          `Unresolved minimum interface for \`${checker.typeToString(type)}\`.`,
+        );
+      }
+      if (variant === "PerRowRef") {
+        if (contract.owner === undefined) {
+          throw new Error("PerRowRef requires a resolved owner row reference.");
+        }
+        return { variant, interface: contract.id, owner: contract.owner };
+      }
+      return { variant, interface: contract.id };
+    }
+    const owner = owners.get(path);
+    if (owner) return { variant: "RowRef", rowType: rowTypes.get(owner)! };
+    const writable = writableTargets.get(path);
+    if (writable) {
+      const rowType = rowTypes.get(writable)!;
+      const field = lock.fields[relationByPath.get(writable)!].active.value;
+      return { variant: "Writable", rowType, field };
+    }
+    const event = eventTargets.get(path);
+    if (event) {
+      return {
+        variant: "Verb",
+        signature: tables.addType({
+          variant: "Signature",
+          parameters: [rowTypes.get(event)!],
+          result: tables.addType({ variant: "Unit" }),
+        }),
+      };
+    }
+    if (authoring.isType(type, "Writable") || brand(type, "verb", authoring)) {
+      const target = sortedRows().filter((row) =>
+        row.source.type === type && row.path.endsWith("/target")
+      );
+      if (target.length === 1) {
+        return reference(source, target[0].path.slice(0, -7));
+      }
+      throw new Error(
+        `No declared reference target for \`${checker.typeToString(type)}\`.`,
+      );
+    }
+    if (arrayElement(type, checker)) {
+      if (rowCollections.has(path)) {
+        return { variant: "Collection", rowType: rowTypes.get(path)! };
+      }
+    }
+    const row = rowPath(type, path);
+    if (row) return { variant: "RowRef", rowType: rowTypes.get(row)! };
+  }
+
+  /** Emits rows before inputs so references and defaults share their type IDs. */
+  function emit(): void {
+    for (const [key, symbol] of handlers) {
+      handlerBySymbol.set(symbol, lock.handlers.active[key]);
+    }
+    for (
+      const [path, source] of [...policySites].sort(([a], [b]) =>
+        utf8Compare(a, b)
+      )
+    ) {
+      at(source.node, () => {
+        const bindings = policySources(source.type, authoring);
+        const definitions = new Map(bindings.map((policy) => {
+          const writers = policy.role === "authorizedWriters"
+            ? writerSymbols(source.node, authoring)
+            : [];
+          const definition = lowerPolicy(
+            policy,
+            source.type,
+            authoring,
+            (type) => {
+              const ids = new Set(writers.flatMap((symbol) => {
+                const id = handlerBySymbol.get(symbol);
+                return id !== undefined &&
+                    checker.getTypeOfSymbol(symbol) === type
+                  ? [id]
+                  : [];
+              }));
+              return ids.size === 1 ? ids.values().next().value : undefined;
+            },
+          );
+          return [policy.role, definition] as const;
+        }));
+        for (const [role, definition] of definitions) {
+          const firstFloor = bindings.find(({ role }) =>
+            role === "floor" || role === "authorship" ||
+            role === "representedPrincipal"
+          )?.role;
+          if (role === (definitions.has("floor") ? "floor" : firstFloor)) {
+            policies.set(policyAt(path, role)!, {
+              ...definition,
+              authorship: definitions.get("authorship")?.authorship,
+              representedPrincipal: definitions.get("representedPrincipal")
+                ?.representedPrincipal,
+            });
+          } else if (
+            role === "ceiling" ||
+            !definitions.has("ceiling") && role === "authorizedWriters"
+          ) {
+            policies.set(policyAt(path, role)!, {
+              ...definition,
+              authorizedWriters: definitions.get("authorizedWriters")
+                ?.authorizedWriters,
+            });
+          } else {
+            policies.set(policyAt(path, role)!, definition);
+          }
+        }
+      }, "LANG-27");
+    }
+    const orderedRows = sortedRows().sort((a, b) =>
+      lock.relations.active[a.path] - lock.relations.active[b.path]
+    );
+    for (const row of orderedRows) {
+      const id = lock.relations.active[row.path];
+      relationByPath.set(row.path, id);
+      rowByRelation.set(id, row.source.type);
+      relationAliases.push([row.name, id], [row.path, id]);
+      if (!row.collection && row.storage) {
+        for (const field of row.fields) relationAliases.push([field.name, id]);
+      }
+      rowTypes.set(row.path, tables.reserveRow(row.fields.length));
+    }
+    for (const [symbol, paths] of rowPathsBySymbol) {
+      for (const path of paths) {
+        relationSymbols.push([symbol, relationByPath.get(path)!]);
+      }
+    }
+    for (const [key, { key: path, kind }] of exports) {
+      const id = lock.exports.active[key];
+      switch (kind) {
+        case "input":
+          inputByPath.set(path, id);
+          inputAliases.push([stateFields.get(path)!.name, id], [path, id]);
+          break;
+        case "output":
+          exportFieldByPath.set(path, id);
+          break;
+        case "query":
+          exportQueryByPath.set(path, id);
+          break;
+        case "verb":
+          verbByPath.set(path, id);
+          break;
+      }
+    }
+    for (const path of Object.keys(lock.derivedSites.active)) {
+      siteByPath.set(path, deriveSiteId(lock, path));
+    }
+    for (const row of orderedRows) at(row.source.node, () => emitRow(row));
+    for (const field of stateFields.values()) {
+      at(field.node, () => emitInput(field));
+    }
+  }
+
+  function labelsAt(
+    path: string,
+    target: (role: PolicyRole) => DeclarationLabelTarget,
+  ): void {
+    const source = policySites.get(path);
+    if (!source) return;
+    for (const { role } of policySources(source.type, authoring)) {
+      labels.set(target(role), {
+        variant: "Declared",
+        policy: policyAt(path, role)!,
+      });
+    }
+  }
+
+  function emitRow(row: RowDeclaration): void {
+    const relation = relationByPath.get(row.path)!;
+    const rowType = rowTypes.get(row.path)!;
+    const namespace = lock.fields[relation].active;
+    const fieldId = (path: string) => namespace[lockFieldName(row, path)];
+    const fields = new Map<number, FieldDef>();
+    const getShape = (
+      source: SourceType,
+      path: string,
+      optional: boolean,
+      nested: FieldDef["nestedPath"],
+    ): FieldDef => {
+      const ty = lowerType(source, path, false);
+      const value = fieldBrand(source, "defaultValue", authoring);
+      const floor = policyAt(path, "floor") ?? policyAt(path, "authorship") ??
+        policyAt(path, "representedPrincipal");
+      const writeCeiling = policyAt(path, "ceiling") ??
+        policyAt(path, "authorizedWriters");
+      return {
+        ty: { ty, optional, requiresIntegrity: policyAt(path, "requirement") },
+        nestedPath: nested,
+        storage: {
+          variant:
+            nested || floor !== undefined || writeCeiling !== undefined ||
+              options.indexedFields?.has(path)
+              ? "Column"
+              : "Packed",
+        },
+        default: value ? tables.defaultConstant(source, ty, value) : undefined,
+        floor,
+        writeCeiling,
+      };
+    };
+    for (
+      const field of row.fields.toSorted((a, b) =>
+        fieldId(a.path) - fieldId(b.path)
+      )
+    ) {
+      at(field.node, () => {
+        const id = fieldId(field.path);
+        fields.set(id, getShape(field, field.path, field.optional, undefined));
+        const use = { relation, field: id };
+        fieldByPath.set(field.path, use);
+        labelsAt(
+          field.path,
+          (role) => ({ variant: "Field", field: use, role }),
+        );
+      });
+    }
+    tables.setRow(
+      rowType,
+      new Map([...fields].map(([id, field]) => [id, field.ty])),
+    );
+    for (const nested of nestedByRow.get(row.path)?.values() ?? []) {
+      at(nested.source.node, () => {
+        const id = fieldId(nested.path);
+        fields.set(
+          id,
+          getShape(nested.source, nested.path, nested.optional, {
+            root: fieldId(nested.root.path),
+            members: nested.members,
+          }),
+        );
+        const use = { relation, field: id };
+        fieldByPath.set(nested.path, use);
+        labelsAt(
+          nested.path,
+          (role) => ({ variant: "Field", field: use, role }),
+        );
+      });
+    }
+    if (!row.storage) return;
+    const floor = row.collection && policyAt(row.path, "floor");
+    const policy = (role: PolicyRole) =>
+      row.collection && policyAt(row.path, role);
+    const query = lock.derivedSites.active[row.path];
+    if (row.kept) {
+      keptByPath.set(row.path, {
+        relation,
+        query,
+        site: siteByPath.get(row.path)!,
+        declaration: row.kept,
+      });
+    }
+    relations.set(relation, {
+      rowType,
+      kind: row.subject
+        ? { variant: "Statement", subject: namespace[row.subject] }
+        : { variant: "Record" },
+      scope: row.scope,
+      fields,
+      ownerColumn: row.ownerPath === undefined
+        ? undefined
+        : fieldId(row.ownerPath),
+      policies: {
+        existence: floor,
+        declaredFloor: floor,
+        writeCeiling: policy("ceiling"),
+        authorship: policy("authorship"),
+        representedPrincipal: policy("representedPrincipal"),
+        authorizedWriters: policy("authorizedWriters"),
+      },
+      allowSkip: false,
+      indexes: new Map(),
+      source: row.kept
+        ? { variant: "Derived", kind: { variant: "Kept" }, query, key: [] }
+        : { variant: "Stored" },
+    });
+    if (row.collection) {
+      labelsAt(row.path, (role) => ({ variant: "Relation", relation, role }));
+    }
+  }
+
+  function emitInput(field: FieldDeclaration): void {
+    const value = fieldBrand(field, "defaultValue", authoring);
+    const collection = rowCollections.has(field.path);
+    let ty: TypeId;
+    let kind: InputDef["kind"] = { variant: "Value" };
+    if (collection) {
+      const rowType = rowTypes.get(field.path)!;
+      const reference = tables.addType({
+        variant: "Reference",
+        kind: { variant: "RowRef", rowType },
+      });
+      ty = value
+        ? tables.addType({ variant: "Array", element: reference })
+        : tables.addType({
+          variant: "Reference",
+          kind: { variant: "Collection", rowType },
+        });
+      if (!value) {
+        kind = { variant: "Reference", reads: new Set(), writes: new Set() };
+      }
+    } else {
+      ty = lowerType(field, field.path, field.optional && !value);
+      const base = tables.types[ty];
+      const type = base.variant === "Optional"
+        ? tables.types[base.value]
+        : base;
+      if (type.variant === "Reference") {
+        ty = base.variant === "Optional" ? base.value : ty;
+        kind = { variant: "Reference", reads: new Set(), writes: new Set() };
+      } else if (type.variant === "Signature") {
+        ty = tables.addType({
+          variant: "Reference",
+          kind: {
+            variant: "Query",
+            signature: base.variant === "Optional" ? base.value : ty,
+          },
+        });
+        const signature =
+          checker.getNonNullableType(field.type).getCallSignatures()[0];
+        kind = {
+          variant: "Query",
+          parameters: type.parameters.map((ty, id) => {
+            const parameter = signature.parameters[id];
+            const declaration = parameter.valueDeclaration;
+            return {
+              id,
+              ty,
+              optional: !!(parameter.flags & ts.SymbolFlags.Optional) ||
+                !!(declaration && ts.isParameter(declaration) &&
+                  (declaration.questionToken || declaration.initializer)),
+              source: { variant: "Caller" },
+            };
+          }),
+        };
+      }
+    }
+    const id = inputByPath.get(field.path)!;
+    inputs.set(id, {
+      ty,
+      kind,
+      default: value ? tables.defaultConstant(field, ty, value) : undefined,
+      requiresIntegrity: policyAt(field.path, "requirement"),
+    });
+    labelsAt(field.path, (role) => ({ variant: "Input", input: id, role }));
+  }
+}
+
+/** Keeps a short lookup only when its name identifies one declaration. */
+function uniqueNames<K, V>(entries: Iterable<readonly [K, V]>): Map<K, V> {
+  const names = new Map<K, V>();
+  const ambiguous = new Set<K>();
+  for (const [key, value] of entries) {
+    if (ambiguous.has(key)) continue;
+    if (names.has(key) && names.get(key) !== value) {
+      names.delete(key);
+      ambiguous.add(key);
+    } else names.set(key, value);
+  }
+  return names;
+}
+
+/** Resolves a field's lock name relative to its containing row or scope. */
+function lockFieldName(row: RowDeclaration, path: string): string {
+  const root = path.startsWith(row.path + ".")
+    ? row.path
+    : row.path.slice(0, row.path.lastIndexOf("/"));
+  return path.slice(root.length + 1);
+}
