@@ -749,3 +749,71 @@ fn store_39_concurrent_readers_build_one_index() {
     });
     assert_eq!(builds.load(Relaxed), 1);
 }
+
+impl RelationImage {
+    /// Seeks a class stream after a stable cursor for a cross-class merge.
+    pub fn ordered_page(
+        &self,
+        window: Window<'_>,
+        after: Option<&super::Cursor>,
+    ) -> Result<Vec<(Vec<u8>, super::Cursor, Row)>> {
+        self.window(Window { limit: 1, ..window })?;
+        let layout = &self.layout.indexes[self.index_position(window.index)?];
+        let start = after
+            .map(|cursor| {
+                cursor.encode(
+                    layout
+                        .columns
+                        .iter()
+                        .map(|c| (c.kind, c.key.descending ^ window.reverse)),
+                )
+            })
+            .transpose()?;
+        let order = self
+            .ordered_index(window.index)
+            .ok_or(Error::Format("Missing ordered index"))?;
+        let prefix = prefix(&layout.columns, &window)?;
+        if start.as_ref().is_some_and(|s| !s.starts_with(&prefix[4..])) {
+            return Err(Error::Format("Cursor outside index prefix"));
+        }
+        order
+            .page(&prefix, start.as_deref(), window.reverse, window.limit)
+            .into_iter()
+            .map(|(key, slot)| {
+                let row = self
+                    .row(slot)
+                    .ok_or(Error::Format("Index names an absent row"))?;
+                let values = layout
+                    .columns
+                    .iter()
+                    .map(|c| self.order_value(&row, c.key.column, |f| row.fields.get(&f).cloned()))
+                    .collect();
+                Ok((key, super::Cursor { values, id: row.id }, row))
+            })
+            .collect()
+    }
+}
+
+impl RelationImage {
+    /// Identifies the source relation of an authenticated image read.
+    pub fn relation_key(&self) -> RelationKey {
+        self.key
+    }
+}
+
+impl RelationImage {
+    /// Jumps by class on the full index, skipping expired headers.
+    pub fn live_classes(&self, index: Index, now: i64) -> Result<Vec<u32>> {
+        self.window(Window {
+            index,
+            class: 0,
+            prefix: &[],
+            limit: 1,
+            reverse: false,
+        })?;
+        let order = self
+            .ordered_index(index)
+            .ok_or(Error::Format("Unknown index"))?;
+        Ok(order.live_classes(|slot| self.header.row(slot).expiry.is_none_or(|t| t > now)))
+    }
+}

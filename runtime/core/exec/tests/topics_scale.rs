@@ -1,7 +1,9 @@
 //! Exercises the compiler's actual activity graph at the browser composition limit.
 
-use super::{EvalCounters, Evaluator};
-use crate::cfc::Session;
+#![cfg(not(target_arch = "wasm32"))]
+
+use commonfabric_core_exec::cfc::Session;
+use commonfabric_core_exec::eval::{EvalCounters, Evaluator};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{Clearance, LabelDictionary, MemoPosition, make_principal};
 use commonfabric_core_reference::plan_exec as reference;
@@ -149,7 +151,7 @@ fn exercise(fixture: &serde_json::Value) {
         }};
     }
     {
-        use crate::{Datum, Reference, Row, RowKey, Value, World};
+        use commonfabric_core_exec::{Datum, Reference, Row, RowKey, Value, World};
         let world = snapshot!();
         let session = Session::authenticated(
             Text::from("alice"),
@@ -172,7 +174,10 @@ fn exercise(fixture: &serde_json::Value) {
         eprintln!("{scenario} exec fuel {}", counts.fuel_used);
         assert!(counts.fuel_used < BUDGET);
         if scenario == "all" {
-            assert!(matches!(result, Err(crate::Refusal::Limit)));
+            assert!(matches!(
+                result,
+                Err(commonfabric_core_exec::Refusal::Limit)
+            ));
         } else {
             assert_eq!(counts.rows_scanned, u64::from(count));
             check!(

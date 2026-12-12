@@ -1,5 +1,6 @@
 //! Opens a space, applies plan schemas atomically, and reads durable snapshots.
 
+pub mod aggregate;
 mod backfill;
 mod checkpoint;
 mod connection;
@@ -69,6 +70,7 @@ pub enum Error {
         check: &'static str,
     },
 
+    MissingContribution(RelationKey),
     WritePoisoned,
     WalBudgetExceeded,
 
@@ -98,6 +100,7 @@ impl fmt::Display for Error {
             Self::Key(error) => error.fmt(formatter),
             Self::Format(message) => formatter.write_str(message),
             Self::BlobDecode { offset, check } => write!(formatter, "{check} at byte {offset}"),
+            Self::MissingContribution(key) => write!(formatter, "Missing contribution in {key:?}"),
             Self::WritePoisoned => {
                 formatter.write_str("A failed row operation aborted the write batch")
             }
@@ -142,6 +145,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Default)]
 struct Catalog {
+    aggregates: BTreeMap<RelationKey, Vec<aggregate::Definition>>,
     schemas: BTreeMap<RelationKey, Schema>,
     layouts: BTreeMap<u32, (String, Layout)>,
 }
@@ -149,6 +153,7 @@ struct Catalog {
 impl Catalog {
     fn load(db: &Database) -> Result<Self> {
         let mut catalog = Self::default();
+        aggregate::load(db, &mut catalog)?;
         for (lineage, relation, schema) in db.query(
             "SELECT lineage, relation, schema FROM relation_schema",
             [],
@@ -451,6 +456,7 @@ impl Store {
         let catalog = self.transact(|db, old| {
             let mut catalog = Catalog {
                 schemas: old.schemas.clone(),
+                aggregates: old.aggregates.clone(),
                 layouts: old.layouts.clone(),
             };
             for (relation, mut schema) in schemas {
@@ -474,6 +480,9 @@ impl Store {
                 if prior == Some(&schema) {
                     continue;
                 }
+                if old.aggregates.contains_key(&key) {
+                    return Err(Error::Format("Aggregate source changes require a rebuild"));
+                }
                 match prior {
                     None => {
                         db.batch(&schema.create_table(&table))?;
@@ -489,6 +498,14 @@ impl Store {
                 )?;
                 catalog.schemas.insert(key, schema);
             }
+            for &id in plan.relations.keys() {
+                if let Some(def) = aggregate::Definition::declared(plan, id)
+                    && !catalog.aggregates.get(&def.source).is_some_and(|defs| defs.contains(&def))
+                {
+                    def.install(db, &catalog)?;
+                    catalog.aggregates.entry(def.source).or_default().push(def);
+                }
+            }
             db.execute("INSERT OR IGNORE INTO plans VALUES (?, ?)", params![hash.0, executable])?;
             Ok(catalog)
         })?;
@@ -498,7 +515,7 @@ impl Store {
 
     /// Commits a batch of relation writes atomically.
     pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
-        self.transact(|db, catalog| {
+        let result = self.transact(|db, catalog| {
             let writer = Writer {
                 db,
                 catalog,
@@ -510,7 +527,11 @@ impl Store {
                 return Err(Error::WritePoisoned);
             }
             Ok(value)
-        })
+        });
+        if let Err(Error::MissingContribution(key)) = &result {
+            self.rebuild_aggregate(*key)?;
+        }
+        result
     }
 
     /// Opens a separate read-only connection to the same space.

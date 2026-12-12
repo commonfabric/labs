@@ -27,7 +27,7 @@ use crate::{
 };
 
 pub use columns::FixedChunk;
-pub use order::{OrderColumn, OrderKey, OrderedIndex};
+pub use order::{Cursor, OrderColumn, OrderKey, OrderedIndex};
 pub use relation::RelationImage;
 pub use snapshots::{ImageReader, SnapshotAdmission, SnapshotGuard};
 pub use storage::{Allocation, MemoryAccounting};

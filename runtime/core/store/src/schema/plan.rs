@@ -23,6 +23,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS events_retry ON events (principal, target, ret
     WHERE retry_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS events_dependency ON events (principal, retry_key) WHERE retry_key IS NOT NULL;
 CREATE TABLE IF NOT EXISTS batch_log (batch INTEGER PRIMARY KEY, record BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS aggregate_defs (
+    lineage BLOB NOT NULL, target INTEGER NOT NULL, source INTEGER NOT NULL,
+    idx INTEGER NOT NULL, grouping INTEGER NOT NULL, summand INTEGER,
+    PRIMARY KEY (lineage,target)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS derived_backfill (
     lineage BLOB NOT NULL, relation INTEGER NOT NULL, plan BLOB NOT NULL,
     generation INTEGER NOT NULL, cursor BLOB NOT NULL,

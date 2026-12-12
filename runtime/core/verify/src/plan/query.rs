@@ -323,7 +323,20 @@ impl QueryCheck<'_, '_> {
                 UndeclaredRead,
             )?;
         }
-        let reads = &self.schema.function(id)?.effects.reads;
+        let effects = &self.schema.function(id)?.effects;
+        if effects.context.contains(&ContextValue::Time) {
+            require(
+                self.query
+                    .inputs
+                    .iter()
+                    .any(|input| matches!(input, ViewInput::TimeBucket { .. })),
+                UndeclaredQueryInput,
+            )?;
+        }
+        if effects.context.contains(&ContextValue::Principal) {
+            self.input(ViewInput::Viewer)?;
+        }
+        let reads = &effects.reads;
         self.schema
             .charge(reads.relations.len() + reads.fields.len() + reads.inputs.len())?;
         for &relation in reads
@@ -1373,4 +1386,96 @@ pub fn numeric_window_sort(
         _ => return None,
     };
     Some((FieldId(*field), direction))
+}
+
+impl VerifiedPlan<'_> {
+    /// Checks a view at installation, once the host has resolved bindings,
+    /// expiring relations and remote mirrors. The portable check proves the
+    /// operator and transitive function reads independently of this metadata.
+    pub fn verify_view_inputs(
+        &self,
+        id: ViewId,
+        expiring: &std::collections::BTreeSet<RelationId>,
+        mirrors: &std::collections::BTreeSet<InputId>,
+        bindings: &BTreeMap<InputId, RelationId>,
+    ) -> Result<(), PlanRejection> {
+        let view = self.plan.views.get(&id).ok_or(UnknownView(id))?;
+        let check = |input| require(view.inputs.contains(&input), UndeclaredQueryInput);
+        let mut relations = std::collections::BTreeSet::new();
+        let mut expressions = vec![&view.label];
+        while let Some(expr) = expressions.pop() {
+            match expr {
+                LabelExpr::Join { terms } => expressions.extend(terms),
+                LabelExpr::Field { field } => check(ViewInput::Relation {
+                    relation: field.relation,
+                })?,
+                LabelExpr::Existence { relation } => check(ViewInput::Relation {
+                    relation: *relation,
+                })?,
+                LabelExpr::Declared { .. } => check(ViewInput::PolicyPosition)?,
+                LabelExpr::Context {
+                    value: ContextValue::Time,
+                } => require(
+                    view.inputs
+                        .iter()
+                        .any(|input| matches!(input, ViewInput::TimeBucket { .. })),
+                    UndeclaredQueryInput,
+                )?,
+                LabelExpr::Context {
+                    value: ContextValue::Principal,
+                } => check(ViewInput::Viewer)?,
+
+                _ => {}
+            }
+        }
+        for input in &view.inputs {
+            match *input {
+                ViewInput::ThroughField { ref field, target } => {
+                    relations.extend([field.relation, target]);
+                }
+                ViewInput::Relation { relation } => {
+                    relations.insert(relation);
+                }
+                ViewInput::BindingRelation { relation, input } => {
+                    relations.insert(relation);
+                    if mirrors.contains(&input) {
+                        check(ViewInput::MirrorPosition { input })?;
+                    }
+                }
+                ViewInput::Binding { input } => {
+                    if mirrors.contains(&input) {
+                        check(ViewInput::MirrorPosition { input })?;
+                    }
+                    if let Some(&relation) = bindings.get(&input) {
+                        check(ViewInput::BindingRelation { input, relation })?;
+                    }
+                }
+                ViewInput::View { view: other } => require(
+                    self.plan.views[&other].inputs.is_subset(&view.inputs),
+                    UndeclaredQueryInput,
+                )?,
+                _ => {}
+            }
+        }
+        if !relations.is_empty()
+            || view
+                .inputs
+                .iter()
+                .any(|v| matches!(v, ViewInput::Binding { .. } | ViewInput::Members { .. }))
+        {
+            check(ViewInput::PolicyPosition)?;
+            check(ViewInput::GrantPosition)?;
+        }
+        for relation in relations {
+            if expiring.contains(&relation) {
+                check(ViewInput::NextExpiry { relation })?;
+            }
+            for &field in self.plan.relations[&relation].fields.keys() {
+                check(ViewInput::Override {
+                    field: FieldUse { relation, field },
+                })?;
+            }
+        }
+        Ok(())
+    }
 }

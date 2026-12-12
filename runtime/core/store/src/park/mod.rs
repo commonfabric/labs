@@ -298,3 +298,29 @@ fn image_at_head(head: &SpacePositions) -> MemoryImage {
             .collect(),
     })
 }
+
+impl OpenSpace<'_> {
+    /// Borrows the loaded relation only for the lifetime of this lease.
+    pub fn loaded_relation(&self, key: RelationKey) -> Option<&image::RelationImage> {
+        self.image.sequenced().relation(key)
+    }
+
+    /// Allows the host to measure the arena after the lease has ended.
+    pub fn image_accounting(&self) -> image::MemoryAccounting {
+        self.image.accounting()
+    }
+}
+
+impl SpaceLifecycle<'_> {
+    /// Releases host view state only after the durable space parks successfully.
+    pub fn park_with_views(
+        &mut self,
+        schedule: &ParkSchedule,
+        record: impl FnOnce(&ParkSchedule) -> binding::Result<()>,
+        release: impl FnOnce(),
+    ) -> binding::Result<()> {
+        self.park(schedule, record)?;
+        release();
+        Ok(())
+    }
+}

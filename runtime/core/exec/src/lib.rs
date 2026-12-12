@@ -2,8 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod availability;
 pub mod cfc;
 pub mod client;
+pub mod demand;
 pub mod eval;
 pub mod render;
 pub mod runtime;
@@ -21,3 +23,10 @@ pub enum Refusal {
     Limit,
     Missing,
 }
+
+#[cfg(test)]
+extern crate self as commonfabric_core_exec;
+
+#[cfg(test)]
+#[path = "../../tests/recompute/mod.rs"]
+mod recompute;

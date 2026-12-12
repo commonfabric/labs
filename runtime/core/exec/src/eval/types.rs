@@ -4,8 +4,10 @@ use commonfabric_core_ir::plan::*;
 
 use crate::{Datum, Reference, Refusal, Value};
 
+pub(super) const MAX_INPUT_NODES: usize = 65_536;
+
 pub(crate) fn check(plan: &ExecutablePlan, ty: TypeId, value: &Datum) -> Result<(), Refusal> {
-    let mut nodes = 65_536;
+    let mut nodes = MAX_INPUT_NODES;
     if matches(plan, ty, value, 0, &mut nodes) {
         Ok(())
     } else {
