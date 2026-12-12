@@ -1,7 +1,7 @@
 //! Materialized execution state local to the single writer thread.
 
 use super::*;
-use commonfabric_core_exec::{RowKey, World};
+use commonfabric_core_exec::{RowKey, World, runtime::Destination};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
@@ -77,6 +77,27 @@ pub(super) fn rows(
         }
     }
     Ok(rows)
+}
+
+/// Binds the default write ceiling to the declared collection floor
+/// (PLAN-87). Explicit ceilings and integrity requirements stay in force.
+fn bind_collection_floors(plan: &ExecutablePlan, world: &mut World) {
+    for (destination, policy) in &mut world.destinations {
+        let (relation, floor) = match *destination {
+            Destination::Membership(r) => (r, &world.existence[&r]),
+            Destination::Field(r, f) if plan.relations[&r].fields[&f].write_ceiling.is_none() => {
+                (r, &world.field_labels[&(r, f)])
+            }
+            _ => continue,
+        };
+        let declared = &plan.relations[&relation].policies;
+        if declared.write_ceiling.is_none()
+            && declared.existence.is_some()
+            && declared.existence == declared.declared_floor
+        {
+            policy.ceiling = floor.clone();
+        }
+    }
 }
 
 impl Worlds {
@@ -207,6 +228,7 @@ impl Worlds {
                 &mut entry.dictionary,
                 &entry.classes,
             ))?;
+            bind_collection_floors(plan, &mut entry.world);
         } else {
             checked(client::update_rows(
                 &mut entry.world,

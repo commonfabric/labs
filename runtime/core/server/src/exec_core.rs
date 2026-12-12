@@ -127,7 +127,7 @@ pub struct BrowserBindings {
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     identity: Option<SpaceIdentity>,
     connections: Arc<SpaceIdentity>,
-    installations: BTreeMap<LineageId, ([u8; 32], Vec<u8>)>,
+    installations: BTreeMap<LineageId, install::State>,
     root: Option<image::Root>,
     supplied: BTreeMap<[u8; 32], u32>,
 }
@@ -243,7 +243,7 @@ impl BrowserBindings {
             store.prepare_instances()?;
         }
         let mut initial = Vec::new();
-        for (_, asset) in self.assets.roots() {
+        for (_, asset) in self.assets.instances() {
             for &principal in &self.principals {
                 for def in asset.installed.verified().executable().policies.values() {
                     initial.push(confidentiality(def, &subject(principal))?);
@@ -279,10 +279,10 @@ impl BrowserBindings {
                 )?,
             );
         }
-        for (_, asset) in self.assets.roots() {
+        for (_, asset) in self.assets.instances() {
             let verified = asset.installed.verified();
             let plan = verified.executable();
-            let (installed_owner, descriptor) = &self.installations[&plan.header.lineage];
+            let state = &self.installations[&plan.header.lineage];
             for &relation in plan.relations.keys() {
                 let k = key(plan, relation);
                 self.indexes.insert(k, store.indexes(k)?);
@@ -295,15 +295,15 @@ impl BrowserBindings {
                 *mint(
                     identity,
                     &Cause::State {
-                        owner: Id::from_bytes(*installed_owner),
+                        owner: Id::from_bytes(state.owner),
                         site: SiteId(site),
                         partition: name.as_deref().map_or(Partition::Space, Partition::User),
                     },
                 )
                 .as_bytes()
             };
-            let mut seeds = self.seed_rows(plan, &labels, *installed_owner, state_id)?;
-            store.record_installation(plan.header.lineage, descriptor)?;
+            let mut seeds = self.seed_rows(plan, state, &labels, state_id)?;
+            store.record_installation(plan.header.lineage, &state.descriptor)?;
             store.reader()?.read(|s| {
                 for &(relation, id) in &seeds.keys().copied().collect::<Vec<_>>() {
                     if s.get(relation, &id)?.is_some() {
@@ -335,20 +335,10 @@ impl BrowserBindings {
         let mut policy = BrowserPolicy {
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
+            inputs: self.installations[&plan.header.lineage].inputs.clone(),
             partition: partition(actor.principal),
             ..Default::default()
         };
-        for &[i, r, f] in &self.seed.inputs {
-            if plan.inputs.contains_key(&InputId(i)) {
-                policy.inputs.insert(
-                    InputId(i),
-                    FieldUse {
-                        relation: RelationId(r),
-                        field: FieldId(f),
-                    },
-                );
-            }
-        }
         for (&id, def) in &plan.policies {
             let binding = class(labels, confidentiality(def, &name)?)?;
             policy.bindings.insert(id, binding);
@@ -691,10 +681,16 @@ impl BrowserBindings {
             argument.expect("Browser invocation has decoded arguments")
         };
         let mut args = vec![event];
-        for &input in definition.state.values() {
-            args.push(checked(evaluator.input(input, dictionary))?);
-        }
-        let execution = evaluator.run_handler(handler, args, request.ingress(), dictionary, fuel);
+        let execution = definition
+            .state
+            .values()
+            .try_for_each(|&input| {
+                args.push(evaluator.input(input, dictionary)?);
+                Ok(())
+            })
+            .and_then(|()| {
+                evaluator.run_handler(handler, args, request.ingress(), dictionary, fuel)
+            });
         for (row, field, value) in previous {
             let fields = &mut world
                 .rows
@@ -709,7 +705,9 @@ impl BrowserBindings {
         }
         let mut run = match execution {
             Ok(run) => run,
-            Err(commonfabric_core_exec::Refusal::Missing) => {
+            Err(commonfabric_core_exec::Refusal::Missing)
+                if self.assets.root(verified.hash()).is_some() =>
+            {
                 return Err("Missing execution binding".into());
             }
             Err(_) => return Ok(declined("refused")),
@@ -1251,17 +1249,15 @@ impl Bindings for BrowserBindings {
         for event in events {
             let plan = self
                 .assets
-                .root(PlanHash(event.target.instance))
+                .instance(PlanHash(event.target.instance))
                 .ok_or("Unknown instance")?
                 .installed
                 .verified()
                 .executable();
-            let mut required = self
-                .seed
+            let mut required = self.installations[&plan.header.lineage]
                 .inputs
-                .iter()
-                .filter(|[i, _, _]| plan.inputs.contains_key(&InputId(*i)))
-                .map(|[_, r, _]| RelationId(*r))
+                .values()
+                .map(|binding| binding.relation)
                 .collect::<BTreeSet<_>>();
             let handler = if let Some(rule) = event.rule {
                 let rule = &plan.rules[&rule];
@@ -1285,6 +1281,7 @@ impl Bindings for BrowserBindings {
                     .chain(&effects.writes)
                     .map(|f| f.relation),
             );
+            required.extend(&effects.creates);
             required.extend(&effects.removes);
             for q in &effects.reads.queries {
                 required.extend(demand::collections(
@@ -1314,7 +1311,14 @@ impl Bindings for BrowserBindings {
         let supplied = self.supplied.clone();
         Box::new(move |actor, message| {
             let plan_hash = message.instance.as_slice().try_into().ok()?;
-            let verified = assets.root(PlanHash(plan_hash))?.installed.verified();
+            let hash = PlanHash(plan_hash);
+            let verified = assets.instance(hash)?.installed.verified();
+            if assets.root(hash).is_none()
+                && (!supplied.contains_key(&actor.principal.0)
+                    || VerbId(message.verb) == views::REFRESH)
+            {
+                return None;
+            }
             if VerbId(message.verb) == views::REFRESH {
                 if message.evidence.is_some()
                     || message.owning_row.is_some()
@@ -1460,10 +1464,10 @@ impl Bindings for BrowserBindings {
             }
             let outcome = Self::redeliver(decision)?;
             if let Some(peer) = self.peers.get_mut(&request.session.id)
-                && let Some((&sub, _)) = peer
-                    .demand
-                    .iter()
-                    .find(|(_, d)| d.subscription.plan.0 == request.target.instance)
+                && let Some((&sub, _)) = peer.demand.iter().find(|(_, d)| {
+                    d.subscription.plan.0 == request.target.instance
+                        || d.children.contains(&PlanHash(request.target.instance))
+                })
             {
                 let id = request.message.client_event_id.clone();
                 checked(peer.recipient.pending(sub, id.clone()))?;
@@ -1491,10 +1495,12 @@ impl Bindings for BrowserBindings {
                         .verified();
                     let root = self.root.as_ref().ok_or("Missing image")?;
                     for item in &confirmed {
-                        if !peer.demand[&sub].relations.iter().any(|&r| {
-                            root.relation(key(plan.executable(), r))
-                                .is_some_and(|source| source.slot(&item.confirmed).is_some())
-                        }) {
+                        if peer.demand[&sub].subscription.plan != plan.hash()
+                            || !peer.demand[&sub].relations.iter().any(|&r| {
+                                root.relation(key(plan.executable(), r))
+                                    .is_some_and(|source| source.slot(&item.confirmed).is_some())
+                            })
+                        {
                             checked(peer.recipient.retired(&id, item.confirmed))?;
                         }
                     }

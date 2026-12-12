@@ -10,6 +10,7 @@ pub(super) struct Demand {
     pub children: BTreeSet<PlanHash>,
     pub member_views: BTreeMap<InterfaceId, BTreeSet<ViewId>>,
     pub slots: BTreeSet<views::Slot>,
+    pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -31,6 +32,12 @@ impl Demand {
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
         let mut member_views = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut text_properties = BTreeMap::<ViewId, BTreeMap<FieldId, SinkClass>>::new();
+        let verified = assets
+            .root(subscription.plan)
+            .ok_or("Unknown instance")?
+            .installed
+            .verified();
         let mut children_plans = BTreeSet::new();
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
@@ -40,6 +47,25 @@ impl Demand {
             }
             let template = &plan.templates[&id];
 
+            // An ordinary property can refuse text that the viewer may read.
+            // Send a checked projection so a local query cannot refill the hole.
+            for hole in template.holes.values() {
+                if let SinkClass::ComponentProperty { property } = &hole.sink
+                    && property.index_key() == b"value"
+                    && verified.text_editor(hole).is_none()
+                {
+                    let mut ty = hole.ty;
+                    while let TypeDef::Optional { value } = plan.types[ty.0 as usize] {
+                        ty = value;
+                    }
+                    if matches!(plan.types[ty.0 as usize], TypeDef::String) {
+                        text_properties
+                            .entry(template.view)
+                            .or_default()
+                            .insert(hole.field, hole.sink.clone());
+                    }
+                }
+            }
             let mut nodes = vec![&template.root];
             while let Some(node) = nodes.pop() {
                 match node {
@@ -110,7 +136,7 @@ impl Demand {
         let mut targets = relations.clone();
         include_targets(plan, &mut targets);
         targets.retain(|r| !relations.contains(r));
-        let remote: BTreeSet<_> = mounted
+        let mut remote: BTreeSet<_> = mounted
             .iter()
             .copied()
             .filter(|id| {
@@ -138,6 +164,7 @@ impl Demand {
                 })
             })
             .collect();
+        remote.extend(text_properties.keys());
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
             children: children_plans,
@@ -145,6 +172,7 @@ impl Demand {
             slots,
             mounted,
             targets,
+            text_properties,
             remote,
             controls: Default::default(),
             position: policy.position,

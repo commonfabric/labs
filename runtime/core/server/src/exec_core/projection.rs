@@ -2,13 +2,53 @@
 
 use super::*;
 use commonfabric_core_exec::{
-    Refusal,
+    Datum, Refusal, cfc,
     demand::{Cached, Consumer, Key},
     eval::{
-        EvalCounters, indexed,
+        EvalCounters, QueryOutput, indexed,
         invalidation::{Interest, Positions},
     },
 };
+use commonfabric_core_kernel::{Clearance, LabelDictionary};
+
+/// Replaces refused text with an absent value or a blank required string.
+/// Packing checks the original rows first. The replacement goes through the
+/// same projection and release checks as every other field (CLIENT-62).
+fn redact_properties(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    view: ViewId,
+    properties: &BTreeMap<FieldId, SinkClass>,
+    output: &QueryOutput,
+    packed: &mut views::Output,
+    labels: &mut LabelDictionary,
+) -> Result<(), Refusal> {
+    let plan = evaluator.plan();
+    let TypeDef::Row { fields } = &plan.types[plan.views[&view].row_type.0 as usize] else {
+        return Err(Refusal::InvalidInput);
+    };
+    for (source, row) in output.rows.iter().zip(&mut packed.rows) {
+        for (field, sink) in properties {
+            let Some(value) = source.fields()?.get(&field.0) else {
+                continue;
+            };
+            if !cfc::sink_allowed(sink, true, value, evaluator.world, display, labels)? {
+                let ty = &fields[field];
+                let blank = if ty.optional
+                    || matches!(plan.types[ty.ty.0 as usize], TypeDef::Optional { .. })
+                {
+                    Value::Undefined
+                } else {
+                    Value::Text("".into())
+                };
+                let replacement = Datum::new(blank, labels.public());
+                row.fields
+                    .insert(field.0, views::Field::pack(plan, ty, &replacement, labels)?);
+            }
+        }
+    }
+    Ok(())
+}
 
 pub(super) struct Read<'a> {
     pub sites: &'a text::Sites,
@@ -198,7 +238,20 @@ impl Read<'_> {
                                 output.rows.truncate(count as usize);
                             }
                         }
-                        views::pack(&evaluator, &display, id, &output, dictionary)
+                        let mut packed =
+                            views::pack(&evaluator, &display, id, &output, dictionary)?;
+                        if let Some(properties) = demand.text_properties.get(&id) {
+                            redact_properties(
+                                &evaluator,
+                                &display,
+                                id,
+                                properties,
+                                &output,
+                                &mut packed,
+                                dictionary,
+                            )?;
+                        }
+                        Ok(packed)
                     };
                     let rows = if demand.remote.contains(&id) {
                         let mut current = self.positions(plan, demand, id);

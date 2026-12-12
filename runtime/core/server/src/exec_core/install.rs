@@ -14,6 +14,13 @@ struct Installation {
     relations: BTreeMap<u32, (u8, Option<u32>, Option<u32>)>,
 }
 
+pub(super) struct State {
+    pub owner: [u8; 32],
+    pub descriptor: Vec<u8>,
+    pub inputs: BTreeMap<InputId, FieldUse>,
+    pub rows: Vec<SeedRow>,
+}
+
 impl BrowserBindings {
     pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
         let existing = store.reader()?.read(|s| Ok(s.relations()))?;
@@ -30,7 +37,7 @@ impl BrowserBindings {
                 return Err("Unknown seed relation".into());
             }
         }
-        for (_, asset) in self.assets.roots() {
+        for (hash, asset) in self.assets.instances() {
             let plan = asset.installed.verified().executable();
             let lineage = plan.header.lineage;
             let descriptor = store.installation(lineage)?;
@@ -59,6 +66,7 @@ impl BrowserBindings {
             } else {
                 getrandom::fill(&mut owner)?;
             }
+            let root = self.assets.root(*hash).is_some();
             let current = Installation {
                 owner,
                 bindings: self
@@ -72,7 +80,7 @@ impl BrowserBindings {
                     .seed
                     .rows
                     .iter()
-                    .filter(|s| plan.relations.contains_key(&RelationId(s.relation)))
+                    .filter(|s| root && plan.relations.contains_key(&RelationId(s.relation)))
                     .cloned()
                     .collect(),
                 members: self
@@ -104,13 +112,31 @@ impl BrowserBindings {
                     return Err("Invalid member order".into());
                 }
             }
-            for &[_, relation, field] in &current.bindings {
-                if !plan
+            let mut inputs = BTreeMap::new();
+            for &[input, relation, field] in &current.bindings {
+                let binding = FieldUse {
+                    relation: RelationId(relation),
+                    field: FieldId(field),
+                };
+                let def = plan
                     .relations
-                    .get(&RelationId(relation))
-                    .is_some_and(|r| r.fields.contains_key(&FieldId(field)))
+                    .get(&binding.relation)
+                    .filter(|r| r.fields.contains_key(&binding.field))
+                    .ok_or("Invalid state binding")?;
+                // Parent-supplied arguments have no durable initial value.
+                // A library cannot borrow a root seed with the same relation ID.
+                if !root
+                    && def.scope != Scope::PerSession
+                    && def.fields.values().any(|column| {
+                        column.nested_path.is_none()
+                            && column.default.is_none()
+                            && seed::required(plan, &column.ty)
+                    })
                 {
-                    return Err("Invalid state binding".into());
+                    continue;
+                }
+                if inputs.insert(InputId(input), binding).is_some() {
+                    return Err("Ambiguous state binding".into());
                 }
             }
             if previous.as_ref().is_some_and(|old| old != &current) {
@@ -119,7 +145,12 @@ impl BrowserBindings {
             if pending
                 .insert(
                     lineage,
-                    (owner, descriptor.unwrap_or(serde_json::to_vec(&current)?)),
+                    State {
+                        owner,
+                        descriptor: descriptor.unwrap_or(serde_json::to_vec(&current)?),
+                        inputs,
+                        rows: current.rows,
+                    },
                 )
                 .is_some()
             {

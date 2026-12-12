@@ -435,3 +435,94 @@ fn resolves_typed_principal_and_row_references_per_partition() {
         assert_ne!(row.field_labels[&28], 0);
     }
 }
+
+#[test]
+fn initial_projection_withholds_private_component_values_and_keeps_public_text() {
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_server::auth::did;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = fixture();
+    let text = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::String);
+    let row = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(KEY, field(text))].into(),
+    });
+    let source = RelationId(7);
+    let mut relation = plan.relations[&REL].clone();
+    relation.row_type = row;
+    relation.fields.get_mut(&KEY).unwrap().ty = field(text);
+    plan.relations.insert(source, relation);
+    scan_template(&mut plan, source, row);
+    plan.queries
+        .get_mut(&QueryId(1))
+        .unwrap()
+        .parameters
+        .clear();
+    let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    let hole = template.holes.get_mut(&HoleId(0)).unwrap();
+    hole.ty = text;
+    hole.sink = SinkClass::ComponentProperty {
+        property: "value".into(),
+    };
+    template.root = TemplateNode::Component {
+        component: "cf-input".into(),
+        properties: [("value".into(), Attribute::Hole { hole: HoleId(0) })].into(),
+        events: Default::default(),
+        children: vec![],
+    };
+    let hash = executable_hash(&plan).unwrap();
+    let plans = assets(dir.path(), &[plan.clone()]);
+    let mut core = ExecSpaceCore::new(plans, vec![actor().principal], Bootstrap::default());
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    core.open(&mut store).unwrap();
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: source,
+    };
+    let indexes = store.indexes(key).unwrap();
+    let owner = did(&SigningKey::from_bytes(&[7; 32]).verifying_key());
+    let mut labels = LabelStore::open(&store).unwrap();
+    labels
+        .write(&mut store, |tx| {
+            let private = tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(owner)]],
+                ..Default::default()
+            })?;
+            for (id, text, class) in [(1, "withheld text", private), (2, "visible text", 0)] {
+                tx.upsert_row(
+                    key,
+                    &Row {
+                        id: [id; 32],
+                        owner: actor().principal.0,
+                        partition: 0,
+                        issuer: None,
+                        expiry: None,
+                        version: 0,
+                        occurrence: None,
+                        labels: Default::default(),
+                        reference_labels: Default::default(),
+                        field_labels: [(KEY.0, class)].into(),
+                        fields: [(KEY.0, Value::text(&Text::from(text)))].into(),
+                        visibility: indexes.iter().map(|&i| (i, 0)).collect(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let delivery = first(&mut core, &mut store, hash, vec![]);
+    let contains = |s: &str| {
+        let bytes = s
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        delivery
+            .rows
+            .windows(bytes.len())
+            .any(|window| window == bytes)
+    };
+    assert!(contains("visible text"));
+    assert!(!contains("withheld text"));
+}

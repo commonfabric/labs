@@ -381,3 +381,256 @@ async fn exercise_bindings() {
         store.park().unwrap();
     }
 }
+
+/// Creates a private row from a library's own singleton input.
+fn private_library() -> commonfabric_core_ir::plan::ExecutablePlan {
+    use commonfabric_core_ir::plan::*;
+    use fixture::*;
+
+    let mut child = fixture();
+    child.header.lineage = LineageId([17; 32]);
+    let policy = PolicyId(7);
+    child.policies.insert(
+        policy,
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [PolicyAtom {
+                        kind: atom_kind::USER,
+                        parameters: vec![AtomParameter::Principal {
+                            value: did(&key(1).verifying_key()).as_str().into(),
+                        }],
+                        guards: Default::default(),
+                        evidence: Default::default(),
+                    }]
+                    .into(),
+                }]
+                .into(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    let mut singleton = child.relations[&REL].clone();
+    singleton.row_type = TypeId(child.types.len() as u32);
+    child.types.push(child.types[ROW.0 as usize].clone());
+    let column = singleton.fields.get_mut(&KEY).unwrap();
+    column.default = Some(ConstantId(1));
+    column.floor = Some(policy);
+    child.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 42 },
+    });
+    child.relations.insert(RelationId(1), singleton);
+    let collection = &mut child.relations.get_mut(&REL).unwrap().policies;
+    collection.existence = Some(policy);
+    collection.declared_floor = Some(policy);
+
+    let input = InputId(7);
+    child.inputs.insert(
+        input,
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    child.types[6] = TypeDef::Signature {
+        parameters: vec![ROW, INT],
+        result: UNIT,
+    };
+    let function = &mut child.functions[1];
+    function.body.parameters.push(INT);
+    function.effects.reads.inputs.insert(input);
+    function.body.instructions.insert(
+        0,
+        instruction(
+            Some(ROW),
+            Operation::RecordNew {
+                fields: vec![RecordEntry {
+                    field: KEY.0,
+                    value: ValueId(1),
+                }],
+            },
+        ),
+    );
+    let Operation::RowCreate { record, .. } = &mut function.body.instructions[1].operation else {
+        unreachable!()
+    };
+    *record = ValueId(2);
+    let handler = child.handlers.get_mut(&HANDLER).unwrap();
+    handler.state.insert(ParameterId(1), input);
+    handler.effects.reads.inputs.insert(input);
+    let verb = child.interface.verbs.get_mut(&VerbId(0)).unwrap();
+    verb.effects = handler.effects.clone();
+
+    child.templates.clear();
+    child.views.get_mut(&VIEW).unwrap().template = None;
+    child
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commits_registered_library_events_once_and_refuses_other_viewers_across_reopen() {
+    timeout(LIMIT, exercise_library(private_library(), true))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn library_refuses_private_writes_to_an_explicit_public_ceiling() {
+    use commonfabric_core_ir::plan::*;
+
+    let mut child = private_library();
+    let public = PolicyId(8);
+    let mut policy = child.policies[&PolicyId(7)].clone();
+    policy.confidentiality.clauses.clear();
+    child.policies.insert(public, policy);
+    child
+        .relations
+        .get_mut(&fixture::REL)
+        .unwrap()
+        .policies
+        .write_ceiling = Some(public);
+    timeout(LIMIT, exercise_library(child, false))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn library_refuses_a_handler_that_needs_an_unbound_parent_argument() {
+    use commonfabric_core_ir::plan::*;
+
+    let mut child = private_library();
+    child
+        .relations
+        .get_mut(&RelationId(1))
+        .unwrap()
+        .fields
+        .get_mut(&fixture::KEY)
+        .unwrap()
+        .default = None;
+    timeout(LIMIT, exercise_library(child, false))
+        .await
+        .unwrap();
+}
+
+async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, commits: bool) {
+    use commonfabric_core_ir::plan::*;
+    use commonfabric_core_store::{
+        labels::LabelStore,
+        schema::{RelationKey, Value},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let public = root.join("public");
+    fs::create_dir(&public).unwrap();
+    let child_hash = executable_hash(&child).unwrap();
+    let mut parent = fixture::fixture();
+    fixture::scan_template(&mut parent, fixture::REL, fixture::ROW);
+    parent.sub_plans.insert(
+        SubPlanUseId(1),
+        SubPlanUse {
+            site: SiteId([27; 32]),
+            target: SubPlanTarget::Plan { hash: child_hash },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let template = parent.templates.get_mut(&TemplateId(0)).unwrap();
+    template.root = TemplateNode::Fragment {
+        children: vec![
+            template.root.clone(),
+            TemplateNode::Application {
+                sub_plan: SubPlanUseId(1),
+                bindings: Default::default(),
+            },
+        ],
+    };
+    let parent_hash = executable_hash(&parent).unwrap();
+    for (hash, plan) in [(parent_hash, &parent), (child_hash, &child)] {
+        fs::write(
+            root.join(format!("{}.plan", hex(&hash.0))),
+            encode_executable(plan).unwrap(),
+        )
+        .unwrap();
+    }
+    let db = root.join("data.sqlite");
+    let mut receipt = None;
+    for _ in 0..2 {
+        let config = serde_json::from_value(json!({
+            "spaces":[{"space_id":hex(&[1;32]),"sqlite_path":db,"plan_hash":hex(&parent_hash.0),
+                "libraries":[hex(&child_hash.0)]}],
+            "plans_dir":root, "workers":1,"readers":1,
+            "bootstrap":{"inputs":[[7,1,0]]},
+        }))
+        .unwrap();
+        let auth = Auth::new(
+            key(99).verifying_key(),
+            [key(1).verifying_key(), key(2).verifying_key()],
+            0,
+            LIMIT,
+            64,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(serve_multi(listener, public.clone(), auth, config, async {
+            let _ = done.await;
+        }));
+        let (mut owner, _) = connect(addr, 1, parent_hash, 1, false).await;
+        let (mut other, _) = connect(addr, 1, parent_hash, 2, false).await;
+        assert!(matches!(
+            submit(&mut other, 1, child_hash).await,
+            Outcome::Refused { .. }
+        ));
+        let result = submit(&mut owner, 1, child_hash).await;
+        if commits {
+            assert!(
+                matches!(&result, Outcome::Committed { allocations } if allocations.len() == 76),
+                "{result:?}"
+            );
+        } else {
+            assert!(matches!(result, Outcome::Refused { .. }), "{result:?}");
+        }
+        assert_eq!(receipt.get_or_insert_with(|| result.clone()), &result);
+        drop((owner, other));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+
+        let store = Store::open(&db).unwrap();
+        let rows = |lineage| {
+            store
+                .reader()
+                .unwrap()
+                .read(|s| {
+                    s.scan_relation(RelationKey {
+                        lineage,
+                        relation: fixture::REL,
+                    })
+                })
+                .unwrap()
+        };
+        assert!(rows(parent.header.lineage).is_empty());
+        let committed = rows(child.header.lineage);
+        if !commits {
+            assert!(committed.is_empty());
+            continue;
+        }
+        assert_eq!(committed.len(), 1);
+        let row = &committed[0];
+        assert_eq!(row.fields[&0], Value::Int(42));
+        let labels = LabelStore::open(&store).unwrap();
+        for class in [row.labels.existence, row.field_labels[&0]] {
+            assert_eq!(
+                labels.class_shape(class).unwrap().confidentiality(),
+                &[vec![commonfabric_core_kernel::Atom::User(did(
+                    &key(1).verifying_key()
+                ))]]
+            );
+        }
+    }
+}
