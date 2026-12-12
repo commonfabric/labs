@@ -35,14 +35,17 @@ import { PiecesController } from "../src/ops/pieces-controller.ts";
 const signer = await Identity.fromPassphrase("setsrc revision pin");
 
 /** A program whose pattern differs from every other `named` one. */
-function named(name: string): RuntimeProgram {
+function named(
+  name: string,
+  n: "number" | "string" = "number",
+): RuntimeProgram {
   return {
     main: "/main.tsx",
     files: [{
       name: "/main.tsx",
       contents: [
         "import { NAME, pattern } from 'commonfabric';",
-        "export default pattern<{ n?: number }>(({ n }) => ({",
+        `export default pattern<{ n?: ${n} }>(({ n }) => ({`,
         `  [NAME]: '${name}',`,
         "  n,",
         "}));",
@@ -227,7 +230,9 @@ describe("setsrc revision pin", () => {
   it("refuses as moved an update pinned on a revision only when another write moves the piece to that revision while the update loads the pattern it judges against", async () => {
     // As for the check above: the update loads P, the other writer lands Q
     // as the pinned revision, and the pin then holds over Q while the
-    // candidate would be judged against P.
+    // candidate would be judged against P. The candidate's input type is
+    // Q's, which P's does not accept, so judged against P it is refused as
+    // incompatible.
 
     const piece = await pieces.create(named("P"), { input: {} });
     await state(piece);
@@ -247,11 +252,12 @@ describe("setsrc revision pin", () => {
         return pattern;
       },
     );
-    const updating = piece.setPattern(named("Q"), {
+    const updating = piece.setPattern(named("R", "string"), {
       expectedRevision: "cfs-lands-during-the-write",
     });
     await loaded.promise;
-    const landed = await writer.setPattern(named("Q"), {
+    const landed = await writer.setPattern(named("Q", "string"), {
+      dangerouslyAllowIncompatibleSchema: true,
       revisionId: "cfs-lands-during-the-write",
     });
     await state(piece);
