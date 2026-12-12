@@ -9,16 +9,19 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 pub struct Worlds {
     entries: BTreeMap<(LineageId, [u8; 32]), Projection>,
     touched: BTreeSet<StoredKey>,
+    pub(super) candidates: BTreeMap<RelationId, Vec<image::Slot>>,
+    pub(super) targets: BTreeSet<(RelationId, [u8; 32])>,
 }
 
 #[derive(Default)]
 pub(super) struct Projection {
     pub world: World,
     pub dictionary: LabelDictionary,
-    classes: BTreeMap<u32, TimedLabel>,
+    pub classes: BTreeMap<u32, TimedLabel>,
     references: BTreeMap<[u8; 32], RelationId>,
     dirty: BTreeSet<StoredKey>,
     expiry: Option<i64>,
+    pub expired: BTreeSet<RelationId>,
     position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
@@ -91,7 +94,7 @@ impl Worlds {
         policy: &BrowserPolicy,
         labels: &LabelStore,
         root: &image::Root,
-        overlay: &OverlayView,
+        overlay: Option<&OverlayView>,
     ) -> HostResult<&mut Projection> {
         let entry = self.entries.entry((plan.header.lineage, p.0)).or_default();
         let rebuild = entry.position != Some(policy.position)
@@ -105,8 +108,27 @@ impl Worlds {
                     .iter()
                     .filter(|(r, _)| r.lineage == plan.header.lineage),
             );
-            rows(root, plan, p, plan.relations.keys().copied())?
-                .into_iter()
+            let mut base = rows(
+                root,
+                plan,
+                p,
+                plan.relations
+                    .keys()
+                    .copied()
+                    .filter(|r| !self.candidates.contains_key(r)),
+            )?;
+            for (&relation, slots) in &self.candidates {
+                let source = root
+                    .relation(key(plan, relation))
+                    .ok_or("Missing candidate source")?;
+                for &slot in slots {
+                    let row = source.row(slot).ok_or("Missing candidate row")?;
+                    if visible(plan, relation, &row, p) {
+                        base.push(ConfirmedRow { relation, row });
+                    }
+                }
+            }
+            base.into_iter()
                 .filter(|r| !entry.dirty.contains(&(key(plan, r.relation), r.row.id)))
                 .collect()
         } else {
@@ -123,7 +145,10 @@ impl Worlds {
             entry.world.partitions.remove(&row_key);
             entry.world.tombstones.remove(&row_key);
             let current = if self.touched.contains(&(k, id)) {
-                overlay.get(k, &id)?.map(image::Row::from)
+                overlay
+                    .ok_or("Uncommitted view read")?
+                    .get(k, &id)?
+                    .map(image::Row::from)
             } else {
                 let source = root.relation(k).ok_or("Missing loaded relation")?;
                 source.slot(&id).and_then(|slot| source.row(slot))
@@ -141,10 +166,12 @@ impl Worlds {
             if entry.references.insert(row.row.id, row.relation).is_some() {
                 return Err("Duplicate row identity".into());
             }
-            if let Some(t) = row.row.expiry
-                && t > policy.time as i64
-            {
-                entry.expiry = Some(entry.expiry.map_or(t, |old| old.min(t)));
+            if let Some(t) = row.row.expiry {
+                if t > policy.time as i64 {
+                    entry.expiry = Some(entry.expiry.map_or(t, |old| old.min(t)));
+                } else {
+                    entry.expired.insert(row.relation);
+                }
             }
         }
         for (id, label) in table(labels, policy, &changed)? {
@@ -170,6 +197,14 @@ impl Worlds {
                 &entry.dictionary.public(),
                 &entry.references,
             ))?;
+        }
+        if self.targets.iter().any(|&(relation, id)| {
+            !entry.world.rows.contains_key(&RowKey {
+                relation,
+                id: Id::from_bytes(id),
+            })
+        }) {
+            return Err("Missing reference target".into());
         }
         Ok(entry)
     }

@@ -21,7 +21,7 @@ pub(super) fn index<'a>(
         .ok_or(Refusal::InvalidInput)
 }
 
-fn fault(error: Fault) -> Refusal {
+pub(super) fn fault(error: Fault) -> Refusal {
     match error {
         Fault::Fuel => Refusal::Limit,
         _ => Refusal::InvalidInput,

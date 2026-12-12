@@ -14,6 +14,8 @@ pub mod invalidation;
 pub(crate) mod library;
 mod order;
 mod query;
+#[cfg(not(target_arch = "wasm32"))]
+pub use query::postings;
 pub(crate) mod types;
 
 pub use query::{OutputRow, QueryOutput};
@@ -86,6 +88,9 @@ pub struct Evaluator<'a> {
     pub bindings: &'a BTreeMap<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a BTreeMap<PolicyId, TimedLabel>>,
     pub writer_authority: &'a BTreeMap<RelationId, TimedLabel>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub postings: Option<&'a postings::Postings<'a>>,
+    pub(crate) delivered: Option<&'a crate::client::views::Delivered>,
     pub(crate) depth: usize,
 }
 
@@ -110,6 +115,9 @@ impl<'a> Evaluator<'a> {
             reader: None,
             audit: None,
             query_bindings: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            postings: None,
+            delivered: None,
             depth: 0,
         }
     }
@@ -141,6 +149,13 @@ impl<'a> Evaluator<'a> {
         budget: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
+        if let Some(output) = self.delivered.and_then(|m| {
+            m.range((query, 0)..=(query, u32::MAX))
+                .next()
+                .map(|(_, v)| v)
+        }) {
+            return Ok(output.clone());
+        }
         self.query_with_branch(query, arguments, labels.public(), labels, budget, counters)
     }
 

@@ -17,6 +17,7 @@ pub struct CheckedFirst<'a> {
     support: &'a [ConfirmedRow],
     labels: &'a [(u32, Label)],
     changes: Option<RenderBatch>,
+    views: views::Image,
 }
 
 type FirstParts<'a> = (
@@ -27,6 +28,9 @@ type FirstParts<'a> = (
 );
 
 impl CheckedFirst<'_> {
+    pub fn views(&self) -> &views::Image {
+        &self.views
+    }
     pub fn parts(&self) -> FirstParts<'_> {
         (
             self.message,
@@ -50,6 +54,7 @@ pub struct Recipient {
 
 #[derive(Clone)]
 struct Admitted {
+    views: views::Image,
     request: BrowserSubscription,
     policy: BrowserPolicy,
     rows: BTreeMap<[u8; 32], ConfirmedRow>,
@@ -90,6 +95,7 @@ impl Recipient {
         next.subscriptions.insert(
             message.subscription.id,
             Arc::new(Admitted {
+                views: first.views.clone(),
                 request: message.subscription.clone(),
                 policy: message.policy.clone(),
                 rows: message
@@ -110,6 +116,17 @@ impl Recipient {
         self.events.get(id).copied()
     }
 
+    pub fn views(&self, id: u32) -> Option<&views::Image> {
+        Some(&self.subscriptions.get(&id)?.views)
+    }
+
+    pub fn support(&self, id: u32) -> impl Iterator<Item = &ConfirmedRow> {
+        self.subscriptions
+            .get(&id)
+            .into_iter()
+            .flat_map(|s| s.support.iter().map(|key| &s.rows[key]))
+    }
+
     /// Returns a row from the last checked image for this subscription.
     pub fn confirmed(&self, subscription: u32, id: &[u8; 32]) -> Option<&ConfirmedRow> {
         self.subscriptions.get(&subscription)?.rows.get(id)
@@ -126,7 +143,8 @@ impl Recipient {
         Ok(())
     }
 
-    /// Records a durable allocation removed before the same batch was published.
+    /// Records a confirmed allocation outside the delivered image. The
+    /// sequencer may retire it in the same batch or retain it server-side.
     pub fn retired(&mut self, event: &[u8], row: [u8; 32]) -> Result<(), Refusal> {
         if !self.events.contains_key(event) {
             return Err(Refusal::Refused);
@@ -148,11 +166,16 @@ pub struct CheckedFrame<'a> {
     message: &'a Frame,
     labels: &'a [(u32, Label)],
     next: Recipient,
+    views: views::Frames,
 }
 
 impl<'a> CheckedFrame<'a> {
     pub fn parts(&self) -> (&Frame, &[(u32, Label)]) {
         (self.message, self.labels)
+    }
+
+    pub fn views(&self) -> &views::Frames {
+        &self.views
     }
 
     pub fn into_recipient(self) -> Recipient {
@@ -164,6 +187,16 @@ impl<'a> CheckedFrame<'a> {
         labels: &'a [(u32, Label)],
         recipient: &Recipient,
         releases: &BTreeMap<u32, Release<'_>>,
+    ) -> Result<Self, Refusal> {
+        Self::check_views(message, labels, recipient, releases, Default::default())
+    }
+
+    pub fn check_views(
+        message: &'a Frame,
+        labels: &'a [(u32, Label)],
+        recipient: &Recipient,
+        releases: &BTreeMap<u32, Release<'_>>,
+        views: views::Frames,
     ) -> Result<Self, Refusal> {
         let mut next = recipient.clone();
         next.extend_labels(labels)?;
@@ -180,6 +213,9 @@ impl<'a> CheckedFrame<'a> {
                     return Err(Refusal::Refused);
                 }
                 state.request.window = window.clone();
+            }
+            if let Some(edits) = views.get(&sub) {
+                views::apply(&mut state.views, edits)?;
             }
             let mut edited = BTreeSet::new();
             for edit in &delta.edits {
@@ -217,6 +253,9 @@ impl<'a> CheckedFrame<'a> {
                     return Err(Refusal::Refused);
                 }
             }
+        }
+        if views.keys().any(|sub| !touched.contains(sub)) {
+            return Err(Refusal::InvalidInput);
         }
         let mut settled = BTreeSet::new();
         for settlement in &message.settlements {
@@ -267,6 +306,7 @@ impl<'a> CheckedFrame<'a> {
                 &state.request,
                 state.rows.values(),
                 &state.support,
+                &state.views,
                 &table,
                 &mut used,
             )?;
@@ -277,6 +317,7 @@ impl<'a> CheckedFrame<'a> {
             message,
             labels,
             next,
+            views,
         })
     }
 }
@@ -296,6 +337,23 @@ impl Release<'_> {
         labels: &'a [(u32, Label)],
         include_changes: bool,
     ) -> Result<CheckedFirst<'a>, Refusal> {
+        self.first_views(
+            message,
+            support,
+            labels,
+            include_changes,
+            Default::default(),
+        )
+    }
+
+    pub fn first_views<'a>(
+        &self,
+        message: &'a First,
+        support: &'a [ConfirmedRow],
+        labels: &'a [(u32, Label)],
+        include_changes: bool,
+        views: views::Image,
+    ) -> Result<CheckedFirst<'a>, Refusal> {
         if message.subscription.plan != self.plan.hash()
             || &message.policy != self.policy
             || &message.session != self.session
@@ -308,12 +366,17 @@ impl Release<'_> {
             &message.subscription,
             message.rows.iter().chain(support),
             &ids,
+            &views,
             labels,
             &mut used,
         )?;
         check_table(labels, &used)?;
         let changes = if include_changes {
-            Some(message.initial_render_with_support(labels, support)?)
+            Some(message.initial_render_with_views(
+                labels,
+                support,
+                views::diff(&Default::default(), &views),
+            )?)
         } else {
             None
         };
@@ -322,6 +385,7 @@ impl Release<'_> {
             support,
             labels,
             changes,
+            views,
         })
     }
 
@@ -330,6 +394,7 @@ impl Release<'_> {
         request: &BrowserSubscription,
         rows: impl Iterator<Item = &'b ConfirmedRow>,
         support: &BTreeSet<[u8; 32]>,
+        views: &views::Image,
         labels: &[(u32, Label)],
         used: &mut BTreeSet<u32>,
     ) -> Result<(), Refusal> {
@@ -433,12 +498,34 @@ impl Release<'_> {
                 .iter()
                 .map(|p| crate::eval::constant_datum(p, &dictionary.public()))
                 .collect(),
-            window: request.window.clone(),
+            window: if views.contains_key(&(request.view, 0)) {
+                Default::default()
+            } else {
+                request.window.clone()
+            },
         };
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
+        let delivered = views::restore(plan, views, &mut dictionary)?;
+        for output in delivered.values() {
+            for clearance in [sub.session.clearance(), &sub.display] {
+                if !dictionary
+                    .can_access_id(clearance, &output.existence)
+                    .map_err(|_| Refusal::Refused)?
+                {
+                    return Err(Refusal::Refused);
+                }
+                for row in &output.rows {
+                    if !cfc::readable(&row.record, clearance, &mut dictionary)
+                        .map_err(|_| Refusal::Refused)?
+                    {
+                        return Err(Refusal::Refused);
+                    }
+                }
+            }
+        }
         let mut check = |world: &World| {
-            let evaluator = Evaluator::new(
+            let mut evaluator = Evaluator::new(
                 self.plan,
                 world,
                 &sub.session,
@@ -446,6 +533,7 @@ impl Release<'_> {
                 &bindings,
                 &authority,
             );
+            evaluator.delivered = Some(&delivered);
             crate::subs::check_projection(&evaluator, &sub, &mut dictionary, BUDGET)
         };
         check(&world)?;
@@ -470,10 +558,19 @@ impl First {
         labels: &[(u32, Label)],
         support: &[ConfirmedRow],
     ) -> Result<RenderBatch, Refusal> {
+        self.initial_render_with_views(labels, support, Default::default())
+    }
+
+    pub fn initial_render_with_views(
+        &self,
+        labels: &[(u32, Label)],
+        support: &[ConfirmedRow],
+        changes: views::Changes,
+    ) -> Result<RenderBatch, Refusal> {
         let mut baseline = self.clone();
         baseline.sequence = 1;
         let mut core = BrowserCore::default();
-        core.first_with_support(baseline, support.to_vec(), labels.to_vec())?;
+        core.first_with_views(baseline, support.to_vec(), labels.to_vec(), changes)?;
         core.tick(self.policy.time as f64 * 1000.)
     }
 }

@@ -494,7 +494,7 @@ pub(crate) fn parse_id(bytes: &[u8; 32]) -> Id {
     Id::from_bytes(*bytes)
 }
 
-fn decode(
+pub(super) fn decode(
     plan: &ExecutablePlan,
     ty: TypeId,
     value: schema::Value,

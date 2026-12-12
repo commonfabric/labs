@@ -937,6 +937,100 @@ fn to_bytes<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     rmp_serde::to_vec(value).map_err(|_| Error::Format("Catalog encoding failed"))
 }
 
+impl Writer<'_> {
+    /// A removed site must rebuild when its executable returns, even if
+    /// the installation assigns the same ordinal.
+    pub fn retire_text_sites(&self, count: u32) -> Result<()> {
+        self.write_op(|db| {
+            if !db
+                .query(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
+                    [],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                db.execute("DELETE FROM text_sites WHERE idx>=?", [count])?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Reserves a posting index for one installed call site. Its definition
+    /// includes the verified executable, so incompatible keys need a rebuild.
+    pub fn prepare_text_site(
+        &self,
+        index: crate::search::Index,
+        definition: &[u8],
+    ) -> Result<bool> {
+        let ready = self.write_op(|db| {
+            db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
+                      CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
+            let existing = db.query(
+                "SELECT definition FROM text_sites WHERE idx=?",
+                [index.id],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?;
+            if existing.first().is_some_and(|d| d == definition) {
+                return Ok(true);
+            }
+            db.execute("DELETE FROM text_sites WHERE idx=?", [index.id])?;
+            db.execute("DELETE FROM text_classes WHERE idx=?", [index.id])?;
+            Ok(false)
+        })?;
+        if !ready {
+            self.begin_text_rebuild(index)?;
+        }
+        Ok(!ready)
+    }
+
+    pub fn publish_text_site(&self, index: crate::search::Index, definition: &[u8]) -> Result<()> {
+        self.finish_text_rebuild(index)?;
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO text_sites VALUES (?,?)",
+                params![index.id, definition],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Retains the existence and column classes separately so each read
+    /// can join them in its own label dictionary.
+    pub fn text_class(&self, index: crate::search::Index, components: &[u32]) -> Result<u32> {
+        self.write_op(|db| {
+            let bytes = to_bytes(&components)?;
+            db.execute(
+                "INSERT OR IGNORE INTO text_classes(idx,components) VALUES (?,?)",
+                params![index.id, bytes],
+            )?;
+            db.query(
+                "SELECT n FROM text_classes WHERE idx=? AND components=?",
+                params![index.id, bytes],
+                |r| r.get(0),
+            )?
+            .pop()
+            .ok_or(Error::Format("Missing text class"))
+        })
+    }
+}
+
+impl Snapshot<'_> {
+    /// Classes of the nonempty parts in this snapshot.
+    pub fn text_classes(&self, index: crate::search::Index) -> Result<Vec<(u32, Vec<u32>)>> {
+        let parts = self.db.query(
+            "SELECT DISTINCT c.n,c.components FROM search_parts p
+             JOIN text_classes c ON p.conf=c.n AND p.idx=c.idx WHERE p.idx=?",
+            [index.id],
+            |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        parts
+            .into_iter()
+            .map(|(n, v)| Ok((n, from_bytes(&v)?)))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{

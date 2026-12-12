@@ -5,6 +5,15 @@ use super::*;
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub relations: BTreeSet<RelationId>,
+    pub targets: BTreeSet<RelationId>,
+    pub mounted: BTreeSet<ViewId>,
+    pub slots: BTreeSet<views::Slot>,
+    pub remote: BTreeSet<ViewId>,
+    pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
+    pub position: commonfabric_core_kernel::MemoPosition,
+    pub cache: commonfabric_core_exec::demand::Views<
+        Result<views::Output, commonfabric_core_exec::Refusal>,
+    >,
 }
 
 impl Demand {
@@ -16,7 +25,9 @@ impl Demand {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
         let mut relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
-        let mut inputs = view.inputs.clone();
+        let mut slots = BTreeSet::from([(subscription.view, 0)]);
+        let mut mounted = BTreeSet::from([subscription.view]);
+        let mut inputs = BTreeSet::new();
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -24,13 +35,16 @@ impl Demand {
                 continue;
             }
             let template = &plan.templates[&id];
-            inputs.extend(plan.views[&template.view].inputs.iter().cloned());
+
             let mut nodes = vec![&template.root];
             while let Some(node) = nodes.pop() {
                 match node {
                     TemplateNode::Fragment { children } => nodes.extend(children),
-                    TemplateNode::List { view, item, .. } => {
-                        inputs.extend(plan.views[view].inputs.iter().cloned());
+                    TemplateNode::List {
+                        view, item, window, ..
+                    } => {
+                        slots.insert((*view, checked(views::window_id(plan, window))?));
+                        mounted.insert(*view);
                         templates.push(*item);
                     }
                     TemplateNode::Region { arms, default, .. } => {
@@ -45,9 +59,10 @@ impl Demand {
                     } => {
                         nodes.extend(children);
                         for event in events.values() {
+                            if event.prediction == Prediction::ConfirmedOnly {
+                                continue;
+                            }
                             let EventBindingTarget::Handler { handler } = event.target else {
-                                // A runtime-selected verb may read any installed relation.
-                                relations.extend(plan.relations.keys());
                                 continue;
                             };
                             let effects = &plan.handlers[&handler].effects;
@@ -73,9 +88,7 @@ impl Demand {
                             }
                         }
                     }
-                    TemplateNode::Application { .. } | TemplateNode::MemberView { .. } => {
-                        relations.extend(plan.relations.keys())
-                    }
+                    TemplateNode::Application { .. } | TemplateNode::MemberView { .. } => {}
                     TemplateNode::Text { .. } | TemplateNode::Hole { .. } => {}
                 }
             }
@@ -97,12 +110,46 @@ impl Demand {
                 ViewInput::View { view } if views.insert(view) => {
                     inputs.extend(plan.views[&view].inputs.iter().cloned())
                 }
-                ViewInput::Members { .. } => relations.extend(plan.relations.keys()),
+
                 _ => {}
             }
         }
-        include_targets(plan, &mut relations);
+        let mut targets = relations.clone();
+        include_targets(plan, &mut targets);
+        targets.retain(|r| !relations.contains(r));
+        let remote: BTreeSet<_> = mounted
+            .iter()
+            .copied()
+            .filter(|id| {
+                let view = &plan.views[id];
+                view.inputs.iter().any(|i| match i {
+                    ViewInput::Relation { relation }
+                    | ViewInput::BindingRelation { relation, .. }
+                    | ViewInput::NextExpiry { relation } => !relations.contains(relation),
+                    ViewInput::ThroughField { field, target } => {
+                        !relations.contains(&field.relation) || !relations.contains(target)
+                    }
+                    ViewInput::View { .. } | ViewInput::Members { .. } => true,
+                    _ => false,
+                }) || plan.queries[&view.query].nodes.iter().any(|n| {
+                    matches!(
+                        n.operator,
+                        Operator::TextSearch { .. }
+                            | Operator::IndexedSearch { .. }
+                            | Operator::RecomputedSearch { .. }
+                    )
+                })
+            })
+            .collect();
+        slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
+            slots,
+            mounted,
+            targets,
+            remote,
+            controls: Default::default(),
+            position: policy.position,
+            cache: commonfabric_core_exec::demand::Views::new(0, 0),
             subscription,
             relations,
         })
@@ -137,5 +184,68 @@ pub(super) fn include_targets(plan: &ExecutablePlan, relations: &mut BTreeSet<Re
             }
             _ => {}
         }
+    }
+}
+
+impl Demand {
+    /// Follow only references reachable from the local handler image.
+    /// Merely declaring a reference does not subscribe to every target.
+    pub fn support(
+        &self,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        actor: PrincipalId,
+        rows: &[ConfirmedRow],
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+            match value {
+                Stored::Ref(id) => {
+                    ids.insert(*id);
+                }
+                Stored::Array(items) => {
+                    for item in items.iter().flatten() {
+                        collect(item, ids)
+                    }
+                }
+                Stored::Record(fields) => {
+                    for item in fields.values() {
+                        collect(item, ids)
+                    }
+                }
+                Stored::Union(_, Some(item)) => collect(item, ids),
+                _ => {}
+            }
+        }
+        if self.targets.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut pending = BTreeSet::new();
+        for row in rows {
+            for value in row.row.fields.values() {
+                collect(value, &mut pending)
+            }
+        }
+        let mut seen = rows.iter().map(|row| row.row.id).collect::<BTreeSet<_>>();
+        let mut result = Vec::new();
+        while let Some(id) = pending.pop_first() {
+            if !seen.insert(id) {
+                continue;
+            }
+            for &relation in &self.targets {
+                let source = root
+                    .relation(key(plan, relation))
+                    .ok_or("Missing support relation")?;
+                if let Some(row) = source.slot(&id).and_then(|slot| source.row(slot))
+                    && visible(plan, relation, &row, actor)
+                {
+                    for value in row.fields.values() {
+                        collect(value, &mut pending)
+                    }
+                    result.push(ConfirmedRow { relation, row });
+                    break;
+                }
+            }
+        }
+        Ok(result)
     }
 }
