@@ -30,6 +30,7 @@ use crate::{
         ServerMessage,
     },
     session::{ActingSession, Outbound, Session, SessionId},
+    source::{PatternCommand, SaveError},
 };
 
 use admission::{AdmissionState, event_target, send_outcome};
@@ -232,12 +233,14 @@ struct Request<T> {
 }
 
 enum Pending {
+    Pattern(PatternCommand, usize),
     Rule(Box<AdmittedRequest>),
     Event(Request<Box<AdmittedRequest>>),
     View(Request<ClientMessage>),
 }
 
 enum Turn {
+    Pattern(PatternCommand),
     Rule(Box<AdmittedRequest>),
     Events(Vec<(Arc<Session>, AdmittedRequest)>, Work),
     View(Request<ClientMessage>),
@@ -251,7 +254,11 @@ pub(crate) struct Step(Turn, bool);
 
 impl Step {
     pub(crate) fn needs_sync(&self) -> bool {
-        self.1 || matches!(self.0, Turn::Events(..) | Turn::Rule(_))
+        self.1
+            || matches!(
+                self.0,
+                Turn::Events(..) | Turn::Rule(_) | Turn::Pattern(PatternCommand::Install { .. })
+            )
     }
 }
 
@@ -313,6 +320,18 @@ impl Queue {
     pub fn is_ready(&self) -> bool {
         let state = self.state.lock().expect("queue lock");
         !state.stopping && !state.done
+    }
+
+    /// Orders source reads and verified installations with subscription changes.
+    pub(crate) fn pattern(&self, command: PatternCommand, size: usize) -> Result<(), SaveError> {
+        let mut state = self.state.lock().expect("queue lock");
+        if state.done || state.stopping || self.full(&state, size) {
+            return Err(SaveError::Busy);
+        }
+        state.queued_bytes += size;
+        state.pending.push_back(Pending::Pattern(command, size));
+        self.wake.notify_one();
+        Ok(())
     }
 
     pub fn request(
@@ -625,6 +644,13 @@ impl Queue {
                 };
                 state.queued_bytes -= request.byte_len();
                 Turn::Rule(request)
+            }
+            Some(Pending::Pattern(..)) => {
+                let Some(Pending::Pattern(command, size)) = state.pending.pop_front() else {
+                    unreachable!()
+                };
+                state.queued_bytes -= size;
+                Turn::Pattern(command)
             }
             Some(Pending::View(_)) => {
                 let Some(Pending::View(request)) = state.pending.pop_front() else {

@@ -106,7 +106,7 @@ impl Read<'_> {
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &mut Demand,
         worlds: &mut Worlds,
-    ) -> HostResult<views::Image> {
+    ) -> HostResult<(views::Image, BTreeSet<PlanHash>)> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
@@ -154,6 +154,7 @@ impl Read<'_> {
                 .map(|id| (*id, views::Output::default()))
                 .collect::<views::Image>();
             let mut reader = self.store.reader()?;
+            let mut applied = BTreeSet::new();
             let walk = reader.read(|snapshot| {
                 let postings = self.sites.get(&plan.header.lineage).map(|sites| {
                     commonfabric_core_exec::eval::postings::Postings {
@@ -307,7 +308,7 @@ impl Read<'_> {
                         .rows)
                 });
                 if walk.is_ok() {
-                    demand.children.extend(provider.dependencies(&result));
+                    applied = provider.dependencies(&result);
                 }
                 Ok(walk)
             })?;
@@ -323,7 +324,7 @@ impl Read<'_> {
             checked(views::check(
                 evaluator, request, display, &result, dictionary,
             ))?;
-            Ok(result)
+            Ok((result, applied))
         })();
         world.rows.extend(saved);
         result

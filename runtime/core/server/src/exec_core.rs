@@ -898,7 +898,7 @@ impl BrowserBindings {
         }
         let session = browser(&self.connections, actor);
         let mut cold = Worlds::default();
-        let projected = projection::Read {
+        let (projected, applied) = projection::Read {
             sites: &self.sites,
             assets: &self.assets,
             members: &self.seed.members,
@@ -933,8 +933,9 @@ impl BrowserBindings {
             session,
             demand: BTreeMap::new(),
         });
+        demand.applied = applied;
         let plans = self.assets.delivery(
-            std::iter::once(hash).chain(demand.children.iter().copied()),
+            std::iter::once(hash).chain(demand.children.union(&demand.applied).copied()),
             &request.held_plan_hashes,
         )?;
         let pos = read.sequencer.durable();
@@ -993,6 +994,7 @@ impl BrowserBindings {
             let mut classes = BTreeMap::new();
             let mut states = Vec::new();
             let mut new_children = BTreeSet::new();
+            let mut applied_updates = Vec::new();
 
             let mut frame = client::Frame {
                 sequence: 1,
@@ -1074,8 +1076,7 @@ impl BrowserBindings {
                     demand.cache.park();
                 }
                 if !demand.remote.is_empty() {
-                    let previous_children = demand.children.clone();
-                    let current = projection::Read {
+                    let (current, applied) = projection::Read {
                         sites: &self.sites,
                         assets: &self.assets,
                         members: &self.seed.members,
@@ -1089,7 +1090,13 @@ impl BrowserBindings {
                         store: seq.store(),
                     }
                     .project(&verified, demand, worlds)?;
-                    new_children.extend(demand.children.difference(&previous_children).copied());
+                    new_children.extend(
+                        applied
+                            .difference(&demand.applied)
+                            .filter(|hash| !demand.children.contains(hash))
+                            .copied(),
+                    );
+                    applied_updates.push((sub, applied));
                     let changes = views::diff(
                         peer.recipient.views(sub).ok_or("Missing previous output")?,
                         &current,
@@ -1156,6 +1163,9 @@ impl BrowserBindings {
                 return Err("Expected frame".into());
             };
             peer.recipient = delivery.into_recipient();
+            for (sub, applied) in applied_updates {
+                peer.demand.get_mut(&sub).expect("active demand").applied = applied;
+            }
             Ok(FrameDelivery {
                 dictionaries: reply.dictionaries,
                 deltas: reply.deltas,
@@ -1174,6 +1184,18 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
+        let Some(peer) = self.peers.get(&actor.id).filter(|peer| peer.actor == actor) else {
+            return false;
+        };
+        let roots = peer.demand.values().flat_map(|d| {
+            std::iter::once(d.subscription.plan).chain(d.children.union(&d.applied).copied())
+        });
+        self.assets
+            .delivery_hashes(roots)
+            .is_ok_and(|plans| plans.contains(&hash))
+    }
+
     fn preinstall(&mut self, store: &Store) -> HostResult<()> {
         self.preflight(store)
     }
@@ -1557,6 +1579,11 @@ impl Bindings for BrowserBindings {
 /// A binding supplies the host environment for a verified plan. The space
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
+    /// Checks the session's live subscriptions, including cached dependencies.
+    fn may_receive_plan(&self, _actor: ActingSession, _hash: PlanHash) -> bool {
+        false
+    }
+
     fn text_sites(&self) -> text::Sites {
         Default::default()
     }
@@ -1673,6 +1700,10 @@ impl<B: Bindings> ExecSpaceCore<B> {
 }
 
 impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
+    fn may_receive_plan(&self, actor: ActingSession, hash: PlanHash) -> bool {
+        self.bindings.may_receive_plan(actor, hash)
+    }
+
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
         self.bindings.preinstall(store)?;
         self.assets.install(store)?;

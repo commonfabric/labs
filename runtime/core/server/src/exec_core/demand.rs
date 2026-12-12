@@ -8,6 +8,8 @@ pub(super) struct Demand {
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
     pub children: BTreeSet<PlanHash>,
+    // Dynamic providers in the last successfully released projection.
+    pub applied: BTreeSet<PlanHash>,
     pub member_views: BTreeMap<InterfaceId, BTreeSet<ViewId>>,
     pub slots: BTreeSet<views::Slot>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
@@ -168,6 +170,7 @@ impl Demand {
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
             children: children_plans,
+            applied: BTreeSet::new(),
             member_views,
             slots,
             mounted,
