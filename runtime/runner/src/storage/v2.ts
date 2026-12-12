@@ -8291,7 +8291,8 @@ export class SpaceReplica
     await session.viewSetSync(views, ({ view, precedingSyncs, sync }) => {
       if (this.#closed) return;
       this.#watchView = view;
-      for (const frame of [...precedingSyncs, sync]) {
+      for (const received of [...precedingSyncs, sync]) {
+        const frame = this.#withoutLocalSessionDocuments(received);
         this.#applySessionSync(
           isCurrent() ? frame : { ...frame, viewPlans: undefined },
           "integrate",
