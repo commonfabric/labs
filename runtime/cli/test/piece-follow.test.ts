@@ -7,6 +7,7 @@
 
 import { expect } from "@std/expect";
 import { ValidationError } from "@cliffy/command";
+import { entityRefFromString } from "@commonfabric/data-model/cell-rep";
 
 import { PieceSourceChangedError } from "@commonfabric/piece/ops";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -22,6 +23,9 @@ import {
   ServedLifecycleError,
 } from "../lib/pattern-lifecycle.ts";
 import { argv, cf, stripAnsi } from "./utils.ts";
+
+/** The id the stand-in's open names the piece by. */
+const PIECE_ID = `fid1:${"P".repeat(43)}`;
 
 const BASE_OPTIONS = {
   apiUrl: "http://127.0.0.1:8000",
@@ -61,14 +65,30 @@ describe("cf piece follow", () => {
       const served = {
         runtime: { experimental: { serverExecution: true } },
         getSpace: () => BASE_OPTIONS.space,
+        // The cell an open returns names the piece by `PIECE_ID`, at the
+        // instance the open asked for.
         getPieceCell: (
           id: string,
           _open: unknown,
           _schema: unknown,
           scope?: string,
-        ) => Promise.resolve({ id, ...(scope === undefined ? {} : { scope }) }),
+        ) =>
+          Promise.resolve({
+            id,
+            ...(scope === undefined ? {} : { scope }),
+            entityId: entityRefFromString(PIECE_ID),
+            getAsNormalizedFullLink: () => ({
+              space: BASE_OPTIONS.space,
+              id: `of:${PIECE_ID}`,
+              path: [],
+              ...(scope === undefined || scope === "space" ? {} : { scope }),
+            }),
+          }),
         getResult: (cell: { id: string; scope?: string }) => ({
-          resultOf: cell,
+          resultOf: {
+            id: cell.id,
+            ...(cell.scope === undefined ? {} : { scope: cell.scope }),
+          },
         }),
         get: () => {
           throw new Error("must not reach the client-side repoint");
@@ -121,12 +141,14 @@ describe("cf piece follow", () => {
         expect(result).toEqual({ status: "applied" });
         expect(sent).toEqual([{
           space: BASE_OPTIONS.space,
-          piece: "of:profile",
+          piece: PIECE_ID,
           origin: "system:system/x.tsx",
           expectedPattern: { identity: "abc", symbol: "default" },
           expectedRevision: null,
         }]);
-        expect(pulled).toEqual([{ resultOf: { id: "of:profile" } }]);
+        expect(pulled).toEqual([
+          { resultOf: { id: "of:profile", scope: "space" } },
+        ]);
       });
 
       it("sends the override, and reports the incompatibility it accepted", async () => {
@@ -248,7 +270,7 @@ describe("cf piece follow", () => {
           );
           expect(result).toEqual({ status: "applied" });
         }
-        const piece = { space: BASE_OPTIONS.space, piece: "of:profile" };
+        const piece = { space: BASE_OPTIONS.space, piece: PIECE_ID };
         const origin = "system:system/x.tsx";
         expect(sent).toEqual([
           { ...piece, scope: "user", origin },

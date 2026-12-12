@@ -16,6 +16,7 @@ import { pieceId } from "@commonfabric/piece";
 import type { DID } from "@commonfabric/identity/did";
 import { PieceController, PiecesController } from "@commonfabric/piece/ops";
 import {
+  type Cell,
   getPieceSourceSnapshot,
   Runtime,
   type RuntimeProgram,
@@ -54,7 +55,11 @@ import {
   viewPieceFromCommand,
 } from "../commands/piece.ts";
 import { readSourcePin } from "../lib/bulk.ts";
-import { checkPiecePattern, setPiecePattern } from "../lib/piece.ts";
+import {
+  checkPiecePattern,
+  followPieceSource,
+  setPiecePattern,
+} from "../lib/piece.ts";
 import { resetWriteReceipts } from "../lib/write-receipt.ts";
 
 const signer = await Identity.fromPassphrase("piece-command-actions");
@@ -1018,6 +1023,118 @@ describe("piece-command-actions", () => {
 
         expect(sent.map((body) => body.piece)).toEqual([card.id]);
         expect(JSON.parse(out[0]).piece).toBe(card.id);
+      } finally {
+        await servedRuntime.dispose();
+        await servedStorage.close();
+        await Deno.remove(directory, { recursive: true });
+      }
+    });
+
+    it("sends `setsrc` and `follow` through a space slot to the user instance it redirects to, and records the version under that piece", async () => {
+      // A slot in the space holding a link to the signer's user instance of a
+      // piece whose space instance runs too: the two instances share an id,
+      // so a request naming the id without the scope changes the wrong one.
+      const pattern = await runtime.patternManager.compilePattern(CARD, {
+        space,
+      });
+      const address = runtime.getCell(space, "a user piece behind a slot")
+        .getAsNormalizedFullLink().id;
+      const userCell = runtime.getCellFromEntityId(
+        space,
+        address,
+        [],
+        undefined,
+        undefined,
+        "user",
+      );
+      await runtime.runSynced(userCell, pattern, {});
+      const id = pieceId(userCell);
+      await runtime.runSynced(
+        runtime.getCellFromEntityId(space, address),
+        pattern,
+        {},
+      );
+      const slot = runtime.getCell(space, "a slot to the user piece");
+      const write = await runtime.editWithRetry((tx) =>
+        slot.withTx(tx).set(userCell.getAsLink())
+      );
+      expect(write.error).toBeUndefined();
+      await pieces.synced();
+      const slotId = entityRefToString(slot.entityId);
+      const ref = runtime.patternManager.getArtifactEntryRef(pattern)!;
+      const servedStorage = EmulatedStorageManager.connectTo(server, {
+        as: signer,
+      });
+      const sent: Record<string, unknown>[] = [];
+      const servedRuntime = new Runtime({
+        apiUrl: new URL("http://localhost:9999"),
+        storageManager: Object.assign(servedStorage, {
+          serverFlags: () =>
+            Promise.resolve({
+              patternLifecycleScopes: true,
+              patternLifecycleOrigins: true,
+            }),
+          runPatternLifecycle: (
+            _space: unknown,
+            verb: string,
+            body: Record<string, unknown>,
+          ) => {
+            sent.push({ verb, ...body });
+            return Promise.resolve({
+              pieceId: body.piece,
+              pattern: ref,
+              revisionId: "revision-served",
+              seq: 1,
+              detachedOrigin: null,
+              origin: body.origin ?? null,
+              ...(body.scope === undefined ? {} : { scope: body.scope }),
+            });
+          },
+        }),
+        experimental: { serverExecution: true },
+      });
+      const servedPieces = new PiecesController(
+        createSession({ identity: signer, spaceDid: space }),
+        servedRuntime,
+      );
+      const directory = await Deno.makeTempDir();
+      const mainPath = join(directory, "main.tsx");
+      await Deno.writeTextFile(mainPath, CARD.files[0].contents);
+      const refreshed: unknown[] = [];
+      const served = {
+        ...deps,
+        loadPieces: () => Promise.resolve(servedPieces),
+        pullServed: (_pieces: PiecesController, result: Cell<unknown>) => {
+          refreshed.push(result.getAsNormalizedFullLink().scope ?? "space");
+          return Promise.resolve();
+        },
+      };
+      const config = {
+        apiUrl: "http://localhost:9999",
+        identity: "/nonexistent/keyfile",
+        space,
+        piece: slotId,
+      };
+      try {
+        await servedPieces.synced();
+        const recorded: string[] = [];
+
+        const update = await setPiecePattern(
+          config,
+          { mainPath },
+          { onDeployed: (deployed) => recorded.push(deployed.piece.id) },
+          served,
+        );
+        await followPieceSource(config, `cf:of:${id}`, {}, served);
+
+        expect(sent.map(({ verb, piece, scope }) => ({ verb, piece, scope })))
+          .toEqual([
+            { verb: "setsrc", piece: id, scope: "user" },
+            { verb: "follow", piece: id, scope: "user" },
+          ]);
+        expect(update.pieceId).toBe(id);
+        expect(recorded).toEqual([id]);
+        expect(refreshed).toEqual(["user", "user"]);
       } finally {
         await servedRuntime.dispose();
         await servedStorage.close();
