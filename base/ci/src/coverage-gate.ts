@@ -6,16 +6,17 @@
  * unit of each set whose gate the plan chose, with coverage turned on, and
  * each writes one report per set. This adds those reports up per set,
  * scores each set over its member's own lines, and compares the count
- * against what the same set measured at the newest `main` commit the
- * branch contains, which the manifest carries; on the default branch, it
- * compares against what the parent commit's own run measured. A rise
- * fails the gate, unless the pull request's description accepts it.
+ * against what the same set measured at the newest commit of the default
+ * branch that the change's branch contains, which the manifest carries; on
+ * the default branch, it compares against what the parent commit's own run
+ * measured. A rise fails the gate, unless the pull request's description
+ * accepts it.
  *
  * Which gates were chosen is worked out here by packing each platform's
  * plan as its lanes packed it, from the same tree, the same manifest, and
  * the count and words the job counting the lanes handed them, rather than
- * read out of what a lane reported. Two answers to that question would let a lane
- * talk this into judging something it did not measure, or into skipping
+ * read out of what a lane reported. Two answers to that question would let a
+ * lane talk this into judging something it did not measure, or into skipping
  * something it did.
  *
  * Every gate it judges is recorded as a test, so that the publisher scores
@@ -313,7 +314,7 @@ export interface SetVerdict {
   /** What this run measured, absent where no report measured the set. */
   uncoveredLines?: number;
 
-  /** The `main` run this is compared against. */
+  /** The run of the default branch this is compared against. */
   baseline?: { commit: string; uncoveredLines: number };
 
   /** Lines the pull request's description accepts for this member. */
@@ -442,8 +443,8 @@ export async function nearestBaseline(
  * set, and it is reported as such rather than failed.
  *
  * Four verdicts compare nothing. A set with no baseline is one nothing has
- * measured on `main` yet, and the first pull request to reach a new
- * package should not inherit the whole of that package's debt. A run with
+ * measured on the default branch yet, and the first pull request to reach a
+ * new package should not inherit the whole of that package's debt. A run with
  * a failing test measures coverage through that failure, and so does a
  * set a lane marked as measured through one it excused: either says
  * nothing about whether the change was tested. And a set no report

@@ -823,9 +823,9 @@ object in the store was authored under the write-access group's trust;
 trusted the same way a same-repository branch's is, and what the flag
 still tells a consumer is that the run executed unmerged pull-request
 code. Consumers that feed decisions read `submissions/ci/` only, and
-take baselines from runs of the head of `main` — `event` `"push"`,
-`"schedule"`, `"workflow_dispatch"` or `"workflow_run"` on branch `main` —
-whose code the tree itself carries. A
+take baselines from runs of the head of the default branch of the repository
+the records are of — `event` `"push"`, `"schedule"`, `"workflow_dispatch"` or
+`"workflow_run"` on that branch — whose code the tree itself carries. A
 `local/<username>/` prefix attributes records to the key's named holder
 under the trust of the repository's write-access group, since the minting
 workflow's username input lets any member mint for any username, with the
@@ -836,9 +836,9 @@ weights, failure-rate-driven selection — must additionally see that an
 identity it has no fresh records for runs: records exist only for tests
 that ran, so a selector that never re-runs the unselected starves its own
 data, and a renamed test is an unknown identity until an alias line lands.
-A consumer whose own runs on `main` run every identity meets this there
-for anything `main` already holds, and need only force in elsewhere what
-`main` does not.
+A consumer whose own runs on the default branch run every identity meets
+this there for anything that branch already holds, and need only force in
+elsewhere what it does not.
 
 Test selection reads `submissions/local/` as well, and weighs a failure
 seen there above one seen in continuous integration. That is a deliberate
