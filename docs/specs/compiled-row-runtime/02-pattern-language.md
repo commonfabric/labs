@@ -644,18 +644,25 @@ a checker of its own, by the rules of this section.
   `Vector`, `PatternRef`, and the type a guard narrows to are types of the
   authoring module, and each has the meaning its own requirement gives it.
   `null` is in a type only where LANG-97 allows it. Every other form of
-  type is outside the language: an intersection, a conditional type, a
-  mapped type that LANG-101 does not name, a template literal type, an
-  index signature, `keyof`, a union that is none of the three in the
-  table, a function type in any other position, `object`, `symbol`, and a
-  class.
+  type is outside the language: an intersection that LANG-101 does not
+  compute, a conditional type, a mapped type that LANG-101 does not name,
+  a template literal type, an index signature, `keyof`, a union that is
+  none of the three in the table, a function type in any other position,
+  `object`, `symbol`, and a class.
 - **LANG-101.** A type alias and an interface, generic or not, are
   expanded where they are used, and an interface that extends another has
   the fields of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
   over a record or a row type, with their keys written as string literals,
-  are computed by their definitions. `T["field"]` with a constant key is
-  the field's type, and `typeof name` is the type of the binding. A type
-  refers to itself only through a row type, where the use is a reference.
+  are computed by their definitions. `A & B`, where each operand is a
+  record type or a row type, is the record type with the fields of both,
+  which is the type of an interface that extends both, and a field that
+  both operands declare has the same type in each. It lets a handler
+  state the fields it takes as the fields a helper reads together with
+  the fields the handler writes. An intersection with any other operand,
+  or one whose operands give a field two types, is outside the language.
+  `T["field"]` with a constant key is the field's type, and `typeof name`
+  is the type of the binding. A type refers to itself only through a row
+  type, where the use is a reference.
 - **LANG-102.** These positions carry a written type: a parameter of a
   function, unless the function is a callback in a position that gives its
   parameters a type; the type arguments of `handler` and `pattern`
@@ -1019,15 +1026,18 @@ implementation plan sets out.
 - **T-LANG-21. Types and inference.** Each rule of LANG-100 to LANG-110
   has a fixture the compiler accepts and one it rejects with "Unresolved
   type" or "Type error" at the stated location. The rejected fixtures
-  include each excluded form of type; a parameter with no written type; an
-  empty array literal that no expected type reaches; a function that
-  calls itself with no written result; a generic call whose matching
-  leaves a type parameter open, which compiles once the argument is
-  written; an object literal with a field its expected type lacks; an
-  array assigned to a mutable array of a wider element type; a read after
-  a narrowing was ended by an assignment, by a write, and by a call of a
-  helper that writes; an overload declaration; and `enum`. Each accepted
-  fixture passes plain evaluation.
+  include each excluded form of type; an intersection of a string with a
+  record, one of a record with a union, and one of two records that give
+  one field two types; a parameter with no written type; an empty array literal that no expected type reaches;
+  a function that calls itself with no written result; a generic call
+  whose matching leaves a type parameter open, which compiles once the
+  argument is written; an object literal with a field its expected type
+  lacks; an array assigned to a mutable array of a wider element type; a
+  read after a narrowing was ended by an assignment, by a write, and by a
+  call of a helper that writes; an overload declaration; and `enum`. The
+  accepted
+  fixtures include an intersection of two records, which has the plan
+  type of the interface that extends both. Each accepted fixture passes plain evaluation.
 
 ## Interfaces to other modules
 
