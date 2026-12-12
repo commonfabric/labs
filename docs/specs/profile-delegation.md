@@ -411,8 +411,8 @@ since the delegations are already in their final form.
 `prf` is inside the signed invocation, so the proof set is bound to the
 signature: a relay cannot add, drop, or reorder proofs without invalidating the
 open. The proofs travel outside the signature because they are signed by their
-own issuers, and because the same chain is presented on every open and reopen,
-so the server will usually already hold it.
+own issuers. Every open and reopen carries them whole, since the server keeps
+none of a chain's bytes between opens.
 
 An open that names a connection-authenticated `principal` in place of a
 signature carries `proofs` on the open as well, since proofs are per space and
@@ -480,9 +480,17 @@ scope partitions, commit attribution, the `principal` column, presence, or
 identity, as it is today. This is the "act as our core identity" half of the
 design, and it is what keeps the runtime at one identity per process.
 
-The server records the chain with the open: the `authorization` table already
-holds the open's authorization by reference, and the proofs are part of it. That
-is the audit trail the verifiable-execution spec asks for ("if UCANs are
+The server keeps a verified chain only as far as the session needs it: the root
+issuer, the issuers in chain order, and the earliest expiry, held on the session
+in memory and derived again at each open. It writes neither the chain's bytes
+nor its CIDs to the space's store, and nothing of an open reaches the
+`authorization` table: the protocol defers storing a commit's invocation and
+authorization
+([`memory-v2/04-protocol.md`](memory-v2/04-protocol.md) §4.2.1). So the
+server sees which core identity a profile delegates to at each open, and keeps
+no copy of the delegation once the session that presented it ends. Storing the
+proofs with what they authorized is not built, and it is what would give the
+audit trail the verifiable-execution spec asks for ("if UCANs are
 present, verify them and ensure consistency with ACL",
 [`verifiable-execution/05-log-and-authorization.md`](verifiable-execution/05-log-and-authorization.md)
 §9.5).
@@ -533,8 +541,8 @@ identity, and the server admits the core identity to the profile on the strength
 of a delegation that only the server and the user ever see. The link between the
 profile and the core identity is then visible to:
 
-- the server operator, who sees the proof on every open and holds it in the
-  authorization table;
+- the server operator, who sees the proof on every open and holds the chain's
+  issuers for as long as the session lives;
 - anyone who can read the profile space's commits, which record the core
   identity as the committing principal;
 - anyone who reads the owner-integrity labels on the profile's fields, which
@@ -597,8 +605,9 @@ the emergency it is named for.
   contains a listed CID, and a commit that touches the document sweeps the
   space's open sessions the way an access-list commit does
   (`#revokeDeauthorizedSessions`), ending every session whose chain contains a
-  CID the document now lists; the server already records each session's chain
-  with its authorization, so it knows which. A listed CID refuses every chain
+  CID the document now lists. To know which, the server holds the CIDs of each
+  session's chain on the session, beside the chain's issuers; it holds the
+  issuers and not yet the CIDs. A listed CID refuses every chain
   through that delegation, so revoking a link cuts off everything delegated
   onward from it. The issuer knows what it issued from its Home:
   `cf delegation issue` records each delegation's CID, audience, space, and
@@ -789,7 +798,8 @@ of this design.
 | Delegation codec: DAG-CBOR envelope, CID, varsig; issue and verify | a new module in `base/identity`, in-house for the closed shape, with reference test vectors |
 | Verify a signed open; add chain verification and root-issuer output | `runtime/memory/v2/session-open-auth.ts` |
 | Resolve the session capability for the root issuer | `runtime/memory/v2/server.ts`, session.open admission beside the `actingAs` binding |
-| Persist the proofs with the open's authorization | `runtime/memory/v2/engine.ts`, `authorization` table |
+| Hold a session's chain: its root issuer, its issuers, and its earliest expiry | `SessionState` in `runtime/memory/v2/session-registry.ts`, and the session handle in `runtime/memory/v2/server.ts` |
+| Hold the CIDs of a session's chain for the revocation sweep; store an open's proofs for audit | `SessionState` in `runtime/memory/v2/session-registry.ts` for the sweep, and the `authorization` table in `runtime/memory/v2/engine.ts` for audit; neither is built |
 | Home predicate by declared kind beside self-ownership | the acting-as binding in `runtime/memory/v2/server.ts`, and the root ensure's `isHomeSpace` in `runtime/runner/src/executor/space-server.ts` |
 | Create a space that owns itself; sign the delegation before the key is dropped | `StorageManager.createSelfOwnedSpace` in `runtime/runner/src/storage/v2.ts`; `inSpace(..., { selfOwned: true })` through `Runtime.createSpace` |
 | Record the delegation in the calling space, beside the allocation | `Runtime.resolveInSpaceNameSync`, under `delegationsCause` |
