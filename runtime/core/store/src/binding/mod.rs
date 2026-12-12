@@ -13,7 +13,6 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
     fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -24,6 +23,7 @@ use commonfabric_core_ir::plan::{
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
+use crate::park::{lock, wal};
 use crate::schema::{
     Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout, table,
 };
@@ -72,6 +72,14 @@ pub enum Error {
     /// A failed commit may be recovered because WAL cleanup was unconfirmed.
     CommitOutcomeIndeterminate,
 
+    /// Another store holds the space writer lock.
+    SpaceLocked,
+
+    /// A complete WAL header or frame failed validation.
+    WalCorrupt {
+        offset: u64,
+    },
+
     CheckpointBusy,
     CheckpointClosed,
 }
@@ -95,6 +103,8 @@ impl fmt::Display for Error {
             Self::CommitOutcomeIndeterminate => {
                 formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
             }
+            Self::SpaceLocked => formatter.write_str("The space is locked by another writer"),
+            Self::WalCorrupt { offset } => write!(formatter, "Corrupt SQLite WAL at byte {offset}"),
             Self::CheckpointBusy => {
                 formatter.write_str("A read snapshot is holding back the WAL checkpoint")
             }
@@ -190,16 +200,31 @@ pub struct Store {
     path: PathBuf,
     page_size: u64,
     readers: Arc<ReadGate>,
+    _lock: lock::SpaceLock,
 }
 
 impl Store {
     /// Opens a file-backed space and initializes the format if it is new.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_owned();
+        let store = Self::open_locked(path.as_ref(), None, false)?;
+        store.take_work();
+        Ok(store)
+    }
+
+    pub(crate) fn open_locked(path: &Path, generation: Option<u64>, managed: bool) -> Result<Self> {
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("lock")?;
+        let (path, lock) = lock::acquire(path)?;
+        wal::validate(&path)?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("database")?;
         let db = Database::open(
             &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
         )?;
+        if managed {
+            db.keep_wal_on_close()?;
+        }
         let mode = db.query("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         })?;
@@ -217,6 +242,8 @@ impl Store {
         db.db
             .pragma_update(None, "journal_size_limit", wal_bound_bytes(page_size))?;
         probe::watch_wal(&db.db);
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("format and generation")?;
         transaction(&db, page_size, |db| {
             db.batch(METADATA)?;
             db.execute(
@@ -237,11 +264,19 @@ impl Store {
                 "INSERT OR IGNORE INTO meta (k, v) VALUES ('store_instance_id', randomblob(32))",
                 [],
             )?;
-            db.identity()?;
+            let identity = db.identity()?;
+            if generation.is_some_and(|expected| expected != identity.generation) {
+                return Err(Error::Format(
+                    "Requested generation differs from the store generation",
+                ));
+            }
+            crate::sequencer::check_positions(db)?;
             Ok(())
         })?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("catalog")?;
         let catalog = Catalog::load(&db)?;
-        let checkpointer = Checkpointer::start(&path)?;
+        let checkpointer = Checkpointer::start(&path, managed)?;
         let store = Self {
             db,
             checkpointer,
@@ -249,11 +284,11 @@ impl Store {
             path,
             page_size,
             readers: Arc::default(),
+            _lock: lock,
         };
         if store.wal_bytes()? >= wal_bound_bytes(page_size) {
             store.reset_wal()?;
         }
-        store.db.take_work();
         Ok(store)
     }
 
@@ -358,9 +393,7 @@ impl Store {
 
     /// Returns the current allocated WAL file length.
     pub fn wal_bytes(&self) -> Result<u64> {
-        let mut wal = OsString::from(self.path.as_os_str());
-        wal.push("-wal");
-        match std::fs::metadata(wal) {
+        match std::fs::metadata(lock::sidecar(&self.path, "-wal")) {
             Ok(metadata) => Ok(metadata.len()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
             Err(error) => Err(error.into()),
@@ -378,6 +411,24 @@ impl Store {
         self.checkpointer.truncate()?;
         self.readers.close();
         Ok(())
+    }
+
+    /// Checkpoints and releases the writer only after the directory is updated.
+    pub(crate) fn checkpoint_for_park(&self) -> Result<()> {
+        let _pause = self.readers.pause()?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("before park checkpoint");
+        self.checkpointer.restart()?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("after park checkpoint");
+        Ok(())
+    }
+
+    pub(crate) fn restart_wal_for_wake(&self) -> Result<()> {
+        // SQLite can rebuild its shared-memory index after close, losing the
+        // old backfill mark. Establish it before the new writer epoch commits
+        // so background checkpointing cannot restart the first request's WAL.
+        self.checkpointer.restart()
     }
 
     pub(crate) fn db(&self) -> &Database {
@@ -558,7 +609,13 @@ fn transaction<T>(
         WAL_BATCH_FRAMES,
     )?;
     let result = match f(db) {
-        Ok(output) => db.run(|_| Ok(tx.commit()?)).map(|()| output),
+        Ok(output) => {
+            #[cfg(all(test, unix))]
+            crate::park::fault::before_commit();
+            #[cfg(all(test, unix))]
+            let _io = crate::crash_tests::io::Trace::writer(&db.db);
+            db.run(|_| Ok(tx.commit()?)).map(|()| output)
+        }
         Err(error) => {
             if !db.db.is_autocommit() {
                 db.run(|_| Ok(tx.rollback()?))?;

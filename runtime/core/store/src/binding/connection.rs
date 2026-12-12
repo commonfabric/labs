@@ -4,7 +4,9 @@
 
 use std::{cell::Cell, path::Path, time::Duration};
 
-use rusqlite::{Connection, OpenFlags, Params, Row, StatementStatus, types::ValueRef};
+use rusqlite::{
+    Connection, OpenFlags, Params, Row, StatementStatus, config::DbConfig, types::ValueRef,
+};
 
 use super::{Result, probe};
 
@@ -60,11 +62,20 @@ impl Database {
             db.pragma_update(None, "fullfsync", true)?;
             db.pragma_update(None, "checkpoint_fullfsync", true)?;
         }
-        probe::take_page_reads(&db)?;
+        let pages_read = probe::take_page_reads(&db)?;
         Ok(Self {
             db,
-            work: Cell::default(),
+            work: Cell::new(Work {
+                pages_read,
+                ..Work::default()
+            }),
         })
+    }
+
+    pub(super) fn keep_wal_on_close(&self) -> Result<()> {
+        self.db
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        Ok(())
     }
 
     pub(super) fn take_work(&self) -> Work {

@@ -25,7 +25,7 @@ pub struct Header {
     pub batch: u64,
     pub generation: u64,
     pub space_position: u64,
-    /// Positions reached by the partitions this batch touched, including zero.
+    /// Positions of all partitions, including zero. Older records hold only touched partitions.
     pub partition_positions: BTreeMap<u32, u64>,
     pub coarse_time_ms: i64,
 }
@@ -270,4 +270,4 @@ fn restore_row(id: [u8; 32], prior: PriorRow, fields: BTreeMap<u32, Value>) -> R
 }
 
 pub(crate) use codec::visibility::encode_index;
-pub(crate) use history::{capture, head_batch, meta, read_batch_from, sql_position};
+pub(crate) use history::{capture, head_batch, meta, read_head_header, sql_position};

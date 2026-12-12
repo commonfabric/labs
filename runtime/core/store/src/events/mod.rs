@@ -10,7 +10,13 @@ use std::{
     num::NonZeroU64,
 };
 
-use crate::binding::{Result, Store, Writer};
+use rusqlite::types::ValueRef;
+
+use crate::{
+    binding::{Result, Store, Writer},
+    log::LoggedArgument,
+    sequencer::QueuedEvent,
+};
 
 use self::ingress::Ingress;
 pub use self::rows::{complete_internal, enqueue_internal, pending_internal};
@@ -76,6 +82,28 @@ impl AdmittedEvent {
     /// Returns the invocation site to execute.
     pub fn target(&self) -> EventTarget {
         self.target
+    }
+
+    /// Adds the handler inputs to this event's admitted identity.
+    pub fn queue(
+        self,
+        plan_hash: [u8; 32],
+        arguments: Vec<LoggedArgument>,
+        evidence: Option<Vec<u8>>,
+        admitted_at_ms: i64,
+        random_seed: [u8; 32],
+    ) -> QueuedEvent {
+        QueuedEvent {
+            ingress: self.ingress,
+            principal: self.principal.0,
+            target: self.target.encode(),
+            retry_key: self.retry_key,
+            plan_hash,
+            arguments,
+            evidence,
+            admitted_at_ms,
+            random_seed,
+        }
     }
 }
 
@@ -192,6 +220,10 @@ impl<'journal> EventAdmission<'journal> {
         &self.store
     }
 
+    pub(crate) fn store_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
+
     /// Ends admission and returns the store to the host for parking or setup.
     pub fn into_store(self) -> Store {
         self.store
@@ -266,6 +298,29 @@ impl<'journal> EventAdmission<'journal> {
             principal,
             target,
         })
+    }
+
+    /// Runs a sequencing turn and evicts its retry scopes once durable.
+    pub(crate) fn commit_queued<T>(
+        &mut self,
+        events: Vec<QueuedEvent>,
+        commit: impl FnOnce(&mut Store, Vec<QueuedEvent>) -> Result<T>,
+    ) -> Result<T> {
+        let mut retries = Vec::new();
+        for event in &events {
+            if let Some(key) = &event.retry_key {
+                retries.push(RetryScope {
+                    principal: PrincipalId(event.principal),
+                    target: EventTarget::decode(ValueRef::Blob(&event.target))?,
+                    key: key.clone(),
+                });
+            }
+        }
+        let result = commit(&mut self.store, events)?;
+        for retry in retries {
+            self.retries.remove(&retry);
+        }
+        Ok(result)
     }
 
     /// Writes the batch and its external outcomes in the same synced

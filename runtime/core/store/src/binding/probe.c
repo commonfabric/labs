@@ -134,7 +134,19 @@ static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64
         observed->wal_limit_hit = 1;
         return SQLITE_FULL;
     }
-    int result = observed->methods->xWrite(underlying(file), buffer, size, offset);
+    sqlite3_file *inner = underlying(file);
+    if (observed->wal_frame_size != 0 && offset == 0 && size == WAL_HEADER_SIZE) {
+        // A new header starts a cycle after SQLite has checkpointed the old
+        // one. Remove its frames before any offset can be partly overwritten.
+        sqlite3_int64 length = 0;
+        int rc = observed->methods->xFileSize(inner, &length);
+        if (rc != SQLITE_OK) return rc;
+        if (length != 0) {
+            rc = observed->methods->xTruncate(inner, 0);
+            if (rc != SQLITE_OK) return rc;
+        }
+    }
+    int result = observed->methods->xWrite(inner, buffer, size, offset);
     if (result == SQLITE_OK) {
         bytes_written += (uint64_t)size;
 #ifdef __APPLE__

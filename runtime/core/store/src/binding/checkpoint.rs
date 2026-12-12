@@ -20,7 +20,10 @@ pub(super) const BACKPRESSURE_PAGES: u32 = 512;
 
 enum Request {
     Passive,
-    Truncate(SyncSender<Result<()>>),
+    Reset {
+        truncate: bool,
+        reply: SyncSender<Result<()>>,
+    },
     Work(SyncSender<Work>),
 }
 
@@ -30,8 +33,11 @@ pub(super) struct Checkpointer {
 }
 
 impl Checkpointer {
-    pub(super) fn start(path: &Path) -> Result<Self> {
+    pub(super) fn start(path: &Path, managed: bool) -> Result<Self> {
         let db = Database::open(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if managed {
+            db.keep_wal_on_close()?;
+        }
         let (sender, receiver) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("cf-store-checkpoint".into())
@@ -47,8 +53,13 @@ impl Checkpointer {
                         Request::Work(reply) => {
                             let _ = reply.send(db.take_work());
                         }
-                        Request::Truncate(reply) => {
-                            let result = checkpoint(&db, "PRAGMA wal_checkpoint(TRUNCATE)");
+                        Request::Reset { truncate, reply } => {
+                            let sql = if truncate {
+                                "PRAGMA wal_checkpoint(TRUNCATE)"
+                            } else {
+                                "PRAGMA wal_checkpoint(RESTART)"
+                            };
+                            let result = checkpoint(&db, sql);
                             // A successful truncate also recovers from a previous
                             // passive checkpoint error.
                             let result = match (result, error.take()) {
@@ -88,11 +99,22 @@ impl Checkpointer {
     }
 
     pub(super) fn truncate(&self) -> Result<()> {
+        self.reset(true)
+    }
+
+    pub(super) fn restart(&self) -> Result<()> {
+        self.reset(false)
+    }
+
+    fn reset(&self, truncate: bool) -> Result<()> {
         let (sender, receiver) = mpsc::sync_channel(1);
         self.sender
             .as_ref()
             .expect("live checkpoint worker")
-            .send(Request::Truncate(sender))
+            .send(Request::Reset {
+                truncate,
+                reply: sender,
+            })
             .map_err(|_| Error::CheckpointClosed)?;
         receiver.recv().map_err(|_| Error::CheckpointClosed)?
     }
@@ -108,6 +130,8 @@ impl Drop for Checkpointer {
 }
 
 fn checkpoint(db: &Database, sql: &str) -> Result<()> {
+    #[cfg(all(test, unix))]
+    let _io = crate::crash_tests::io::Trace::checkpoint(&db.db);
     let results = db.query(sql, [], |row| row.get::<_, i32>(0))?;
     match results.as_slice() {
         [0] => Ok(()),

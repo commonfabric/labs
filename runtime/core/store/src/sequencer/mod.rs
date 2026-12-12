@@ -6,7 +6,10 @@ mod change_index;
 mod commit;
 mod overlay;
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::{
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    ops::{Deref, DerefMut},
+};
 
 use commonfabric_core_ir::plan::ExecutablePlan;
 
@@ -14,6 +17,7 @@ use crate::binding::Row;
 use crate::{
     LabelClassId,
     binding::{Error, Result, Snapshot, Store, Writer},
+    image::{self, MemoryImage},
     log::{
         BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, PlaneRecord, RefusalReason,
         RemoteBasisEntry, read_batch,
@@ -289,6 +293,10 @@ enum BatchMode<'a> {
 /// Owns the writer epoch and both positions for a store's sequencing turns.
 pub struct Sequencer<'a> {
     store: &'a mut Store,
+    state: State<'a>,
+}
+
+pub(crate) struct SequencerState {
     limits: BatchLimits,
     epoch: u64,
     sequenced: SpacePositions,
@@ -296,18 +304,67 @@ pub struct Sequencer<'a> {
     needs_reopen: bool,
 }
 
-impl<'a> Sequencer<'a> {
-    /// Claims a writer epoch and loads the last durable positions.
-    pub fn open(store: &'a mut Store, limits: BatchLimits) -> Result<Self> {
+enum State<'a> {
+    Owned(SequencerState),
+    Borrowed(&'a mut SequencerState),
+}
+
+impl Deref for State<'_> {
+    type Target = SequencerState;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
+}
+
+impl DerefMut for State<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
+}
+
+pub(crate) fn check_positions(db: &crate::binding::Database) -> Result<()> {
+    commit::read_positions(db).map(drop)
+}
+
+impl SequencerState {
+    pub(crate) fn open(store: &mut Store, limits: BatchLimits) -> Result<Self> {
         let (epoch, durable) = claim_epoch(store)?;
         Ok(Self {
-            store,
             limits,
             epoch,
             sequenced: durable.clone(),
             durable,
             needs_reopen: false,
         })
+    }
+
+    pub(crate) fn durable(&self) -> &SpacePositions {
+        &self.durable
+    }
+}
+
+impl<'a> Sequencer<'a> {
+    /// Claims a writer epoch and loads the last durable positions.
+    pub fn open(store: &'a mut Store, limits: BatchLimits) -> Result<Self> {
+        let state = SequencerState::open(store, limits)?;
+        Ok(Self {
+            store,
+            state: State::Owned(state),
+        })
+    }
+
+    pub(crate) fn resume(store: &'a mut Store, state: &'a mut SequencerState) -> Self {
+        Self {
+            store,
+            state: State::Borrowed(state),
+        }
     }
 
     /// Provides access to durable snapshots and the binding's work counters.
@@ -317,12 +374,12 @@ impl<'a> Sequencer<'a> {
 
     /// Returns the last position visible to readers and acknowledgments.
     pub fn durable(&self) -> &SpacePositions {
-        &self.durable
+        &self.state.durable
     }
 
     /// Returns the sequenced position, including rollback to durable on failure.
     pub fn sequenced(&self) -> &SpacePositions {
-        &self.sequenced
+        &self.state.sequenced
     }
 
     /// Runs an entire bounded submission. The caller retains its inputs until
@@ -333,7 +390,17 @@ impl<'a> Sequencer<'a> {
         handler: &mut (impl BatchHandler + ?Sized),
         options: BatchOptions<'_>,
     ) -> Result<BatchReport> {
-        self.submit_batch(events, handler, options, BatchMode::Live)
+        self.submit_batch(events, handler, options, BatchMode::Live, None)
+    }
+
+    pub(crate) fn submit_with_image(
+        &mut self,
+        events: Vec<QueuedEvent>,
+        handler: &mut (impl BatchHandler + ?Sized),
+        options: BatchOptions<'_>,
+        image: &mut MemoryImage,
+    ) -> Result<BatchReport> {
+        self.submit_batch(events, handler, options, BatchMode::Live, Some(image))
     }
 
     /// Replays a retained batch into a destination at the preceding state.
@@ -359,7 +426,7 @@ impl<'a> Sequencer<'a> {
         if record.events.is_empty() {
             return Err(Error::Format("Replay batch has no logged events"));
         }
-        if self.durable.batch.checked_add(1) != Some(batch) {
+        if self.state.durable.batch.checked_add(1) != Some(batch) {
             return Err(Error::Format(
                 "Replay destination is not at the preceding batch",
             ));
@@ -389,6 +456,7 @@ impl<'a> Sequencer<'a> {
             },
             options,
             BatchMode::Replay(&record, &plans),
+            None,
         )
     }
 
@@ -398,20 +466,21 @@ impl<'a> Sequencer<'a> {
         handler: &mut (impl BatchHandler + ?Sized),
         mut options: BatchOptions<'_>,
         mode: BatchMode<'_>,
+        mut image: Option<&mut MemoryImage>,
     ) -> Result<BatchReport> {
-        if self.needs_reopen {
+        if self.state.needs_reopen {
             return Err(Error::Format("Reopen the store after a failed batch write"));
         }
         self.validate_inputs(&mut events, &mut options)?;
         if events.is_empty() {
             return Ok(BatchReport {
-                durable: self.durable.clone(),
+                durable: self.state.durable.clone(),
                 ..BatchReport::default()
             });
         }
 
         let mut prepared = self.store.reader()?.read(|snapshot| {
-            verify_head(snapshot.db(), self.epoch, &self.durable)?;
+            verify_head(snapshot.db(), self.state.epoch, &self.state.durable)?;
             self.prepare(snapshot, events, handler, &mut options)
         })?;
         if let BatchMode::Replay(record, _) = mode {
@@ -433,9 +502,43 @@ impl<'a> Sequencer<'a> {
             prepared.plane_records.clone_from(&record.plane_records);
         }
         let plane = prepared.plane_application(mode, options.write_plane)?;
-        self.sequenced = prepared.positions.clone();
+        if let Some(image) = image.as_deref_mut() {
+            let changes = prepared
+                .rows
+                .changes
+                .iter()
+                .filter_map(|(&(relation, id), change)| {
+                    image.sequenced().relation(relation)?;
+                    Some(match &change.after {
+                        Some(row) => image::RowChange::Upsert {
+                            relation,
+                            row: Box::new(row.clone().into()),
+                        },
+                        None => image::RowChange::Delete { relation, id },
+                    })
+                })
+                .collect();
+            image
+                .sequence(image::DeltaBatch {
+                    positions: image::PositionDelta {
+                        generation: prepared.positions.generation,
+                        batch: prepared.positions.batch,
+                        space_position: prepared.positions.space_position,
+                        partitions: prepared
+                            .rows
+                            .touched
+                            .keys()
+                            .filter(|&&part| part != 0)
+                            .map(|&part| (part, prepared.positions.partition_positions[&part]))
+                            .collect(),
+                    },
+                    changes,
+                })
+                .map_err(image_error)?;
+        }
+        self.state.sequenced = prepared.positions.clone();
         let outcome = self.store.write(|writer| {
-            verify_head(writer.db(), self.epoch, &self.durable)?;
+            verify_head(writer.db(), self.state.epoch, &self.state.durable)?;
             if let BatchMode::Replay(_, plans) = mode {
                 writer.write_op(|db| {
                     for (hash, plan) in plans {
@@ -444,16 +547,24 @@ impl<'a> Sequencer<'a> {
                     Ok(())
                 })?;
             }
-            prepared.commit(writer, self.epoch, plane)
+            prepared.commit(writer, self.state.epoch, plane)
         });
         match outcome {
             Ok(report) => {
-                self.durable = self.sequenced.clone();
+                #[cfg(all(test, unix))]
+                crate::park::fault::crash("after batch sync");
+                if let Some(image) = image {
+                    image.publish_durable();
+                }
+                self.state.durable = self.state.sequenced.clone();
                 Ok(report)
             }
             Err(error) => {
-                self.sequenced = self.durable.clone();
-                self.needs_reopen = true;
+                if let Some(image) = image {
+                    image.abort_sequenced();
+                }
+                self.state.sequenced = self.state.durable.clone();
+                self.state.needs_reopen = true;
                 Err(error)
             }
         }
@@ -464,10 +575,10 @@ impl<'a> Sequencer<'a> {
         events: &mut [QueuedEvent],
         options: &mut BatchOptions<'_>,
     ) -> Result<()> {
-        if events.len() > self.limits.max_events
+        if events.len() > self.state.limits.max_events
             || events.iter().fold(0_usize, |bytes, event| {
                 bytes.saturating_add(event.byte_len())
-            }) > self.limits.max_bytes
+            }) > self.state.limits.max_bytes
         {
             return Err(Error::Format(
                 "Submission exceeds the configured batch bounds",
@@ -499,7 +610,7 @@ impl<'a> Sequencer<'a> {
     ) -> Result<PreparedBatch> {
         let mut pending = PreparedBatch {
             rows: BatchRows::default(),
-            positions: self.durable.clone(),
+            positions: self.state.durable.clone(),
             coarse_time_ms: options.coarse_time_ms,
             remote_basis: std::mem::take(&mut options.remote_basis),
             partition_principals: std::mem::take(&mut options.partition_principals),
@@ -513,7 +624,7 @@ impl<'a> Sequencer<'a> {
                     snapshot,
                     changes: &pending.rows.changes,
                 },
-                positions: &self.durable,
+                positions: &self.state.durable,
                 transient_deletes: &pending.rows.transient_deletes,
                 derive: options
                     .derive
@@ -529,7 +640,7 @@ impl<'a> Sequencer<'a> {
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(
                     snapshot,
-                    &self.durable,
+                    &self.state.durable,
                     Some(event.principal),
                     RowWrites {
                         upserts: overlay.upserts,
@@ -563,7 +674,7 @@ impl<'a> Sequencer<'a> {
             let handler_rows: BTreeSet<_> = pending.rows.changes.keys().copied().collect();
             pending
                 .rows
-                .merge(snapshot, &self.durable, None, derived.rows)?;
+                .merge(snapshot, &self.state.durable, None, derived.rows)?;
             pending.derived_row_writes = pending
                 .rows
                 .changes
@@ -585,7 +696,7 @@ impl<'a> Sequencer<'a> {
             pending.rule_firings.extend(derived.rule_firings);
         }
         for &partition in pending.rows.touched.keys() {
-            let position = next_version(&self.durable, partition)? as u64;
+            let position = next_version(&self.state.durable, partition)? as u64;
             if partition == 0 {
                 pending.positions.space_position = position;
             } else {
@@ -614,6 +725,13 @@ impl<'a> Sequencer<'a> {
             ));
         }
         Ok(pending)
+    }
+}
+
+pub(crate) fn image_error(error: image::Error) -> Error {
+    match error {
+        image::Error::InvalidValue => crate::schema::key::InvalidKey.into(),
+        image::Error::Format(message) => Error::Format(message),
     }
 }
 

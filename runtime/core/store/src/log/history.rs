@@ -9,11 +9,11 @@ use crate::{
     },
     schema::{RelationKey, Value},
 };
-use rusqlite::params;
+use rusqlite::{DatabaseName, params};
 
 use super::{
-    BatchRecord, BlobKind, PriorFieldValue, PriorRow, PriorRowChange, PriorRowState, RowHeader,
-    restore_row,
+    BatchRecord, BlobKind, Header, PriorFieldValue, PriorRow, PriorRowChange, PriorRowState,
+    RowHeader, restore_row,
 };
 
 /// A materialized historical snapshot of the requested relations.
@@ -41,6 +41,28 @@ pub(crate) fn read_batch_from(db: &Database, batch: u64) -> Result<Option<BatchR
         .next()
         .map(|bytes| decode_at(batch, &bytes))
         .transpose()
+}
+
+/// Reads only the last record's header, without decoding its changes or inputs.
+pub(crate) fn read_head_header(db: &Database, batch: u64) -> Result<Header> {
+    let header = db.run(|connection| {
+        let mut record = connection.blob_open(
+            DatabaseName::Main,
+            "batch_log",
+            "record",
+            sql_position(batch)?,
+            true,
+        )?;
+        let header = super::codec::decode_header(&mut record)?;
+        record.close()?;
+        Ok(header)
+    })?;
+    if header.batch != batch {
+        return Err(Error::Format(
+            "Batch record number differs from its table key",
+        ));
+    }
+    Ok(header)
 }
 
 /// Rewinds the named relations from the snapshot's head to a retained batch.

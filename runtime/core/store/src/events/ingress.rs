@@ -80,10 +80,15 @@ impl<'a> Ingress<'a> {
             return Err(error);
         }
 
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("after reservation sync");
+
         // Burn the block unless the journal confirms its bound is durable.
         self.bound = bound;
         self.cursor = bound;
         (self.append_to_journal)(bound)?;
+        #[cfg(all(test, unix))]
+        crate::park::fault::crash("after journal sync");
         self.cursor = previous;
         Ok(())
     }
@@ -92,6 +97,8 @@ impl<'a> Ingress<'a> {
 /// Writes the reservation with the binding's durable commit protocol.
 fn persist_bound(store: &mut Store, bound: IngressId) -> Result<()> {
     store.write(|writer| {
+        #[cfg(all(test, unix))]
+        crate::park::fault::reservation();
         writer.write_op(|db| {
             db.execute(
                 "INSERT INTO meta (k, v) VALUES ('ingress_bound', ?1)

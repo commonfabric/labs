@@ -687,7 +687,7 @@ fn rolled_back_outcomes_never_become_retry_cache_hits() {
 fn malformed_bound_and_event_fields_report_the_failed_decode() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space.sqlite");
-    let store = Store::open(&path).unwrap();
+    drop(Store::open(&path).unwrap());
     let inspect = Connection::open(&path).unwrap();
 
     for (bound, offset, check) in [
@@ -748,6 +748,7 @@ fn malformed_bound_and_event_fields_report_the_failed_decode() {
             "A pending internal event must have a NULL retry key",
         ),
     ];
+    let store = Store::open(&path).unwrap();
     let mut reader = store.reader().unwrap();
     for (sql, expected) in cases {
         inspect.execute(sql, []).unwrap();

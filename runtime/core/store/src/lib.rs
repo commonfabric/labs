@@ -12,6 +12,8 @@ pub mod image;
 pub mod labels;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod log;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod park;
 pub mod schema;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod sequencer;
@@ -23,3 +25,7 @@ pub type LabelClassId = u32;
 pub trait LabelClasses {
     fn resolve(&self, id: LabelClassId) -> Option<commonfabric_core_kernel::dictionary::LabelId>;
 }
+
+#[cfg(all(test, unix, feature = "server", not(target_arch = "wasm32")))]
+#[path = "../tests/crash/mod.rs"]
+mod crash_tests;

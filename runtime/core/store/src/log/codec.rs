@@ -1,6 +1,10 @@
 //! Encodes the batch log and event outcomes with versioned canonical frames.
 
-use std::{collections::BTreeMap, fmt, io::Cursor};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    io::{Cursor, Read, Seek},
+};
 
 use serde::{
     Deserialize, Serialize,
@@ -9,7 +13,7 @@ use serde::{
 
 use crate::{LabelClassId, binding::ReferenceLabels, schema::Index};
 
-use super::{BatchRecord, EventOutcome, PriorFieldValue, PriorRowState, Value};
+use super::{BatchRecord, EventOutcome, Header, PriorFieldValue, PriorRowState, Value};
 
 const BATCH_PREFIX: &[u8] = b"CFBL\x01";
 const OUTCOME_PREFIX: &[u8] = b"CFEO\x01";
@@ -33,6 +37,29 @@ impl From<CodecError> for crate::binding::Error {
     fn from(error: CodecError) -> Self {
         std::io::Error::new(std::io::ErrorKind::InvalidData, error).into()
     }
+}
+
+/// Decodes just the positions at the front of a batch record.
+pub(super) fn decode_header(input: &mut (impl Read + Seek)) -> Result<Header, CodecError> {
+    let mut prefix = [0; BATCH_PREFIX.len()];
+    if input.read_exact(&mut prefix).is_err() || prefix != BATCH_PREFIX {
+        return Err(CodecError {
+            offset: 0,
+            check: "Invalid batch record prefix".into(),
+        });
+    }
+    if rmp::decode::read_array_len(input).ok() != Some(5) {
+        return Err(CodecError {
+            offset: BATCH_PREFIX.len(),
+            check: "Invalid batch record array".into(),
+        });
+    }
+    Header::deserialize(&mut rmp_serde::Deserializer::new(&mut *input)).map_err(|source| {
+        CodecError {
+            offset: input.stream_position().unwrap_or_default() as usize,
+            check: source.to_string(),
+        }
+    })
 }
 
 impl BatchRecord {
