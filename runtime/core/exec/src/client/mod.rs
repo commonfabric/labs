@@ -1040,7 +1040,7 @@ impl BrowserCore {
                     field: *field,
                 };
                 if inputs.contains(&input)
-                    && !views::guarded_editor(verified.executable(), &policy, &world, &input)
+                    && !views::guarded_editor(&verified, &policy, &world, &input)
                 {
                     values.insert((key.clone(), *field), value.clone());
                 }
