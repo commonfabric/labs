@@ -80,6 +80,14 @@ pub struct BatchDelivery {
 
 /// A trusted compiled-row execution adapter for one space.
 pub trait SpaceCore {
+    /// Keeps the live image at the same durable prefix as a source install.
+    fn pattern_image(&mut self) -> Option<&mut commonfabric_core_store::image::MemoryImage> {
+        None
+    }
+
+    /// Publishes the image after a successful source commit.
+    fn pattern_committed(&mut self) {}
+
     /// Grants source access only for plans this session may receive (LABEL-96).
     fn may_receive_plan(
         &self,
@@ -293,10 +301,6 @@ impl Running {
                 .supply_ingress(block);
         }
 
-        if let Turn::Pattern(command) = turn {
-            command.run(store, core);
-            return Ok(true);
-        }
         if let Turn::View(request) = &turn
             && let ClientMessage::Subscribe(message) = &request.message
             && message.space == queue.id
@@ -320,7 +324,9 @@ impl Running {
             worlds,
         };
         match turn {
-            Turn::Pattern(_) => unreachable!(),
+            Turn::Pattern(command) => {
+                command.run(worker.sequencer, worker.core, queue.limits.batch_bytes())?
+            }
             Turn::Stop => return Ok(false),
             Turn::ReserveIngress => {}
             Turn::Closed(closed) => {

@@ -11,8 +11,8 @@ use std::{
 };
 
 use commonfabric_core_compiler::{
-    CompileRequest, CompileResponse, Limits, SubprocessCompiler, compile_in_process,
-    isolated::Failure,
+    CompileRequest, CompileResponse, Limits, LockMode, PlanLock, SubprocessCompiler,
+    compile_in_process, isolated::Failure,
 };
 use commonfabric_core_store::events::PrincipalId;
 use serde::{Deserialize, Serialize};
@@ -267,7 +267,7 @@ impl CompilePool {
         principal: PrincipalId,
         frame: &[u8],
     ) -> Result<oneshot::Receiver<CompileResult>, CompileError> {
-        self.submit_with(principal, frame, |_, response| {
+        self.submit_with(principal, frame, false, |_, response| {
             response.encode().map_err(|_| CompileError::CompilerFailed)
         })
     }
@@ -278,6 +278,7 @@ impl CompilePool {
         &self,
         principal: PrincipalId,
         frame: &[u8],
+        save: bool,
         finish: impl FnOnce(CompileRequest, CompileResponse) -> Result<T, CompileError> + Send + 'static,
     ) -> Result<oneshot::Receiver<Result<T, CompileError>>, CompileError> {
         let config = &self.shared.config;
@@ -288,7 +289,17 @@ impl CompilePool {
             config,
             Instant::now(),
         )?;
-        let request = config.request(frame)?;
+        let mut request = config.request(frame)?;
+        // Only a save mints a lineage. Update fills the fresh lock with
+        // declarations while keeping the server's random namespace.
+        if save && request.lock_mode == LockMode::Init && request.lock.is_none() {
+            let mut seed = [0; 32];
+            getrandom::fill(&mut seed).map_err(|_| CompileError::CompilerFailed)?;
+            request.lock = Some(
+                PlanLock::new(crate::auth::hex(&seed)).map_err(|_| CompileError::CompilerFailed)?,
+            );
+            request.lock_mode = LockMode::Update;
+        }
         let (reply, receiver) = oneshot::channel();
         let mut queue = self.shared.queue.lock().expect("compile queue");
         let now = Instant::now();

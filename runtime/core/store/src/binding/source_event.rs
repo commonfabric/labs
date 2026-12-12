@@ -1,0 +1,251 @@
+//! Commits a LIFE-55 installation as a single sequencer batch. The log owns
+//! the file manifest and its payloads so a later source-only edit can release
+//! the previous blobs without changing what an earlier batch replays.
+
+use commonfabric_core_ir::{
+    bundle::{SourceBundle, content_hash},
+    plan::{decode_executable, encode_executable, executable_hash},
+};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Error, Result, Snapshot, SourceBundleRecord, SourceFiles, SourcePlan, from_bytes, source,
+    to_bytes,
+};
+use crate::{
+    events::AdmittedEvent,
+    image::MemoryImage,
+    log::{BatchRecord, EventOutcome, meta, read_batch},
+    sequencer::{BatchOptions, BatchReport, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+};
+
+// A versioned system target has a different length from either invocation site.
+const TARGET: &[u8] = b"CFPS\x01";
+
+#[derive(Serialize, Deserialize)]
+struct Installation {
+    compiler_version: String,
+    #[serde(with = "serde_bytes")]
+    bundle: Vec<u8>,
+    plans: Vec<Declaration>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Declaration {
+    entry: String,
+    export: String,
+    #[serde(with = "serde_bytes")]
+    executable: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    debug: Option<Vec<u8>>,
+}
+
+impl BatchRecord {
+    /// Identifies a LIFE-55 batch for dispatch to `replay_source_batch`.
+    pub fn is_source_install(&self) -> bool {
+        matches!(self.events.as_slice(), [event] if event.target == TARGET)
+    }
+}
+
+/// A checked save whose exact log input can be bounded before submission.
+pub struct SourceInstall<'a> {
+    event: QueuedEvent,
+    plans: &'a [SourcePlan<'a>],
+    checked: source::CheckedBundle<'a>,
+}
+
+impl<'a> SourceInstall<'a> {
+    /// Takes verified declarations in dependency order, with the root last.
+    pub fn new(
+        admission: AdmittedEvent,
+        time: i64,
+        plans: &'a [SourcePlan<'a>],
+        record: &'a SourceBundleRecord,
+        files: &'a SourceFiles,
+    ) -> Result<Self> {
+        let root = plans.last().ok_or(Error::Format("Missing save root"))?;
+        let bundle = SourceBundle {
+            entry: files.entry.clone(),
+            modules: files
+                .modules
+                .iter()
+                .map(|(path, bytes)| {
+                    Ok((
+                        path.clone(),
+                        String::from_utf8(bytes.clone())
+                            .map_err(|_| Error::Format("Invalid source text"))?,
+                    ))
+                })
+                .collect::<Result<_>>()?,
+            lock: Some(files.lock.clone()),
+            debug_hash: None,
+        };
+        let evidence = to_bytes(&Installation {
+            compiler_version: record.compiler_version.clone(),
+            bundle: bundle.encode()?,
+            plans: plans
+                .iter()
+                .map(|item| {
+                    Ok(Declaration {
+                        entry: item.entry.into(),
+                        export: item.export.into(),
+                        executable: encode_executable(item.plan)?,
+                        debug: item.debug.map(<[u8]>::to_vec),
+                    })
+                })
+                .collect::<Result<_>>()?,
+        })?;
+        let mut event = admission.queue(
+            executable_hash(root.plan)?.0,
+            vec![],
+            Some(evidence),
+            time,
+            [0; 32],
+        );
+        event.target = TARGET.to_vec();
+        Ok(Self {
+            event,
+            plans,
+            checked: record.validate(plans, Some(files))?,
+        })
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.event.byte_len()
+    }
+}
+
+impl Sequencer<'_> {
+    /// Replays a save at the preceding durable position using only its log
+    /// record. Ordinary invocation batches use `replay_batch`.
+    pub fn replay_source_batch(
+        &mut self,
+        source: &Snapshot<'_>,
+        generation: u64,
+        batch: u64,
+    ) -> Result<BatchReport> {
+        let invalid = || Error::Format("Invalid source installation batch");
+        let record = read_batch(source, generation, batch)?.ok_or_else(invalid)?;
+        let head = self.durable();
+        let mut positions = head.partition_positions.clone();
+        positions.insert(0, head.space_position);
+        if !record.is_source_install()
+            || record.header.generation != head.generation
+            || record.header.space_position != head.space_position
+            || record.header.partition_positions != positions
+        {
+            return Err(invalid());
+        }
+        let event = &record.events[0];
+        let evidence = event.evidence.as_deref().ok_or_else(invalid)?;
+        if self.durable().batch.checked_add(1) != Some(batch)
+            || !event.arguments.is_empty()
+            || event.admitted_at_ms != record.header.coarse_time_ms
+            || !record.prior_rows.is_empty()
+            || !record.plane_records.is_empty()
+            || !record.remote_basis.is_empty()
+            || event.outcome != EventOutcome::Accepted(content_hash(evidence).to_vec())
+        {
+            return Err(invalid());
+        }
+        let saved: Installation = from_bytes(evidence)?;
+        if to_bytes(&saved)? != evidence {
+            return Err(invalid());
+        }
+        let bundle = SourceBundle::decode(&saved.bundle)?;
+        let files = SourceFiles {
+            entry: bundle.entry,
+            modules: bundle
+                .modules
+                .into_iter()
+                .map(|(path, text)| (path, text.into_bytes()))
+                .collect(),
+            lock: bundle.lock.ok_or_else(invalid)?,
+        };
+        let source = files.record(saved.compiler_version)?;
+        let decoded = saved
+            .plans
+            .iter()
+            .map(|d| decode_executable(&d.executable))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if executable_hash(decoded.last().ok_or_else(invalid)?)?.0 != event.plan_hash {
+            return Err(invalid());
+        }
+        let plans = decoded
+            .iter()
+            .zip(&saved.plans)
+            .map(|(plan, d)| SourcePlan {
+                plan,
+                entry: &d.entry,
+                export: &d.export,
+                debug: d.debug.as_deref(),
+            })
+            .collect::<Vec<_>>();
+        self.save_source(
+            SourceInstall {
+                event: QueuedEvent {
+                    ingress: event.ingress,
+                    principal: event.principal,
+                    target: event.target.clone(),
+                    retry_key: None,
+                    plan_hash: event.plan_hash,
+                    arguments: vec![],
+                    evidence: event.evidence.clone(),
+                    admitted_at_ms: event.admitted_at_ms,
+                    random_seed: event.random_seed,
+                },
+                plans: &plans,
+                checked: source.validate(&plans, Some(&files))?,
+            },
+            None,
+        )
+    }
+
+    /// Commits the installation and its event in the same transaction.
+    pub fn save_source(
+        &mut self,
+        install: SourceInstall<'_>,
+        image: Option<&mut MemoryImage>,
+    ) -> Result<BatchReport> {
+        let SourceInstall {
+            event,
+            plans,
+            checked,
+        } = install;
+        let (root, imports) = plans
+            .split_last()
+            .ok_or(Error::Format("Missing save root"))?;
+        let ingress = event.ingress;
+        let options = BatchOptions {
+            coarse_time_ms: event.admitted_at_ms,
+            write_plane: Some(Box::new(|writer, _| {
+                // A replay destination can begin without any reservations.
+                // Its next admission must start beyond the copied event.
+                writer.write_op(|db| {
+                    if meta(db, "ingress_bound")? < ingress {
+                        db.execute(
+                            "INSERT OR REPLACE INTO meta VALUES ('ingress_bound', ?)",
+                            [ingress.to_le_bytes()],
+                        )?;
+                    }
+                    Ok(())
+                })?;
+                writer.install(
+                    imports,
+                    std::slice::from_ref(root),
+                    Some(&checked),
+                    &mut source::existing_visibility,
+                )
+            })),
+            ..Default::default()
+        };
+        let mut accept = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let digest = content_hash(event.evidence.as_deref().expect("save payload"));
+            Ok(EventOverlay::new(EventOutcome::Accepted(digest.to_vec())))
+        };
+        match image {
+            Some(image) => self.submit_with_image(vec![event], &mut accept, options, image),
+            None => self.submit(vec![event], &mut accept, options),
+        }
+    }
+}

@@ -76,6 +76,28 @@ pub struct Declaration {
     pub export: String,
 }
 
+/// One installation in writer order. The first has no predecessor.
+/// This reports shared source identity independently of signer trust.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Installation {
+    pub plan_hash: Hash,
+    pub bundle_hash: Hash,
+    pub same_bundle: bool,
+}
+
+fn check_history(history: &[Installation]) -> Result<()> {
+    if history.len() < 2
+        || history[0].same_bundle
+        || history.windows(2).any(|pair| {
+            pair[0].plan_hash == pair[1].plan_hash
+                || pair[1].same_bundle != (pair[0].bundle_hash == pair[1].bundle_hash)
+        })
+    {
+        return Err(Error::Encoding);
+    }
+    Ok(())
+}
+
 /// The refusal tag alone denotes the uniform reason "refused" (LABEL-96).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceResult {
@@ -85,6 +107,17 @@ pub enum SourceResult {
         compiler_version: String,
         declaration: Option<Declaration>,
         debug: Option<Vec<u8>>,
+    },
+    /// CRAB tag 3 extends the tag 0 payload after debug with a count
+    /// and (plan, bundle, same-bundle bit) per installation, oldest first.
+    /// With no upgrade the original tag 0 encoding stays byte-identical.
+    FoundWithHistory {
+        bundle_hash: Hash,
+        bundle: SourceBundle,
+        compiler_version: String,
+        declaration: Option<Declaration>,
+        debug: Option<Vec<u8>>,
+        history: Vec<Installation>,
     },
     NoSource,
     Refused,
@@ -194,8 +227,20 @@ impl SourceMessage {
                         compiler_version,
                         declaration,
                         debug,
+                    }
+                    | SourceResult::FoundWithHistory {
+                        bundle_hash,
+                        bundle,
+                        compiler_version,
+                        declaration,
+                        debug,
+                        ..
                     } => {
-                        w.byte(0)?;
+                        let history = match result {
+                            SourceResult::FoundWithHistory { history, .. } => Some(history),
+                            _ => None,
+                        };
+                        w.byte(if history.is_some() { 3 } else { 0 })?;
                         w.bytes(bundle_hash)?;
                         bundle.write(w)?;
                         write_string(w, compiler_version)?;
@@ -206,6 +251,15 @@ impl SourceMessage {
                             write_string(w, &d.export)?;
                         }
                         write_blob(w, debug.as_deref())?;
+                        if let Some(history) = history {
+                            check_history(history)?;
+                            count(w, history.len())?;
+                            for item in history {
+                                w.bytes(&item.plan_hash)?;
+                                w.bytes(&item.bundle_hash)?;
+                                w.byte(u8::from(item.same_bundle))?;
+                            }
+                        }
                     }
                     SourceResult::NoSource => w.byte(1)?,
                     SourceResult::Refused => w.byte(2)?,
@@ -244,7 +298,7 @@ impl SourceMessage {
                 request_id: positive(r.u32()?)?,
                 plan_hash: r.fixed()?,
                 result: match r.byte()? {
-                    0 => {
+                    tag @ (0 | 3) => {
                         let bundle_hash = r.fixed()?;
                         let bundle = SourceBundle::read(r)?;
                         let compiler_version = string(r)?;
@@ -256,12 +310,32 @@ impl SourceMessage {
                                 export: string(r)?,
                             })
                         })?;
-                        SourceResult::Found {
-                            bundle_hash,
-                            bundle,
-                            compiler_version,
-                            declaration,
-                            debug: optional_blob(r)?.map(<[u8]>::to_vec),
+                        let debug = optional_blob(r)?.map(<[u8]>::to_vec);
+                        if tag == 3 {
+                            let history = super::entries(r, 65, |r| {
+                                Ok(Installation {
+                                    plan_hash: r.fixed()?,
+                                    bundle_hash: r.fixed()?,
+                                    same_bundle: super::boolean(r)?,
+                                })
+                            })?;
+                            check_history(&history)?;
+                            SourceResult::FoundWithHistory {
+                                bundle_hash,
+                                bundle,
+                                compiler_version,
+                                declaration,
+                                debug,
+                                history,
+                            }
+                        } else {
+                            SourceResult::Found {
+                                bundle_hash,
+                                bundle,
+                                compiler_version,
+                                declaration,
+                                debug,
+                            }
                         }
                     }
                     1 => SourceResult::NoSource,

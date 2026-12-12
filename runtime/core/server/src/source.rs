@@ -6,18 +6,22 @@ pub mod succession;
 pub(crate) mod wire;
 
 pub use lower::NativeEmitter;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
-    SourceBundle, emit::Artifact, lock::Namespace,
+    SourceBundle, lock::Namespace,
 };
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, decode_executable, executable_hash};
+use commonfabric_core_ir::plan::{PlanHash, SubPlanTarget, decode_plan, executable_hash};
 use commonfabric_core_store::{
     binding::{self, SourceBundleRecord, SourceFiles, SourcePlan, Store, StoredSourceBundle},
-    events::PrincipalId,
+    events::{AdmittedEvent, PrincipalId},
+    sequencer::Sequencer,
 };
-use commonfabric_core_verify::{succession::PlanSource, verify_plan};
+use commonfabric_core_verify::{InstalledPlan, succession::PlanSource};
 use tokio::sync::oneshot;
 
 use crate::{
@@ -27,7 +31,7 @@ use crate::{
     session::Session,
 };
 
-/// Selects the executable and lock to verify from a compile worker's result.
+/// Supplies the complete compilation for independent graph verification.
 pub trait PlanEmitter: Send + Sync + 'static {
     /// Receives no executable for a source-only module.
     fn emit(
@@ -36,10 +40,7 @@ pub trait PlanEmitter: Send + Sync + 'static {
         lineage: &str,
         analysis: &Analysis,
         executable: Option<Box<CompiledPlan>>,
-    ) -> Result<(Artifact, PlanLock), Vec<Diagnostic>>;
-
-    /// Identifies the compiler build recorded alongside its output.
-    fn version(&self) -> &str;
+    ) -> Result<Box<CompiledPlan>, Vec<Diagnostic>>;
 }
 
 /// Result of installing a verified offer. A recompilation identifies the
@@ -47,6 +48,7 @@ pub trait PlanEmitter: Send + Sync + 'static {
 #[derive(Debug)]
 pub struct Saved {
     pub source: PlanSource,
+    pub sub_plan_hashes: Vec<PlanHash>,
     pub recompiled_from: Option<PlanHash>,
     pub lock: PlanLock,
 }
@@ -60,7 +62,7 @@ pub enum SaveError {
     Compile(CompileError),
     Diagnostics(Vec<Diagnostic>),
     InvalidOutput,
-    Mismatch(PlanHash),
+    Mismatch(PlanHash, String),
     InvalidSource,
     LockConflict,
     SourceChanged,
@@ -143,7 +145,7 @@ impl<'a> PatternService<'a> {
             .pattern(PatternCommand::Recompile { hash, reply }, 32)?;
         let stored = source.await.map_err(|_| SaveError::Busy)??;
         let bundle = decode_bundle(&stored)?;
-        if bundle.lock.is_none() || bundle.entry != stored.entry {
+        if bundle.lock.is_none() {
             return Err(SaveError::InvalidSource);
         }
         let request = CompileRequest {
@@ -167,7 +169,7 @@ impl<'a> PatternService<'a> {
         let emitter = self.emitter.clone();
         let compiled = self
             .pool
-            .submit_with(actor, frame, move |request, response| {
+            .submit_with(actor, frame, true, move |request, response| {
                 Ok(Offer::verify(request, response, emitter.as_ref(), previous))
             })
             .map_err(SaveError::Compile)?;
@@ -179,18 +181,24 @@ impl<'a> PatternService<'a> {
             .expected
             .is_some_and(|hash| hash != offer.saved.source.plan_hash)
         {
-            return Err(SaveError::Mismatch(offer.saved.source.plan_hash));
+            return Err(SaveError::Mismatch(
+                offer.saved.source.plan_hash,
+                offer.source.compiler_version,
+            ));
         }
         let size = offer.size;
         let (reply, saved) = oneshot::channel();
-        self.queue.pattern(
-            PatternCommand::Install {
-                actor,
+        self.queue.install(
+            actor,
+            offer.saved.source.plan_hash,
+            size,
+            |admission, time| PatternCommand::Install {
+                admission,
+                time,
                 space: self.space,
                 offer: Box::new(offer),
                 reply,
             },
-            size,
         )?;
         if let Some(notify) = self.notify {
             notify();
@@ -203,14 +211,15 @@ pub(crate) enum PatternCommand {
     Fetch {
         session: Arc<Session>,
         hash: PlanHash,
-        reply: Reply<StoredSourceBundle>,
+        reply: Reply<wire::Fetched>,
     },
     Recompile {
         hash: PlanHash,
         reply: Reply<StoredSourceBundle>,
     },
     Install {
-        actor: PrincipalId,
+        admission: AdmittedEvent,
+        time: i64,
         space: PatternSpace,
         offer: Box<Offer>,
         reply: Reply<Saved>,
@@ -219,7 +228,13 @@ pub(crate) enum PatternCommand {
 
 impl PatternCommand {
     /// Executes at the same queue position as the permission and lock checks.
-    pub(crate) fn run(self, store: &mut Store, core: &impl SpaceCore) {
+    pub(crate) fn run(
+        self,
+        sequencer: &mut Sequencer<'_>,
+        core: &mut impl SpaceCore,
+        max_bytes: usize,
+    ) -> crate::HostResult<()> {
+        let store = sequencer.store();
         match self {
             Self::Fetch {
                 session,
@@ -230,24 +245,67 @@ impl PatternCommand {
                     && !session.finished.is_cancelled()
                     && core.may_receive_plan(session.acting, hash)
                 {
-                    read(store, hash)
+                    wire::Fetched::read(store, hash)
                 } else {
                     Err(SaveError::Refused)
                 };
                 let _ = reply.send(result);
             }
             Self::Recompile { hash, reply } => {
-                let _ = reply.send(read(store, hash));
+                let result = read(store, hash).and_then(|stored| {
+                    let history = store.source_history(hash)?;
+                    if !history.is_empty() && !history.iter().any(|(plan, _)| *plan == hash) {
+                        return Err(SaveError::InvalidSource);
+                    }
+                    Ok(stored)
+                });
+                let _ = reply.send(result);
             }
             Self::Install {
-                actor,
+                admission,
+                time,
                 space,
                 offer,
                 reply,
             } => {
-                let _ = reply.send(offer.install(store, space, actor));
+                let mut offer = *offer;
+                if let Err(error) = offer.prepare(store, space, admission.principal()) {
+                    let _ = reply.send(Err(error));
+                    return Ok(());
+                }
+                let plans = offer.source_plans();
+                let install = match binding::SourceInstall::new(
+                    admission,
+                    time,
+                    &plans,
+                    &offer.source,
+                    &offer.files,
+                ) {
+                    Ok(install) if install.byte_len() <= max_bytes => install,
+                    Ok(_) => {
+                        let _ = reply.send(Err(SaveError::Compile(CompileError::SizeLimit)));
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(SaveError::Store(error)));
+                        return Ok(());
+                    }
+                };
+                match sequencer.save_source(install, core.pattern_image()) {
+                    Ok(_) => {
+                        core.pattern_committed();
+                        let _ = reply.send(Ok(offer.saved));
+                    }
+                    Err(error) => {
+                        // The sequencer fences further submissions after a failed write.
+                        let message = error.to_string();
+                        let _ = reply.send(Err(SaveError::Store(error)));
+                        return Err(message.into());
+                    }
+                }
             }
         }
+        Ok(())
     }
 }
 
@@ -278,8 +336,15 @@ pub(crate) fn decode_bundle(stored: &StoredSourceBundle) -> Result<SourceBundle,
     SourceBundle::decode(&stored.bytes, stored.bundle_hash).map_err(|_| SaveError::InvalidSource)
 }
 
+struct Declaration {
+    installed: InstalledPlan,
+    entry: String,
+    export: String,
+    debug: Vec<u8>,
+}
+
 pub(crate) struct Offer {
-    plan: ExecutablePlan,
+    plans: Vec<Declaration>,
     source: SourceBundleRecord,
     files: SourceFiles,
     saved: Saved,
@@ -306,19 +371,88 @@ impl Offer {
         if request.bundle_hash().ok() != Some(bundle_hash) {
             return Err(SaveError::InvalidOutput);
         }
-        let (artifact, lock) = emitter
+        let compiled = emitter
             .emit(&request, &lineage, &analysis, executable)
             .map_err(SaveError::Diagnostics)?;
-        let plan = decode_executable(&artifact.bytes).map_err(|_| SaveError::InvalidOutput)?;
-        let verified = verify_plan(&plan).map_err(|_| SaveError::InvalidOutput)?;
-        // A bundle has one lock lineage. Lowering derives a distinct
-        // executable lineage for each pattern declared in the bundle.
-        if verified.hash() != artifact.hash
-            || lock.lineage != lineage
-            || emitter.version().is_empty()
-        {
+        let lock = compiled.updated_lock;
+        if lock.lineage != lineage {
             return Err(SaveError::InvalidOutput);
         }
+        let mut version = None;
+        let mut plans = Vec::<Declaration>::new();
+        let mut indices = BTreeMap::<PlanHash, usize>::new();
+        let mut size = 0;
+        let links = compiled
+            .links
+            .into_iter()
+            .map(|p| (p.root, p.plan_bytes, p.plan_hash, p.debug_frame));
+        let root = (
+            compiled.root,
+            compiled.plan_bytes,
+            compiled.plan_hash,
+            compiled.debug_frame,
+        );
+        for (name, mut bytes, hash, debug) in links.chain([root]) {
+            let hash = PlanHash(hash);
+            let (module, export) = name.split_once('#').ok_or(SaveError::InvalidOutput)?;
+            let entry = if module == "entry" {
+                &request.entry
+            } else {
+                module
+            };
+            if export.is_empty()
+                || !request.modules.contains_key(entry)
+                || indices.contains_key(&hash)
+            {
+                return Err(SaveError::InvalidOutput);
+            }
+            let prefix = bytes.len();
+            bytes.extend_from_slice(&debug);
+            size += bytes.len();
+            let decoded = decode_plan(&bytes).map_err(|_| SaveError::InvalidOutput)?;
+            // The isolated compiler identifies its own build in each
+            // authenticated debug frame.
+            let build = decoded
+                .debug
+                .ok_or(SaveError::InvalidOutput)?
+                .compiler_version;
+            if build.is_empty()
+                || version
+                    .replace(build.clone())
+                    .is_some_and(|prior| prior != build)
+                || crate::auth::hex(&decoded.executable.header.lineage.0) != lineage
+            {
+                return Err(SaveError::InvalidOutput);
+            }
+            // Each static target must have passed admission earlier in this compile.
+            let targets = decoded
+                .executable
+                .sub_plans
+                .values()
+                .filter_map(|sub| match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { .. } => None,
+                })
+                .collect::<BTreeSet<_>>();
+            let imports = targets
+                .iter()
+                .map(|id| {
+                    let index = indices.get(id).ok_or(SaveError::InvalidOutput)?;
+                    Ok(&plans[*index].installed)
+                })
+                .collect::<Result<Vec<_>, SaveError>>()?;
+            let installed = InstalledPlan::install_with_imports(&bytes[..prefix], hash, &imports)
+                .map_err(|_| SaveError::InvalidOutput)?;
+            indices.insert(hash, plans.len());
+            plans.push(Declaration {
+                installed,
+                entry: entry.into(),
+                export: export.into(),
+                debug,
+            });
+        }
+        let (root, links) = plans.split_last().ok_or(SaveError::InvalidOutput)?;
+        let verified = root.installed.verified();
         if let Some(prior) = &request.lock
             && (!extends(&lock, prior) || (request.lock_mode == LockMode::Check && &lock != prior))
         {
@@ -338,7 +472,7 @@ impl Offer {
             lock: lock_bytes,
         };
         let source = files
-            .record(emitter.version())
+            .record(version.ok_or(SaveError::InvalidOutput)?)
             .map_err(|_| SaveError::InvalidOutput)?;
         let bundle_hash = source.bundle_hash;
         let module_bytes: usize = files.modules.values().map(Vec::len).sum();
@@ -346,24 +480,28 @@ impl Offer {
         // original store manifest may use a different codec from the compiler.
         let saved = Saved {
             source: PlanSource::new(&verified, previous.map_or(bundle_hash, |(_, hash)| hash)),
+            sub_plan_hashes: links
+                .iter()
+                .map(|d| d.installed.verified().hash())
+                .collect(),
             recompiled_from: previous.map(|(hash, _)| hash),
             lock,
         };
         Ok(Self {
-            size: artifact.bytes.len() + source.bytes.len() + module_bytes + files.lock.len(),
-            plan,
+            size: size + source.bytes.len() + module_bytes + files.lock.len(),
+            plans,
             saved,
             source,
             files,
         })
     }
 
-    fn install(
-        self,
-        store: &mut Store,
+    fn prepare(
+        &mut self,
+        store: &Store,
         space: PatternSpace,
         actor: PrincipalId,
-    ) -> Result<Saved, SaveError> {
+    ) -> Result<(), SaveError> {
         let PlanSource {
             lineage,
             plan_hash,
@@ -394,40 +532,33 @@ impl Offer {
         }
         // Running instances need a migration before their layout can change.
         if store.installation(lineage)?.is_some() {
-            store.check_layout(&self.plan)?;
+            store.check_layout(self.plans.last().unwrap().installed.verified().executable())?;
         }
         if self.saved.recompiled_from.is_some() {
             let stored = predecessor
                 .filter(|s| s.bundle_hash == bundle_hash)
                 .ok_or(SaveError::SourceChanged)?;
             if let Some(files) = stored.files {
-                let source = SourceBundleRecord {
-                    bytes: stored.bytes,
-                    bundle_hash,
-                    entry: files.entry.clone(),
-                    compiler_version: self.source.compiler_version,
-                };
-                let item = SourcePlan {
-                    plan: &self.plan,
-                    entry: &stored.entry,
-                    export: &stored.export,
-                    debug: None,
-                };
-                store.install_plans_with_source(&[item], &source, Some(&files))?;
-                return Ok(self.saved);
-            }
-            if self.source.bundle_hash != bundle_hash {
+                self.source.bytes = stored.bytes;
+                self.source.bundle_hash = bundle_hash;
+                self.files = files;
+            } else if self.source.bundle_hash != bundle_hash {
                 return Err(SaveError::SourceChanged);
             }
         }
-        let item = SourcePlan {
-            plan: &self.plan,
-            entry: &self.files.entry,
-            export: "default",
-            debug: None,
-        };
-        store.install_plans_with_source(&[item], &self.source, Some(&self.files))?;
-        Ok(self.saved)
+        Ok(())
+    }
+
+    fn source_plans(&self) -> Vec<SourcePlan<'_>> {
+        self.plans
+            .iter()
+            .map(|d| SourcePlan {
+                plan: d.installed.verified().executable(),
+                entry: &d.entry,
+                export: &d.export,
+                debug: Some(&d.debug),
+            })
+            .collect()
     }
 }
 

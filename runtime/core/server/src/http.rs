@@ -570,7 +570,7 @@ impl HttpState {
         queue: &Queue,
         session: Arc<Session>,
         hash: PlanHash,
-    ) -> Result<commonfabric_core_store::binding::StoredSourceBundle, SaveError> {
+    ) -> Result<wire::Fetched, SaveError> {
         let (reply, result) = tokio::sync::oneshot::channel();
         queue.pattern(
             PatternCommand::Fetch {
@@ -1214,10 +1214,7 @@ async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: Heade
 
 /// Returns source text directly when the compiler codec is available. Opaque
 /// bundles and file manifests also retain their exact stored representation.
-fn source_response(
-    hash: PlanHash,
-    record: commonfabric_core_store::binding::StoredSourceBundle,
-) -> Response {
+fn source_response(hash: PlanHash, wire::Fetched { record, history }: wire::Fetched) -> Response {
     #[derive(Serialize)]
     struct Record<'a> {
         status: &'static str,
@@ -1227,6 +1224,7 @@ fn source_response(
         bundle_hash: String,
         export: &'a str,
         debug: Option<&'a [u8]>,
+        history: Vec<serde_json::Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         bytes: Option<&'a [u8]>,
         #[serde(flatten)]
@@ -1250,6 +1248,16 @@ fn source_response(
         bundle_hash: hex(&record.bundle_hash),
         export: &record.export,
         debug: record.debug.as_deref(),
+        history: history
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "plan_hash": hex(&item.plan_hash),
+                    "bundle_hash": hex(&item.bundle_hash),
+                    "same_bundle": item.same_bundle,
+                })
+            })
+            .collect(),
         bytes: opaque.then_some(&record.bytes),
         contents,
     })

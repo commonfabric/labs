@@ -1929,3 +1929,107 @@ fn opening_a_legacy_space_rebuilds_large_files_and_retains_index_blob_ownership(
     drop(store);
     assert_eq!(record(&Store::open(&path).unwrap(), 0, 3).header.batch, 3);
 }
+
+#[test]
+fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
+    use commonfabric_core_store::{
+        binding::{SourceFiles, SourceInstall, SourcePlan},
+        events::{Admission, EventAdmission, EventTarget, PrincipalId},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("save.sqlite");
+    let open = || Store::open(&path).unwrap();
+    let root = plan();
+    let hash = executable_hash(&root).unwrap();
+    let save = |store: Store, text: &str| {
+        let mut queue = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+        let target = EventTarget {
+            instance: hash.0,
+            verb: 0,
+            owning_row: None,
+        };
+        let Admission::New(entry) = queue
+            .admit(PrincipalId(SPACE_PRINCIPAL), target, None, 10, 10)
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut store = queue.into_store();
+        let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        let files = SourceFiles {
+            entry: "main.ts".into(),
+            modules: [("main.ts".into(), text.as_bytes().to_vec())].into(),
+            lock: b"exact lock".to_vec(),
+        };
+        let plans = [SourcePlan {
+            plan: &root,
+            entry: &files.entry,
+            export: "Entry",
+            debug: Some(b"frame"),
+        }];
+        let record = files.record("build-17").unwrap();
+        let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
+        let result = sequencer.save_source(install, None);
+        (store, result)
+    };
+    let store = open();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_log BEFORE INSERT ON batch_log BEGIN SELECT RAISE(ABORT, 'fail log'); END;").unwrap();
+    let (store, failed) = save(store, "rollback");
+    assert!(failed.is_err());
+    assert!(store.retained_plans().unwrap().is_empty());
+    assert!(store.succession_history(LINEAGE).unwrap().is_empty());
+    assert!(store.check_layout(&root).is_err());
+    assert!(stored_outcomes(&path).is_empty());
+    db.execute_batch("DROP TRIGGER fail_log").unwrap();
+    store.park().unwrap();
+    let (store, first) = save(open(), "before");
+    let generation = first.unwrap().durable.generation;
+    let original = store.source_bundle(hash).unwrap().unwrap();
+    let (store, second) = save(store, "after");
+    let second = second.unwrap();
+    assert_eq!(second.durable.batch, 2);
+    let second_ingress = second.outcomes[0].0;
+    let edited = store.source_bundle(hash).unwrap().unwrap();
+    assert_ne!(original.bundle_hash, edited.bundle_hash);
+    let counts: (i64, i64, i64) = db
+        .query_row(
+            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM batch_log),
+         count(*) FROM events JOIN batch_log USING(batch) WHERE outcome IS NOT NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(counts, (2, 2, 2));
+
+    let mut copy = Store::open(dir.path().join("copy.sqlite")).unwrap();
+    let mut replay = Sequencer::open(&mut copy, BatchLimits::default()).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            for (batch, expected) in [(1, original), (2, edited)] {
+                let report = replay.replay_source_batch(snapshot, generation, batch)?;
+                assert_eq!(report.accepted, 1);
+                assert_eq!(replay.store().source_bundle(hash)?, Some(expected));
+                assert_eq!(
+                    replay.store().retained_plans()?,
+                    std::slice::from_ref(&root)
+                );
+                replay.store().check_layout(&root)?;
+                let logged = read_batch(snapshot, generation, batch)?;
+                assert!(logged.as_ref().unwrap().is_source_install());
+                let copied = replay
+                    .store()
+                    .reader()?
+                    .read(|s| read_batch(s, generation, batch))?;
+                assert_eq!(copied, logged);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (_, next) = save(copy, "continue");
+    let report = next.unwrap();
+    assert_eq!(report.durable.batch, 3);
+    assert!(report.outcomes[0].0 > second_ingress);
+}
