@@ -32,8 +32,10 @@ export interface LifecycleClientConfig {
   /**
    * Whether the lifecycle verbs of the deployment serving `space` take an
    * origin, as its memory server advertises (`patternLifecycleOrigins`);
-   * `undefined` where the connection cannot ask, and a verb that carries an
-   * origin is then sent regardless.
+   * `undefined` where the connection cannot ask. Only a `false` refuses
+   * early. What decides whether a `setsrc` carrying an origin is sent is the
+   * connection it goes out on (`session`'s `requires`), which refuses it
+   * unsent when that connection's server does not advertise the flag.
    */
   takesOrigins?: (space: MemorySpace) => Promise<boolean | undefined>;
 

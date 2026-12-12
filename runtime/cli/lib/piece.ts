@@ -2564,8 +2564,9 @@ async function updateOnServer(
     throw error;
   }
   noteWroteTo(config.space);
-  // A server from before `setsrc` took an origin drops the field and
-  // detaches the piece, and its receipt names no origin.
+  // The connection the update went out on advertised origins, or it would
+  // not have been sent. A receipt that names none all the same is of an
+  // update that committed detached, which the caller asked not to.
   if (options.origin !== undefined && receipt.origin === undefined) {
     throw new Error(
       `The source update committed as revision ${receipt.revisionId}, but ` +
