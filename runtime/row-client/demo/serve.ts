@@ -197,6 +197,7 @@ async function handler(
         live,
         viewer,
         viewers,
+        localEditors: hash === root ? plans[0].localEditors : undefined,
       });
       response.headers.set(
         "set-cookie",

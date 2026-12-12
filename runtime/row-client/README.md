@@ -9,21 +9,44 @@ serves the output. Keep the database, descriptor and lock outside the public
 subdirectory.
 
 ```sh
-deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
-deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/topics.json --cache-assets
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --compiler=rust --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --compiler=rust --bootstrap runtime/row-client/demo/topics.json --cache-assets
+deno test -A runtime/row-client/integration/rust-compiled.browser.test.ts
 deno run -A runtime/row-client/scripts/two-browser.ts
 deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify
 deno run -A runtime/row-client/scripts/home-browser.ts --verify
 ```
+
+Use `--compiler=rust` for a single entry pattern. Deno collects its local
+TypeScript sources without evaluating them. Cargo needs the locked crates in its
+offline cache. The native `commonfabric-compiler` subprocess checks the bundle
+and emits `instance.plan`, `instance.debug` and `instance.lock`. The default
+`--compiler=ts` loads the TypeScript compiler and supports linked patterns.
+
+The Rust build preserves the compiler output. The server binds principal
+integrity requirements expressed as individual atoms. When the compiler wraps
+one such atom in a one-term conjunction, the build emits a separately verified
+`server.plan` with the same requirement. The manifest and server descriptor
+identify the executable to serve.
+
+For verified session text editors, the Rust build checks whether all queries
+only copy the draft into display fields and event arguments. The browser core
+overlays those copies locally. Sending the draft back as a view refresh would
+cause the server to validate the changed editor against the session default.
+Computed controls and durable actions still go to the server. Overriding
+`inputs` disables this optimization.
 
 The server descriptor lists root executables in `plans` and dependencies in
 `libraries`. Pass `--bootstrap FILE` to supply a JSON object like
 [`demo/lunch-poll.json`](demo/lunch-poll.json). Use `{"rows":[]}` for plan
 defaults.
 
-- Each entry in `rows` has a numeric `relation` and a `fields` object keyed by
-  decimal field IDs from `instance.lock`. Supply one entry per relation. The
-  server fills defaults and checks field values against the plan.
+- Each entry in `rows` names a relation relative to the pattern, such as
+  `/PerUser` or `people.profile/row`. Use column names in `fields` and `attest`
+  and relation names in row references. The build resolves them through
+  `instance.lock`. A numeric `relation` selects numeric IDs throughout the row.
+  Supply one entry per relation. The server fills defaults and checks field
+  values against the plan.
 - Use `each_principal: true` for a row per development signer, or `subject` for
   a specific signer's DID. In `fields`, `{"context":"principal"}` binds a
   principal and `{"context":"subject"}` binds its text. `{"row":540002363}`

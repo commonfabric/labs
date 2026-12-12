@@ -1,19 +1,14 @@
 /** Builds a standalone browser directory and a private instance descriptor. */
 
 import { parseArgs } from "@std/cli/parse-args";
-import { dirname, fromFileUrl, resolve } from "@std/path";
-
-import {
-  collectImportSpecifiers,
-  TARGET,
-} from "@commonfabric/js-compiler/typescript";
-import {
-  type CompiledPattern,
-  compilePatternSource,
-  serializePlanLock,
-} from "@commonfabric/pattern-compiler";
+import { fromFileUrl, resolve } from "@std/path";
 
 import { buildShell } from "../src/boot/assets.ts";
+import { compileRust } from "./rust-compiler.ts";
+import type {
+  CompiledPattern,
+  compileTypescript as CompileTypescript,
+} from "./typescript-compiler.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
 const core = resolve(root, "runtime/core");
@@ -24,69 +19,66 @@ async function run(cwd: string, cmd: string, ...args: string[]) {
   if (!status.success) throw new Error(`Failed to run ${cmd}`);
 }
 
-/** Reads local dependencies using the compiler's source file candidates. */
-function sources(entry: string) {
-  const files = new Map<string, string>();
-  function visit(path: string) {
-    if (files.has(path)) return;
-    const source = Deno.readTextFileSync(path);
-    files.set(path, source);
-    for (
-      const specifier of collectImportSpecifiers({
-        name: path,
-        contents: source,
-      }, TARGET)
-    ) {
-      if (!specifier.startsWith(".")) continue;
-      const base = resolve(dirname(path), specifier);
-      for (const suffix of ["", ".ts", ".tsx", "/index.ts", "/index.tsx"]) {
-        const file = base + suffix;
-        try {
-          if (!Deno.statSync(file).isFile) continue;
-        } catch (error) {
-          if (error instanceof Deno.errors.NotFound) continue;
-          throw error;
-        }
-        visit(file);
-        break;
-      }
-    }
-  }
-  visit(entry);
-  return Object.fromEntries(files);
-}
-
 /** The lock spans the module. Each executable owns only its own columns. */
-function bindings({ lock, plan }: CompiledPattern) {
+function bindings(
+  lock: CompiledPattern["lock"],
+  plan?: CompiledPattern["plan"],
+) {
   const inputs: number[][] = [];
 
   for (const [name, id] of Object.entries(lock.relations.active)) {
-    const relation = plan.relations.get(id);
-    if (!relation) continue;
-    const suffix = "/" + relation.scope.variant;
-    if (!name.endsWith(suffix)) continue;
+    const relation = plan?.relations.get(id);
+    if (plan && !relation) continue;
+    const suffix = name.slice(name.lastIndexOf("/"));
+    if (
+      relation
+        ? suffix !== "/" + relation.scope.variant
+        : !/^\/Per(Space|User|Session)$/.test(suffix)
+    ) continue;
     for (const [column, field] of Object.entries(lock.fields[id].active)) {
-      if (!relation.fields.has(field)) continue;
+      if (relation && !relation.fields.has(field)) continue;
       for (const kind of ["input", "state"]) {
         const key = kind + ":" + name.slice(0, -suffix.length) + "." + column;
         const input = lock.exports.active[key];
-        if (plan.inputs.has(input)) inputs.push([input, id, field]);
+        if (input !== undefined && (!plan || plan.inputs.has(input))) {
+          inputs.push([input, id, field]);
+        }
       }
     }
   }
   return inputs;
 }
 
-/** Writes one executable per compiler artifact plus its dependency edges. */
-async function writePlans(entry: string, output: string, pattern?: string) {
-  const path = resolve(entry);
-  const result = compilePatternSource(sources(path), path, { pattern });
-  for (const { file, start, severity, rule, message } of result.diagnostics) {
-    console.error(
-      `${file}:${start.line}:${start.column} ${severity} ${rule}: ${message}`,
+/** Keeps the TypeScript compiler outside the native build's module graph. */
+async function writePlans(
+  entry: string,
+  output: string,
+  compiler: "rust" | "ts",
+  pattern?: string,
+) {
+  if (compiler === "rust") {
+    if (pattern !== undefined) {
+      throw new Error("Rust requires a single entry pattern");
+    }
+    const { name, hash, file, localEditors } = await compileRust(entry, output);
+    const lock: CompiledPattern["lock"] = JSON.parse(
+      await Deno.readTextFile(resolve(output, "instance.lock")),
     );
+    const plans = [{
+      name,
+      hash,
+      file,
+      localEditors,
+      links: [],
+      inputs: bindings(lock),
+    }];
+    return { lock, plans };
   }
-  if (!result.accepted) throw new Error("Pattern compilation failed");
+  // Deno follows literal dynamic imports while building the module graph.
+  const url = new URL("./typescript-compiler.ts", import.meta.url);
+  const { compileTypescript }: { compileTypescript: typeof CompileTypescript } =
+    await import(url.href);
+  const result = await compileTypescript(entry, output, pattern);
   const plans = [];
   const artifacts = new Map([[result.name, result], ...result.children]);
   for (const [name, artifact] of artifacts) {
@@ -98,19 +90,55 @@ async function writePlans(entry: string, output: string, pattern?: string) {
       if (!child) throw new Error("Missing compiled dependency " + target);
       return { id, target, hash: child.planHash.toHex() };
     });
-    plans.push({ name, hash, file, links, inputs: bindings(artifact) });
+    plans.push({
+      name,
+      hash,
+      file,
+      links,
+      inputs: bindings(artifact.lock, artifact.plan),
+    });
   }
-  const manifest = { root: result.planHash.toHex(), plans };
-  await Deno.writeTextFile(
-    resolve(output, "manifest.json"),
-    JSON.stringify(manifest, null, 2),
-  );
-  await Deno.writeFile(resolve(output, "instance.debug"), result.debugBytes);
-  await Deno.writeTextFile(
-    resolve(output, "instance.lock"),
-    serializePlanLock(result.lock),
-  );
   return { lock: result.lock, plans, compiled: result };
+}
+
+/** Resolves a named bootstrap row, its references and its attested fields. */
+function resolveRow(
+  lock: CompiledPattern["lock"],
+  name: string,
+  { relation: path, fields, attest, ...options }: {
+    relation: string;
+    fields: Record<string, unknown>;
+    attest?: string[];
+  },
+) {
+  const relationId = (path: string) => {
+    const key = "entry#" + name + (path.startsWith("/") ? "" : ".") + path;
+    const id = lock.relations.active[key];
+    if (id === undefined) throw new Error("Unknown relation " + path);
+    return id;
+  };
+  const relation = relationId(path);
+  const fieldId = (column: string) => {
+    const names = lock.fields[relation].active;
+    if (!Object.hasOwn(names, column)) {
+      throw new Error("Unknown field " + column);
+    }
+    return names[column];
+  };
+  return {
+    ...options,
+    relation,
+    fields: Object.fromEntries(
+      Object.entries(fields).map(([column, value]) => [
+        fieldId(column),
+        typeof value === "object" && value && "row" in value &&
+          typeof value.row === "string"
+          ? { row: relationId(value.row) }
+          : value,
+      ]),
+    ),
+    attest: attest?.map(fieldId),
+  };
 }
 
 /** Builds both shell modes and returns the command to serve the selected one. */
@@ -121,22 +149,53 @@ export async function build(
   bootstrapPath?: string | ((compiled: CompiledPattern) => object),
   cacheAssets = false,
   pattern?: string,
+  compiler: "rust" | "ts" = "ts",
 ) {
   const output = resolve(directory);
   const assets = resolve(output, "public");
   await Deno.mkdir(assets, { recursive: true });
-  const { lock, plans, compiled } = await writePlans(entry, output, pattern);
+  const { lock, plans, compiled } = await writePlans(
+    entry,
+    output,
+    compiler,
+    pattern,
+  );
   const inputs = plans.flatMap((plan) => plan.inputs);
-  const descriptor: unknown = typeof bootstrapPath === "function"
-    ? bootstrapPath(compiled)
-    : bootstrapPath
-    ? JSON.parse(await Deno.readTextFile(bootstrapPath))
-    : {};
+  let descriptor: unknown;
+  if (typeof bootstrapPath === "function") {
+    if (!compiled) {
+      throw new Error(
+        "A compiled-pattern callback requires the TypeScript compiler",
+      );
+    }
+    descriptor = bootstrapPath(compiled);
+  } else {
+    descriptor = bootstrapPath
+      ? JSON.parse(await Deno.readTextFile(bootstrapPath))
+      : {};
+  }
   if (
     !descriptor || typeof descriptor !== "object" || Array.isArray(descriptor)
   ) {
     throw new Error("Expected a bootstrap object");
   }
+  let bootstrap = descriptor;
+  if ("rows" in descriptor && Array.isArray(descriptor.rows)) {
+    const rows = descriptor.rows.map((row) =>
+      typeof row.relation === "string"
+        ? resolveRow(lock, plans[0].name, row)
+        : row
+    );
+    bootstrap = { ...descriptor, rows };
+  }
+  // The local copy analysis assumes the exact compiler bindings.
+  if ("inputs" in descriptor && "localEditors" in plans[0]) {
+    plans[0].localEditors = [];
+  }
+  await Deno.writeTextFile(
+    resolve(output, "manifest.json"),
+    JSON.stringify({ root: plans[0].hash, plans }, null, 2),
+  );
   const wasm = "commonfabric_core_wasm.wasm";
   await run(
     core,
@@ -171,7 +230,7 @@ export async function build(
         libraries: plans.slice(1).map(({ file }) => resolve(output, file)),
         database: resolve(output, "space.db"),
         static_dir: assets,
-        bootstrap: { inputs, ...descriptor },
+        bootstrap: { inputs, ...bootstrap },
       },
       null,
       2,
@@ -188,17 +247,21 @@ export async function build(
 
 if (import.meta.main) {
   const usage =
-    "Usage: build-browser.ts ENTRY [OUTPUT] [--bootstrap FILE] [--cache-assets]";
+    "Usage: build-browser.ts ENTRY [OUTPUT] [--compiler=ts|rust] [--bootstrap FILE] [--cache-assets]";
   const args = parseArgs(Deno.args, {
     boolean: ["cache-assets"],
-    string: ["_", "bootstrap"],
+    string: ["_", "bootstrap", "compiler"],
+    default: { compiler: "ts" },
     unknown(arg) {
       if (arg.startsWith("-")) throw new Error(usage);
       return true;
     },
   });
   const [entry, output] = args._;
-  if (!entry || args._.length > 2 || args.bootstrap === "") {
+  if (
+    (args.compiler !== "ts" && args.compiler !== "rust") || !entry ||
+    args._.length > 2 || args.bootstrap === ""
+  ) {
     throw new Error(usage);
   }
   console.log(
@@ -208,6 +271,8 @@ if (import.meta.main) {
       undefined,
       args.bootstrap,
       args["cache-assets"],
+      undefined,
+      args.compiler,
     )).join(" "),
   );
 }

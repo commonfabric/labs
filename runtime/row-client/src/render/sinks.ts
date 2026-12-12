@@ -348,6 +348,12 @@ function propertyWriter(
     URL_ATTRIBUTES.has(lower) || isFormDestination(element.localName, lower)
   ) return { write: () => false };
 
+  // Hyphenated ARIA names are attributes even on custom elements.
+  if (component && lower.startsWith("aria-")) {
+    return {
+      write: (value) => writeAttribute(element, lower, value, "Attribute"),
+    };
+  }
   const binding = registry?.bindProperty?.(element, property);
   if (binding) {
     if (typeof binding === "function") {

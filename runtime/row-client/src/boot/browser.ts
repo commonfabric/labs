@@ -5,6 +5,7 @@ import { registerRowComponents } from "../../../ui/src/v2/row-components.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
 import { openWorkerCore } from "../worker/mod.ts";
 import { adoptFirst, firstTransport } from "./mod.ts";
+import { editorCodec } from "./editors.ts";
 import { selectViewer } from "./viewer.ts";
 
 const root = document.querySelector("main")!;
@@ -43,7 +44,7 @@ export const host = new RowClientHost({
   root,
   document: first.document,
   sessionId: config.session,
-  codec: browserCoreCodec,
+  codec: editorCodec(browserCoreCodec, first.sub.instance, config.localEditors),
   renderer: { components: first.components },
   entryCounter: {
     count(entry) {

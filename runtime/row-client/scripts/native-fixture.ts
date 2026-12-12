@@ -21,32 +21,42 @@ async function run(cmd: string, args: string[]) {
 
 /** Links the loopback fixture loader against the server build. */
 export async function buildFixture(dir: string, source: string) {
-  const output = await run("cargo", [
-    "build",
-    "--locked",
-    "--message-format=json-render-diagnostics",
+  const fixture = join(dir, "fixture");
+  const server = await linkTool(source, fixture, "commonfabric-row-server", [
     "-p",
     "commonfabric-core-server",
     "-p",
     "commonfabric-core-compiler",
   ]);
-  const args = [
-    "--edition=2024",
-    "-o",
-    join(dir, "fixture"),
-    source,
-  ];
-  let server = "";
+  return { fixture, server };
+}
+
+/** Links a local tool and returns the selected executable from the same build. */
+export async function linkTool(
+  source: string,
+  target: string,
+  binary: string,
+  selection: string[],
+) {
+  const output = await run("cargo", [
+    "build",
+    "--locked",
+    "--message-format=json-render-diagnostics",
+    ...selection,
+  ]);
+  const args = ["--edition=2024", "-o", target, source];
+  let executable = "";
   for (const line of output.split("\n")) {
     const artifact = JSON.parse(line);
     const name = artifact.target?.name;
-    if (name === "commonfabric-row-server" && artifact.executable) {
-      server = artifact.executable;
+    if (name === binary && artifact.executable) {
+      executable = artifact.executable;
     }
     if (
       [
         "commonfabric_core_compiler",
         "commonfabric_core_ir",
+        "commonfabric_core_verify",
         "commonfabric_core_store",
         "commonfabric_core_server",
         "commonfabric_core_kernel",
@@ -61,8 +71,8 @@ export async function buildFixture(dir: string, source: string) {
       if (lib) args.push("--extern", name + "=" + lib);
     }
   }
-  if (!server) throw new Error("Missing row server.");
-  args.push("-L", "dependency=" + join(server, "../deps"));
+  if (!executable) throw new Error("Missing executable " + binary);
+  args.push("-L", "dependency=" + join(executable, "../deps"));
   await run("rustc", args);
-  return { fixture: join(dir, "fixture"), server };
+  return executable;
 }
