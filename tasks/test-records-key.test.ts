@@ -1,6 +1,7 @@
 import { encodeBase64 } from "@std/encoding/base64";
 import { expect } from "@std/expect";
 import { fromFileUrl, join } from "@std/path";
+import { parse as parseYaml } from "@std/yaml";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 
 import {
@@ -310,19 +311,33 @@ describe("test-records-key", () => {
         : Promise.reject(new Error("the watch outlasted the stubbed runs"));
   }
 
-  async function storeIdentity(): Promise<KeyDeliveryIdentity> {
+  /**
+   * Stores a delivery identity: that of a mint whose key is not installed
+   * yet, asked to revoke `revoke`, or with `kept`, one an earlier version
+   * kept beside its key.
+   */
+  async function storeIdentity(
+    kept = false,
+    revoke = "none",
+  ): Promise<KeyDeliveryIdentity> {
     const identity = await generateIdentity();
     await Deno.mkdir(join(home, "commonfabric"), { recursive: true });
     await Deno.writeTextFile(
-      join(home, "commonfabric", "test-records-identity.json"),
-      JSON.stringify(identity),
+      join(
+        home,
+        "commonfabric",
+        kept
+          ? "test-records-identity.json"
+          : "test-records-pending-identity.json",
+      ),
+      JSON.stringify(kept ? identity : { ...identity, revoke }),
     );
     return identity;
   }
 
   /** The delivery a successful run publishes for an identity. */
   async function delivery(
-    identity: KeyDeliveryIdentity,
+    identity: Pick<KeyDeliveryIdentity, "recipient">,
     keyText = KEY_TEXT,
   ): Promise<{ artifacts: { id: number; name: string }[]; zip: Uint8Array }> {
     const fingerprint = await recipientFingerprint(identity.recipient);
@@ -354,7 +369,11 @@ describe("test-records-key", () => {
 
       await requestCommand(deps);
 
-      const path = join(home, "commonfabric", "test-records-identity.json");
+      const path = join(
+        home,
+        "commonfabric",
+        "test-records-pending-identity.json",
+      );
       const identity = JSON.parse(await Deno.readTextFile(path));
       expect(identity.recipient.startsWith("cfr1")).toBe(true);
       expect(Deno.statSync(path).mode! & 0o777).toBe(0o600);
@@ -374,7 +393,7 @@ describe("test-records-key", () => {
 
       const stored = JSON.parse(
         await Deno.readTextFile(
-          join(home, "commonfabric", "test-records-identity.json"),
+          join(home, "commonfabric", "test-records-pending-identity.json"),
         ),
       );
       expect(stored.recipient).toBe(identity.recipient);
@@ -387,6 +406,167 @@ describe("test-records-key", () => {
 
       await requestCommand(deps);
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(true);
+    });
+
+    describe("what it asks to revoke", () => {
+      const ID = "0123456789abcdef0123456789abcdef01234567";
+
+      /**
+       * The `revoke` input request sends, and the value the instructions
+       * it prints for a browser give, with `installed` as the key here.
+       */
+      async function asked(
+        installed?: string,
+      ): Promise<{ sent: unknown; printed: string | undefined }> {
+        await storeIdentity(true);
+        if (installed !== undefined) {
+          await Deno.writeTextFile(
+            join(home, "commonfabric", "test-records-key.json"),
+            installed,
+          );
+        }
+        withStub({ dispatchStatus: 403 });
+        let sent: unknown;
+        const inner = deps.fetchImpl;
+        deps.fetchImpl = ((input: URL | RequestInfo, init?: RequestInit) => {
+          if (String(input).endsWith("/dispatches")) {
+            sent = JSON.parse(String(init?.body)).inputs.revoke;
+          }
+          return inner(input, init);
+        }) as typeof fetch;
+        const said: string[] = [];
+        const log = console.log;
+        console.log = (line: string) => said.push(line);
+        try {
+          await requestCommand(deps);
+        } finally {
+          console.log = log;
+        }
+        return {
+          sent,
+          printed: said.join("\n").match(/^ +Revoke: (\S+)$/m)?.[1],
+        };
+      }
+
+      it("asks to revoke nothing from a machine with no key", async () => {
+        expect(await asked()).toEqual({ sent: "none", printed: "none" });
+      });
+
+      it("asks to revoke the key installed here", async () => {
+        const key = JSON.stringify({
+          ...JSON.parse(KEY_TEXT),
+          private_key_id: ID,
+        });
+        expect(await asked(key)).toEqual({ sent: ID, printed: ID });
+      });
+    });
+
+    it("asks for the same mint when run again", async () => {
+      await Deno.mkdir(join(home, "commonfabric"));
+      const keyId = "0123456789abcdef0123456789abcdef01234567";
+      const key = join(home, "commonfabric", "test-records-key.json");
+      await Deno.writeTextFile(
+        key,
+        JSON.stringify({ ...JSON.parse(KEY_TEXT), private_key_id: keyId }),
+      );
+      withStub({});
+      const sent: unknown[] = [];
+      const inner = deps.fetchImpl;
+      deps.fetchImpl = ((input: URL | RequestInfo, init?: RequestInit) => {
+        if (String(input).endsWith("/dispatches")) {
+          sent.push(JSON.parse(String(init?.body)).inputs);
+        }
+        return inner(input, init);
+      }) as typeof fetch;
+
+      await requestCommand(deps);
+      await Deno.remove(key);
+      await requestCommand(deps);
+
+      expect(sent).toHaveLength(2);
+      expect(sent[0]).toMatchObject({ revoke: keyId });
+      expect(sent[1]).toEqual(sent[0]);
+    });
+
+    it("starts no second run while the mint has one", async () => {
+      for (
+        const [run, dispatches] of [
+          [{ status: "in_progress", conclusion: undefined }, 0],
+          [{ conclusion: "success" }, 0],
+          [{ conclusion: "failure" }, 1],
+        ] as const
+      ) {
+        urls = [];
+        const identity = await storeIdentity();
+        withStub({
+          runPages: [[mintRun(identity.recipient, run)]],
+          ...(await delivery(identity)),
+        });
+        await requestCommand(deps);
+        expect(urls.filter((line) => line.includes("/dispatches")))
+          .toHaveLength(dispatches);
+      }
+    });
+
+    it("sends only inputs the minting workflow takes", async () => {
+      // GitHub refuses a dispatch naming an input the workflow does not
+      // declare, so the two have to agree.
+      await storeIdentity();
+      withStub({});
+      let inputs: string[] = [];
+      const inner = deps.fetchImpl;
+      deps.fetchImpl = ((input: URL | RequestInfo, init?: RequestInit) => {
+        if (String(input).endsWith("/dispatches")) {
+          inputs = Object.keys(JSON.parse(String(init?.body)).inputs);
+        }
+        return inner(input, init);
+      }) as typeof fetch;
+
+      await requestCommand(deps);
+
+      const workflow = parseYaml(
+        await Deno.readTextFile(
+          fromFileUrl(
+            new URL(
+              "../.github/workflows/test-records-mint.yml",
+              import.meta.url,
+            ),
+          ),
+        ),
+      ) as { on: { workflow_dispatch: { inputs: Record<string, unknown> } } };
+      // A checkout that sends no revocation gets what its tool expects.
+      expect(workflow.on.workflow_dispatch.inputs.revoke).toMatchObject({
+        default: "all",
+      });
+      const declared = Object.keys(workflow.on.workflow_dispatch.inputs);
+      expect(inputs.length).toBeGreaterThan(0);
+      expect(inputs.filter((name) => !declared.includes(name))).toEqual([]);
+    });
+
+    it("finds the workflow running one login's mints one at a time", async () => {
+      // A mint that revokes every key must not be overtaken by one that
+      // would make a key after it, and the revocation must reach the
+      // script that mints.
+      const text = await Deno.readTextFile(
+        fromFileUrl(
+          new URL(
+            "../.github/workflows/test-records-mint.yml",
+            import.meta.url,
+          ),
+        ),
+      );
+      const workflow = parseYaml(text) as {
+        concurrency: Record<string, unknown>;
+      };
+      // Waiting runs queue in order rather than a newer one cancelling
+      // the one before it.
+      expect(workflow.concurrency).toEqual({
+        group: "test-records-mint-${{ inputs.username || github.actor }}",
+        "cancel-in-progress": false,
+        queue: "max",
+      });
+      expect(text).toContain("MINT_REVOKE: ${{ inputs.revoke }}");
+      expect(text).toContain('--revoke "${MINT_REVOKE:-all}"');
     });
 
     it("prints instructions when the token cannot name its owner", async () => {
@@ -420,6 +600,45 @@ describe("test-records-key", () => {
       const installed = join(home, "commonfabric", "test-records-key.json");
       expect(await Deno.readTextFile(installed)).toBe(KEY_TEXT);
       expect(Deno.statSync(installed).mode! & 0o777).toBe(0o600);
+      // The identity served this mint, and the next one gets its own.
+      await expect(
+        Deno.stat(
+          join(home, "commonfabric", "test-records-pending-identity.json"),
+        ),
+      ).rejects.toThrow(Deno.errors.NotFound);
+    });
+
+    describe("when installing stops part way", () => {
+      const pendingPath = () =>
+        join(home, "commonfabric", "test-records-pending-identity.json");
+
+      /** A workstation with a delivery waiting for its stored identity. */
+      async function waiting(): Promise<void> {
+        const identity = await storeIdentity();
+        const published = await delivery(identity);
+        withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      }
+
+      it("can collect again when the key could not be written", async () => {
+        await waiting();
+        const staged = join(home, "commonfabric", "test-records-key.json.new");
+        await Deno.mkdir(staged);
+        await expect(collectCommand(deps)).rejects.toThrow();
+
+        await Deno.remove(staged);
+        expect(await collectCommand(deps)).toBe(0);
+      });
+
+      it("leaves no identity beside a key not put in place", async () => {
+        // It would be taken for that of the next mint.
+        await waiting();
+        await Deno.mkdir(join(home, "commonfabric", "test-records-key.json"));
+        await expect(collectCommand(deps)).rejects.toThrow();
+
+        await expect(Deno.stat(pendingPath())).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+      });
     });
 
     it("asks to retry while the minting run is still going", async () => {
@@ -437,7 +656,12 @@ describe("test-records-key", () => {
         runPages: [[mintRun(identity.recipient, { conclusion: "failure" })]],
       });
 
-      await expect(collectCommand(deps)).rejects.toThrow("finished as failure");
+      const failure = collectCommand(deps);
+      await expect(failure).rejects.toThrow("finished as failure");
+      // Collecting again would only find the same run.
+      await expect(failure).rejects.toThrow(
+        "Run `deno task test-records-key setup` to ask for the same mint",
+      );
     });
 
     it("throws when no run is minting for this recipient", async () => {
@@ -556,7 +780,12 @@ describe("test-records-key", () => {
         recursive: true,
       });
       await Deno.writeTextFile(
-        join(home, ".config", "commonfabric", "test-records-identity.json"),
+        join(
+          home,
+          ".config",
+          "commonfabric",
+          "test-records-pending-identity.json",
+        ),
         JSON.stringify(identity),
       );
       const published = await delivery(identity);
@@ -1301,6 +1530,17 @@ describe("test-records-key", () => {
       await expect(setupCommand(deps)).rejects.toThrow("finished as failure");
     });
 
+    it("says a cancelled run may have stopped part way, and to ask again", async () => {
+      const identity = await storeIdentity();
+      withStub({
+        runPages: [[mintRun(identity.recipient, { conclusion: "cancelled" })]],
+      });
+
+      const failure = setupCommand(deps);
+      await expect(failure).rejects.toThrow("It may have stopped part way.");
+      await expect(failure).rejects.toThrow("ask for the same mint again");
+    });
+
     it("keeps the installed key rather than minting a second one", async () => {
       await Deno.mkdir(join(home, "commonfabric"), { recursive: true });
       await Deno.writeTextFile(
@@ -1313,7 +1553,7 @@ describe("test-records-key", () => {
       expect(await setupCommand(deps)).toBe(0);
 
       await expect(Deno.stat(profile)).rejects.toThrow(Deno.errors.NotFound);
-      // It asks what is going and whether the key still works, and
+      // It asks whether the key still works, and
       // starts nothing.
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(false);
       expect(urls.some((line) => line.includes("oauth2.googleapis.com")))
@@ -1349,7 +1589,8 @@ describe("test-records-key", () => {
     });
 
     it("mints a replacement for a key that is no longer accepted", async () => {
-      const identity = await storeIdentity();
+      // The identity an earlier version kept beside the key.
+      const identity = await storeIdentity(true);
       await Deno.writeTextFile(
         join(home, "commonfabric", "test-records-key.json"),
         KEY_TEXT,
@@ -1360,6 +1601,7 @@ describe("test-records-key", () => {
         runPages: [[mintRun(identity.recipient)]],
         ...published,
       });
+      await publishingToDispatched(identity);
 
       // A mint that failed after revoking leaves a file naming a key
       // nothing accepts; setup must not take it for a working one.
@@ -1387,6 +1629,7 @@ describe("test-records-key", () => {
       );
       const published = await delivery(identity);
       withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      await publishingToDispatched(identity);
 
       // Nothing will accept it, so there is no asking to be done.
       expect(await setupCommand(deps)).toBe(0);
@@ -1442,24 +1685,228 @@ describe("test-records-key", () => {
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(false);
     });
 
+    /**
+     * Has each dispatch publish its delivery sealed to the recipient it
+     * names, as the minting workflow does, and returns the inputs of the
+     * dispatches made, which it fills in as they happen.
+     */
+    async function publishingToDispatched(
+      identity: Pick<KeyDeliveryIdentity, "recipient">,
+    ): Promise<{ recipient: string; revoke: string }[]> {
+      const dispatched: { recipient: string; revoke: string }[] = [];
+      let published = await delivery(identity);
+      const inner = deps.fetchImpl;
+      deps.fetchImpl =
+        (async (input: URL | RequestInfo, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith("/dispatches")) {
+            const inputs = JSON.parse(String(init?.body)).inputs;
+            dispatched.push({
+              recipient: inputs.recipient,
+              revoke: inputs.revoke,
+            });
+            published = await delivery({ recipient: inputs.recipient });
+          }
+          if (url.includes("/artifacts?")) {
+            return new Response(
+              JSON.stringify({ artifacts: published.artifacts }),
+            );
+          }
+          if (url.endsWith("/zip")) {
+            return new Response(published.zip as unknown as BodyInit);
+          }
+          return inner(input, init);
+        }) as typeof fetch;
+      return dispatched;
+    }
+
+    describe("what a mint from this machine revokes", () => {
+      const ID = "0123456789abcdef0123456789abcdef01234567";
+
+      /**
+       * What the dispatch `setup` with these flags makes asks to revoke,
+       * and whether it seals the key to the identity stored here. The
+       * delivery is sealed to whichever recipient the dispatch names.
+       */
+      async function revokes(
+        flags: string[],
+        installed?: string,
+        keyStatus?: number,
+        pending?: { revoke: string; runs?: Record<string, unknown>[] },
+      ): Promise<{ sent: unknown[]; storedRecipient: boolean }> {
+        // An identity not pending is one an earlier version kept.
+        const identity = await storeIdentity(
+          pending === undefined,
+          pending?.revoke,
+        );
+        if (installed !== undefined) {
+          await Deno.writeTextFile(
+            join(home, "commonfabric", "test-records-key.json"),
+            installed,
+          );
+        }
+        withStub({
+          runPages: [[
+            mintRun("cfr1elsewhere", { actor: "someone-else" }),
+            ...(pending?.runs ?? []).map((run) =>
+              mintRun(identity.recipient, { id: 99, ...run })
+            ),
+          ]],
+          ...(await delivery(identity)),
+          ...(keyStatus !== undefined ? { keyStatus } : {}),
+        });
+        const dispatched = await publishingToDispatched(identity);
+
+        expect(await runCli(["setup", ...flags], deps)).toBe(0);
+        return {
+          sent: dispatched.map(({ revoke }) => revoke),
+          storedRecipient: dispatched.every(({ recipient }) =>
+            recipient === identity.recipient
+          ),
+        };
+      }
+
+      /** The installed key, carrying its id as a minted one does. */
+      const withId = () =>
+        JSON.stringify({ ...JSON.parse(KEY_TEXT), private_key_id: ID });
+
+      it("revokes nothing from a machine with no key", async () => {
+        expect(await revokes([])).toEqual({
+          sent: ["none"],
+          storedRecipient: true,
+        });
+      });
+
+      it("revokes the key a rotation replaces, and no other", async () => {
+        // The new key goes to a new identity: the stored one sat beside
+        // the key being replaced, so it may have been exposed with it.
+        expect(await revokes(["--rotate"], withId())).toEqual({
+          sent: [ID],
+          storedRecipient: false,
+        });
+      });
+
+      it("revokes the key that is no longer accepted", async () => {
+        expect(await revokes([], withId(), 400)).toEqual({
+          sent: [ID],
+          storedRecipient: false,
+        });
+      });
+
+      it("tells a team member to revoke the same", async () => {
+        for (
+          const [flag, revoke] of Object.entries({
+            "--rotate": ID,
+            "--everywhere": "all",
+          })
+        ) {
+          await storeIdentity(true);
+          await Deno.writeTextFile(
+            join(home, "commonfabric", "test-records-key.json"),
+            withId(),
+          );
+          // No team member starts the run, so the wait for it never ends.
+          withStub({ dispatchStatus: 403 });
+          const said: string[] = [];
+          const log = console.log;
+          console.log = (line: string) => said.push(line);
+          try {
+            await expect(runCli(["setup", flag], deps)).rejects.toThrow(
+              "the watch outlasted the stubbed runs",
+            );
+          } finally {
+            console.log = log;
+          }
+          expect(said.join("\n")).toMatch(
+            new RegExp(`^ +Revoke: ${revoke}$`, "m"),
+          );
+          await Deno.remove(
+            join(home, "commonfabric", "test-records-pending-identity.json"),
+          );
+        }
+      });
+
+      describe("with a mint not installed yet", () => {
+        // A team member may already have been given its recipient.
+
+        it("asks for the same mint again, whatever the flags", async () => {
+          for (const flags of [[], ["--rotate"]]) {
+            for (const revoke of [ID, "all"]) {
+              expect(await revokes(flags, withId(), undefined, { revoke }))
+                .toEqual({ sent: [revoke], storedRecipient: true });
+            }
+          }
+        });
+
+        it("asks for it again when its run ended without a key", async () => {
+          // The installed key still works, and is being replaced.
+          for (const conclusion of ["failure", "cancelled"]) {
+            expect(
+              await revokes([], withId(), undefined, {
+                revoke: "all",
+                runs: [{ conclusion }],
+              }),
+            ).toEqual({ sent: ["all"], storedRecipient: true });
+          }
+        });
+
+        it("starts another to revoke everywhere, whatever became of it", async () => {
+          // It may have been asked to revoke less, or have finished before
+          // the key that leaked was made, and its identity may have leaked.
+          for (const revoke of [ID, "all"]) {
+            for (
+              const run of [
+                { status: "in_progress", conclusion: undefined },
+                { status: "completed", conclusion: "success" },
+              ]
+            ) {
+              expect(
+                await revokes(["--everywhere"], withId(), undefined, {
+                  revoke,
+                  runs: [run],
+                }),
+              ).toEqual({ sent: ["all"], storedRecipient: false });
+            }
+          }
+        });
+      });
+
+      it("revokes every key everywhere", async () => {
+        for (const flags of [["--everywhere"], ["--rotate", "--everywhere"]]) {
+          expect(await revokes(flags, withId())).toEqual({
+            sent: ["all"],
+            storedRecipient: false,
+          });
+        }
+      });
+
+      it("revokes every key when the key file does not say which it is", async () => {
+        expect(await revokes(["--rotate"], KEY_TEXT)).toEqual({
+          sent: ["all"],
+          storedRecipient: false,
+        });
+      });
+    });
+
     it("mints a replacement when asked to rotate", async () => {
-      const identity = await storeIdentity();
+      const identity = await storeIdentity(true);
       await Deno.writeTextFile(
         join(home, "commonfabric", "test-records-key.json"),
         KEY_TEXT,
       );
-      const published = await delivery(identity);
-      withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      withStub({ runPages: [[mintRun(identity.recipient)]] });
+      const dispatched = await publishingToDispatched(identity);
 
-      // The delivery an earlier run left waiting is the key being
-      // replaced, so it is not collected in place of a new mint.
-      expect(await setupCommand(deps, { rotate: true })).toBe(0);
-      expect(urls.some((line) => line.includes("/dispatches"))).toBe(true);
+      // An identity an earlier version kept beside the key delivered that
+      // key, so a delivery still waiting for it is not collected in place
+      // of a new mint.
+      expect(await setupCommand(deps, { rotate: "here" })).toBe(0);
+      expect(dispatched).toHaveLength(1);
     });
 
     it("takes up a run already going when asked to rotate", async () => {
-      // The run a stopped rotation started mints a key that revokes
-      // every key before it, so a second mint would only revoke that one.
+      // The run a stopped rotation started mints the key that replaces
+      // this one, so a second mint would only revoke that one.
       const identity = await storeIdentity();
       await Deno.writeTextFile(
         join(home, "commonfabric", "test-records-key.json"),
@@ -1476,7 +1923,7 @@ describe("test-records-key", () => {
         ...published,
       });
 
-      expect(await setupCommand(deps, { rotate: true })).toBe(0);
+      expect(await setupCommand(deps, { rotate: "here" })).toBe(0);
       expect(urls.some((line) => line.includes("/dispatches"))).toBe(false);
       expect(
         await Deno.readTextFile(
@@ -1521,6 +1968,7 @@ describe("test-records-key", () => {
       );
       const published = await delivery(identity);
       withStub({ runPages: [[mintRun(identity.recipient)]], ...published });
+      await publishingToDispatched(identity);
 
       expect(await setupCommand(deps)).toBe(0);
       expect(
@@ -1664,7 +2112,7 @@ describe("test-records-key", () => {
     }
 
     it("moves into the shared directory, exports and all", async () => {
-      const identity = await legacyInstall();
+      await legacyInstall();
 
       expect(await setupCommand(deps)).toBe(0);
 
@@ -1675,11 +2123,18 @@ describe("test-records-key", () => {
       expect(
         (await Deno.stat(join(shared, "test-records-key.json"))).mode! & 0o777,
       ).toBe(0o600);
-      expect(
-        JSON.parse(
-          await Deno.readTextFile(join(shared, "test-records-identity.json")),
-        ),
-      ).toEqual(identity);
+      // The identity an earlier version kept beside the key is that key's,
+      // and goes.
+      for (
+        const name of [
+          "test-records-identity.json",
+          "test-records-pending-identity.json",
+        ]
+      ) {
+        await expect(Deno.stat(join(shared, name))).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+      }
       await expect(Deno.stat(join(home, "common-fabric"))).rejects.toThrow(
         Deno.errors.NotFound,
       );
@@ -1743,6 +2198,30 @@ describe("test-records-key", () => {
       expect(await Deno.readTextFile(join(home, ".zshenv"))).toBe(
         `alias l=ls\n\n${MARKER}\n${sharedLine}\n`,
       );
+    });
+
+    it("takes up the shared directory's identity before the legacy one", async () => {
+      const older = await legacyInstall();
+      await Deno.remove(join(home, "common-fabric", "test-records-key.json"));
+      const newer = await storeIdentity(true);
+      const said: string[] = [];
+      const log = console.log;
+      console.log = (line: string) => said.push(line);
+      try {
+        await requestCommand(deps);
+      } finally {
+        console.log = log;
+      }
+      expect(said).toContain(`Recipient: ${newer.recipient}`);
+      expect(said).not.toContain(`Recipient: ${older.recipient}`);
+
+      // Neither private key outlasts uninstall.
+      expect(await uninstallCommand(deps)).toBe(0);
+      for (const dir of ["common-fabric", "commonfabric"]) {
+        await expect(Deno.stat(join(home, dir))).rejects.toThrow(
+          Deno.errors.NotFound,
+        );
+      }
     });
 
     it("takes back keys in both directories on uninstall", async () => {
@@ -1809,15 +2288,15 @@ describe("test-records-key", () => {
 
       expect(await collectCommand(deps)).toBe(0);
 
+      // The moved identity opened the delivery, and installing its key
+      // used it up.
       const shared = join(home, ".config", "commonfabric");
-      expect(
-        JSON.parse(
-          await Deno.readTextFile(join(shared, "test-records-identity.json")),
-        ),
-      ).toEqual(identity);
       expect(
         await Deno.readTextFile(join(shared, "test-records-key.json")),
       ).toBe(KEY_TEXT);
+      await expect(
+        Deno.stat(join(shared, "test-records-pending-identity.json")),
+      ).rejects.toThrow(Deno.errors.NotFound);
       await expect(Deno.stat(legacy)).rejects.toThrow(Deno.errors.NotFound);
     });
 
@@ -2178,7 +2657,9 @@ describe("test-records-key", () => {
         Deno.stat(join(home, "commonfabric", "test-records-key.json")),
       ).rejects.toThrow();
       await expect(
-        Deno.stat(join(home, "commonfabric", "test-records-identity.json")),
+        Deno.stat(
+          join(home, "commonfabric", "test-records-pending-identity.json"),
+        ),
       ).rejects.toThrow();
       expect(await Deno.readTextFile(profile)).toBe("alias l=ls\n");
     });
@@ -2241,6 +2722,18 @@ describe("test-records-key", () => {
       expect(
         await Deno.readTextFile(join(home, ".claude", "settings.json")),
       ).toBe("{ not json");
+    });
+
+    it("removes the identities of both this version and an earlier one", async () => {
+      // A checkout of each can be in use on one machine.
+      await storeIdentity();
+      await storeIdentity(true);
+      withStub({});
+
+      expect(await uninstallCommand(deps)).toBe(0);
+      await expect(Deno.stat(join(home, "commonfabric"))).rejects.toThrow(
+        Deno.errors.NotFound,
+      );
     });
 
     it("leaves the directory when something else is in it", async () => {
@@ -2481,7 +2974,7 @@ describe("test-records-key", () => {
       expect(code).toBe(2);
       expect(stdout).toBe("");
       expect(stderr).toContain(
-        "usage: deno task test-records-key <setup [--rotate]|request|collect|uninstall>",
+        "usage: deno task test-records-key <setup [--rotate] [--everywhere]|request|collect|uninstall>",
       );
     });
   });

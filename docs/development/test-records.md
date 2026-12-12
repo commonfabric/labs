@@ -197,14 +197,16 @@ refused and the status it answered with.
 The dispatch is the authorization check, which is why it takes
 repository write access.
 With a token that can only read, the command prints the workflow page to
-open in a browser and the recipient string to paste into it, then keeps
+open in a browser, and the recipient string and what to revoke to paste
+into it, then keeps
 watching for the run that click starts. The wait has no bound, since a
-run takes as long as it takes; Ctrl-C stops watching and running the
-command again picks up where it left off. Run it on a workstation that
+run takes as long as it takes; Ctrl-C stops watching, and `deno task
+test-records-key setup` picks up where it left off, whatever flags
+started it. Run it on a workstation that
 already holds a key and it says which key test runs use rather than
-minting a second one — unless a run is already minting for you, which it
-takes up, because the key that run delivers is the one replacing what is
-installed.
+minting a second one — unless it has already asked for a key to replace
+it, which it takes up, whatever became of that run, because the key that
+run delivers is the one replacing what is installed.
 
 The key file and the delivery identity live in `~/.config/commonfabric/`
 (or `$XDG_CONFIG_HOME/commonfabric/` when that variable is set). A
@@ -217,17 +219,21 @@ and the old directory is removed once it is empty. A shell started
 before the move still names the old path, and the uploader follows that
 path to the key's new place. A file that already exists in the new
 directory is kept, and its counterpart in the old directory is reported
-and left in place until `uninstall` removes both.
+and left in place until `uninstall` removes both. A delivery identity an
+earlier version kept beside an installed key is removed, since it
+delivered that key.
 
 Starting the workflow takes write access, so for someone without commit
 access a team member starts it for them. The person signs in with `gh auth login`
 (setup needs a GitHub login before it does anything else), runs `deno
 task test-records-key setup`, and sends a team member their GitHub login
-and the `cfr1...` recipient string the command prints. The string is a
-public key, so any channel will do. The team member opens the workflow
-page, chooses "Run workflow", and fills in the recipient string and, as
-the username, the person's login. Minting revokes every key that login
-already holds, so the team member checks the login before running it.
+and the `cfr1...` recipient string and revoke value the command prints.
+The string is a public key and the value names at most a key id, so any
+channel will do. The team member opens the workflow page, chooses "Run
+workflow", and fills in the recipient string, the revoke value, and, as
+the username, the person's login. A revoke field left at its default of
+`all` revokes every key that login holds, so the team member checks the
+login before running it.
 The person's waiting command finds the run by the recipient in its name,
 checks that the key was minted for their own login, and installs it. The
 dispatch log records who minted for whom.
@@ -245,8 +251,8 @@ deno task test-records-key collect
 The key travels sealed. The delivery identity is an X25519 key pair whose
 public half is the `cfr1...` recipient string the tool prints and the
 workflow takes as its input; the private half stays in
-`~/.config/commonfabric/test-records-identity.json` and never leaves the
-workstation. The workflow seals the minted key to that recipient —
+`~/.config/commonfabric/test-records-pending-identity.json` until the key
+is installed, and never leaves the workstation. The workflow seals the minted key to that recipient —
 ephemeral-sender X25519, HKDF-SHA256, AES-256-GCM, with both public keys
 bound into the derivation — and publishes the box as a workflow artifact
 named by the recipient's fingerprint. Everyone who can read the
@@ -265,18 +271,42 @@ cfs). A key gets its folder in each of them when it is minted, so a key
 minted before a repository joined cannot write there; `deno task
 test-records-key setup --rotate` mints one that can.
 
-You hold one live key: minting revokes the previous ones before it
-creates the new one, so `deno task test-records-key setup --rotate` is
-how a lost or leaked key is rotated, and a second machine gets the
-existing key file copied to it rather than a fresh mint that would kill
-the first machine's. A mint that fails after the revocation leaves you
-with no key rather than two; the next run says so, and running setup
-again mints one.
+Each machine holds a key of its own, so a second machine runs setup the
+same way the first did. Before a mint creates the new key it revokes the
+one it replaces: the key installed on the machine that asked for it,
+which `deno task test-records-key setup --rotate` replaces, and none on
+a machine with no key yet. The keys of the person's other machines go on
+working. After a leak, `deno task test-records-key setup --everywhere`
+revokes every key of that login; each other machine then runs setup
+again to get a new key. A delivery identity serves one key: installing
+the key deletes it, so the mint that later replaces that key is sealed
+to a new identity, since the old one sat beside the key and whatever
+exposed the one may have exposed the other. Until then the identity is
+kept, with what its mint was asked to revoke, so any of the commands
+takes up the same mint, except a rotation everywhere, which always
+starts a new one, since an earlier one cannot have revoked a key made
+since.
+The workflow runs one login's mints one at a time, in the order they
+were asked for, so a revocation of every key is not overtaken by a mint
+still going. A leaked key that nobody knows about lives until its machine
+rotates, a rotation everywhere, or the ten-key limit; a team member can
+mint a key for someone without revoking theirs, which only the dispatch
+log records. A key file copied from another
+machine is that machine's key, so a rotation on either one revokes it on
+both, and setup on the other then mints it a key of its own. An account
+holds at most ten keys, so a mint into a full account also revokes the
+oldest, by when it was made: usually a machine no longer in use, and
+otherwise one whose next setup notices and mints again. A key file that
+does not say which key it is cannot be told apart from the others, so a
+mint replacing it revokes them all. A mint that fails after the
+revocation leaves the machine with no key rather than two; the next run
+says so, and running setup again mints one.
 
 A key file on disk is not the same thing as a key that works, so setup
 asks whether the one installed here is still accepted before it stands
-down. A key that has been revoked — by a rotation from another machine,
-or by a mint that failed after revoking the key it was replacing — is
+down. A key that has been revoked — by a rotation everywhere, by the
+ten-key limit, or by a mint that failed after revoking the key it was
+replacing — is
 replaced rather than mistaken for a working one, and no flag is needed
 to recover. Where the question cannot be put at all, setup says so and
 leaves the key alone.
@@ -310,8 +340,9 @@ later key ships them; the command says where they sit and what removing
 them would throw away.
 
 Two things it deliberately does not do. The service account and its key
-still exist, so a key that has leaked is made useless by minting a
-replacement, from this machine or any other, and not by uninstalling.
+still exist, so a key that has leaked is made useless by `deno task
+test-records-key setup --everywhere`, from this machine or any other,
+and not by uninstalling.
 And records already in the store stay there: they carry no personal
 material, and no key this tool installs can change or remove anything
 that is already stored.

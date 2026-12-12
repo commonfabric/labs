@@ -11,7 +11,8 @@
  *     and installs the key where test runs look for it.
  *     It waits as long as the run takes and stops on Ctrl-C; running it
  *     again resumes from wherever it got to. Pass --rotate to mint a
- *     replacement for a key that is already installed.
+ *     replacement for the key installed here, or --everywhere to revoke
+ *     the keys of every machine of the same person as well.
  *
  *   deno task test-records-key request
  *     The first half alone: store the identity and dispatch the workflow.
@@ -51,14 +52,18 @@ import {
 import {
   configDir as sharedConfigDir,
   IDENTITY_FILE_NAME,
+  KEPT_IDENTITY_FILE_NAME,
   KEY_FILE_NAME,
   keyFilePath as sharedKeyFilePath,
   legacyConfigDir,
   MINT_WORKFLOW_FILE,
   movedKeyPath,
   parsePersonalKeyFile,
+  parseRevocation,
   type PersonalKeyFile,
   REPO,
+  type Revocation,
+  revocationInput,
 } from "./test-records-config.ts";
 import { readZip } from "./test-records-zip.ts";
 import {
@@ -209,6 +214,11 @@ function keyFilePath(env: Environment): string {
   return path;
 }
 
+/** Where a delivered key is written before it is put in place. */
+function stagedKeyPath(env: Environment): string {
+  return `${keyFilePath(env)}.new`;
+}
+
 /**
  * The statuses GitHub answers a token with that may not do what was
  * asked: one that has expired, one that may only read, and one that
@@ -254,36 +264,55 @@ async function github(
   }
 }
 
-async function loadIdentity(
+/**
+ * A mint this machine asked for whose key is not installed yet: the
+ * identity the key is sealed to, and what the mint revokes first.
+ *
+ * Its file lasts until the key is installed, so any command run before
+ * then takes up the same mint, asking for the same revocation. The next
+ * mint gets an identity of its own. The one before it sat beside the key
+ * being replaced, and whatever exposed the one may have exposed the
+ * other.
+ */
+interface PendingMint {
+  identity: KeyDeliveryIdentity;
+  revocation: Revocation;
+}
+
+async function pendingMint(
   env: Environment,
-): Promise<KeyDeliveryIdentity | undefined> {
+): Promise<PendingMint | undefined> {
   try {
-    return JSON.parse(
+    const { revoke, ...identity } = JSON.parse(
       await Deno.readTextFile(identityPath(env)),
-    ) as KeyDeliveryIdentity;
+    ) as KeyDeliveryIdentity & { revoke?: string };
+    // A file an earlier version wrote does not say what to revoke, and is
+    // only taken up where there is no key to replace.
+    return { identity, revocation: parseRevocation(revoke ?? "") ?? "none" };
   } catch {
     return undefined;
   }
 }
 
-/** Loads the stored delivery identity, generating one the first time. */
-async function ensureIdentity(
+/** Starts a mint revoking `revocation`, for an identity of its own. */
+async function newMint(
   deps: KeyToolDeps,
-): Promise<KeyDeliveryIdentity> {
-  const stored = await loadIdentity(deps.env);
-  if (stored !== undefined) {
-    console.log(`Delivery identity: ${identityPath(deps.env)}`);
-    return stored;
-  }
+  revocation: Revocation,
+): Promise<PendingMint> {
   const identity = await generateIdentity();
+  const path = identityPath(deps.env);
   await Deno.mkdir(configDir(deps.env), { recursive: true });
   await Deno.writeTextFile(
-    identityPath(deps.env),
-    JSON.stringify(identity, null, 2) + "\n",
+    path,
+    JSON.stringify(
+      { ...identity, revoke: revocationInput(revocation) },
+      null,
+      2,
+    ) + "\n",
     { mode: 0o600 },
   );
-  console.log(`Delivery identity stored: ${identityPath(deps.env)}`);
-  return identity;
+  console.log(`Delivery identity stored: ${path}`);
+  return { identity, revocation };
 }
 
 /**
@@ -377,22 +406,29 @@ interface DispatchResult {
 
 /**
  * Asks GitHub to run the minting workflow, with each of the person's
- * tokens until one may. Dispatching takes repository write access —
- * that call is the authorization check — so when every token can only
- * read, the caller falls back to the browser.
+ * tokens until one may, asking it to revoke what `revocation` names
+ * first.
+ * Dispatching takes repository write access — that call is the
+ * authorization check — so when every token can only read, the caller
+ * falls back to the browser.
  */
 async function dispatchMint(
   deps: KeyToolDeps,
   tokens: readonly [string, ...string[]],
   recipient: string,
   username: string,
+  revocation: Revocation,
 ): Promise<DispatchResult> {
   const dispatched = await github(
     deps,
     tokens,
     "POST",
     `/repos/${REPO}/actions/workflows/${MINT_WORKFLOW_FILE}/dispatches`,
-    { ref: "main", inputs: { recipient, username }, return_run_details: true },
+    {
+      ref: "main",
+      inputs: { recipient, username, revoke: revocationInput(revocation) },
+      return_run_details: true,
+    },
   );
   if (dispatched.status === 200) {
     const { workflow_run_id } = await dispatched.json() as {
@@ -422,18 +458,23 @@ async function dispatchMint(
 }
 
 /** What to print when the dispatch has to happen in a browser. */
-function browserInstructions(recipient: string): string {
+function browserInstructions(
+  recipient: string,
+  revocation: Revocation,
+): string {
   return `
-Open the minting workflow and run it with your recipient:
+Open the minting workflow and run it with your recipient, and with what
+to revoke:
 
     ${mintWorkflowUrl()}
 
     Recipient: ${recipient}
+    Revoke: ${revocationInput(revocation)}
 
 Dispatching the workflow takes repository write access — that click is
 the authorization step. If you do not have commit access, send the
-recipient and your GitHub login to a team member, who will run the
-workflow with both filled in.`;
+recipient, what to revoke, and your GitHub login to a team member, who
+will run the workflow with all three filled in.`;
 }
 
 interface MintRun {
@@ -531,8 +572,7 @@ async function listCandidateRuns(
     const runs = (await res.json() as { workflow_runs?: MintRun[] })
       .workflow_runs ?? [];
     for (const run of runs) {
-      if (!isCandidate(run, search)) continue;
-      candidates.push(run);
+      if (isCandidate(run, search)) candidates.push(run);
     }
     if (runs.length < RUNS_PER_PAGE) break;
   }
@@ -696,7 +736,14 @@ async function installDelivery(
   }
   await Deno.mkdir(configDir(deps.env), { recursive: true });
   const path = keyFilePath(deps.env);
-  await Deno.writeTextFile(path, keyText, { mode: 0o600 });
+  // The key is written in full before the identity goes, so a failed
+  // write can be collected again, and put in place only after, so the
+  // identity is never left beside the key it delivered, to be taken for
+  // that of the next mint.
+  const staged = stagedKeyPath(deps.env);
+  await Deno.writeTextFile(staged, keyText, { mode: 0o600 });
+  await removeFile(identityPath(deps.env));
+  await Deno.rename(staged, path);
   return path;
 }
 
@@ -769,6 +816,23 @@ alone. Take ${RECORDS_KEY_FILE_VARIABLE} out of its "env" by hand.`;
   }
 }
 
+/**
+ * What a mint started from this machine revokes: every key of the
+ * person's with `everywhere`, none on a machine with no key, so the keys
+ * of the person's other machines go on working, and otherwise the key
+ * installed here, which the new one replaces. A key file that does not
+ * say which key it holds could be any of them, so all of them go.
+ */
+function revocationFrom(
+  existing: PersonalKeyFile | undefined,
+  everywhere: boolean,
+): Revocation {
+  if (everywhere) return "all";
+  if (existing === undefined) return "none";
+  const keyId = existing.private_key_id;
+  return keyId === undefined ? "all" : { keyId };
+}
+
 /** The key already installed on this workstation, when there is one. */
 async function installedKey(
   env: Environment,
@@ -789,11 +853,12 @@ async function installedKey(
  * tell: true where it does, false where it is refused, and undefined
  * where the question could not be put.
  *
- * A key file on disk is not the same thing as a key that works. Minting
- * revokes the person's previous keys before it creates the new one, so a
- * mint that fails in between leaves this workstation holding a file that
- * names a key nothing will accept — and every later test run would ship
- * nothing while saying so only in a warning nobody reads.
+ * A key file on disk is not the same thing as a key that works. A mint
+ * revokes the key it replaces before it creates the new one, so a mint
+ * that fails in between leaves this workstation holding a file that
+ * names a key nothing will accept, and so does a mint from elsewhere
+ * that revoked every key; every later test run would then ship nothing
+ * while saying so only in a warning nobody reads.
  */
 async function keyStillWorks(
   deps: KeyToolDeps,
@@ -837,18 +902,39 @@ export async function requestCommand(
   deps: KeyToolDeps = defaultDeps(),
 ): Promise<void> {
   await migrateLegacyInstall(deps);
-  const identity = await ensureIdentity(deps);
+  const installed = (await installedKey(deps.env))?.key;
+  const pending = await pendingMint(deps.env);
+  const { identity, revocation } = pending ??
+    await newMint(deps, revocationFrom(installed, false));
   console.log(`Recipient: ${identity.recipient}`);
+  console.log(`Revokes first: ${revocationInput(revocation)}`);
 
   const auth = await signIn(deps);
   if (!auth.signedIn) {
     console.log(auth.problem);
   } else {
+    const found = pending === undefined ? undefined : (await findMintRun(deps, {
+      tokens: auth.tokens,
+      recipient: identity.recipient,
+      artifactName: await deliveryName(identity.recipient),
+      login: auth.login,
+    })).match;
+    if (
+      found !== undefined &&
+      (found.artifact !== undefined || found.run.status !== "completed")
+    ) {
+      console.log(
+        `This mint already has a run: ${runUrl(found.run)}\n` +
+          "Run `deno task test-records-key collect` once it finishes.",
+      );
+      return;
+    }
     const dispatch = await dispatchMint(
       deps,
       auth.tokens,
       identity.recipient,
       auth.login,
+      revocation,
     );
     if (dispatch.runId !== undefined) {
       console.log(
@@ -858,7 +944,7 @@ export async function requestCommand(
       return;
     }
   }
-  console.log(`${browserInstructions(identity.recipient)}
+  console.log(`${browserInstructions(identity.recipient, revocation)}
 
 Once the run finishes:
 
@@ -900,24 +986,25 @@ async function awaitDelivery(
           runUrl(match.run)
         }`,
       );
-    } else if (match.run.conclusion === "success") {
-      throw new KeyToolError(
-        `The minting run published no delivery for this recipient, or it ` +
-          `has expired: ${runUrl(match.run)}\n` +
-          "Deliveries are kept for seven days; mint a fresh one with " +
-          "`deno task test-records-key setup --rotate`.",
-      );
     } else {
-      throw new KeyToolError(
-        `The minting run finished as ${match.run.conclusion ?? "unfinished"}: ${
-          runUrl(match.run)
-        }\n` +
-          "Open it to see which step failed. Run " +
-          "`deno task test-records-key setup` again once the cause is fixed.",
-      );
+      throw new KeyToolError(emptyRunReport(match.run));
     }
     await deps.pause();
   }
+}
+
+/** What to say about a minting run that ended with nothing to collect. */
+function emptyRunReport(run: MintRun): string {
+  const what = run.conclusion === "success"
+    ? `published no delivery for this recipient, or it has expired: ${
+      runUrl(run)
+    }\nDeliveries are kept for seven days.`
+    : run.conclusion === "cancelled"
+    ? `was cancelled: ${runUrl(run)}\nIt may have stopped part way.`
+    : `finished as ${run.conclusion ?? "unfinished"}: ${runUrl(run)}\n` +
+      "Open it to see which step failed.";
+  return `The minting run ${what} Run ` +
+    "`deno task test-records-key setup` to ask for the same mint again.";
 }
 
 function runUrl(run: MintRun): string {
@@ -925,53 +1012,33 @@ function runUrl(run: MintRun): string {
 }
 
 /**
- * The whole opt-in: identity, dispatch, watch, install. Rerunning
- * it resumes — the identity is reused, and a run already under way is the
- * one it watches.
+ * The whole opt-in: identity, dispatch, watch, install. Rerunning it
+ * takes up the mint not installed yet, whatever became of its run.
  */
 export async function setupCommand(
   deps: KeyToolDeps = defaultDeps(),
-  options: { rotate?: boolean } = {},
+  options: { rotate?: "here" | "everywhere" } = {},
 ): Promise<number> {
+  const { rotate } = options;
   await migrateLegacyInstall(deps);
-  const auth = await signIn(deps);
-  const stored = await loadIdentity(deps.env);
-
-  // What this recipient already has going, asked before anything else,
-  // because a run still minting is this person's own earlier attempt —
-  // a watch they stopped, or a dispatch from a browser — and taking it
-  // up is what rerunning the command is for. That holds for a rotation
-  // too: the key a run still minting delivers revokes every key before
-  // it. A delivery already made is what a rotation replaces, so a
-  // rotation sets aside anything but a run still minting.
-  let search: RunSearch | undefined;
-  let found: RunMatch | undefined;
-  if (auth.signedIn && stored !== undefined) {
-    search = {
-      tokens: auth.tokens,
-      recipient: stored.recipient,
-      artifactName: await deliveryName(stored.recipient),
-      login: auth.login,
-    };
-    found = (await findMintRun(deps, search)).match;
-  }
-  const running = found !== undefined && found.artifact === undefined &&
-    found.run.status !== "completed";
-  if (options.rotate === true && !running) found = undefined;
-
-  // A key installed here settles the matter only when nothing is being
-  // minted to replace it. The key that run delivers is the one this
-  // workstation is going to need, and the mint revokes this one to make
-  // it, so standing down now is how a person ends up holding a key that
-  // has been revoked.
   const existing = await installedKey(deps.env);
-  if (existing !== undefined && options.rotate !== true && !running) {
+
+  // A mint not installed yet is this person's own earlier attempt: a
+  // watch they stopped, or a dispatch from a browser. Taking it up is
+  // what rerunning the command is for, and the key installed here settles
+  // nothing while it is being replaced. A rotation everywhere is the
+  // response to a leak, so it always starts a mint of its own: one asked
+  // for earlier cannot have revoked a key made since.
+  const pending = rotate === "everywhere"
+    ? undefined
+    : await pendingMint(deps.env);
+  if (existing !== undefined && rotate === undefined && pending === undefined) {
     const works = await keyStillWorks(deps, existing.key);
     if (works === false) {
       console.log(`
-The key installed at ${existing.path} is no longer accepted, which is
-what a mint that failed after revoking the key it was replacing leaves
-behind. Minting a replacement; there is nothing live to revoke.`);
+The key installed at ${existing.path} is no longer accepted: a mint
+from somewhere else revoked it, or one from here failed after revoking
+it. Minting a replacement for this machine.`);
     } else {
       console.log(
         `A reporting key for ${existing.key.cf_username} is installed at ` +
@@ -985,33 +1052,38 @@ behind. Minting a replacement; there is nothing live to revoke.`);
       }
       reportKeyInUse(deps, existing.path);
       console.log(`
-Minting another key revokes this one, on every machine holding a copy.
-To rotate deliberately:
+To replace this machine's key, or every machine's after a leak:
 
     deno task test-records-key setup --rotate
+    deno task test-records-key setup --everywhere
 `);
       return 0;
     }
   }
 
+  const auth = await signIn(deps);
   if (!auth.signedIn) throw new KeyToolError(auth.problem);
   const { tokens, login } = auth;
 
-  const identity = await ensureIdentity(deps);
+  const { identity, revocation } = pending ??
+    await newMint(deps, revocationFrom(existing?.key, rotate === "everywhere"));
   console.log(`Recipient: ${identity.recipient}`);
-  const watching: RunSearch = search ?? {
+  console.log(`Revokes first: ${revocationInput(revocation)}`);
+  const watching: RunSearch = {
     tokens,
     recipient: identity.recipient,
     artifactName: await deliveryName(identity.recipient),
     login,
   };
-
+  const found = pending === undefined
+    ? undefined
+    : (await findMintRun(deps, watching)).match;
   let artifact: number;
   if (found?.artifact !== undefined) {
     console.log(`An earlier run has the key waiting: ${runUrl(found.run)}`);
     artifact = found.artifact;
   } else {
-    if (running && found !== undefined) {
+    if (found !== undefined && found.run.status !== "completed") {
       console.log(
         `A minting run for this recipient is already going: ${
           runUrl(found.run)
@@ -1024,15 +1096,17 @@ To rotate deliberately:
         tokens,
         identity.recipient,
         login,
+        revocation,
       );
       if (dispatch.runId !== undefined) {
         console.log(`Minting workflow dispatched for ${login}`);
         watching.runId = dispatch.runId;
       } else {
-        console.log(`${browserInstructions(identity.recipient)}
+        console.log(`${browserInstructions(identity.recipient, revocation)}
 
 Waiting for that run — this command collects the key on its own once it
-finishes. Ctrl-C stops watching; rerunning picks up where it left off.
+finishes. Ctrl-C stops watching; \`deno task test-records-key setup\`
+picks up where it left off.
 `);
         if (dispatch.refusedAt !== undefined) {
           watching.notBefore = dispatch.refusedAt;
@@ -1051,13 +1125,15 @@ export async function collectCommand(
   deps: KeyToolDeps = defaultDeps(),
 ): Promise<number> {
   await migrateLegacyInstall(deps);
-  const identity = await loadIdentity(deps.env);
-  if (identity === undefined) {
+  const pending = await pendingMint(deps.env);
+  if (pending === undefined) {
     throw new KeyToolError(
-      `No delivery identity at ${identityPath(deps.env)}; ` +
-        "run `deno task test-records-key setup` first",
+      `No delivery identity at ${identityPath(deps.env)}, so no mint is ` +
+        "waiting to be collected; `deno task test-records-key setup` " +
+        "says whether a key is installed, and mints one if not",
     );
   }
+  const { identity } = pending;
   // The collector's login is read first: the delivered key must be for
   // whoever collects it.
   const auth = await signIn(deps);
@@ -1085,21 +1161,7 @@ export async function collectCommand(
       );
       return 1;
     }
-    if (match.run.conclusion !== "success") {
-      throw new KeyToolError(
-        `The minting run finished as ${match.run.conclusion ?? "unfinished"}: ${
-          runUrl(match.run)
-        }\n` +
-          "Open it to see which step failed, then run " +
-          "`deno task test-records-key setup` again.",
-      );
-    }
-    throw new KeyToolError(
-      `The minting run published no delivery for this recipient, or it has ` +
-        `expired: ${runUrl(match.run)}\n` +
-        "Deliveries are kept for seven days; mint a fresh one with " +
-        "`deno task test-records-key setup --rotate`.",
-    );
+    throw new KeyToolError(emptyRunReport(match.run));
   }
   const artifact = match.artifact;
   const path = await installDelivery(deps, tokens, identity, login, artifact);
@@ -1184,7 +1246,15 @@ async function migrateLegacyInstall(deps: KeyToolDeps): Promise<void> {
   const legacyKey = join(legacy, KEY_FILE_NAME);
   const key = keyFilePath(deps.env);
   await moveFile(legacyKey, key);
-  await moveFile(join(legacy, IDENTITY_FILE_NAME), identityPath(deps.env));
+  // An identity an earlier version kept beside an installed key is that
+  // key's, and serves nothing; without one, it is that of a mint whose
+  // key is not installed yet.
+  const installed = await exists(key);
+  for (const dir of [configDir(deps.env), legacy]) {
+    const kept = join(dir, KEPT_IDENTITY_FILE_NAME);
+    if (!installed) await moveFile(kept, identityPath(deps.env));
+    else if (await removeFile(kept)) console.log(`Removed ${kept}`);
+  }
   // The directory goes only when the move leaves it empty.
   await Deno.remove(legacy).catch(() => {});
   const profiles = await reexportFromProfiles(
@@ -1268,9 +1338,17 @@ Left alone. Recording continues from whatever key that names.`);
 
   // What the legacy directory still holds is what could not move
   // beside a file already in the shared one.
-  const files = [key, identity];
+  const files = [
+    key,
+    identity,
+    stagedKeyPath(deps.env),
+    join(configDir(deps.env), KEPT_IDENTITY_FILE_NAME),
+  ];
   if (legacy !== undefined) {
-    files.push(join(legacy, KEY_FILE_NAME), join(legacy, IDENTITY_FILE_NAME));
+    files.push(
+      join(legacy, KEY_FILE_NAME),
+      join(legacy, KEPT_IDENTITY_FILE_NAME),
+    );
   }
   let removedFile = false;
   for (const file of files) {
@@ -1316,9 +1394,9 @@ ${
 
 The key still exists. This stops the machine using it, and the service
 account and the key itself are untouched; a key that has leaked stops
-working only when a new one replaces it, which any machine can do with
+working only when a mint revokes it, which any machine can do with
 
-    deno task test-records-key setup --rotate
+    deno task test-records-key setup --everywhere
 
 Records already shipped stay in the store. They carry no personal
 material, and nothing there can be changed or removed by any key this
@@ -1329,7 +1407,7 @@ tool installs.`);
 function usage(): number {
   console.error(
     "usage: deno task test-records-key " +
-      "<setup [--rotate]|request|collect|uninstall>",
+      "<setup [--rotate] [--everywhere]|request|collect|uninstall>",
   );
   return 2;
 }
@@ -1383,10 +1461,23 @@ export async function runCli(
   const [command, ...rest] = args;
   try {
     if (command === "setup") {
-      if (rest.some((argument) => argument !== "--rotate")) return usage();
+      if (
+        rest.some((argument) =>
+          !["--rotate", "--everywhere"].includes(argument)
+        )
+      ) {
+        return usage();
+      }
+      // Revoking every machine's key is a kind of rotation, so
+      // --everywhere implies --rotate.
+      const rotate = rest.includes("--everywhere")
+        ? "everywhere"
+        : rest.includes("--rotate")
+        ? "here"
+        : undefined;
       const stopWatching = watchForInterrupt();
       try {
-        return await setupCommand(deps, { rotate: rest.includes("--rotate") });
+        return await setupCommand(deps, rotate === undefined ? {} : { rotate });
       } finally {
         stopWatching();
       }
