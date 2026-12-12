@@ -247,7 +247,10 @@ describe("source", { ignore: unitOnly }, () => {
         expect(await fetchSource(owner, saved.planHash)).toEqual(found);
         expect(await fetchSource(other, saved.planHash)).toEqual(found);
 
-        const invalid = await savePattern(owner, "// line one\nconst =");
+        const editor = owner.getByLabel(entry);
+        await editor.fill("// line one\nconst =");
+        await owner.getByRole("button", { name: "Save" }).click();
+        const invalid = await owner.evaluate(() => document.editorSave);
         expect(invalid.kind).toBe("rejected");
         if (invalid.kind !== "rejected") {
           throw new Error("Expected compiler diagnostics");
@@ -259,7 +262,17 @@ describe("source", { ignore: unitOnly }, () => {
           rule: "parse",
           severity: "error",
         });
-        expect(invalid.diagnostics[0].message.length).toBeGreaterThan(0);
+        const { message } = invalid.diagnostics[0];
+        expect(message.length).toBeGreaterThan(0);
+        const feedback = owner.getByRole("status");
+        await feedback.getByText(`${entry}:2:7 error — ${message}`, {
+          exact: true,
+        }).waitFor();
+        const excerpt = feedback.locator("pre");
+        expect(await excerpt.innerText()).toBe("const =");
+        const mark = excerpt.locator("mark");
+        expect(await mark.isVisible()).toBe(true);
+        expect(await mark.innerText()).toBe("=");
         expect(await fetchSource(owner, saved.planHash)).toEqual(found);
 
         const fresh = await browser.newPage();

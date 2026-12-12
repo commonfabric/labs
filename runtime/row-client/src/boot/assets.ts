@@ -101,7 +101,7 @@ function gzipWithSuffix(suffix: Bytes) {
 }
 
 /** Keeps embedded JSON inside the script element even for arbitrary strings. */
-function scriptData(value: object) {
+export function scriptData(value: object) {
   return JSON.stringify(value).replaceAll("<", "\\u003c");
 }
 

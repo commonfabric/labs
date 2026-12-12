@@ -37,7 +37,9 @@ only copy the draft into display fields and event arguments. The browser core
 overlays those copies locally. Sending the draft back as a view refresh would
 cause the server to validate the changed editor against the session default.
 Computed controls and durable actions still go to the server. Overriding
-`inputs` disables this optimization.
+`inputs` disables this optimization. The static page served by
+`commonfabric-row-server` embeds the verified plan hash and editor fields. Both
+boot paths bind those fields to the subscribed instance.
 
 The server descriptor lists root executables in `plans` and dependencies in
 `libraries`. Pass `--bootstrap FILE` to supply a JSON object like
@@ -119,6 +121,76 @@ each proxy origin. Both modes accept `--cache-assets`. On reload the
 verification counts the document, page resources and worker resources for each
 viewer and checks that both modules and the Wasm transfer zero bytes with
 caching enabled.
+
+## One development space on one origin
+
+The directory at `/` links to `/<space>/<slug>?viewer=N`. Changing the viewer
+updates all the links. Each compiled directory keeps its own database and
+private loopback backend. The viewer number selects a development signer in each
+backend. Signer keys are independent and last for that process. The shell
+exposes one port, checks that every directory has the same browser build, and
+shares the three immutable URLs with `--cache-assets`. Each live socket uses a
+one-use cookie scoped to `/<space>/<slug>/live/<session>`.
+
+Run from the repository root. Set `snapshot` to a public board export containing
+at least 4,222 consecutively numbered topics. Use `--compiler=rust` for this
+board size. The default TypeScript build can exceed the native projection limit
+when opening the first view. To start with an empty board, replace the import
+command with
+`deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/topics/ui.tsx "$d/topics" --compiler=rust --bootstrap "$r/demo/topics.json"`.
+
+```sh
+r=runtime/row-client
+d=$(mktemp -d)
+snapshot="$HOME/cf-snapshots/topics-board-snapshot.json"
+deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/lunch-poll/main.tsx "$d/lunch" --compiler=rust --bootstrap "$r/demo/lunch-poll.json"
+deno run -A "$r/scripts/import-topics-snapshot.ts" --compiler=rust --snapshot "$snapshot" --limit 4222 --out "$d/topics"
+deno run -A "$r/scripts/fabrichat-browser.ts" --out "$d/chat"
+deno run -A "$r/scripts/home-browser.ts" --out "$d/home"
+deno run -A "$r/scripts/space-demo.ts" --space demo --port 8096 --cache-assets \
+  --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8096 \
+  --fixture chat --fixture home \
+  lunch="$d/lunch" topics="$d/topics" chat="$d/chat" home="$d/home"
+```
+
+Open `http://127.0.0.1:8096/` or configure one trusted tailnet route in another
+terminal with `tailscale serve --bg --https=8096 http://127.0.0.1:8096`. Use
+your machine's exact HTTPS origin in the command above. Anyone with access can
+choose either signer. Remove the route with `tailscale serve --https=8096 off`.
+
+The launcher accepts any number of `slug=directory` arguments. Use `--fixture`
+for each build prepared by a fixture launcher's `--out` option. These use fresh
+databases on each launch so that private rows belong to the current signers.
+Other builds use their own `server.json` databases.
+
+For display names or a saved configuration, put a manifest like this in
+`$d/space.json` and run
+`deno run -A runtime/row-client/demo/serve.ts --cache-assets "$d/space.json"`.
+Paths resolve relative to the manifest. Space and instance slugs start with an
+ASCII letter or digit and may also contain hyphens and underscores. The outer
+manifest owns `listen` and optional `dev_origins`. The shell accepts the same
+`--dev-origin` flags as for one instance.
+
+```json
+{
+  "listen": "127.0.0.1:8096",
+  "space": "demo",
+  "instances": [
+    { "slug": "lunch", "name": "Lunch Poll", "directory": "lunch" },
+    { "slug": "topics", "name": "Topics", "directory": "topics" },
+    {
+      "slug": "chat",
+      "name": "FabriChat",
+      "directory": "chat",
+      "fixture": true
+    },
+    { "slug": "home", "name": "Home", "directory": "home", "fixture": true }
+  ]
+}
+```
+
+Run `deno test -A runtime/row-client/integration/instances.browser.test.ts` to
+check direct native editing and two simultaneous routes in one Chrome profile.
 
 ## Live FabriChat and Home demos
 

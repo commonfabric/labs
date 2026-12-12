@@ -2,6 +2,7 @@
 
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import { registerRowComponents } from "../../ui/src/v2/row-components.ts";
+import { editorCodec } from "../src/boot/editors.ts";
 import { selectViewer } from "../src/boot/viewer.ts";
 import {
   componentBindings,
@@ -14,11 +15,15 @@ import { openSession } from "./session.ts";
 
 const url = new URL(location.href);
 const viewer = Number(url.searchParams.get("viewer"));
-const { frame, sub, request, sessionId, socket, viewers } = await openSession(
-  url.origin,
-  viewer,
-  { index: Number(url.searchParams.get("instance")) },
-  (url) => new WebSocket(url, "cf-row-v1"),
+const { frame, planHash, sub, request, sessionId, socket, viewers } =
+  await openSession(
+    url.origin,
+    viewer,
+    { index: Number(url.searchParams.get("instance")) },
+    (url) => new WebSocket(url, "cf-row-v1"),
+  );
+const editors = JSON.parse(
+  document.getElementById("editors")?.textContent ?? "{}",
 );
 const root = document.getElementById("app")!;
 registerRowComponents();
@@ -34,7 +39,11 @@ const host = new RowClientHost({
   transport: firstTransport(request, frame, new WebSocketRowTransport(socket)),
   core: worker.core,
   releaseCore: worker.close,
-  codec: browserCoreCodec,
+  codec: editorCodec(
+    browserCoreCodec,
+    sub.instance,
+    editors.hash === planHash ? editors.localEditors : undefined,
+  ),
   entryCounter: {
     count(entry) {
       performance.mark("row-" + entry);

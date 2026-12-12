@@ -79,10 +79,25 @@ export async function withShell(
   visit: (local: string) => Promise<void>,
   env?: Record<string, string>,
 ) {
-  const child = new Deno.Command(Deno.execPath(), {
+  return await withServer(
+    Deno.execPath(),
+    ["run", "--frozen", "-A", ...args],
+    visit,
+    env,
+  );
+}
+
+/** Visits the loopback port announced by a native server or development shell. */
+export async function withServer(
+  command: string | URL,
+  args: string[],
+  visit: (local: string) => Promise<void>,
+  env?: Record<string, string>,
+) {
+  const child = new Deno.Command(command, {
     cwd: root,
     env,
-    args: ["run", "--frozen", "-A", ...args],
+    args,
     stderr: "piped",
     stdout: "null",
   }).spawn();
@@ -92,9 +107,11 @@ export async function withShell(
     new WritableStream({
       write(chunk) {
         log += chunk;
-        const match = /Row shell listening on (127\.0\.0\.1:\d+)\n/.exec(
-          log,
-        );
+        const match =
+          /(?:Row shell|Compiled-row server) listening on (127\.0\.0\.1:\d+)\n/
+            .exec(
+              log,
+            );
         if (match) ready.resolve(match[1]);
       },
       close() {
@@ -108,7 +125,7 @@ export async function withShell(
     console.error(log);
     throw error;
   } finally {
-    if (log.includes("Row shell listening on")) child.kill("SIGTERM");
+    if (log.includes("listening on")) child.kill("SIGTERM");
     await Promise.all([child.status, drain]);
   }
 }
