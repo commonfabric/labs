@@ -4670,3 +4670,161 @@ fn confirmed_window_repositions_a_live_scan_without_replacing_rows() {
     .unwrap();
     hole(&core.tick(1100.).unwrap(), 7);
 }
+
+#[path = "execution/static_derivations.rs"]
+mod static_derivations;
+
+#[path = "execution/slots.rs"]
+mod slots;
+
+#[test]
+fn registered_text_controls_require_the_bound_session_field_and_all_destinations() {
+    let mut labels = LabelDictionary::new();
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[6; 32]);
+    for (tag, bound, shared, shown) in [
+        ("cf-input", true, false, true),
+        ("cf-textarea", true, false, true),
+        ("cf-select", true, false, false),
+        ("cf-input", false, false, false),
+        ("cf-textarea", true, true, false),
+    ] {
+        let mut plan = fixture();
+        let text = TypeId(9);
+        let draft = TypeId(10);
+        let writable = TypeId(11);
+        let relation = RelationId(1);
+        let input = InputId(1);
+        plan.types.extend([
+            TypeDef::String,
+            TypeDef::Row {
+                fields: [(KEY, field(text))].into(),
+            },
+            TypeDef::Reference {
+                kind: RefKind::Writable {
+                    row_type: draft,
+                    field: KEY,
+                },
+            },
+        ]);
+        let mut state = plan.relations[&REL].clone();
+        state.scope = Scope::PerSession;
+        state.row_type = draft;
+        state.fields.get_mut(&KEY).unwrap().ty = field(text);
+        plan.relations.insert(relation, state);
+        plan.inputs.insert(
+            input,
+            InputDef {
+                ty: writable,
+                kind: InputKind::Reference {
+                    reads: [KEY].into(),
+                    writes: [KEY].into(),
+                },
+                default: None,
+                requires_integrity: None,
+            },
+        );
+        scan_template(&mut plan, relation, draft);
+        let template = plan.templates.get_mut(&TemplateId(0)).unwrap();
+        template.holes.insert(
+            HoleId(0),
+            Hole {
+                field: KEY,
+                ty: text,
+                sink: SinkClass::ComponentProperty {
+                    property: "value".into(),
+                },
+            },
+        );
+        let component = |name: &str| TemplateNode::Component {
+            component: name.into(),
+            properties: [("value".into(), Attribute::Hole { hole: HoleId(0) })].into(),
+            events: [(
+                "cf-input".into(),
+                EventBinding {
+                    target: EventBindingTarget::FieldRef {
+                        reference: Binding::Input { input },
+                    },
+                    argument_row_type: draft,
+                    arguments: [(
+                        KEY,
+                        EventArgument::Payload {
+                            name: "value".into(),
+                        },
+                    )]
+                    .into(),
+                    lookups: vec![],
+                    session_reads: Default::default(),
+                    prediction: Prediction::ConfirmedOnly,
+                },
+            )]
+            .into(),
+            children: vec![],
+        };
+        let mut children = vec![component(tag)];
+        if shared {
+            children.push(component("cf-select"));
+        }
+        template.root = TemplateNode::Fragment { children };
+        let verified = verify_plan(&plan).unwrap();
+        let mut data = world(&labels);
+        let key = insert_ordered(
+            &mut data,
+            relation,
+            &identity,
+            &labels,
+            0,
+            [(KEY, Value::Text("draft".into()))],
+        );
+        data.partitions.insert(key.clone(), vec![0]);
+        data.field_labels.insert((relation, KEY), private.clone());
+        data.rows
+            .get_mut(&key)
+            .unwrap()
+            .fields
+            .get_mut(&KEY)
+            .unwrap()
+            .label = private.clone();
+        if bound {
+            data.inputs.insert(input, (key, KEY));
+        }
+        let delivery = SubscriptionManager::default()
+            .subscribe(
+                0,
+                request(&verified, viewer.clone()),
+                &Evaluator::new(
+                    &verified,
+                    &data,
+                    &viewer,
+                    &identity,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                &mut labels,
+                &mut Default::default(),
+                65536,
+            )
+            .unwrap();
+        let [Delta::Insert { record, .. }] = delivery.deltas.as_slice() else {
+            panic!("missing row")
+        };
+        let Value::Record(fields) = &*record.value else {
+            unreachable!()
+        };
+        assert_eq!(fields.contains_key(&KEY.0), shown, "{tag} {bound} {shared}");
+        assert_eq!(
+            delivery
+                .render
+                .changes
+                .iter()
+                .any(|c| matches!(c, Change::SetHole { .. })),
+            shown
+        );
+    }
+}

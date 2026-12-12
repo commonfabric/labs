@@ -11,6 +11,7 @@ pub(crate) struct Mounted {
     holes: PlanTable<HoleId, Datum>,
     regions: Vec<(Option<u32>, Option<Mounted>)>,
     lists: Vec<Vec<(Id, Mounted)>>,
+    slots: Vec<Slot>,
 }
 
 impl Mounted {
@@ -48,15 +49,31 @@ impl Mounted {
         }
     }
 
-    pub fn find(&self, instance: &InstanceRef) -> Option<&Self> {
-        if &self.instance == instance {
-            return Some(self);
+    pub(super) fn visit_slots(
+        &self,
+        visit: &mut impl FnMut(&Self, u32, &Slot) -> Result<(), Refusal>,
+    ) -> Result<(), Refusal> {
+        for (index, slot) in self.slots.iter().enumerate() {
+            visit(self, index as u32, slot)?;
         }
+        for child in self.children() {
+            child.visit_slots(visit)?;
+        }
+        Ok(())
+    }
+
+    fn children(&self) -> impl Iterator<Item = &Self> {
         self.regions
             .iter()
             .filter_map(|(_, child)| child.as_ref())
             .chain(self.lists.iter().flatten().map(|(_, child)| child))
-            .find_map(|child| child.find(instance))
+    }
+
+    pub fn find(&self, instance: &InstanceRef) -> Option<&Self> {
+        if &self.instance == instance {
+            return Some(self);
+        }
+        self.children().find_map(|child| child.find(instance))
     }
 }
 
@@ -205,6 +222,7 @@ impl Renderer {
         state.holes = node.holes;
         state.regions = regions;
         state.lists = lists;
+        state.slots = node.slots;
         Ok(state)
     }
 
@@ -278,6 +296,7 @@ impl Mounted {
             holes: PlanTable::new(),
             regions: Vec::new(),
             lists: Vec::new(),
+            slots: Vec::new(),
         }
     }
 }
