@@ -6,6 +6,8 @@ use commonfabric_core_ir::plan::*;
 
 mod body;
 mod derivations;
+mod editors;
+pub use editors::TextEditor;
 mod effects;
 mod flows;
 mod imports;
@@ -181,6 +183,7 @@ type CompiledRegexes = PlanTable<ConstantId, CompiledRegex>;
 struct Artifacts {
     regexes: CompiledRegexes,
     labels: VerifiedLabels,
+    editors: editors::Editors,
 }
 
 enum Checks<'a> {
@@ -206,6 +209,14 @@ impl fmt::Debug for Checks<'_> {
     }
 }
 
+impl std::ops::Deref for VerifiedPlan<'_> {
+    type Target = ExecutablePlan;
+
+    fn deref(&self) -> &Self::Target {
+        self.plan
+    }
+}
+
 impl<'a> VerifiedPlan<'a> {
     /// Returns the checked executable sections.
     pub fn executable(&self) -> &'a ExecutablePlan {
@@ -226,14 +237,30 @@ impl<'a> VerifiedPlan<'a> {
             .map(|regex| regex.search.as_ref())
     }
 
+    /// Returns the common writable text slot for a hole in this plan.
+    pub fn text_editor(&self, hole: &Hole) -> Option<TextEditor> {
+        self.checks.get().editors.get(hole)
+    }
+
     /// Returns the verified result derivation, relative to the incoming branch label.
     pub fn function_labels(&self, function: FunctionId) -> Option<LabelExpr> {
         self.site_label(&LabelTarget::FunctionResult { function })
     }
 
+    /// Borrows a proved function result without cloning the expression tree.
+    pub fn static_result(&self, function: FunctionId) -> Option<&LabelExpr> {
+        let site = LabelTarget::FunctionResult { function };
+        self.site_expression(&site)
+            .filter(|expr| **expr != LabelExpr::Dynamic)
+    }
+
     /// Returns the checked declaration. Stored labels and live authority still
     /// participate in the runtime checks of LABEL-69.
     pub fn site_label(&self, site: &LabelTarget) -> Option<LabelExpr> {
+        self.site_expression(site).cloned()
+    }
+
+    fn site_expression(&self, site: &LabelTarget) -> Option<&LabelExpr> {
         let expression = self.plan.labels.get(site).or_else(|| match site {
             LabelTarget::FunctionResult { function } => {
                 Some(&self.plan.functions.get(function.0 as usize)?.result_label)
@@ -244,9 +271,9 @@ impl<'a> VerifiedPlan<'a> {
             _ => None,
         })?;
         Some(if self.checks.get().labels.sites.contains(site) {
-            expression.clone()
+            expression
         } else {
-            LabelExpr::Dynamic
+            &LabelExpr::Dynamic
         })
     }
 
@@ -340,10 +367,14 @@ fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Artifa
     schema.declarations()?;
     schema.function_bodies(&regexes)?;
     schema.queries_and_views()?;
-    schema.bindings_and_templates()?;
+    let editors = schema.bindings_and_templates()?;
     schema.policies_and_labels()?;
     let labels = schema.static_flows()?;
-    Ok(Artifacts { regexes, labels })
+    Ok(Artifacts {
+        regexes,
+        labels,
+        editors,
+    })
 }
 
 fn require(condition: bool, rejection: PlanRejection) -> Check {

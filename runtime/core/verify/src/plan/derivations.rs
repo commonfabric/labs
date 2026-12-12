@@ -96,7 +96,7 @@ impl Schema<'_> {
         }
         let mut bound = Bound::default();
         match *target {
-            LabelTarget::FunctionResult { function } => bound.function(self, function)?,
+            LabelTarget::FunctionResult { function } => bound.result(self, function)?,
             LabelTarget::EffectRequest { effect } => {
                 bound.function(self, self.effect(effect)?.request)?;
                 for (index, caller) in self.plan.functions.iter().enumerate() {
@@ -158,6 +158,12 @@ impl Bound {
     // this transitive contract. Using its union at every observation keeps
     // control dependencies through merges, early exits, faults and mutations.
     fn function(&mut self, schema: &Schema<'_>, id: FunctionId) -> Check {
+        // Sinks inherit the authenticated entry's control label.
+        self.runtime |= !schema.states_for(id).is_empty();
+        self.result(schema, id)
+    }
+
+    fn result(&mut self, schema: &Schema<'_>, id: FunctionId) -> Check {
         let function = schema.function(id)?;
         let effects = &function.effects;
         let reads = &effects.reads;
@@ -181,8 +187,14 @@ impl Bound {
                 TypeDef::Row { .. } | TypeDef::Reference { .. }
             );
         }
+        // Result bounds are relative to incoming control. A stateless handler
+        // that never reads its event has no argument contribution. Every
+        // binding of a function has the same verified state arity.
         self.runtime |= parameters != 0
-            || !schema.states_for(id).is_empty()
+            || schema
+                .states_for(id)
+                .first()
+                .is_some_and(|state| !state.is_empty())
             || !effects.context.is_empty()
             || !reads.inputs.is_empty()
             || schema.runtime_reads[id.0 as usize].get();

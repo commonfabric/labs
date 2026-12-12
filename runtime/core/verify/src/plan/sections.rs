@@ -3,7 +3,8 @@
 use super::{PlanRejection::*, effects::*, query::QueryCheck, *};
 
 impl Schema<'_> {
-    pub fn bindings_and_templates(&self) -> Check {
+    pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
+        let mut editors = editors::Editors::default();
         self.exports()?;
         for sub in self.plan.sub_plans.values() {
             let row = match sub.mode {
@@ -25,9 +26,10 @@ impl Schema<'_> {
                     self.policy(policy)?;
                 }
             }
-            self.template_node(template, &template.root, view.row_type)?;
+            self.template_node(template, &template.root, view.row_type, &mut editors)?;
         }
-        Ok(())
+        editors.finish();
+        Ok(editors)
     }
 
     fn exports(&self) -> Check {
@@ -324,7 +326,13 @@ impl Schema<'_> {
         })
     }
 
-    fn template_node(&self, template: &TemplateDef, node: &TemplateNode, row: TypeId) -> Check {
+    fn template_node(
+        &self,
+        template: &TemplateDef,
+        node: &TemplateNode,
+        row: TypeId,
+        editors: &mut editors::Editors,
+    ) -> Check {
         match node {
             TemplateNode::Element {
                 attributes,
@@ -343,6 +351,10 @@ impl Schema<'_> {
                     TemplateNode::Component { component, .. } => component,
                     _ => unreachable!(),
                 };
+                for event in events.values() {
+                    self.event_binding(template, event, row)?;
+                }
+                let editor = self.editor(node);
                 let native = node.uses_native_properties();
                 for (name, attribute) in attributes {
                     match attribute {
@@ -355,22 +367,32 @@ impl Schema<'_> {
                                 attribute_sink(tag, name, &hole.sink, native),
                                 InvalidTemplate,
                             )?;
+                            if matches!(&hole.sink, SinkClass::ComponentProperty { property } if property.index_key() == b"value")
+                            {
+                                let mut ty = hole.ty;
+                                while let TypeDef::Optional { value } = self.ty(ty)? {
+                                    ty = *value;
+                                }
+                                editors.record(
+                                    hole,
+                                    editor.filter(|_| {
+                                        self.plan.types[ty.0 as usize] == TypeDef::String
+                                    }),
+                                );
+                            }
                             if native && matches!(hole.sink, SinkClass::ComponentProperty { .. }) {
                                 require(self.native_property_type(hole.ty)?, InvalidTemplate)?;
                             }
                         }
                     }
                 }
-                for event in events.values() {
-                    self.event_binding(template, event, row)?;
-                }
                 for child in children {
-                    self.template_node(template, child, row)?;
+                    self.template_node(template, child, row, editors)?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(template, child, row)?;
+                    self.template_node(template, child, row, editors)?;
                 }
             }
             TemplateNode::Text { .. } => {}
