@@ -12,20 +12,31 @@ A blob is a u32 byte length followed by its bytes. Text is a u32 count of UTF-16
 code units followed by those little-endian code units. An identifier is a blob
 of one to 4,096 bytes. A list has a u32 element count followed by its elements.
 An optional field has a flag byte and its value if the flag is one. Plan hashes
-and row identities are 32 raw bytes unless specified as blobs.
+and row identities are 32 raw bytes unless specified as blobs. Text is limited
+to 32,768 code units and lists to 65,536 elements. The value and instance codecs
+limit nesting to 32 levels.
 
 ## Requests and replies
 
-- `deliver` accepts the complete server message from
-  [the row-client protocol codec](../../row-client/src/protocol/codec.ts). Its
-  payload is a list of plan hashes sorted by their raw bytes.
+- `deliver` accepts a [server message](../../row-client/src/protocol/codec.ts)
+  with two local changes. The host owns the transport sequence and correlates
+  request IDs before dispatch. It replaces the sequence with a contiguous u64
+  delivery number starting at one. The tag's high nibble identifies a live
+  delivery (0), replacement first (1), deferred frame fragment (2), or window
+  refusal (3). The reply echoes the applied number followed by a sorted list of
+  plan hashes. A gap or repeat fails the call. The host advances confirmed
+  positions and settles events only after checking this acknowledgment.
 - `submit` accepts a binary64 host time in milliseconds, an instance reference,
   a u32 binding index, its event type as text, a list of named handles, and a
   list of named payload fields. Each entry is text then a value. Gesture values
   use tags 0, 1, 2, 3, 4, 5, and 8 below. Its reply is a render batch followed
   by an optional u32 subscription number and a blob containing the complete CRAB
   `event` message. The event's `arguments` blob is a list of u32 field numbers
-  and values.
+  and values. A reference target prefixes that list with u32 0xffffffff and one
+  target — tag 0 with u32 handler and captured value list, tag 1 with a 32-byte
+  verb handle, or tag 2 with row target and u32 field. The session input blob is
+  empty or a list of row target, u32 field, and value triples. An expected
+  refusal succeeds with a Refused command and no outbound event.
 - `tick` accepts only the binary64 host time and replies with a render batch.
 - `unsubscribe` accepts tag 0 with a u32 subscription or tag 1 with a session
   identifier. It replies with a render batch.
@@ -42,12 +53,21 @@ transport carries unchanged.
 
 - Plans are a list of digest and executable blob pairs. Executables use the
   canonical IR codec. New plans are verified together with their imports.
-- Labels are a list of u32 class number and canonical kernel label JSON blob
-  pairs. Class zero denotes the public label.
+- Labels are a list of u32 class number and binary label blob pairs. Class zero
+  denotes the public label. The server encoder takes checked batches. Release
+  checks visible rows and support rows with the current authenticated access and
+  the verified plan before encoding either list.
 - The first message's identifiers blob carries session identifier, principal
   text, space identifier, instance identifier, plan hash, u32 view number, a
   list of parameter values, optional row identity cursor, and optional u32
-  count. The frame identifiers blob is reserved.
+  count, then the policy record. A nonempty frame identifiers blob is a list of
+  u32 subscription and policy record pairs. A split frame carries the full
+  dictionary. Each fragment installs only its subscriptions' policy records.
+- A first or window delta carries the request ID it answers. Zero on a delta
+  denotes an unsolicited update. The server slices windows. A window refusal
+  retains the current image. Optional first changes encode a render batch in a
+  fresh mount namespace. The receiver checks the batch against the admitted
+  image and recomputes the paint with session mount IDs at the next tick.
 - First rows and support rows are lists of rows. A row is u32 relation, row
   identity, u64 version, u32 existence class, optional u64 occurrence position,
   and a list of fields. Each field is u32 field number, u32 label class, and
@@ -61,6 +81,24 @@ bytes, 6 row identity, 7 u32 enum, 8 i64 decimal coefficient plus u32 scale, 9
 list of u32 field number and stored value pairs, 10 list of optional stored
 values, 11 u32 union tag and optional stored value, 12 list of binary32 bit
 patterns in u32, and 13 opaque blob.
+
+## Policy evidence
+
+A policy record carries u64 policy position, u64 grant position, u64 time in
+seconds, u32 partition, an access blob, a list of u32 policy and class pairs,
+and a list of u32 policy and integrity floor blob pairs. An access blob is a
+list of principal facts, a list of display facts, then a list of required
+integrity patterns. A floor is a list of patterns. A label is a list of clauses
+(each a list of atoms), then a list of integrity witnesses. Each evidence blob
+is limited to 4,096 bytes and consumes its entire payload.
+
+[The binary evidence codec](src/browser/evidence.rs) fixes field order and
+variant tags. Atom tags 0 through 5 are user text, service text, display user
+text, u64 expiry, u64 time to live, and runtime environment. Runtime tags 0
+through 2 are local, confidential, and server. Witness and pattern tags 0
+through 3 are policy certification, authorship, external ingest, and runtime
+image. Pattern tag 4 is a concept URI. External ingest tags 0 and 1 denote a
+channel and a pinned fetch. All tags are bytes.
 
 ## Render batch
 
@@ -112,10 +150,28 @@ carries the uniform reason. Value tags are 0 undefined, 1 Boolean byte, 2 i64, 3
 binary64, 4 text, 5 blob bytes, 6 null, 7 u32 enum, 8 a list of values, 9 a list
 of u32 field and value pairs, and 10 u32 relation and row identity.
 
-The transport's `FirstMessage.changes` and committed outcome allocations are
-reserved by the current adapter. It computes render changes from confirmed rows.
-The host obtains defaults for template properties that only the executor
-consumes from the renderer's IR.
+| Value tag | Payload                                                                    |
+| --------- | -------------------------------------------------------------------------- |
+| 11        | List of text keys and values                                               |
+| 12        | u32 union tag and payload value                                            |
+| 13        | i64 decimal coefficient and u32 scale                                      |
+| 14        | i64 time                                                                   |
+| 15        | i64 date                                                                   |
+| 16        | List of key and value pairs                                                |
+| 17        | Optional 32-byte model digest and list of binary32 bits in u32             |
+| 18        | Reason byte, from zero in order pending, syncing, refused, error, obsolete |
+| 19        | Trusted u32 policy and text                                                |
+| 20        | u32 relation and allocation cause                                          |
+| 21        | Row target, u32 field and writable flag                                    |
+| 22        | 32-byte verb handle                                                        |
+
+A row target is a confirmed reference (10) or a provisional reference (20). An
+allocation cause carries an event identifier blob, a 32-byte site and a u64
+ordinal at that site. A provisional owning row uses that cause as the contents
+of its identity blob. A confirmed owning row uses 32 bytes. A committed
+outcome's allocation blob is empty or a list of 32-byte site, u64 ordinal and
+32-byte confirmed identity triples. The enclosing outcome names the event.
+Reconciliation matches site and ordinal independently of list order.
 
 The [TypeScript codec](browser-codec.ts) implements `HostCoreCodec` for these
 bytes.

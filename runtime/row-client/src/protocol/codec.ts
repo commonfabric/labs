@@ -1,9 +1,7 @@
 /**
  * Defines the browser-host wire contract for compiled-row session messages
- * using the TypeScript CRAB v1 envelope. M3.5 and M3.7 will wire it to the
- * matching Rust `abi` encoding and `wasm` browser exports (`deliver`,
- * `submit`, `tick`, `unsubscribe`) and verify cross-language parity with
- * golden vectors.
+ * using the TypeScript CRAB v1 envelope. The browser adapter assigns a
+ * separate delivery number to each fragment passed to the core.
  */
 
 import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";

@@ -11,15 +11,12 @@ pub fn to_decimal(value: f64, fuel: &mut Fuel) -> Result<Text, Fault> {
     if value == 0.0 {
         return Ok(Text::from("0"));
     }
-    // The JSON number formatter selects the nearest shortest round-tripping
-    // decimal, breaking ties toward an even coefficient. Expand its digits
-    // with ECMAScript's thresholds and exponent spelling.
-    let candidate = serde_json::Number::from_f64(value.abs())
-        .expect("finite nonzero binary64")
-        .to_string();
+    // The shortest round-tripping decimal breaks ties toward an even coefficient.
+    let mut buffer = zmij::Buffer::new();
+    let candidate = buffer.format_finite(value.abs());
     let (digits, exponent) = candidate
         .split_once('e')
-        .map_or((candidate.as_str(), 0), |(digits, exponent)| {
+        .map_or((candidate, 0), |(digits, exponent)| {
             (digits, exponent.parse().expect("decimal exponent"))
         });
     let mut coefficient = 0u64;

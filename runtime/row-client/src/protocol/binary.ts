@@ -194,6 +194,7 @@ export class FrameWriter {
 
   /** Writes text unchanged, including unpaired surrogates. */
   text(value: string): void {
+    if (value.length > maxTextUnits) throw new RangeError("Oversized text");
     const bytes = encodeText(value);
     this.u32(bytes.length / 2);
     this.bytes(bytes);

@@ -18,6 +18,11 @@ impl Mounted {
         if from == to {
             return;
         }
+        if let Some(row) = &mut self.row
+            && row.id == from
+        {
+            row.id = to;
+        }
         for (ordinal, list) in self.lists.iter_mut().enumerate() {
             if !list.iter().any(|(key, _)| *key == to)
                 && let Some((key, _)) = list.iter_mut().find(|(key, _)| *key == from)
@@ -134,11 +139,7 @@ impl Renderer {
     ) -> Result<Mounted, Refusal> {
         let instance = &state.instance;
         for (&hole, value) in &node.holes {
-            if state
-                .holes
-                .get(&hole)
-                .is_none_or(|old| old.value != value.value)
-            {
+            if state.holes.get(&hole).is_none_or(|old| old != value) {
                 batch.changes.push(Change::SetHole {
                     instance: instance.clone(),
                     hole,

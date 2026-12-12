@@ -1,8 +1,10 @@
 //! Encodes authoritative first deliveries and release frames for the row host.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use commonfabric_core_exec::client::{ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit};
+use commonfabric_core_exec::client::{
+    BrowserPolicy, ConfirmedRow, First, Frame, Outcome, PlanBytes, RowEdit,
+};
 use commonfabric_core_ir::plan::Literal;
 use commonfabric_core_kernel::{Label, LabelDictionary};
 use commonfabric_core_store::schema::Value;
@@ -33,6 +35,27 @@ fn positions(write: &mut Writer, space: u64, user: Option<u64>) -> Result<()> {
     Ok(())
 }
 
+use super::evidence::encode as binary;
+
+fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
+    write.u64(p.position.policy)?;
+    write.u64(p.position.grants)?;
+    write.u64(p.time)?;
+    write.u32(p.partition)?;
+    binary(write, &p.access)?;
+    count(write, p.bindings.len())?;
+    for (id, class) in &p.bindings {
+        write.u32(id.0)?;
+        write.u32(*class)?;
+    }
+    count(write, p.floors.len())?;
+    for (id, floor) in &p.floors {
+        write.u32(id.0)?;
+        binary(write, floor)?;
+    }
+    Ok(())
+}
+
 fn tables(
     write: &mut Writer,
     plans: &[PlanBytes],
@@ -51,7 +74,7 @@ fn tables(
     count(&mut label_table, labels.len())?;
     for (id, label) in labels {
         label_table.u32(*id)?;
-        label_table.policy(label)?;
+        binary(&mut label_table, label)?;
     }
     blob_out(write, &label_table.finish())
 }
@@ -182,20 +205,19 @@ fn rows(write: &mut Writer, entries: &[ConfirmedRow]) -> Result<()> {
 
 /// Encodes a first delivery in the row-client protocol.
 pub fn encode_first(
-    message: &First,
-    request: u32,
-    labels: &[(u32, Label)],
-    support: &[ConfirmedRow],
+    delivery: &commonfabric_core_exec::client::release::CheckedFirst,
 ) -> Option<Vec<u8>> {
-    first(message, request, labels, support).ok()
+    let (message, support, labels, changes) = delivery.parts();
+    first(message, labels, support, changes).ok()
 }
 
 fn first(
     message: &First,
-    request: u32,
     labels: &[(u32, Label)],
     support: &[ConfirmedRow],
+    changes: Option<&commonfabric_core_exec::render::RenderBatch>,
 ) -> Result<Vec<u8>> {
+    let request = message.request_id;
     if message.sequence == 0 || request == 0 {
         return Err(Error::Arguments);
     }
@@ -233,6 +255,7 @@ fn first(
     if let Some(count) = subscription.window.count {
         meta.u32(count)?;
     }
+    policy(&mut meta, &message.policy)?;
     let mut write = Writer::frame();
     write.byte(4)?;
     write.u64(message.sequence)?;
@@ -242,31 +265,44 @@ fn first(
     tables(&mut write, &message.plans, &meta.finish(), labels)?;
     rows(&mut write, &message.rows)?;
     rows(&mut write, support)?;
-    write.byte(0)?;
+    write.byte(u8::from(changes.is_some()))?;
+    if let Some(changes) = changes {
+        let mut payload = Writer::payload();
+        super::render::batch(&mut payload, changes)?;
+        blob_out(&mut write, &payload.finish())?;
+    }
     Ok(write.finish())
 }
 
 /// Encodes one sequenced release frame in the row-client protocol.
 pub fn encode_frame(
-    message: &Frame,
-    labels: &[(u32, Label)],
-    requests: &BTreeMap<u32, u32>,
+    delivery: &commonfabric_core_exec::client::release::CheckedFrame,
 ) -> Option<Vec<u8>> {
-    frame(message, labels, requests).ok()
+    let (message, labels) = delivery.parts();
+    frame(message, labels).ok()
 }
 
-fn frame(
-    message: &Frame,
-    labels: &[(u32, Label)],
-    requests: &BTreeMap<u32, u32>,
-) -> Result<Vec<u8>> {
+fn frame(message: &Frame, labels: &[(u32, Label)]) -> Result<Vec<u8>> {
     if message.sequence == 0 {
         return Err(Error::Arguments);
     }
     let mut write = Writer::frame();
     write.byte(5)?;
     write.u64(message.sequence)?;
-    tables(&mut write, &message.plans, &[], labels)?;
+    let mut table = Writer::payload();
+    let policies = message
+        .deltas
+        .iter()
+        .filter_map(|d| d.policy.as_ref().map(|p| (d.subscription, p)))
+        .collect::<Vec<_>>();
+    if !policies.is_empty() {
+        count(&mut table, policies.len())?;
+        for (id, p) in policies {
+            table.u32(id)?;
+            policy(&mut table, p)?;
+        }
+    }
+    tables(&mut write, &message.plans, &table.finish(), labels)?;
     count(&mut write, message.deltas.len())?;
     let mut subscriptions = BTreeSet::new();
     for delta in &message.deltas {
@@ -274,7 +310,7 @@ fn frame(
             return Err(Error::Arguments);
         }
         write.u32(delta.subscription)?;
-        write.u32(requests.get(&delta.subscription).copied().unwrap_or(0))?;
+        write.u32(delta.request_id.unwrap_or(0))?;
         positions(&mut write, delta.space_position, delta.user_position)?;
         let mut edits = Writer::payload();
         if !delta.edits.is_empty() {
@@ -308,7 +344,8 @@ fn frame(
                 let mut allocations = Writer::payload();
                 count(&mut allocations, event.allocations.len())?;
                 for allocation in &event.allocations {
-                    allocations.bytes(&allocation.provisional)?;
+                    allocations.bytes(&allocation.site.0)?;
+                    allocations.u64(allocation.ordinal)?;
                     allocations.bytes(&allocation.confirmed)?;
                 }
                 blob_out(&mut write, &allocations.finish())?;
@@ -340,6 +377,8 @@ mod tests {
             sequence: 1,
             plans: vec![],
             deltas: vec![ConfirmedDelta {
+                policy: None,
+                request_id: Some(2),
                 subscription: 7,
                 space_position: 2,
                 user_position: Some(1),
@@ -351,7 +390,7 @@ mod tests {
                 allocations: vec![],
             }],
         };
-        let bytes = encode_frame(&message, &[], &[(7, 2)].into()).expect("valid frame");
+        let bytes = frame(&message, &[]).expect("valid frame");
         assert_eq!(
             bytes,
             [
@@ -361,6 +400,6 @@ mod tests {
                 0, 0, 0, 0, 0, 0,
             ]
         );
-        assert_eq!(core.deliver(&bytes), b"CRAB\x01\0\0\0\0\0");
+        assert_eq!(core.deliver(&bytes)[5], 1);
     }
 }

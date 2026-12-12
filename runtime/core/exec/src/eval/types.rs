@@ -4,7 +4,7 @@ use commonfabric_core_ir::plan::*;
 
 use crate::{Datum, Reference, Refusal, Value};
 
-pub(super) fn check(plan: &ExecutablePlan, ty: TypeId, value: &Datum) -> Result<(), Refusal> {
+pub(crate) fn check(plan: &ExecutablePlan, ty: TypeId, value: &Datum) -> Result<(), Refusal> {
     let mut nodes = 65_536;
     if matches(plan, ty, value, 0, &mut nodes) {
         Ok(())
@@ -44,7 +44,7 @@ fn matches(
         | (TypeDef::Principal, Value::Principal(_))
         | (TypeDef::Time, Value::Time(_))
         | (TypeDef::Date, Value::Date(_))
-        | (TypeDef::UnavailableReason, Value::Reason(_))
+        | (TypeDef::UnavailableReason | TypeDef::Available { .. }, Value::Reason(_))
         | (TypeDef::Optional { .. }, Value::Undefined)
         | (
             TypeDef::FunctionLocal {

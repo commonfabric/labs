@@ -887,6 +887,7 @@ function handleValue(element: DomElement, event: Event, name: string) {
 
 /** Copies only scalar data into an event argument. */
 function scalarEventValue(value: unknown) {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
   switch (typeof value) {
     case "string":
     case "boolean":

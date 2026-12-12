@@ -145,9 +145,15 @@ export class PendingEvents {
 
   /** Cancels retries for a retired view and retains IDs awaiting a reply. */
   retire(subId: number): void {
+    const retired = new Set<string>();
     for (const [id, pending] of this.#events) {
       const { transmission } = pending;
-      if (pending.subId !== subId || !transmission) continue;
+      if (
+        pending.subId !== subId &&
+        !pending.dependencies.some((id) => retired.has(id))
+      ) continue;
+      retired.add(id);
+      if (!transmission) continue;
       if (pending.outstandingSends > 0) pending.transmission = undefined;
       else this.#events.delete(id);
     }

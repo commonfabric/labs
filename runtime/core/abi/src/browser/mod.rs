@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_exec::{
     Datum, Refusal, Value,
     client::{
-        Allocation, BrowserSession, BrowserSubscription, ConfirmedDelta, ConfirmedRow, Event,
-        First, Frame, Gesture, Outcome, PlanBytes, RowEdit, Settlement,
+        Allocation, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedDelta,
+        ConfirmedRow, Event, First, Frame, Gesture, Outcome, PlanBytes, RowEdit, Settlement,
     },
     subs::ViewWindow,
 };
@@ -18,10 +18,18 @@ use crate::{
     wire::{self, Reader, Writer},
 };
 
+mod evidence;
 mod render;
 pub(super) mod server;
 
 const MAX_ITEMS: usize = 65_536;
+
+fn count(write: &mut Writer, n: usize) -> Result<()> {
+    if n > MAX_ITEMS {
+        return Err(Error::Limit);
+    }
+    write.len(n)
+}
 
 impl Core {
     /// Applies a server message using the row-client CRAB envelope.
@@ -55,7 +63,19 @@ impl Core {
                         Ok(output)
                     })
                 })
-                .map_err(refusal)
+                .or_else(|error| match error {
+                    Refusal::Refused | Refusal::Missing => {
+                        let mut output = Writer::success();
+                        let mut batch = commonfabric_core_exec::render::RenderBatch::default();
+                        batch
+                            .changes
+                            .push(commonfabric_core_exec::render::Change::Refused { event: None });
+                        render::batch(&mut output, &batch)?;
+                        output.byte(0)?;
+                        Ok(output)
+                    }
+                    other => Err(refusal(other)),
+                })
         })())
     }
 
@@ -102,7 +122,11 @@ impl Core {
 
     fn deliver_message(&mut self, bytes: &[u8]) -> Result<Writer> {
         let mut read = Reader::new(bytes)?;
-        let tag = read.byte()?;
+        let fragment = read.byte()?;
+        let tag = fragment & 15;
+        if !matches!((fragment >> 4, tag), (0, _) | (1, 4) | (2, 5) | (3, 6)) {
+            return Err(Error::Encoding);
+        }
         let sequence = read.u64()?;
         if sequence == 0 {
             return Err(Error::Arguments);
@@ -110,7 +134,8 @@ impl Core {
         match tag {
             4 => {
                 let id = read.u32()?;
-                if read.u32()? == 0 {
+                let request = read.u32()?;
+                if request == 0 {
                     return Err(Error::Arguments);
                 }
                 let (space_position, user_position) = positions(&mut read)?;
@@ -119,7 +144,7 @@ impl Core {
                 let label_bytes = blob(&mut read)?;
                 let mut rows = first_rows(blob(&mut read)?)?;
                 rows.extend(first_rows(blob(&mut read)?)?);
-                let _changes = optional_blob(&mut read)?;
+                let changes = optional_blob(&mut read)?;
                 read.finish()?;
                 let session = BrowserSession {
                     id: identifier(&mut metadata)?.to_vec(),
@@ -133,38 +158,61 @@ impl Core {
                 let params = list(&mut metadata, |read| literal(read, 0))?;
                 let after = optional(&mut metadata, |read| read.fixed::<32>())?;
                 let count = optional(&mut metadata, |read| read.u32())?;
+                let policy = read_policy(&mut metadata)?;
                 metadata.finish()?;
                 let after = after.as_ref().map(id_from_bytes);
+                let first = First {
+                    policy,
+                    request_id: request,
+                    sequence,
+                    session,
+                    subscription: BrowserSubscription {
+                        id,
+                        space,
+                        instance,
+                        plan,
+                        view,
+                        params,
+                        window: ViewWindow { after, count },
+                    },
+                    space_position,
+                    user_position,
+                    rows,
+                    plans,
+                };
+                let classes = labels(label_bytes)?;
+                if let Some(changes) = changes {
+                    let mut verified = Writer::payload();
+                    render::batch(
+                        &mut verified,
+                        &first.initial_render(&classes).map_err(refusal)?,
+                    )?;
+                    if verified.finish() != changes {
+                        return Err(Error::Encoding);
+                    }
+                }
                 self.browser
-                    .first_with_labels(
-                        First {
-                            sequence,
-                            session,
-                            subscription: BrowserSubscription {
-                                id,
-                                space,
-                                instance,
-                                plan,
-                                view,
-                                params,
-                                window: ViewWindow { after, count },
-                            },
-                            space_position,
-                            user_position,
-                            rows,
-                            plans,
-                        },
-                        labels(label_bytes)?,
-                    )
+                    .first_with_labels(first, classes)
                     .map_err(refusal)?;
             }
             5 => {
                 let plans = plans(blob(&mut read)?)?;
-                let _identifiers = blob(&mut read)?;
+                let table = blob(&mut read)?;
+                let mut identifiers = Reader::payload(table);
+                let mut policies = BTreeMap::new();
+                if !table.is_empty() {
+                    for (id, policy) in list(&mut identifiers, |r| Ok((r.u32()?, read_policy(r)?)))?
+                    {
+                        if policies.insert(id, policy).is_some() {
+                            return Err(Error::Encoding);
+                        }
+                    }
+                    identifiers.finish()?;
+                }
                 let label_bytes = blob(&mut read)?;
                 let deltas = list(&mut read, |read| {
                     let subscription = read.u32()?;
-                    let _request = read.u32()?;
+                    let request = read.u32()?;
                     let (space_position, user_position) = positions(read)?;
                     let bytes = blob(read)?;
                     let edits = if bytes.is_empty() {
@@ -183,12 +231,15 @@ impl Core {
                         edits
                     };
                     Ok(ConfirmedDelta {
+                        policy: policies.remove(&subscription),
+                        request_id: (request != 0).then_some(request),
                         subscription,
                         space_position,
                         user_position,
                         edits,
                     })
                 })?;
+                // A recovery fragment carries the original frame's complete dictionaries.
                 if deltas
                     .iter()
                     .map(|delta| delta.subscription)
@@ -208,7 +259,8 @@ impl Core {
                                 let mut reader = Reader::payload(bytes);
                                 allocations = list(&mut reader, |read| {
                                     Ok(Allocation {
-                                        provisional: read.fixed()?,
+                                        site: SiteId(read.fixed()?),
+                                        ordinal: read.u64()?,
                                         confirmed: read.fixed()?,
                                     })
                                 })?;
@@ -249,7 +301,8 @@ impl Core {
             }
             6 => {
                 let sub = read.u32()?;
-                if read.u32()? == 0 {
+                let request = read.u32()?;
+                if request == 0 {
                     return Err(Error::Arguments);
                 }
                 let busy = boolean(&mut read)?;
@@ -257,7 +310,9 @@ impl Core {
                     read.u32()?;
                 }
                 read.finish()?;
-                self.browser.refusal(sequence, sub, busy).map_err(refusal)?;
+                self.browser
+                    .refusal(sequence, sub, request, busy, fragment >> 4 == 3)
+                    .map_err(refusal)?;
             }
             7 => {
                 let sub = read.u32()?;
@@ -275,6 +330,7 @@ impl Core {
         }
         let hashes: Vec<_> = self.browser.held_plan_hashes().collect();
         let mut output = Writer::success();
+        output.u64(sequence)?;
         output.len(hashes.len())?;
         for hash in hashes {
             output.bytes(&hash.0)?;
@@ -393,12 +449,40 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
     Ok(result)
 }
 
+use evidence::decode as decode_binary;
+
+fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
+    let position = commonfabric_core_kernel::MemoPosition {
+        policy: read.u64()?,
+        grants: read.u64()?,
+    };
+    let time = read.u64()?;
+    let partition = read.u32()?;
+    let access = decode_binary(read)?;
+    let bindings = list(read, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
+    let floors = list(read, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
+    let sizes = (bindings.len(), floors.len());
+    let bindings: BTreeMap<_, _> = bindings.into_iter().collect();
+    let floors: BTreeMap<_, _> = floors.into_iter().collect();
+    if sizes != (bindings.len(), floors.len()) {
+        return Err(Error::Encoding);
+    }
+    Ok(BrowserPolicy {
+        position,
+        time,
+        partition,
+        access,
+        bindings,
+        floors,
+    })
+}
+
 fn labels(bytes: &[u8]) -> Result<Vec<(u32, commonfabric_core_kernel::Label)>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
     let mut read = Reader::payload(bytes);
-    let result = list(&mut read, |read| Ok((read.u32()?, read.policy()?.0)))?;
+    let result = list(&mut read, |read| Ok((read.u32()?, decode_binary(read)?)))?;
     read.finish()?;
     Ok(result)
 }
@@ -530,6 +614,34 @@ fn literal(read: &mut Reader<'_>, depth: usize) -> Result<Literal> {
     })
 }
 
+type Causes =
+    BTreeMap<commonfabric_core_ir::identity::Id, commonfabric_core_exec::client::AllocationCause>;
+
+fn cause(
+    write: &mut Writer,
+    cause: &commonfabric_core_exec::client::AllocationCause,
+) -> Result<()> {
+    blob_out(write, &cause.event)?;
+    write.bytes(&cause.site.0)?;
+    write.u64(cause.ordinal)
+}
+
+fn row_target(
+    write: &mut Writer,
+    row: &commonfabric_core_exec::RowKey,
+    causes: &Causes,
+) -> Result<()> {
+    if let Some(allocation) = causes.get(&row.id) {
+        write.byte(20)?;
+        write.u32(row.relation.0)?;
+        cause(write, allocation)
+    } else {
+        write.byte(10)?;
+        write.u32(row.relation.0)?;
+        write.bytes(row.id.as_bytes())
+    }
+}
+
 fn event_message(event: &Event) -> Result<Vec<u8>> {
     let mut output = Writer::frame();
     output.byte(3)?;
@@ -540,13 +652,51 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     output.u64(event.created_at.to_bits())?;
     output.byte(u8::from(event.owning_row.is_some()))?;
     if let Some(row) = event.owning_row {
-        blob_out(&mut output, &row)?;
+        if let Some(allocation) = event.causes.get(&id_from_bytes(&row)) {
+            let mut data = Writer::payload();
+            cause(&mut data, allocation)?;
+            blob_out(&mut output, &data.finish())?;
+        } else {
+            blob_out(&mut output, &row)?;
+        }
     }
     let mut args = Writer::payload();
-    output_record(&mut args, &event.arguments)?;
+    if let Some(target) = &event.target {
+        use commonfabric_core_exec::client::Target;
+        args.u32(u32::MAX)?;
+        match target {
+            Target::Handler(id, captures) => {
+                args.byte(0)?;
+                args.u32(id.0)?;
+                count(&mut args, captures.len())?;
+                for capture in captures {
+                    encode_value(&mut args, &capture.value, 0, &event.causes)?;
+                }
+            }
+            Target::Verb(id) => {
+                args.byte(1)?;
+                args.bytes(id.as_bytes())?;
+            }
+            Target::Field(row, field) => {
+                args.byte(2)?;
+                row_target(&mut args, row, &event.causes)?;
+                args.u32(field.0)?;
+            }
+        }
+    }
+    output_record(&mut args, &event.arguments, &event.causes)?;
     blob_out(&mut output, &args.finish())?;
-    output.u32(0)?; // Session values.
-    output.len(event.dependencies.len())?;
+    let mut session = Writer::payload();
+    if !event.session_values.is_empty() {
+        count(&mut session, event.session_values.len())?;
+        for ((row, field), value) in &event.session_values {
+            row_target(&mut session, row, &event.causes)?;
+            session.u32(field.0)?;
+            encode_value(&mut session, &value.value, 0, &event.causes)?;
+        }
+    }
+    blob_out(&mut output, &session.finish())?;
+    count(&mut output, event.dependencies.len())?;
     for dependency in &event.dependencies {
         blob_out(&mut output, dependency)?;
     }
@@ -554,16 +704,19 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
     Ok(output.finish())
 }
 
-fn output_record(write: &mut Writer, fields: &BTreeMap<u32, Datum>) -> Result<()> {
-    write.len(fields.len())?;
+fn output_record(write: &mut Writer, fields: &BTreeMap<u32, Datum>, causes: &Causes) -> Result<()> {
+    count(write, fields.len())?;
     for (field, value) in fields {
         write.u32(*field)?;
-        output_value(write, &value.value, 0)?;
+        encode_value(write, &value.value, 0, causes)?;
     }
     Ok(())
 }
 
 fn output_value(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
+    encode_value(write, value, depth, &Causes::new())
+}
+fn encode_value(write: &mut Writer, value: &Value, depth: usize, causes: &Causes) -> Result<()> {
     use Value::*;
     if depth >= 32 {
         return Err(Error::Limit);
@@ -580,11 +733,23 @@ fn output_value(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
         Array(_) | Set(_) => 8,
         Record(_) => 9,
         Reference(commonfabric_core_exec::Reference::Row(row)) => {
-            write.byte(10)?;
-            write.u32(row.relation.0)?;
-            return write.bytes(row.id.as_bytes());
+            return row_target(write, row, causes);
         }
-        Some(datum) => return output_value(write, &datum.value, depth + 1),
+        Reference(commonfabric_core_exec::Reference::Field {
+            row,
+            field,
+            writable,
+        }) => {
+            write.byte(21)?;
+            row_target(write, row, causes)?;
+            write.u32(field.0)?;
+            return write.byte(u8::from(*writable));
+        }
+        Reference(commonfabric_core_exec::Reference::Handle(id)) => {
+            write.byte(22)?;
+            return write.bytes(id.as_bytes());
+        }
+        Some(datum) => return encode_value(write, &datum.value, depth + 1, causes),
         Object(_) => 11,
         Union { .. } => 12,
         Decimal { .. } => 13,
@@ -593,6 +758,7 @@ fn output_value(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
         Map(_) => 16,
         Vector { .. } => 17,
         Reason(_) => 18,
+        Trusted(_, _) => 19,
         Reference(_) => return Err(Error::Arguments),
     };
     write.byte(tag)?;
@@ -604,31 +770,31 @@ fn output_value(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
         Bytes(value) | Opaque(value) => blob_out(write, &value.0),
         Enum(value) => write.u32(*value),
         Array(values) | Set(values) => {
-            write.len(values.len())?;
+            count(write, values.len())?;
             for value in values {
-                output_value(write, &value.value, depth + 1)?;
+                encode_value(write, &value.value, depth + 1, causes)?;
             }
             Ok(())
         }
         Record(fields) => {
-            write.len(fields.len())?;
+            count(write, fields.len())?;
             for (field, value) in fields {
                 write.u32(*field)?;
-                output_value(write, &value.value, depth + 1)?;
+                encode_value(write, &value.value, depth + 1, causes)?;
             }
             Ok(())
         }
         Object(fields) => {
-            write.len(fields.len())?;
+            count(write, fields.len())?;
             for (name, value) in fields {
                 write.text(&name.to_utf16())?;
-                output_value(write, &value.value, depth + 1)?;
+                encode_value(write, &value.value, depth + 1, causes)?;
             }
             Ok(())
         }
         Union { tag, payload } => {
             write.u32(*tag)?;
-            output_value(write, &payload.value, depth + 1)
+            encode_value(write, &payload.value, depth + 1, causes)
         }
         Decimal { coefficient, scale } => {
             write.bytes(&coefficient.to_le_bytes())?;
@@ -636,10 +802,10 @@ fn output_value(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
         }
         Time(value) | Date(value) => write.bytes(&value.to_le_bytes()),
         Map(entries) => {
-            write.len(entries.len())?;
+            count(write, entries.len())?;
             for (key, value) in entries {
-                output_value(write, &key.value, depth + 1)?;
-                output_value(write, &value.value, depth + 1)?;
+                encode_value(write, &key.value, depth + 1, causes)?;
+                encode_value(write, &value.value, depth + 1, causes)?;
             }
             Ok(())
         }
@@ -651,11 +817,15 @@ fn output_value(write: &mut Writer, value: &Value, depth: usize) -> Result<()> {
                     write.bytes(digest)?;
                 }
             }
-            write.len(components.len())?;
+            count(write, components.len())?;
             for component in components {
                 write.u32(component.bits())?;
             }
             Ok(())
+        }
+        Trusted(policy, text) => {
+            write.u32(policy.0)?;
+            write.text(&text.to_utf16())
         }
         Reason(reason) => write.byte(match reason {
             UnavailableReason::Pending => 0,
@@ -680,6 +850,9 @@ mod tests {
             space: vec![0xbb],
             instance: vec![0xcc],
             verb: VerbId(9),
+            target: None,
+            causes: Default::default(),
+            session_values: Default::default(),
             created_at: 123.5,
             owning_row: None,
             arguments: BTreeMap::new(),
@@ -695,15 +868,67 @@ mod tests {
     }
 
     #[test]
+    fn outbound_provisional_owner_and_nested_reference_use_the_same_cause() {
+        use commonfabric_core_exec::{Reference, RowKey, client::AllocationCause};
+        let provisional = [0x55; 32];
+        let id = id_from_bytes(&provisional);
+        let site = SiteId([0x77; 32]);
+        let cause = AllocationCause {
+            event: vec![0x44],
+            site,
+            ordinal: 7,
+        };
+        let reference = Value::Reference(Reference::Row(RowKey {
+            relation: RelationId(9),
+            id,
+        }));
+        let label = commonfabric_core_kernel::LabelDictionary::new().public();
+        let nested = Datum::new(
+            Value::Array(vec![Datum::new(reference, label.clone())]),
+            label,
+        );
+        let event = Event {
+            subscription: 1,
+            id: vec![0x33],
+            space: vec![1],
+            instance: vec![2],
+            verb: VerbId(3),
+            target: None,
+            causes: [(id, cause)].into(),
+            session_values: Default::default(),
+            created_at: 1.,
+            owning_row: Some(provisional),
+            arguments: [(0, nested)].into(),
+            dependencies: vec![vec![0x44]],
+        };
+        let bytes = event_message(&event).unwrap();
+        assert_eq!(bytes, event_message(&event).unwrap());
+        assert!(!bytes.windows(32).any(|bytes| bytes == provisional));
+        let mut expected = vec![1, 0, 0, 0, 0x44];
+        expected.extend(site.0);
+        expected.extend(7u64.to_le_bytes());
+        assert_eq!(
+            bytes
+                .windows(expected.len())
+                .filter(|bytes| *bytes == expected)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
     fn accepts_a_row_client_refusal_and_releases_once() {
         let mut core = Core::default();
         let request = [
             0x43, 0x52, 0x41, 0x42, 1, 6, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 1, 0, 0, 0, 0,
         ];
-        assert_eq!(core.deliver(&request), b"CRAB\x01\0\0\0\0\0");
+        assert_eq!(
+            core.deliver(&request),
+            b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
+        );
         let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
         assert_eq!(core.tick(tick), b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0");
-        assert_eq!(core.deliver(&request), b"CRAB\x01\0\0\0\0\0");
+        assert_eq!(core.deliver(&request)[5], 1);
         assert_eq!(core.tick(tick), b"CRAB\x01\0\0\0\0\0\0\0\0\0");
     }
 }

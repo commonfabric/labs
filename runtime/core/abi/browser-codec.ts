@@ -11,6 +11,7 @@ import type {
   RenderBatch,
   SubmitResult,
 } from "../../row-client/src/host/core-codec.ts";
+import { TrustedValue } from "../../row-client/src/render/sinks.ts";
 import type {
   Attribute,
   Change,
@@ -132,8 +133,25 @@ function value(read: FrameReader, depth = 0): unknown {
       const components = Uint32Array.from(read.list(() => read.u32()));
       return { origin, components: new Float32Array(components.buffer) };
     }
-    case 18:
-      return ["pending", "syncing", "refused", "error", "obsolete"][read.u8()];
+    case 19:
+      return new TrustedValue(read.u32(), read.text());
+    case 18: {
+      const reason =
+        ["pending", "syncing", "refused", "error", "obsolete"][read.u8()];
+      if (reason === undefined) throw new TypeError("Invalid reason tag");
+      return reason;
+    }
+    case 21: {
+      if (read.u8() !== 10) throw new TypeError("Expected a confirmed row");
+      return {
+        relation: read.u32(),
+        id: rowId(read),
+        field: read.u32(),
+        writable: read.bool(),
+      };
+    }
+    case 22:
+      return { handle: rowId(read) };
     default:
       throw new TypeError("Invalid value tag");
   }
@@ -158,6 +176,9 @@ function writeValue(write: FrameWriter, value: unknown, depth = 0): void {
   } else if (typeof value === "string") {
     write.u8(4);
     write.text(value);
+  } else if (value instanceof Uint8Array) {
+    write.u8(5);
+    write.blob(new Uint8Array(value));
   } else if (Array.isArray(value)) {
     write.u8(8);
     write.list(value, (item: unknown) => writeValue(write, item, depth + 1));
@@ -450,8 +471,19 @@ export const browserCoreCodec: HostCoreCodec = {
     return render;
   },
 
-  decodeHeldPlanHashes(payload: Bytes): readonly string[] {
+  encodeDelivery(bytes, ordinal, mode) {
+    const fragment = bytes.slice();
+    fragment[5] = fragment[5]! |
+      ({ live: 0, replacement: 0x10, replay: 0x20, windowRefusal: 0x30 })[mode];
+    new DataView(fragment.buffer).setBigUint64(6, ordinal, true);
+    return fragment;
+  },
+
+  decodeDelivery(payload, ordinal) {
     const read = new FrameReader(payload, "payload");
+    if (read.u64() !== ordinal) {
+      throw new Error("Core delivery acknowledgment mismatch");
+    }
     const hashes = read.list(() => rowId(read));
     read.end();
     if (hashes.some((hash, index) => index > 0 && hashes[index - 1]! >= hash)) {

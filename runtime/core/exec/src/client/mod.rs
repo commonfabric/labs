@@ -5,11 +5,9 @@ use std::{
     rc::Rc,
 };
 
+use crate::runtime::{Change as RowChange, Staged};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
-use commonfabric_core_kernel::{
-    Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel, make_principal,
-};
-use commonfabric_core_reference::plan_exec::{Change as RowChange, Staged};
+use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, TimedLabel};
 
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
@@ -20,7 +18,22 @@ use crate::{
 };
 
 mod image;
-pub use image::{ConfirmedRow, RowEdit};
+mod prediction;
+use commonfabric_core_ir::identity::Id;
+pub use prediction::{AllocationCause, Target};
+pub mod release;
+pub use image::{ConfirmedRow, RowEdit, materialize};
+
+/// Authenticated evidence for a subscription, refreshed with its delivered rows.
+#[derive(Default, Clone, Eq, PartialEq)]
+pub struct BrowserPolicy {
+    pub position: MemoPosition,
+    pub time: u64,
+    pub partition: u32,
+    pub access: crate::cfc::Access,
+    pub bindings: BTreeMap<PolicyId, u32>,
+    pub floors: BTreeMap<PolicyId, Vec<commonfabric_core_kernel::IntegrityPattern>>,
+}
 
 const BUDGET: u64 = 1_048_576;
 const MAX_PLANS: usize = 32;
@@ -29,6 +42,7 @@ const MAX_SUBSCRIPTIONS: usize = 256;
 const MAX_ROWS: usize = 65_536;
 
 /// A canonical plan and its claimed digest from the server.
+#[derive(Clone)]
 pub struct PlanBytes {
     pub hash: PlanHash,
     pub bytes: Vec<u8>,
@@ -54,7 +68,10 @@ pub struct BrowserSubscription {
 }
 
 /// Authoritative rows and positions from the server.
+#[derive(Clone)]
 pub struct First {
+    pub policy: BrowserPolicy,
+    pub request_id: u32,
     pub sequence: u64,
     pub session: BrowserSession,
     pub subscription: BrowserSubscription,
@@ -66,6 +83,8 @@ pub struct First {
 
 /// Confirmed edits to one subscription's visible and support rows.
 pub struct ConfirmedDelta {
+    pub policy: Option<BrowserPolicy>,
+    pub request_id: Option<u32>,
     pub subscription: u32,
     pub space_position: u64,
     pub user_position: Option<u64>,
@@ -83,7 +102,8 @@ pub struct Settlement {
 /// Binds a provisional identity to the confirmed row selected by the server.
 #[derive(Clone)]
 pub struct Allocation {
-    pub provisional: [u8; 32],
+    pub site: SiteId,
+    pub ordinal: u64,
     pub confirmed: [u8; 32],
 }
 
@@ -121,6 +141,9 @@ pub struct Event {
     pub space: Vec<u8>,
     pub instance: Vec<u8>,
     pub verb: VerbId,
+    pub target: Option<Target>,
+    pub causes: BTreeMap<Id, AllocationCause>,
+    pub session_values: BTreeMap<(crate::RowKey, FieldId), Datum>,
     pub created_at: f64,
     pub owning_row: Option<[u8; 32]>,
     pub arguments: BTreeMap<u32, Datum>,
@@ -143,6 +166,8 @@ struct SessionOverlay {
 }
 
 struct Snapshot {
+    policy: BrowserPolicy,
+    request_id: u32,
     request: BrowserSubscription,
     confirmed: image::Confirmed,
     space_position: u64,
@@ -157,10 +182,13 @@ struct Pending {
     instance: Vec<u8>,
     plan: PlanHash,
     ordinal: u64,
-    time: f64,
-    handler: HandlerId,
+    handler: Option<HandlerId>,
     args: Vec<Datum>,
-    predictions: bool,
+    template: TemplateId,
+    holes: BTreeSet<HoleId>,
+    edits: Vec<Staged>,
+    allocations: BTreeMap<Id, (SiteId, u64)>,
+    causes: BTreeMap<Id, AllocationCause>,
     dependencies: Vec<Vec<u8>>,
 }
 
@@ -188,7 +216,7 @@ impl BrowserCore {
         id: u32,
         label: commonfabric_core_kernel::Label,
     ) -> Result<(), Refusal> {
-        if id == 0 || self.classes.len() >= MAX_ROWS {
+        if id == 0 || (self.classes.len() >= MAX_ROWS && !self.classes.contains_key(&id)) {
             return Err(Refusal::Limit);
         }
         let label = self.labels.intern(label).map_err(|_| Refusal::Refused)?;
@@ -214,9 +242,7 @@ impl BrowserCore {
         first: First,
         classes: Vec<(u32, commonfabric_core_kernel::Label)>,
     ) -> Result<(), Refusal> {
-        if first.sequence <= self.last_sequence {
-            return Ok(());
-        }
+        self.require_sequence(first.sequence)?;
         self.with_labels(classes, |core| core.first(first))
     }
 
@@ -226,9 +252,7 @@ impl BrowserCore {
         frame: Frame,
         classes: Vec<(u32, commonfabric_core_kernel::Label)>,
     ) -> Result<(), Refusal> {
-        if frame.sequence <= self.last_sequence {
-            return Ok(());
-        }
+        self.require_sequence(frame.sequence)?;
         self.with_labels(classes, |core| core.frame(frame))
     }
 
@@ -250,15 +274,32 @@ impl BrowserCore {
 
     /// Installs a verified baseline and stages the corresponding view changes.
     pub fn first(&mut self, first: First) -> Result<(), Refusal> {
-        if first.sequence <= self.last_sequence {
-            return Ok(());
-        }
+        self.require_sequence(first.sequence)?;
         if self
             .session
             .as_ref()
             .is_some_and(|current| current != &first.session)
         {
             return Err(Refusal::Refused);
+        }
+        if self
+            .snapshots
+            .get(&first.subscription.id)
+            .is_some_and(|old| !first.policy.succeeds(&old.policy))
+        {
+            return Err(Refusal::Refused);
+        }
+        if self
+            .snapshots
+            .get(&first.subscription.id)
+            .is_some_and(|old| {
+                old.request.space != first.subscription.space
+                    || old.request.instance != first.subscription.instance
+                    || first.space_position < old.space_position
+                    || first.user_position < old.user_position
+            })
+        {
+            return Err(Refusal::InvalidInput);
         }
         let mut plans = self.plans.clone();
         install_plans(&mut plans, first.plans)?;
@@ -271,14 +312,25 @@ impl BrowserCore {
             return Err(Refusal::InvalidInput);
         }
         image::materialize(
+            &first.policy,
             plan.executable(),
             first.rows.iter().cloned(),
-            &self.labels,
+            &mut self.labels,
             &self.classes,
         )?;
         let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let id = request.id;
+        if first.request_id == 0
+            || self
+                .snapshots
+                .get(&id)
+                .is_some_and(|old| old.request_id >= first.request_id)
+        {
+            return Err(Refusal::InvalidInput);
+        }
         let snapshot = Snapshot {
+            policy: first.policy,
+            request_id: first.request_id,
             request,
             confirmed,
             space_position: first.space_position,
@@ -297,18 +349,16 @@ impl BrowserCore {
 
     /// Applies a frame atomically and replays remaining pending events.
     pub fn frame(&mut self, frame: Frame) -> Result<(), Refusal> {
-        if frame.sequence <= self.last_sequence {
-            return Ok(());
-        }
         self.require_sequence(frame.sequence)?;
         let mut plans = self.plans.clone();
         install_plans(&mut plans, frame.plans)?;
         let mut replacement = BTreeMap::new();
         for delta in frame.deltas {
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
-                continue;
+                return Err(Refusal::Missing);
             };
-            if delta.space_position < snapshot.space_position
+            if delta.request_id.is_some_and(|id| id <= snapshot.request_id)
+                || delta.space_position < snapshot.space_position
                 || delta.user_position < snapshot.user_position
                 || replacement.contains_key(&delta.subscription)
             {
@@ -319,12 +369,23 @@ impl BrowserCore {
             if rows.len() > MAX_ROWS {
                 return Err(Refusal::Limit);
             }
-            image::materialize(plan.executable(), rows, &self.labels, &self.classes)?;
+            let policy = delta.policy.as_ref().unwrap_or(&snapshot.policy);
+            if !policy.succeeds(&snapshot.policy) {
+                return Err(Refusal::Refused);
+            }
+            image::materialize(
+                policy,
+                plan.executable(),
+                rows,
+                &mut self.labels,
+                &self.classes,
+            )?;
             replacement.insert(delta.subscription, delta);
         }
         let mut rejected = BTreeSet::new();
         let mut completed = BTreeSet::new();
-        let mut rekeys = Vec::new();
+        let mut rekeys = BTreeMap::new();
+        let mut finalized = Vec::new();
         let mut seen = BTreeSet::new();
         for settlement in frame.settlements {
             if !seen.insert(settlement.id.clone()) {
@@ -339,11 +400,17 @@ impl BrowserCore {
             };
             match settlement.outcome {
                 Outcome::Committed => {
+                    let mut mapped = BTreeSet::new();
+                    let mut confirmed = BTreeSet::new();
                     for allocation in settlement.allocations {
-                        let old = image::parse_id(&allocation.provisional);
-                        let new = image::parse_id(&allocation.confirmed);
-                        if old != new {
-                            rekeys.push((event.subscription, old, new));
+                        let cause = (allocation.site, allocation.ordinal);
+                        if !mapped.insert(cause) || !confirmed.insert(allocation.confirmed) {
+                            return Err(Refusal::InvalidInput);
+                        }
+                        if let Some((&old, _)) =
+                            event.allocations.iter().find(|(_, site)| **site == cause)
+                        {
+                            rekeys.insert(old, image::parse_id(&allocation.confirmed));
                         }
                     }
                     completed.insert(settlement.id);
@@ -358,12 +425,50 @@ impl BrowserCore {
         for mut entry in self.pending.iter().cloned() {
             if rejected.contains(&entry.id)
                 || entry.dependencies.iter().any(|id| rejected.contains(id))
+                || entry
+                    .causes
+                    .iter()
+                    .any(|(id, cause)| completed.contains(&cause.event) && !rekeys.contains_key(id))
             {
                 rejected.insert(entry.id);
-            } else if !completed.contains(&entry.id) {
+            } else if completed.contains(&entry.id) {
+                for (&old, &new) in &rekeys {
+                    for edit in &mut entry.edits {
+                        match &mut edit.change {
+                            RowChange::Set(key, _, value) => {
+                                if key.id == old {
+                                    key.id = new;
+                                }
+                                rewrite_reference(value, old, new);
+                            }
+                            RowChange::Create(_, row) => {
+                                for value in row.fields.values_mut() {
+                                    rewrite_reference(value, old, new);
+                                }
+                            }
+                            RowChange::Remove(key) if key.id == old => key.id = new,
+                            _ => {}
+                        }
+                    }
+                }
+                let verified = plans[&entry.plan].verified();
+                let edits = entry
+                    .edits
+                    .into_iter()
+                    .filter(|edit| prediction::local(verified.executable(), edit))
+                    .collect::<Vec<_>>();
+                if !edits.is_empty() {
+                    finalized.push(SessionOverlay {
+                        space: entry.space,
+                        instance: entry.instance,
+                        plan: entry.plan,
+                        edits,
+                    });
+                }
+            } else {
                 entry.dependencies.retain(|id| !completed.contains(id));
-                for &(subscription, old, new) in &rekeys {
-                    if entry.subscription == subscription {
+                for (&old, &new) in &rekeys {
+                    if entry.causes.remove(&old).is_some() {
                         for arg in &mut entry.args {
                             rewrite_reference(arg, old, new);
                         }
@@ -379,7 +484,7 @@ impl BrowserCore {
                 .get_mut(&delta.subscription)
                 .expect("validated subscription");
             if let Err(error) = snapshot.confirmed.stage(delta.edits) {
-                for (id, _, _) in staged {
+                for (id, _, _, _, _) in staged {
                     self.snapshots
                         .get_mut(&id)
                         .expect("staged subscription")
@@ -390,21 +495,32 @@ impl BrowserCore {
             }
             staged.push((
                 delta.subscription,
+                delta.policy,
+                delta.request_id,
                 delta.space_position,
                 delta.user_position,
             ));
         }
-        for (id, space_position, user_position) in staged {
+        for (id, policy, request_id, space_position, user_position) in staged {
             let snapshot = self.snapshots.get_mut(&id).expect("staged subscription");
             snapshot.confirmed.finish(true);
+            if let Some(policy) = policy {
+                snapshot.policy = policy;
+            }
+            if let Some(id) = request_id {
+                snapshot.request_id = id;
+            }
             snapshot.space_position = space_position;
             snapshot.user_position = user_position;
         }
         self.pending = pending;
         self.plans = plans;
-        for (subscription, old, new) in rekeys {
-            self.staged
-                .append(self.subscriptions.rekey(subscription, old, new));
+        self.session_local.extend(finalized);
+        for (old, new) in rekeys {
+            for &subscription in self.snapshots.keys() {
+                self.staged
+                    .append(self.subscriptions.rekey(subscription, old, new));
+            }
         }
         self.staged.changes.extend(
             rejected
@@ -416,13 +532,26 @@ impl BrowserCore {
     }
 
     /// Stages the subscription's uniform refusal or acknowledges a retry notice.
-    pub fn refusal(&mut self, sequence: u64, sub: u32, busy: bool) -> Result<(), Refusal> {
-        if sequence <= self.last_sequence {
-            return Ok(());
-        }
+    pub fn refusal(
+        &mut self,
+        sequence: u64,
+        sub: u32,
+        request: u32,
+        busy: bool,
+        window: bool,
+    ) -> Result<(), Refusal> {
+        self.require_sequence(sequence)?;
         if !busy {
-            let batch = self.remove_subscription(sub);
-            self.staged.append(batch);
+            if window {
+                let snapshot = self.snapshots.get_mut(&sub).ok_or(Refusal::Missing)?;
+                if request <= snapshot.request_id {
+                    return Err(Refusal::InvalidInput);
+                }
+                snapshot.request_id = request;
+            } else {
+                let batch = self.remove_subscription(sub);
+                self.staged.append(batch);
+            }
             self.staged.changes.push(Change::Refused { event: None });
         }
         self.last_sequence = sequence;
@@ -438,9 +567,6 @@ impl BrowserCore {
         hole: HoleId,
         text: Text,
     ) -> Result<(), Refusal> {
-        if sequence <= self.last_sequence {
-            return Ok(());
-        }
         self.require_sequence(sequence)?;
         if let Some((id, mounted)) = self.subscriptions.mounted(&instance)
             && id == sub
@@ -456,10 +582,11 @@ impl BrowserCore {
                     hole,
                     value: Datum::new(Value::Text(text), self.labels.public()),
                 });
+                self.last_sequence = sequence;
+                return Ok(());
             }
         }
-        self.last_sequence = sequence;
-        Ok(())
+        Err(Refusal::Missing)
     }
 
     /// Executes the template binding for a gesture against the visible state.
@@ -491,25 +618,30 @@ impl BrowserCore {
         if event_type != &gesture.event_type {
             return Err(Refusal::InvalidInput);
         }
-        let EventBindingTarget::Handler { handler } = binding.target else {
-            return Err(Refusal::Refused);
-        };
-        let handler_def = &verified.executable().handlers[&handler];
         let session_local = binding.prediction == Prediction::SessionLocal;
         if self.pending.len() >= MAX_PENDING || self.session_local.len() >= MAX_PENDING {
             return Err(Refusal::Limit);
         }
         let identity = prediction_identity(&browser);
-        let session = session(&browser, time, &self.labels);
-        let candidates = self.pending.clone();
-        let mut world = self.world(&request)?;
+        let policy = self.delivery_policy(id)?;
+        let (session, _) = policy.session(&browser, time, &self.labels)?;
+        let mut candidates = self.pending.clone();
+        let mut world = self.world(&request, &policy)?;
         let authority = BTreeMap::new();
         let bindings = BTreeMap::new();
-        self.replay(&request, &verified, &identity, &candidates, &mut world);
+        self.replay(
+            &request,
+            &verified,
+            &identity,
+            &mut candidates,
+            &mut world,
+            &session,
+        );
 
         let evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
         );
+        let mut observed = crate::runtime::Observations::default();
         let mut fields = BTreeMap::new();
         for (&field, argument) in &binding.arguments {
             let value = match argument {
@@ -538,76 +670,131 @@ impl BrowserCore {
                     };
                     let run = evaluator.function(*function, args, &mut self.labels, BUDGET)?;
                     crate::cfc::event_admitted(&run, session.clearance(), &mut self.labels)?;
+                    observed.rows.extend(run.observations.rows);
+                    observed.fields.extend(run.observations.fields);
+                    observed.scans.extend(run.observations.scans);
                     run.result.map_err(|_| Refusal::Refused)?
                 }
             };
             fields.insert(field.0, value);
         }
-        if !handler_def.state.is_empty() || !binding.session_reads.is_empty() {
-            return Err(Refusal::Refused);
-        }
-        let args = vec![Datum::new(
+        let target =
+            prediction::resolve(&binding.target, row.as_ref(), &evaluator, &mut self.labels)?;
+        let mut args = vec![Datum::new(
             Value::Record(fields.clone()),
             self.labels.public(),
         )];
-        evaluator.check_arguments(handler_def.function, &args)?;
+        crate::eval::types::check(verified.executable(), binding.argument_row_type, &args[0])?;
         let ordinal = self.last_event.checked_add(1).ok_or(Refusal::Limit)?;
         let mut event_id = browser.id.clone();
         event_id.extend_from_slice(&ordinal.to_le_bytes());
-        if event_id.len() > 4096 {
+        // The owning-row identifier must also fit the event, site and ordinal.
+        if event_id.len() + 4 + 32 + 8 > 4096 {
             return Err(Refusal::Limit);
         }
-        let dependencies = self
-            .pending
+        let mut edits = vec![];
+        let mut handler = None;
+        let mut verb = None;
+        if let Target::Handler(id, captures) = &target {
+            let def = &verified.executable().handlers[id];
+            verb = def.exported_verb;
+            args.extend_from_slice(captures);
+            evaluator.check_arguments(def.function, &args)?;
+            let effects = &def.effects;
+            let writes_session = effects
+                .creates
+                .iter()
+                .chain(&effects.removes)
+                .chain(effects.writes.iter().map(|f| &f.relation))
+                .any(|id| verified.executable().relations[id].scope == Scope::PerSession);
+            if binding.prediction != Prediction::ConfirmedOnly
+                || !binding.session_reads.is_empty()
+                || writes_session
+            {
+                let run =
+                    evaluator.run_handler(*id, args.clone(), ordinal, &mut self.labels, BUDGET)?;
+                handler = Some(*id);
+                observed.rows.extend(run.observations.rows);
+                observed.fields.extend(run.observations.fields);
+                observed.scans.extend(run.observations.scans);
+                observed.allocations = run.observations.allocations;
+                edits = run.changes;
+            }
+        }
+        let session_values = observed
+            .fields
             .iter()
-            .filter(|pending| same_target(&request, pending))
-            .map(|pending| pending.id.clone())
-            .collect::<Vec<_>>();
-        let predicted = binding.prediction != Prediction::ConfirmedOnly;
-        let pending = Pending {
-            id: event_id.clone(),
-            subscription: id,
-            space: request.space.clone(),
-            instance: request.instance.clone(),
-            plan,
-            ordinal,
-            time: now_ms,
-            handler,
-            args,
-            predictions: predicted,
-            dependencies: dependencies.clone(),
-        };
+            .filter(|((row, field), _)| {
+                binding.session_reads.contains(&FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                })
+            })
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let (dependencies, causes) = prediction::dependencies(
+            &candidates,
+            &request,
+            &observed,
+            row.as_ref().map(|row| row.id),
+            &args,
+            &target,
+        );
         let event = if session_local {
-            let changes = evaluator.handler(
-                handler,
-                pending.args.clone(),
-                ordinal,
-                &mut self.labels,
-                BUDGET,
-            )?;
-            if !session_only(verified.executable(), &changes) {
+            if !edits
+                .iter()
+                .all(|entry| prediction::local(verified.executable(), entry))
+            {
                 return Err(Refusal::Refused);
             }
             self.session_local.push(SessionOverlay {
-                space: request.space.clone(),
-                instance: request.instance.clone(),
+                space: request.space,
+                instance: request.instance,
                 plan,
-                edits: changes,
+                edits,
             });
             None
         } else {
-            let verb = handler_def.exported_verb.ok_or(Refusal::Refused)?;
-            self.pending.push(pending);
+            let routed = if matches!(binding.target, EventBindingTarget::Handler { .. }) {
+                if verb.is_none() {
+                    return Err(Refusal::Refused);
+                }
+                None
+            } else {
+                Some(target)
+            };
+            self.pending.push(Pending {
+                id: event_id.clone(),
+                subscription: id,
+                space: request.space.clone(),
+                instance: request.instance.clone(),
+                plan,
+                ordinal,
+                handler,
+                args,
+                template,
+                holes: match &binding.prediction {
+                    Prediction::Predict { holes } => holes.clone(),
+                    _ => Default::default(),
+                },
+                allocations: observed.allocations,
+                edits,
+                dependencies: dependencies.clone(),
+                causes: causes.clone(),
+            });
             Some(Event {
                 subscription: id,
                 id: event_id,
                 space: request.space,
                 instance: request.instance,
-                verb,
+                verb: verb.unwrap_or(VerbId(u32::MAX)),
+                target: routed,
                 created_at: now_ms,
                 owning_row: row.map(|r| *r.id.as_bytes()),
                 arguments: fields,
                 dependencies,
+                causes,
+                session_values,
             })
         };
         let mut subscriptions = self.subscriptions.clone();
@@ -659,7 +846,19 @@ impl BrowserCore {
 
     fn remove_subscription(&mut self, id: u32) -> RenderBatch {
         self.snapshots.remove(&id);
-        self.subscriptions.unsubscribe(id)
+        let mut retired = BTreeSet::new();
+        self.pending.retain(|event| {
+            if event.subscription == id || event.dependencies.iter().any(|id| retired.contains(id))
+            {
+                retired.insert(event.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut batch = std::mem::take(&mut self.staged);
+        batch.append(self.subscriptions.unsubscribe(id));
+        batch
     }
 
     /// Ends the authenticated session and unmounts every subscription.
@@ -687,13 +886,40 @@ impl BrowserCore {
         }
     }
 
-    fn world(&self, request: &BrowserSubscription) -> Result<World, Refusal> {
+    // Policy and grant positions are scoped to each space. The contiguous
+    // delivery number invalidates dictionary decisions across all spaces.
+    fn delivery_policy(&mut self, id: u32) -> Result<BrowserPolicy, Refusal> {
+        let snapshot = self.snapshots.get(&id).ok_or(Refusal::Missing)?;
+        let mut policy = snapshot.policy.clone();
+        if self.snapshots.values().any(|other| {
+            other.request.space == snapshot.request.space
+                && (other.policy.position.grants > policy.position.grants
+                    || other.policy.position.policy > policy.position.policy)
+        }) {
+            return Err(Refusal::Refused);
+        }
+        policy.position = MemoPosition {
+            policy: self.last_sequence,
+            grants: self.last_sequence,
+        };
+        self.labels
+            .advance_positions(policy.position)
+            .map_err(|_| Refusal::Refused)?;
+        Ok(policy)
+    }
+
+    fn world(
+        &mut self,
+        request: &BrowserSubscription,
+        policy: &BrowserPolicy,
+    ) -> Result<World, Refusal> {
         let plan = self.plans[&request.plan].verified();
         let snapshot = self.snapshots.get(&request.id).ok_or(Refusal::Missing)?;
         let mut world = image::materialize(
+            policy,
             plan.executable(),
             snapshot.confirmed.rows(Vec::new()),
-            &self.labels,
+            &mut self.labels,
             &self.classes,
         )?;
         for local in &self.session_local {
@@ -701,7 +927,11 @@ impl BrowserCore {
                 && local.instance == request.instance
                 && local.plan == request.plan
             {
-                apply(&mut world, local.edits.clone());
+                apply(
+                    &mut world,
+                    &local.edits,
+                    &snapshot.policy.partition.to_le_bytes(),
+                );
             }
         }
         Ok(world)
@@ -712,28 +942,43 @@ impl BrowserCore {
         request: &BrowserSubscription,
         plan: &crate::VerifiedPlan<'_>,
         identity: &SpaceIdentity,
-        pending: &[Pending],
+        pending: &mut [Pending],
         world: &mut World,
+        session: &Session,
     ) {
-        let Some(browser) = &self.session else {
-            return;
-        };
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
+        let mut failed = BTreeSet::new();
         for event in pending
-            .iter()
-            .filter(|entry| entry.predictions && same_target(request, entry))
+            .iter_mut()
+            .filter(|entry| same_target(request, entry))
         {
-            let session = session(browser, seconds(event.time).unwrap_or(0), &self.labels);
-            let evaluator = Evaluator::new(plan, world, &session, identity, &bindings, &authority);
-            if let Ok(changes) = evaluator.handler(
-                event.handler,
-                event.args.clone(),
-                event.ordinal,
-                &mut self.labels,
-                BUDGET,
-            ) {
-                apply(world, changes);
+            let Some(handler) = event.handler else {
+                continue;
+            };
+            let evaluator = Evaluator::new(plan, world, session, identity, &bindings, &authority);
+            let run = if event.dependencies.iter().any(|id| failed.contains(id)) {
+                Err(Refusal::Refused)
+            } else {
+                evaluator.run_handler(
+                    handler,
+                    event.args.clone(),
+                    event.ordinal,
+                    &mut self.labels,
+                    BUDGET,
+                )
+            };
+            match run {
+                Ok(run) => {
+                    event.edits = run.changes;
+                    event.allocations = run.observations.allocations;
+                    apply(world, &event.edits, session.partition());
+                }
+                Err(_) => {
+                    failed.insert(event.id.clone());
+                    event.edits.clear();
+                    event.allocations.clear();
+                }
             }
         }
     }
@@ -748,7 +993,7 @@ impl BrowserCore {
             return Ok(());
         };
         let identity = prediction_identity(&browser);
-        let session = session(&browser, seconds(now_ms)?, &self.labels);
+        let now = seconds(now_ms)?;
         let candidates = self.pending.clone();
         let requests: Vec<_> = self
             .snapshots
@@ -758,49 +1003,79 @@ impl BrowserCore {
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         for request in requests {
-            let mut world = self.world(&request)?;
+            let policy = self.delivery_policy(request.id);
+            let stale = matches!(policy, Err(Refusal::Refused));
+            let policy = if stale {
+                self.snapshots[&request.id].policy.clone()
+            } else {
+                policy?
+            };
+            let (session, display) = policy.session(&browser, now, &self.labels)?;
             let installed = self.plans[&request.plan].clone();
             let verified = installed.verified();
-            self.replay(&request, &verified, &identity, &candidates, &mut world);
-            let evaluator = Evaluator::new(
-                &verified, &world, &session, &identity, &bindings, &authority,
-            );
-            let id = request.id;
-            let delivery = if !subscriptions.contains(id) {
-                let public = self.labels.public();
-                let params = request
+
+            let public = self.labels.public();
+            let sub = Subscription {
+                space: request.space.clone(),
+                instance: request.instance.clone(),
+                plan: request.plan,
+                view: request.view,
+                session: session.clone(),
+                display,
+                parameters: request
                     .params
                     .iter()
                     .map(|value| crate::eval::constant_datum(value, &public))
-                    .collect();
-                subscriptions.subscribe(
-                    id,
-                    Subscription {
-                        space: request.space,
-                        instance: request.instance,
-                        plan: request.plan,
-                        view: request.view,
-                        display: session.clearance().clone(),
-                        session: session.clone(),
-                        parameters: params,
-                        window: request.window,
-                    },
-                    &evaluator,
-                    &mut self.labels,
-                    &mut self.counters,
-                    BUDGET,
-                )?
-            } else {
-                subscriptions.update_clearance(id, session.clone(), session.clearance().clone())?;
-                subscriptions.refresh_one(
-                    id,
-                    &evaluator,
-                    &mut self.labels,
-                    &mut self.counters,
-                    BUDGET,
-                )?
+                    .collect(),
+                window: Default::default(),
             };
-            batch.append(delivery.render);
+            if stale {
+                batch.append(subscriptions.browser_scene(request.id, sub, None)?);
+                continue;
+            }
+            let mut world = self.world(&request, &policy)?;
+            let compose = |world: &World,
+                           labels: &mut LabelDictionary,
+                           counters: &mut EvalCounters| {
+                let evaluator =
+                    Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
+                crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
+            };
+            let mut scene = compose(&world, &mut self.labels, &mut self.counters);
+            let mut failed = BTreeSet::new();
+            for event in candidates.iter().filter(|p| same_target(&request, p)) {
+                let Some(handler) = event.handler else {
+                    continue;
+                };
+                let evaluator = Evaluator::new(
+                    &verified, &world, &session, &identity, &bindings, &authority,
+                );
+                let result = if event.dependencies.iter().any(|id| failed.contains(id)) {
+                    Err(Refusal::Refused)
+                } else {
+                    evaluator.handler(
+                        handler,
+                        event.args.clone(),
+                        event.ordinal,
+                        &mut self.labels,
+                        BUDGET,
+                    )
+                };
+                let Ok(edits) = result else {
+                    failed.insert(event.id.clone());
+                    continue;
+                };
+                apply(&mut world, &edits, session.partition());
+                if !event.holes.is_empty()
+                    && let (Some(current), Some(next)) = (
+                        &mut scene,
+                        compose(&world, &mut self.labels, &mut self.counters),
+                    )
+                {
+                    current.predict(&next, event.template, &event.holes);
+                }
+            }
+            batch.append(subscriptions.browser_scene(request.id, sub, scene)?);
         }
         Ok(())
     }
@@ -844,24 +1119,41 @@ fn seconds(now_ms: f64) -> Result<i64, Refusal> {
     Ok((now_ms / 1000.0) as i64)
 }
 
-fn session(browser: &BrowserSession, time: i64, labels: &LabelDictionary) -> Session {
-    let facts = [
-        Atom::User(browser.principal.clone()),
-        Atom::DisplayableToUser(browser.principal.clone()),
-    ];
-    let clearance = Clearance::new(
-        &make_principal(time as u64, &facts),
-        &[],
-        MemoPosition::default(),
-    );
-    Session::authenticated(
-        Text::from(browser.principal.as_str()),
-        labels.public(),
-        clearance,
-        browser.id.clone(),
-        Vec::new(),
-        time,
-    )
+impl BrowserPolicy {
+    fn succeeds(&self, old: &Self) -> bool {
+        self.partition == old.partition
+            && self.position.policy >= old.position.policy
+            && self.position.grants >= old.position.grants
+            && self.time >= old.time
+    }
+
+    pub fn session(
+        &self,
+        browser: &BrowserSession,
+        time: i64,
+        labels: &LabelDictionary,
+    ) -> Result<(Session, Clearance), Refusal> {
+        let now = self
+            .time
+            .max(time.try_into().map_err(|_| Refusal::InvalidInput)?);
+        let mut evidence = self.access.clone();
+        let user = Atom::User(browser.principal.clone());
+        let display = Atom::DisplayableToUser(browser.principal.clone());
+        evidence.facts.extend([user.clone(), display.clone()]);
+        evidence.display.extend([user, display]);
+        let (clearance, display) = evidence.clearances(now, self.position);
+        Ok((
+            Session::authenticated(
+                Text::from(browser.principal.as_str()),
+                labels.public(),
+                clearance,
+                self.partition.to_le_bytes().to_vec(),
+                browser.id.clone(),
+                now.try_into().map_err(|_| Refusal::InvalidInput)?,
+            ),
+            display,
+        ))
+    }
 }
 
 fn prediction_identity(browser: &BrowserSession) -> SpaceIdentity {
@@ -876,32 +1168,7 @@ fn same_target(request: &BrowserSubscription, event: &Pending) -> bool {
     request.space == event.space && request.instance == event.instance && request.plan == event.plan
 }
 
-fn session_only(plan: &ExecutablePlan, changes: &[Staged]) -> bool {
-    changes.iter().all(|entry| {
-        let key = match &entry.change {
-            RowChange::Set(key, ..) | RowChange::Create(key, ..) | RowChange::Remove(key) => key,
-            _ => return false,
-        };
-        plan.relations[&key.relation].scope == Scope::PerSession
-    })
-}
-
-fn apply(world: &mut World, changes: Vec<Staged>) {
-    use commonfabric_core_reference::plan_exec::{FaultObservation, Run, RunFault};
-    let Some(label) = changes.first().map(|entry| entry.label.clone()) else {
-        return;
-    };
-    Run {
-        changes,
-        result: Err(FaultObservation {
-            fault: RunFault::InvalidPlan,
-            label: label.clone(),
-        }),
-        fuel_label: label,
-        fuel_used: 0,
-    }
-    .apply_rows(world);
-}
+use crate::runtime::apply_rows as apply;
 
 fn rewrite_reference(
     value: &mut Datum,

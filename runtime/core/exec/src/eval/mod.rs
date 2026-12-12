@@ -2,29 +2,28 @@
 
 use std::collections::BTreeMap;
 
+use crate::runtime::{Run, SnapshotReader, Staged, execute};
+use crate::{Datum, Refusal, RowKey, Value, VerifiedPlan, World, cfc::Session};
 use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
-use commonfabric_core_reference::plan_exec::{
-    Environment, LibraryOp, Run, SnapshotReader, Staged, interpret, interpret_handler,
-};
 
-use crate::{Datum, Refusal, RowKey, Value, VerifiedPlan, World, cfc::Session};
-
-mod library;
+pub(crate) mod library;
 mod order;
 mod query;
-mod types;
+pub(crate) mod types;
 
 pub use query::{OutputRow, QueryOutput};
 
 /// Work measured by the caller of the recomputing evaluator.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EvalCounters {
     pub rows_scanned: u64,
     pub rows_returned: u64,
     pub lookups: u64,
     pub function_steps: u64,
     pub query_evaluations: u64,
+    pub(crate) fuel_used: u64,
+    pub(crate) observations: Option<crate::runtime::Observations>,
 }
 
 /// One row's version and the label of the writes that advanced it.
@@ -56,18 +55,22 @@ pub trait QueryBindings {
     fn project(&self, operator: &Operator, rows: &[OutputRow]) -> Result<QueryOutput, Refusal>;
 }
 
+/// Transactional audit sink for skipped row observations.
+pub type Audit<'a> = dyn Fn(&RowKey) -> Result<(), Refusal> + 'a;
+
 /// Snapshot inputs resolved by the authenticated execution host.
 pub struct Evaluator<'a> {
-    plan: &'a ExecutablePlan,
+    pub(crate) plan: &'a ExecutablePlan,
     pub world: &'a World,
     pub session: &'a Session,
     pub identity: &'a SpaceIdentity,
+    pub audit: Option<&'a Audit<'a>>,
     pub reader: Option<&'a dyn SnapshotReader>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a BTreeMap<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a BTreeMap<PolicyId, TimedLabel>>,
     pub writer_authority: &'a BTreeMap<RelationId, TimedLabel>,
-    library: BTreeMap<LibraryOpId, LibraryOp>,
+    pub(crate) depth: usize,
 }
 
 impl<'a> Evaluator<'a> {
@@ -86,11 +89,25 @@ impl<'a> Evaluator<'a> {
             session,
             identity,
             bindings,
-            policies: None,
+            policies: Some(&world.policies),
             writer_authority,
             reader: None,
+            audit: None,
             query_bindings: None,
-            library: library::bootstrap(),
+            depth: 0,
+        }
+    }
+
+    /// Resolves the key before any row, tombstone, or ordering observation.
+    pub(crate) fn in_scope(&self, key: &RowKey) -> bool {
+        match self.plan.relations.get(&key.relation).map(|def| &def.scope) {
+            Some(Scope::PerSpace) => true,
+            Some(_) => self
+                .world
+                .partitions
+                .get(key)
+                .is_some_and(|owner| owner == self.session.partition()),
+            None => false,
         }
     }
 
@@ -187,6 +204,9 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
     ) -> Result<(), Refusal> {
         for guard in guards {
+            if !self.in_scope(&guard.row) {
+                return Err(Refusal::Refused);
+            }
             let seen = versions.get(&guard.row).ok_or(Refusal::Refused)?;
             if !labels
                 .can_access_id(self.session.clearance(), &seen.label)
@@ -208,6 +228,20 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
         budget: u64,
     ) -> Result<Vec<Staged>, Refusal> {
+        Ok(self
+            .run_handler(handler, args, ingress, labels, budget)?
+            .changes)
+    }
+
+    /// Executes a verified handler, retaining the observations for prediction.
+    pub fn run_handler(
+        &self,
+        handler: HandlerId,
+        args: Vec<Datum>,
+        ingress: u64,
+        labels: &mut LabelDictionary,
+        budget: u64,
+    ) -> Result<Run, Refusal> {
         let definition = self.plan().handlers.get(&handler).ok_or(Refusal::Missing)?;
         if let Some(policy) = definition
             .exported_verb
@@ -229,24 +263,29 @@ impl<'a> Evaluator<'a> {
         let mut world = self.world.clone();
         self.session.context(&mut world, labels);
         self.bind_viewer(&mut world, labels);
-        let run = interpret_handler(
-            self.plan(),
-            handler,
+        let run = execute(
+            self,
+            &world,
+            definition.function,
             args,
-            &self.environment(&world, ingress),
+            ingress,
             labels,
             budget,
         )
         .map_err(|_| Refusal::Refused)?;
         crate::cfc::event_admitted(&run, self.session.clearance(), labels)?;
         for entry in &run.changes {
-            use commonfabric_core_reference::plan_exec::Destination;
+            use crate::runtime::Destination;
             let relation = match entry.destination {
                 Destination::Field(relation, _) | Destination::Membership(relation) => relation,
                 _ => continue,
             };
             let def = &self.plan().relations[&relation];
-            if let Some(authority) = self.writer_authority.get(&relation) {
+            if let Some(authority) = self.writer_authority.get(&relation).or_else(|| {
+                def.policies
+                    .authorized_writers
+                    .and_then(|id| self.policies?.get(&id))
+            }) {
                 if !labels
                     .can_access_id(self.session.clearance(), authority)
                     .map_err(|_| Refusal::Refused)?
@@ -257,11 +296,11 @@ impl<'a> Evaluator<'a> {
                 return Err(Refusal::Refused);
             }
         }
-        Ok(run.changes)
+        Ok(run)
     }
 
     /// Runs a verified pure function against this snapshot.
-    pub(crate) fn function(
+    pub fn function(
         &self,
         function: FunctionId,
         args: Vec<Datum>,
@@ -285,15 +324,8 @@ impl<'a> Evaluator<'a> {
             contextual = world;
             &contextual
         };
-        interpret(
-            self.plan(),
-            function,
-            args,
-            &self.environment(world, 0),
-            labels,
-            budget,
-        )
-        .map_err(|_| Refusal::Refused)
+        self.check_arguments(function, &args)?;
+        execute(self, world, function, args, 0, labels, budget).map_err(|_| Refusal::Refused)
     }
 
     pub(crate) fn check_arguments(
@@ -327,17 +359,6 @@ impl<'a> Evaluator<'a> {
         }
     }
 
-    fn environment<'b>(&'b self, world: &'b World, ingress: u64) -> Environment<'b> {
-        Environment {
-            world,
-            clearance: self.session.clearance(),
-            library: &self.library,
-            identity: self.identity,
-            ingress,
-            reader: self.reader,
-        }
-    }
-
     /// Reads and labels a verified data constant.
     pub fn constant(&self, id: ConstantId, labels: &LabelDictionary) -> Result<Datum, Refusal> {
         let Some(Constant::Value { value, .. }) = self.plan().constants.get(id.0 as usize) else {
@@ -349,35 +370,6 @@ impl<'a> Evaluator<'a> {
 
 /// Converts a portable literal into a labeled value.
 pub fn constant_datum(value: &Literal, label: &TimedLabel) -> Datum {
-    let child = |value: &Literal| constant_datum(value, label);
-    let value = match value {
-        Literal::Unit | Literal::None => Value::Undefined,
-        Literal::Bool { value } => Value::Bool(*value),
-        Literal::Int { value } => Value::Int(*value),
-        Literal::Number { value } => Value::Number(*value),
-        Literal::String { value } => Value::Text(value.clone()),
-        Literal::Decimal { coefficient, scale } => Value::Decimal {
-            coefficient: *coefficient,
-            scale: *scale,
-        },
-        Literal::Bytes { value } => Value::Bytes(value.clone()),
-        Literal::Time { ticks } => Value::Time(*ticks),
-        Literal::Date { days } => Value::Date(*days),
-        Literal::Opaque { value } => Value::Opaque(value.clone()),
-        Literal::Enum { tag } => Value::Enum(*tag),
-        Literal::Record { fields } => {
-            Value::Record(fields.iter().map(|f| (f.field, child(&f.value))).collect())
-        }
-        Literal::Array { elements } => Value::Array(elements.iter().map(child).collect()),
-        Literal::Union { tag, payload } => Value::Union {
-            tag: *tag,
-            payload: child(payload),
-        },
-        Literal::Some { value } => Value::Some(child(value)),
-        Literal::Vector { origin, components } => Value::Vector {
-            origin: origin.clone(),
-            components: components.clone(),
-        },
-    };
+    let value = Value::literal(value, label);
     Datum::new(value, label.clone())
 }

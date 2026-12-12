@@ -59,11 +59,11 @@ fn optional_number(write: &mut Writer, id: Option<u32>) -> Result<()> {
 }
 
 pub(super) fn batch(write: &mut Writer, batch: &RenderBatch) -> Result<()> {
-    write.len(batch.templates.len())?;
+    super::count(write, batch.templates.len())?;
     for template in &batch.templates {
         registration(write, template)?;
     }
-    write.len(batch.changes.len())?;
+    super::count(write, batch.changes.len())?;
     for change in &batch.changes {
         self::change(write, change)?;
     }
@@ -159,7 +159,7 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
     write.u32(registration.id.0)?;
     write.u32(registration.definition.view.0)?;
     node(write, &registration.definition.root)?;
-    write.len(registration.definition.holes.len())?;
+    super::count(write, registration.definition.holes.len())?;
     for (id, hole) in &registration.definition.holes {
         write.u32(id.0)?;
         write.u32(hole.field.0)?;
@@ -179,7 +179,7 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
             }
         }
     }
-    write.len(registration.constants.len())?;
+    super::count(write, registration.constants.len())?;
     let labels = commonfabric_core_kernel::LabelDictionary::new();
     let label = labels.public();
     for (id, value) in &registration.constants {
@@ -210,7 +210,7 @@ fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
                 7
             })?;
             write.text(&tag.to_utf16())?;
-            write.len(attributes.len())?;
+            super::count(write, attributes.len())?;
             for (name, attr) in attributes {
                 write.text(&name.to_utf16())?;
                 match attr {
@@ -224,7 +224,7 @@ fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
                     }
                 }
             }
-            write.len(events.len())?;
+            super::count(write, events.len())?;
             for (name, binding) in events {
                 write.text(&name.to_utf16())?;
                 event(write, binding)?;
@@ -246,7 +246,7 @@ fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
         } => {
             write.byte(3)?;
             write.u32(selector.0)?;
-            write.len(arms.len())?;
+            super::count(write, arms.len())?;
             for (tag, arm) in arms {
                 write.u32(*tag)?;
                 write.u32(arm.0)?;
@@ -280,7 +280,7 @@ fn node(write: &mut Writer, node: &TemplateNode) -> Result<()> {
 }
 
 fn child_nodes(write: &mut Writer, children: &[TemplateNode]) -> Result<()> {
-    write.len(children.len())?;
+    super::count(write, children.len())?;
     for child in children {
         node(write, child)?;
     }
@@ -297,7 +297,7 @@ fn event(write: &mut Writer, binding: &EventBinding) -> Result<()> {
         EventBindingTarget::FieldRef { .. } => write.byte(2)?,
     }
     write.u32(binding.argument_row_type.0)?;
-    write.len(binding.arguments.len())?;
+    super::count(write, binding.arguments.len())?;
     for (field, arg) in &binding.arguments {
         write.u32(field.0)?;
         match arg {
@@ -327,7 +327,7 @@ fn event(write: &mut Writer, binding: &EventBinding) -> Result<()> {
         Prediction::ConfirmedOnly => write.byte(0),
         Prediction::Predict { holes } => {
             write.byte(1)?;
-            write.len(holes.len())?;
+            super::count(write, holes.len())?;
             for hole in holes {
                 write.u32(hole.0)?;
             }

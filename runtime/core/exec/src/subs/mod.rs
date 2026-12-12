@@ -74,6 +74,11 @@ struct Entry {
 pub struct FrameSnapshot<'a> {
     pub plan: crate::VerifiedPlan<'a>,
     pub world: &'a crate::World,
+    pub time: u64,
+    pub position: commonfabric_core_kernel::MemoPosition,
+    pub audit: Option<&'a crate::eval::Audit<'a>>,
+    /// Resolves current grant evidence by authenticated subscription.
+    pub access: &'a dyn Fn(u32) -> Result<cfc::Access, Refusal>,
     pub space: &'a [u8],
     pub instance: &'a [u8],
     pub identity: &'a commonfabric_core_ir::identity::SpaceIdentity,
@@ -89,10 +94,6 @@ pub struct SubscriptionManager {
 }
 
 impl SubscriptionManager {
-    pub(crate) fn contains(&self, id: u32) -> bool {
-        self.entries.contains_key(&id)
-    }
-
     /// Opens a subscription and returns its initial row edits and template changes.
     pub fn subscribe(
         &mut self,
@@ -133,12 +134,19 @@ impl SubscriptionManager {
         let FrameSnapshot {
             plan,
             world,
+            time,
+            position,
+            access,
+            audit,
             space,
             instance,
             identity,
             bindings: query_bindings,
             policies,
         } = snapshot;
+        labels
+            .advance_positions(position)
+            .map_err(|_| Refusal::Refused)?;
         let mut frame = Frame::new(labels, counters, fuel);
         let mut renderer = self.renderer.clone();
         let mut pending = BTreeMap::new();
@@ -152,11 +160,17 @@ impl SubscriptionManager {
                 continue;
             }
             let mut entry = entry.clone();
-            let viewer = entry.request.session.clone();
+            let (viewer, display) = entry
+                .request
+                .session
+                .release(&access(id)?, time, position)?;
+            entry.request.session = viewer.clone();
+            entry.request.display = display;
             let mut evaluator =
                 Evaluator::new(&plan, world, &viewer, identity, &bindings, &authority);
             evaluator.query_bindings = query_bindings;
-            evaluator.policies = policies;
+            evaluator.audit = audit;
+            evaluator.policies = policies.or(Some(&world.policies));
             let delivery = refresh(&mut renderer, &mut entry, &evaluator, &mut frame)?;
             pending.insert(id, (entry, delivery));
         }
@@ -184,26 +198,32 @@ impl SubscriptionManager {
         Ok(())
     }
 
-    /// Recomputes a single subscription against its latest browser-visible snapshot.
-    pub(crate) fn refresh_one(
+    /// Builds and publishes one composed browser scene with stable mount IDs.
+    pub(crate) fn browser_scene(
         &mut self,
         id: u32,
-        evaluator: &Evaluator<'_>,
-        labels: &mut LabelDictionary,
-        counters: &mut EvalCounters,
-        fuel: u64,
-    ) -> Result<Delivery, Refusal> {
-        let mut entry = self.entries.get(&id).cloned().ok_or(Refusal::Missing)?;
-        let mut renderer = self.renderer.clone();
-        let delivery = refresh(
-            &mut renderer,
-            &mut entry,
-            evaluator,
-            &mut Frame::new(labels, counters, fuel),
-        )?;
-        self.renderer = renderer;
-        self.entries.insert(id, entry);
-        Ok(delivery)
+        request: Subscription,
+        scene: Option<render::Scene>,
+    ) -> Result<RenderBatch, Refusal> {
+        let entry = self.entries.entry(id).or_insert_with(|| Entry {
+            request: request.clone(),
+            rows: vec![],
+            mounted: None,
+            refused: false,
+        });
+        entry.request = request;
+        let mut batch = RenderBatch::default();
+        if let Some(scene) = scene {
+            self.renderer.diff(&mut entry.mounted, scene, &mut batch)?;
+            entry.refused = false;
+        } else {
+            Renderer::remove(&mut entry.mounted, &mut batch);
+            if !entry.refused {
+                batch.changes.push(Change::Refused { event: None });
+            }
+            entry.refused = true;
+        }
+        Ok(batch)
     }
 
     /// Changes the output window for the next frame.
@@ -248,6 +268,52 @@ impl SubscriptionManager {
     }
 }
 
+/// A binding provider affects only graphs that actually consume its values.
+fn shareable(
+    plan: &ExecutablePlan,
+    id: QueryId,
+    seen: &mut std::collections::BTreeSet<QueryId>,
+) -> bool {
+    if !seen.insert(id) {
+        return true;
+    }
+    let query = &plan.queries[&id];
+    let relation = |id: &RelationId| &plan.relations[id];
+    !query.viewer_dependent
+        && query.guards.is_empty()
+        && query.row_set_mode == RowSetMode::Strict
+        && query
+            .parameters
+            .iter()
+            .all(|p| p.source == ParameterSource::Caller)
+        && query.inputs.iter().all(|input| match input {
+            ViewInput::Binding { .. }
+            | ViewInput::BindingRelation { .. }
+            | ViewInput::Members { .. }
+            | ViewInput::MirrorPosition { .. }
+            | ViewInput::Viewer => false,
+            ViewInput::View { view } => shareable(plan, plan.views[view].query, seen),
+            ViewInput::Relation { relation: id } => match &relation(id).source {
+                RelationSource::Derived { query, .. } => shareable(plan, *query, seen),
+                RelationSource::Stored => true,
+                _ => false,
+            },
+            _ => true,
+        })
+        && query.nodes.iter().all(|node| match &node.operator {
+            Operator::Input { .. }
+            | Operator::Members { .. }
+            | Operator::PerRow { .. }
+            | Operator::PerRowRef { .. } => false,
+            Operator::CollectionPointRead { collection, .. } => match collection {
+                CollectionSource::Query { query } => shareable(plan, *query, seen),
+                CollectionSource::Relation { .. } => true,
+                _ => false,
+            },
+            _ => true,
+        })
+}
+
 struct Computation {
     query: QueryId,
     params: Vec<Datum>,
@@ -278,24 +344,14 @@ impl<'a> Frame<'a> {
         query: QueryId,
         params: &[Datum],
     ) -> Result<Rc<QueryOutput>, Refusal> {
-        let definition = &evaluator.plan().queries[&query];
-        let share = evaluator.query_bindings.is_none()
-            && !definition.viewer_dependent
-            && definition
-                .parameters
-                .iter()
-                .all(|param| param.source == ParameterSource::Caller)
-            && !definition.inputs.contains(&ViewInput::Viewer)
-            && evaluator.plan().functions.iter().all(|f| {
-                f.kind != FunctionKind::Pure
-                    || !f.effects.context.contains(&ContextValue::Principal)
-            });
+        let share = shareable(evaluator.plan(), query, &mut Default::default());
         if share {
             for computed in &self.shared {
                 if computed.query == query
                     && computed.params == params
                     && cfc::same_visibility(
                         evaluator.world,
+                        params,
                         evaluator.session,
                         &computed.viewer,
                         self.labels,
@@ -308,7 +364,7 @@ impl<'a> Frame<'a> {
         let output = evaluator
             .query(query, params, self.labels, self.fuel, self.counters)
             .map(Rc::new);
-        if share {
+        if share && output.is_ok() {
             self.shared.push(Computation {
                 query,
                 params: params.to_vec(),
@@ -357,6 +413,8 @@ impl<'a> Frame<'a> {
         viewer: &Clearance,
         display: &Clearance,
         window: &ViewWindow,
+        evaluator: &Evaluator,
+        view: &ViewDef,
     ) -> Result<Vec<OutputRow>, Refusal> {
         if !self.allowed(viewer, display, &output.existence)? {
             return Err(Refusal::Refused);
@@ -381,12 +439,34 @@ impl<'a> Frame<'a> {
             if !self.allowed(viewer, display, &row.record.label)? {
                 return Err(Refusal::Refused);
             }
+            if *row.record.value == Value::Undefined {
+                rows.push(row.clone());
+                continue;
+            }
             let mut fields = BTreeMap::new();
             for (&id, value) in row.fields()? {
                 if cfc::readable(value, viewer, self.labels).map_err(|_| Refusal::Refused)?
                     && cfc::readable(value, display, self.labels).map_err(|_| Refusal::Refused)?
                 {
-                    fields.insert(id, value.clone());
+                    let mut allowed = true;
+                    if let Some(template) = view.template {
+                        for hole in evaluator.plan().templates[&template]
+                            .holes
+                            .values()
+                            .filter(|hole| hole.field.0 == id)
+                        {
+                            allowed &= cfc::sink_allowed(
+                                &hole.sink,
+                                value,
+                                evaluator.world,
+                                display,
+                                self.labels,
+                            )?;
+                        }
+                    }
+                    if allowed {
+                        fields.insert(id, value.clone());
+                    }
                 }
             }
             rows.push(OutputRow {
@@ -433,6 +513,21 @@ fn refresh(
     Ok(delivery)
 }
 
+pub(crate) fn compose(
+    evaluator: &Evaluator,
+    request: &Subscription,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
+    budget: u64,
+) -> Result<render::Scene, Refusal> {
+    evaluate(
+        evaluator,
+        request,
+        &mut Frame::new(labels, counters, budget),
+    )
+    .map(|(_, scene)| scene)
+}
+
 fn evaluate(
     evaluator: &Evaluator<'_>,
     request: &Subscription,
@@ -444,9 +539,11 @@ fn evaluate(
     let output = frame.query(evaluator, view.query, &request.parameters)?;
     let rows = frame.project(
         &output,
-        request.session.clearance(),
+        evaluator.session.clearance(),
         &request.display,
         &request.window,
+        evaluator,
+        view,
     )?;
     let frame = RefCell::new(frame);
     let scene = render::scene(
@@ -482,18 +579,29 @@ fn evaluate(
             };
             frame.project(
                 &output,
-                request.session.clearance(),
+                evaluator.session.clearance(),
                 &request.display,
                 &ViewWindow::default(),
+                evaluator,
+                view,
             )
         },
         &mut |hole, datum| {
-            if matches!(hole.sink, SinkClass::Trusted { .. }) {
-                return Ok(None);
-            }
-            if cfc::readable(datum, &request.display, frame.borrow_mut().labels)
-                .map_err(|_| Refusal::Refused)?
-            {
+            if cfc::sink_allowed(
+                &hole.sink,
+                datum,
+                evaluator.world,
+                &request.display,
+                frame.borrow_mut().labels,
+            )? {
+                if let SinkClass::Trusted { policy } = hole.sink
+                    && let Value::Text(text) = &*datum.value
+                {
+                    return Ok(Some(Datum::new(
+                        Value::Trusted(policy, text.clone()),
+                        datum.label.clone(),
+                    )));
+                }
                 Ok(Some(datum.clone()))
             } else {
                 Ok(None)
@@ -536,7 +644,10 @@ fn diff_rows(previous: &[OutputRow], next: &[OutputRow]) -> Result<Vec<Delta>, R
                     before: anchor,
                 });
             }
-            if old.record.label != row.record.label {
+            if old.record.label != row.record.label
+                || (*old.record.value == Value::Undefined)
+                    != (*row.record.value == Value::Undefined)
+            {
                 changes.push(Delta::Remove { row: row.id });
                 changes.push(Delta::Insert {
                     row: row.id,

@@ -6,9 +6,11 @@ pub mod cfc;
 pub mod client;
 pub mod eval;
 pub mod render;
+pub mod runtime;
+pub mod scalar;
 pub mod subs;
 
-pub use commonfabric_core_reference::plan_exec::{Datum, Reference, Row, RowKey, Value, World};
+pub use crate::runtime::{Datum, Reference, Row, RowKey, Value, World};
 pub use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
 
 /// Fixed outcomes of an executor boundary.

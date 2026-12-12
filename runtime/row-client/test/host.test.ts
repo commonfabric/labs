@@ -32,6 +32,7 @@ import {
   type SubscribeMessage,
   type UnsubscribeTarget,
 } from "../src/mod.ts";
+import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
 import { testDom } from "./dom.ts";
 import {
   binding,
@@ -279,7 +280,8 @@ function fixture(
     },
     decodeSubmit: decodeBatch,
     decodeChanges: decodeBatch,
-    decodeHeldPlanHashes: () => heldPlanHashes,
+    encodeDelivery: (bytes) => bytes,
+    decodeDelivery: () => heldPlanHashes,
   };
 
   const core: CoreBridge = {
@@ -1575,6 +1577,181 @@ describe("host", () => {
   });
 
   describe("WASM boundary", () => {
+    it("settles a deferred write after two replacement baselines in the release core", async () => {
+      const cwd = new URL("../../core/", import.meta.url);
+      const cargo = async (...args: string[]) => {
+        const result = await new Deno.Command("cargo", {
+          cwd,
+          args,
+          stdout: "piped",
+          stderr: "piped",
+        }).output();
+        if (!result.success) {
+          throw new Error(new TextDecoder().decode(result.stderr));
+        }
+        return result.stdout;
+      };
+      await cargo(
+        "build",
+        "--locked",
+        "-p",
+        "commonfabric-core-wasm",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--profile",
+        "wasm-release",
+      );
+      const wasm = await Deno.readFile(
+        new URL(
+          "target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm",
+          cwd,
+        ),
+      );
+      const { instance } = await WebAssembly.instantiate(wasm, {});
+      const vectors = new FrameReader(
+        await cargo(
+          "run",
+          "--locked",
+          "-q",
+          "-p",
+          "commonfabric-core-abi",
+          "--example",
+          "browser_vectors",
+        ),
+        "payload",
+      );
+      const baseline = vectors.blob();
+      const release = vectors.blob();
+      vectors.end();
+      const initial = decodeServerMessage(baseline);
+      const delta = decodeServerMessage(release);
+      if (
+        initial.kind !== "first" || delta.kind !== "frame" || !initial.changes
+      ) throw new Error("Expected filled baseline and frame");
+      expect(encodeMessage(initial)).toEqual(baseline);
+      expect(encodeMessage(delta)).toEqual(release);
+      expect(
+        browserCoreCodec.decodeChanges(initial.changes).changes.map((c) =>
+          c.kind
+        ),
+      ).toEqual(["Mount", "SetHole"]);
+      const { document, root } = testDom();
+      const transport = new MemoryTransport();
+      const scheduler = new TestScheduler();
+      const errors: unknown[] = [];
+      const notices: unknown[] = [];
+      const host = new RowClientHost({
+        document,
+        root,
+        transport,
+        sessionId: "01",
+        core: bindWasmCore(instance.exports),
+        codec: browserCoreCodec,
+        entryCounter: { count() {} },
+        scheduler,
+        clock: scheduler,
+        onError: (error) => errors.push(error),
+        renderer: { onRefused: (notice) => notices.push(notice) },
+      });
+      const counts = () =>
+        root.elements("button").map((button) => button.textContent);
+      for (const subId of [1, 2]) {
+        host.subscribe({
+          subId,
+          space: "01",
+          instance: "02",
+          view: 0,
+          parameters: empty,
+          window: { cursor: empty, count: 5 },
+          includeChanges: true,
+        });
+        transport.receive({
+          ...initial,
+          subId,
+          requestId: subId,
+          seq: BigInt(subId),
+        });
+      }
+      scheduler.paint();
+      expect(errors).toEqual([]);
+      expect(counts()).toEqual(["1", "1"]);
+      host.submit({
+        instance: 1,
+        bindingIndex: 0,
+        eventType: "click",
+        handles: { bytes: Uint8Array.of(1, 2, 3) },
+      });
+      expect(transport.events()[0]?.clientEventId).toBe(
+        delta.outcomes[0]?.clientEventId,
+      );
+      expect(counts()).toEqual(["2", "2"]);
+      transport.receive(frame(4n));
+      const [, , a, b] = transport.subscriptions();
+      if (!a || !b) throw new Error("Expected replacement requests");
+      transport.receive({ ...initial, seq: 5n });
+      transport.receive({
+        ...initial,
+        seq: 6n,
+        subId: a.subId,
+        requestId: a.requestId,
+      });
+      transport.receive({ ...delta, seq: 7n });
+      transport.receive({
+        ...initial,
+        seq: 8n,
+        subId: b.subId,
+        requestId: b.requestId,
+      });
+      scheduler.paint();
+      expect(errors).toEqual([]);
+      expect(counts()).toEqual(["2", "1"]);
+      expect(transport.events()).toHaveLength(1);
+      host.window(1, { cursor: Uint8Array.of(1), count: 1 });
+      const request = transport.sent.at(-1);
+      if (request?.kind !== "window") throw new Error("Missing window request");
+      transport.receive({
+        kind: "refusal",
+        seq: 9n,
+        subId: 1,
+        requestId: request.requestId,
+        reason: "refused",
+      });
+      transport.receive({
+        ...delta,
+        seq: 10n,
+        outcomes: [],
+        deltas: [{
+          ...delta.deltas[0]!,
+          requestId: request.requestId,
+          positions: { space: 10n },
+        }],
+      });
+      scheduler.paint();
+      expect(counts()).toEqual(["2", "1"]);
+      host.submit({
+        instance: 999,
+        bindingIndex: 0,
+        eventType: "click",
+        handles: {},
+      });
+      expect(notices.length).toBeGreaterThan(0);
+      root.elements("button")[0]!.dispatch(new Event("click"));
+      expect(transport.events()).toHaveLength(2);
+      expect(counts()).toEqual(["3", "2"]);
+      const event = transport.events()[1]!;
+      expect(event.dependencies).toEqual([]);
+      transport.receive(
+        frame(11n, [{
+          clientEventId: event.clientEventId,
+          kind: "refused",
+          reason: "refused",
+        }]),
+      );
+      scheduler.paint();
+      expect(counts()).toEqual(["2", "1"]);
+      expect(errors).toEqual([]);
+      await host.close();
+    });
     it("packs host time and scope into single requests and copies replies from grown memory", async () => {
       const memory = new WebAssembly.Memory({ initial: 1 });
       const requests: Bytes[] = [];

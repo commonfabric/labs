@@ -90,7 +90,7 @@ export interface RenderEvent {
   readonly eventType: string;
   readonly handles: Readonly<Record<string, unknown>>;
   readonly payload?: Readonly<
-    Record<string, string | boolean | number | bigint>
+    Record<string, string | boolean | number | bigint | Uint8Array>
   >;
 }
 

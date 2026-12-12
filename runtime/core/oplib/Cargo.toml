@@ -9,6 +9,7 @@ default = ["text"]
 text = ["dep:unicode-normalization"]
 
 [dependencies]
+zmij = "=1.0.23"
 libm = { version = "=0.2.15", default-features = false, features = ["force-soft-floats"] }
 serde_json = "1"
 unicode-normalization = { version = "=0.1.25", default-features = false, optional = true }

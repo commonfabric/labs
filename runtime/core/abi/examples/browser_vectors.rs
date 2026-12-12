@@ -1,0 +1,55 @@
+//! Produces CRAB frames through the checked server encoder for the host integration test.
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+use commonfabric_core_abi::{encode_first, encode_frame};
+use commonfabric_core_exec::client::{release::*, *};
+use commonfabric_core_ir::plan::SiteId;
+use commonfabric_core_verify::verify_plan;
+use fixture::*;
+use std::io::Write;
+
+fn emit(bytes: Vec<u8>) {
+    let mut out = std::io::stdout().lock();
+    out.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();
+    out.write_all(&bytes).unwrap();
+}
+
+fn main() {
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut first = baseline(&plan);
+    first.subscription.window.after = Some(
+        "cfrow1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            .parse()
+            .unwrap(),
+    );
+    let release = Release {
+        plan: &verified,
+        session: &first.session,
+        policy: &first.policy,
+    };
+    emit(encode_first(&release.first(&first, &[], &[], true).unwrap()).unwrap());
+    let frame = Frame {
+        sequence: 2,
+        plans: vec![],
+        deltas: vec![ConfirmedDelta {
+            subscription: 1,
+            request_id: None,
+            policy: Some(first.policy.clone()),
+            space_position: 2,
+            user_position: None,
+            edits: vec![RowEdit::Put(Box::new(confirmed(2, 2)))],
+        }],
+        settlements: vec![Settlement {
+            id: vec![1, 1, 0, 0, 0, 0, 0, 0, 0],
+            outcome: Outcome::Committed,
+            allocations: vec![Allocation {
+                site: SiteId([3; 32]),
+                ordinal: 0,
+                confirmed: [2; 32],
+            }],
+        }],
+    };
+    let releases = [(1, release)].into();
+    emit(encode_frame(&CheckedFrame::check(&frame, &[], &releases).unwrap()).unwrap());
+}

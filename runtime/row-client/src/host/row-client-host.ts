@@ -126,6 +126,7 @@ export class RowClientHost {
   readonly #shutdownTimeoutMs: number;
   #removeTransportListener = () => {};
   #queue: Job[] = [];
+  #applied = 0n;
   #queuedDeliveryBytes = 0;
   #deferredDeliveryBytes = 0;
   #deliveringOutcomes: readonly EventOutcome[] = [];
@@ -257,6 +258,7 @@ export class RowClientHost {
         () => core.unsubscribe({ kind: "subscription", subId }),
         (payload) => {
           this.#apply(codec.decodeChanges(payload));
+          this.#dirty = true;
           return this.#resumeAfterBaseline(this.#recoveryEpoch);
         },
       );
@@ -422,7 +424,7 @@ export class RowClientHost {
           return;
         }
         let delivery = message;
-        if (message.kind === "frame" && this.#recoveringSubs.size) {
+        if (message.kind === "frame") {
           const { ready, deferred } = this.#partitionFrame(message);
           delivery = ready;
           if (deferred) this.#deferFrame(deferred, deliveryBytes);
@@ -463,6 +465,11 @@ export class RowClientHost {
       const sub = this.#subscriptions.get(delta.subId);
       // A replacement baseline covers deltas for its view up to that point.
       if (!sub || this.#recoveringSubs.has(delta.subId)) continue;
+      if (
+        delta.requestId !== undefined &&
+        (sub.request?.kind !== "window" ||
+          delta.requestId !== sub.request.requestId)
+      ) continue;
       const target = recoveringSpaces.has(sub.view.space)
         ? deferredDeltas
         : deltas;
@@ -512,11 +519,21 @@ export class RowClientHost {
     epoch: number,
     done?: () => void | Promise<void>,
     input = encodeMessage(delivery),
+    replay = false,
   ): void | Promise<void> {
     const { core, codec } = this.#options;
     if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
-    return this.#enter("deliver", () => core.deliver(input), (payload) => {
-      this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
+    const ordinal = this.#applied + 1n;
+    const mode = replay ? "replay" : delivery.kind === "refusal" &&
+        this.#subscriptions.get(delivery.subId)?.request?.kind === "window"
+      ? "windowRefusal"
+      : delivery.kind === "first" && this.#recoveringSubs.has(delivery.subId)
+      ? "replacement"
+      : "live";
+    const fragment = codec.encodeDelivery(input, ordinal, mode);
+    return this.#enter("deliver", () => core.deliver(fragment), (payload) => {
+      this.#heldPlanHashes = [...codec.decodeDelivery(payload, ordinal)];
+      this.#applied = ordinal;
       this.#applyDelivery(delivery, epoch);
       this.#dirty = true;
       return done?.();
@@ -535,7 +552,7 @@ export class RowClientHost {
       else this.#removeDeferredFrame(frame);
       if (!ready.deltas.length && !ready.outcomes.length) continue;
       this.#drainingDeferredFrame = true;
-      const delivery = this.#deliver(ready, epoch);
+      const delivery = this.#deliver(ready, epoch, undefined, undefined, true);
       if (delivery instanceof Promise) {
         return delivery.then(() => {
           this.#drainingDeferredFrame = false;
@@ -755,6 +772,9 @@ export class RowClientHost {
       }
       this.#setLoading(sub, false);
       this.#options.onSubscriptionRefused?.(message.subId);
+      if (request.kind === "window" && request.window !== sub.window) {
+        this.#syncWindow(sub);
+      }
       return;
     }
     const retryAt = this.#clock.now() + message.retryAfterMs;
@@ -797,11 +817,11 @@ export class RowClientHost {
 
   /** Helper for completing requests, which sends a deferred window change. */
   #syncWindow(sub: Subscription): void {
-    if (sub.request?.kind === "subscribe" || !sub.confirmedWindow) return;
+    if (sub.request || !sub.confirmedWindow) return;
     if (sub.confirmedWindow === sub.window && !sub.request) {
       this.#setLoading(sub, false);
     } else if (
-      !this.#recoveringSubs.size && sub.request?.window !== sub.window
+      !this.#recoveringSubs.size
     ) {
       this.#request(sub, "window");
     }

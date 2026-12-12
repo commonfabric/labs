@@ -29,6 +29,7 @@ pub enum RowEdit {
 pub(super) struct Confirmed {
     image: image::MemoryImage,
     relations: BTreeSet<RelationId>,
+    handles: BTreeSet<(RelationId, u32)>,
     lineage: LineageId,
 }
 
@@ -40,11 +41,11 @@ impl Confirmed {
         let positions = image::Positions::default();
         let mut image = image::MemoryImage::new(positions.clone());
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
-        for ConfirmedRow { relation, mut row } in rows {
+        let mut handles = BTreeSet::new();
+        for ConfirmedRow { relation, row } in rows {
             if !plan.relations.contains_key(&relation) {
                 return Err(Refusal::InvalidInput);
             }
-            pack_fields(&mut row);
             grouped.entry(relation).or_default().push(row);
         }
         let relations = plan.relations.keys().copied().collect();
@@ -56,23 +57,24 @@ impl Confirmed {
             let spec = image::RelationColumnSpec {
                 fields: definition
                     .fields
-                    .keys()
-                    .map(|field| {
-                        (
-                            field.0,
-                            image::FieldKind::Value(schema::key::Kind::Compound),
-                        )
+                    .iter()
+                    .map(|(field, def)| {
+                        let kind = column(plan, def.ty.ty).unwrap_or_else(|| {
+                            handles.insert((relation, field.0));
+                            image::FieldKind::Value(schema::key::Kind::Opaque)
+                        });
+                        (field.0, kind)
                     })
                     .collect(),
                 indexes: BTreeMap::new(),
             };
+            let mut rows = grouped.remove(&relation).unwrap_or_default();
+            for row in &mut rows {
+                pack_handles(&handles, relation, row);
+            }
             let relation_image = image
                 .accounting()
-                .build_relation(
-                    relation_key,
-                    &spec,
-                    grouped.remove(&relation).unwrap_or_default(),
-                )
+                .build_relation(relation_key, &spec, rows)
                 .map_err(|_| Refusal::InvalidInput)?;
             image
                 .install_relation(relation_image, &positions, &[])
@@ -81,6 +83,7 @@ impl Confirmed {
         Ok(Self {
             image,
             relations,
+            handles,
             lineage: plan.header.lineage,
         })
     }
@@ -92,7 +95,7 @@ impl Confirmed {
             .map(|edit| match edit {
                 RowEdit::Put(row) => {
                     let ConfirmedRow { relation, mut row } = *row;
-                    pack_fields(&mut row);
+                    pack_handles(&self.handles, relation, &mut row);
                     image::RowChange::Upsert {
                         relation: RelationKey {
                             relation,
@@ -141,9 +144,13 @@ impl Confirmed {
             if let Some(image) = self.image.sequenced().relation(key) {
                 for slot in image.slots() {
                     if let Some(mut row) = image.row(slot) {
-                        for value in row.fields.values_mut() {
-                            if let schema::Value::Record(wrapper) = value {
-                                *value = wrapper.remove(&0).expect("packed field");
+                        for (&field, value) in &mut row.fields {
+                            if self.handles.contains(&(relation, field))
+                                && let schema::Value::Opaque(bytes) = value
+                            {
+                                *value = schema::Value::Ref(
+                                    bytes.as_slice().try_into().expect("packed identifier"),
+                                );
                             }
                         }
                         rows.insert((relation, row.id), ConfirmedRow { relation, row });
@@ -165,49 +172,67 @@ impl Confirmed {
     }
 }
 
-fn pack_fields(row: &mut image::Row) {
-    for value in row.fields.values_mut() {
-        let field = std::mem::replace(value, schema::Value::Unit);
-        *value = schema::Value::Record(BTreeMap::from([(0, field)]));
+// Verb handles and references with multiple possible target relations are
+// opaque identities in the image. A typed inverse index would require one target.
+fn pack_handles(handles: &BTreeSet<(RelationId, u32)>, relation: RelationId, row: &mut image::Row) {
+    for (&field, value) in &mut row.fields {
+        if handles.contains(&(relation, field))
+            && let schema::Value::Ref(id) = value
+        {
+            *value = schema::Value::Opaque(id.to_vec());
+        }
     }
 }
 
-pub(super) fn materialize(
+fn column(plan: &ExecutablePlan, ty: TypeId) -> Option<image::FieldKind> {
+    use schema::key::Kind as K;
+    Some(image::FieldKind::Value(match &plan.types[ty.0 as usize] {
+        TypeDef::Unit => K::Unit,
+        TypeDef::Bool => K::Bool,
+        TypeDef::Number => K::Number,
+        TypeDef::Int | TypeDef::Time | TypeDef::Date => K::Int,
+        TypeDef::Decimal { scale } => K::Decimal(*scale),
+        TypeDef::String | TypeDef::Principal => K::Text,
+        TypeDef::Bytes => K::Bytes,
+        TypeDef::Reference {
+            kind:
+                RefKind::RowRef { row_type }
+                | RefKind::Writable { row_type, .. }
+                | RefKind::FieldRef { row_type, .. },
+        } => {
+            // The store's reference column requires a single target relation.
+            let mut targets = plan
+                .relations
+                .iter()
+                .filter(|(_, def)| def.row_type == *row_type);
+            if let Some((&relation, _)) = targets.next()
+                && targets.next().is_none()
+            {
+                return Some(image::FieldKind::Ref(RelationKey {
+                    relation,
+                    lineage: plan.header.lineage,
+                }));
+            }
+            return None;
+        }
+        TypeDef::Reference { .. } => return None,
+        TypeDef::Enum { .. } => K::Enum,
+        TypeDef::Opaque => K::Opaque,
+        TypeDef::Optional { value } => return column(plan, *value),
+        _ => K::Compound,
+    }))
+}
+
+pub fn materialize(
+    policy: &super::BrowserPolicy,
     plan: &ExecutablePlan,
     rows: impl IntoIterator<Item = ConfirmedRow>,
-    dictionary: &LabelDictionary,
+    dictionary: &mut LabelDictionary,
     classes: &BTreeMap<u32, TimedLabel>,
 ) -> Result<World, Refusal> {
     let mut world = World::default();
     let public = dictionary.public();
-    for (&relation, definition) in &plan.relations {
-        use commonfabric_core_reference::plan_exec::{Destination, WritePolicy};
-        let declared = definition.policies.existence.is_some();
-        if !declared {
-            world.existence.insert(relation, public.clone());
-        }
-        if !declared && definition.policies == RelationPolicies::default() {
-            world.destinations.insert(
-                Destination::Membership(relation),
-                WritePolicy {
-                    ceiling: public.clone(),
-                    integrity: None,
-                },
-            );
-        }
-        for (&field, definition) in &definition.fields {
-            if definition.floor.is_none() && definition.write_ceiling.is_none() {
-                world.field_labels.insert((relation, field), public.clone());
-                world.destinations.insert(
-                    Destination::Field(relation, field),
-                    WritePolicy {
-                        ceiling: public.clone(),
-                        integrity: None,
-                    },
-                );
-            }
-        }
-    }
+    crate::cfc::resolve(plan, policy, classes, dictionary, &mut world)?;
     let rows: Vec<_> = rows.into_iter().collect();
     let mut references = BTreeMap::new();
     for ConfirmedRow { relation, row } in &rows {
@@ -229,6 +254,11 @@ pub(super) fn materialize(
             relation,
             id: parse_id(&row.id),
         };
+        if definition.scope != Scope::PerSpace {
+            world
+                .partitions
+                .insert(key.clone(), policy.partition.to_le_bytes().to_vec());
+        }
         if let Some(occurrence) = &row.occurrence {
             let bytes = occurrence
                 .as_slice()
@@ -323,6 +353,26 @@ fn decode(
                 relation,
                 id: parse_id(&id),
             }))
+        }
+        (
+            TypeDef::Reference {
+                kind: RefKind::Verb { .. },
+            },
+            S::Ref(id),
+        ) => Value::Reference(Reference::Handle(parse_id(&id))),
+        (TypeDef::Reference { kind }, S::Ref(id)) => {
+            let (RefKind::Writable { field, .. } | RefKind::FieldRef { field, .. }) = kind else {
+                return Err(Refusal::Refused);
+            };
+            let relation = *references.get(&id).ok_or(Refusal::Refused)?;
+            Value::Reference(Reference::Field {
+                row: RowKey {
+                    relation,
+                    id: parse_id(&id),
+                },
+                field: *field,
+                writable: matches!(kind, RefKind::Writable { .. }),
+            })
         }
         (TypeDef::Array { element }, S::Array(items)) => Value::Array(
             items

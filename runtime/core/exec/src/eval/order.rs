@@ -2,10 +2,10 @@
 
 use std::cmp::Ordering;
 
+use crate::runtime::QueryOrder;
 use commonfabric_core_ir::identity::IdentityKey;
 use commonfabric_core_ir::plan::Direction;
 use commonfabric_core_oplib::Fuel;
-use commonfabric_core_reference::plan_exec::QueryOrder;
 
 use crate::{Reference, Refusal, Value};
 

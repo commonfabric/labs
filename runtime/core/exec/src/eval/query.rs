@@ -2,13 +2,13 @@
 
 use std::{cmp::Ordering, collections::BTreeMap, rc::Rc};
 
+use crate::runtime::{QueryCursor, QueryOrder};
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, mint},
     plan::*,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{Fuel, collections::MAX_ELEMENTS};
-use commonfabric_core_reference::plan_exec::{QueryCursor, QueryOrder};
 
 use super::{
     EvalCounters, Evaluator,
@@ -76,8 +76,11 @@ pub(super) fn recompute(
         counts,
         fuel: Fuel::new(budget),
         queries: Vec::new(),
+        unavailable: Vec::new(),
     };
-    let (mut rows, cursors) = read.query(query, arguments)?;
+    let result = read.query(query, arguments);
+    read.counts.fuel_used += budget - read.fuel.remaining();
+    let (mut rows, cursors) = result?;
     for row in &mut rows {
         row.record.label = read
             .labels
@@ -103,6 +106,14 @@ struct Read<'a, 'b> {
     observation: TimedLabel,
     fuel: Fuel,
     queries: Vec<QueryId>,
+    unavailable: Vec<Unavailable>,
+}
+
+struct Unavailable {
+    parameter: ParameterId,
+    path: Vec<FieldId>,
+    ty: TypeId,
+    reason: Datum,
 }
 
 impl Read<'_, '_> {
@@ -141,7 +152,9 @@ impl Read<'_, '_> {
             return Err(Refusal::Limit);
         }
         self.queries.push(id);
+        let parent = std::mem::take(&mut self.unavailable);
         let result = self.graph(id, arguments);
+        self.unavailable = parent;
         self.queries.pop();
         result
     }
@@ -153,9 +166,7 @@ impl Read<'_, '_> {
             .queries
             .get(&id)
             .ok_or(Refusal::Missing)?;
-        if query.row_set_mode == RowSetMode::Skip {
-            return Err(Refusal::Refused);
-        }
+
         let mut caller = arguments.iter();
         let mut params = Params::new();
         for parameter in &query.parameters {
@@ -176,10 +187,32 @@ impl Read<'_, '_> {
             }
             .ok_or(Refusal::InvalidInput)?;
             super::types::check(self.evaluator.plan(), parameter.ty, &value)?;
+            if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
+                if !matches!(*reason.value, Value::Reason(_)) {
+                    return Err(Refusal::Refused);
+                }
+                self.unavailable.push(Unavailable {
+                    parameter: parameter.id,
+                    path: vec![],
+                    ty: parameter.ty,
+                    reason: reason.clone(),
+                });
+            } else {
+                self.availability(parameter.id, &mut Vec::new(), parameter.ty, &value)?;
+            }
             params.insert(parameter.id, value);
         }
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
+        }
+        for input in &self.unavailable {
+            if !query
+                .guards
+                .iter()
+                .any(|g| g.parameter == input.parameter && g.path == input.path)
+            {
+                return Err(Refusal::Refused);
+            }
         }
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
@@ -270,7 +303,8 @@ impl Read<'_, '_> {
             } => {
                 let key = self.argument(reference, params)?;
                 let row = self.lookup(&key, Some(*relation))?;
-                Ok(row.into_iter().collect())
+                let id = row_key(&key)?.id;
+                Ok(vec![row.unwrap_or_else(|| self.no_match(id))])
             }
             Operator::CollectionPointRead {
                 collection,
@@ -278,7 +312,11 @@ impl Read<'_, '_> {
             } => {
                 let key = self.argument(reference, params)?;
                 if let CollectionSource::Relation { relation } = collection {
-                    return Ok(self.lookup(&key, Some(*relation))?.into_iter().collect());
+                    let id = row_key(&key)?.id;
+                    return Ok(vec![
+                        self.lookup(&key, Some(*relation))?
+                            .unwrap_or_else(|| self.no_match(id)),
+                    ]);
                 }
                 self.value(&key)?;
                 self.counts.lookups += 1;
@@ -292,18 +330,25 @@ impl Read<'_, '_> {
                     }
                     CollectionSource::Relation { .. } => unreachable!("direct point read"),
                 };
-                Ok(collection.into_iter().filter(|row| row.id == id).collect())
+                Ok(vec![
+                    collection
+                        .into_iter()
+                        .find(|row| row.id == id)
+                        .unwrap_or_else(|| self.no_match(id)),
+                ])
             }
             Operator::Lookup { from, field } => {
                 let mut output = Vec::new();
                 for source in rows(from) {
                     let reference = source.field(*field)?;
-                    if let Some(row) = self.lookup(reference, None)? {
-                        output.push(OutputRow {
-                            record: row.record,
-                            ..source.clone()
-                        });
-                    }
+                    let record = self
+                        .lookup(reference, None)?
+                        .unwrap_or_else(|| self.no_match(source.id))
+                        .record;
+                    output.push(OutputRow {
+                        record,
+                        ..source.clone()
+                    });
                 }
                 Ok(output)
             }
@@ -487,27 +532,32 @@ impl Read<'_, '_> {
     }
 
     fn existence(&mut self, relation: RelationId) -> Result<(), Refusal> {
-        // RULING-NEEDED: LABEL-80
-        let world = self.evaluator.world;
-        let declared = world.existence.get(&relation).ok_or(Refusal::Refused)?;
-        let ceiling = world.existence_ceilings.get(&relation).or_else(|| {
-            world
-                .destinations
-                .get(&commonfabric_core_reference::plan_exec::Destination::Membership(relation))
-                .map(|policy| &policy.ceiling)
-        });
-        let label = match ceiling {
-            Some(ceiling) => self
-                .labels
-                .join_ids(declared, ceiling)
-                .map_err(|_| Refusal::Refused)?,
-            None => declared.clone(),
-        };
+        let label = cfc::membership(self.evaluator.world, relation, self.labels)?;
         self.observe(&label)
     }
 
     fn scan(&mut self, relation: RelationId) -> Result<Rows, Refusal> {
-        self.existence(relation)?;
+        let skip = self
+            .queries
+            .last()
+            .is_some_and(|id| self.evaluator.plan().queries[id].row_set_mode == RowSetMode::Skip);
+        if skip {
+            if !self.evaluator.plan().relations[&relation].allow_skip {
+                return Err(Refusal::Refused);
+            }
+            self.observe(
+                self.evaluator
+                    .world
+                    .existence
+                    .get(&relation)
+                    .ok_or(Refusal::Refused)?,
+            )?;
+        } else {
+            self.existence(relation)?;
+        }
+        if let Some(trace) = &mut self.counts.observations {
+            trace.scans.insert(relation);
+        }
         let mut output = Vec::new();
         let world = self.evaluator.world;
         for (key, row) in world
@@ -522,9 +572,33 @@ impl Read<'_, '_> {
             )
             .take_while(|(key, _)| key.relation == relation)
         {
+            if !self.evaluator.in_scope(key) {
+                continue;
+            }
             self.counts.rows_scanned += 1;
             self.charge(1)?;
-            output.push(self.row(key, row)?);
+            if skip {
+                let before = self.observation.clone();
+                match self.row(key, row) {
+                    Ok(item)
+                        if cfc::readable(
+                            &item.record,
+                            self.evaluator.session.clearance(),
+                            self.labels,
+                        )
+                        .map_err(|_| Refusal::Refused)? =>
+                    {
+                        output.push(item)
+                    }
+                    Ok(_) | Err(Refusal::Refused) => {
+                        self.observation = before;
+                        self.evaluator.audit.ok_or(Refusal::Refused)?(key)?;
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                output.push(self.row(key, row)?);
+            }
         }
         sort_rows(&mut output, &mut self.fuel)?;
         Ok(output)
@@ -545,37 +619,21 @@ impl Read<'_, '_> {
         let mut fields = BTreeMap::new();
         for field in definition.fields.keys() {
             self.charge(1)?;
-            let declared = self
-                .evaluator
-                .world
-                .field_labels
-                .get(&(key.relation, *field))
-                .ok_or(Refusal::Refused)?;
-            let mut value = row
-                .fields
-                .get(field)
-                .cloned()
-                .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
-            if let Some(floor) = definition.fields[field].ty.requires_integrity {
-                let clearance = self
-                    .evaluator
-                    .world
-                    .integrity
-                    .get(&floor)
-                    .ok_or(Refusal::Refused)?;
-                if !self
-                    .labels
-                    .can_access_id(clearance, &value.label)
-                    .map_err(|_| Refusal::Refused)?
-                {
-                    return Err(Refusal::Refused);
-                }
-            }
-            value.label = self
-                .labels
-                .join_ids(declared, &value.label)
-                .map_err(|_| Refusal::Refused)?;
+            let value = cfc::project_field(
+                self.evaluator.world,
+                (key.relation, *field),
+                &definition.fields[field].ty,
+                row.fields.get(field),
+                self.labels,
+            )?;
             fields.insert(field.0, value);
+        }
+        if let Some(trace) = &mut self.counts.observations {
+            for (field, value) in &fields {
+                trace
+                    .fields
+                    .insert((key.clone(), FieldId(*field)), value.clone());
+            }
         }
         Ok(OutputRow {
             id: key.id,
@@ -585,6 +643,14 @@ impl Read<'_, '_> {
                 id: key.id,
             }),
         })
+    }
+
+    fn no_match(&self, id: Id) -> OutputRow {
+        OutputRow {
+            id,
+            record: Datum::new(Value::Undefined, self.observation.clone()),
+            order: Rc::new(QueryOrder::Identity(id)),
+        }
     }
 
     fn lookup(
@@ -599,10 +665,16 @@ impl Read<'_, '_> {
         self.charge(1)?;
         self.counts.lookups += 1;
         let key = row_key(value)?;
+        if let Some(trace) = &mut self.counts.observations {
+            trace.rows.insert(key.clone());
+        }
         if relation.is_some_and(|rel| rel != key.relation) {
             return Err(Refusal::InvalidInput);
         }
         self.existence(key.relation)?;
+        if !self.evaluator.in_scope(key) {
+            return Ok(None);
+        }
         if let Some(tombstone) = self.evaluator.world.tombstones.get(key) {
             self.observe(tombstone)?;
         }
@@ -623,10 +695,92 @@ impl Read<'_, '_> {
         }
     }
 
+    fn availability(
+        &mut self,
+        parameter: ParameterId,
+        path: &mut Vec<FieldId>,
+        ty: TypeId,
+        value: &Datum,
+    ) -> Result<(), Refusal> {
+        match (&self.evaluator.plan().types[ty.0 as usize], &*value.value) {
+            (TypeDef::Available { .. }, Value::Reason(_)) => {
+                self.unavailable.push(Unavailable {
+                    parameter,
+                    path: path.clone(),
+                    ty,
+                    reason: value.clone(),
+                });
+            }
+            (TypeDef::Row { fields }, Value::Record(values)) => {
+                for (key, child) in values {
+                    path.push(FieldId(*key));
+                    self.availability(parameter, path, fields[&FieldId(*key)].ty, child)?;
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     fn function(&mut self, id: FunctionId, args: Vec<Datum>) -> Result<Datum, Refusal> {
-        let run = self
-            .evaluator
-            .function(id, args, self.labels, self.fuel.remaining())?;
+        let mut scoped;
+        let evaluator = if self.unavailable.is_empty() {
+            if self.evaluator.world.reasons.is_empty() {
+                None
+            } else {
+                scoped = self.evaluator.world.clone();
+                scoped.reasons.clear();
+                Some(Evaluator {
+                    world: &scoped,
+                    ..*self.evaluator
+                })
+            }
+        } else {
+            let plan = self.evaluator.plan();
+            let query = &plan.queries[self.queries.last().ok_or(Refusal::Refused)?];
+            let parameters = &plan.functions[id.0 as usize].body.parameters;
+            scoped = self.evaluator.world.clone();
+            scoped.reasons.clear();
+            for input in &self.unavailable {
+                if !query.guards.iter().any(|g| {
+                    g.consumer == id && g.parameter == input.parameter && g.path == input.path
+                }) {
+                    return Err(Refusal::Refused);
+                }
+                let mut slots = parameters
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ty)| **ty == input.ty);
+                let (index, _) = slots.next().ok_or(Refusal::Refused)?;
+                if slots.next().is_some()
+                    || scoped
+                        .reasons
+                        .insert(ParameterId(index as u32), input.reason.clone())
+                        .is_some()
+                {
+                    return Err(Refusal::Refused);
+                }
+            }
+            for reason in scoped.reasons.values() {
+                self.value(reason)?;
+            }
+            Some(Evaluator {
+                world: &scoped,
+                ..*self.evaluator
+            })
+        };
+        let run = evaluator.as_ref().unwrap_or(self.evaluator).function(
+            id,
+            args,
+            self.labels,
+            self.fuel.remaining(),
+        )?;
+        if let Some(trace) = &mut self.counts.observations {
+            trace.rows.extend(run.observations.rows);
+            trace.fields.extend(run.observations.fields);
+            trace.scans.extend(run.observations.scans);
+        }
         self.counts.function_steps += run.fuel_used;
         self.fuel
             .charge(run.fuel_used)
@@ -973,6 +1127,7 @@ impl Evaluator<'_> {
             counts: counters,
             fuel: Fuel::new(fuel),
             queries: Vec::new(),
+            unavailable: Vec::new(),
         };
         let rows = read.window(&output.rows, window, &params)?;
         Ok(QueryOutput {

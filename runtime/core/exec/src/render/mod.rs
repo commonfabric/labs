@@ -114,6 +114,95 @@ pub(crate) struct Node {
     lists: Vec<Vec<(Id, Node)>>,
 }
 
+impl Scene {
+    /// Combines one prediction with its preceding visible snapshot before diffing.
+    pub(crate) fn predict(&mut self, next: &Self, template: TemplateId, holes: &BTreeSet<HoleId>) {
+        fn visit(
+            current: &mut Node,
+            next: &Node,
+            template: TemplateId,
+            holes: &BTreeSet<HoleId>,
+            definitions: &BTreeMap<TemplateId, Registration>,
+        ) {
+            if current.template != next.template {
+                return;
+            }
+            if current.template == template {
+                let def = &definitions[&template].definition;
+                // A fully covered projection can also change the owning row.
+                if def.holes.iter().all(|(key, hole)| {
+                    holes.contains(key) && !matches!(hole.sink, SinkClass::Trusted { .. })
+                }) {
+                    current.row = next.row.clone();
+                }
+                for id in holes {
+                    let hole = &def.holes[id];
+                    if matches!(hole.sink, SinkClass::Trusted { .. }) {
+                        continue;
+                    }
+                    if let Some(value) = next.holes.get(id) {
+                        current.holes.insert(*id, value.clone());
+                    } else {
+                        current.holes.remove(id);
+                    }
+                    if let (Some(old), Some(new)) = (&mut current.row, &next.row)
+                        && let (Ok(fields), Ok(values)) = (old.fields(), new.fields())
+                    {
+                        let mut fields = fields.clone();
+                        match values.get(&hole.field.0) {
+                            Some(v) => {
+                                fields.insert(hole.field.0, v.clone());
+                            }
+                            None => {
+                                fields.remove(&hole.field.0);
+                            }
+                        }
+                        old.record = Datum::new(Value::Record(fields), new.record.label.clone());
+                    }
+                }
+                let mut selectors = Vec::new();
+                fn collect(node: &TemplateNode, out: &mut Vec<HoleId>) {
+                    match node {
+                        TemplateNode::Region { selector, .. } => out.push(*selector),
+                        TemplateNode::Element { children, .. }
+                        | TemplateNode::Fragment { children }
+                        | TemplateNode::Component { children, .. } => {
+                            for child in children {
+                                collect(child, out)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                collect(&def.root, &mut selectors);
+                for (index, key) in selectors.iter().enumerate() {
+                    if holes.contains(key)
+                        && !matches!(def.holes[key].sink, SinkClass::Trusted { .. })
+                    {
+                        current.regions[index] = next.regions[index].clone();
+                    }
+                }
+            }
+            for ((_, old), (_, new)) in current.regions.iter_mut().zip(&next.regions) {
+                if let (Some(old), Some(new)) = (old, new) {
+                    visit(old, new, template, holes, definitions)
+                }
+            }
+            for (list, new) in current.lists.iter_mut().zip(&next.lists) {
+                for (id, child) in list {
+                    if let Some((_, node)) = new.iter().find(|(key, _)| key == id) {
+                        visit(child, node, template, holes, definitions)
+                    }
+                }
+            }
+        }
+        if let (Some(current), Some(new)) = (&mut self.root, &next.root) {
+            visit(current, new, template, holes, &next.registrations);
+            self.registrations.extend(next.registrations.clone());
+        }
+    }
+}
+
 type ReadView<'a> = dyn FnMut(ViewId, Option<&Window>) -> Result<Vec<OutputRow>, Refusal> + 'a;
 type ShowHole<'a> = dyn FnMut(&Hole, &Datum) -> Result<Option<Datum>, Refusal> + 'a;
 
