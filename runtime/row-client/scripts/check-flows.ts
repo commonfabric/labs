@@ -52,34 +52,30 @@ async function run(args: string[]) {
         if (!result.accepted) {
           throw new Error(JSON.stringify(result.diagnostics));
         }
-        for (const artifact of [result, ...result.children.values()]) {
-          const child = new Deno.Command("cargo", {
-            cwd: core,
-            args: [
-              "run",
-              "--quiet",
-              "--locked",
-              "--target-dir",
-              target,
-              "-p",
-              "commonfabric-core-reference",
-              "--example",
-              "compiler-query-fixture",
-            ],
-            stdin: "piped",
-            stdout: "null",
-            stderr: "inherit",
-          }).spawn();
-          const writer = child.stdin.getWriter();
-          await writer.write(
-            new TextEncoder().encode(
-              JSON.stringify({ plan: artifact.planBytes.toHex(), runs: [] }),
-            ),
-          );
-          await writer.close();
-          if (!(await child.status).success) {
-            throw new Error("Verification failed for " + file);
-          }
+        const artifacts = [...result.children.values(), result];
+        const child = new Deno.Command("cargo", {
+          cwd: new URL(
+            "../../../base/pattern-compiler/test/harness/bundle/",
+            import.meta.url,
+          ),
+          args: ["run", "--quiet", "--locked", "--target-dir", target],
+          stdin: "piped",
+          stdout: "null",
+          stderr: "inherit",
+        }).spawn();
+        const writer = child.stdin.getWriter();
+        await writer.write(
+          new TextEncoder().encode(
+            artifacts
+              .map((a) => a.planHash.toHex() + a.planBytes.toHex() + "\n")
+              .join(""),
+          ),
+        );
+        await writer.close();
+        if (!(await child.status).success) {
+          throw new Error("Verification failed for " + file);
+        }
+        for (const artifact of artifacts) {
           for (const site of artifact.flows) counts[site.verdict]++;
           console.log(
             file,

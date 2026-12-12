@@ -203,12 +203,35 @@ impl Module {
         rows
     }
     fn bootstrap(&self) -> Bootstrap {
-        let mut seed: Bootstrap = if self.prefix.ends_with("Topics") {
-            serde_json::from_value(serde_json::json!({"inline":[{"selection":[self.relation("/PerSpace"),self.field("/PerSpace","profile")],"principal":1,"display":0,"subject":subject(1)}]})).unwrap()
+        let mut seed: Bootstrap = serde_json::from_value(if self.prefix.ends_with("Topics") {
+            let f = self.field("/PerSpace", "profile");
+            serde_json::json!({"rows":[{
+                "relation": self.relation("/PerSpace"),
+                "subject": subject(1),
+                "fields": { (f.to_string()): {
+                    "1": { "context": "principal" },
+                    "0": { "context": "subject" }
+                }},
+                "attest": [f]
+            }]})
         } else {
-            serde_json::from_str(include_str!("../../../../row-client/demo/lunch-poll.json"))
-                .unwrap()
-        };
+            serde_json::json!({"rows":[
+                {
+                    "relation": 3474901655_u32,
+                    "fields": { "603295149": { "row": 540002363_u32 } },
+                    "attest": [603295149_u32]
+                },
+                {
+                    "relation": 540002363_u32,
+                    "each_principal": true,
+                    "fields": {
+                        "393587729": { "context": "principal" },
+                        "419965849": { "context": "subject" }
+                    }
+                }
+            ]})
+        })
+        .unwrap();
         for suffix in ["/PerSpace", "/PerUser", "/PerSession"] {
             let r = self.relation(suffix);
             for (field, id) in self.lock["fields"][r.to_string()]["active"]
