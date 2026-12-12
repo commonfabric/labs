@@ -2850,6 +2850,15 @@ export class CellImpl<T extends FabricValue>
           if (onCommit !== undefined || onAppended !== undefined) {
             const callerOnCommit = onCommit;
             onCommit = (echoTx: IExtendedStorageTransaction) => {
+              // The receipt's address derives from the event and its stream,
+              // so it names the receipt the served handling writes whether
+              // or not the speculative echo ran far enough to name it: an
+              // echo that aborted, as one whose reads were not yet loaded
+              // can, names none of its own.
+              echoTx.handlingReceiptLink ??= handlingReceiptLink(
+                eventId,
+                resolvedToValueLink,
+              );
               void outcome.then(async (delivery) => {
                 // A send whose transaction did not commit never happened,
                 // and the sender hears nothing of it: the attempt that

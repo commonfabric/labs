@@ -71,8 +71,8 @@ describe("fabrichat-join", () => {
   let groupMemberIdentity: Identity;
 
   // Two people who share a group, one of whom picks the other for another.
-  let adderIdentity: Identity;
-  let addedIdentity: Identity;
+  let pickerIdentity: Identity;
+  let pickedIdentity: Identity;
 
   // A group's owner, and someone named in it by address, who only opens it.
   let visitedOwnerIdentity: Identity;
@@ -84,8 +84,8 @@ describe("fabrichat-join", () => {
     thirdIdentity = await Identity.generate({ implementation: "noble" });
     groupOwnerIdentity = await Identity.generate({ implementation: "noble" });
     groupMemberIdentity = await Identity.generate({ implementation: "noble" });
-    adderIdentity = await Identity.generate({ implementation: "noble" });
-    addedIdentity = await Identity.generate({ implementation: "noble" });
+    pickerIdentity = await Identity.generate({ implementation: "noble" });
+    pickedIdentity = await Identity.generate({ implementation: "noble" });
     visitedOwnerIdentity = await Identity.generate({ implementation: "noble" });
     visitorIdentity = await Identity.generate({ implementation: "noble" });
   });
@@ -236,60 +236,60 @@ describe("fabrichat-join", () => {
   });
 
   it("offers a group to someone its creator picks from their chats, through the creator's manager", async () => {
-    const adder = firstShell.page();
-    const added = secondShell.page();
+    const picker = firstShell.page();
+    const picked = secondShell.page();
 
-    await gotoHome(secondShell, addedIdentity);
-    await createProfileAtHome(added, "Grace Hopper");
-    await openChatManager(secondShell, addedIdentity);
-    const addedAddress = await readChatAddress(added);
+    await gotoHome(secondShell, pickedIdentity);
+    await createProfileAtHome(picked, "Grace Hopper");
+    await openChatManager(secondShell, pickedIdentity);
+    const pickedAddress = await readChatAddress(picked);
 
-    // The adder creates a group with the person they will pick, who writes in
-    // it, having opened it, which put them on its roster, and so among the
-    // adder's people.
+    // The picker creates a group with the person they will pick, who opens
+    // it and writes in it, which puts them on its roster, and so among the
+    // picker's people.
     const firstTitle = "Met team";
-    await gotoHome(firstShell, adderIdentity);
-    await createProfileAtHome(adder, "Ada Lovelace");
-    await openChatManager(firstShell, adderIdentity);
-    await fillCfInput(adder, "#fabrichat-group-title", firstTitle);
-    await fillCfTextarea(adder, "cf-textarea", addedAddress);
-    await clickButtonWithExactText(adder, "Create group");
-    await waitForSettledText(adder, "#fabrichat-rooms", firstTitle);
-    const firstRoomId = await clickCellLink(adder, firstTitle);
-    const firstRoomView = await waitForPieceSelected(adder, firstRoomId);
+    await gotoHome(firstShell, pickerIdentity);
+    await createProfileAtHome(picker, "Ada Lovelace");
+    await openChatManager(firstShell, pickerIdentity);
+    await fillCfInput(picker, "#fabrichat-group-title", firstTitle);
+    await fillCfTextarea(picker, "cf-textarea", pickedAddress);
+    await clickButtonWithExactText(picker, "Create group");
+    await waitForSettledText(picker, "#fabrichat-rooms", firstTitle);
+    const firstRoomId = await clickCellLink(picker, firstTitle);
+    const firstRoomView = await waitForPieceSelected(picker, firstRoomId);
     await secondShell.goto({
       frontendUrl: FRONTEND_URL,
       view: firstRoomView,
-      identity: addedIdentity,
+      identity: pickedIdentity,
     });
-    await waitForSettledText(added, "#fabrichat-messages", EMPTY_ROOM_TEXT);
-    await fillCfInput(added, "#fabrichat-message", "Hello from Grace");
-    await clickTrustedAction(added, SEND_ACTION);
-    await waitForText(added, "#fabrichat-messages", "Hello from Grace");
-    await waitForSettledText(adder, "cf-profile-badge", "Grace Hopper");
+    await waitForSettledText(picked, "#fabrichat-messages", EMPTY_ROOM_TEXT);
+    await fillCfInput(picked, "#fabrichat-message", "Hello from Grace");
+    await clickTrustedAction(picked, SEND_ACTION);
+    await waitForText(picked, "#fabrichat-messages", "Hello from Grace");
+    await waitForSettledText(picker, "cf-profile-badge", "Grace Hopper");
 
-    // The adder creates a second group, naming the person picked from their
-    // chats. The manager's views read no room's roster until the session asks
-    // for the people, so the group control lists the person once the adder
-    // asks for the people from their chats, and the group is offered to them
-    // through the profile picked, which points at their Home's private inbox.
+    // The picker creates a second group, naming the person picked from their
+    // chats, and doesn't open it. The manager's views read no room's roster
+    // until the session asks for the people, so the group control lists the
+    // person once the picker asks for the people from their chats, and the
+    // group is offered to them through the profile picked, which points at
+    // their Home's private inbox, whether or not anyone has opened the room.
     const secondTitle = "Picked team";
-    await openChatManager(firstShell, adderIdentity);
-    await clickButtonWithExactText(adder, "Add people from your chats");
-    await waitForSettledText(adder, "#fabrichat-group-people", "Grace Hopper");
-    await clickButtonWithExactText(adder, "Add");
-    await waitForSettledText(adder, "#fabrichat-group-people", "Added");
-    await fillCfInput(adder, "#fabrichat-group-title", secondTitle);
-    await clickButtonWithExactText(adder, "Create group");
-    await waitForSettledText(adder, "#fabrichat-rooms", secondTitle);
+    await openChatManager(firstShell, pickerIdentity);
+    await clickButtonWithExactText(picker, "Add people from your chats");
+    await waitForSettledText(picker, "#fabrichat-group-people", "Grace Hopper");
+    await clickButtonWithExactText(picker, "Add");
+    await waitForSettledText(picker, "#fabrichat-group-people", "Added");
+    await fillCfInput(picker, "#fabrichat-group-title", secondTitle);
+    await clickButtonWithExactText(picker, "Create group");
+    await waitForSettledText(picker, "#fabrichat-rooms", secondTitle);
 
-    // The person opens their manager in a page that never asks for their
-    // Home's root, and finds the room offered to them in their chats: the
-    // shell brings their Home up there once the page has settled, which starts
-    // the share intake that registers the offer for their manager to accept.
-    await openChatManager(secondShell, addedIdentity);
-    await waitForSettledText(added, "#fabrichat-rooms", secondTitle);
+    // The person opens their manager, and finds the room offered to them in
+    // their chats.
+    await openChatManager(secondShell, pickedIdentity);
+    await waitForSettledText(picked, "#fabrichat-rooms", secondTitle);
   });
+
   it("lists a group in the chats of someone who only opens its page", async () => {
     const owner = firstShell.page();
     const visitor = secondShell.page();
