@@ -1,20 +1,61 @@
 /** Connects registered controls to scalar values and gestures in a row view. */
 
+import {
+  type ComponentHostServices,
+  type EventHandle,
+  services,
+  type ValueHandle,
+} from "@commonfabric/ui-handles";
+
 import type { ComponentBindingRegistry, DomElement } from "../render/mod.ts";
 
-/** A destination for a gesture's payload. */
-export interface EventHandle<E> {
-  /** Delivers one gesture to its bound event. */
-  send(event: E): void;
+export type {
+  ComponentHostServices,
+  EventHandle,
+  ValueHandle,
+} from "@commonfabric/ui-handles";
+
+/** A writable, instance-local core output and its listener lifetime. */
+interface Binding<T> extends ValueHandle<T> {
+  write(value: T | undefined): void;
+  reset(): void;
+  dispose(): void;
 }
 
-/** An instance-local property destination owned by the renderer. */
-export interface ValueHandle<T> {
-  /** Applies the core value, using the component's reset for absence. */
-  write(value: T | undefined): void;
-
-  /** Removes listeners and discards any deferred write. */
-  dispose(): void;
+/** Supplies scalar deliveries, including explicit resets, to a kept control. */
+function bindValue<T>(
+  element: DomElement & { [services]?: ComponentHostServices },
+  apply: (value: T | undefined) => void,
+  release: () => void,
+): Binding<T> {
+  let initialized = false;
+  let value: T | undefined;
+  const listeners = new Set<(value: T | undefined) => void>();
+  const binding: Binding<T> = {
+    read: () => value,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    write(next) {
+      initialized = true;
+      value = next;
+      for (const listener of listeners) listener(next);
+    },
+    reset: () => binding.write(undefined),
+    dispose() {
+      cancel();
+      listeners.clear();
+      release();
+    },
+  };
+  const host = element[services];
+  const cancel = host
+    ? host.follow(binding, (next) => {
+      if (initialized) apply(next);
+    })
+    : binding.subscribe(apply);
+  return binding;
 }
 
 /** The part of an editor a binding can synchronize. */
@@ -60,7 +101,7 @@ export function bindTextField(
   edit?: EventHandle<string>,
   submit?: EventHandle<string>,
   eventType: "cf-input" | "cf-change" = "cf-input",
-): ValueHandle<string> {
+): Binding<string> {
   let composing = false;
   let deferred: string | undefined;
   let composed: string | undefined;
@@ -126,16 +167,13 @@ export function bindTextField(
   element.addEventListener("compositionend", end);
   element.addEventListener(eventType, change);
   element.addEventListener("cf-submit", send);
-  return {
-    write,
-    dispose() {
-      element.removeEventListener("compositionstart", start);
-      element.removeEventListener("compositionend", end);
-      element.removeEventListener(eventType, change);
-      element.removeEventListener("cf-submit", send);
-      deferred = undefined;
-    },
-  };
+  return bindValue<string>(element, write, () => {
+    element.removeEventListener("compositionstart", start);
+    element.removeEventListener("compositionend", end);
+    element.removeEventListener(eventType, change);
+    element.removeEventListener("cf-submit", send);
+    deferred = undefined;
+  });
 }
 
 /** Binds a component property and its single semantic event. */
@@ -145,16 +183,13 @@ function control<T>(
   reset: T,
   change?: EventListener,
   type = "cf-change",
-): ValueHandle<T> {
+): Binding<T> {
   if (change) element.addEventListener(type, change);
-  return {
-    write(value = reset) {
-      Reflect.set(element, name, value);
-    },
-    dispose() {
-      if (change) element.removeEventListener(type, change);
-    },
-  };
+  return bindValue<T>(element, (value = reset) => {
+    Reflect.set(element, name, value);
+  }, () => {
+    if (change) element.removeEventListener(type, change);
+  });
 }
 
 /** Binds `cf-button` activation and its disabled state. */
@@ -214,12 +249,22 @@ export const componentBindings: ComponentBindingRegistry = {
       case "cf-checkbox":
         if (property === "checked") return bindCheckbox(element);
         break;
+      case "cf-drag-source":
+        if (property === "cell") return control(element, property, "");
+        break;
+      case "cf-markdown":
+        if (property === "content") return control(element, property, "");
+        break;
       case "cf-button":
         if (property === "disabled") return bindButton(element);
     }
   },
   readHandle(element, event, name) {
     const tag = element.localName;
+    if (tag === "cf-drop-zone" && name === "sourceCell") {
+      const row = detail(event, name);
+      if (typeof row === "string") return { handled: true, value: row };
+    }
     if (name === "value" && (tag === "cf-input" || tag === "cf-textarea")) {
       return { handled: true, value: text(element, event) };
     }

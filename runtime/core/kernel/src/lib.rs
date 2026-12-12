@@ -11,6 +11,7 @@ mod factored;
 pub mod flows;
 mod integrity;
 pub mod ref_writes;
+pub mod trusted;
 
 pub use clearance::Clearance;
 pub use decisions::{

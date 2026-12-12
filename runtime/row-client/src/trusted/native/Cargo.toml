@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "commonfabric-row-review"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+commonfabric-core-kernel = { path = "../../../../core/kernel" }
+commonfabric-core-store = { path = "../../../../core/store" }
+ed25519-dalek = "2.2"
+serde_json = "1"
+sha2 = "0.10"

@@ -1,15 +1,12 @@
-import { CFC_POLICY_PLACEHOLDER_TEXT } from "@commonfabric/html/client";
-import { type CellHandle, isCellHandle } from "@commonfabric/runtime-client";
 import { css, html } from "lit";
 import { property } from "lit/decorators.js";
 import { classMap } from "lit/directives/class-map.js";
 
+import type { FieldValue } from "../../core/field.ts";
+import type * as Legacy from "../../core/legacy-markdown.ts";
 import { BaseElement } from "../../core/base-element.ts";
 import { applyThemeToElement, type CFTheme } from "../theme-context.ts";
-import {
-  type MarkdownCallbacks,
-  markdownTemplate,
-} from "./markdown-template.ts";
+import { type MarkdownCallbacks, markdownTemplate } from "./render.ts";
 
 export type MarkdownVariant = "default" | "inverse";
 
@@ -51,6 +48,9 @@ export type MarkdownVariant = "default" | "inverse";
  * <cf-markdown .content=${myCell} compact></cf-markdown>
  */
 export class CFMarkdown extends BaseElement {
+  /** Cell content and cell links are supplied by the legacy registration. */
+  static legacy?: typeof Legacy;
+
   static override styles = [
     BaseElement.baseStyles,
     css`
@@ -408,7 +408,7 @@ export class CFMarkdown extends BaseElement {
   ];
 
   @property({ attribute: false })
-  accessor content: CellHandle<string> | string = "";
+  accessor content: FieldValue<string> = "";
 
   @property({ type: String, reflect: true })
   accessor variant: MarkdownVariant = "default";
@@ -427,7 +427,7 @@ export class CFMarkdown extends BaseElement {
   accessor theme: CFTheme | undefined = undefined;
 
   /** The cell whose changes redraw the element, while it is connected. */
-  #followed: { cell: CellHandle<string>; cancel: () => void } | undefined;
+  #followed: { cell: FieldValue<string>; cancel: () => void } | undefined;
 
   constructor() {
     super();
@@ -438,14 +438,9 @@ export class CFMarkdown extends BaseElement {
   }
 
   private _getContentValue(): string {
-    if (isCellHandle<string>(this.content)) {
-      // Content the worker will not show reads as the placeholder a render
-      // shows in its place, not as an empty document.
-      const read = this.content.lastRead();
-      if ("refused" in read) return CFC_POLICY_PLACEHOLDER_TEXT;
-      return "value" in read ? read.value ?? "" : "";
-    }
-    return this.content ?? "";
+    return typeof this.content === "string"
+      ? this.content
+      : CFMarkdown.legacy?.markdownValue(this.content) ?? "";
   }
 
   override connectedCallback() {
@@ -475,6 +470,7 @@ export class CFMarkdown extends BaseElement {
   }
 
   private _markdownCallbacks: MarkdownCallbacks = {
+    cellLink: CFMarkdown.legacy?.matchLLMFriendlyLink,
     checkboxToggled: (index: number, checked: boolean) => {
       this.emit("cf-checkbox-change", { index, checked });
     },
@@ -501,22 +497,16 @@ export class CFMarkdown extends BaseElement {
    * newly followed cell that has read nothing yet is asked for its value.
    */
   #follow(): void {
-    const cell = this.isConnected && isCellHandle<string>(this.content)
-      ? this.content
-      : undefined;
+    const legacy = CFMarkdown.legacy;
+    if (!legacy) return;
+    const cell = this.isConnected ? this.content : undefined;
     if (cell === this.#followed?.cell) return;
     this.#followed?.cancel();
-    const update = () => this.requestUpdate();
-    this.#followed = cell && {
+    this.#followed = cell === undefined ? undefined : {
       cell,
-      cancel: cell.subscribe(update, { onRefused: update }),
-    };
-    if (!cell) return;
-    const read = cell.lastRead();
-    if ("unread" in read || ("value" in read && read.value === undefined)) {
-      void cell.sync().then(() => {
+      cancel: legacy.followMarkdown(cell, () => {
         if (this.content === cell) this.requestUpdate();
-      }).catch(() => {});
-    }
+      }),
+    };
   }
 }

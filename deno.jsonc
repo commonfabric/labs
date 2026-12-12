@@ -16,6 +16,7 @@
     "./base/pattern-language",
     "./base/platform",
     "./base/text",
+    "./base/ui-handles",
     "./base/data-model",
     "./base/api",
     "./base/data-model-schema",
