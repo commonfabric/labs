@@ -18,6 +18,7 @@ import { identity } from "@/lib/identity.ts";
 import { selfDirectedFetch } from "@/lib/internal-api-origin.ts";
 import { createToolshedRuntime } from "@/runtime-options.ts";
 import {
+  askSpaceKeyStandingWith,
   memory,
   memoryEngineStoreUrl,
   memoryServer,
@@ -125,6 +126,10 @@ if (import.meta.main) {
       error,
     });
     startIndexedCollectionHost({ server: memoryServer, identity, config: env });
+    const ask = runtime.storageManager.spaceKeyStanding?.bind(
+      runtime.storageManager,
+    );
+    if (ask !== undefined) askSpaceKeyStandingWith(ask);
   };
 
   const serve = (onListening?: () => void) =>

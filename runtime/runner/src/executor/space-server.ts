@@ -60,6 +60,7 @@ import {
 } from "@commonfabric/memory/v2";
 import * as Engine from "@commonfabric/memory/v2/engine";
 import {
+  ownsItselfByDelegation,
   readGenesisRoot,
   readSpaceKind,
 } from "@commonfabric/memory/v2/genesis-root";
@@ -8659,13 +8660,14 @@ export class SpaceServer implements TransactionSealDestination {
       const deadlineMs = this.#options.policy?.rootEnsureDeadlineMs ??
         DEFAULT_ROOT_ENSURE_DEADLINE_MS;
       const result = await ensureSpaceRootPattern(runtime, space, {
-        // The ACL-derived home predicate: self-owned, and declaring no
-        // kind. The client's `space === runtime.userIdentityDID` is WRONG
-        // here, since a serving runtime's userIdentityDID is the SERVICE
-        // DID; and a self-owned space declaring a kind is not a home but a
-        // space that owns itself, a profile among them
+        // The ACL-derived home predicate: self-owned, and not owning itself
+        // through a delegation. The client's `space ===
+        // runtime.userIdentityDID` is WRONG here, since a serving runtime's
+        // userIdentityDID is the SERVICE DID; and a space that owns itself
+        // through a delegation, a profile among them, is not a home
         // (docs/specs/profile-delegation.md).
-        isHomeSpace: owner === space && readSpaceKind(engine) === undefined,
+        isHomeSpace: owner === space &&
+          !ownsItselfByDelegation(engine, readSpaceKind(engine)),
         genesisRoot: readGenesisRoot(engine),
         stampCreationTx: (tx) => {
           runtime.stampServerRun(tx, {

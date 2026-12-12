@@ -8,6 +8,7 @@ import {
   valueEqual,
   valueEqualByWalk,
 } from "@commonfabric/data-model";
+import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { isLinkRef, linkRefPayload } from "@commonfabric/data-model/cell-rep";
 import { UnencodableValueError } from "@commonfabric/data-model/codec-common";
 import { SlotLimitError } from "@commonfabric/data-model/codec-json";
@@ -121,6 +122,7 @@ import {
   type SessionViewInterest,
   type SetOperation,
   type SpaceInviteRequest,
+  type SpaceKeyStanding,
   type SqliteDbRef,
   type SqliteNamedParamsWire,
   type SqliteNativeRow,
@@ -215,7 +217,9 @@ import {
   SpaceInviteError,
 } from "../space-invites.ts";
 import {
+  genesisAclNamesSpaceOwner,
   isGenesisRoot,
+  ownsItselfByDelegation,
   readGenesisRoot,
   readSpaceKind,
 } from "./genesis-root.ts";
@@ -282,6 +286,9 @@ import {
 import {
   authorizationError,
   carriesOnlySessionOpenProofs,
+  hasRootDelegationShape,
+  rootDelegationOf,
+  type VerifiedProofChain,
   verifySessionOpenProofs,
 } from "./session-open-auth.ts";
 import {
@@ -1124,7 +1131,7 @@ type AclState =
   | { kind: "invalid" }
   /** The space is deleted: its ACL document holds a deletion tombstone,
    * stored at `seq` (INV-15). */
-  | { kind: "deleted"; seq: number }
+  | { kind: "deleted"; seq: number; by: string }
   | { kind: "valid"; acl: Record<string, Capability | undefined> };
 
 /** The access list `engine` stores for `space`, classified. */
@@ -1135,7 +1142,9 @@ const readAclState = (engine: Engine.Engine, space: string): AclState => {
   // tombstone as public would turn deletion into an authorization bypass.
   if (state.document === null) return { kind: "invalid" };
   const acl = state.document.value;
-  if (isDeletionTombstone(acl)) return { kind: "deleted", seq: state.seq };
+  if (isDeletionTombstone(acl)) {
+    return { kind: "deleted", seq: state.seq, by: acl.deleted.by };
+  }
   if (!isACL(acl)) return { kind: "invalid" };
   const byPrincipal = acl as Record<string, Capability | undefined>;
   if (!hasConcreteOwner(byPrincipal)) return { kind: "invalid" };
@@ -4430,6 +4439,13 @@ export class Server {
    */
   #ensuredSchemas = new LRUCache<string, true>({ capacity: 4096 });
 
+  /**
+   * Keys `spaceKeyStandingElsewhere` reported persons' for good, so that a
+   * principal whose space another server holds is asked about once rather
+   * than on every open. Nothing that standing rests on ever changes.
+   */
+  #personKeysElsewhere = new LRUCache<string, true>({ capacity: 65536 });
+
   /** The presence rooms this server relays; in memory only. */
   #presence = new PresenceRooms();
 
@@ -4449,6 +4465,15 @@ export class Server {
       store?: URL;
       /** Synchronous authoritative fence, checked in protected engine turns. */
       ownsSpace?: (space: string) => boolean;
+      /**
+       * What the server holding `space`, which `ownsSpace` says is another
+       * server, knows of the space's key (`SessionOpenResult.spaceKey`), so
+       * that a key retired on one server of a routed deployment signs
+       * nothing on any. Throws when it cannot ask.
+       */
+      spaceKeyStandingElsewhere?: (
+        space: string,
+      ) => Promise<SpaceKeyStanding>;
       /**
        * Mode A: refuse missing ACLs and implicit legacy grants. A space with
        * no history admits only its own DID, to write its genesis ACL, and an
@@ -5028,42 +5053,221 @@ export class Server {
     space: string,
   ): string | undefined {
     const owner = resolveSpaceOwnerOf(engine, space);
-    // A self-owned space with a declared kind is not a home: a profile owns
-    // itself (docs/specs/profile-delegation.md), and its DID is no user to
-    // act as. The binding then resolves nothing, and the envelope
+    // A space that owns itself through a delegation is not a home: a
+    // profile owns itself (docs/specs/profile-delegation.md), and its DID is
+    // no user to act as. The binding then resolves nothing, and the envelope
     // principal's own capability applies.
-    if (owner === space && this.#spaceKindOf(engine) !== undefined) {
-      return undefined;
-    }
+    if (
+      owner === space &&
+      ownsItselfByDelegation(engine, this.#spaceKindOf(engine))
+    ) return undefined;
     return owner;
   }
 
   /**
    * Whether `space` is a Home space as `engine` stores it: its access list
-   * names the space itself `OWNER`, and it declares no kind.
+   * names the space itself `OWNER`, and it does not own itself through a
+   * delegation (`ownsItselfByDelegation`).
    */
   #isHome(engine: Engine.Engine, space: string): boolean {
     const state = this.#aclState(engine, space);
     return state.kind === "valid" && state.acl[space] === "OWNER" &&
-      this.#spaceKindOf(engine) === undefined;
+      !ownsItselfByDelegation(engine, this.#spaceKindOf(engine));
   }
 
   /**
    * Decides, against `engine`'s copy of `session`'s space, whether the
    * space's own key is a person's identity there, and records it as
-   * `session.ownKeyIsPerson` for {@link #personOf}. It is when the space is
-   * a Home space, or has history and no access list, which only a space
-   * older than access lists has. Decided only for a session whose principal
-   * or chain names the space's key, since no other session asks.
+   * `session.ownKeyIsPerson` for {@link #personOf}, as
+   * {@link #ownKeyIsPerson} decides it. Decided only for a session whose
+   * principal or chain names the space's key, since no other session asks.
    */
   #decideOwnKey(session: SessionState, engine: Engine.Engine): void {
     const { space } = session;
     session.ownKeyIsPerson =
       session.principal === space || session.chainIssuers?.includes(space)
-        ? this.#isHome(engine, space) ||
-          (this.#aclState(engine, space).kind === "missing" &&
-            Engine.serverSeq(engine) > 0)
+        ? this.#ownKeyIsPerson(engine, space)
         : undefined;
+  }
+
+  /**
+   * Whether `space`'s own key is a person's identity there, as `engine`
+   * stores the space: it is not a space that owns itself through a
+   * delegation (`ownsItselfByDelegation`), it has history, and
+   * either its access list makes its own DID OWNER, as a Home's does, or its
+   * genesis did, so that a Home's user who later hands ownership to someone
+   * else keeps their key, or it has no access list, as a space older than
+   * access lists has not, or the space's own identity deleted it, as only a
+   * Home's does, which outlives the genesis a reap removes. Any other space's key exists to sign its genesis
+   * commit and, for a space that owns itself, its root delegation.
+   */
+  #ownKeyIsPerson(engine: Engine.Engine, space: string): boolean {
+    const state = this.#aclState(engine, space);
+    return Engine.serverSeq(engine) > 0 &&
+      (state.kind === "missing" ||
+        (state.kind === "valid" && state.acl[space] === "OWNER") ||
+        (state.kind === "deleted" && state.by === space) ||
+        genesisAclNamesSpaceOwner(engine, space)) &&
+      !ownsItselfByDelegation(engine, this.#spaceKindOf(engine));
+  }
+
+  /**
+   * Whether the key of `space` is retired, signing nothing any more: the
+   * space has history and its key is not a person's
+   * ({@link #ownKeyIsPerson}). A session or delegation that key signs is
+   * refused ({@link #retiredKeyRefusal}), and a check outside the memory
+   * server of a caller asks this of the caller's DID. A space with no store
+   * has no history. Where another server holds `space`, it is asked only
+   * when `askElsewhere`: for a key the access list in question names, as
+   * {@link #retiredKeyRefusal} asks, since a grant to no one in particular is
+   * everyone's anyway.
+   *
+   * @throws When the server holding `space` cannot be asked.
+   */
+  async spaceKeyRetired(
+    space: string,
+    askElsewhere: boolean = true,
+  ): Promise<boolean> {
+    return await this.#keyRetired(space, askElsewhere);
+  }
+
+  /**
+   * {@link spaceKeyRetired}, asking the server holding `space`, when another
+   * server holds it, only when `askElsewhere`.
+   */
+  async #keyRetired(space: string, askElsewhere: boolean): Promise<boolean> {
+    if (await this.#spaceStoreExists(space)) {
+      return this.#spaceKeyRetiredIn(await this.#openEngine(space), space);
+    }
+    const elsewhere = this.options.spaceKeyStandingElsewhere;
+    if (
+      !askElsewhere || elsewhere === undefined || this.#aclMode() === "off" ||
+      this.options.ownsSpace?.(space) !== false ||
+      this.#personKeysElsewhere.has(space)
+    ) {
+      return false;
+    }
+    const standing = await elsewhere(space);
+    if (standing === "person") this.#personKeysElsewhere.put(space, true);
+    return standing === "retired";
+  }
+
+  /**
+   * What this server knows of `space`'s own key (`SpaceKeyStanding`), against
+   * the engine open for it.
+   */
+  #spaceKeyStanding(
+    engine: Engine.Engine,
+    space: string,
+  ): SpaceKeyStanding {
+    if (this.#spaceKeyRetiredIn(engine, space)) return "retired";
+    return this.#aclMode() !== "off" && Engine.serverSeq(engine) > 0 &&
+        genesisAclNamesSpaceOwner(engine, space) &&
+        !ownsItselfByDelegation(engine, this.#spaceKindOf(engine))
+      ? "person"
+      : "active";
+  }
+
+  /**
+   * Whether `session` acts on its own space as that space's retired key,
+   * under no chain or binding: a session the key opened before its genesis
+   * committed. Such a session holds nothing once the genesis has landed, so
+   * the access-list sweep that follows the genesis ends it, and every
+   * request it makes meanwhile is refused.
+   */
+  #onRetiredKey(engine: Engine.Engine, session: SessionState): boolean {
+    return session.principal === session.space &&
+      session.capabilityPrincipal === undefined &&
+      session.actingPrincipal === undefined &&
+      this.#spaceKeyRetiredIn(engine, session.space);
+  }
+
+  /**
+   * {@link spaceKeyRetired}, against the engine already open for `space`.
+   * Never under the `off` access-list mode, which controls no access.
+   */
+  #spaceKeyRetiredIn(engine: Engine.Engine, space: string): boolean {
+    return this.#aclMode() !== "off" && Engine.serverSeq(engine) > 0 &&
+      !this.#ownKeyIsPerson(engine, space);
+  }
+
+  /**
+   * The refusal of a `session.open` signed by, or presenting a proof issued
+   * by, a retired space key (`spaceKeyRetired`) of any space this server
+   * holds, or `null` (`docs/specs/profile-delegation.md`, "The root
+   * delegation is recorded"). Such a key signs nothing after its space's
+   * genesis. A proof issued by the key of the space being opened, `space`,
+   * is left to {@link #rootDelegationCheck}, since it may be the space's
+   * root delegation. A service or delegating principal is no space's key.
+   * Another server is asked about a signer only when `space`'s access list
+   * names it, since a grant to no one in particular is everyone's anyway.
+   */
+  async #retiredKeyRefusal(
+    engine: Engine.Engine,
+    space: string,
+    principal: string | undefined,
+    issuers: readonly string[],
+  ): Promise<V2Error | null> {
+    const state = this.#aclState(engine, space);
+    const signers = [
+      ...(principal === undefined ? [] : [principal]),
+      ...issuers.filter((issuer) => issuer !== space),
+    ].filter((signer) =>
+      !this.#isServicePrincipal(signer) && !this.#isDelegatingPrincipal(signer)
+    );
+    for (const signer of signers) {
+      const named = state.kind === "valid" && state.acl[signer] !== undefined;
+      if (await this.#keyRetired(signer, named)) {
+        return toError(
+          "AuthorizationError",
+          `The key of space ${signer} signs nothing after the space's genesis`,
+        );
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Holds the proofs that the retired key of `space`, the space being opened,
+   * issued to its root delegation, which only a space that owns itself has
+   * and which can only be a chain's first link. Returns the refusal of an
+   * open whose chain holds any other such proof, or the CID to record as the
+   * root of a space whose genesis named none and whose store records none
+   * yet, which the caller records once the session has opened, with no wait
+   * between this check and that record.
+   */
+  #rootDelegationCheck(
+    engine: Engine.Engine,
+    space: string,
+    chain: VerifiedProofChain | undefined,
+  ): { refusal: V2Error } | { record?: string } {
+    const { issuers = [], proofs = [] } = chain ?? {};
+    if (!issuers.includes(space) || this.#aclMode() === "off") return {};
+    const refusal = (proof: number) => ({
+      refusal: toError(
+        "AuthorizationError",
+        `memory session.open proofs refused: proof ${proof} is issued by ` +
+          "the space's key and is not the space's root delegation",
+      ),
+    });
+    // Before genesis the key has issued nothing an open could present.
+    if (Engine.serverSeq(engine) === 0) return refusal(issuers.indexOf(space));
+    if (!this.#spaceKeyRetiredIn(engine, space)) return {};
+    const misplaced = issuers.findIndex((issuer, i) =>
+      issuer === space && i > 0
+    );
+    if (misplaced !== -1) return refusal(misplaced);
+    const state = this.#aclState(engine, space);
+    const recorded = Engine.recordedRootDelegation(engine);
+    const [root] = proofs;
+    if (
+      state.kind !== "valid" || state.acl[space] !== "OWNER" ||
+      !hasRootDelegationShape(root) ||
+      (recorded !== undefined && recorded !== root.cid)
+    ) {
+      return refusal(0);
+    }
+    return recorded === undefined ? { record: root.cid } : {};
   }
 
   /**
@@ -5408,6 +5612,12 @@ export class Server {
         "The session's principal is no longer a delegating principal",
       );
     }
+    if (this.#onRetiredKey(engine, session)) {
+      return toError(
+        "AuthorizationError",
+        `The key of space ${space} signs nothing after the space's genesis`,
+      );
+    }
     // The delegated READ binding (OW31, READ side RULED 2026-08-19): a
     // bound session's READ-class decisions resolve as the ACTING user
     // (the space's owner). WRITE and OWNER requirements resolve against
@@ -5534,6 +5744,17 @@ export class Server {
             `${declaration.intent} intent`,
         );
       }
+    }
+    // The root delegation is the space key's own statement in the one commit
+    // it makes, so no session intent stands beside it.
+    if (
+      commit.rootDelegation !== undefined &&
+      !isSpaceKeyAclGenesis(engine, space, principal, commit)
+    ) {
+      return toError(
+        "AuthorizationError",
+        "A root delegation requires space-key ACL genesis",
+      );
     }
     // A commit that writes a deletion tombstone is held to INV-12's shape
     // and INV-15's clauses in every mode, `off` included, and to nothing
@@ -5749,6 +5970,7 @@ export class Server {
       this.#bindToNewOwner(session, engine);
     }
     this.#revokeDeauthorizedSessions(engine, space, writerSessionId);
+    this.#revokeRetiredKeySessionsElsewhere(engine, space);
     this.#noticeAdmissions(engine, space);
     // A space that rests on `space` may hold an instance of an actor the
     // list no longer grants, so each pulls again before it rests on.
@@ -5776,6 +5998,33 @@ export class Server {
       sessionId: "invite-service",
       writes: [{ id: SPACE_INVITES_REVISION_DOC_ID, scopeKey: "space" }],
     });
+  }
+
+  /**
+   * Revokes the sessions `space`'s key opened as itself in the other spaces
+   * this server holds, once the space's genesis has retired that key: they
+   * were admitted before the key was retired, and it now signs nothing. The
+   * key's sessions on `space` itself are {@link #revokeDeauthorizedSessions}'s.
+   */
+  #revokeRetiredKeySessionsElsewhere(
+    engine: Engine.Engine,
+    space: string,
+  ): void {
+    if (!this.#spaceKeyRetiredIn(engine, space)) return;
+    for (const session of this.#sessions.sessionsForPrincipal(space)) {
+      if (
+        session.space === space || session.capabilityPrincipal !== undefined ||
+        session.actingPrincipal !== undefined
+      ) continue;
+      this.#sessions.remove(session.space, session.id);
+      if (session.ownerConnectionId !== null) {
+        this.#connections.get(session.ownerConnectionId)?.revokeSession(
+          session.space,
+          session.id,
+          "unauthorized",
+        );
+      }
+    }
   }
 
   /**
@@ -5824,14 +6073,18 @@ export class Server {
         }
         continue;
       }
-      const capability = this.#capabilityFor(
+      // A session on a retired key is not told of a later grant: only an
+      // owner naming the space's own DID OWNER, which makes its key a
+      // person's, would admit the key again, and then through a new open.
+      const retired = this.#onRetiredKey(engine, session);
+      const capability = retired ? null : this.#capabilityFor(
         engine,
         space,
         session.capabilityPrincipal ?? session.actingPrincipal ??
           session.principal,
       );
       if (capability !== null && isCapable(capability, "READ")) continue;
-      if (session.actingPrincipal === undefined) {
+      if (session.actingPrincipal === undefined && !retired) {
         this.#awaitAdmission(
           session.ownerConnectionId,
           space,
@@ -6393,8 +6646,12 @@ export class Server {
    * move of the ledger's revision document (`SPACE_INVITES_REVISION_DOC_ID`).
    */
   async invite(request: InviteRequest): Promise<InviteResult["result"]> {
+    // A retired space key is no principal (`#retiredKeyRefusal`), so it
+    // neither issues nor redeems an invitation. Asked before the space's
+    // publication lock, which another server's answer would hold.
+    const retired = await this.spaceKeyRetired(request.principal);
     return await this.#withSpacePublicationLock(request.space, async () => {
-      if (!(await this.#spaceStoreExists(request.space))) {
+      if (!(await this.#spaceStoreExists(request.space)) || retired) {
         throw new SpaceInviteError(
           request.operation === "redeem" || request.operation === "preview"
             ? "invite-unavailable"
@@ -7584,6 +7841,40 @@ export class Server {
   }
 
   /**
+   * Whether an open by `principal` is told what this server knows of the
+   * space's key, admitted or refused: a service or delegating principal is,
+   * since a server asking about the key opens the space as one.
+   */
+  #isToldOfSpaceKeys(principal: string | undefined): boolean {
+    return principal !== undefined &&
+      (this.#isServicePrincipal(principal) ||
+        this.#isDelegatingPrincipal(principal));
+  }
+
+  /**
+   * The principal `message` authenticates, for an open refused before its
+   * authentication is judged, or `undefined` where it authenticates none. It
+   * uses up no challenge.
+   */
+  async #openerOf(
+    message: SessionOpenRequest,
+    connection: Connection,
+  ): Promise<string | undefined> {
+    const named = message.principal;
+    if (named !== undefined) {
+      return connection.hasPrincipal(named) ? named : undefined;
+    }
+    try {
+      return await this.options.authorizeSessionOpen(
+        message,
+        connection.sessionOpenAuthContext(message),
+      );
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Opens a session or resumes one. `publish`, when given, receives the
    * response to a resume whose catch-up carries documents, in the step that
    * records them as delivered (`PublishFrame`).
@@ -7609,7 +7900,21 @@ export class Server {
       if (deleted !== null) {
         // Any session still open on the space learns of the deletion too.
         this.noticeDeletedSpace(message.space);
-        return respondTypedError<SessionOpenResult>(message.requestId, deleted);
+        const told = this.#isToldOfSpaceKeys(
+          await this.#openerOf(message, connection),
+        );
+        return respondTypedError<SessionOpenResult>(
+          message.requestId,
+          told
+            ? {
+              ...deleted,
+              spaceKey: this.#spaceKeyStanding(
+                await this.#openEngine(message.space),
+                message.space,
+              ),
+            }
+            : deleted,
+        );
       }
       // An open naming a principal rests on the connection's authentication
       // of it, and uses no challenge.
@@ -7669,6 +7974,7 @@ export class Server {
           );
         }
       }
+      const toldOfSpaceKey = this.#isToldOfSpaceKeys(principal);
       // Mode A: a DID with no store here names a space nobody has created
       // here. Its own key may create it, and so may a delegating principal's
       // owner-bound open: a serving runtime that reaches the space before
@@ -7688,7 +7994,11 @@ export class Server {
             this.#isDelegatingPrincipal(principal))) ||
           this.options.createsSpace?.(message.space) === false)
       ) {
-        throw authorizationError("Routed memory request denied");
+        // A space with no store has no history, so its key is not retired.
+        return respondTypedError<SessionOpenResult>(message.requestId, {
+          ...toError("AuthorizationError", "Routed memory request denied"),
+          ...(toldOfSpaceKey ? { spaceKey: "active" as const } : {}),
+        });
       }
       const engine = await this.#openEngine(message.space);
       if (!connection.allowsRoutedOpen(message.space, named)) {
@@ -7752,9 +8062,7 @@ export class Server {
       // refused the same way everywhere; a server whose policy admits none
       // refuses every chain, so no client learns anything from one it
       // presents to the wrong server.
-      let capabilityPrincipal: string | undefined;
-      let chainIssuers: readonly string[] | undefined;
-      let delegationEnd: number | undefined;
+      let chain: VerifiedProofChain | undefined;
       if (presentsChain) {
         if (!this.#admitsDelegations()) {
           throw authorizationError(
@@ -7768,7 +8076,7 @@ export class Server {
               "binding cannot both be presented",
           );
         }
-        const chain = await verifySessionOpenProofs(message, {
+        chain = await verifySessionOpenProofs(message, {
           space: message.space,
           principal,
           nowSeconds: this.nowSeconds(),
@@ -7785,9 +8093,20 @@ export class Server {
               "(04-protocol.md §4.3.13)",
           );
         }
-        capabilityPrincipal = chain?.rootIssuer;
-        chainIssuers = chain?.issuers;
-        delegationEnd = chain?.expiresAt;
+      }
+      // Ahead of an invitation's redemption, which writes.
+      const retiredKey = await this.#retiredKeyRefusal(
+        engine,
+        message.space,
+        principal,
+        chain?.issuers ?? [],
+      );
+      if (retiredKey !== null) {
+        this.aclStats.denied += 1;
+        return respondTypedError<SessionOpenResult>(
+          message.requestId,
+          retiredKey,
+        );
       }
       // An invitation the open carries is redeemed as the open's principal
       // before its grant is checked, so the grant it confers admits this
@@ -7811,10 +8130,13 @@ export class Server {
         }
         redemption = redeemed.receipt;
       }
+      const spaceKey = toldOfSpaceKey
+        ? this.#spaceKeyStanding(engine, message.space)
+        : undefined;
       const deny = this.#authorizeMessageWithEngine(
         engine,
         message.space,
-        capabilityPrincipal ?? actingPrincipal ?? principal,
+        chain?.rootIssuer ?? actingPrincipal ?? principal,
         "READ",
         actingAs === "space-owner",
       );
@@ -7825,7 +8147,10 @@ export class Server {
         if (actingAs === undefined && !presentsChain) {
           this.#awaitAdmission(connection.id, message.space, principal);
         }
-        return respondTypedError<SessionOpenResult>(message.requestId, deny);
+        return respondTypedError<SessionOpenResult>(
+          message.requestId,
+          spaceKey === undefined ? deny : { ...deny, spaceKey },
+        );
       }
       const requestedRoot = message.session.genesisRoot;
       if (
@@ -7885,7 +8210,7 @@ export class Server {
             this.#authorizeMessageWithEngine(
                 engine,
                 message.space,
-                capabilityPrincipal ?? principal,
+                chain?.rootIssuer ?? principal,
                 "WRITE",
               ) === null;
           if (mayWrite) {
@@ -7933,6 +8258,16 @@ export class Server {
           toError("SessionError", "The connection closed during admission"),
         );
       }
+      // Last before the session opens, with no wait between, since what it
+      // returns to record is recorded once the session has opened.
+      const root = this.#rootDelegationCheck(engine, message.space, chain);
+      if ("refusal" in root) {
+        this.aclStats.denied += 1;
+        return respondTypedError<SessionOpenResult>(
+          message.requestId,
+          root.refusal,
+        );
+      }
       const priorOwner = message.session.sessionId === undefined
         ? undefined
         : this.#sessions.get(message.space, message.session.sessionId)
@@ -7950,9 +8285,9 @@ export class Server {
           actingPrincipal,
           connection.routed,
           connection.elidedVerdicts,
-          capabilityPrincipal,
+          chain?.rootIssuer,
           connection.inProcess,
-          chainIssuers,
+          chain?.issuers,
         );
       } catch (error) {
         // Record the refused resume together with its session and connection.
@@ -7969,6 +8304,9 @@ export class Server {
         }
         throw error;
       }
+      if (root.record !== undefined) {
+        Engine.recordRootDelegation(engine, root.record);
+      }
       this.#decideOwnKey(opened.state, engine);
       const openSpan = tracer.startSpan("memory.session.open");
       openSpan.setAttribute("space.did", message.space);
@@ -7984,7 +8322,7 @@ export class Server {
           message.space,
           opened.sessionId,
           principal,
-          delegationEnd,
+          chain?.expiresAt,
         );
         const admitted = opened.state;
         admitted.routedAuthority = () =>
@@ -7996,7 +8334,7 @@ export class Server {
           message.space,
           opened.sessionId,
           named,
-          delegationEnd,
+          chain?.expiresAt,
         );
       }
       if (opened.revokedConnectionId !== undefined) {
@@ -8112,6 +8450,7 @@ export class Server {
             ...(this.#aclMode() === "enforce"
               ? { accessListsEnforced: true as const }
               : {}),
+            ...(spaceKey === undefined ? {} : { spaceKey }),
             sessionOpen: nextSessionOpen,
             ...(this.options.serverBuild
               ? { serverBuild: this.options.serverBuild }
@@ -8950,6 +9289,27 @@ export class Server {
         }
         this.#attributeSpan(span, session);
         try {
+          // A genesis's root delegation is verified before the store is
+          // opened, so the record of it below holds only one whose signature
+          // verified, issued by the space's own key over the space.
+          // Only the space's own key can make the genesis that admits one, so
+          // no other session's is verified; `#validateAclCommit` refuses it.
+          let rootDelegation: string | undefined;
+          if (
+            message.commit.rootDelegation !== undefined &&
+            session.principal === message.space
+          ) {
+            const root = message.commit.rootDelegation instanceof FabricBytes
+              ? await rootDelegationOf(message.commit.rootDelegation.slice())
+              : undefined;
+            if (root === undefined || root.payload.iss !== message.space) {
+              return respondTypedError<Engine.AppliedCommit>(
+                message.requestId,
+                toError("ProtocolError", "Invalid root delegation"),
+              );
+            }
+            rootDelegation = root.cid;
+          }
           const engine = await this.#openEngine(message.space);
           // The session may be revoked or replaced while `#openEngine()`
           // awaits.
@@ -8982,17 +9342,23 @@ export class Server {
             message.commit.operations,
             message.space,
           );
-          const routedDeny = session.routedAuthority?.() === false
+          const sessionDeny = session.routedAuthority?.() === false
             ? toError("SessionRevokedError", "Routed memory authority ended")
             : this.#bindingEnded(session)
             ? toError(
               "SessionRevokedError",
               "The session's principal is no longer a delegating principal",
             )
+            : this.#onRetiredKey(engine, session)
+            ? toError(
+              "AuthorizationError",
+              `The key of space ${message.space} signs nothing after the ` +
+                "space's genesis",
+            )
             : null;
           // The session's own principal is asked as well as a chain's root,
           // so a peer the host has since made read-only commits nothing.
-          const deny = routedDeny ??
+          const deny = sessionDeny ??
             (this.#isReadOnlyPeer(session.principal)
               ? readOnlyPeerRefusal(session.principal!)
               : this.#authorizeCommitWithEngine(
@@ -9096,6 +9462,12 @@ export class Server {
                         engine,
                         applied.seq,
                       );
+                    }
+                    // A genesis that names its root delegation, which
+                    // `#validateAclCommit` has admitted, records it with
+                    // the commit.
+                    if (rootDelegation !== undefined) {
+                      Engine.recordRootDelegation(engine, rootDelegation);
                     }
                     // An issuer the list no longer names an owner cannot
                     // honor their invitations: retired here, in the

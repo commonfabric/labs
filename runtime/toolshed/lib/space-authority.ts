@@ -35,6 +35,7 @@ import {
   isACL,
   isCapable,
 } from "@commonfabric/memory/acl";
+import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import type { DID, MemorySpace } from "@commonfabric/memory/interface";
 import { spaceStorePath } from "@commonfabric/memory/v2/dump";
 import {
@@ -106,6 +107,14 @@ export interface SpaceAuthorityDeps {
   readAcl?: (space: string) => Promise<unknown>;
 
   /**
+   * Whether `did` is the retired key of a space, which signs nothing any more
+   * (`Server.spaceKeyRetired`), so that a caller signing with it is refused
+   * here as its sessions are there. Another toolshed holding that space is
+   * asked only when `askElsewhere`.
+   */
+  spaceKeyRetired: (did: string, askElsewhere: boolean) => Promise<boolean>;
+
+  /**
    * The deployment's `MEMORY_ACL_MODE`. Load-bearing for the operator-write
    * PREDICTION only: the memory server short-circuits authorization entirely
    * when this is `off` (`#authorizeMessageWithEngine`), so predicting a denial
@@ -167,6 +176,30 @@ export type SpaceWriterAuthority =
 export const ACL_UNREADABLE_MESSAGE =
   "Could not read the space's ACL. Try again.";
 
+/**
+ * Helper for the authorization checks, which returns why `callerDid` is
+ * refused for being a retired space key, or for a question about its key
+ * that could not be answered, or `undefined` when neither holds. Another
+ * toolshed is asked about the key only when the access list `named` the
+ * caller, as the memory server asks.
+ */
+async function retiredSpaceKey(
+  deps: SpaceAuthorityDeps,
+  callerDid: string,
+  named: boolean,
+): Promise<string | undefined> {
+  if (deps.serviceDids.includes(callerDid)) return undefined;
+  try {
+    return await deps.spaceKeyRetired(callerDid, named)
+      ? "caller signs with a space's retired key, which signs nothing after genesis"
+      : undefined;
+  } catch (error) {
+    return `could not tell whether the caller's key is retired: ${
+      describeFailure(error)
+    }`;
+  }
+}
+
 /** The denial for a space whose ACL could not be read. */
 const unreadable = (
   logDetail: string,
@@ -206,14 +239,15 @@ async function readSpaceAcl(
 }
 
 /**
- * Authorize `callerDid` to write into `space`: the memory server's own
- * answer for an authored commit, with the wildcard grant and the service
- * principals it honors. A deployment with ACL enforcement off admits every
- * caller the way its memory server does.
+ * Authorize `callerDid` to write into `space`: the memory server's own answer
+ * for an authored commit, with the wildcard grant and the service principals it
+ * honors. A deployment with ACL enforcement off admits every caller the way its
+ * memory server does.
  *
- * Like {@link authorizeSpaceOwner}, one denial covers a malformed DID, a
- * space this deployment does not host, an absent or malformed ACL, and a
- * caller without a grant, so the answer is not an existence oracle over
+ * Like {@link authorizeSpaceOwner}, one denial covers a malformed DID, a space
+ * this deployment does not host, an absent or malformed ACL, a caller without a
+ * grant, and a caller signing with a space's retired key, or whose key's
+ * standing could not be learned, so the answer is not an existence oracle over
  * the deployment's spaces; the distinguishing detail is logged. A read of the
  * ACL that failed is `acl-unreadable`, which decides nothing; it follows the
  * hosting check, so it says no more than that the space is hosted here, and
@@ -242,6 +276,12 @@ export async function authorizeSpaceWriter(
   }
   const { acl } = read;
   if (acl === null) return deny("space has no ACL (never initialized)");
+  const retired = await retiredSpaceKey(
+    deps,
+    callerDid,
+    acl[callerDid as DID] !== undefined,
+  );
+  if (retired !== undefined) return deny(retired);
   const role = spaceReaderRole(acl, callerDid, deps.serviceDids);
   if (role !== "owner" && role !== "writer") {
     return deny(`caller role on ${space} is ${role ?? "none"}, need writer`);
@@ -280,16 +320,17 @@ export function assertWritesConfinedTo(
  * Authorize `callerDid` to administer ingest channels on `space`, and confirm
  * this deployment could actually write there.
  *
- * WHAT IS DELIBERATELY INDISTINGUISHABLE. `not-owner` covers five states: a
+ * WHAT IS DELIBERATELY INDISTINGUISHABLE. `not-owner` covers six states: a
  * malformed space DID, a space this deployment does not host, a space with no
- * ACL, a space whose ACL is malformed/ownerless, and a space where the caller
- * simply is not an owner. Splitting them would hand any keypair holder an
- * existence oracle over the deployment's entire space inventory — and since
- * space DIDs are non-secret and (on some deployments) derivable, that inventory
- * is exactly the metadata worth protecting. Collapsing them costs nothing,
- * because in all five states the sentence "you are not an owner of that space"
- * is literally true, and all five fail closed. The distinguishing detail is
- * always logged.
+ * ACL, a space whose ACL is malformed/ownerless, a space where the caller
+ * simply is not an owner, and a caller signing with a space's retired key, or
+ * whose key's standing could not be learned. Splitting them would hand any
+ * keypair holder an existence oracle over the deployment's entire space
+ * inventory — and since space DIDs are non-secret and (on some deployments)
+ * derivable, that inventory is exactly the metadata worth protecting.
+ * Collapsing them costs nothing, because in all six states the caller holds no
+ * owner authority this deployment honors, and all six fail closed. The
+ * distinguishing detail is always logged.
  *
  * WHAT IS DELIBERATELY DISTINGUISHABLE, AND WHY THAT IS SAFE. `operator-denied`
  * fires when the toolshed operator cannot even READ the target space's ACL, so
@@ -367,6 +408,8 @@ export async function authorizeSpaceOwner(
       `caller holds ${acl[callerDid as DID] ?? "no"} grant, not OWNER`,
     );
   }
+  const retired = await retiredSpaceKey(deps, callerDid, true);
+  if (retired !== undefined) return deny(retired);
 
   // The caller has now proven ownership, so deployment detail below is theirs
   // by right. Skipped entirely unless the deployment actually enforces — see

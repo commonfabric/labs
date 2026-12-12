@@ -12,6 +12,7 @@ import {
   taggedHashStringOf,
   valueEqualByWalk,
 } from "@commonfabric/data-model";
+import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import { internSchema } from "@commonfabric/data-model-schema";
 import {
   verifySchemaDocument,
@@ -62,6 +63,7 @@ import {
   getServerExecutionConfig,
   identityOfScopeKey,
   isScopeKey,
+  isSpaceKeyStanding,
   type MemoryProtocolFlags,
   type OperationFieldQuery,
   type OperationFieldSnapshot,
@@ -77,6 +79,7 @@ import {
   type SessionReport,
   type SessionSync,
   type SessionSyncUpsert,
+  type SpaceKeyStanding,
   type SqliteDbRef,
   type SqliteOperation,
   type SqliteParamsWire,
@@ -2456,7 +2459,9 @@ export class StorageManager implements IStorageManager {
    * declares the same root and kind, which the server holds the commit to.
    * The commit reads the document at sequence zero, so it lands only on a
    * space with no history. The memory client resubmits the identical commit
-   * after a lost connection until the server confirms or refuses it. The key
+   * after a lost connection until the server confirms or refuses it, and a
+   * commit that fails is checked once by opening the space as this manager:
+   * a space with history at the DID is the one this call created. The key
    * is held by nothing but this call, and is dropped when the call returns;
    * on a shared connection its authentication is released too, since a router
    * counts each principal a connection holds against the connection.
@@ -2473,12 +2478,11 @@ export class StorageManager implements IStorageManager {
       spaceKind?: string;
     } = {},
   ): Promise<MemorySpace> {
-    const { space } = await this.#createSpaceAs(
+    return await this.#createSpaceAs(
       await Identity.generate(),
       () => acl,
       genesis,
     );
-    return space;
   }
 
   /** @inheritDoc */
@@ -2501,41 +2505,43 @@ export class StorageManager implements IStorageManager {
       }
     }
     const key = await Identity.generate();
-    const { space, delegation } = await this.#createSpaceAs(
+    // The one thing the key signs besides its genesis commit, which names
+    // it, so that the server refuses any other delegation the key's DID
+    // appears to issue.
+    const delegation = await issueDelegation(key, {
+      aud: options.delegateTo,
+      sub: key.did(),
+      cmd: "/memory",
+      pol: [],
+    });
+    // This manager holds the delegation from here on, so its own sessions
+    // on the new space act under the space's grant, the one that confirms a
+    // genesis whose answer was lost among them.
+    await this.#sessionFactory.addDelegationChain?.([delegation.bytes]);
+    const space = await this.#createSpaceAs(
       key,
       (space) => ({ ...options.grants, [space]: "OWNER" }),
       options,
-      // The key signs the delegation after its genesis commit is confirmed
-      // and before it is dropped: the one other thing it ever signs.
-      () =>
-        issueDelegation(key, {
-          aud: options.delegateTo,
-          sub: key.did(),
-          cmd: "/memory",
-          pol: [],
-        }),
+      delegation.bytes,
     );
-    // This manager holds the delegation from here on, so its own sessions
-    // on the new space act under the space's grant.
-    await this.#sessionFactory.addDelegationChain?.([delegation.bytes]);
     return { space, delegation: delegation.bytes };
   }
 
   /**
    * Helper for `createSpace()` and `createSelfOwnedSpace()`: creates the
-   * space `key` names, with `acl(space)` as its genesis access list and
-   * `genesis` as its declarations, and returns what `afterGenesis` signs
-   * with the key once the commit is confirmed, before the key is released.
+   * space `key` names, with `acl(space)` as its genesis access list,
+   * `genesis` as its declarations, and `rootDelegation`, when given, as the
+   * bytes of the space's root delegation, and returns the space's DID.
    */
-  async #createSpaceAs<T>(
+  async #createSpaceAs(
     key: Identity,
     acl: (space: MemorySpace) => ACL,
     genesis: {
       root?: GenesisRoot | ((space: MemorySpace) => GenesisRoot);
       spaceKind?: string;
     },
-    afterGenesis?: () => Promise<T>,
-  ): Promise<{ space: MemorySpace; delegation: T }> {
+    rootDelegation?: Uint8Array,
+  ): Promise<MemorySpace> {
     const space = key.did() as MemorySpace;
     const { spaceKind } = genesis;
     const root = typeof genesis.root === "function"
@@ -2551,7 +2557,6 @@ export class StorageManager implements IStorageManager {
       key,
       { sessionId: crypto.randomUUID(), ...declarations },
     );
-    let delegation: T | undefined;
     try {
       if (root !== undefined && client.serverFlags?.genesisRoot !== true) {
         throw new Error("Host does not support genesis root reservations");
@@ -2562,7 +2567,7 @@ export class StorageManager implements IStorageManager {
       // A space whose authority is a delegation is one nobody can open on
       // a host that admits no chain, so none is created there.
       if (
-        afterGenesis !== undefined &&
+        rootDelegation !== undefined &&
         client.serverFlags?.sessionOpenProofs !== true
       ) {
         throw new Error(
@@ -2572,6 +2577,9 @@ export class StorageManager implements IStorageManager {
       }
       const commit = session.transact({
         ...declarations,
+        ...(rootDelegation === undefined
+          ? {}
+          : { rootDelegation: new FabricBytes(rootDelegation) }),
         localSeq: 1,
         reads: {
           confirmed: [{ id: aclId, path: toDocumentPath([]), seq: 0 }],
@@ -2584,8 +2592,15 @@ export class StorageManager implements IStorageManager {
         }],
       });
       this.trackPendingCommit(commit);
-      await commit;
-      if (afterGenesis !== undefined) delegation = await afterGenesis();
+      try {
+        await commit;
+      } catch (error) {
+        // The commit can land while its answer is lost and its session, as
+        // the space's key, is then refused on reconnecting. A space with
+        // history at this DID is this one, since only its key could make
+        // its genesis.
+        if (!(await this.#hasHistory(space))) throw error;
+      }
     } finally {
       try {
         await client.close();
@@ -2601,7 +2616,31 @@ export class StorageManager implements IStorageManager {
         );
       }
     }
-    return { space, delegation: delegation as T };
+    return space;
+  }
+
+  /**
+   * Whether `space` has history, as a session this manager opens on it now
+   * finds it. A refusal that its stored access list decided, which carries the
+   * list's `aclRevision`, is history too, since a space's genesis is what
+   * writes the first list. Any other failure to open it is taken for none.
+   */
+  async #hasHistory(space: MemorySpace): Promise<boolean> {
+    let opened: OpenedSpaceSession;
+    try {
+      opened = await this.#createSession(space, this.as, {
+        sessionId: crypto.randomUUID(),
+        ...this.#sessionDescriptorFields(space),
+      });
+    } catch (error) {
+      return error instanceof Error &&
+        authorizationMarkersOf(error).aclRevision !== undefined;
+    }
+    try {
+      return opened.session.serverSeq > 0;
+    } finally {
+      await opened.client.close();
+    }
   }
 
   /**
@@ -2961,6 +3000,34 @@ export class StorageManager implements IStorageManager {
       return afresh?.kind;
     } finally {
       await client.close();
+    }
+  }
+
+  /** @inheritDoc */
+  async spaceKeyStanding(
+    space: MemorySpace,
+  ): Promise<SpaceKeyStanding> {
+    let opened: OpenedSpaceSession;
+    try {
+      // No binding or declaration: the open only asks, and creates nothing.
+      opened = await this.#createSession(space, this.as, {
+        sessionId: crypto.randomUUID(),
+      });
+    } catch (error) {
+      const told = error instanceof Error
+        ? Reflect.get(error, "spaceKey")
+        : undefined;
+      if (isSpaceKeyStanding(told)) return told;
+      throw error;
+    }
+    try {
+      const told = opened.session.spaceKey;
+      if (told === undefined) {
+        throw new Error(`The server holding ${space} says nothing of its key`);
+      }
+      return told;
+    } finally {
+      await opened.client.close();
     }
   }
 

@@ -73,6 +73,7 @@ describe("provider-routers", () => {
         operatorDid: "did:key:z6MkOperatorForProviderRouterTests",
         serviceDids: [],
         readAcl: () => Promise.resolve({ [signer.did()]: "OWNER" }),
+        spaceKeyRetired: () => Promise.resolve(false),
       }),
       stateKey: await oauthStateKey(signer),
     });

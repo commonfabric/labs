@@ -52,6 +52,7 @@ import type {
   SessionReadCeiling,
   SessionReport,
   SessionSyncUpsert,
+  SpaceKeyStanding,
   SqliteDbRef,
   SqliteOperation,
   SqliteParamsWire,
@@ -521,12 +522,13 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    * delegation its key issued to `delegateTo` before being dropped
    * (`docs/specs/profile-delegation.md`). Like `createSpace`, except that
    * the access list is `grants` plus the space's own DID as OWNER, no other
-   * principal being made owner, and that between the genesis commit and the
-   * key's end the key signs one delegation over the space to `delegateTo`,
-   * covering every memory command and never expiring. This manager holds
-   * that delegation from then on, so a session it opens as `delegateTo`
-   * presents it; the caller records it where the space's holder will find
-   * it again.
+   * principal being made owner, and that the key also signs one delegation
+   * over the space to `delegateTo`, covering every memory command and never
+   * expiring. The genesis commit carries that delegation as the space's root
+   * delegation, so that the server refuses any other delegation the space's
+   * key appears to have issued. This manager holds that delegation from
+   * then on, so a session it opens as `delegateTo` presents it; the caller
+   * records it where the space's holder will find it again.
    *
    * @throws If `grants` makes any principal OWNER, if the memory server
    *   does not advertise `sessionOpenProofs`, since a space nobody could
@@ -573,6 +575,19 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
    *   advertise `spaceKind`, which leaves the kind unknown rather than absent.
    */
   spaceKind?(space: MemorySpace): Promise<string | undefined>;
+
+  /**
+   * What the memory server holding `space` reports of its key
+   * (`SessionOpenResult.spaceKey`; `docs/specs/profile-delegation.md`, "The
+   * root delegation is recorded"), from an open of the space as this
+   * manager's signer, which the server tells only a service or delegating
+   * principal, admitted or refused.
+   * Optional: emulated/test managers may omit it.
+   *
+   * @throws If the server reports nothing of the key, whether the open was
+   *   admitted, refused, or failed.
+   */
+  spaceKeyStanding?(space: MemorySpace): Promise<SpaceKeyStanding>;
 
   /**
    * The flags the memory server serving `space` advertises, read from a

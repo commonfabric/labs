@@ -80,6 +80,7 @@ import {
   type SessionRevokedMessage,
   type SessionSync,
   type SpaceInviteRequest,
+  type SpaceKeyStanding,
   type SqliteDbRef,
   type SqliteParamsWire,
   type SqliteQueryReader,
@@ -1303,6 +1304,7 @@ export class Client {
       options.branch,
       options.forkBranch,
       result.accessListsEnforced === true,
+      result.spaceKey,
     );
     this.#spaces.add(session);
     // The server answered the open on a connection the client has since
@@ -1527,6 +1529,10 @@ export class Client {
       }
       if (result.error.deleted === true) {
         (error as Error & { deleted?: true }).deleted = true;
+      }
+      if (result.error.spaceKey !== undefined) {
+        (error as Error & { spaceKey?: SpaceKeyStanding }).spaceKey =
+          result.error.spaceKey;
       }
       serverVerdicts.add(error);
       throw error;
@@ -3722,6 +3728,7 @@ export class SpaceSession {
   readonly #forkBranch?: true;
   readonly #genesisRoot?: GenesisRoot;
   readonly #spaceKindIntent?: string;
+  #spaceKey?: SpaceKeyStanding;
   #declaredSpaceKind?: DeclaredSpaceKind;
   #accessListsEnforced: boolean;
   /** See the wire `SessionDescriptor.resumeKey`. */
@@ -3748,9 +3755,11 @@ export class SpaceSession {
     branch?: BranchName,
     forkBranch?: true,
     accessListsEnforced = false,
+    spaceKey?: SpaceKeyStanding,
   ) {
     this.#client = client;
     this.#accessListsEnforced = accessListsEnforced;
+    this.#spaceKey = spaceKey;
     this.#branch = branch;
     this.#forkBranch = forkBranch;
     this.#resumeKey = resumeKey;
@@ -3815,6 +3824,14 @@ export class SpaceSession {
    */
   get declaredSpaceKind(): DeclaredSpaceKind | undefined {
     return this.#declaredSpaceKind;
+  }
+
+  /**
+   * What the server holding the space knows of its own key, as the session's
+   * latest open reported (`SessionOpenResult.spaceKey`).
+   */
+  get spaceKey(): SpaceKeyStanding | undefined {
+    return this.#spaceKey;
   }
 
   /**
@@ -6056,6 +6073,7 @@ export class SpaceSession {
     this.#sessionToken = restored.sessionToken ?? this.#sessionToken;
     this.#declaredSpaceKind = declaredSpaceKindOf(restored);
     this.#accessListsEnforced = restored.accessListsEnforced === true;
+    this.#spaceKey = restored.spaceKey;
     this.#serverBuild = normalizeBuildMarker(restored.serverBuild);
     logger.debug("peer-build", () => [this.space, this.buildDiagnostics]);
     this.#noteResult(restored.serverSeq);

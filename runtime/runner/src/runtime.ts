@@ -1390,6 +1390,13 @@ export const delegationsCause = (
   space: MemorySpace,
 ): { delegations: MemorySpace } => ({ delegations: space });
 
+/**
+ * The id of the document under {@link delegationsCause} for `space`, which is
+ * the same in whichever space records it.
+ */
+export const delegationRecordId = (space: MemorySpace): URI =>
+  toURI(createRef({}, delegationsCause(space)));
+
 const delegationRecordSchema = {
   type: "object",
   properties: {

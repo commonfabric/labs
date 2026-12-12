@@ -34,4 +34,6 @@ export const deploymentSpaceAuthority = (): SpaceAuthorityDeps => ({
   aclMode: env.MEMORY_ACL_MODE,
   readAcl: async (space) =>
     (await memoryServer.readDocument(space, aclDocId(space)))?.value,
+  spaceKeyRetired: (did, askElsewhere) =>
+    memoryServer.spaceKeyRetired(did, askElsewhere),
 });

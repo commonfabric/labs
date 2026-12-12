@@ -38,6 +38,7 @@ const authorityOver = (runtime: Runtime): SpaceAuthorityDeps => ({
   runtime,
   operatorDid: "did:key:z6MkOperatorOfNoSpace",
   serviceDids: [],
+  spaceKeyRetired: () => Promise.resolve(false),
 });
 
 describe("ingest.utils", () => {

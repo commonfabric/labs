@@ -678,6 +678,12 @@ interface SessionOpenResult {
   // The kind the space's genesis commit declares; absent when it declares
   // none, or the space has no history yet.
   spaceKind?: string;
+  // To a service or delegating principal only: "retired" when the space's
+  // own key is retired (section 4.5.1), "person" when it is a person's for
+  // good, and "active" otherwise, so that another server can ask the one
+  // holding a key's space. A refusal of the open carries it too, a deleted
+  // space's included.
+  spaceKey?: "retired" | "person" | "active";
   // The redemption of the invitation the open carried.
   invite?: {
     outcome: "redeemed" | "already-redeemed";
@@ -2505,8 +2511,18 @@ Configured service DIDs hold implicit OWNER on every space, so they can
 initialize or repair ACL state, except a deleted space's. The exact space DID
 holds OWNER only while the space has no ACL document and no history, which is
 what genesis needs and all it needs; after that it holds what the ACL grants it,
-like any other principal. A space DID therefore cannot repair a malformed or
-retracted ACL, and cannot claim a populated space that has none. A valid ACL
+like any other principal, except where that key is not a person's identity.
+The key is a person's in a space that declares no kind, whose store records no
+root delegation, and whose current ACL or genesis ACL makes the space itself
+OWNER (a Home space) or that has no ACL. In every other space,
+outside `off`, the server refuses a `session.open` the space DID signs once the
+space has history, in that space or any other this server holds, and refuses
+every request of the session that DID opened to commit the genesis once the
+genesis has landed. It admits a delegation the space DID issued only in its own space and
+only as the space's root delegation ("Proof chains" below), so a kept, leaked
+or recovered space key grants nothing. A space DID therefore cannot repair a
+malformed or retracted ACL, and cannot claim a populated space that has none.
+A valid ACL
 mutation is a whole-document, space-scoped replacement on the default branch and
 must retain at least one concrete (non-`"*"`) OWNER, unless it deletes the
 space, as below. A patch, a document `delete`, a mixed ACL/data commit, and
@@ -2628,6 +2644,14 @@ reservation is held to the same rules
 ([`custom-space-roots.md`](../../features/custom-space-roots.md));
 [`space-kinds.md`](../../features/space-kinds.md) describes the kind.
 
+A space that owns itself also declares its root delegation in its genesis
+commit, in the commit's `rootDelegation` field: the bytes of the one delegation
+its key issues (`StorageManager.createSelfOwnedSpace`). The server admits the
+field only on the space-key ACL genesis, in every ACL mode, and refuses, with a
+`ProtocolError`, a value that is not a delegation the space's own key issued
+over the space, covering a session open, never expiring, and whose signature
+verifies. No session declares it, since the genesis is the key's own statement.
+
 The one space born on open is a Home space, whose DID is its user's own. When
 the active identity is the space DID and the space has no ACL document and no
 history, the storage manager's first mount writes `{ [space]: "OWNER" }` in a
@@ -2723,6 +2747,14 @@ The server, after authenticating the open's principal, checks that:
 - the proofs link, each `aud` being the next proof's `iss`, and the last `aud`
   is the open's principal
 - the open does not also carry the `actingAs` binding
+- outside `off`, no proof's `iss` is the retired key of a space this server
+  holds (a populated space whose key is not a person's identity), except, in
+  that key's own space, the space's root delegation, which
+  only a space whose ACL makes its own DID OWNER has: the one the genesis
+  commit declares, or, where it declares none, the first such proof an
+  admitted open presented, which the server records in the space's store
+  when it first checks one
+  ([`profile-delegation.md`](../profile-delegation.md#the-root-delegation-is-recorded))
 
 The structural checks run over the whole chain before any signature is
 verified, and a chain holds at most eight proofs, so a chain that fails them

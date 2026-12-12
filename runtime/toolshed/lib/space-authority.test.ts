@@ -138,6 +138,8 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
     operatorDid: operator.did(),
     serviceDids: [] as readonly string[],
     hostsSpace: () => true,
+    spaceKeyRetired: (target: string, askElsewhere: boolean) =>
+      server.spaceKeyRetired(target, askElsewhere),
   });
 
   beforeEach(async () => {
@@ -246,6 +248,94 @@ describe("authorizeSpaceOwner against real ACL enforcement", () => {
       details.add(denial.logDetail);
     }
     expect(details.size).toBe(3);
+  });
+
+  it("refuses a caller signing with the key of a space that owns itself and declares a kind, in that space and another, and admits one signing as a Home's", async () => {
+    // A profile-shaped space: its access list makes its own DID OWNER, and it
+    // declares a kind, so its key signs nothing after genesis.
+    await genesisAcl(factory, spaceIdentity, {
+      [space]: "OWNER",
+      [operator.did()]: "WRITE",
+    }, { spaceKind: "profile" });
+    // Another space that grants the profile's DID OWNER and everyone WRITE.
+    const other = await Identity.fromPassphrase("space-authority-other");
+    await genesisAcl(factory, other, {
+      [space]: "OWNER",
+      "*": "WRITE",
+    });
+    const denials = [
+      await authorizeSpaceOwner(deps(), space, space),
+      await authorizeSpaceWriter(deps(), space, space),
+      await authorizeSpaceOwner(deps(), other.did(), space),
+      await authorizeSpaceWriter(deps(), other.did(), space),
+    ];
+    for (const denial of denials) {
+      assert(!denial.ok);
+      expect(denial.kind).toBe("not-owner");
+      expect(denial.logDetail).toBe(
+        "caller signs with a space's retired key, which signs nothing after genesis",
+      );
+    }
+    // The wildcard still admits anyone else as a writer there.
+    expect((await authorizeSpaceWriter(deps(), other.did(), mallory.did())).ok)
+      .toBe(true);
+
+    // The same access list with no kind is a Home, whose key is its user's.
+    const home = await Identity.fromPassphrase("space-authority-home");
+    await genesisAcl(factory, home, {
+      [home.did()]: "OWNER",
+      [operator.did()]: "WRITE",
+    });
+    expect((await authorizeSpaceOwner(deps(), home.did(), home.did())).ok)
+      .toBe(true);
+    expect((await authorizeSpaceWriter(deps(), home.did(), home.did())).ok)
+      .toBe(true);
+  });
+
+  it("asks another toolshed about a caller's key only where the access list names the caller, and refuses a caller whose key it cannot learn about", async () => {
+    await genesisAcl(factory, spaceIdentity, {
+      [alice.did()]: "OWNER",
+      [operator.did()]: "WRITE",
+      "*": "WRITE",
+    });
+    const asked: [string, boolean][] = [];
+    const recording = {
+      ...deps(),
+      spaceKeyRetired: (target: string, askElsewhere: boolean) => {
+        asked.push([target, askElsewhere]);
+        return Promise.resolve(false);
+      },
+    };
+    expect((await authorizeSpaceWriter(recording, space, alice.did())).ok)
+      .toBe(true);
+    expect((await authorizeSpaceWriter(recording, space, mallory.did())).ok)
+      .toBe(true);
+    expect((await authorizeSpaceOwner(recording, space, alice.did())).ok)
+      .toBe(true);
+    expect(asked).toEqual([
+      [alice.did(), true],
+      [mallory.did(), false],
+      [alice.did(), true],
+    ]);
+
+    const failing = {
+      ...deps(),
+      spaceKeyRetired: () =>
+        Promise.reject(new Error("no route to the holder")),
+    };
+    for (
+      const denial of [
+        await authorizeSpaceWriter(failing, space, alice.did()),
+        await authorizeSpaceOwner(failing, space, alice.did()),
+      ]
+    ) {
+      assert(!denial.ok);
+      expect(denial.kind).toBe("not-owner");
+      expect(denial.logDetail).toContain(
+        "could not tell whether the caller's key is retired",
+      );
+      expect(denial.logDetail).toContain("no route to the holder");
+    }
   });
 
   it("admits an owner and a writer, and refuses a reader", async () => {

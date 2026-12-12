@@ -142,6 +142,7 @@ describe("oauth2-common", () => {
         runtime,
         operatorDid: operator.did(),
         serviceDids: ["did:key:z6MkServiceDidForOAuthTests"],
+        spaceKeyRetired: () => Promise.resolve(false),
         readAcl: async (space) => {
           if (space === signer.did()) {
             await onReadingAcl();
@@ -256,6 +257,7 @@ describe("oauth2-common", () => {
         runtime,
         operatorDid: operator.did(),
         serviceDids: [],
+        spaceKeyRetired: () => Promise.resolve(false),
       }),
       stateKey,
     });

@@ -6,6 +6,7 @@ import type {
   SchemaPathSelector,
 } from "@commonfabric/api";
 import { hashStringOf } from "@commonfabric/data-model";
+import type { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import {
   type EntityRef,
   getModernCellRepConfig,
@@ -1264,6 +1265,14 @@ export type ClientCommit = {
    */
   spaceKind?: string;
 
+  /**
+   * The one delegation the space's key issued, its root delegation, as its
+   * bytes, sealed with its access list. Admitted only on a space's genesis
+   * commit, and only when its signature verifies; see
+   * `docs/specs/profile-delegation.md`, "The root delegation is recorded".
+   */
+  rootDelegation?: FabricBytes;
+
   localSeq: number;
   reads: {
     confirmed: ConfirmedRead[];
@@ -1322,6 +1331,14 @@ export type SessionOpenResult = {
    * session whose latest open reported it.
    */
   accessListsEnforced?: true;
+
+  /**
+   * What the server holding the space knows of its own key, told to a
+   * service or delegating principal, so that another memory server can ask
+   * it (`docs/specs/profile-delegation.md`, "The root delegation is
+   * recorded"). Absent for any other opener.
+   */
+  spaceKey?: SpaceKeyStanding;
 
   /** A challenge the connection's next signed request may carry. */
   sessionOpen: SessionOpenAuthMetadata;
@@ -3166,7 +3183,31 @@ export type V2Error = {
    * `docs/specs/memory-v2/09-invariants.md`).
    */
   deleted?: true;
+
+  /**
+   * On a refusal of a `session.open` a service or delegating principal made,
+   * what `SessionOpenResult.spaceKey` would have said, so that a memory
+   * server learns it even of a space it may not read, or one deleted.
+   */
+  spaceKey?: SpaceKeyStanding;
 };
+
+/**
+ * What a memory server knows of a space's own key: `"retired"` when the
+ * space has history and its key is not a person's identity, so that the key
+ * signs nothing but the space's root delegation, and `"person"` when the key
+ * is a person's for good: the space's genesis made it its own OWNER, and the
+ * space declares no kind and records no root delegation, none of which ever
+ * changes. `"active"` is any other key: it is not retired now and may come to
+ * be, as before its space has history.
+ */
+export type SpaceKeyStanding = "retired" | "person" | "active";
+
+/** Whether `value` is a {@link SpaceKeyStanding}. */
+export const isSpaceKeyStanding = (
+  value: unknown,
+): value is SpaceKeyStanding =>
+  value === "retired" || value === "person" || value === "active";
 
 export type V2Result<Value> = { ok: Value } | { error: V2Error };
 

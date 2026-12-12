@@ -10,6 +10,7 @@ import {
   googleSigningKeys,
 } from "@/routes/ingest-push/gmail-push.config.ts";
 import { memoryEngineStoreUrl } from "@/routes/storage/memory-store-url.ts";
+import { memoryServer } from "@/routes/storage/memory.ts";
 import { createIngestChannelsRouter } from "./ingest-channels.handlers.ts";
 
 export default createIngestChannelsRouter({
@@ -21,6 +22,8 @@ export default createIngestChannelsRouter({
     .map((did) => did.trim())
     .filter((did) => did.length > 0),
   hostsSpace: hostsSpaceInStore(memoryEngineStoreUrl),
+  spaceKeyRetired: (did, askElsewhere) =>
+    memoryServer.spaceKeyRetired(did, askElsewhere),
   aclMode: env.MEMORY_ACL_MODE,
   apiUrl: env.API_URL,
   // Absent where Gmail push is off, and a mint carrying a proof is then

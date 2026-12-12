@@ -325,6 +325,8 @@ const DIRECTIVE_CASES: Array<[string, string, string | undefined]> = [
   ["cf space compact x --against ", "files", "*.sqlite"],
   ["cf space reap ", "files", "*.sqlite"],
   ["cf space reap x --live ", "files", "*.sqlite"],
+  ["cf space record-roots ", "dirs", undefined],
+  ["cf space record-roots x --in ", "files", undefined],
   ["cf space reset ", "dirs", undefined],
   ["cf inspect spaces --dir ", "dirs", undefined],
   ["cf profile repair-root --from-snapshot ", "dirs", undefined],

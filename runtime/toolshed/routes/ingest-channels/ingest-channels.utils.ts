@@ -120,6 +120,9 @@ export interface ControlDeps {
   serviceDids: readonly string[];
   hostsSpace: (space: string) => boolean;
 
+  /** See `SpaceAuthorityDeps.spaceKeyRetired`. */
+  spaceKeyRetired: (did: string, askElsewhere: boolean) => Promise<boolean>;
+
   /** See SpaceAuthorityDeps.aclMode — gates the operator-write prediction only. */
   aclMode?: "off" | "observe" | "enforce";
 
@@ -257,6 +260,7 @@ const authorize = async (
       operatorDid: deps.operatorDid,
       serviceDids: deps.serviceDids,
       hostsSpace: deps.hostsSpace,
+      spaceKeyRetired: deps.spaceKeyRetired,
       aclMode: deps.aclMode,
     },
     space,

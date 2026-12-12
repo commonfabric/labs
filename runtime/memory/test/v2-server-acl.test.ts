@@ -1134,7 +1134,7 @@ describe("v2-server-acl", () => {
       }
     });
 
-    it("refuses the space DID whatever its space's ACL does not grant it once genesis lands", async () => {
+    it("refuses the space DID's open once genesis lands, whatever its space's ACL grants it", async () => {
       const server = createAclServer(
         "memory://acl-enforce-space-after-genesis",
         {
@@ -1161,31 +1161,13 @@ describe("v2-server-acl", () => {
           )).ok,
         );
 
-        const holder = await connect(server);
-        const opened = await openSession(holder, space, space);
-        expectExists(opened.ok, "a `READ` grant admits the space DID's open");
-        expectExists(
-          (await graphQuery(holder, space, opened.ok.sessionId, `of:${space}`))
-            .ok,
-        );
-        const write = await transactSet(
-          holder,
-          space,
-          opened.ok.sessionId,
-          "of:doc:holder",
-          { holder: true },
-          1,
-        );
-        expect(write.error?.name).toBe("AuthorizationError");
-        const claim = await transactSet(
-          holder,
-          space,
-          opened.ok.sessionId,
-          `of:${space}`,
-          { [space]: "OWNER" },
-          2,
-        );
-        expect(claim.error?.name).toBe("AuthorizationError");
+        // The space's key is not a person's, so a grant to it admits nothing.
+        const granted = await openSession(await connect(server), space, space);
+        expect(granted.error).toEqual({
+          name: "AuthorizationError",
+          message: `The key of space ${space} signs nothing after the ` +
+            "space's genesis",
+        });
       } finally {
         await server.close();
       }
@@ -3049,7 +3031,7 @@ describe("v2-server-acl", () => {
       }
     });
 
-    it("admits the space DID's access beyond its space's ACL once genesis lands, and counts each would-deny", async () => {
+    it("refuses the space DID's open once genesis lands, and counts it as denied", async () => {
       const server = createAclServer(
         "memory://acl-observe-space-after-genesis",
         {
@@ -3063,23 +3045,12 @@ describe("v2-server-acl", () => {
           0,
         );
 
-        const holder = await connect(server);
-        const opened = await openSession(holder, space, space);
-        expectExists(opened.ok);
-        const afterOpen = server.aclStats.wouldDeny;
-        expect(afterOpen).toBeGreaterThan(0);
-
-        const write = await transactSet(
-          holder,
-          space,
-          opened.ok.sessionId,
-          "of:doc:holder",
-          { holder: true },
-          1,
-        );
-        expectExists(write.ok);
-        expect(server.aclStats.wouldDeny).toBeGreaterThan(afterOpen);
-        expect(server.aclStats.denied).toBe(0);
+        // `observe` refuses a space key that is not a person's as `enforce`
+        // does, before it would weigh the key's ungranted READ.
+        const refused = await openSession(await connect(server), space, space);
+        expect(refused.error?.name).toBe("AuthorizationError");
+        expect(server.aclStats.wouldDeny).toBe(0);
+        expect(server.aclStats.denied).toBe(1);
       } finally {
         await server.close();
       }
@@ -4835,7 +4806,14 @@ describe("v2-server-acl", () => {
             space,
             SERVICE,
           );
-          expect(opened.error).toEqual(deletedRefusal(space, seq));
+          // A server asking about the space's key is told of it; no one else is.
+          expect(opened.error).toEqual({
+            ...deletedRefusal(space, seq),
+            spaceKey: "retired",
+          });
+          expect(
+            (await openSession(await connect(server), space, ALICE)).error,
+          ).toEqual(deletedRefusal(space, seq));
         },
       );
     });

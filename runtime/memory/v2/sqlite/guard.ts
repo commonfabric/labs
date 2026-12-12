@@ -44,6 +44,7 @@ export const CORE_TABLE_NAMES: readonly string[] = [
   "execution_lease",
   "execution_outbox",
   "instance_name_mark",
+  "root_delegation",
   "_cf_commit_watermark",
 ];
 

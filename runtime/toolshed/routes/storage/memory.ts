@@ -1,7 +1,10 @@
 import { setModernCellRepConfig } from "@commonfabric/data-model/cell-rep";
 import * as FS from "@std/fs";
+import { isDID } from "@commonfabric/identity/did";
 
+import type { MemorySpace } from "@commonfabric/memory/interface";
 import { normalizeInviteHost } from "@commonfabric/memory/space-invites";
+import type { SpaceKeyStanding } from "@commonfabric/memory/v2";
 import { verifyConnectionAuthorization } from "@commonfabric/memory/v2/connection-auth";
 import * as MemoryServer from "@commonfabric/memory/v2/server";
 import { verifySessionOpenAuthorization } from "@commonfabric/memory/v2/session-open-auth";
@@ -275,6 +278,7 @@ export async function openMemory(
         ownsSpace: (space: string) => routerPolicy.owns(space),
         createsSpace: (space: string) => routerPolicy.creates(space),
         requireExplicitAcl: true,
+        spaceKeyStandingElsewhere,
       }
       : {}),
     documentCacheBudgetBytes: environment.MEMORY_DOCUMENT_CACHE_BUDGET_BYTES,
@@ -306,6 +310,41 @@ function didList(value: string): string[] {
 }
 
 export { memoryEngineStoreUrl };
+
+/**
+ * How this toolshed asks the toolshed holding a space what that space's key
+ * is (`spaceKeyStandingElsewhere`): through this toolshed's own runtime,
+ * which reaches every space's owner and is made after this server, so it is
+ * given here when it starts. Until then, such a question fails.
+ */
+let spaceKeyStandingAsker:
+  | ((space: MemorySpace) => Promise<SpaceKeyStanding>)
+  | undefined;
+
+/**
+ * What the toolshed holding `space` knows of its key, asked through the
+ * asker {@link askSpaceKeyStandingWith} set; `"active"` for a space that is
+ * no DID, which names no key that could be retired.
+ *
+ * @throws Until an asker is set.
+ */
+export function spaceKeyStandingElsewhere(
+  space: string,
+): Promise<SpaceKeyStanding> {
+  if (spaceKeyStandingAsker === undefined) {
+    throw new Error("This toolshed cannot yet ask another about a space's key");
+  }
+  return isDID(space)
+    ? spaceKeyStandingAsker(space)
+    : Promise.resolve("active");
+}
+
+/** Sets how this toolshed asks another about a space's key. */
+export function askSpaceKeyStandingWith(
+  asker: (space: MemorySpace) => Promise<SpaceKeyStanding>,
+): void {
+  spaceKeyStandingAsker = asker;
+}
 
 export const { server: memoryServer, memory } = await openMemory(
   env,

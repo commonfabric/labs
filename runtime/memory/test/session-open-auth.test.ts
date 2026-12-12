@@ -778,7 +778,11 @@ describe("verifySessionOpenProofs", () => {
     const root = await rootDelegation();
     expect(
       await verifySessionOpenProofs(signedOpen([root]), proofOptions()),
-    ).toEqual({ rootIssuer: space.did(), issuers: [space.did()] });
+    ).toMatchObject({
+      rootIssuer: space.did(),
+      issuers: [space.did()],
+      proofs: [{ cid: root.cid }],
+    });
   });
 
   it("returns the root issuer for a chain of two ending at the opener", async () => {
@@ -788,7 +792,11 @@ describe("verifySessionOpenProofs", () => {
         signedOpen(chain, bob),
         proofOptions(bob.did()),
       ),
-    ).toEqual({ rootIssuer: space.did(), issuers: [space.did(), alice.did()] });
+    ).toMatchObject({
+      rootIssuer: space.did(),
+      issuers: [space.did(), alice.did()],
+      proofs: chain.map(({ cid }) => ({ cid })),
+    });
   });
 
   it("returns the root issuer for an open naming an authenticated principal and carrying proofs alone", async () => {
@@ -802,7 +810,11 @@ describe("verifySessionOpenProofs", () => {
         },
         proofOptions(),
       ),
-    ).toEqual({ rootIssuer: space.did(), issuers: [space.did()] });
+    ).toMatchObject({
+      rootIssuer: space.did(),
+      issuers: [space.did()],
+      proofs: [{ cid: root.cid }],
+    });
   });
 
   it("throws naming the proof for a proof that does not decode", async () => {
@@ -920,9 +932,10 @@ describe("verifySessionOpenProofs", () => {
     const atExpiry = await rootDelegation({ exp: now });
     expect(
       await verifySessionOpenProofs(signedOpen([atExpiry]), proofOptions()),
-    ).toEqual({
+    ).toMatchObject({
       rootIssuer: space.did(),
       issuers: [space.did()],
+      proofs: [{ cid: atExpiry.cid }],
       expiresAt: now,
     });
   });
@@ -980,9 +993,10 @@ describe("verifySessionOpenProofs", () => {
         signedOpen(chain, bob),
         proofOptions(bob.did()),
       ),
-    ).toEqual({
+    ).toMatchObject({
       rootIssuer: space.did(),
       issuers: [space.did(), alice.did()],
+      proofs: chain.map(({ cid }) => ({ cid })),
       expiresAt: now + 200,
     });
   });

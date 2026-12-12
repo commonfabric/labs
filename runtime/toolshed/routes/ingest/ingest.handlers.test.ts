@@ -67,6 +67,7 @@ describe("ingest.handlers", () => {
           runtime,
           operatorDid: signer.did(),
           serviceDids: [],
+          spaceKeyRetired: () => Promise.resolve(false),
         }),
         serviceSpace: space,
       }),

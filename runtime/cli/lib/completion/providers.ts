@@ -1192,6 +1192,11 @@ const OPTION_VALUE_PROVIDERS: Readonly<Record<string, OptionProvider>> = {
     ["space reap"],
     () => Promise.resolve(directive({ kind: "files", glob: "*.sqlite" })),
   ),
+  // `cf space record-roots --in` names a file an earlier run wrote.
+  in: onlyOn(
+    ["space record-roots"],
+    () => Promise.resolve(directive({ kind: "files" })),
+  ),
 };
 
 /** The scope kinds `cf space compact --scope` restricts a selection to. */
@@ -1324,6 +1329,9 @@ const ARGUMENT_PROVIDERS: Readonly<Record<string, Provider>> = {
     Promise.resolve(directive({ kind: "files", glob: "*.sqlite" })),
   "space reap:store": () =>
     Promise.resolve(directive({ kind: "files", glob: "*.sqlite" })),
+  // `record-roots` takes memory stores, each a directory of space stores.
+  "space record-roots:store": () =>
+    Promise.resolve(directive({ kind: "dirs" })),
   // `verify`/`reset` take a clone directory built by `space clone`.
   "space verify:dir": () => Promise.resolve(directive({ kind: "dirs" })),
   "space reset:dir": () => Promise.resolve(directive({ kind: "dirs" })),

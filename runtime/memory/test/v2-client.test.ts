@@ -607,6 +607,101 @@ test("memory v2 client passes session.open handshake context to the auth factory
   }
 });
 
+/** A server that answers hello and answers each `session.open` with
+ * `answer`, a response's `ok` or `error`. */
+const sessionOpenAnswering = (
+  answer: { ok: FabricValue } | { error: FabricValue },
+): Transport => {
+  let receiver = (_payload: string) => {};
+  return {
+    send(payload: string): Promise<void> {
+      const message = decodeMemoryBoundary(payload) as {
+        type?: string;
+        requestId?: string;
+      };
+      if (message.type === "hello") {
+        receiver(encodeMemoryBoundary(HELLO_OK));
+      } else if (message.type === "session.open") {
+        receiver(encodeMemoryBoundary({
+          type: "response",
+          requestId: message.requestId!,
+          ...answer,
+        }));
+      }
+      return Promise.resolve();
+    },
+    close() {
+      return Promise.resolve();
+    },
+    setReceiver(next) {
+      receiver = next;
+    },
+    setCloseReceiver() {},
+  };
+};
+
+test("memory v2 client keeps what an admitted open reports of the space's key, and nothing when it reports none", async () => {
+  for (const spaceKey of ["retired", "person", "active", undefined] as const) {
+    const client = await connect({
+      transport: sessionOpenAnswering({
+        ok: {
+          sessionId: "session:space-key",
+          sessionToken: "token:space-key",
+          serverSeq: 3,
+          sessionOpen: sessionOpenFor("space-key"),
+          ...(spaceKey === undefined ? {} : { spaceKey }),
+        },
+      }),
+    });
+    try {
+      const session = await client.mount(
+        "did:key:z6Mk-memory-v2-client-space-key",
+        {},
+        () => undefined,
+      );
+      expect(session.spaceKey).toBe(spaceKey);
+    } finally {
+      await client.close();
+    }
+  }
+});
+
+test("memory v2 client puts on a refused open's error what the server reports of the space's key", async () => {
+  const refused = async (error: FabricValue) => {
+    const client = await connect({
+      transport: sessionOpenAnswering({ error }),
+    });
+    try {
+      return await client.mount(
+        "did:key:z6Mk-memory-v2-client-space-key-refused",
+        {},
+        () => undefined,
+      ).then(
+        () => undefined,
+        (thrown: unknown) => thrown,
+      );
+    } finally {
+      await client.close();
+    }
+  };
+
+  const retired = await refused({
+    name: "AuthorizationError",
+    message: "refused",
+    spaceKey: "retired",
+  });
+  expect(retired).toMatchObject({
+    name: "AuthorizationError",
+    spaceKey: "retired",
+  });
+  const silent = await refused({
+    name: "AuthorizationError",
+    message: "refused",
+  });
+  expect(silent).toMatchObject({ name: "AuthorizationError" });
+  expect(silent).not.toHaveProperty("spaceKey");
+});
+
 test("memory v2 client rotates session.open challenges between protected mounts", async () => {
   const audience = "did:key:z6Mk-memory-v2-client-rotate-audience";
   const server = new Server({

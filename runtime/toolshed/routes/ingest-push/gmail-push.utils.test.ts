@@ -83,6 +83,7 @@ describe("gmail-push.utils", () => {
         operatorDid: space,
         serviceDids: [],
         readAcl: (target) => Promise.resolve({ [target]: "OWNER" }),
+        spaceKeyRetired: () => Promise.resolve(false),
       },
       serviceSpace: space,
       keys,
