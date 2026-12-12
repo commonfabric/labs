@@ -23,33 +23,91 @@ fn operator_work(operator: &Operator) -> usize {
     }
 }
 
-fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
-    match operator {
-        Operator::Join { left, right, .. } => vec![left, right],
-        Operator::IndexedSearch { sources, .. } => {
-            sources.iter_mut().map(|source| &mut source.from).collect()
-        }
-        Operator::Union { sources }
-        | Operator::Apply { sources, .. }
-        | Operator::ApplyWithArguments { sources, .. } => sources.iter_mut().collect(),
-        Operator::Project { from, sources, .. } => std::iter::once(from).chain(sources).collect(),
-        Operator::Sort { from, .. }
-        | Operator::Lookup { from, .. }
-        | Operator::Filter { from, .. }
-        | Operator::Map { from, .. }
-        | Operator::Group { from, .. }
-        | Operator::Window { from, .. }
-        | Operator::PerRow { from, .. }
-        | Operator::PerRowRef { from, .. }
-        | Operator::Members { from, .. }
-        | Operator::Distinct { from, .. }
-        | Operator::TextSearch { from, .. }
-        | Operator::Nearest { from, .. }
-        | Operator::RecomputedSearch { from, .. } => vec![from],
-        Operator::Scan { .. }
-        | Operator::Input { .. }
-        | Operator::PointRead { .. }
-        | Operator::CollectionPointRead { .. } => vec![],
+/// Compares all operator fields except node numbers. Each corresponding
+/// edge contributes a pair of nodes to the same identity walk.
+fn corresponding(
+    consumer: &Operator,
+    producer: &Operator,
+    pending: &mut Vec<(NodeId, NodeId)>,
+) -> bool {
+    fn edge(a: &QueryEdge, b: &QueryEdge, pending: &mut Vec<(NodeId, NodeId)>) -> bool {
+        pending.push((a.node, b.node));
+        a.row_type == b.row_type
+    }
+
+    fn edges(a: &[QueryEdge], b: &[QueryEdge], pending: &mut Vec<(NodeId, NodeId)>) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| edge(a, b, pending))
+    }
+
+    fn indexed(
+        a: &[IndexedSearchSource],
+        b: &[IndexedSearchSource],
+        pending: &mut Vec<(NodeId, NodeId)>,
+    ) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(a, b)| {
+                let IndexedSearchSource {
+                    from,
+                    index,
+                    parts,
+                    project,
+                } = a;
+                edge(from, &b.from, pending)
+                    && *index == b.index
+                    && *parts == b.parts
+                    && *project == b.project
+            })
+    }
+
+    macro_rules! field {
+        ($a:ident, $b:ident) => {
+            $a == $b
+        };
+        ($a:ident, $b:ident, $check:ident) => {
+            $check($a, $b, pending)
+        };
+    }
+
+    // Exhaustive patterns make new variants and fields a compile-time decision.
+    macro_rules! compare {
+        ($($case:ident { $($name:ident $(: $check:ident)?),+ }),+ $(,)?) => {
+            match consumer {
+                $(Operator::$case { $($name),+ } => {
+                    $(({
+                        let Operator::$case { $name: other, .. } = producer else {
+                            return false;
+                        };
+                        field!($name, other $(, $check)?)
+                    }))&&+
+                }),+
+            }
+        };
+    }
+
+    compare! {
+        Scan { relation },
+        Input { input, arguments },
+        Lookup { from: edge, field },
+        Filter { from: edge, predicate },
+        Map { from: edge, function, sub_key },
+        Join { left: edge, right: edge, on, kind, site },
+        Group { from: edge, key, aggregates, site },
+        Window { from: edge, spec },
+        Union { sources: edges },
+        PerRow { from: edge, sub_plan },
+        PerRowRef { from: edge, pattern, sub_plan },
+        Members { from: edge, interface },
+        Apply { sources: edges, function },
+        Distinct { from: edge, key, site },
+        TextSearch { from: edge, index, text, mode, prefix },
+        Nearest { from: edge, index, target },
+        PointRead { relation, reference },
+        CollectionPointRead { collection, reference },
+        ApplyWithArguments { sources: edges, arguments, function, site },
+        IndexedSearch { sources: indexed, target, rows, function, site },
+        Project { from: edge, sources: edges, arguments, function, filter, first },
+        Sort { from: edge, compare },
+        RecomputedSearch { from: edge, target, function, direction },
     }
 }
 
@@ -686,16 +744,10 @@ impl QueryCheck<'_, '_> {
             require(consumer.row_type == producer.row_type, QueryIdentity)?;
             self.schema
                 .charge(operator_work(&consumer.operator) + operator_work(&producer.operator))?;
-            let mut normalized = consumer.operator.clone();
-            let mut upstream = producer.operator.clone();
-            let children = operator_edges(&mut normalized);
-            let upstream_children = operator_edges(&mut upstream);
-            require(children.len() == upstream_children.len(), QueryIdentity)?;
-            for (child, upstream_child) in children.into_iter().zip(upstream_children) {
-                pending.push((child.node, upstream_child.node));
-                child.node = upstream_child.node;
-            }
-            require(normalized == producer.operator, QueryIdentity)?;
+            require(
+                corresponding(&consumer.operator, &producer.operator, &mut pending),
+                QueryIdentity,
+            )?;
         }
 
         let mapped = |id: NodeId| {
@@ -1528,4 +1580,60 @@ impl VerifiedPlan<'_> {
         }
         Ok(())
     }
+}
+
+#[test]
+fn correspondence_pairs_sources_in_order_and_checks_their_metadata() {
+    let edge = |n| QueryEdge {
+        node: NodeId(n),
+        row_type: TypeId(3),
+    };
+    let project = |n, first| Operator::Project {
+        from: edge(n),
+        sources: vec![edge(n + 2), edge(n + 1)],
+        arguments: Vec::new(),
+        function: FunctionId(2),
+        filter: true,
+        first,
+    };
+    let mut pending = Vec::new();
+    assert!(corresponding(
+        &project(1, true),
+        &project(4, true),
+        &mut pending
+    ));
+    assert_eq!(
+        pending,
+        [
+            (NodeId(1), NodeId(4)),
+            (NodeId(3), NodeId(6)),
+            (NodeId(2), NodeId(5))
+        ]
+    );
+    assert!(!corresponding(
+        &project(1, true),
+        &project(4, false),
+        &mut Vec::new()
+    ));
+
+    let search = |n, index| Operator::IndexedSearch {
+        sources: vec![IndexedSearchSource {
+            from: edge(n),
+            index: SearchIndexId(index),
+            parts: vec![],
+            project: None,
+        }],
+        target: QueryArgument::Constant { id: ConstantId(7) },
+        rows: TypeId(3),
+        function: FunctionId(2),
+        site: SiteId([1; 32]),
+    };
+    pending.clear();
+    assert!(corresponding(&search(8, 2), &search(1, 2), &mut pending));
+    assert_eq!(pending, [(NodeId(8), NodeId(1))]);
+    assert!(!corresponding(
+        &search(8, 2),
+        &search(1, 3),
+        &mut Vec::new()
+    ));
 }

@@ -21,26 +21,27 @@ impl InstructionCheck<'_, '_, '_> {
                 })?;
                 0
             }
-            Operation::Not { value } => {
-                self.operand(*value, &TypeDef::Bool)?;
-                self.result(&TypeDef::Bool)?;
+            Operation::Not { value } => self.unary(*value, &TypeDef::Bool)?,
+            Operation::BoolEq { left, right }
+            | Operation::NumberArithmetic { left, right, .. }
+            | Operation::NumberCompare { left, right, .. }
+            | Operation::IntArithmetic { left, right, .. }
+            | Operation::IntCompare { left, right, .. } => {
+                use TypeDef::{Bool, Int, Number};
+                let (operand, result) = match operation {
+                    Operation::NumberArithmetic { .. } => (&Number, &Number),
+                    Operation::NumberCompare { .. } => (&Number, &Bool),
+                    Operation::IntArithmetic { op, .. } => {
+                        require(!matches!(op, Arithmetic::Power), InvalidNumericOperation)?;
+                        (&Int, &Int)
+                    }
+                    Operation::IntCompare { .. } => (&Int, &Bool),
+                    _ => (&Bool, &Bool),
+                };
+                self.operand(*left, operand)?;
+                self.operand(*right, operand)?;
+                self.result(result)?;
                 0
-            }
-            Operation::BoolEq { left, right } => {
-                self.binary(*left, *right, &TypeDef::Bool, &TypeDef::Bool)?
-            }
-            Operation::NumberArithmetic { left, right, .. } => {
-                self.binary(*left, *right, &TypeDef::Number, &TypeDef::Number)?
-            }
-            Operation::NumberCompare { left, right, .. } => {
-                self.binary(*left, *right, &TypeDef::Number, &TypeDef::Bool)?
-            }
-            Operation::IntArithmetic { op, left, right } => {
-                require(!matches!(op, Arithmetic::Power), InvalidNumericOperation)?;
-                self.binary(*left, *right, &TypeDef::Int, &TypeDef::Int)?
-            }
-            Operation::IntCompare { left, right, .. } => {
-                self.binary(*left, *right, &TypeDef::Int, &TypeDef::Bool)?
             }
             Operation::DecimalArithmetic {
                 op,
@@ -70,9 +71,9 @@ impl InstructionCheck<'_, '_, '_> {
                 self.result(&TypeDef::Bool)?;
                 0
             }
-            Operation::NumberNegate { value } => self.unary_numeric(*value, &TypeDef::Number)?,
-            Operation::IntNegate { value } => self.unary_numeric(*value, &TypeDef::Int)?,
-            Operation::DecimalNegate { value } => self.unary_numeric(
+            Operation::NumberNegate { value } => self.unary(*value, &TypeDef::Number)?,
+            Operation::IntNegate { value } => self.unary(*value, &TypeDef::Int)?,
+            Operation::DecimalNegate { value } => self.unary(
                 *value,
                 &TypeDef::Decimal {
                     scale: self.decimal(*value)?,
@@ -580,20 +581,7 @@ impl InstructionCheck<'_, '_, '_> {
         })
     }
 
-    fn binary(
-        &self,
-        left: ValueId,
-        right: ValueId,
-        operand: &TypeDef,
-        result: &TypeDef,
-    ) -> Check<u128> {
-        self.operand(left, operand)?;
-        self.operand(right, operand)?;
-        self.result(result)?;
-        Ok(0)
-    }
-
-    fn unary_numeric(&self, id: ValueId, ty: &TypeDef) -> Check<u128> {
+    fn unary(&self, id: ValueId, ty: &TypeDef) -> Check<u128> {
         self.operand(id, ty)?;
         self.result(ty)?;
         Ok(0)

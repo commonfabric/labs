@@ -13,13 +13,60 @@ else:
 class LayoutTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("wasm-tools"), "needs wasm-tools")
     def test_wasm_tools(self):
-        self.check_references(layout.WASM_TOOLS)
+        self.check_references(["wasm-tools", "strip", "--all"])
 
-    @unittest.skipUnless(shutil.which("wasm-dis") and shutil.which("wasm-as"), "needs Binaryen")
+    @unittest.skipUnless(shutil.which("wasm-as"), "needs Binaryen")
     def test_binaryen(self):
-        self.check_references(layout.BINARYEN)
+        self.check_references(["wasm-as", "--all-features", "-o", "-", "-"])
 
-    def check_references(self, tools):
+    def test_indices_crossing_one_byte_boundary(self):
+        # Both the call index and the size of the caller change LEB widths.
+        types = b"\x01\x04\x01\x60\x00\x00"
+        functions = b"\x03\x83\x01\x81\x01" + bytes(129)
+        others = b"\x02\x00\x0b" * 127
+        first = b"\x03\x00\x01\x0b"
+        before = b"\x00" + b"\x01" * 123 + b"\x10\x80\x01\x0b"
+        after = before[:-3] + b"\x00\x0b"
+
+        def module(code):
+            return layout.HEADER + types + functions + b"\x0a" + layout.frame(
+                b"\x81\x01" + code
+            )
+
+        source = module(first + others + b"\x80\x01" + before)
+        expected = module(b"\x7f" + after + others + first)
+        result = layout.reorder(source, lambda refs, bodies: list(reversed(range(129))))
+        self.assertEqual(result, expected)
+
+    def test_only_function_immediates_are_rewritten(self):
+        # Several immediate bytes are also the opcode for a direct call.
+        prefix = (
+            b"\x01\x10\x7f"  # locals
+            b"\x41\x10\x42\x90\x10\x43\x10\x00\x10\x01"
+            b"\x44\x10\x00\x10\x00\x10\x00\x10\x00"
+            b"\x0e\x02\x10\x00\x10\x11\x10\x00"
+            b"\x28\x02\x10\xfc\x0a\x00\x00\xfc\x0b\x00"
+        )
+        body = prefix + b"\x10\x01\xd2\x00\x0b"
+        result = layout.rewrite(body, layout.Reader(body).calls(), [1, 0])
+        self.assertEqual(result, prefix + b"\x10\x00\xd2\x01\x0b")
+
+    def test_unsupported_forms_stop_before_rewriting(self):
+        with self.assertRaises(ValueError):
+            layout.reorder(layout.HEADER + b"\x02\x01\x00", layout.layout)
+        for body in (
+            b"\x00\xfd\x10\x0b",  # SIMD
+            b"\x00\x41\x00\x28\x42\x01\x10\x01\x1a\x0b",  # memory index
+            b"\x00\x02\x63\x10\x01\x00\x0b\x1a\x0b",  # typed reference
+        ):
+            with self.assertRaises(ValueError):
+                list(layout.Reader(body).calls())
+        with self.assertRaises(ValueError):
+            list(layout.Reader(b"\x01\x04").references(9))
+        with self.assertRaises(ValueError):
+            list(layout.Reader(b"\x00\x10\x80").calls())
+
+    def check_references(self, assemble):
         # All signatures match, so validation alone cannot detect a wrong target.
         functions = [
             "(func $first (result i32) i32.const 1)",
@@ -37,10 +84,10 @@ class LayoutTest(unittest.TestCase):
                 {definitions}
                 (data (i32.const 0) "first")
                 (data (i32.const 16) "second"))"""
-            return subprocess.check_output(tools[1], input=wat.encode())
+            return subprocess.check_output(assemble, input=wat.encode())
 
         order = [2, 0, 1]
-        result = layout.reorder(module(range(3)), lambda functions, bodies: order, tools)
+        result = layout.reorder(module(range(3)), lambda refs, bodies: order)
         self.assertEqual(result, module(order))
 
 

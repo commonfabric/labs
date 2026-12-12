@@ -77,12 +77,12 @@ impl<K, V> PlanMap<K, V> {
 
     /// Iterates over keys in key order.
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> + ExactSizeIterator {
-        self.iter().map(|(key, _)| key)
+        self.0.iter().map(|(key, _)| key)
     }
 
     /// Iterates over values in key order.
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + ExactSizeIterator {
-        self.iter().map(|(_, value)| value)
+        self.0.iter().map(|(_, value)| value)
     }
 
     /// Consumes the values in key order.
@@ -261,12 +261,44 @@ fn entry_ref<K, V>((key, value): &(K, V)) -> (&K, &V) {
     (key, value)
 }
 
+/// Borrows table entries directly so traversals share the slice cursor.
+#[derive(Debug)]
+pub struct Entries<'a, K, V>(slice::Iter<'a, (K, V)>);
+
+impl<K, V> Clone for Entries<'_, K, V> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K, V> std::iter::FusedIterator for Entries<'_, K, V> {}
+
+impl<'a, K, V> Iterator for Entries<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(entry_ref)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K, V> DoubleEndedIterator for Entries<'_, K, V> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(entry_ref)
+    }
+}
+
+impl<K, V> ExactSizeIterator for Entries<'_, K, V> {}
+
 impl<'a, K, V> IntoIterator for &'a PlanMap<K, V> {
     type Item = (&'a K, &'a V);
-    type IntoIter = std::iter::Map<slice::Iter<'a, (K, V)>, fn(&'a (K, V)) -> Self::Item>;
+    type IntoIter = Entries<'a, K, V>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.iter().map(entry_ref)
+        Entries(self.0.iter())
     }
 }
 
@@ -320,7 +352,7 @@ impl<K: Ord> PlanSet<K> {
 
     /// Visits the keys in order.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &K> + ExactSizeIterator {
-        self.entries.keys()
+        self.into_iter()
     }
 
     /// Returns the smallest key.
@@ -379,12 +411,44 @@ impl<K: Ord> Extend<K> for PlanSet<K> {
     }
 }
 
+/// Iterates over set keys without carrying a mapping function.
+#[derive(Debug)]
+pub struct Keys<'a, K>(slice::Iter<'a, (K, ())>);
+
+impl<K> Clone for Keys<'_, K> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<K> std::iter::FusedIterator for Keys<'_, K> {}
+
+impl<'a, K> Iterator for Keys<'a, K> {
+    type Item = &'a K;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(key, ())| key)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<K> DoubleEndedIterator for Keys<'_, K> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|(key, ())| key)
+    }
+}
+
+impl<K> ExactSizeIterator for Keys<'_, K> {}
+
 impl<'a, K> IntoIterator for &'a PlanSet<K> {
     type Item = &'a K;
-    type IntoIter = std::iter::Map<slice::Iter<'a, (K, ())>, fn(&'a (K, ())) -> &'a K>;
+    type IntoIter = Keys<'a, K>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.0.iter().map(|(key, ())| key)
+        Keys(self.entries.0.iter())
     }
 }
 
