@@ -377,7 +377,10 @@ impl InstructionCheck<'_, '_, '_> {
                 };
                 let contract = s.interface(*interface)?;
                 for (&id, &argument) in bindings {
-                    let field = lookup(&contract.inputs, ExportFieldId(id.0), UnknownInput(id))?;
+                    let field = contract
+                        .inputs
+                        .get(&ExportFieldId(id.0))
+                        .ok_or(UnknownInput(id))?;
                     self.store_value(argument, &field.ty)?;
                 }
                 self.exact_result(Some(value.ty))?;
@@ -663,7 +666,7 @@ impl InstructionCheck<'_, '_, '_> {
             } else {
                 s.charge(states.len())?;
                 for state in states {
-                    let input = lookup(state, parameter, UnknownParameter(parameter))?;
+                    let input = state.get(&parameter).ok_or(UnknownParameter(parameter))?;
                     require(
                         self.body.function.effects.reads.inputs.contains(input),
                         UndeclaredRead,
@@ -701,16 +704,17 @@ impl InstructionCheck<'_, '_, '_> {
         for (&input, &value) in bindings {
             match sub.target {
                 SubPlanTarget::Reference { interface } => {
-                    let field = lookup(
-                        &self.schema().interface(interface)?.inputs,
-                        ExportFieldId(input.0),
-                        UnknownInput(input),
-                    )?;
+                    let field = self
+                        .schema()
+                        .interface(interface)?
+                        .inputs
+                        .get(&ExportFieldId(input.0))
+                        .ok_or(UnknownInput(input))?;
                     self.store_value(value, &field.ty)?;
                 }
                 SubPlanTarget::Plan { hash } => {
                     let remote = self.schema().imported(hash)?;
-                    let expected = lookup(&remote.inputs, input, UnknownInput(input))?;
+                    let expected = remote.inputs.get(&input).ok_or(UnknownInput(input))?;
                     self.schema()
                         .import_type(self.value(value)?.ty, remote, expected.ty)?;
                 }

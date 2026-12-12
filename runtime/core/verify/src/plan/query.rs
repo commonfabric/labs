@@ -53,8 +53,18 @@ fn operator_edges(operator: &mut Operator) -> Vec<&mut QueryEdge> {
     }
 }
 
+/// Both directions of a node correspondence. Each walk has a fresh
+/// generation so visiting a short trace only costs the nodes it reaches.
+#[derive(Default)]
+pub(super) struct Correspondence {
+    generation: usize,
+    mapping: Vec<(usize, NodeId)>,
+    used: Vec<usize>,
+}
+
 impl Schema<'_> {
     pub fn queries_and_views(&self) -> Check {
+        let mut trace = Correspondence::default();
         for (&id, query) in &self.plan.queries {
             self.parameters(&query.parameters)?;
             let check = QueryCheck {
@@ -66,7 +76,7 @@ impl Schema<'_> {
             let mut identities = Vec::with_capacity(query.nodes.len());
             for (index, node) in query.nodes.iter().enumerate() {
                 self.storable(node.row_type)?;
-                check.operator(index, node, &identities)?;
+                check.operator(index, node, &identities, &mut trace)?;
                 if query.evaluation == Evaluation::Incremental {
                     check.incremental(id, &sources, &node.operator)?;
                 }
@@ -451,7 +461,7 @@ impl QueryCheck<'_, '_> {
 
     fn arguments(
         &self,
-        arguments: &BTreeMap<ParameterId, QueryArgument>,
+        arguments: &PlanTable<ParameterId, QueryArgument>,
         params: &[Parameter],
     ) -> Check {
         let caller = params
@@ -459,7 +469,7 @@ impl QueryCheck<'_, '_> {
             .filter(|param| param.source == ParameterSource::Caller);
         let mut count = 0;
         for param in caller {
-            let arg = lookup(arguments, param.id, UnknownParameter(param.id))?;
+            let arg = arguments.get(&param.id).ok_or(UnknownParameter(param.id))?;
             require(self.argument(arg, None)? == param.ty, QueryOperatorType)?;
             count += 1;
         }
@@ -597,6 +607,7 @@ impl QueryCheck<'_, '_> {
         edge: &QueryEdge,
         source: &QueryDef,
         identity: &ElementIdentity,
+        trace: &mut Correspondence,
     ) -> Check {
         require(
             *identity != ElementIdentity::Untraced
@@ -618,15 +629,31 @@ impl QueryCheck<'_, '_> {
         )?;
 
         let mut pending = vec![(edge.node, source.output.node)];
-        let mut mapping = BTreeMap::new();
-        let mut reverse = BTreeMap::new();
+        trace.generation += 1;
+        let generation = trace.generation;
+        if trace.mapping.len() < self.query.nodes.len() {
+            trace.mapping.resize(self.query.nodes.len(), (0, NodeId(0)));
+        }
+        if trace.used.len() < source.nodes.len() {
+            trace.used.resize(source.nodes.len(), 0);
+        }
         while let Some((consumer, producer)) = pending.pop() {
             self.schema.charge(1)?;
-            if let Some(previous) = mapping.insert(consumer, producer) {
-                require(previous == producer, QueryIdentity)?;
+            let entry = trace
+                .mapping
+                .get_mut(consumer.0 as usize)
+                .ok_or(QueryIdentity)?;
+            if entry.0 == generation {
+                require(entry.1 == producer, QueryIdentity)?;
                 continue;
             }
-            require(reverse.insert(producer, consumer).is_none(), QueryIdentity)?;
+            *entry = (generation, producer);
+            let seen = trace
+                .used
+                .get_mut(producer.0 as usize)
+                .ok_or(QueryIdentity)?;
+            require(*seen != generation, QueryIdentity)?;
+            *seen = generation;
             let consumer = self
                 .query
                 .nodes
@@ -648,7 +675,14 @@ impl QueryCheck<'_, '_> {
             require(normalized == producer.operator, QueryIdentity)?;
         }
 
-        let mapped = |id: NodeId| mapping.get(&id).copied().ok_or(QueryIdentity);
+        let mapped = |id: NodeId| {
+            trace
+                .mapping
+                .get(id.0 as usize)
+                .filter(|(seen, _)| *seen == generation)
+                .map(|(_, node)| *node)
+                .ok_or(QueryIdentity)
+        };
         let normalized = match *identity {
             ElementIdentity::Input { from } => ElementIdentity::Input {
                 from: mapped(from)?,
@@ -673,6 +707,7 @@ impl QueryCheck<'_, '_> {
         index: usize,
         node: &QueryNode,
         identities: &[ElementIdentity],
+        trace: &mut Correspondence,
     ) -> Check {
         let edge = |edge| self.edge(edge, index);
         let s = self.schema;
@@ -781,8 +816,8 @@ impl QueryCheck<'_, '_> {
                 let right = s.row(edge(right)?)?;
                 require(!on.is_empty(), QueryOperatorType)?;
                 for key in on {
-                    let l = lookup(left, key.left, UnknownField(key.left))?;
-                    let r = lookup(right, key.right, UnknownField(key.right))?;
+                    let l = left.get(&key.left).ok_or(UnknownField(key.left))?;
+                    let r = right.get(&key.right).ok_or(UnknownField(key.right))?;
                     require(
                         l.ty == r.ty
                             && (s.equality_key(l.ty)?
@@ -845,7 +880,12 @@ impl QueryCheck<'_, '_> {
                 let SubPlanMode::PerRow { query } = sub.mode else {
                     return Err(QueryIdentity);
                 };
-                self.per_row_identity(from, s.query(query)?, &identities[from.node.0 as usize])?;
+                self.per_row_identity(
+                    from,
+                    s.query(query)?,
+                    &identities[from.node.0 as usize],
+                    trace,
+                )?;
                 if let Operator::PerRowRef { pattern, .. } = node.operator {
                     let pattern = s.row_field(owner, pattern)?;
                     require(
@@ -991,11 +1031,11 @@ impl QueryCheck<'_, '_> {
                     else {
                         return Err(QueryOperatorType);
                     };
-                    let index = lookup(
-                        &s.relation(relation)?.indexes,
-                        source.index,
-                        UnknownIndex(source.index),
-                    )?;
+                    let index = s
+                        .relation(relation)?
+                        .indexes
+                        .get(&source.index)
+                        .ok_or(UnknownIndex(source.index))?;
                     let IndexDef::Search {
                         key,
                         filter,
@@ -1079,7 +1119,11 @@ impl QueryCheck<'_, '_> {
                 let Operator::Scan { relation } = *source else {
                     return Err(QueryOperatorType);
                 };
-                let def = lookup(&s.relation(relation)?.indexes, *index, UnknownIndex(*index))?;
+                let def = s
+                    .relation(relation)?
+                    .indexes
+                    .get(index)
+                    .ok_or(UnknownIndex(*index))?;
                 let arg = s.ty(self.argument(text, None)?)?;
                 let filter = match (&node.operator, def, arg) {
                     (
@@ -1258,7 +1302,7 @@ impl QueryCheck<'_, '_> {
         let matched = match *kind {
             JoinKind::Inner => None,
             JoinKind::Left { matched } => {
-                let ty = lookup(output, matched, UnknownField(matched))?;
+                let ty = output.get(&matched).ok_or(UnknownField(matched))?;
                 require(
                     !ty.optional && matches!(self.schema.ty(ty.ty)?, TypeDef::Bool),
                     QueryOperatorType,
@@ -1401,7 +1445,7 @@ impl VerifiedPlan<'_> {
     ) -> Result<(), PlanRejection> {
         let view = self.plan.views.get(&id).ok_or(UnknownView(id))?;
         let check = |input| require(view.inputs.contains(&input), UndeclaredQueryInput);
-        let mut relations = std::collections::BTreeSet::new();
+        let mut relations = PlanSet::new();
         let mut expressions = vec![&view.label];
         while let Some(expr) = expressions.pop() {
             match expr {

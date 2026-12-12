@@ -198,6 +198,7 @@ fn local_operations_match_reference_vectors() {
     assert_eq!(count, 110);
 }
 
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn nearest_rejects_null_keys_and_targets() {
     let vector = Data::Array(vec![Data::number(1.0)]);
@@ -361,12 +362,15 @@ fn operations_refuse_to_examine_or_expand_values_with_insufficient_fuel() {
         Err(Error::Fault(Fault::Fuel))
     );
     assert!(collections::run(Family::Array, "fill", args, &mut Fuel::new(50_000)).is_ok());
-    let rows = vec![vec![Text::from("match")]; 256];
-    let query = Text::from("match");
-    assert!(matches!(
-        crate::search::search_text(&rows, &query, &Default::default(), &mut Fuel::new(100)),
-        Err(Fault::Fuel)
-    ));
+    #[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
+    {
+        let rows = vec![vec![Text::from("match")]; 256];
+        let query = Text::from("match");
+        assert!(matches!(
+            crate::search::search_text(&rows, &query, &Default::default(), &mut Fuel::new(100)),
+            Err(Fault::Fuel)
+        ));
+    }
     let input: Vec<_> = "[0]".encode_utf16().collect();
     assert_eq!(
         collections::parse_json(&input, &mut Fuel::new(1), |_, _| panic!("ran validator")),
@@ -374,6 +378,20 @@ fn operations_refuse_to_examine_or_expand_values_with_insufficient_fuel() {
     );
 }
 
+#[cfg(all(feature = "browser", not(feature = "server")))]
+#[test]
+fn browser_leaves_search_to_the_confirmed_window() {
+    let query = Text::from("match");
+    let rows = [vec![query.clone()]];
+    let mut fuel = Fuel::new(10_000);
+    assert!(matches!(
+        crate::search::search_text(&rows, &query, &Default::default(), &mut fuel),
+        Err(Fault::Range)
+    ));
+    assert_eq!(fuel.remaining(), 10_000);
+}
+
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 #[test]
 fn search_all_distinguishes_a_repeated_final_prefix_from_the_exact_term() {
     let rows = vec![vec![Text::from("teapot")], vec![Text::from("tea teapot")]];

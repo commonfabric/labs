@@ -248,6 +248,7 @@ impl<K, V> Map<K, V> {
         }
     }
 
+    #[cfg(feature = "server")]
     pub(super) fn first(&self) -> Option<(&K, &V)> {
         let mut node = self.0.as_deref()?;
         while let Some(left) = node.left.as_deref() {
@@ -342,6 +343,7 @@ impl<K: Ord + Clone, V: Clone> Map<K, V> {
         insert(&mut self.0, accounting, key, value);
     }
 
+    #[cfg(feature = "server")]
     pub(super) fn pop_first(&mut self) -> Option<(K, V)> {
         self.0.as_ref()?;
         Some(remove_first(&mut self.0))

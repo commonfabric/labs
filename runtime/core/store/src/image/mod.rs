@@ -4,7 +4,10 @@
 
 mod columns;
 mod order;
+#[cfg(not(feature = "server"))]
+mod publication;
 mod relation;
+#[cfg(feature = "server")]
 mod snapshots;
 mod storage;
 
@@ -14,12 +17,9 @@ mod sqlite;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-    fmt,
-    sync::Arc,
-};
+use std::{cmp::Ordering, fmt, sync::Arc};
+
+use commonfabric_core_ir::plan::{PlanMap, PlanSet, PlanTable};
 
 use crate::{
     LabelClassId,
@@ -28,7 +28,10 @@ use crate::{
 
 pub use columns::FixedChunk;
 pub use order::{Cursor, OrderColumn, OrderKey, OrderedIndex};
+#[cfg(not(feature = "server"))]
+pub use publication::ImageReader;
 pub use relation::RelationImage;
+#[cfg(feature = "server")]
 pub use snapshots::{ImageReader, SnapshotAdmission, SnapshotGuard};
 pub use storage::{Allocation, MemoryAccounting};
 
@@ -149,12 +152,14 @@ pub struct PositionDelta {
     pub space_position: u64,
 
     /// User partition positions supplied by the batch. Omitted positions carry forward.
-    pub partitions: BTreeMap<u32, u64>,
+    pub partitions: PlanTable<u32, u64>,
 }
 
+#[cfg(feature = "server")]
 type Stamp = (u64, u64);
 
 impl Positions {
+    #[cfg(feature = "server")]
     fn stamp(&self) -> Stamp {
         (self.generation, self.batch)
     }
@@ -215,10 +220,10 @@ pub struct Row {
     pub expiry: Option<i64>,
     pub version: i64,
     pub occurrence: Option<Vec<u8>>,
-    pub fields: BTreeMap<u32, Value>,
-    pub field_labels: BTreeMap<u32, LabelClassId>,
-    pub reference_labels: BTreeMap<u32, ReferenceLabels>,
-    pub visibility: BTreeMap<Index, LabelClassId>,
+    pub fields: PlanTable<u32, Value>,
+    pub field_labels: PlanTable<u32, LabelClassId>,
+    pub reference_labels: PlanTable<u32, ReferenceLabels>,
+    pub visibility: PlanTable<Index, LabelClassId>,
 }
 
 /// The storage kind of a field, with a target relation for row references.
@@ -242,8 +247,8 @@ impl FieldKind {
 /// Column and ordered-key metadata supplied by the relation's installed plan.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RelationColumnSpec {
-    pub fields: BTreeMap<u32, FieldKind>,
-    pub indexes: BTreeMap<Index, Vec<OrderKey>>,
+    pub fields: PlanTable<u32, FieldKind>,
+    pub indexes: PlanTable<Index, Vec<OrderKey>>,
 }
 
 /// A bounded window in one visibility class approved by the kernel.
@@ -377,13 +382,13 @@ impl Root {
 
     fn apply(&mut self, arena: &MemoryAccounting, batch: DeltaBatch) -> Result<Box<[RelationKey]>> {
         let positions = self.positions.advance(&batch.positions)?;
-        let mut groups = BTreeMap::<_, Vec<_>>::new();
-        let mut sources = BTreeSet::new();
+        let mut groups = PlanMap::<_, Vec<_>>::new();
+        let mut sources = Vec::new();
         for change in batch.changes {
             let key = change.relation();
             if self.relations.get(&key).is_some() {
                 if matches!(change, RowChange::Upsert { .. }) {
-                    sources.insert((key, change.id()));
+                    sources.push((key, change.id()));
                 }
                 groups.entry(key).or_default().push(change);
             }
@@ -394,7 +399,7 @@ impl Root {
             self.relation_mut(key)
                 .apply_changes(&before, changes.iter())?;
         }
-        for (key, id) in sources {
+        for (key, id) in sources.into_iter().collect::<PlanSet<_>>() {
             let relation = self.relations.get(&key).expect("Loaded source");
             if let Some(slot) = relation.lookup_slot(&id) {
                 let fields: Vec<_> = relation.ref_fields().map(|(field, _)| field).collect();

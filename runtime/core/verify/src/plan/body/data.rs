@@ -1,7 +1,5 @@
 //! Local data and numeric operations.
 
-use std::collections::BTreeSet;
-
 use super::*;
 
 impl InstructionCheck<'_, '_, '_> {
@@ -117,7 +115,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let TypeDef::Record { fields } = s.ty(value.ty)? else {
                     return Err(OperandType);
                 };
-                self.field_result(lookup(fields, *field, UnknownField(FieldId(*field)))?)?;
+                self.field_result(fields.get(field).ok_or(UnknownField(FieldId(*field)))?)?;
                 value.provenance.origins
             }
             Operation::RecordWith { record, fields } => {
@@ -464,7 +462,7 @@ impl InstructionCheck<'_, '_, '_> {
                 let TypeDef::Record { fields } = s.ty(*element)? else {
                     return Err(ResultType);
                 };
-                let field = |fields: &BTreeMap<u32, FieldType>, id| -> Check<TypeId> {
+                let field = |fields: &PlanTable<u32, FieldType>, id| -> Check<TypeId> {
                     let ty = fields.get(&id).ok_or(ResultType)?;
                     require(!ty.optional && ty.requires_integrity.is_none(), ResultType)?;
                     Ok(ty.ty)
@@ -572,18 +570,19 @@ impl InstructionCheck<'_, '_, '_> {
             _ => return Ok(origins.into()),
         };
         let mut records = records.borrow_mut();
-        let (index, mut entries) = (records.len(), BTreeMap::new());
+        let index = records.len();
+        let mut entries = Vec::new();
         if let Some(base) = base {
             self.schema().charge(records[base].len())?;
-            entries = records[base].clone();
+            entries.extend(records[base].iter().map(|(&key, &value)| (key, value)));
         } else if matches!(operation, Operation::RecordWith { .. }) {
             return Ok(origins.into());
         }
         self.schema().charge(fields.len())?;
         for field in fields {
-            entries.insert(field.field, self.value(field.value)?.provenance);
+            entries.push((field.field, self.value(field.value)?.provenance));
         }
-        records.push(entries);
+        records.push(entries.into_iter().collect());
         Ok(Provenance {
             origins,
             record: Some(index),
@@ -639,7 +638,7 @@ impl InstructionCheck<'_, '_, '_> {
             _ => return Err(ResultType),
         };
         require(entries.len() <= count, OperandType)?;
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         let mut origins = 0;
         for entry in entries {
             let field = field
@@ -704,7 +703,7 @@ fn numeric(ty: &NumericType) -> TypeDef {
 }
 
 enum RecordFields<'a> {
-    Record(&'a BTreeMap<u32, FieldType>),
+    Record(&'a PlanTable<u32, FieldType>),
     Row(&'a super::super::schema::Fields),
 }
 

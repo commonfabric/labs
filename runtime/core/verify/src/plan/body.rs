@@ -63,9 +63,11 @@ impl Provenance {
 
 type Locals = Vec<Option<Provenance>>;
 
+type Callers = PlanMap<ParameterId, Vec<(FunctionId, u128)>>;
+
 struct MutationOrigins {
     required: Vec<u128>,
-    callers: BTreeMap<(FunctionId, ParameterId), Vec<(FunctionId, u128)>>,
+    callers: Vec<Callers>,
 }
 
 impl MutationOrigins {
@@ -77,8 +79,8 @@ impl MutationOrigins {
             .flat_map(|(index, &bits)| origins(bits).map(move |p| (FunctionId(index as u32), p)))
             .collect();
         // Each required parameter is visited once, including in recursive helpers.
-        while let Some(parameter) = pending.pop() {
-            if let Some(callers) = self.callers.remove(&parameter) {
+        while let Some((function, parameter)) = pending.pop() {
+            if let Some(callers) = self.callers[function.0 as usize].remove(&parameter) {
                 schema.charge(callers.len())?;
                 for (caller, sources) in callers {
                     require_reference_origin(sources)?;
@@ -112,7 +114,7 @@ struct Body<'s, 'p> {
     id: FunctionId,
     return_type: TypeId,
     parameter_origins: u128,
-    records: RefCell<Vec<BTreeMap<u32, Provenance>>>,
+    records: RefCell<Vec<PlanMap<u32, Provenance>>>,
     array_writes: RefCell<ArrayWrites>,
     array_analysis: ArrayAnalysis<'s>,
     mutation_origins: &'s RefCell<MutationOrigins>,
@@ -146,7 +148,7 @@ impl Schema<'_> {
     ) -> Check<MutationOrigins> {
         let mutation_origins = RefCell::new(MutationOrigins {
             required: vec![0; self.plan.functions.len()],
-            callers: BTreeMap::new(),
+            callers: vec![PlanMap::new(); self.plan.functions.len()],
         });
         for (index, function) in self.plan.functions.iter().enumerate() {
             let (parameters, result) = self.signature(function.signature)?;
@@ -633,11 +635,8 @@ impl<'p> InstructionCheck<'_, '_, 'p> {
                 && matches!(s.ty(value.ty)?, TypeDef::Reference { .. })
             {
                 s.charge(1)?;
-                self.body
-                    .mutation_origins
-                    .borrow_mut()
-                    .callers
-                    .entry((function, parameter))
+                self.body.mutation_origins.borrow_mut().callers[function.0 as usize]
+                    .entry(parameter)
                     .or_default()
                     .push((self.body.id, value.provenance.origins));
             }

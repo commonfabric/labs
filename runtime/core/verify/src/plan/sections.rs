@@ -1,7 +1,5 @@
 //! Interfaces, bindings, templates, and portable label references.
 
-use std::collections::BTreeSet;
-
 use super::{PlanRejection::*, effects::*, query::QueryCheck, *};
 
 impl Schema<'_> {
@@ -150,22 +148,25 @@ impl Schema<'_> {
     fn sub_bindings(
         &self,
         sub: &SubPlanUse,
-        bindings: &BTreeMap<InputId, Binding>,
+        bindings: &PlanTable<InputId, Binding>,
         row: Option<TypeId>,
     ) -> Check {
         match sub.target {
             SubPlanTarget::Reference { interface } => {
                 let contract = self.interface(interface)?;
                 for (&id, binding) in bindings {
-                    let expected =
-                        &lookup(&contract.inputs, ExportFieldId(id.0), UnknownInput(id))?.ty;
+                    let expected = &contract
+                        .inputs
+                        .get(&ExportFieldId(id.0))
+                        .ok_or(UnknownInput(id))?
+                        .ty;
                     self.binding_type(self.binding(binding, row)?, expected)?;
                 }
             }
             SubPlanTarget::Plan { hash } => {
                 let remote = self.imported(hash)?;
                 for (&id, binding) in bindings {
-                    let expected = lookup(&remote.inputs, id, UnknownInput(id))?;
+                    let expected = remote.inputs.get(&id).ok_or(UnknownInput(id))?;
                     self.import_type(self.binding(binding, row)?, remote, expected.ty)?;
                 }
             }
@@ -237,7 +238,10 @@ impl Schema<'_> {
                 let handler = self.handler(*handler)?;
                 require(state.len() == handler.state.len(), InvalidBinding)?;
                 for (&parameter, binding) in state {
-                    let input = *lookup(&handler.state, parameter, UnknownParameter(parameter))?;
+                    let input = *handler
+                        .state
+                        .get(&parameter)
+                        .ok_or(UnknownParameter(parameter))?;
                     require(
                         self.binding(binding, row)? == self.input(input)?.ty,
                         InvalidBinding,
@@ -249,11 +253,11 @@ impl Schema<'_> {
                 let sub = self.sub_plan(*instance)?;
                 match sub.target {
                     SubPlanTarget::Reference { interface } => {
-                        let query = lookup(
-                            &self.interface(interface)?.queries,
-                            ExportQueryId(view.0),
-                            UnknownView(*view),
-                        )?;
+                        let query = self
+                            .interface(interface)?
+                            .queries
+                            .get(&ExportQueryId(view.0))
+                            .ok_or(UnknownView(*view))?;
                         self.find_type(|ty| {
                             *ty == TypeDef::Reference {
                                 kind: RefKind::Output {
@@ -264,8 +268,11 @@ impl Schema<'_> {
                     }
                     SubPlanTarget::Plan { hash } => {
                         let imported = self.imported(hash)?;
-                        let output =
-                            lookup(&imported.interface.outputs, *view, UnknownView(*view))?;
+                        let output = imported
+                            .interface
+                            .outputs
+                            .get(view)
+                            .ok_or(UnknownView(*view))?;
                         self.imported_output_type(imported, output.row_type)?
                     }
                 }
@@ -343,7 +350,7 @@ impl Schema<'_> {
                             self.value_constant(*value)?;
                         }
                         Attribute::Hole { hole } => {
-                            let hole = lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                            let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
                             require(
                                 attribute_sink(tag, name, &hole.sink, native),
                                 InvalidTemplate,
@@ -368,7 +375,7 @@ impl Schema<'_> {
             }
             TemplateNode::Text { .. } => {}
             TemplateNode::Hole { hole } => {
-                let hole = lookup(&template.holes, *hole, UnknownHole(*hole))?;
+                let hole = template.holes.get(hole).ok_or(UnknownHole(*hole))?;
                 require(
                     matches!(hole.sink, SinkClass::Text | SinkClass::Trusted { .. }),
                     InvalidTemplate,
@@ -379,7 +386,7 @@ impl Schema<'_> {
                 arms,
                 default,
             } => {
-                let hole = lookup(&template.holes, *selector, UnknownHole(*selector))?;
+                let hole = template.holes.get(selector).ok_or(UnknownHole(*selector))?;
                 let tag_shape = self.ty(hole.ty)?;
                 let (count, valid): (usize, bool) = match tag_shape {
                     TypeDef::Enum { cases } => {
@@ -428,16 +435,15 @@ impl Schema<'_> {
                 interface,
                 view,
             } => {
-                let member = lookup(&template.holes, *member, UnknownHole(*member))?;
+                let member = template.holes.get(member).ok_or(UnknownHole(*member))?;
                 require(
                     matches!(self.reference(member.ty)?, RefKind::Instance { interface: id } if id == interface),
                     InvalidReferenceKind,
                 )?;
-                lookup(
-                    &self.interface(*interface)?.queries,
-                    ExportQueryId(view.0),
-                    UnknownView(*view),
-                )?;
+                self.interface(*interface)?
+                    .queries
+                    .get(&ExportQueryId(view.0))
+                    .ok_or(UnknownView(*view))?;
             }
         }
         Ok(())
@@ -521,7 +527,7 @@ impl Schema<'_> {
             InvalidEventBinding,
         )?;
 
-        let mut lookups = BTreeSet::new();
+        let mut lookups = PlanKeys::new();
         for lookup_entry in &event.lookups {
             let query = self.query(lookup_entry.query)?;
             lookups.insert(lookup_entry.query);
@@ -531,7 +537,10 @@ impl Schema<'_> {
                 .iter()
                 .filter(|p| p.source == ParameterSource::Caller)
             {
-                let binding = lookup(&lookup_entry.parameters, p.id, UnknownParameter(p.id))?;
+                let binding = lookup_entry
+                    .parameters
+                    .get(&p.id)
+                    .ok_or(UnknownParameter(p.id))?;
                 let expected = FieldType {
                     ty: p.ty,
                     optional: false,
@@ -559,7 +568,7 @@ impl Schema<'_> {
                 .iter()
                 .filter(|field| session(&field.relation))
                 .cloned()
-                .collect::<BTreeSet<_>>();
+                .collect::<PlanKeys<_>>();
             // A captured writable singleton is a field even when the handler
             // accesses it through a parameter instead of a row instruction.
             let params = &self.function(handler.function)?.body.parameters;
@@ -584,7 +593,7 @@ impl Schema<'_> {
                 Prediction::ConfirmedOnly => {}
                 Prediction::Predict { holes } => {
                     for &hole in holes {
-                        lookup(&template.holes, hole, UnknownHole(hole))?;
+                        template.holes.get(&hole).ok_or(UnknownHole(hole))?;
                     }
                     require(
                         effects.effects.is_empty()

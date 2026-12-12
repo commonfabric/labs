@@ -1,7 +1,6 @@
 //! Stores the columns, slot identities, and ordered indexes of one relation.
 
 use std::{
-    collections::BTreeSet,
     mem::size_of_val,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, TryLockError, Weak,
@@ -528,7 +527,7 @@ impl RelationImage {
         before: &Self,
         changes: impl IntoIterator<Item = &'a RowChange>,
     ) -> Result<()> {
-        let mut slots = BTreeSet::new();
+        let mut slots = Vec::new();
         for change in changes {
             let id = change.id();
             match change {
@@ -543,6 +542,9 @@ impl RelationImage {
         if slots.is_empty() {
             return Ok(());
         }
+        let slots = slots
+            .into_iter()
+            .collect::<commonfabric_core_ir::plan::PlanSet<_>>();
         for (position, layout) in self.layout.indexes.iter().enumerate() {
             let previous = &before.indexes[position];
             let current = &self.indexes[position];

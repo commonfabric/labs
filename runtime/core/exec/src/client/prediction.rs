@@ -106,7 +106,7 @@ pub(super) fn resolve(
     }
 }
 
-fn references(value: &Datum, ids: &mut BTreeSet<Id>) {
+fn references(value: &Datum, ids: &mut PlanSet<Id>) {
     if let Value::Reference(Reference::Handle(id)) = &*value.value {
         ids.insert(*id);
     }
@@ -125,8 +125,8 @@ pub(super) fn dependencies(
     owner: Option<Id>,
     args: &[Datum],
     target: &Target,
-) -> (Vec<Vec<u8>>, BTreeMap<Id, AllocationCause>) {
-    let mut ids = BTreeSet::new();
+) -> (Vec<Vec<u8>>, PlanTable<Id, AllocationCause>) {
+    let mut ids = PlanSet::new();
     ids.extend(owner);
     match target {
         Target::Field(key, _) => {
@@ -145,8 +145,8 @@ pub(super) fn dependencies(
         references(value, &mut ids);
     }
     let mut dependencies = Vec::new();
-    let mut causes = BTreeMap::new();
-    let mut fields = BTreeSet::new();
+    let mut causes = PlanTable::new();
+    let mut fields = PlanSet::new();
     for event in pending.iter().rev().filter(|p| same_target(request, p)) {
         let mut depends = false;
         for (id, (site, ordinal)) in &event.allocations {
@@ -204,7 +204,7 @@ impl Pending {
         session: &Session,
         world: &mut World,
         labels: &mut LabelDictionary,
-        failed: &mut BTreeSet<Vec<u8>>,
+        failed: &mut PlanSet<Vec<u8>>,
     ) -> Option<crate::runtime::Run> {
         if self.dependencies.iter().any(|id| failed.contains(id)) {
             failed.insert(self.id.clone());

@@ -6,7 +6,7 @@ use super::{PlanRejection::*, *};
 
 impl Schema<'_> {
     pub fn static_flows(&self) -> Check {
-        let mut indexes = BTreeMap::new();
+        let mut indexes = PlanMap::new();
         let mut labels = Vec::new();
         for (&id, policy) in &self.plan.policies {
             indexes.insert(id, labels.len() as u32);

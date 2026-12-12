@@ -143,7 +143,7 @@ impl Signature<'_, '_> {
 
     fn fields(
         &mut self,
-        fields: &BTreeMap<u32, FieldType>,
+        fields: &PlanTable<u32, FieldType>,
         shapes: impl ExactSizeIterator<Item = Shape>,
     ) -> Check<bool> {
         if fields.len() != shapes.len() {

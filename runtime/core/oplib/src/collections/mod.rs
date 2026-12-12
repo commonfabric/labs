@@ -14,6 +14,7 @@ mod record;
 #[cfg(feature = "text")]
 mod regexp;
 mod rows;
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 mod search;
 mod truth;
 
@@ -124,6 +125,7 @@ pub fn run(family: Family, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result
     })
 }
 
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
 /// Executes search over a detached value payload.
 pub fn run_search(op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
     checked(op, args, fuel, search::run)

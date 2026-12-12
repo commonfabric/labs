@@ -12,7 +12,7 @@ use crate::integer;
 
 use super::{
     Constant, DebugInfo, ExecutablePlan, FlowCheck, FlowPair, InputKind, LabelExpr, Operator, Plan,
-    PlanHash, PlanMap, PolicyDef, PolicyId, RefKind, TemplateNode, Text, TypeDef, TypeId,
+    PlanHash, PlanMap, PlanSet, PolicyDef, PolicyId, RefKind, TemplateNode, Text, TypeDef, TypeId,
 };
 
 const MAGIC: &[u8] = b"CRPL\x01";
@@ -514,7 +514,7 @@ impl Writer {
                 .ok_or(CodecError::LimitExceeded)?;
             sorted.push((self.bytes.split_off(start), value));
         }
-        sorted.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+        super::map::sort_entries(&mut sorted);
         let mut previous = None;
         for (key, value) in sorted {
             if previous.as_ref().is_some_and(|prior| prior >= &key) {
@@ -856,6 +856,22 @@ impl<T: Wire + Ord> Wire for BTreeSet<T> {
     }
 }
 
+impl<K: Wire + Ord> Wire for PlanSet<K> {
+    fn write(&self, writer: &mut Writer) -> Result<()> {
+        writer.ordered(self.len(), self.iter().map(|key| (key, ())), |_, ()| Ok(()))
+    }
+
+    fn read(reader: &mut Reader<'_>) -> Result<Self> {
+        let count = reader.count()?;
+        let mut previous = None;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            entries.push((reader.key(&mut previous)?, ()));
+        }
+        PlanSet::from_unique(entries).ok_or(CodecError::UnorderedKey)
+    }
+}
+
 impl<K: Wire + Ord, V: Wire> Wire for BTreeMap<K, V> {
     fn write(&self, writer: &mut Writer) -> Result<()> {
         writer.ordered(self.len(), self.iter(), |writer, value| value.write(writer))
@@ -944,5 +960,42 @@ impl Wire for Component {
 
     fn read(reader: &mut Reader<'_>) -> Result<Self> {
         Self::new(f32::from_be_bytes(Wire::read(reader)?))
+    }
+}
+
+#[test]
+fn compact_tables_keep_wire_order_when_varint_order_differs_from_id_order() {
+    use super::FieldId;
+
+    fn encode(table: &impl Wire) -> Vec<u8> {
+        let mut writer = Writer {
+            bytes: Vec::new(),
+            budget: Budget::default(),
+        };
+        table.write(&mut writer).unwrap();
+        writer.bytes
+    }
+
+    let keys = [FieldId(255), FieldId(256), FieldId(0), FieldId(u32::MAX)];
+    let pairs = keys.map(|key| (key, key.0));
+    let map = PlanMap::from(pairs);
+    let set = PlanSet::from(keys);
+    let map_bytes = encode(&map);
+    let set_bytes = encode(&set);
+    assert_eq!(map_bytes, encode(&BTreeMap::from(pairs)));
+    assert_eq!(set_bytes, encode(&BTreeSet::from(keys)));
+    assert_eq!(PlanMap::read(&mut Reader::new(&map_bytes)), Ok(map));
+    assert_eq!(PlanSet::read(&mut Reader::new(&set_bytes)), Ok(set));
+    for bytes in [[2, 1, 1], [2, 2, 1]] {
+        assert_eq!(
+            PlanSet::<FieldId>::read(&mut Reader::new(&bytes)),
+            Err(CodecError::UnorderedKey)
+        );
+    }
+    for bytes in [[2, 1, 0, 1, 1], [2, 2, 0, 1, 1]] {
+        assert_eq!(
+            PlanMap::<FieldId, u32>::read(&mut Reader::new(&bytes)),
+            Err(CodecError::UnorderedKey)
+        );
     }
 }

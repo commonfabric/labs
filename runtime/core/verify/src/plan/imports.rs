@@ -1,7 +1,5 @@
 //! Checks the types of bindings across separately interned plan schemas.
 
-use std::collections::BTreeSet;
-
 use super::{PlanRejection::*, *};
 
 impl<'a> Schema<'a> {
@@ -11,7 +9,7 @@ impl<'a> Schema<'a> {
 
     pub fn import_type(&self, local: TypeId, imported: &ExecutablePlan, remote: TypeId) -> Check {
         let mut pairs = vec![(local, remote)];
-        let mut seen = BTreeSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         while let Some((local, remote)) = pairs.pop() {
             self.charge(1)?;
             if !seen.insert((local, remote)) {
@@ -35,13 +33,17 @@ impl<'a> Schema<'a> {
             }
             SubPlanTarget::Plan { hash } => {
                 let remote = self.imported(hash)?;
-                let provided = lookup(&remote.interface.provides, id, UnknownInterface(id))?;
+                let provided = remote
+                    .interface
+                    .provides
+                    .get(&id)
+                    .ok_or(UnknownInterface(id))?;
                 for (ours, theirs) in [
                     (&expected.inputs, &provided.inputs),
                     (&expected.outputs, &provided.outputs),
                 ] {
                     for (field, expected) in ours {
-                        let provided = lookup(theirs, *field, UnknownField(FieldId(field.0)))?;
+                        let provided = theirs.get(field).ok_or(UnknownField(FieldId(field.0)))?;
                         require(expected.ty.optional == provided.ty.optional, InvalidBinding)?;
                         self.import_type(expected.ty.ty, remote, provided.ty.ty)?;
                     }
@@ -66,7 +68,7 @@ impl<'a> Schema<'a> {
                     self.import_type(expected.row_type, remote, provided.row_type)?;
                 }
                 for (&id, expected) in &expected.verbs {
-                    let provided = lookup(&provided.verbs, id, UnknownVerb(id))?;
+                    let provided = provided.verbs.get(&id).ok_or(UnknownVerb(id))?;
                     self.import_type(
                         expected.argument_row_type,
                         remote,
@@ -135,8 +137,8 @@ fn shape(local: &TypeDef, remote: &TypeDef, pairs: &mut Vec<(TypeId, TypeId)>) -
 }
 
 fn fields<K: Ord>(
-    local: &BTreeMap<K, FieldType>,
-    remote: &BTreeMap<K, FieldType>,
+    local: &PlanTable<K, FieldType>,
+    remote: &PlanTable<K, FieldType>,
     pairs: &mut Vec<(TypeId, TypeId)>,
 ) -> bool {
     if !local.keys().eq(remote.keys()) {

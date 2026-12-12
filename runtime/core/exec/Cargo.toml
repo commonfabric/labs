@@ -4,17 +4,22 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["server"]
+server = ["commonfabric-core-store/server", "commonfabric-core-oplib/server"]
+
 [dependencies]
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-kernel = { path = "../kernel" }
-commonfabric-core-oplib = { path = "../oplib" }
 commonfabric-core-verify = { path = "../verify" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 commonfabric-core-store = { path = "../store" }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "server"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 commonfabric-core-store = { path = "../store", default-features = false }
+commonfabric-core-oplib = { path = "../oplib", default-features = false, features = ["text", "browser"] }
 
 [dev-dependencies]
 commonfabric-core-reference = { path = "../reference" }

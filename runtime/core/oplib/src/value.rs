@@ -1,7 +1,9 @@
 //! Bit-preserving comparison of stored JSON-compatible rows.
 
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 use serde_json::{Map, Value};
 
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 /// Compares storage values, preserving numeric representation under objects
 /// and arrays. Language numeric equality uses the operation's own semantics.
 pub fn same_json(left: &Value, right: &Value) -> bool {
@@ -21,6 +23,7 @@ pub fn same_json(left: &Value, right: &Value) -> bool {
     }
 }
 
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 /// Compares the stored field values of two materialized rows.
 pub fn same_record(left: &Map<String, Value>, right: &Map<String, Value>) -> bool {
     left.len() == right.len()

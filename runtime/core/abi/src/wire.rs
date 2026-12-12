@@ -164,7 +164,7 @@ impl<'a> Reader<'a> {
             7 => {
                 let count = self.count(MAX_ELEMENTS, 5)?;
                 budget.spend(count * (DATA_SLOT_BYTES + RECORD_KEY_BYTES))?;
-                let mut seen = std::collections::BTreeSet::new();
+                let mut seen = commonfabric_core_ir::plan::PlanSet::new();
                 let mut fields = Vec::with_capacity(count);
                 for _ in 0..count {
                     let bytes = self.text_bytes()?;
