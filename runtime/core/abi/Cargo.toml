@@ -4,6 +4,14 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["tooling"]
+tooling = ["dep:serde", "dep:serde_json"]
+
+[[bin]]
+name = "compiled-row-abi"
+required-features = ["tooling"]
+
 [dependencies]
 commonfabric-core-exec = { path = "../exec" }
 commonfabric-core-store = { path = "../store", default-features = false }
@@ -11,5 +19,5 @@ commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-oplib = { path = "../oplib" }
 commonfabric-core-verify = { path = "../verify" }
-serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.157"
+serde = { version = "=1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "=1.0.157", optional = true }

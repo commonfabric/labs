@@ -3,12 +3,17 @@
 set -euo pipefail
 
 enforce=false
+check_browser_abi=false
 if [[ ${1:-} == --enforce ]]; then
   enforce=true
   shift
 fi
+if [[ ${1:-} == --browser-abi ]]; then
+  check_browser_abi=true
+  shift
+fi
 if [[ $# != 1 || $1 == --* ]]; then
-  printf 'Usage: %s [--enforce] BROWSER.wasm\n' "$0" >&2
+  printf 'Usage: %s [--enforce] [--browser-abi] ARTIFACT.wasm\n' "$0" >&2
   exit 2
 fi
 
@@ -21,8 +26,24 @@ if [[ $(od -An -N4 -tx1 "$1" | tr -d '[:space:]') != 0061736d ]]; then
   printf 'Expected a WebAssembly binary: %s\n' "$1" >&2
   exit 2
 fi
+if $check_browser_abi; then
+  node --input-type=module - "$1" <<'JS'
+import { readFileSync } from "node:fs";
+
+const module = new WebAssembly.Module(readFileSync(process.argv[2]));
+const exports = WebAssembly.Module.exports(module);
+const functions = exports.filter(({ kind }) => kind === "function")
+  .map(({ name }) => name).sort().join(" ");
+const memory = exports.some(({ name, kind }) => name === "memory" && kind === "memory");
+if (!memory || WebAssembly.Module.imports(module).length ||
+    functions !== "alloc dealloc deliver install reset submit tick unsubscribe") {
+  throw new Error(`Expected the browser startup Wasm ABI, found functions: ${functions}`);
+}
+JS
+fi
+raw=$(wc -c <"$1" | tr -d '[:space:]')
 bytes=$(gzip -n -9 -c <"$1" | wc -c | tr -d '[:space:]')
-printf 'CORE-17: %d of %d gzip bytes\n' "$bytes" "$ceiling"
+printf 'CORE-17: %d of %d gzip bytes (%d raw bytes)\n' "$bytes" "$ceiling" "$raw"
 if (( bytes > ceiling )); then
   level=warning
   if $enforce; then

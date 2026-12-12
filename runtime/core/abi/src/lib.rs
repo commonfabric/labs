@@ -1,33 +1,47 @@
-//! Versioned batch entry points shared by native and WebAssembly hosts.
+//! Versioned row-client and tooling entry points for native and WebAssembly hosts.
 
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 
-use commonfabric_core_ir::plan::{PlanHash, ProfileHash};
+use commonfabric_core_ir::plan::PlanHash;
+#[cfg(feature = "tooling")]
+use commonfabric_core_ir::plan::ProfileHash;
+#[cfg(feature = "tooling")]
 use commonfabric_core_verify::InstalledProgram;
+#[cfg(feature = "tooling")]
 use plan::{Location, Refusal};
 
+#[cfg(feature = "tooling")]
 mod batch;
 mod browser;
+#[cfg(not(feature = "tooling"))]
+mod browser_install;
+#[cfg(feature = "tooling")]
 mod flows;
+#[cfg(feature = "tooling")]
 mod operations;
+#[cfg(feature = "tooling")]
 mod plan;
 mod wire;
 
 pub use browser::server::{encode_first, encode_frame};
 pub use browser::{event_arguments, view_parameters};
+#[cfg(feature = "tooling")]
 pub use flows::check_flows;
+#[cfg(feature = "tooling")]
 pub use operations::run_operation;
 
 /// Maximum request or reply size, including the envelope.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024 + 64;
 
 /// Execution profile for v1 of the verified pure scalar ABI.
+#[cfg(feature = "tooling")]
 pub const SCALAR_PROFILE: ProfileHash = ProfileHash(*b"commonfabric-m1-scalar-profile-1");
 
 const MAX_PLANS: usize = 32;
 const MAX_INSTALLED_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(feature = "tooling")]
 const MAX_FUEL: u64 = 32 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -40,13 +54,21 @@ enum Error {
     Handle,
     Arguments,
     Label,
+    #[cfg(not(feature = "tooling"))]
+    Digest,
+    #[cfg(not(feature = "tooling"))]
+    Plan,
+    #[cfg(feature = "tooling")]
     UnknownPolicy(u32),
+    #[cfg(feature = "tooling")]
     UnknownOperation,
+    #[cfg(feature = "tooling")]
     Operation(commonfabric_core_oplib::Fault),
 }
 
 impl Error {
     fn reply(self) -> Vec<u8> {
+        #[cfg(feature = "tooling")]
         use commonfabric_core_oplib::Fault;
         let (code, detail) = match self {
             Self::Version => ("unsupported_frame", String::new()),
@@ -55,10 +77,19 @@ impl Error {
             Self::Handle => ("unknown_handle", String::new()),
             Self::Arguments => ("invalid_arguments", String::new()),
             Self::Label => ("invalid_label", String::new()),
+            #[cfg(not(feature = "tooling"))]
+            Self::Digest => ("digest_mismatch", String::new()),
+            #[cfg(not(feature = "tooling"))]
+            Self::Plan => ("invalid_plan", String::new()),
+            #[cfg(feature = "tooling")]
             Self::UnknownPolicy(id) => ("unknown_policy", id.to_string()),
+            #[cfg(feature = "tooling")]
             Self::UnknownOperation => ("unknown_operation", String::new()),
+            #[cfg(feature = "tooling")]
             Self::Operation(Fault::Fuel) => ("fuel_exhausted", String::new()),
+            #[cfg(feature = "tooling")]
             Self::Operation(Fault::Range) => ("range_error", String::new()),
+            #[cfg(feature = "tooling")]
             Self::Operation(Fault::Syntax) => ("syntax_error", String::new()),
         };
         wire::Writer::error(code, &detail)
@@ -75,6 +106,7 @@ fn reply(result: Result<wire::Writer>) -> Vec<u8> {
 /// Installed, immutable programs owned by one host instance.
 #[derive(Default)]
 pub struct Core {
+    #[cfg(feature = "tooling")]
     plans: Vec<InstalledProgram>,
     handles: BTreeMap<PlanHash, u32>,
     installed_bytes: usize,
@@ -85,6 +117,7 @@ pub struct Core {
 impl Core {
     /// Installs canonical executable bytes after checking the digest and function table.
     /// Duplicate executable plans return the existing handle.
+    #[cfg(feature = "tooling")]
     pub fn install(&mut self, bytes: &[u8]) -> Vec<u8> {
         match self.install_plan(bytes) {
             Ok(writer) => writer.finish(),
@@ -101,11 +134,13 @@ impl Core {
     }
 
     /// Evaluates the entire batch using a previously installed handle.
+    #[cfg(feature = "tooling")]
     pub fn evaluate_batch(&self, bytes: &[u8]) -> Vec<u8> {
         let handle_base = self.last_handle - self.plans.len() as u32;
         reply(batch::evaluate(&self.plans, handle_base, bytes))
     }
 
+    #[cfg(feature = "tooling")]
     fn install_plan(&mut self, bytes: &[u8]) -> std::result::Result<wire::Writer, Refusal> {
         use commonfabric_core_ir::plan as ir;
 
@@ -168,11 +203,11 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
-    use commonfabric_core_ir::plan as ir;
+    use commonfabric_core_ir::plan::{self as ir, ProfileHash};
 
     use super::*;
 
-    fn install_with_header(language_version: u32, execution_profile: ProfileHash) -> Vec<u8> {
+    fn install_frame(language_version: u32, execution_profile: ProfileHash) -> Vec<u8> {
         let plan = ir::ExecutablePlan {
             header: ir::Header {
                 format_version: 1,
@@ -199,13 +234,14 @@ mod tests {
         let mut frame = b"CRAB\x01".to_vec();
         frame.extend(ir::executable_hash(&plan).unwrap().0);
         frame.extend(ir::encode_executable(&plan).unwrap());
-        Core::default().install(&frame)
+        frame
     }
 
+    #[cfg(feature = "tooling")]
     #[test]
     fn install_refusal_names_the_language_version_field() {
         assert_eq!(
-            install_with_header(2, SCALAR_PROFILE),
+            Core::default().install(&install_frame(2, SCALAR_PROFILE)),
             wire::Writer::error(
                 "invalid_plan",
                 r#"{"rule":"language version","location":{"kind":"field","section":"header","field":"language_version"}}"#,
@@ -213,14 +249,40 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tooling")]
     #[test]
     fn install_refusal_names_the_execution_profile_field() {
         assert_eq!(
-            install_with_header(1, ProfileHash([0; 32])),
+            Core::default().install(&install_frame(1, ProfileHash([0; 32]))),
             wire::Writer::error(
                 "invalid_plan",
                 r#"{"rule":"execution profile","location":{"kind":"field","section":"header","field":"execution_profile"}}"#,
             ),
+        );
+    }
+
+    #[cfg(not(feature = "tooling"))]
+    #[test]
+    fn browser_install_verifies_the_row_profile_and_digest_before_assigning_handles() {
+        use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
+
+        let mut core = Core::default();
+        let frame = install_frame(1, BOOTSTRAP_EXECUTION_PROFILE);
+        let digest: [u8; 32] = frame[5..37].try_into().unwrap();
+        let mut bad_digest = frame.clone();
+        bad_digest[5] ^= 1;
+        assert_eq!(core.install(&bad_digest), Error::Digest.reply());
+        let invalid = install_frame(1, ProfileHash([0; 32]));
+        assert_eq!(core.install(&invalid), Error::Plan.reply());
+        let wrong_language = install_frame(2, BOOTSTRAP_EXECUTION_PROFILE);
+        assert_eq!(core.install(&wrong_language), Error::Plan.reply());
+        let installed = wire::Writer::installed(1, digest).finish();
+        assert_eq!(core.install(&frame), installed);
+        assert_eq!(core.install(&frame), installed);
+        core.reset();
+        assert_eq!(
+            core.install(&frame),
+            wire::Writer::installed(2, digest).finish()
         );
     }
 }

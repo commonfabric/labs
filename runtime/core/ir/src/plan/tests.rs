@@ -102,13 +102,13 @@ fn debug_info() -> DebugInfo {
             span: Some(0),
             related: vec![],
         }],
-        author_names: BTreeMap::from([(
+        author_names: PlanMap::from([(
             DebugEntity::Function {
                 function: FunctionId(0),
             },
             "reduce".into(),
         )]),
-        influences: BTreeMap::from([(
+        influences: PlanMap::from([(
             InstructionSite {
                 function: FunctionId(0),
                 block_path: vec![1],
@@ -293,7 +293,7 @@ fn generated_plan(seed: u32) -> Plan {
             source: RelationSource::Interface {
                 collection: CollectionSource::Binding { input: InputId(1) },
                 interface: InterfaceId(0),
-                fields: BTreeMap::from([(FIELD, ExportFieldId(0))]),
+                fields: PlanMap::from([(FIELD, ExportFieldId(0))]),
             },
             ..relation.clone()
         },
@@ -918,7 +918,7 @@ fn rejects_noncanonical_sets_maps_and_over_limit_counts() {
     let mut plan = empty_plan();
     plan.executable.interface.collection_reads.insert(
         HandlerId(0),
-        BTreeMap::from([
+        PlanMap::from([
             (InputId(255), CollectionRead::Point),
             (InputId(256), CollectionRead::Set),
         ]),
@@ -926,6 +926,11 @@ fn rejects_noncanonical_sets_maps_and_over_limit_counts() {
     let bytes = encode_plan(&plan).unwrap();
     let start = bytes.len() - 7;
     assert_eq!(&bytes[start..], &[128, 2, 2, 255, 1, 1, 0]);
+    let decoded = decode_plan(&bytes).unwrap();
+    let reads = &decoded.executable.interface.collection_reads[&HandlerId(0)];
+    assert_eq!(reads[&InputId(255)], CollectionRead::Point);
+    assert_eq!(reads[&InputId(256)], CollectionRead::Set);
+    assert_eq!(encode_plan(&decoded).unwrap(), bytes);
     let mut reversed = bytes.clone();
     reversed[start..start + 6].rotate_left(3);
     assert_eq!(decode_plan(&reversed), Err(CodecError::UnorderedKey));

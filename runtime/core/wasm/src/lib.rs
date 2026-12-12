@@ -70,6 +70,7 @@ mod browser {
     }
 
     /// Evaluates all inputs in the slot against a prepared function.
+    #[cfg(feature = "tooling")]
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn evaluate_batch(address: u32, len: u32) -> u64 {
@@ -77,6 +78,7 @@ mod browser {
     }
 
     /// Evaluates static flow pairs from the input slot.
+    #[cfg(feature = "tooling")]
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn check_flows(address: u32, len: u32) -> u64 {
@@ -86,6 +88,7 @@ mod browser {
     }
 
     /// Dispatches a local operation from the input slot.
+    #[cfg(feature = "tooling")]
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]
     pub extern "C" fn run_operation(address: u32, len: u32) -> u64 {
