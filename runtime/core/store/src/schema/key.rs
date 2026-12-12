@@ -42,16 +42,55 @@ pub fn presence(value: Option<&Value>) -> u8 {
 
 /// Encodes a key with absent values last in each direction.
 pub fn encode(kind: Kind, value: Option<&Value>, descending: bool) -> Result<Vec<u8>, InvalidKey> {
-    let mut key = vec![presence(value)];
-    if let Some(value) = value {
-        let stored = kind.store(value)?;
-        for &byte in kind.order_bytes(&stored) {
-            // A terminator reverses the order of prefixes as well as bytes.
+    let stored = value.map(|value| kind.store(value)).transpose()?;
+    let mut key = Vec::new();
+    append_ordered(
+        &mut key,
+        stored.as_deref().map(|bytes| kind.order_bytes(bytes)),
+        descending,
+    );
+    Ok(key)
+}
+
+/// Appends a self-delimiting component in the requested direction.
+pub(crate) fn append_ordered(key: &mut Vec<u8>, bytes: Option<&[u8]>, descending: bool) {
+    key.push(u8::from(bytes.is_none()));
+    if let Some(bytes) = bytes {
+        for &byte in bytes {
             key.extend(if descending { [0, !byte] } else { [1, byte] });
         }
         key.push(if descending { 1 } else { 0 });
     }
-    Ok(key)
+}
+
+/// Consumes one self-delimiting component and restores its ordered bytes.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) fn take_ordered(
+    key: &mut &[u8],
+    descending: bool,
+) -> Result<Option<Vec<u8>>, InvalidKey> {
+    let (presence, tail) = key.split_first().ok_or(InvalidKey)?;
+    *key = tail;
+    match presence {
+        1 => return Ok(None),
+        0 => {}
+        _ => return Err(InvalidKey),
+    }
+    let end = u8::from(descending);
+    let mut bytes = Vec::new();
+    loop {
+        match *key {
+            [marker, tail @ ..] if *marker == end => {
+                *key = tail;
+                return Ok(Some(bytes));
+            }
+            [marker, byte, tail @ ..] if *marker == 1 - end => {
+                bytes.push(if descending { !byte } else { *byte });
+                *key = tail;
+            }
+            _ => return Err(InvalidKey),
+        }
+    }
 }
 
 impl Kind {

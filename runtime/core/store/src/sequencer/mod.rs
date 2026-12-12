@@ -1,0 +1,637 @@
+//! Sequences a space's admitted events and releases their effects after sync.
+
+#![forbid(unsafe_code)]
+
+mod change_index;
+mod commit;
+mod overlay;
+
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+use commonfabric_core_ir::plan::ExecutablePlan;
+
+use crate::binding::Row;
+use crate::{
+    LabelClassId,
+    binding::{Error, Result, Snapshot, Store, Writer},
+    log::{
+        BatchRecord, EventOutcome, LoggedArgument, LoggedEvent, PlaneRecord, RefusalReason,
+        RemoteBasisEntry, read_batch,
+    },
+    schema::RelationKey,
+};
+
+use self::{
+    commit::{PreparedBatch, ReplayPlan, claim_epoch, verify_head},
+    overlay::{BatchRows, next_version},
+};
+
+pub use change_index::{ChangeWindow, IndexedChange, read_changes};
+pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
+
+/// The runtime's fixed-width row identifier.
+pub type RowId = [u8; 32];
+
+/// An admitted event and the complete inputs to its handler.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QueuedEvent {
+    pub ingress: u64,
+    pub principal: [u8; 32],
+    pub target: Vec<u8>,
+    pub retry_key: Option<Vec<u8>>,
+    pub plan_hash: [u8; 32],
+    pub arguments: Vec<LoggedArgument>,
+    pub evidence: Option<Vec<u8>>,
+    pub admitted_at_ms: i64,
+    pub random_seed: [u8; 32],
+}
+
+impl QueuedEvent {
+    /// Restores execution inputs from the log. A retry key belongs to admission.
+    fn from_logged(event: &LoggedEvent) -> Self {
+        Self {
+            ingress: event.ingress,
+            principal: event.principal,
+            target: event.target.clone(),
+            retry_key: None,
+            plan_hash: event.plan_hash,
+            arguments: event.arguments.clone(),
+            evidence: event.evidence.clone(),
+            admitted_at_ms: event.admitted_at_ms,
+            random_seed: event.random_seed,
+        }
+    }
+
+    /// Counts queue bytes using fixed-width scalar, length, and optional tags.
+    pub fn byte_len(&self) -> usize {
+        let mut bytes: usize = 8 + 32 + 4 + 1 + 32 + 4 + 1 + 8 + 32;
+        bytes = bytes.saturating_add(self.target.len());
+        for value in [&self.retry_key, &self.evidence].into_iter().flatten() {
+            bytes = bytes.saturating_add(4).saturating_add(value.len());
+        }
+        for argument in &self.arguments {
+            bytes = bytes.saturating_add(8).saturating_add(argument.value.len());
+        }
+        bytes
+    }
+
+    fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
+        LoggedEvent {
+            ingress: self.ingress,
+            principal: self.principal,
+            target: self.target,
+            plan_hash: self.plan_hash,
+            arguments: self.arguments,
+            evidence: self.evidence,
+            admitted_at_ms: self.admitted_at_ms,
+            random_seed: self.random_seed,
+            outcome,
+        }
+    }
+}
+
+/// A durable effect request. Its key is minted by the handler (EFFECT-10).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutboxEntry {
+    pub idempotency_key: [u8; 32],
+    pub sink: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub label: LabelClassId,
+    pub principal: [u8; 32],
+    pub expires_at_ms: i64,
+}
+
+/// An already admitted internal event, ready to queue after this batch syncs.
+/// Ingress identifiers follow the firings' source-event and rule order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuleFiring {
+    pub source_ingress: u64,
+    pub rule: u32,
+    pub ingress: u64,
+    pub principal: [u8; 32],
+    pub target: Vec<u8>,
+}
+
+/// An event's uncommitted writes and effects. All are discarded on refusal.
+pub struct EventOverlay {
+    pub upserts: Vec<(RelationKey, Row)>,
+    pub deletes: Vec<(RelationKey, RowId)>,
+    /// Asserts a client-observed pre-batch durable version or absence (`None`).
+    /// A preceding mutation of the row in this batch invalidates the guard.
+    pub version_guards: Vec<(RelationKey, RowId, Option<i64>)>,
+    pub outbox: Vec<OutboxEntry>,
+    pub rule_firings: Vec<RuleFiring>,
+    pub plane_records: Vec<PlaneRecord>,
+    pub commit_decision: EventOutcome,
+}
+
+impl EventOverlay {
+    /// Creates an empty overlay with a handler verdict.
+    pub fn new(commit_decision: EventOutcome) -> Self {
+        Self {
+            upserts: Vec::new(),
+            deletes: Vec::new(),
+            version_guards: Vec::new(),
+            outbox: Vec::new(),
+            rule_firings: Vec::new(),
+            plane_records: Vec::new(),
+            commit_decision,
+        }
+    }
+}
+
+/// Executes a handler against the accepted state of its predecessors.
+pub trait BatchHandler {
+    /// Returns a verdict with provisional effects. Store errors abort the turn.
+    /// Handler faults and fuel exhaustion belong in a refused verdict.
+    fn run(&mut self, event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay>;
+}
+
+impl<F> BatchHandler for F
+where
+    F: FnMut(&QueuedEvent, &mut OverlayView<'_>) -> Result<EventOverlay>,
+{
+    fn run(&mut self, event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay> {
+        self(event, view)
+    }
+}
+
+/// Checks a successful handler's provisional effects against the commit policy.
+pub trait CommitChecker {
+    /// Returns the refusal to log when the event does not pass the check.
+    fn check(
+        &mut self,
+        event: &QueuedEvent,
+        view: &OverlayView<'_>,
+        overlay: &EventOverlay,
+    ) -> std::result::Result<(), RefusalReason>;
+}
+
+impl<F> CommitChecker for F
+where
+    F: FnMut(
+        &QueuedEvent,
+        &OverlayView<'_>,
+        &EventOverlay,
+    ) -> std::result::Result<(), RefusalReason>,
+{
+    fn check(
+        &mut self,
+        event: &QueuedEvent,
+        view: &OverlayView<'_>,
+        overlay: &EventOverlay,
+    ) -> std::result::Result<(), RefusalReason> {
+        self(event, view, overlay)
+    }
+}
+
+/// A derived relation's changes on an in-batch read.
+#[derive(Default)]
+pub struct DerivedRows {
+    pub upserts: Vec<Row>,
+    pub deletes: Vec<RowId>,
+}
+
+/// The row portion of a set of writes, applied in upsert-then-delete order.
+#[derive(Default)]
+pub struct RowWrites {
+    pub upserts: Vec<(RelationKey, Row)>,
+    pub deletes: Vec<(RelationKey, RowId)>,
+}
+
+/// The durable portion of batch derivation.
+#[derive(Default)]
+pub struct DerivedBatch {
+    pub rows: RowWrites,
+    pub rule_firings: Vec<RuleFiring>,
+}
+
+/// Computes derived relations from accepted changes and latest-state firings.
+pub trait DeriveHook {
+    /// Computes one relation's pending updates for a handler read (STORE-25).
+    /// The result is a preview. Implementations must not publish its effects.
+    fn flush(&mut self, relation: RelationKey, view: &BatchView<'_>) -> Result<DerivedRows>;
+
+    /// Computes the final derived writes and firings once per batch (STORE-24).
+    fn finish(&mut self, view: &BatchView<'_>) -> Result<DerivedBatch>;
+}
+
+/// The plane's transaction hook for dictionary, policy, and authority writes.
+/// The hook writes through the supplied writer and leaves publication to the
+/// durable commit. Ordinary relation writes belong in the overlay.
+pub type PlaneWriter<'a> = Box<dyn FnOnce(&Writer<'_>, &[PlaneRecord]) -> Result<()> + 'a>;
+
+/// Additional inputs and hooks for a single submission.
+#[derive(Default)]
+pub struct BatchOptions<'a> {
+    pub coarse_time_ms: i64,
+    pub remote_basis: Vec<RemoteBasisEntry>,
+    /// Owners of new user partitions when the acting principal is different.
+    pub partition_principals: BTreeMap<u32, [u8; 32]>,
+    /// Commit policy check for live submissions.
+    pub check: Option<&'a mut dyn CommitChecker>,
+    pub derive: Option<&'a mut dyn DeriveHook>,
+    pub write_plane: Option<PlaneWriter<'a>>,
+}
+
+/// Limits on the admitted inputs a host may submit in a single turn.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchLimits {
+    pub max_events: usize,
+    pub max_bytes: usize,
+}
+
+impl Default for BatchLimits {
+    fn default() -> Self {
+        Self {
+            max_events: 100,
+            max_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// A space's generation, batch number, and independent partition positions.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SpacePositions {
+    pub generation: u64,
+    pub batch: u64,
+    pub space_position: u64,
+    /// User partitions, with the space partition held in `space_position`.
+    pub partition_positions: BTreeMap<u32, u64>,
+}
+
+/// The counts, acknowledgments, and effects released by a durable commit.
+#[derive(Debug, Default)]
+pub struct BatchReport {
+    pub events_processed: usize,
+    pub accepted: usize,
+    pub refused: usize,
+    /// Upserts and deletes submitted by accepted handlers, before coalescing.
+    pub handler_row_writes: usize,
+    /// Durable relation writes attributable to accepted handlers.
+    pub physical_row_writes: usize,
+    /// Additional durable relation writes attributable only to derivation.
+    pub derived_row_writes: usize,
+    pub change_index_writes: usize,
+    pub log_record_bytes: usize,
+    pub outcomes: Vec<(u64, EventOutcome)>,
+    pub durable: SpacePositions,
+    pub outbox: Vec<OutboxEntry>,
+    pub rule_firings: Vec<RuleFiring>,
+}
+
+#[derive(Clone, Copy)]
+enum BatchMode<'a> {
+    Live,
+    Replay(&'a BatchRecord, &'a BTreeMap<[u8; 32], ReplayPlan>),
+}
+
+/// Owns the writer epoch and both positions for a store's sequencing turns.
+pub struct Sequencer<'a> {
+    store: &'a mut Store,
+    limits: BatchLimits,
+    epoch: u64,
+    sequenced: SpacePositions,
+    durable: SpacePositions,
+    needs_reopen: bool,
+}
+
+impl<'a> Sequencer<'a> {
+    /// Claims a writer epoch and loads the last durable positions.
+    pub fn open(store: &'a mut Store, limits: BatchLimits) -> Result<Self> {
+        let (epoch, durable) = claim_epoch(store)?;
+        Ok(Self {
+            store,
+            limits,
+            epoch,
+            sequenced: durable.clone(),
+            durable,
+            needs_reopen: false,
+        })
+    }
+
+    /// Provides access to durable snapshots and the binding's work counters.
+    pub fn store(&self) -> &Store {
+        self.store
+    }
+
+    /// Returns the last position visible to readers and acknowledgments.
+    pub fn durable(&self) -> &SpacePositions {
+        &self.durable
+    }
+
+    /// Returns the sequenced position, including rollback to durable on failure.
+    pub fn sequenced(&self) -> &SpacePositions {
+        &self.sequenced
+    }
+
+    /// Runs an entire bounded submission. The caller retains its inputs until
+    /// success. A write failure requires reopening the store before retrying.
+    pub fn submit(
+        &mut self,
+        events: Vec<QueuedEvent>,
+        handler: &mut (impl BatchHandler + ?Sized),
+        options: BatchOptions<'_>,
+    ) -> Result<BatchReport> {
+        self.submit_batch(events, handler, options, BatchMode::Live)
+    }
+
+    /// Replays a retained batch into a destination at the preceding state.
+    /// The caller supplies the destination schema for the batch. The handler
+    /// reruns accepted events with the persisted executable and evidence.
+    /// The destination retains each executable used by replay.
+    /// Recorded refusals and plane changes are authoritative, and consumed
+    /// claims are retained in the log without another application.
+    pub fn replay_batch(
+        &mut self,
+        source: &Snapshot<'_>,
+        generation: u64,
+        batch: u64,
+        handler: &mut impl FnMut(
+            &ExecutablePlan,
+            &QueuedEvent,
+            &mut OverlayView<'_>,
+        ) -> Result<EventOverlay>,
+        mut options: BatchOptions<'_>,
+    ) -> Result<BatchReport> {
+        let record = read_batch(source, generation, batch)?
+            .ok_or(Error::Format("Replay batch is missing from the source log"))?;
+        if record.events.is_empty() {
+            return Err(Error::Format("Replay batch has no logged events"));
+        }
+        if self.durable.batch.checked_add(1) != Some(batch) {
+            return Err(Error::Format(
+                "Replay destination is not at the preceding batch",
+            ));
+        }
+        options.coarse_time_ms = record.header.coarse_time_ms;
+        options.remote_basis.clone_from(&record.remote_basis);
+        options.check = None;
+        let mut plans = BTreeMap::new();
+        for event in &record.events {
+            if matches!(event.outcome, EventOutcome::Accepted(_))
+                && let Entry::Vacant(entry) = plans.entry(event.plan_hash)
+            {
+                entry.insert(ReplayPlan::load(source.db(), &event.plan_hash)?);
+            }
+        }
+        let mut logged_events = record.events.iter();
+        self.submit_batch(
+            record.events.iter().map(QueuedEvent::from_logged).collect(),
+            &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
+                let logged = logged_events
+                    .next()
+                    .expect("one log entry per replay event");
+                if matches!(logged.outcome, EventOutcome::Refused(_)) {
+                    return Ok(EventOverlay::new(logged.outcome.clone()));
+                }
+                handler(&plans[&event.plan_hash].executable, event, view)
+            },
+            options,
+            BatchMode::Replay(&record, &plans),
+        )
+    }
+
+    fn submit_batch(
+        &mut self,
+        mut events: Vec<QueuedEvent>,
+        handler: &mut (impl BatchHandler + ?Sized),
+        mut options: BatchOptions<'_>,
+        mode: BatchMode<'_>,
+    ) -> Result<BatchReport> {
+        if self.needs_reopen {
+            return Err(Error::Format("Reopen the store after a failed batch write"));
+        }
+        self.validate_inputs(&mut events, &mut options)?;
+        if events.is_empty() {
+            return Ok(BatchReport {
+                durable: self.durable.clone(),
+                ..BatchReport::default()
+            });
+        }
+
+        let mut prepared = self.store.reader()?.read(|snapshot| {
+            verify_head(snapshot.db(), self.epoch, &self.durable)?;
+            self.prepare(snapshot, events, handler, &mut options)
+        })?;
+        if let BatchMode::Replay(record, _) = mode {
+            if !prepared
+                .events
+                .iter()
+                .map(|(event, _)| event)
+                .eq(&record.events)
+            {
+                return Err(Error::Format(
+                    "Replay event outcomes differ from the batch log",
+                ));
+            }
+            if !prepared.plane_records.is_empty() {
+                return Err(Error::Format(
+                    "Replay handlers cannot submit new plane records",
+                ));
+            }
+            prepared.plane_records.clone_from(&record.plane_records);
+        }
+        let plane = prepared.plane_application(mode, options.write_plane)?;
+        self.sequenced = prepared.positions.clone();
+        let outcome = self.store.write(|writer| {
+            verify_head(writer.db(), self.epoch, &self.durable)?;
+            if let BatchMode::Replay(_, plans) = mode {
+                writer.write_op(|db| {
+                    for (hash, plan) in plans {
+                        plan.persist(db, hash)?;
+                    }
+                    Ok(())
+                })?;
+            }
+            prepared.commit(writer, self.epoch, plane)
+        });
+        match outcome {
+            Ok(report) => {
+                self.durable = self.sequenced.clone();
+                Ok(report)
+            }
+            Err(error) => {
+                self.sequenced = self.durable.clone();
+                self.needs_reopen = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn validate_inputs(
+        &self,
+        events: &mut [QueuedEvent],
+        options: &mut BatchOptions<'_>,
+    ) -> Result<()> {
+        if events.len() > self.limits.max_events
+            || events.iter().fold(0_usize, |bytes, event| {
+                bytes.saturating_add(event.byte_len())
+            }) > self.limits.max_bytes
+        {
+            return Err(Error::Format(
+                "Submission exceeds the configured batch bounds",
+            ));
+        }
+        events.sort_unstable_by_key(|event| event.ingress);
+        if events.windows(2).any(|w| w[0].ingress == w[1].ingress) {
+            return Err(Error::Format("Duplicate ingress identifier in batch"));
+        }
+        options
+            .remote_basis
+            .sort_unstable_by_key(|basis| basis.space_id);
+        if options
+            .remote_basis
+            .windows(2)
+            .any(|w| w[0].space_id == w[1].space_id)
+        {
+            return Err(Error::Format("Duplicate space in the remote basis"));
+        }
+        Ok(())
+    }
+
+    fn prepare(
+        &self,
+        snapshot: &Snapshot<'_>,
+        events: Vec<QueuedEvent>,
+        handler: &mut (impl BatchHandler + ?Sized),
+        options: &mut BatchOptions<'_>,
+    ) -> Result<PreparedBatch> {
+        let mut pending = PreparedBatch {
+            rows: BatchRows::default(),
+            positions: self.durable.clone(),
+            coarse_time_ms: options.coarse_time_ms,
+            remote_basis: std::mem::take(&mut options.remote_basis),
+            partition_principals: std::mem::take(&mut options.partition_principals),
+            ..PreparedBatch::default()
+        };
+        pending.positions.batch += 1;
+        crate::log::sql_position(pending.positions.batch)?;
+        for mut event in events {
+            let mut view = OverlayView {
+                base: BatchView {
+                    snapshot,
+                    changes: &pending.rows.changes,
+                },
+                positions: &self.durable,
+                transient_deletes: &pending.rows.transient_deletes,
+                derive: options
+                    .derive
+                    .as_mut()
+                    .map(|hook| &mut **hook as &mut dyn DeriveHook),
+                derived: BTreeMap::new(),
+            };
+            let mut overlay = handler.run(&event, &mut view)?;
+            let verdict = decide(&event, &view, &overlay, &mut options.check)?;
+            if let Some(reason) = verdict {
+                overlay.commit_decision = EventOutcome::Refused(reason);
+            } else if matches!(overlay.commit_decision, EventOutcome::Accepted(_)) {
+                pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
+                pending.rows.merge(
+                    snapshot,
+                    &self.durable,
+                    Some(event.principal),
+                    RowWrites {
+                        upserts: overlay.upserts,
+                        deletes: overlay.deletes,
+                    },
+                )?;
+                if overlay
+                    .rule_firings
+                    .iter()
+                    .any(|firing| firing.source_ingress != event.ingress)
+                {
+                    return Err(Error::Format(
+                        "Occurrence firing must name its accepted source event",
+                    ));
+                }
+                pending.outbox.extend(overlay.outbox);
+                pending.rule_firings.extend(overlay.rule_firings);
+                pending.plane_records.extend(overlay.plane_records);
+            }
+            let retry_key = event.retry_key.take();
+            pending
+                .events
+                .push((event.into_logged(overlay.commit_decision), retry_key));
+        }
+
+        if let Some(derive) = options.derive.as_deref_mut() {
+            let derived = derive.finish(&BatchView {
+                snapshot,
+                changes: &pending.rows.changes,
+            })?;
+            let handler_rows: BTreeSet<_> = pending.rows.changes.keys().copied().collect();
+            pending
+                .rows
+                .merge(snapshot, &self.durable, None, derived.rows)?;
+            pending.derived_row_writes = pending
+                .rows
+                .changes
+                .keys()
+                .filter(|key| !handler_rows.contains(key))
+                .count();
+            for firing in &derived.rule_firings {
+                let source = pending
+                    .events
+                    .binary_search_by_key(&firing.source_ingress, |(event, _)| event.ingress)
+                    .ok()
+                    .map(|index| &pending.events[index].0);
+                if !source.is_some_and(|event| matches!(event.outcome, EventOutcome::Accepted(_))) {
+                    return Err(Error::Format(
+                        "Latest-state firing must name an accepted source event",
+                    ));
+                }
+            }
+            pending.rule_firings.extend(derived.rule_firings);
+        }
+        for &partition in pending.rows.touched.keys() {
+            let position = next_version(&self.durable, partition)? as u64;
+            if partition == 0 {
+                pending.positions.space_position = position;
+            } else {
+                pending
+                    .positions
+                    .partition_positions
+                    .insert(partition, position);
+            }
+        }
+        pending
+            .rule_firings
+            .sort_unstable_by_key(|firing| (firing.source_ingress, firing.rule, firing.ingress));
+        let last_event = pending.events.last().map(|(event, _)| event.ingress);
+        if pending
+            .rule_firings
+            .first()
+            .zip(last_event)
+            .is_some_and(|(firing, last)| firing.ingress <= last)
+            || pending
+                .rule_firings
+                .windows(2)
+                .any(|pair| pair[0].ingress >= pair[1].ingress)
+        {
+            return Err(Error::Format(
+                "Rule firings require increasing ingress after the batch",
+            ));
+        }
+        Ok(pending)
+    }
+}
+
+fn decide(
+    event: &QueuedEvent,
+    view: &OverlayView<'_>,
+    overlay: &EventOverlay,
+    checker: &mut Option<&mut dyn CommitChecker>,
+) -> Result<Option<RefusalReason>> {
+    if matches!(overlay.commit_decision, EventOutcome::Refused(_)) {
+        return Ok(None);
+    }
+    for &(relation, id, expected) in &overlay.version_guards {
+        if !view.matches_guard(relation, &id, expected)? {
+            return Ok(Some(RefusalReason::VersionGuard));
+        }
+    }
+    Ok(checker
+        .as_deref_mut()
+        .and_then(|checker| checker.check(event, view, overlay).err()))
+}

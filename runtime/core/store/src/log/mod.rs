@@ -1,0 +1,273 @@
+//! Records replay inputs and the prior row values needed to rewind a batch.
+
+#![forbid(unsafe_code)]
+
+mod codec;
+mod history;
+
+use std::collections::BTreeMap;
+
+use commonfabric_core_ir::plan::{LineageId, RelationId};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    LabelClassId,
+    binding::{ReferenceLabels, Row, RowLabels},
+    schema::{Index, RelationKey, Value, key::Kind},
+};
+
+pub use codec::CodecError;
+pub use history::{RebuiltState, read_batch, rebuild_at_batch};
+
+/// The identity and positions assigned to a committed batch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Header {
+    pub batch: u64,
+    pub generation: u64,
+    pub space_position: u64,
+    /// Positions reached by the partitions this batch touched, including zero.
+    pub partition_positions: BTreeMap<u32, u64>,
+    pub coarse_time_ms: i64,
+}
+
+/// An authority-confirmed remote position used by a freshness fence.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteBasisEntry {
+    #[serde(with = "serde_bytes")]
+    pub space_id: [u8; 32],
+    pub generation: u64,
+    pub position: u64,
+}
+
+/// One input value with the durable class of its label.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoggedArgument {
+    #[serde(with = "serde_bytes")]
+    pub value: Vec<u8>,
+    pub label: LabelClassId,
+}
+
+/// The recorded reason an event's overlay was discarded.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum RefusalReason {
+    VersionGuard,
+    CommitCheck(String),
+    Refused(String),
+    Fault(String),
+    OutOfFuel,
+}
+
+/// The durable result returned for an event, including a redelivery.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum EventOutcome {
+    Accepted(#[serde(with = "serde_bytes")] Vec<u8>),
+    Refused(RefusalReason),
+}
+
+/// Inputs to the original execution, with its durable verdict.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LoggedEvent {
+    pub ingress: u64,
+    #[serde(with = "serde_bytes")]
+    pub principal: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    pub target: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub plan_hash: [u8; 32],
+    pub arguments: Vec<LoggedArgument>,
+    #[serde(with = "serde_bytes")]
+    pub evidence: Option<Vec<u8>>,
+    pub admitted_at_ms: i64,
+    #[serde(with = "serde_bytes")]
+    pub random_seed: [u8; 32],
+    pub outcome: EventOutcome,
+}
+
+/// The portion of a row restored even when none of its field values changed.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RowHeader {
+    pub partition: u32,
+    #[serde(with = "serde_bytes")]
+    pub owner: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    pub issuer: Option<[u8; 32]>,
+    #[serde(with = "RowLabelsWire")]
+    pub labels: RowLabels,
+    pub expiry: Option<i64>,
+    pub version: i64,
+    #[serde(with = "serde_bytes")]
+    pub occurrence: Option<Vec<u8>>,
+}
+
+/// The value type to reconstruct from external bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum BlobKind {
+    Text,
+    Bytes,
+    Compound,
+    Opaque,
+}
+
+impl BlobKind {
+    fn of(value: &Value) -> Option<Self> {
+        match value {
+            Value::Text(_) => Some(Self::Text),
+            Value::Bytes(_) => Some(Self::Bytes),
+            Value::Record(_) | Value::Union(..) | Value::Array(_) | Value::Vector(_) => {
+                Some(Self::Compound)
+            }
+            Value::Opaque(_) => Some(Self::Opaque),
+            _ => None,
+        }
+    }
+
+    fn encoding(self) -> Kind {
+        match self {
+            Self::Text => Kind::Text,
+            Self::Bytes => Kind::Bytes,
+            Self::Compound => Kind::Compound,
+            Self::Opaque => Kind::Opaque,
+        }
+    }
+}
+
+/// The state of one field slot before the batch.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PriorFieldValue {
+    Absent,
+    Inline(Value),
+    BlobHash {
+        kind: BlobKind,
+        #[serde(with = "serde_bytes")]
+        hash: [u8; 32],
+    },
+}
+
+/// The prior row's header, labels, and each field whose value changed.
+/// On deletion, the changed fields contain the complete prior value map.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PriorRow {
+    pub prior_header: RowHeader,
+    pub changed_fields: BTreeMap<u32, PriorFieldValue>,
+    pub prior_field_labels: BTreeMap<u32, LabelClassId>,
+    #[serde(with = "codec::reference_labels")]
+    pub prior_reference_labels: BTreeMap<u32, ReferenceLabels>,
+    #[serde(with = "codec::visibility")]
+    pub prior_visibility: BTreeMap<Index, LabelClassId>,
+}
+
+/// Whether the row existed when the batch began.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PriorRowState {
+    Absent,
+    Existed(Box<PriorRow>),
+}
+
+/// One reversal entry, keyed by a relation and row identifier.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PriorRowChange {
+    #[serde(with = "RelationWire")]
+    pub relation: RelationKey,
+    #[serde(with = "serde_bytes")]
+    pub id: [u8; 32],
+    pub prior: PriorRowState,
+}
+
+/// A durable change to the policy or authority plane. The owning plane
+/// supplies the encoded records and stable grant or claim identifiers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PlaneRecord {
+    Policy {
+        id: u64,
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
+    Grant {
+        #[serde(with = "serde_bytes")]
+        id: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
+    Revocation {
+        #[serde(with = "serde_bytes")]
+        grant: [u8; 32],
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+    },
+    ConsumedClaim {
+        #[serde(with = "serde_bytes")]
+        claim: [u8; 32],
+    },
+}
+
+/// The sole history record for a commit (STORE-31).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BatchRecord {
+    pub header: Header,
+    /// Sorted by space identifier, with one basis per remote space.
+    pub remote_basis: Vec<RemoteBasisEntry>,
+    /// Sorted by ingress identifier.
+    pub events: Vec<LoggedEvent>,
+    /// Sorted by relation and row identifier, with one entry per changed row.
+    pub prior_rows: Vec<PriorRowChange>,
+    pub plane_records: Vec<PlaneRecord>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RelationKey")]
+struct RelationWire {
+    #[serde(with = "serde_bytes")]
+    #[serde(getter = "relation_lineage")]
+    lineage: [u8; 32],
+    #[serde(getter = "relation_id")]
+    relation: u32,
+}
+
+fn relation_lineage(key: &RelationKey) -> [u8; 32] {
+    key.lineage.0
+}
+
+fn relation_id(key: &RelationKey) -> u32 {
+    key.relation.0
+}
+
+impl From<RelationWire> for RelationKey {
+    fn from(key: RelationWire) -> Self {
+        Self {
+            lineage: LineageId(key.lineage),
+            relation: RelationId(key.relation),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RowLabels")]
+struct RowLabelsWire {
+    declared: LabelClassId,
+    derived: LabelClassId,
+    integrity: LabelClassId,
+    existence: LabelClassId,
+    link: LabelClassId,
+}
+
+/// The row reconstructed from its prior header and the restored field slots.
+fn restore_row(id: [u8; 32], prior: PriorRow, fields: BTreeMap<u32, Value>) -> Row {
+    let header = prior.prior_header;
+    Row {
+        id,
+        partition: header.partition,
+        owner: header.owner,
+        issuer: header.issuer,
+        labels: header.labels,
+        expiry: header.expiry,
+        version: header.version,
+        occurrence: header.occurrence,
+        fields,
+        field_labels: prior.prior_field_labels,
+        reference_labels: prior.prior_reference_labels,
+        visibility: prior.prior_visibility,
+    }
+}
+
+pub(crate) use codec::visibility::encode_index;
+pub(crate) use history::{capture, head_batch, meta, read_batch_from, sql_position};

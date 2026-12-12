@@ -201,6 +201,8 @@ CREATE TABLE change_index (
   op INTEGER NOT NULL,  -- entered or left this key
   PRIMARY KEY (relation, idx, part, vis, key, position, id)
 ) WITHOUT ROWID;
+CREATE TABLE change_index_blobs (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL)
+  WITHOUT ROWID;
 CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
                          bytes BLOB NOT NULL) WITHOUT ROWID;
 CREATE TABLE label_deadlines (
@@ -218,11 +220,12 @@ CREATE TABLE label_deadlines (
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `batch_log` | One record per batch | This module |
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
+| `change_index_blobs` | Counts of retained change entries that reference each large key value. Each hash holds one reference in `blobs`. | This module |
 | `blobs` | Large values, each stored once (STORE-76) | This module |
 | `label_dict`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `label_deadlines` | Exact deadline bindings for a label class at a specific position in a row | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policies keyed by lineage and policy ID, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
-| `plans` | Installed plans by hash | [03](03-compiler-and-plan.md) |
+| `plans` | Executables by hash, retained when installed or used in replay | [03](03-compiler-and-plan.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
 | `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |
 | `outbox` | Effect requests not yet settled | [10](10-effects-and-agents.md) |
@@ -325,16 +328,20 @@ handler's fuel is bounded, so the time one batch can take is bounded.
   Writes to different rows or columns both apply. Writes to the same column
   apply in batch order.
 - **STORE-22.** A handler that must not overwrite a value the person did not
-  see states a guard on the row version its event carries. A failed guard
-  refuses that event only.
+  see states a guard on the row version or absence its event carries. The
+  observation is against durable state at the start of the batch. A guard
+  fails if a preceding event in the batch has changed the row or if the
+  guarded version exceeds the row's durable partition position at batch
+  start. A failed guard refuses that event only.
 - **STORE-23.** Every effect of an event is in its overlay: row writes,
   removals, minted identifiers and their ordinals, increments of an
   allocator row, outbox entries, and rule firings. A refused or faulted
   event contributes none of them. It writes its outcome and nothing else.
 - **STORE-24.** A batch is an optimization. Its rows, labels, refusals,
   outcomes, and the firings of rules that fire for each occurrence are those
-  of the same events committed one at a time in the same order. A rule that
-  fires for the latest state fires once for the batch (VIEW-64).
+  of the same events committed one at a time in the same order, with the
+  batch's guard decisions (STORE-22). A rule that fires for the latest state
+  fires once for the batch (VIEW-64).
 - **STORE-25.** A handler that reads a derived relation sees it as its
   predecessors in the batch left it. The executor applies pending changes to
   a derived relation before a handler in the batch reads it.
@@ -385,6 +392,7 @@ keeps.
 - **STORE-71.** Each event's entry names the hash of the plan it ran under,
   so a replay runs each event under the plan it had, across a plan upgrade
   ([Lifecycle and migration](13-lifecycle-and-migration.md), LIFE-13).
+  The destination retains the executables it uses in the replay transaction.
 - **STORE-72.** A batch admitted behind a fence records its remote basis,
   in the batch's own transaction. Nothing of a batch is released before the
   batch is durable (XSPACE-12).

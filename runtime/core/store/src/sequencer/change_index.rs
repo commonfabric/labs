@@ -1,0 +1,307 @@
+//! Records the old and new visibility-led keys reached by a row write.
+
+use std::collections::BTreeMap;
+
+use rusqlite::params;
+
+use crate::{
+    LabelClassId,
+    binding::{
+        BLOB_THRESHOLD, BlobCache, Database, Error, Result, Row, Snapshot, Writer, column_key,
+        external_hash, load_column, retain_blob,
+    },
+    log::{encode_index, sql_position},
+    schema::{Access, Column, Index, RelationKey, Schema, Value, index_id, index_name, key},
+};
+
+use super::{RowId, SpacePositions, commit::load_schema};
+
+/// An inclusive window of full keys in the index's declared order.
+pub struct ChangeWindow<'a> {
+    pub index: Index,
+    pub partition: u32,
+    pub visibility: LabelClassId,
+    pub lower: &'a [Option<Value>],
+    pub upper: &'a [Option<Value>],
+    /// The last observed position in this partition, excluded from the window.
+    pub after: u64,
+}
+
+/// A row's departure from or write into an indexed position.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IndexedChange {
+    pub id: RowId,
+    pub position: u64,
+    pub present: bool,
+}
+
+/// Seeks one visibility-led range and resolves ambiguous boundary keys.
+/// Returns changes in unspecified order.
+pub fn read_changes(
+    snapshot: &Snapshot<'_>,
+    relation: RelationKey,
+    window: ChangeWindow<'_>,
+) -> Result<Vec<IndexedChange>> {
+    let db = snapshot.db();
+    let schema = load_schema(db, relation)?;
+    let access = schema
+        .indexes
+        .get(&index_name(window.index))
+        .ok_or(Error::Format("Unknown change index"))?;
+    let lower = Bound::new(relation, &schema, access, window.lower)?;
+    let upper = Bound::new(relation, &schema, access, window.upper)?;
+    if lower.full > upper.full {
+        return Ok(Vec::new());
+    }
+    let mut upper_exclusive = upper.seek().to_vec();
+    let last = upper_exclusive
+        .iter()
+        .rposition(|&byte| byte < u8::MAX)
+        .ok_or(Error::Format("Change range has no exclusive upper bound"))?;
+    upper_exclusive[last] += 1;
+    upper_exclusive.truncate(last + 1);
+
+    let mut changes = Vec::new();
+    let mut boundary = Vec::new();
+    db.scan(
+        "SELECT key, position, id, op FROM change_index
+         WHERE relation = ? AND idx = ? AND part = ? AND vis = ?
+           AND key >= ? AND key < ? AND position > ?",
+        params![
+            relation.relation.0,
+            encode_index(window.index) as i64,
+            window.partition,
+            window.visibility,
+            lower.seek(),
+            upper_exclusive,
+            sql_position(window.after)?,
+        ],
+        |row| {
+            let stored = row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?;
+            let change = IndexedChange {
+                position: row.get(1)?,
+                id: row.get(2)?,
+                present: row.get::<_, i64>(3)? == 1,
+            };
+            if lower.ambiguous(stored) || upper.ambiguous(stored) {
+                boundary.push((stored.to_vec(), change));
+            } else {
+                changes.push(change);
+            }
+            Ok(true)
+        },
+    )?;
+    let mut blobs = BlobCache::default();
+    for (stored, change) in boundary {
+        let full = full_key(db, &mut blobs, relation, access, &stored)?;
+        if lower.full <= full && full <= upper.full {
+            changes.push(change);
+        }
+    }
+    Ok(changes)
+}
+
+struct Bound {
+    full: Vec<u8>,
+    seek_len: usize,
+}
+
+impl Bound {
+    fn new(
+        relation: RelationKey,
+        schema: &Schema,
+        access: &Access,
+        values: &[Option<Value>],
+    ) -> Result<Self> {
+        if values.len() != access.keys.len() {
+            return Err(Error::Format(
+                "Change range needs one value per index component",
+            ));
+        }
+        let mut full = relation.lineage.0.to_vec();
+        let mut seek_len = None;
+        for (&(column, descending), value) in access.keys.iter().zip(values) {
+            let (_, _, kind) = schema.column(column);
+            let stored = value.as_ref().map(|value| kind.store(value)).transpose()?;
+            let ordered = stored.as_deref().map(|bytes| kind.order_bytes(bytes));
+            if ordered.is_some_and(|bytes| bytes.len() > BLOB_THRESHOLD) {
+                // All long values sharing this prefix occupy one seek range.
+                seek_len.get_or_insert(full.len() + 1 + 2 * BLOB_THRESHOLD);
+            }
+            key::append_ordered(&mut full, ordered, descending);
+        }
+        Ok(Self {
+            seek_len: seek_len.unwrap_or(full.len()),
+            full,
+        })
+    }
+
+    fn seek(&self) -> &[u8] {
+        &self.full[..self.seek_len]
+    }
+
+    fn ambiguous(&self, stored: &[u8]) -> bool {
+        self.seek_len < self.full.len() && stored.starts_with(self.seek())
+    }
+}
+
+fn full_key(
+    db: &Database,
+    blobs: &mut BlobCache,
+    relation: RelationKey,
+    access: &Access,
+    stored: &[u8],
+) -> Result<Vec<u8>> {
+    let mut full = relation.lineage.0.to_vec();
+    let mut remaining = stored
+        .strip_prefix(full.as_slice())
+        .ok_or(Error::Format("Change key has the wrong lineage"))?;
+    for &(_, descending) in &access.keys {
+        let component = key::take_ordered(&mut remaining, descending)?;
+        if let Some(bytes) = component
+            .as_deref()
+            .filter(|bytes| bytes.len() > BLOB_THRESHOLD)
+        {
+            let column = column_key(bytes, None);
+            key::append_ordered(
+                &mut full,
+                Some(load_column(db, blobs, &column)?),
+                descending,
+            );
+        } else {
+            key::append_ordered(&mut full, component.as_deref(), descending);
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(Error::Format("Change key has extra components"));
+    }
+    Ok(full)
+}
+
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+struct Entry {
+    index: i64,
+    partition: u32,
+    visibility: LabelClassId,
+    key: Vec<u8>,
+}
+
+#[derive(Default)]
+pub(super) struct Keys(BTreeMap<Entry, BTreeMap<[u8; 32], Vec<u8>>>);
+
+/// Builds bounded keys for change tracking. A lineage prefix distinguishes
+/// independently allocated relation IDs in the same space.
+pub(super) fn keys(relation: RelationKey, schema: &Schema, row: Option<&Row>) -> Result<Keys> {
+    let Some(row) = row else {
+        return Ok(Keys::default());
+    };
+    schema
+        .indexes
+        .iter()
+        .map(|(name, access)| {
+            let index = index_id(name);
+            let visibility = row
+                .visibility
+                .get(&index)
+                .copied()
+                .ok_or(Error::Format("A row is missing an index visibility class"))?;
+            let mut encoded = relation.lineage.0.to_vec();
+            let mut blobs = BTreeMap::new();
+            for &(column, descending) in &access.keys {
+                let (_, _, kind) = schema.column(column);
+                let stored = match column {
+                    Column::Field(field) => row
+                        .fields
+                        .get(&field)
+                        .map(|value| kind.store(value))
+                        .transpose()?,
+                    Column::Owner => Some(row.owner.to_vec()),
+                    Column::Id => Some(row.id.to_vec()),
+                    Column::Occurrence => row.occurrence.clone(),
+                };
+                let ordered = stored.as_deref().map(|bytes| kind.order_bytes(bytes));
+                if let Some(bytes) = ordered
+                    && let Some(hash) = external_hash(bytes)
+                {
+                    let bounded = column_key(bytes, Some(hash));
+                    // Component framing supplies the column's presence tag.
+                    key::append_ordered(&mut encoded, Some(&bounded[1..]), descending);
+                    blobs.entry(hash).or_insert_with(|| bytes.to_vec());
+                } else {
+                    key::append_ordered(&mut encoded, ordered, descending);
+                }
+            }
+            Ok((
+                Entry {
+                    index: encode_index(index) as i64,
+                    partition: row.partition,
+                    visibility,
+                    key: encoded,
+                },
+                blobs,
+            ))
+        })
+        .collect::<Result<_>>()
+        .map(Keys)
+}
+
+/// Records departures and arrivals. A row that retains its key still updates
+/// the registered range, since a projected field can have changed.
+pub(super) fn write(
+    writer: &Writer<'_>,
+    relation: RelationKey,
+    id: &RowId,
+    before: &Keys,
+    after: &Keys,
+    positions: &SpacePositions,
+) -> Result<usize> {
+    writer.write_op(|db| {
+        let mut count = 0;
+        for ((entry, blobs), op) in before
+            .0
+            .iter()
+            .filter(|(entry, _)| !after.0.contains_key(entry))
+            .map(|entry| (entry, -1))
+            .chain(after.0.iter().map(|entry| (entry, 1)))
+        {
+            let position = if entry.partition == 0 {
+                positions.space_position
+            } else {
+                positions
+                    .partition_positions
+                    .get(&entry.partition)
+                    .copied()
+                    .ok_or(Error::Format("No position for change-index partition"))?
+            };
+            count += db.execute(
+                "INSERT INTO change_index (relation, idx, part, vis, key, position, id, op)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    relation.relation.0,
+                    entry.index,
+                    entry.partition,
+                    entry.visibility,
+                    entry.key,
+                    sql_position(position)?,
+                    id,
+                    op,
+                ],
+            )?;
+            for (hash, bytes) in blobs {
+                let refs = db.query(
+                    "INSERT INTO change_index_blobs (hash, refs) VALUES (?, 1)
+                     ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
+                     WHERE refs < 9223372036854775807 RETURNING refs",
+                    [hash],
+                    |row| row.get::<_, u64>(0),
+                )?;
+                match refs.as_slice() {
+                    [1] => retain_blob(db, hash, bytes)?,
+                    [_] => {}
+                    _ => return Err(Error::Format("Change index blob reference count overflow")),
+                }
+            }
+        }
+        Ok(count)
+    })
+}

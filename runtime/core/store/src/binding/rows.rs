@@ -21,7 +21,7 @@ use crate::{
 
 use super::{Catalog, Error, Result, Snapshot, Writer, connection::Database};
 
-const BLOB_THRESHOLD: usize = 512;
+pub(crate) const BLOB_THRESHOLD: usize = 512;
 const PRESENT: u8 = 0;
 const EXTERNAL: u8 = 1;
 const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
@@ -195,8 +195,7 @@ fn window_query<'a>(
             }
             let stored = kind.store(value)?;
             if matches!(column, Column::Field(_)) && kind.external_column() {
-                let hash = (stored.len() > BLOB_THRESHOLD).then(|| Sha256::digest(&stored).into());
-                parameters.push(Sql::Blob(column_key(&stored, hash)));
+                parameters.push(Sql::Blob(column_key(&stored, external_hash(&stored))));
             } else {
                 parameters.push(Sql::Blob(kind.order_bytes(&stored).to_vec()));
             }
@@ -644,10 +643,7 @@ pub(super) fn upsert(
     let layout = catalog.layout(relation, schema.layout)?;
     let mut blobs = BTreeMap::<[u8; 32], Vec<u8>>::new();
     let mut externalize = |bytes: &[u8]| {
-        if bytes.len() <= BLOB_THRESHOLD {
-            return None;
-        }
-        let hash = Sha256::digest(bytes).into();
+        let hash = external_hash(bytes)?;
         blobs.entry(hash).or_insert_with(|| bytes.to_vec());
         Some(hash)
     };
@@ -720,11 +716,7 @@ pub(super) fn upsert(
     }
     for (hash, bytes) in blobs {
         if !old.remove(&hash) {
-            db.execute(
-                "INSERT INTO blobs VALUES (?, 1, ?)
-                 ON CONFLICT(hash) DO UPDATE SET refs = refs + 1",
-                params![hash, bytes],
-            )?;
+            retain_blob(db, &hash, &bytes)?;
         }
     }
 
@@ -750,7 +742,7 @@ pub(super) fn upsert(
 }
 
 /// Encodes the bytes SQLite compares and the reference used to load large values.
-fn column_key(bytes: &[u8], hash: Option<[u8; 32]>) -> Vec<u8> {
+pub(crate) fn column_key(bytes: &[u8], hash: Option<[u8; 32]>) -> Vec<u8> {
     let mut key = Vec::with_capacity(hash.map_or(1 + bytes.len(), |_| EXTERNAL_KEY_LEN));
     key.push(PRESENT);
     if let Some(hash) = hash {
@@ -761,6 +753,11 @@ fn column_key(bytes: &[u8], hash: Option<[u8; 32]>) -> Vec<u8> {
         key.extend(bytes);
     }
     key
+}
+
+/// Returns the durable blob address for an oversized stored value.
+pub(crate) fn external_hash(bytes: &[u8]) -> Option<[u8; 32]> {
+    (bytes.len() > BLOB_THRESHOLD).then(|| Sha256::digest(bytes).into())
 }
 
 fn external_prefix(value: &[u8]) -> Option<&[u8]> {
@@ -783,7 +780,7 @@ fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
 }
 
 #[derive(Default)]
-struct BlobCache {
+pub(crate) struct BlobCache {
     bytes: BTreeMap<[u8; 32], Vec<u8>>,
 }
 
@@ -802,7 +799,11 @@ impl BlobCache {
     }
 }
 
-fn load_column<'a>(db: &Database, blobs: &'a mut BlobCache, value: &'a [u8]) -> Result<&'a [u8]> {
+pub(crate) fn load_column<'a>(
+    db: &Database,
+    blobs: &'a mut BlobCache,
+    value: &'a [u8],
+) -> Result<&'a [u8]> {
     match column_slot(value)? {
         Slot::Inline(bytes) => Ok(bytes),
         Slot::External(hash) => {
@@ -818,13 +819,30 @@ fn load_column<'a>(db: &Database, blobs: &'a mut BlobCache, value: &'a [u8]) -> 
     }
 }
 
-fn fetch_blob(db: &Database, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
+/// Loads a blob whose bytes match its address.
+pub(crate) fn fetch_blob(db: &Database, hash: &[u8; 32]) -> Result<Option<Vec<u8>>> {
     Ok(db
         .query("SELECT bytes FROM blobs WHERE hash = ?", [hash], |row| {
             row.get(0)
         })?
         .pop()
         .filter(|bytes: &Vec<u8>| Sha256::digest(bytes).as_slice() == hash))
+}
+
+/// Adds a durable reference to a blob, checking its identity and reference count.
+pub(crate) fn retain_blob(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
+    if db.execute(
+        "INSERT INTO blobs (hash, refs, bytes) VALUES (?, 1, ?)
+         ON CONFLICT(hash) DO UPDATE SET refs = refs + 1
+         WHERE bytes = excluded.bytes AND refs < 9223372036854775807",
+        params![hash, bytes],
+    )? != 1
+    {
+        return Err(Error::Format(
+            "Blob hash collision or reference count overflow",
+        ));
+    }
+    Ok(())
 }
 
 fn release(db: &Database, hash: &[u8; 32]) -> Result<()> {

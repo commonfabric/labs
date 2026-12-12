@@ -488,8 +488,10 @@ the positions it was computed at, and writes do not touch it.
   its registered key ranges from its recorded positions. That index is
   ordered by relation, index, label class, key, and position, so the view
   finds the changes in its own ranges by seeks, and its work is proportional
-  to those changes and not to the commits made since. Changes in the same
-  relation outside its ranges are not read.
+  to those changes and not to the commits made since. For large keys
+  (STORE-76), a seek includes the shared prefix at each range boundary and
+  compares the full values from `blobs` within that prefix. Changes outside
+  the seek in the same relation are skipped.
 - **VIEW-59.** When the change index does not reach back to the view's
   position, the view becomes cold and is read from the index.
 
