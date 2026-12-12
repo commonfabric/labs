@@ -361,3 +361,46 @@ and those that begin with `D` are in
 | A server's target is timed through a browser's drawing, and a floor sums work that runs at the same time | "Figures"; M3.8 and M0.7 state where each clock ends | D-013, D-015 |
 | A test compares an implementation with itself | "What counts as done"; M3.3 names an independent expected side and two copies that must fail | D-014 |
 | A test is assigned to no work package, and packages said to run at once share files or need one another | "Tests a work package does not name"; each milestone's order | D-030 |
+
+## W2-M7-CODEC report
+
+```text
+Work package: W2-M7-CODEC
+Branch: crr2/w2-m7-codec at this commit
+Requirements implemented: PLAN-8 to PLAN-12 and PLAN-55 to PLAN-57 at the
+  TypeScript plan and lock boundary. The codec handles the version 1 executable
+  and debug frames, their hashes, and the stored-type checks. The lock
+  reconciles stable declaration paths with permanent IDs and retired IDs.
+Tests added: Lock cases of T-PLAN-16 and T-LIFE-1 and the TypeScript leg of
+  T-PLAN-23 in base/pattern-compiler/test/plan-codec.test.ts. The file also
+  covers all sixteen executable sections, debug binding, wire rejection, and
+  limits.
+Commands run and their results:
+  deno fmt --check base/pattern-compiler — pass
+  deno lint base/pattern-compiler — pass
+  deno check base/pattern-compiler/src/plan/mod.ts base/pattern-compiler/test/plan-codec.test.ts — pass
+  (cd base/pattern-compiler && deno task test) — pass, 2 suites and 51 steps
+  deno task check-package-cycles — pass
+  deno task check-dependency-direction — pass
+  deno task check-test-shuffle — pass
+  deno test -A --no-check tasks/typecheck.test.ts — pass, 4 suites and 44 steps
+  deno fmt --check, deno lint, and deno task check — pass across the workspace
+  deno task test-gap --base HEAD — all affected tests covered by default selection
+  cargo test --locked -p commonfabric-core-ir -- --nocapture in a temporary copy
+    of the Rust workspace — pass, 30 crate tests and the golden generator
+  Deliberate changes to the TextSearch wire tag and ID retirement each failed
+    the expected test. Both changes were reverted.
+Not done: The source-to-plan lowering, migration of populated state, and
+  repository baseline integration are beyond this codec and lock package.
+Decided without the specification: Version 1 lock JSON uses lowercase hex for
+  the lineage, a separate ID namespace per declaration kind, and field
+  namespaces keyed by permanent relation ID. Empty namespaces start at 1.
+  Author-directed renames map an old name to a declared replacement. A
+  standalone debug frame uses the suffix of Rust encode_plan and its decoder
+  requires the executable hash for verification.
+Specification problems found: PLAN-9 describes deriving a new identifier from
+  the lineage and declaration path. The work-package brief specifies monotonic
+  allocation within the lineage, with declaration paths ordering new IDs.
+  The Rust wire layout places indexes under relations and imports and exports
+  in the sub-plan, input, and interface records. The codec follows that layout.
+```
