@@ -12,22 +12,25 @@ subdirectory.
 deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --compiler=rust --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
 deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --compiler=rust --bootstrap runtime/row-client/demo/topics.json --cache-assets
 deno test -A runtime/row-client/integration/rust-compiled.browser.test.ts
-deno run -A runtime/row-client/scripts/two-browser.ts
+deno run -A runtime/row-client/scripts/two-browser.ts --compiler=rust
 deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify
 deno run -A runtime/row-client/scripts/home-browser.ts --verify
 ```
 
-Use `--compiler=rust` for a single entry pattern. Deno collects its local
-TypeScript sources without evaluating them. Cargo needs the locked crates in its
-offline cache. The native `commonfabric-compiler` subprocess checks the bundle
-and emits `instance.plan`, `instance.debug` and `instance.lock`. The default
+Use `--compiler=rust` for a single entry pattern in `build-browser.ts` or
+`two-browser.ts`. Cargo needs the locked crates in its offline cache. The native
+`commonfabric-compiler --compile` CLI collects imports inside the entry
+directory and emits the plan, debug frame and lock. The build verifies the
+executable hash against the CLI manifest and copies the three files unchanged to
+`instance.plan`, `instance.debug` and `instance.lock`. The default
 `--compiler=ts` loads the TypeScript compiler and supports linked patterns.
 
-The Rust build preserves the compiler output. The server binds principal
-integrity requirements expressed as individual atoms. When the compiler wraps
-one such atom in a one-term conjunction, the build emits a separately verified
-`server.plan` with the same requirement. The manifest and server descriptor
-identify the executable to serve.
+The Rust browser suite checks both the static build graph and the modules
+executed by the builder for TypeScript compiler dependencies. It checks the
+viewport and WebSocket compression for each viewer, and requires reloads to
+transfer less than 60 KB of HTML and zero bytes of browser assets. For a vote
+change and a reset, the receiving tab must update its tally within 50 ms of the
+WebSocket message, with one combined delivery and tick from the worker.
 
 For verified session text editors, the Rust build checks whether all queries
 only copy the draft into display fields and event arguments. The browser core
@@ -76,6 +79,22 @@ viewers, including message windows, quotes and thread children in FabriChat, and
 owner tabs, the overview child and visitor redaction in Home. Add `--extended`
 to also exercise the private conversation editor or favorite removal. These
 checks fail if the server refuses the corresponding projection or write.
+
+### Reproducing an out-of-window quote
+
+Run the focused Chrome check in either asset mode.
+
+```sh
+deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify --quote-first
+deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify --quote-first --cache-assets
+```
+
+This check clicks **Show quote** before **Show earlier messages** and expects
+the quote to appear while the conversation still has 30 articles. It fails while
+the core delivers only direct application targets. The child needs the row
+referenced by the reply to render the quote. The server commits the toggle, then
+the browser core reports `invalid_label` on the render tick and the tab
+disconnects. The regular check covers expansion after paging.
 
 ## Mixed List and Mixed Board
 

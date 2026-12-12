@@ -202,13 +202,20 @@ export async function launch(
   pattern?: string,
 ) {
   const args = parseArgs(Deno.args, {
-    boolean: ["serve", "verify", "extended", "cache-assets"],
+    boolean: ["serve", "verify", "extended", "cache-assets", "quote-first"],
     string: ["port", "dev-origin"],
     collect: ["dev-origin"],
     unknown() {
       throw new Error("Unknown demo argument.");
     },
   });
+  if (
+    args["quote-first"] && (!import.meta.main || args.serve || args.extended)
+  ) {
+    throw new Error(
+      "Use --quote-first for FabriChat verification only",
+    );
+  }
   const origins = developmentOrigins(args["dev-origin"]);
   const port = args.port ?? String(args.serve ? defaultPort : 0);
   if (
@@ -360,6 +367,21 @@ async function exercise(sessions: Sessions) {
   const articles = await Promise.all(
     sessions.pages.map((page) => page.locator("article").count()),
   );
+  if (Deno.args.includes("--quote-first")) {
+    // The quoted row is outside the application window. Its reference
+    // must resolve without mounting another article or widening the list.
+    expect(articles).toEqual([30, 30]);
+    expect(await alice.getByText(quote, { exact: true }).count()).toBe(0);
+    await commitGesture(
+      sessions.connections[0],
+      () => button(alice, "Show quote").click(),
+    );
+    await alice.locator("blockquote").getByText(quote, { exact: true })
+      .waitFor();
+    expect(await alice.locator("article").count()).toBe(30);
+    expect(await bob.locator("blockquote").count()).toBe(0);
+    return;
+  }
   await button(alice, "Show earlier messages").click();
   await button(alice, "Open thread").nth(30).waitFor();
   const windows = await Promise.all(

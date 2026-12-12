@@ -1,53 +1,14 @@
-/** Builds one native executable from the local TypeScript module graph. */
+/** Builds one browser executable from a local entry with the native CLI. */
 
-import {
-  common,
-  dirname,
-  fromFileUrl,
-  join,
-  relative,
-  resolve,
-} from "@std/path";
+import { fromFileUrl, join, resolve } from "@std/path";
 
 import { linkTool } from "./native-fixture.ts";
-
-/** Collects local sources with Deno's native parser, without evaluating them. */
-async function bundle(entry: string) {
-  const path = resolve(entry);
-  const info = await new Deno.Command(Deno.execPath(), {
-    args: [
-      "info",
-      "--json",
-      "--no-config",
-      "--no-lock",
-      "--no-remote",
-      "--no-npm",
-      "--unstable-sloppy-imports",
-      path,
-    ],
-  }).output();
-  if (!info.success) throw new Error(new TextDecoder().decode(info.stderr));
-  const graph: { modules: { local?: string }[] } = JSON.parse(
-    new TextDecoder().decode(info.stdout),
-  );
-  const files = new Set([path]);
-  for (const { local } of graph.modules) {
-    if (local && /\.tsx?$/.test(local)) files.add(local);
-  }
-  const base = files.size === 1 ? dirname(path) : common([...files]);
-  const key = (file: string) => relative(base, file).replaceAll("\\", "/");
-  const modules = new Map<string, string>();
-  for (const file of files) {
-    modules.set(key(file), await Deno.readTextFile(file));
-  }
-  return [key(path), Object.fromEntries(modules)];
-}
 
 /** Writes the binary artifacts and canonical lock using the native codec. */
 export async function compileRust(entry: string, output: string) {
   const dir = await Deno.makeTempDir();
   try {
-    const adapter = join(dir, "compile");
+    const adapter = join(dir, "editors");
     const compiler = await linkTool(
       fromFileUrl(new URL("./rust-compiler.rs", import.meta.url)),
       adapter,
@@ -60,30 +21,40 @@ export async function compileRust(entry: string, output: string) {
         "commonfabric-compiler",
       ],
     );
-    const request = new TextEncoder().encode(
-      JSON.stringify(await bundle(entry)),
-    );
-    const child = new Deno.Command(adapter, {
-      args: [compiler],
-      cwd: output,
-      stdin: "piped",
-      stdout: "piped",
+    // The CLI and the shell each own a manifest with a different schema.
+    const result = await new Deno.Command(compiler, {
+      args: ["--compile", resolve(entry), "--out-dir", dir],
       stderr: "inherit",
-    }).spawn();
-    const writer = child.stdin.getWriter();
-    await writer.write(request);
-    await writer.close();
-    const result = await child.output();
+    }).output();
     if (!result.success) throw new Error("Native pattern compilation failed");
-    const { name, hash, file, localEditors }: {
-      name: string;
-      hash: number[];
-      file: string;
-      localEditors: number[][];
-    } = JSON.parse(
-      new TextDecoder().decode(result.stdout),
+    const { root, links } = JSON.parse(
+      await Deno.readTextFile(join(dir, "manifest.json")),
     );
-    return { name, file, localEditors, hash: Uint8Array.from(hash).toHex() };
+    if (links.length || !root.root.startsWith("entry#")) {
+      throw new Error("Rust browser builds require a single entry pattern");
+    }
+    const analysis = await new Deno.Command(adapter, {
+      cwd: dir,
+      stderr: "inherit",
+    }).output();
+    if (!analysis.success) throw new Error("Editor analysis failed");
+    const { hash, localEditors }: { hash: number[]; localEditors: number[][] } =
+      JSON.parse(new TextDecoder().decode(analysis.stdout));
+    if (Uint8Array.from(hash).toHex() !== root.planHash) {
+      throw new Error("Executable hash mismatch");
+    }
+    for (const suffix of ["plan", "debug", "lock"]) {
+      await Deno.copyFile(
+        join(dir, "root." + suffix),
+        join(output, "instance." + suffix),
+      );
+    }
+    return {
+      name: root.root.slice("entry#".length),
+      file: "instance.plan",
+      hash: root.planHash,
+      localEditors,
+    };
   } finally {
     await Deno.remove(dir, { recursive: true });
   }

@@ -12,7 +12,69 @@ import { decodeServerMessage } from "../src/protocol/mod.ts";
 import { chrome, root, run, unitOnly, withShell } from "./browser.ts";
 import { type Wire, withProxy } from "./wire.ts";
 
+const builder = "runtime/row-client/scripts/build-browser.ts";
 const origin = "http://demo.localhost:8092";
+
+/** Records arrival and worker replies on the receiver's own page clock. */
+function observeMessages() {
+  globalThis.WebSocket = class extends WebSocket {
+    constructor(...args: ConstructorParameters<typeof WebSocket>) {
+      super(...args);
+      this.addEventListener("message", () => performance.mark("received"));
+    }
+  };
+  globalThis.Worker = class extends Worker {
+    constructor(...args: ConstructorParameters<typeof Worker>) {
+      super(...args);
+      this.addEventListener("message", ({ data }) => {
+        performance.mark("reply", { detail: data.tick instanceof Uint8Array });
+      });
+    }
+  };
+}
+
+/** Times a peer update so a local prediction cannot satisfy the DOM check. */
+async function timePeerUpdate(
+  page: Page,
+  text: string,
+  act: () => Promise<void>,
+) {
+  const target = page.getByText(text, { exact: true });
+  expect(await target.count()).toBe(0);
+  await page.evaluate((text) => {
+    performance.clearMarks("received");
+    performance.clearMarks("reply");
+    performance.clearMarks("updated");
+    const root = document.querySelector("main")!;
+    const observer = new MutationObserver(() => {
+      if (!root.textContent?.includes(text)) return;
+      performance.mark("updated");
+      observer.disconnect();
+    });
+    observer.observe(root, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+  }, text);
+  await act();
+  await target.waitFor();
+  const sample = await page.evaluate(() => {
+    const received = performance.getEntriesByName("received");
+    const replies = performance.getEntriesByName("reply") as PerformanceMark[];
+    const updated = performance.getEntriesByName("updated")[0];
+    return {
+      frames: received.length,
+      combinedReplies: replies.map((entry) => entry.detail),
+      recvToDomMs: updated.startTime - received[0].startTime,
+    };
+  });
+  console.log(sample);
+  expect(sample.frames).toBe(1);
+  expect(sample.combinedReplies).toEqual([true]);
+  expect(sample.recvToDomMs).toBeGreaterThanOrEqual(0);
+  expect(sample.recvToDomMs).toBeLessThan(50);
+}
 
 /** Checks the upgrade on the wire and waits for a receipt per gesture. */
 async function navigate(
@@ -28,6 +90,9 @@ async function navigate(
         ? await page.reload()
         : await page.goto(origin + "/?viewer=" + viewer);
       expect(response?.status()).toBe(200);
+      expect(await response!.text()).toContain(
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+      );
       await page.locator('body[data-ready="true"]').waitFor();
     })(),
   ]);
@@ -44,7 +109,12 @@ async function navigate(
     else expect(transferSize).toBeGreaterThan(0);
   }
   if (reload) expect(total).toBeLessThan(60_000);
-  console.log({ viewer, reload, httpBytes: total });
+  console.log({
+    viewer,
+    reload,
+    httpBytes: total,
+    assetBytes: resources.map((entry) => entry.transferSize),
+  });
 
   async function commit(action: () => Promise<void>) {
     await commitGesture(socket, action);
@@ -86,12 +156,17 @@ async function checkCompiler(directory: string) {
     );
     modules.push(url);
   }
+  checkNativeModules(modules);
+}
+
+/** Checks both the static module graph and the modules executed at build time. */
+function checkNativeModules(modules: string[]) {
   expect(modules).toContain(
     new URL("../scripts/rust-compiler.ts", import.meta.url).href,
   );
   expect(
     modules.filter((url) =>
-      /\/base\/(?:js|pattern)-compiler\/|\/typescript-compiler\.ts$|\/typescript\/lib\/typescript\.js$/
+      /\/base\/(?:js|pattern)-compiler\/|\/typescript-compiler\.ts$|\/typescript\/lib\/typescript\.js$|^npm:typescript@/
         .test(url)
     ),
   ).toEqual([]);
@@ -114,7 +189,7 @@ async function exercise(
       "--frozen",
       "-A",
       "--coverage=" + coverage,
-      "runtime/row-client/scripts/build-browser.ts",
+      builder,
       "base/pattern-language/survey/" + entry,
       dir,
       "--compiler=rust",
@@ -144,6 +219,7 @@ async function exercise(
         withProxy(local, true, (resolver, wire) =>
           chrome(async (alice) => {
             const pages = [alice, await alice.context().browser()!.newPage()];
+            await alice.addInitScript(observeMessages);
             const errors: string[] = [];
             const sockets = [0, 0];
             for (const [i, page] of pages.entries()) {
@@ -203,6 +279,15 @@ async function exercise(
 }
 
 describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
+  it("keeps the native build graph free of TypeScript compiler imports", async () => {
+    const graph = JSON.parse(
+      await run(Deno.execPath(), ["info", "--json", "--frozen", builder]),
+    );
+    checkNativeModules(
+      graph.modules.map((m: { specifier: string }) => m.specifier),
+    );
+  });
+
   it("synchronizes Lunch Poll votes and host changes across reload", async () => {
     await exercise(
       "lunch-poll/main.tsx",
@@ -233,7 +318,11 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
           await tally("1 green, 0 yellow, 0 red");
           await bob.click("yellow");
           await tally("1 green, 1 yellow, 0 red");
-          await bob.click("red");
+          await timePeerUpdate(
+            alice.page,
+            "Noodles: 1 green, 0 yellow, 1 red",
+            () => bob.click("red"),
+          );
           await tally("1 green, 0 yellow, 1 red");
           await bob.click("Claim host");
         }
@@ -244,7 +333,11 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
         });
         if (reload) {
           await bob.click("Reset votes");
-          await bob.click("Confirm reset");
+          await timePeerUpdate(
+            alice.page,
+            "Noodles: 0 green, 0 yellow, 0 red",
+            () => bob.click("Confirm reset"),
+          );
           await tally("0 green, 0 yellow, 0 red");
         }
       },

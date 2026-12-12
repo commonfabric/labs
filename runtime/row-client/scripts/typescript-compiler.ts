@@ -7,12 +7,11 @@ import {
   TARGET,
 } from "@commonfabric/js-compiler/typescript";
 import {
-  type CompiledPattern,
   compilePatternSource,
   serializePlanLock,
 } from "@commonfabric/pattern-compiler";
 
-export type { CompiledPattern };
+import type { BrowserArtifact } from "./browser-artifact.ts";
 
 /** Reads local dependencies using the compiler's source file candidates. */
 function sources(entry: string) {
@@ -65,5 +64,5 @@ export async function compileTypescript(
     resolve(output, "instance.lock"),
     serializePlanLock(result.lock),
   );
-  return result;
+  return result satisfies BrowserArtifact;
 }

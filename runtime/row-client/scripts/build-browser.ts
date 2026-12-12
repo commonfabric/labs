@@ -4,11 +4,8 @@ import { parseArgs } from "@std/cli/parse-args";
 import { fromFileUrl, resolve } from "@std/path";
 
 import { buildShell } from "../src/boot/assets.ts";
+import type { BrowserArtifact, BrowserLock } from "./browser-artifact.ts";
 import { compileRust } from "./rust-compiler.ts";
-import type {
-  CompiledPattern,
-  compileTypescript as CompileTypescript,
-} from "./typescript-compiler.ts";
 
 const root = fromFileUrl(new URL("../../../", import.meta.url));
 const core = resolve(root, "runtime/core");
@@ -21,8 +18,8 @@ async function run(cwd: string, cmd: string, ...args: string[]) {
 
 /** The lock spans the module. Each executable owns only its own columns. */
 function bindings(
-  lock: CompiledPattern["lock"],
-  plan?: CompiledPattern["plan"],
+  lock: BrowserLock,
+  plan?: BrowserArtifact["plan"],
 ) {
   const inputs: number[][] = [];
 
@@ -61,7 +58,7 @@ async function writePlans(
       throw new Error("Rust requires a single entry pattern");
     }
     const { name, hash, file, localEditors } = await compileRust(entry, output);
-    const lock: CompiledPattern["lock"] = JSON.parse(
+    const lock: BrowserLock = JSON.parse(
       await Deno.readTextFile(resolve(output, "instance.lock")),
     );
     const plans = [{
@@ -76,9 +73,12 @@ async function writePlans(
   }
   // Deno follows literal dynamic imports while building the module graph.
   const url = new URL("./typescript-compiler.ts", import.meta.url);
-  const { compileTypescript }: { compileTypescript: typeof CompileTypescript } =
-    await import(url.href);
-  const result = await compileTypescript(entry, output, pattern);
+  const { compileTypescript } = await import(url.href);
+  const result: BrowserArtifact = await compileTypescript(
+    entry,
+    output,
+    pattern,
+  );
   const plans = [];
   const artifacts = new Map([[result.name, result], ...result.children]);
   for (const [name, artifact] of artifacts) {
@@ -103,7 +103,7 @@ async function writePlans(
 
 /** Resolves a named bootstrap row, its references and its attested fields. */
 function resolveRow(
-  lock: CompiledPattern["lock"],
+  lock: BrowserLock,
   name: string,
   { relation: path, fields, attest, ...options }: {
     relation: string;
@@ -146,7 +146,7 @@ export async function build(
   entry: string,
   directory: string,
   listen = "127.0.0.1:8090",
-  bootstrapPath?: string | ((compiled: CompiledPattern) => object),
+  bootstrapPath?: string | ((compiled: BrowserArtifact) => object),
   cacheAssets = false,
   pattern?: string,
   compiler: "rust" | "ts" = "ts",
