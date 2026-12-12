@@ -1,0 +1,641 @@
+//! Exercises mixed member plans and keyed application mounts.
+
+use super::*;
+use commonfabric_core_exec::{
+    InstalledPlan, Reference,
+    eval::{OutputRow, QueryBindings, QueryOutput},
+    render::{ChildKey, ChildSnapshot, Command, Composition, Snapshot},
+    runtime::QueryOrder,
+};
+use commonfabric_core_ir::identity::Id;
+
+const CONTRACT: InterfaceId = InterfaceId(4);
+const MEMBER: TypeId = TypeId(9);
+const ITEMS: RelationId = RelationId(1);
+const ITEM: TypeId = TypeId(10);
+const TEXT: TypeId = TypeId(11);
+const INPUT: InputId = InputId(0);
+
+fn name(value: &str) -> ExportName {
+    ExportName {
+        current: value.into(),
+        former: Default::default(),
+    }
+}
+
+fn contract() -> MinimumInterface {
+    MinimumInterface {
+        inputs: Default::default(),
+        outputs: [(
+            ExportFieldId(1),
+            ContractField {
+                name: name("title"),
+                ty: field(TEXT),
+            },
+        )]
+        .into(),
+        queries: [(
+            ExportQueryId(VIEW.0),
+            ContractQuery {
+                name: name("UI"),
+                parameters: vec![],
+                row_type: GROUP,
+            },
+        )]
+        .into(),
+        verbs: Default::default(),
+        allow_skip: false,
+    }
+}
+
+fn parent() -> ExecutablePlan {
+    let mut plan = fixture();
+    plan.interface.requires.insert(CONTRACT, contract());
+    plan.types.extend([
+        TypeDef::Reference {
+            kind: RefKind::Instance {
+                interface: CONTRACT,
+            },
+        },
+        TypeDef::Row {
+            fields: [(KEY, field(MEMBER))].into(),
+        },
+        TypeDef::String,
+    ]);
+    let mut items = plan.relations[&REL].clone();
+    items.row_type = ITEM;
+    items.fields.get_mut(&KEY).unwrap().ty = field(MEMBER);
+    plan.relations.insert(ITEMS, items);
+    scan_template(&mut plan, ITEMS, ITEM);
+    let item = TemplateId(1);
+    plan.templates.insert(
+        item,
+        TemplateDef {
+            view: VIEW,
+            root: TemplateNode::MemberView {
+                member: HoleId(0),
+                interface: CONTRACT,
+                view: VIEW,
+            },
+            holes: [(
+                HoleId(0),
+                Hole {
+                    field: KEY,
+                    ty: MEMBER,
+                    sink: SinkClass::Text,
+                },
+            )]
+            .into(),
+        },
+    );
+    let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
+    root.holes.clear();
+    root.root = TemplateNode::List {
+        view: VIEW,
+        item,
+        key: ElementIdentity::Input { from: NodeId(0) },
+        window: Window {
+            order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
+                .map(|column| OrderKey {
+                    column,
+                    direction: Direction::Ascending,
+                })
+                .into(),
+            anchor: WindowAnchor::Start,
+            direction: Direction::Ascending,
+            offset: None,
+            count: QueryArgument::Constant { id: ConstantId(0) },
+        },
+    };
+    plan
+}
+
+fn child(kind: u8) -> InstalledPlan {
+    let mut plan = fixture();
+    plan.header.lineage = LineageId([kind; 32]);
+    plan.types.extend([
+        TypeDef::Array { element: GROUP },
+        TypeDef::Bool,
+        TypeDef::String,
+    ]);
+    plan.interface.provides.insert(CONTRACT, contract());
+    if kind != 3 {
+        plan.interface.outputs.insert(
+            VIEW,
+            ExportOutput {
+                name: name("UI"),
+                row_type: GROUP,
+                label: LabelExpr::Dynamic,
+                fields: Default::default(),
+            },
+        );
+    }
+    plan.inputs.insert(
+        INPUT,
+        InputDef {
+            ty: TypeId(9),
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    plan.inputs.insert(
+        InputId(1),
+        InputDef {
+            ty: INT,
+            kind: InputKind::Value,
+            default: Some(ConstantId(0)),
+            requires_integrity: None,
+        },
+    );
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.nodes = vec![QueryNode {
+        row_type: GROUP,
+        operator: Operator::Input {
+            input: INPUT,
+            arguments: Default::default(),
+        },
+    }];
+    query.output.node = NodeId(0);
+    query.identity = ElementIdentity::Input { from: NodeId(0) };
+    query.inputs = [ViewInput::Binding { input: INPUT }].into();
+    plan.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
+    plan.functions.truncate(2);
+    let TemplateNode::Element { events, .. } =
+        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    events
+        .values_mut()
+        .next()
+        .unwrap()
+        .arguments
+        .insert(KEY, EventArgument::Column { field: KEY });
+    InstalledPlan::install(
+        &encode_executable(&plan).unwrap(),
+        executable_hash(&plan).unwrap(),
+    )
+    .unwrap()
+}
+
+struct Provider(QueryOutput);
+
+impl QueryBindings for Provider {
+    fn input(
+        &self,
+        input: InputId,
+        parameters: &PlanTable<ParameterId, Datum>,
+    ) -> Result<QueryOutput, Refusal> {
+        assert_eq!(input, INPUT);
+        assert!(parameters.is_empty());
+        Ok(self.0.clone())
+    }
+    fn collection_point(&self, _: &FieldUse, _: &Datum) -> Result<QueryOutput, Refusal> {
+        unreachable!()
+    }
+    fn project(&self, _: &Operator, _: &[OutputRow]) -> Result<QueryOutput, Refusal> {
+        unreachable!()
+    }
+}
+
+struct Library {
+    entries: BTreeMap<Id, (InstalledPlan, Provider)>,
+    world: World,
+    text: Datum,
+}
+
+fn member(kind: u8) -> Id {
+    Id::from_bytes([kind; 32])
+}
+
+impl Snapshot for Library {
+    fn child(
+        &self,
+        key: &ChildKey,
+        inputs: &PlanTable<InputId, Datum>,
+    ) -> Result<ChildSnapshot<'_>, Refusal> {
+        let instance = match key {
+            ChildKey::Member {
+                interface: CONTRACT,
+                instance,
+            } => *instance,
+            ChildKey::Application {
+                owner,
+                target: SubPlanTarget::Plan { .. },
+                ..
+            } => {
+                let Value::Int(kind) = *inputs[&InputId(1)].value else {
+                    unreachable!()
+                };
+                assert_eq!(owner.is_some(), kind != 7);
+                member(if kind == 7 { 1 } else { kind as u8 })
+            }
+            _ => return Err(Refusal::Missing),
+        };
+        let (installed, provider) = &self.entries[&instance];
+        Ok(ChildSnapshot {
+            installed,
+            provider: Some(provider),
+            instance: instance.as_bytes().to_vec(),
+            world: &self.world,
+            view: VIEW,
+        })
+    }
+    fn minimum(
+        &self,
+        interface: InterfaceId,
+        instance: Id,
+    ) -> Result<(ExportFieldId, Datum), Refusal> {
+        assert_eq!((interface, instance), (CONTRACT, member(3)));
+        Ok((ExportFieldId(1), self.text.clone()))
+    }
+}
+
+#[test]
+fn mixed_members_keep_child_events_through_moves_and_use_only_declared_minimum_text() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let plan = parent();
+    let verified = verify_plan(&plan).unwrap();
+    let mut data = world(&labels);
+    let mut entries = BTreeMap::new();
+    let mut rows = Vec::new();
+    for kind in 1..=3 {
+        let id = member(kind);
+        rows.push(insert_ordered(
+            &mut data,
+            ITEMS,
+            &identity,
+            &labels,
+            kind.into(),
+            [(KEY, Value::Reference(Reference::Handle(id)))],
+        ));
+        let fields = [KEY, COUNT].map(|field| {
+            (
+                field.0,
+                Datum::new(Value::Int(kind.into()), labels.public()),
+            )
+        });
+        let provider = Provider(QueryOutput {
+            rows: vec![OutputRow {
+                id,
+                record: Datum::new(Value::Record(fields.into()), labels.public()),
+                order: std::rc::Rc::new(QueryOrder::Ordinal(0)),
+            }],
+            existence: labels.public(),
+            cursors: Default::default(),
+        });
+        entries.insert(id, (child(kind), provider));
+    }
+    let mut library = Library {
+        entries,
+        world: world(&labels),
+        text: Datum::new(Value::Text("third".into()), labels.public()),
+    };
+    let mut composition = Composition::default();
+    let refresh =
+        |scene: &mut Composition, data: &World, library: &Library, labels: &mut LabelDictionary| {
+            scene.refresh(
+                &Evaluator::new(
+                    &verified,
+                    data,
+                    &viewer,
+                    &identity,
+                    &Default::default(),
+                    &Default::default(),
+                ),
+                &request(&verified, viewer.clone()),
+                library,
+                labels,
+                &mut Default::default(),
+                65536,
+            )
+        };
+    let batch = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    let mut mounts = BTreeMap::new();
+    for command in &batch.commands {
+        if let Command::MountSlot {
+            instance,
+            plan,
+            parent,
+            key: ChildKey::Member { instance: key, .. },
+            ..
+        } = command
+        {
+            assert_eq!(parent.slot, 0);
+            assert_eq!(*plan, library.entries[key].0.verified().hash());
+            mounts.insert(*key, *instance);
+        }
+    }
+    assert_eq!(mounts.len(), 2);
+    assert!(
+        batch
+            .commands
+            .iter()
+            .any(|c| matches!(c, Command::Minimum { text:Some(text),.. } if text == &library.text))
+    );
+    data.row_order.get_mut(&rows[1]).unwrap().0 = 0;
+    let moved = refresh(&mut composition, &data, &library, &mut labels).unwrap();
+    assert!(matches!(
+        moved.commands.as_slice(),
+        [Command::Render(Change::ListMove { .. })]
+    ));
+    for kind in 1..=2 {
+        let id = member(kind);
+        let child = library.entries[&id].0.verified();
+        let gesture = Gesture {
+            instance: InstanceRef::Explicit(mounts[&id]),
+            binding: 0,
+            event_type: "click".into(),
+            handles: Default::default(),
+            payload: Default::default(),
+        };
+        let (key, binding, row) = composition.event(&child, &gesture).unwrap();
+        assert_eq!(
+            key,
+            &ChildKey::Member {
+                interface: CONTRACT,
+                instance: id
+            }
+        );
+        let EventBindingTarget::Handler { handler } = binding.target else {
+            unreachable!()
+        };
+        let EventArgument::Column { field } = binding.arguments[&KEY] else {
+            unreachable!()
+        };
+        let value = row.unwrap().field(field).unwrap().clone();
+        assert_eq!(*value.value, Value::Int(kind.into()));
+        let args = Datum::new(Value::Record([(KEY.0, value)].into()), labels.public());
+        let edits = Evaluator::new(
+            &child,
+            &library.world,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .handler(handler, vec![args], 1, &mut labels, 65536)
+        .unwrap();
+        assert_eq!(edits.len(), 1);
+    }
+    library.text.label = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("another".into())]],
+            integrity: vec![],
+        })
+        .unwrap();
+    assert!(matches!(
+        refresh(&mut composition, &data, &library, &mut labels),
+        Err(Refusal::Refused)
+    ));
+}
+
+#[test]
+fn once_and_per_row_applications_bind_the_site_and_current_owner() {
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let viewer = session(&labels, "reader", 0);
+    let mut plan = parent();
+    let mut data = world(&labels);
+    let mut library = Library {
+        entries: Default::default(),
+        world: world(&labels),
+        text: Datum::new(Value::Undefined, labels.public()),
+    };
+    let mut owners = BTreeSet::new();
+    for kind in 1..=2 {
+        let key = insert_ordered(
+            &mut data,
+            REL,
+            &identity,
+            &labels,
+            kind as u64,
+            [(KEY, Value::Int(kind))],
+        );
+        owners.insert(Some(key.id));
+        let provider = Provider(QueryOutput {
+            existence: labels.public(),
+            rows: vec![],
+            cursors: Default::default(),
+        });
+        library
+            .entries
+            .insert(member(kind as u8), (child(1), provider));
+    }
+    let installed = &library.entries[&member(1)].0;
+    let target = SubPlanTarget::Plan {
+        hash: installed.verified().hash(),
+    };
+    plan.queries.get_mut(&QueryId(1)).unwrap().nodes[0] = QueryNode {
+        row_type: ROW,
+        operator: Operator::Scan { relation: REL },
+    };
+    let query = plan.queries.get_mut(&QueryId(1)).unwrap();
+    query.inputs = [ViewInput::Relation { relation: REL }].into();
+    query.output.row_type = ROW;
+    let view = plan.views.get_mut(&VIEW).unwrap();
+    view.row_type = ROW;
+    view.inputs = query.inputs.clone();
+    for (i, mode) in [
+        (0, SubPlanMode::Once),
+        (1, SubPlanMode::PerRow { query: QueryId(1) }),
+    ] {
+        let sub_plan = SubPlanUseId(i);
+        plan.sub_plans.insert(
+            sub_plan,
+            SubPlanUse {
+                site: SiteId([i as u8; 32]),
+                target: target.clone(),
+                mode,
+                bindings: Default::default(),
+            },
+        );
+        let source = if i == 0 {
+            Binding::Constant {
+                constant: ConstantId(0),
+            }
+        } else {
+            Binding::Column { field: KEY }
+        };
+        let node = TemplateNode::Application {
+            sub_plan,
+            bindings: [(InputId(1), source)].into(),
+        };
+        let template = plan.templates.get_mut(&TemplateId(i)).unwrap();
+        template.holes.clear();
+        template.root = if i == 0 {
+            TemplateNode::Fragment {
+                children: vec![node, template.root.clone()],
+            }
+        } else {
+            node
+        };
+    }
+    let verified = commonfabric_core_verify::verify_plan_with_imports(&plan, &[installed]).unwrap();
+    let batch = Composition::default()
+        .refresh(
+            &Evaluator::new(
+                &verified,
+                &data,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request(&verified, viewer.clone()),
+            &library,
+            &mut labels,
+            &mut Default::default(),
+            65536,
+        )
+        .unwrap();
+    owners.insert(None);
+    let mounted = batch
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::MountSlot {
+                key: ChildKey::Application { owner, .. },
+                ..
+            } => Some(*owner),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(mounted, owners);
+}
+
+#[test]
+fn per_row_reference_resolves_the_owners_installed_plan_and_captures() {
+    let mut labels = LabelDictionary::new();
+    let identity = SpaceIdentity::new(&[6; 32]);
+    let viewer = session(&labels, "reader", 0);
+    let mut plan = parent();
+    let mut data = world(&labels);
+    let mut library = Library {
+        entries: Default::default(),
+        world: world(&labels),
+        text: Datum::new(Value::Undefined, labels.public()),
+    };
+    let mut expected = BTreeMap::new();
+    plan.types[MEMBER.0 as usize] = TypeDef::Reference {
+        kind: RefKind::PatternRef {
+            interface: CONTRACT,
+        },
+    };
+    let instance = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Instance {
+            interface: CONTRACT,
+        },
+    });
+    for kind in 1..=2 {
+        let use_id = SubPlanUseId(kind);
+        let installed = child(kind as u8);
+        let hash = installed.verified().hash();
+        plan.sub_plans.insert(
+            use_id,
+            SubPlanUse {
+                target: SubPlanTarget::Plan { hash },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+                site: SiteId([kind as u8; 32]),
+            },
+        );
+        let reference = Reference::Pattern {
+            use_id,
+            bindings: [(
+                InputId(1),
+                Datum::new(Value::Int(kind.into()), labels.public()),
+            )]
+            .into(),
+        };
+        let key = insert_ordered(
+            &mut data,
+            ITEMS,
+            &identity,
+            &labels,
+            kind.into(),
+            [(KEY, Value::Reference(reference))],
+        );
+        expected.insert(key.id, hash);
+        let provider = Provider(QueryOutput {
+            existence: labels.public(),
+            rows: vec![],
+            cursors: Default::default(),
+        });
+        library
+            .entries
+            .insert(member(kind as u8), (installed, provider));
+    }
+    let sub_plan = SubPlanUseId(0);
+    plan.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            target: SubPlanTarget::Reference {
+                interface: CONTRACT,
+            },
+            mode: SubPlanMode::PerRow { query: QueryId(1) },
+            bindings: Default::default(),
+            site: SiteId([0; 32]),
+        },
+    );
+    let mut consumer = plan.queries[&QueryId(1)].clone();
+    consumer.nodes.push(QueryNode {
+        row_type: instance,
+        operator: Operator::PerRowRef {
+            from: consumer.output.clone(),
+            pattern: KEY,
+            sub_plan,
+        },
+    });
+    consumer.output = QueryEdge {
+        node: NodeId(1),
+        row_type: instance,
+    };
+    consumer.identity = ElementIdentity::Untraced;
+    plan.queries.insert(QueryId(2), consumer);
+    let item = plan.templates.get_mut(&TemplateId(1)).unwrap();
+    item.holes.clear();
+    item.root = TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    };
+    let imports = library.entries.values().map(|(p, _)| p).collect::<Vec<_>>();
+    let verified = commonfabric_core_verify::verify_plan_with_imports(&plan, &imports).unwrap();
+    let batch = Composition::default()
+        .refresh(
+            &Evaluator::new(
+                &verified,
+                &data,
+                &viewer,
+                &identity,
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request(&verified, viewer.clone()),
+            &library,
+            &mut labels,
+            &mut Default::default(),
+            65536,
+        )
+        .unwrap();
+    let mounted = batch
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::MountSlot {
+                key:
+                    ChildKey::Application {
+                        owner: Some(owner), ..
+                    },
+                plan,
+                ..
+            } => Some((*owner, *plan)),
+            _ => None,
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(mounted, expected);
+}

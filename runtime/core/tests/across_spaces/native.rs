@@ -653,6 +653,8 @@ struct TestHost {
     fault: Cell<bool>,
     runs: RefCell<Vec<(u32, u32, u32)>>,
     stages: RefCell<Vec<u8>>,
+    handlers: RefCell<Vec<(u64, u32)>>,
+    commits: RefCell<Vec<(SpaceId, u64, u64)>>,
     crash: u8,
     observers: RefCell<Vec<binding::Reader>>,
 }
@@ -681,6 +683,7 @@ impl Host for TestHost {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![1]));
         let verb = u32::from_le_bytes(event.target[32..36].try_into().unwrap());
         let n = u32::from_be_bytes(event.random_seed[..4].try_into().unwrap());
+        self.handlers.borrow_mut().push((event.ingress, verb));
         let mut output = row(n, 1);
         if let Some(h) = h {
             if h.ticket.source != h.destination {
@@ -719,6 +722,15 @@ impl Host for TestHost {
                 overlay.upserts.push((REL, output));
                 overlay.upserts.push((REL, row(n + 1, 1)));
             }
+            6 => {
+                let mut score = 0;
+                if let Some(before) = view.get(REL, &id(n))?
+                    && let Stored::Int(value) = before.fields[&9]
+                {
+                    score = value;
+                }
+                overlay.upserts.push((REL, row(n, score * 10 + 2)));
+            }
             _ => overlay.upserts.push((REL, output)),
         }
         if self.crash != 0 {
@@ -752,6 +764,11 @@ impl Host for TestHost {
             Stage::BeforeSync(A) => 1,
             Stage::Synced(id, report) => {
                 assert!(report.durable.batch > 0);
+                for (ingress, _) in &report.outcomes {
+                    self.commits
+                        .borrow_mut()
+                        .push((id, report.durable.batch, *ingress));
+                }
                 if self.crash != 0 {
                     assert_eq!(report.outbox.len(), 1);
                 }
@@ -882,6 +899,8 @@ fn fifty_firings_charge_faults_and_refusals_hold_until_next_interval() {
     assert_eq!(host.runs.borrow().len(), 1);
     e.park().unwrap();
     let mut e = files.engine(vec![r], 5);
+    e.submit(B, vec![action(3, 1)], 999, &host).unwrap();
+    assert_eq!(e.pending().filter(|w| w.2 == Some(1000)).count(), 49);
     assert!(e.step(999, &host).unwrap().is_none());
     host.fault.set(false);
     host.reject.set(true);
@@ -990,23 +1009,38 @@ fn two_commit_crash_matrix() {
             // The killed process reserved the first block in B before it died.
             assert!(pending[0].1 > 1);
         }
-        let fresh = e.submit(B, vec![action(3, 4)], 1, &host).unwrap().outcomes[0].0;
+        // The handoff adds one and the local action appends a decimal digit.
+        let fresh = e.submit(B, vec![action(6, 7)], 1, &host).unwrap();
+        let local = fresh.outcomes[0].0;
+        let batch = 1 + u64::from(point >= 2);
+        assert_eq!(fresh.durable.batch, batch);
+        let mut handlers = vec![];
+        let mut commits = vec![];
         if let Some((ticket, ingress)) = pending.first() {
-            assert!(*ingress < fresh);
-            assert_eq!(drain(&mut e, &host, 1), [EventOutcome::Accepted(vec![1])]);
+            assert!(*ingress < local);
+            handlers.push((*ingress, 10));
+            commits.push((B, 1, *ingress));
             assert_eq!(
                 e.space(A).outcome(*ticket).unwrap(),
                 Some(EventOutcome::Accepted(vec![1]))
             );
         }
+        handlers.push((local, 6));
+        commits.push((B, batch, local));
+        assert_eq!(*host.handlers.borrow(), handlers);
+        assert_eq!(*host.commits.borrow(), commits);
+        assert_eq!(e.pending().count(), 0);
         e.park().unwrap();
         let mut e = files.engine(vec![rule(RuleMode::EveryOccurrence)], 3);
         assert!(drain(&mut e, &host, 1).is_empty());
+        assert_eq!(e.space(B).durable().batch, batch);
         let rows = direct(e.space(B));
-        assert_eq!(rows.len(), usize::from(point >= 2));
-        if point >= 2 {
-            assert_eq!(rows[0].fields[&9], Stored::Int(1));
-        }
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, id(7));
+        assert_eq!(
+            rows[0].fields[&9],
+            Stored::Int(if point >= 2 { 12 } else { 2 })
+        );
     }
 }
 
@@ -1306,6 +1340,10 @@ fn local_pending_ingress_is_restored_in_order_before_new_work() {
     assert!(last < restored[0] && restored[0] < restored[1]);
     let next = e.submit(A, vec![action(3, 3)], 0, &host).unwrap().outcomes[0].0;
     assert!(next > restored[1]);
-    assert_eq!(drain(&mut e, &host, 0).len(), 2);
+    assert_eq!(
+        &host.commits.borrow()[2..],
+        &[(A, 2, restored[0]), (A, 3, restored[1]), (A, 4, next)]
+    );
+    assert!(drain(&mut e, &host, 0).is_empty());
     assert_eq!(*host.runs.borrow(), [(10, 7, 1), (10, 1, 1)]);
 }

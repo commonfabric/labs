@@ -255,6 +255,9 @@ impl<'a> Engine<'a> {
         host: &impl Host,
     ) -> Result<BatchReport> {
         self.ready()?;
+        // Each firing owns a separate durable batch and acknowledgement.
+        // Drain this destination before reserving any later local ingress.
+        while self.step_for(Some(id), now, host)?.is_some() {}
         let space = self
             .spaces
             .get_mut(&id)
@@ -274,10 +277,21 @@ impl<'a> Engine<'a> {
     /// Runs the oldest eligible firing. Held classes cannot block other classes.
     pub fn step(&mut self, now: i64, host: &impl Host) -> Result<Option<BatchReport>> {
         self.ready()?;
+        self.step_for(None, now, host)
+    }
+
+    fn step_for(
+        &mut self,
+        destination: Option<SpaceId>,
+        now: i64,
+        host: &impl Host,
+    ) -> Result<Option<BatchReport>> {
         let time = u64::try_from(now).map_err(|_| Error::Format("Invalid rule time"))?;
         for index in 0..self.queue.len() {
             let w = &self.queue[index];
-            if w.firing.held_until.is_some_and(|until| until > time) {
+            if destination.is_some_and(|id| w.firing.destination != id)
+                || w.firing.held_until.is_some_and(|until| until > time)
+            {
                 continue;
             }
             let h = w.firing.clone();

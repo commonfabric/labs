@@ -1,6 +1,9 @@
 //! Declarative render snapshots and incremental change lists.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use commonfabric_core_ir::{identity::Id, plan::*};
 
@@ -112,6 +115,13 @@ pub(crate) struct Node {
     holes: PlanTable<HoleId, Datum>,
     regions: Vec<(Option<u32>, Option<Node>)>,
     lists: Vec<Vec<(Id, Node)>>,
+    slots: Vec<Slot>,
+}
+
+#[derive(Clone)]
+enum Slot {
+    Application(SubPlanUseId, Rc<PlanTable<InputId, Binding>>),
+    Member(InterfaceId, ViewId, Option<Id>),
 }
 
 impl Scene {
@@ -218,6 +228,8 @@ pub(crate) fn scene(
         plan,
         hash,
         registrations: BTreeMap::new(),
+        targets: BTreeMap::new(),
+        applications: BTreeMap::new(),
         read,
         show_hole,
         budget: 65_536,
@@ -240,6 +252,8 @@ struct Builder<'p, 'r, 's> {
     plan: &'p ExecutablePlan,
     hash: PlanHash,
     registrations: BTreeMap<TemplateId, Registration>,
+    targets: BTreeMap<TemplateId, BTreeMap<HoleId, Target>>,
+    applications: BTreeMap<(TemplateId, usize), Rc<PlanTable<InputId, Binding>>>,
     read: &'r mut ReadView<'s>,
     show_hole: &'r mut ShowHole<'s>,
     budget: usize,
@@ -259,6 +273,7 @@ impl Builder<'_, '_, '_> {
         if let std::collections::btree_map::Entry::Vacant(entry) = self.registrations.entry(id) {
             let mut constants = BTreeMap::new();
             collect_constants(self.plan, &definition.root, &mut constants);
+            self.targets.insert(id, hole_targets(&definition.root));
             entry.insert(Registration {
                 plan: self.hash,
                 id,
@@ -272,8 +287,9 @@ impl Builder<'_, '_, '_> {
             holes: PlanTable::new(),
             regions: Vec::new(),
             lists: Vec::new(),
+            slots: Vec::new(),
         };
-        let targets = hole_targets(&definition.root);
+        let targets = &self.targets[&id];
         if let Some(row) = row {
             for (id, hole) in &definition.holes {
                 let native = targets.get(id).copied().unwrap_or_default();
@@ -285,7 +301,8 @@ impl Builder<'_, '_, '_> {
             }
         }
         self.visit(&definition.root, &mut node, depth)?;
-        node.holes.retain(|id, _| targets.contains_key(id));
+        node.holes
+            .retain(|hole, _| self.targets[&id].contains_key(hole));
         // Keep the typed row for captures and selectors. Text holes display the case name.
         for (id, datum) in node.holes.iter_mut() {
             let hole = &definition.holes[id];
@@ -351,6 +368,26 @@ impl Builder<'_, '_, '_> {
                 }
                 node.lists.push(list);
             }
+            TemplateNode::Application { sub_plan, bindings } => {
+                let capture = self
+                    .applications
+                    .entry((node.template, node.slots.len()))
+                    .or_insert_with(|| Rc::new(bindings.clone()));
+                node.slots
+                    .push(Slot::Application(*sub_plan, capture.clone()));
+            }
+            TemplateNode::MemberView {
+                member,
+                interface,
+                view,
+            } => {
+                let target = match node.holes.get(member).map(|datum| &*datum.value) {
+                    Some(Value::Reference(crate::Reference::Handle(id))) => Some(*id),
+                    Some(Value::Undefined) | None => None,
+                    _ => return Err(Refusal::InvalidInput),
+                };
+                node.slots.push(Slot::Member(*interface, *view, target));
+            }
             _ => {}
         }
         Ok(())
@@ -368,83 +405,8 @@ fn selector_arm(value: &Datum) -> Option<u32> {
     }
 }
 
-/// A local editor displays its text to the authenticated viewer.
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Target {
-    pub native: bool,
-    editor: bool,
-}
-
-impl Target {
-    pub fn sink<'a>(
-        self,
-        hole: &'a Hole,
-        datum: &Datum,
-        plan: &ExecutablePlan,
-        world: &crate::World,
-    ) -> &'a SinkClass {
-        let mut datum = datum;
-        while let Value::Some(child) = &*datum.value {
-            datum = child;
-        }
-        if self.editor
-            && matches!(*datum.value, Value::Text(_))
-            && world.field_labels.iter().any(|((relation, _), label)| {
-                *label == datum.label && plan.relations[relation].scope == Scope::PerSession
-            })
-            && matches!(&hole.sink,SinkClass::ComponentProperty{property} if property.index_key()==b"value")
-        {
-            &SinkClass::Text
-        } else {
-            &hole.sink
-        }
-    }
-}
-/// Intersects destination permissions over all uses of a hole.
-pub(crate) fn hole_targets(node: &TemplateNode) -> BTreeMap<HoleId, Target> {
-    let mut targets = BTreeMap::new();
-    target_holes(node, &mut targets);
-    targets
-}
-
-fn target_holes(node: &TemplateNode, targets: &mut BTreeMap<HoleId, Target>) {
-    let (attributes, children) = match node {
-        TemplateNode::Element {
-            attributes,
-            children,
-            ..
-        } => (Some(attributes), children),
-        TemplateNode::Component {
-            properties,
-            children,
-            ..
-        } => (Some(properties), children),
-        TemplateNode::Fragment { children } => (None, children),
-        TemplateNode::Hole { hole } => {
-            targets.entry(*hole).or_default().editor = false;
-            return;
-        }
-        _ => return,
-    };
-    if let Some(attributes) = attributes {
-        let native = node.uses_native_properties();
-        for (name, attribute) in attributes.iter() {
-            if let Attribute::Hole { hole } = attribute {
-                let editor = matches!(node,TemplateNode::Component{component,..} if component.index_key()==b"cf-input" && name.index_key()==b"value");
-                targets
-                    .entry(*hole)
-                    .and_modify(|target| {
-                        target.native |= native;
-                        target.editor &= editor;
-                    })
-                    .or_insert(Target { native, editor });
-            }
-        }
-    }
-    for child in children {
-        target_holes(child, targets);
-    }
-}
+mod targets;
+pub(crate) use targets::{Target, hole_targets};
 
 fn collect_constants(
     plan: &ExecutablePlan,
@@ -506,6 +468,11 @@ pub(crate) fn event_binding<'a>(
         .iter()
         .find_map(|child| event_binding(child, index))
 }
+
+mod composition;
+pub use composition::{
+    ChildKey, ChildSnapshot, Command, ComposedBatch, Composition, SlotRef, Snapshot,
+};
 
 mod diff;
 pub(crate) use diff::{Mounted, Renderer};
