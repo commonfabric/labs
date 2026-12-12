@@ -78,7 +78,7 @@ export function mldsa65XiFromSeed(seed: Uint8Array): Uint8Array {
 
 /** The seed of the child that `seed` derives under `name`. */
 export function childSeed(seed: Uint8Array, name: string): Uint8Array {
-  return expand(seed, encode(CHILD_INFO_PREFIX + name));
+  return expand(seed, encode(CHILD_INFO_PREFIX + wellFormed(name, "name")));
 }
 
 /**
@@ -89,7 +89,18 @@ export function namedSecret(
   seed: Uint8Array,
   label: string,
 ): Uint8Array<ArrayBuffer> {
-  return expand(seed, encode(SECRET_INFO_PREFIX + label));
+  return expand(seed, encode(SECRET_INFO_PREFIX + wellFormed(label, "label")));
+}
+
+/**
+ * `text`, refused when it holds a lone surrogate: UTF-8 would encode that as
+ * U+FFFD, so two different names or labels would derive the same value.
+ */
+function wellFormed(text: string, what: string): string {
+  if (!text.isWellFormed()) {
+    throw new RangeError(`A derivation ${what} must be well-formed Unicode.`);
+  }
+  return text;
 }
 
 /**

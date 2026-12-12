@@ -114,6 +114,31 @@ test("readKeyFile() throws for two blocks of one label", () => {
     .toThrow("The input holds two PRIVATE KEY blocks.");
 });
 
+test("readKeyFile() throws for an ML-DSA-65 seed block before the PKCS#8 block, and reads them in order", () => {
+  const pkcs8 = new TextDecoder().decode(
+    toPEM(PKCS8_LABEL, ed25519RawToPkcs8(SEED)),
+  );
+  const seed = new TextDecoder().decode(toPEM(MLDSA65_SEED_LABEL, SEED));
+  expect(() => readKeyFile(new TextEncoder().encode(`${seed}\n${pkcs8}`)))
+    .toThrow("comes before the PRIVATE KEY block");
+  expect(readKeyFile(new TextEncoder().encode(`${pkcs8}\n${seed}`)))
+    .toEqual({ pkcs8: ed25519RawToPkcs8(SEED), mldsa65Seed: SEED });
+});
+
+test("readKeyFile() reads a block beside text that mentions BEGIN, and throws for a second BEGIN line", () => {
+  const pkcs8 = new TextDecoder().decode(
+    toPEM(PKCS8_LABEL, ed25519RawToPkcs8(SEED)),
+  );
+  expect(
+    readKeyFile(new TextEncoder().encode(`BEGIN here.\n${pkcs8}\n`)).pkcs8,
+  ).toEqual(ed25519RawToPkcs8(SEED));
+  expect(() =>
+    readKeyFile(
+      new TextEncoder().encode(`${pkcs8}\n-----BEGIN OTHER KEY-----\n`),
+    )
+  ).toThrow("not a key");
+});
+
 test("readKeyFile() throws for a body that is not padded base64, with or without the prefix", () => {
   const pem = new TextDecoder().decode(
     toPEM(PKCS8_LABEL, new Uint8Array([1, 2, 3, 4])),

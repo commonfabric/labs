@@ -82,7 +82,7 @@ async function identityFromKeyfile(
   } catch {
     throw new IdentityKeyfileError(
       path,
-      "does not hold an Ed25519 PKCS#8 key",
+      "does not hold an Ed25519 PKCS#8 key or an ML-DSA-65 seed",
       `${POINT_AT} a keyfile written by \`${cliText("cf id new")}\`, ` +
         `\`${cliText("cf id derive")}\`, or ` +
         `\`${cliText("cf id from-mnemonic")}\`.`,

@@ -10,21 +10,24 @@ code. Code: `base/identity`, the auth hooks in `runtime/toolshed` and
 
 ## Identity: keypairs all the way down
 
-There are no usernames or server-side accounts. An identity is a 32-byte seed,
-from which an ML-DSA-65 key derives, and it is named by a DID
-(`base/identity/src/identity.ts`): a hash of that key, `did:peer:3zQm...`. An
-identity made before ML-DSA-65 keys is named by its Ed25519 public key,
-`did:key:z6Mk...`; from step 2 of the rollout it binds an ML-DSA-65 key of
-its own and signs with that on its behalf. Everything that acts or is acted upon — users, services,
-spaces — is a DID. [`docs/specs/hybrid-identity.md`](../specs/hybrid-identity.md)
-specifies both.
+There are no usernames or server-side accounts. Every identity is named by a
+DID (`base/identity/src/identity.ts`). An ML-DSA-65 principal is a 32-byte
+ML-DSA-65 seed, from which its ML-DSA-65 key derives, and is named by a hash of
+that key, `did:peer:3zQm...`. An Ed25519 principal, the kind every identity
+was before ML-DSA-65 keys, is a 32-byte Ed25519 seed, the private key of its
+Ed25519 key, and is named by that key, `did:key:z6Mk...`; from step 2 of the
+rollout it also holds an ML-DSA-65 seed of its own, binds that seed's key, and
+signs with it on its behalf. Everything that acts or is acted upon — users,
+services, spaces — is a DID.
+[`docs/specs/hybrid-identity.md`](../specs/hybrid-identity.md) specifies both.
 
 Two derivation tricks recur:
 
 - **Passphrase derivation.** `Identity.fromPassphrase(s)` hashes a string
   into a seed deterministically.
 - **Hierarchical derivation.** `identity.deriveChild(name)` deterministically
-  derives a child identity from a parent's seed and a label.
+  derives a child identity from a parent's ML-DSA-65 seed and a label, so it
+  needs a parent that holds one.
 
 A user's **Home space** has the user's own DID. Every other space gets its
 DID from a fresh random key when it is created (see the ACL section below), so

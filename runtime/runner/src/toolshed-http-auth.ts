@@ -6,7 +6,6 @@ import {
   signatureKindOf,
   VerifierIdentity,
 } from "@commonfabric/identity";
-import { hasPrincipalMethod } from "@commonfabric/identity/did";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   fromBase64url,
@@ -350,7 +349,7 @@ export async function signFirstPartyHttpRequest(params: {
   removeAuthHeaders(headers);
 
   const userDid = params.signer.did();
-  if (!hasPrincipalMethod(userDid)) {
+  if (!isPrincipalDID(userDid)) {
     throw authError(
       "first-party HTTP authentication requires a principal's DID as signer",
     );

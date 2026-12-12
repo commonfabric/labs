@@ -97,6 +97,14 @@ test("derivation refuses a seed of the wrong length", () => {
   expect(() => mldsa65XiFromSeed(new Uint8Array(31))).toThrow(RangeError);
 });
 
+test("derivation refuses a name or label holding a lone surrogate, which UTF-8 cannot carry", () => {
+  const seed = hex(vectors.seeds[0].seed);
+  expect(() => childSeed(seed, "a\uD800")).toThrow(RangeError);
+  expect(() => namedSecret(seed, "\uDC00b")).toThrow(RangeError);
+  // A surrogate pair is well formed, and derives as usual.
+  expect(childSeed(seed, "a\uD83D\uDE00").length).toBe(32);
+});
+
 test("distinct names and labels derive distinct seeds and secrets", () => {
   const seed = hex(vectors.seeds[0].seed);
   expect(childSeed(seed, "a")).not.toEqual(childSeed(seed, "b"));

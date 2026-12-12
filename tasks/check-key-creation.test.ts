@@ -42,6 +42,7 @@ describe("check-key-creation", () => {
         `subtle["generateKey"]({ name: "ECDSA", namedCurve: "P-256" }, false, []);`,
         `import { ed25519 } from "@noble/curves/abstract/edwards.js";`,
         `import * as wc from "@noble/curves/webcrypto.js";`,
+        `import { weierstrass } from "@noble/curves/abstract/weierstrass.js";`,
       ].join("\n");
       expect(keyCreations(source, "x.ts").map((found) => found.line)).toEqual([
         1,
@@ -49,6 +50,7 @@ describe("check-key-creation", () => {
         3,
         4,
         5,
+        6,
       ]);
     });
 
@@ -89,6 +91,12 @@ describe("check-key-creation", () => {
         expect((await scan(root)).map((found) => found.path)).toEqual([
           "runtime/a/src/keys.ts",
         ]);
+        // Scanning a subdirectory names paths from it, and still leaves the
+        // identity package out.
+        await write("base/other/src/keys.ts", ed25519);
+        await git("add", ".");
+        expect((await scan(join(root, "base"))).map((found) => found.path))
+          .toEqual(["other/src/keys.ts"]);
       } finally {
         await Deno.remove(root, { recursive: true });
       }

@@ -1,7 +1,7 @@
 /**
  * Loom's per-request pattern-index helper.
  *
- * Contract: `runtime/pattern-index/cli.ts --identity <PKCS#8 path>
+ * Contract: `runtime/pattern-index/cli.ts --identity <key file path>
  * --base-url <index URL>` reads one JSON request on stdin and writes one JSON
  * answer on stdout. Requests use `op: search`, `op: feedback` or `op:
  * source`; replies are `{ok: true, value}` or `{ok: false, status, error}`.

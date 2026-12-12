@@ -466,7 +466,7 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
    */
   static async fromKeyFile<ID extends PrincipalDID>(
     keyFile: Uint8Array,
-    config: IdentityCreateConfig = {},
+    config: Omit<IdentityCreateConfig, "mldsa65Seed"> = {},
   ): Promise<Identity<ID>> {
     const { pkcs8, mldsa65Seed } = readKeyFile(keyFile);
     return pkcs8 === undefined
@@ -540,6 +540,12 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
     }
     if (keyPair.algorithm === BOUND_ED25519_ALG) {
       const seeds = keyPair.privateKeyBytes.slice();
+      if (seeds.length !== 2 * SEED_LENGTH) {
+        throw new Error(
+          `A bound key pair's private key is ${2 * SEED_LENGTH} bytes; this ` +
+            `one is ${seeds.length}.`,
+        );
+      }
       const identity = await Identity.fromRaw<ID>(
         seeds.subarray(0, SEED_LENGTH),
         { ...config, mldsa65Seed: seeds.subarray(SEED_LENGTH) },

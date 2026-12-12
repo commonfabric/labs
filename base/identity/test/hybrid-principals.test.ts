@@ -371,6 +371,19 @@ test("an Ed25519 principal without an ML-DSA-65 seed travels as its Ed25519 pair
     .toBeUndefined();
 });
 
+test("Identity.fromKeyPair() refuses a bound key pair whose private key is not two seeds long", async () => {
+  const bound = await Identity.fromRaw(SEED, { mldsa65Seed: MLDSA65_SEED });
+  await expect(
+    Identity.fromKeyPair(
+      new FabricKeyPair(
+        BOUND_ED25519_ALG,
+        bound.keyPair.publicKeyBytes,
+        bound.keyPair.privateKeyBytes.slice(0, 63),
+      ),
+    ),
+  ).rejects.toThrow("this one is 63");
+});
+
 test("Identity.fromKeyPair() refuses a bound key pair whose public key is not its seed's", async () => {
   const bound = await Identity.fromRaw(SEED, {
     mldsa65Seed: MLDSA65_SEED,

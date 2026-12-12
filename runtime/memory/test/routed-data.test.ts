@@ -8,7 +8,11 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { expect } from "@std/expect";
 import { toFileUrl } from "@std/path";
 import { spy, stub } from "@std/testing/mock";
-import { Identity, issueDelegation } from "@commonfabric/identity";
+import {
+  BOUND_SIGNATURE_LENGTH,
+  Identity,
+  issueDelegation,
+} from "@commonfabric/identity";
 import { sha256 } from "@commonfabric/content-hash";
 import { taggedHashStringOf } from "@commonfabric/data-model";
 import { setModernCellRepConfig } from "@commonfabric/data-model/cell-rep";
@@ -7057,6 +7061,38 @@ describe("listenRoutedMemory()", () => {
       expect(link.readyState).toBe(WebSocket.CLOSED);
     } finally {
       link.terminate();
+      await f.close();
+    }
+  });
+
+  it("takes a link message as long as a bound router's signed record, and closes one longer than a routed frame as too big", async () => {
+    const f = await fixture("tls-listener-link-sizes");
+    const { listener, certificate } = await listen(f.host);
+    // The close code of a link sent `size` bytes: 1009 when the listener's
+    // framing refuses the message as too big, another code once the host has
+    // read it and refused it as a record.
+    const closeCodeFor = async (size: number) => {
+      const link = new WebSocket(
+        `wss://127.0.0.1:${listener.port}/memory/router-link`,
+        { ca: certificate, perMessageDeflate: false },
+      );
+      link.on("error", () => {});
+      try {
+        await new Promise((resolve) => link.once("message", resolve));
+        const closed = new Promise<number>((resolve) =>
+          link.once("close", resolve)
+        );
+        link.send(new Uint8Array(size).fill(7));
+        return await closed;
+      } finally {
+        link.terminate();
+      }
+    };
+    try {
+      expect(await closeCodeFor(BOUND_SIGNATURE_LENGTH + 100)).not.toBe(1009);
+      expect(await closeCodeFor(MAX_ROUTED_FRAME_BYTES + 1)).toBe(1009);
+    } finally {
+      await listener.close();
       await f.close();
     }
   });
