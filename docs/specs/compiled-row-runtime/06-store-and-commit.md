@@ -207,15 +207,16 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 
 | Table | Holds | Meaning owned by |
 | --- | --- | --- |
-| `meta` | Format version, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per index and visibility class | This module |
+| `meta` | Format version, database instance identifier, space identifier, generation, writer epoch, last batch number, space position, the reserved ingress bound, the history floor, a row count per index and visibility class | This module |
 | `partitions` | Each user partition and its position | This module |
 | `layouts` | Packed-column layouts | This module |
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
 | `batch_log` | One record per batch | This module |
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
 | `blobs` | Large values, each stored once (STORE-76) | This module |
-| `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
-| `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
+| `label_dict`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
+| `label_deadlines` | Exact deadline bindings for row classes with independent expiry components | [08](08-labels-and-policy.md) |
+| `policies`, `grants` | Declared policies keyed by lineage and policy ID, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
 | `plans` | Installed plans by hash | [03](03-compiler-and-plan.md) |
 | `pattern_refs` | Pattern references, interned: the pattern, the plan's hash, and the bound inputs | [05](05-data-model.md) |
 | `instances`, `bindings`, `overrides` | Instances, their bindings, and redirected fields. A binding holds the map from each field of the consumer to the field of the provider it was matched to (DATA-34). | [05](05-data-model.md) |

@@ -102,6 +102,17 @@ impl Database {
         self.run(|db| Ok(db.execute_batch(sql)?))
     }
 
+    /// Returns the identity persisted when this database was initialized.
+    pub(crate) fn instance_id(&self) -> Result<[u8; 32]> {
+        self.run(|db| {
+            Ok(db.query_row(
+                "SELECT v FROM meta WHERE k = 'store_instance_id'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub(crate) fn query<T>(
         &self,
         sql: &str,

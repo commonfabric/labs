@@ -1,7 +1,12 @@
 #![cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use commonfabric_core_ir::plan::{
     self, AtomParameter, EvidenceBinding, ExecutablePlan, FieldDef, FieldId, FieldType, Header,
@@ -16,7 +21,7 @@ use commonfabric_core_kernel::{
 };
 use commonfabric_core_store::{
     LabelClassId, LabelClasses,
-    binding::{Row, RowLabels, Store},
+    binding::{ReferenceLabels, Row, RowLabels, Store},
     labels::{ConsumedClaim, Error, Exchange, Grant, LabelStore},
     schema::{Index, RelationKey, Value},
 };
@@ -335,7 +340,7 @@ fn t_label_3_reopens_exact_atoms_clauses_and_row_label_components() {
                 },
             );
             row.expiry = Some(55);
-            tx.writer().upsert(RELATION, &row)?;
+            tx.upsert_row(RELATION, &row)?;
             Ok([0, rich_class, ttl_class, timed_class, link])
         })
         .unwrap();
@@ -481,10 +486,10 @@ fn decision_matrix(
     claim: &ConsumedClaim,
 ) -> Decisions {
     let declarations: Vec<_> = [PolicyId(0), PolicyId(1)]
-        .map(|id| fixture_declaration(&labels.policies()[&id]))
+        .map(|id| fixture_declaration(&labels.policies()[&(LINEAGE, id)]))
         .into();
     assert!(matches!(
-        labels.policies()[&PolicyId(2)].integrity,
+        labels.policies()[&(LINEAGE, PolicyId(2))].integrity,
         IntegrityExpr::Atom { .. }
     ));
     let policies = declarations
@@ -586,10 +591,10 @@ fn t_store_11_replays_flow_release_and_endorsement_inputs() {
                 tx.intern_class(owner)?,
                 tx.intern_class(multi)?,
             ];
-            tx.record_policy(PolicyId(0), policy(None))?;
-            tx.record_policy(PolicyId(1), policy(Some("initial")))?;
-            tx.record_policy(PolicyId(1), policy(Some("owner")))?;
-            tx.record_policy(PolicyId(2), guarded_policy())?;
+            tx.record_policy((LINEAGE, PolicyId(0)), policy(None))?;
+            tx.record_policy((LINEAGE, PolicyId(1)), policy(Some("initial")))?;
+            tx.record_policy((LINEAGE, PolicyId(1)), policy(Some("owner")))?;
+            tx.record_policy((LINEAGE, PolicyId(2)), guarded_policy())?;
             tx.record_grant(active.clone())?;
             tx.record_grant(grant(2, "release", "bob", None))?;
             tx.record_grant(grant(3, "release", "charlie", None))?;
@@ -666,9 +671,9 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
     let class = labels
         .write(&mut store, |tx| {
             let class = tx.intern_class(private("owner"))?;
-            tx.record_policy(PolicyId(0), declared.clone())?;
+            tx.record_policy((LINEAGE, PolicyId(0)), declared.clone())?;
             tx.record_grant(active.clone())?;
-            tx.writer().upsert(
+            tx.upsert_row(
                 RELATION,
                 &row(
                     1,
@@ -689,14 +694,14 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
         .write(&mut store, |tx| {
             let class = tx.intern_class(private("rolled-back"))?;
             rolled_back = Some(class);
-            tx.record_policy(PolicyId(0), policy(Some("rolled-back")))?;
+            tx.record_policy((LINEAGE, PolicyId(0)), policy(Some("rolled-back")))?;
             tx.record_grant(grant(2, "release", "rolled-back", None))?;
             tx.record_revocation(active.id)?;
             tx.record_consumed_claim(ConsumedClaim {
                 class,
                 id: [30; 32],
             })?;
-            tx.writer().upsert(
+            tx.upsert_row(
                 RELATION,
                 &row(
                     2,
@@ -713,7 +718,7 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
     let rolled_back = rolled_back.unwrap();
     let verify = |labels: &LabelStore| {
         assert_eq!(labels.position(), committed);
-        assert_eq!(labels.policies()[&PolicyId(0)], declared);
+        assert_eq!(labels.policies()[&(LINEAGE, PolicyId(0))], declared);
         assert_eq!(labels.grant(&active.id), Some(&active));
         assert!(labels.grant(&[2; 32]).is_none());
         assert!(!labels.is_consumed(&ConsumedClaim {
@@ -742,7 +747,7 @@ fn store_12_commits_metadata_and_the_first_row_with_one_sync_and_rolls_back_both
             let owner = [user("owner")];
             let clearance = Clearance::new(&make_principal(15, &owner), &[], labels.position());
             assert!(clearance.allows(shape));
-            let source = fixture_declaration(&labels.policies()[&PolicyId(0)]);
+            let source = fixture_declaration(&labels.policies()[&(LINEAGE, PolicyId(0))]);
             assert!(can_write(
                 &source,
                 &Label {
@@ -770,7 +775,7 @@ fn a_duplicate_claim_aborts_the_batch_even_when_its_error_is_handled() {
     let position = labels.position();
     let error = labels
         .write(&mut store, |tx| {
-            tx.record_policy(PolicyId(0), policy(None))?;
+            tx.record_policy((LINEAGE, PolicyId(0)), policy(None))?;
             let error = tx.record_consumed_claim(claim).unwrap_err();
             assert!(matches!(
                 error,
@@ -803,9 +808,9 @@ fn store_12_discards_the_delta_when_sqlite_rejects_the_commit() {
     let error = labels
         .write(&mut store, |tx| {
             let class = tx.intern_class(private("owner"))?;
-            tx.record_policy(PolicyId(0), policy(Some("owner")))?;
+            tx.record_policy((LINEAGE, PolicyId(0)), policy(Some("owner")))?;
             tx.record_grant(oversized)?;
-            tx.writer().upsert(
+            tx.upsert_row(
                 RELATION,
                 &row(
                     1,
@@ -850,7 +855,7 @@ fn seed_metadata(path: &Path) {
         .unwrap()
         .write(&mut store, |tx| {
             tx.intern_class(private("owner"))?;
-            tx.record_policy(PolicyId(0), policy(Some("owner")))?;
+            tx.record_policy((LINEAGE, PolicyId(0)), policy(Some("owner")))?;
             tx.record_grant(grant(1, "release", "alice", Some(30)))
         })
         .unwrap();
@@ -887,7 +892,15 @@ fn store_11_reports_the_table_check_and_offset_of_corrupt_records() {
             "noncanonical class encoding",
             1,
         ),
-        ("policies", "policy", 1, b"CRPL\x01", "policy frame", 5),
+        ("policies", "policy", 1, b"\x01CRPL\x01", "policy frame", 6),
+        (
+            "policies",
+            "policy",
+            1,
+            b"CRPL\x01",
+            "unscoped policy declaration has no owning lineage",
+            0,
+        ),
         (
             "grants",
             "record",
@@ -925,6 +938,158 @@ fn store_11_reports_the_table_check_and_offset_of_corrupt_records() {
 }
 
 #[test]
+fn store_11_locates_nested_atom_variant_and_type_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let atom = Atom::Runtime {
+        environment: RuntimeEnvironment::Local {
+            device_id: "device".into(),
+            platform: None,
+            app_id: None,
+            attestation: None,
+        },
+    };
+    let mut bytes = vec![1, 0];
+    bytes.extend(rmp_serde::to_vec_named(&atom).unwrap());
+    let kind = bytes
+        .windows(5)
+        .position(|window| window == b"local")
+        .unwrap();
+    let mut unknown_variant = bytes.clone();
+    unknown_variant[kind..kind + 5].copy_from_slice(b"alien");
+    let mut wrong_field_type = vec![1, 1];
+    wrong_field_type.extend(
+        rmp_serde::to_vec_named(&IntegrityAtom::PolicyCertified {
+            policy_id: "certified".into(),
+            enforcer: Some(user("device")),
+        })
+        .unwrap(),
+    );
+    let device = wrong_field_type
+        .windows(6)
+        .position(|window| window == b"device")
+        .unwrap();
+    wrong_field_type.splice(device - 1..device + 6, [7]);
+    for (name, bytes, check, detail, field, offset) in [
+        (
+            "variant",
+            unknown_variant,
+            "unknown payload variant",
+            "alien",
+            "confidentiality atom.runtime.environment.kind",
+            kind + 5,
+        ),
+        (
+            "type",
+            wrong_field_type,
+            "wrong payload field type",
+            "expected a string",
+            "integrity atom.policy_certified.enforcer.user",
+            device,
+        ),
+    ] {
+        let path = directory.path().join(name);
+        seed_metadata(&path);
+        Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE label_atoms SET atom = ? WHERE id = 0", [bytes])
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        let Err(Error::Decode(error)) = LabelStore::open(&store) else {
+            panic!("invalid nested atom must fail closed");
+        };
+        assert_eq!(
+            (error.table, error.id, error.check),
+            ("label_atoms", 0, check),
+            "{error}"
+        );
+        assert_eq!(error.field.as_deref(), Some(field), "{error}");
+        assert!(error.detail.as_deref().unwrap().contains(detail), "{error}");
+        assert_eq!(error.offset, offset, "{error}");
+    }
+}
+
+#[test]
+fn store_11_locates_the_fields_that_fail_grant_replay() {
+    let directory = tempfile::tempdir().unwrap();
+    let grant_id = [9_u8; 32];
+    let mut revocation = vec![1, 1];
+    revocation.extend(rmp_serde::to_vec_named(&grant_id).unwrap());
+    let claim_id = [88; 32];
+    let claim_record = |class| {
+        let mut bytes = vec![1, 2];
+        bytes.extend(
+            rmp_serde::to_vec_named(&ConsumedClaim {
+                class,
+                id: claim_id,
+            })
+            .unwrap(),
+        );
+        bytes
+    };
+    for (name, bytes, check, field, offset) in [
+        ("grant", None, "duplicate grant ID", "grant.id", 6),
+        (
+            "revocation",
+            Some(revocation),
+            "revocation refers to an absent or revoked grant",
+            "revocation.id",
+            2,
+        ),
+        (
+            "class",
+            Some(claim_record(99)),
+            "consumed claim refers to an unknown class",
+            "consumed claim.class",
+            9,
+        ),
+        (
+            "claim",
+            Some(claim_record(1)),
+            "claim already consumed in this class",
+            "consumed claim.class/id",
+            9,
+        ),
+    ] {
+        let path = directory.path().join(name);
+        seed_metadata(&path);
+        let mut store = Store::open(&path).unwrap();
+        LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| {
+                tx.record_consumed_claim(ConsumedClaim {
+                    class: 1,
+                    id: claim_id,
+                })
+            })
+            .unwrap();
+        drop(store);
+        let sqlite = Connection::open(&path).unwrap();
+        if let Some(bytes) = bytes {
+            sqlite
+                .execute("INSERT INTO grants VALUES (3, ?)", [bytes])
+                .unwrap();
+        } else {
+            sqlite
+                .execute(
+                    "INSERT INTO grants SELECT 3, record FROM grants WHERE id = 1",
+                    [],
+                )
+                .unwrap();
+        }
+        drop(sqlite);
+        let store = Store::open(&path).unwrap();
+        let Err(Error::Decode(error)) = LabelStore::open(&store) else {
+            panic!("invalid log record must fail closed");
+        };
+        assert_eq!(
+            (error.table, error.id, error.check, error.offset),
+            ("grants", 3, check, offset)
+        );
+        assert_eq!(error.field.as_deref(), Some(field));
+    }
+}
+
+#[test]
 fn a_stale_or_cross_space_view_cannot_write_label_metadata() {
     let directory = tempfile::tempdir().unwrap();
     let mut a = Store::open(directory.path().join("a")).unwrap();
@@ -944,4 +1109,510 @@ fn a_stale_or_cross_space_view_cannot_write_label_metadata() {
             .write::<()>(&mut a, |_| panic!("stale writer called"))
             .is_err()
     );
+}
+
+#[test]
+fn policies_with_the_same_id_belong_to_their_own_installed_lineages() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("policy-lineages");
+    let mut store = Store::open(&path).unwrap();
+    let mut left = relation_plan();
+    let mut right = relation_plan();
+    let id = PolicyId(0);
+    left.policies.insert(id, policy(Some("left")));
+    right.header.lineage = LineageId([4; 32]);
+    right.policies.insert(id, policy(Some("right")));
+    let declarations = BTreeMap::from([
+        ((left.header.lineage, id), left.policies[&id].clone()),
+        ((right.header.lineage, id), right.policies[&id].clone()),
+    ]);
+    store.install_plan(&left).unwrap();
+    store.install_plan(&right).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    labels
+        .write(&mut store, |tx| {
+            for (&key, policy) in &declarations {
+                tx.record_policy(key, policy.clone())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(labels.policies(), &declarations);
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    let reopened = LabelStore::open(&store).unwrap();
+    assert_eq!(reopened.policies(), &declarations);
+}
+
+#[test]
+fn integrity_and_provenance_cannot_create_another_claim_scope() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("claim-scope");
+    let mut store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let claims = labels
+        .write(&mut store, |tx| {
+            let id = [41; 32];
+            let mut label = private("owner");
+            label.integrity = vec![authored("owner")];
+            let authored = ConsumedClaim {
+                class: tx.intern_class(label.clone())?,
+                id,
+            };
+            label.integrity = vec![
+                certified(),
+                IntegrityAtom::RuntimeImage {
+                    image_hash: "admitted".into(),
+                },
+            ];
+            let certified = ConsumedClaim {
+                class: tx.intern_class(label.clone())?,
+                id,
+            };
+            let different = ConsumedClaim {
+                class: tx.intern_class(private("other"))?,
+                id,
+            };
+            tx.record_consumed_claim(authored)?;
+            assert_ne!(authored.class, certified.class);
+            Ok([authored, certified, different])
+        })
+        .unwrap();
+    let [authored, certified, different] = claims;
+    for reopen in [false, true] {
+        if reopen {
+            drop(store);
+            store = Store::open(&path).unwrap();
+            labels = LabelStore::open(&store).unwrap();
+        }
+        assert!(labels.is_consumed(&authored));
+        assert!(labels.is_consumed(&certified));
+        assert!(!labels.is_consumed(&different));
+        assert!(matches!(
+            labels.write(&mut store, |tx| tx.record_consumed_claim(certified)),
+            Err(Error::Write("claim already consumed in this class"))
+        ));
+        assert_eq!(labels.position().grants, 1);
+    }
+}
+
+#[test]
+fn reopens_independent_exchange_deadlines_with_the_same_class_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("exchange-deadlines");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let exchange = |default, release| {
+        factored(
+            Label::default(),
+            &Exchange {
+                default_ceiling: vec![vec![user("owner")], vec![Atom::Expires(default)]],
+                lower_ceiling: vec![vec![user("reader")]],
+                release_condition: vec![vec![Atom::Expires(release)]],
+            },
+        )
+    };
+    let first = exchange(10, 20);
+    let second = exchange(15, 31);
+    let class = labels
+        .write(&mut store, |tx| {
+            let class = tx.intern_class_shape(&first)?;
+            assert_eq!(tx.intern_class_shape(&second)?, class);
+            for (number, label) in [(1, &first), (2, &second)] {
+                let row = row(
+                    number,
+                    RowLabels {
+                        existence: class,
+                        ..Default::default()
+                    },
+                );
+                tx.upsert_row_with_deadlines(RELATION, &row, &[(class, label.clone())])?;
+            }
+            Ok(class)
+        })
+        .unwrap();
+    let verify = |store: &Store| {
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let mut labels = LabelStore::load(snapshot).unwrap();
+                for (number, expected, default, release) in
+                    [(1, &first, 10, 20), (2, &second, 15, 31)]
+                {
+                    let row = snapshot.get(RELATION, &[number; 32])?.unwrap();
+                    assert_eq!(row.labels.existence, class);
+                    let handle = labels.row_label(snapshot, RELATION, &row, class).unwrap();
+                    let resolved = labels.dictionary().resolve(&handle).unwrap();
+                    assert_eq!(resolved, expected);
+                    for (name, last_allowed) in [("owner", default), ("reader", release)] {
+                        let facts = [user(name)];
+                        for (now, allowed) in [(last_allowed, true), (last_allowed + 1, false)] {
+                            let principal = make_principal(now, &facts);
+                            assert_eq!(
+                                Clearance::new(&principal, &[], labels.position()).allows(resolved),
+                                allowed
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    verify(&store);
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    verify(&store);
+    let mut labels = LabelStore::open(&store).unwrap();
+    let mut rewritten = row(
+        1,
+        RowLabels {
+            existence: class,
+            ..Default::default()
+        },
+    );
+    rewritten.expiry = Some(20);
+    assert!(matches!(
+        labels.write(&mut store, |tx| tx.upsert_row(RELATION, &rewritten)),
+        Err(Error::Write(
+            "replacement requires explicit deadline bindings"
+        ))
+    ));
+    verify(&store);
+    labels
+        .write(&mut store, |tx| {
+            assert!(tx.delete_row(RELATION, &rewritten.id)?);
+            // Reuse the row ID with a scalar deadline.
+            tx.upsert_row(RELATION, &rewritten)
+        })
+        .unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let mut labels = LabelStore::load(snapshot).unwrap();
+            let handle = labels
+                .row_label(snapshot, RELATION, &rewritten, class)
+                .unwrap();
+            assert_eq!(
+                labels.dictionary().resolve(&handle).unwrap(),
+                &exchange(20, 20)
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn unknown_label_ids_poison_the_batch_at_every_row_label_position() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("unknown-class");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let missing = 999;
+    let edits: [fn(&mut Row, LabelClassId); 10] = [
+        |row, id| row.labels.declared = id,
+        |row, id| row.labels.derived = id,
+        |row, id| row.labels.integrity = id,
+        |row, id| row.labels.existence = id,
+        |row, id| row.labels.link = id,
+        |row, id| {
+            row.field_labels.insert(10, id);
+        },
+        |row, id| row.reference_labels.get_mut(&10).unwrap().link = id,
+        |row, id| row.reference_labels.get_mut(&10).unwrap().supplier = id,
+        |row, id| row.reference_labels.get_mut(&10).unwrap().requirement = id,
+        |row, id| {
+            row.visibility.insert(Index::Owner, id);
+        },
+    ];
+    for edit in edits {
+        let error = labels
+            .write(&mut store, |tx| {
+                let class = tx.intern_class(private("tentative"))?;
+                tx.record_policy((LINEAGE, PolicyId(0)), policy(None))?;
+                tx.upsert_row(
+                    RELATION,
+                    &row(
+                        1,
+                        RowLabels {
+                            existence: class,
+                            ..Default::default()
+                        },
+                    ),
+                )?;
+                let mut bad = row(2, RowLabels::default());
+                bad.reference_labels.insert(
+                    10,
+                    ReferenceLabels {
+                        link: class,
+                        supplier: class,
+                        requirement: class,
+                    },
+                );
+                edit(&mut bad, missing);
+                assert!(matches!(
+                    tx.upsert_row(RELATION, &bad),
+                    Err(Error::Write("unknown durable row label class"))
+                ));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Binding(commonfabric_core_store::binding::Error::WritePoisoned)
+        ));
+    }
+    assert!(labels.policies().is_empty());
+    assert!(labels.resolve(1).is_none());
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let labels = LabelStore::load(snapshot).unwrap();
+            assert!(snapshot.scan_relation(RELATION)?.is_empty());
+            assert!(labels.resolve(1).is_none());
+            assert!(labels.policies().is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn cached_class_ids_are_rejected_after_same_path_database_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("space");
+    let replacement = directory.path().join("replacement");
+    seed_metadata(&path);
+    seed_metadata(&replacement);
+    let heads = |path: &Path| {
+        Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT max(id) FROM label_atoms), (SELECT max(id) FROM label_dict),
+                    (SELECT max(id) FROM policies), (SELECT max(id) FROM grants)",
+                [],
+                |row| Ok([row.get::<_, i64>(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+            )
+            .unwrap()
+    };
+    assert_eq!(heads(&path), heads(&replacement));
+    let store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    store.park().unwrap();
+
+    std::fs::rename(&replacement, &path).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    assert!(matches!(
+        labels.write::<()>(&mut store, |_| panic!("replacement writer called")),
+        Err(Error::Write("label state belongs to a different database"))
+    ));
+}
+
+#[test]
+fn t_label_3_persists_the_kernel_join_used_by_a_row() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("joined-class");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&relation_plan()).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let (left, right) = labels
+        .write(&mut store, |tx| {
+            Ok((
+                tx.intern_class(private("left"))?,
+                tx.intern_class(private("right"))?,
+            ))
+        })
+        .unwrap();
+    let left_handle = labels.label(left).unwrap().clone();
+    let right_handle = labels.label(right).unwrap().clone();
+    let joined = labels.join(&left_handle, &right_handle).unwrap();
+    let shape = labels.dictionary().resolve(&joined).unwrap().clone();
+    let class = labels
+        .write(&mut store, |tx| {
+            let class = tx.intern_class_shape(&shape)?;
+            tx.upsert_row(
+                RELATION,
+                &row(
+                    1,
+                    RowLabels {
+                        existence: class,
+                        ..Default::default()
+                    },
+                ),
+            )?;
+            Ok(class)
+        })
+        .unwrap();
+    assert_eq!(labels.resolve(class), Some(joined.class_id()));
+    assert_ne!(left, class);
+    assert_ne!(right, class);
+
+    let decisions = |store: &Store, labels: &mut LabelStore| {
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let row = snapshot.get(RELATION, &[1; 32])?.unwrap();
+                let stored = labels
+                    .row_label(snapshot, RELATION, &row, row.labels.existence)
+                    .unwrap();
+                let left = labels.label(left).unwrap().clone();
+                let right = labels.label(right).unwrap().clone();
+                let recomputed = labels.join(&left, &right).unwrap();
+                assert_eq!(stored, recomputed);
+                assert_eq!(labels.dictionary().resolve(&stored).unwrap(), &shape);
+                let flows = [
+                    labels.can_write(&left, &stored).unwrap(),
+                    labels.can_write(&right, &stored).unwrap(),
+                    labels.can_write(&stored, &left).unwrap(),
+                    labels.can_write(&stored, &right).unwrap(),
+                ];
+                let clearance =
+                    [vec![user("left"), user("right")], vec![user("left")]].map(|facts| {
+                        let principal = make_principal(0, &facts);
+                        Clearance::new(&principal, &[], labels.position())
+                            .allows(labels.dictionary().resolve(&stored).unwrap())
+                    });
+                Ok((row, flows, clearance))
+            })
+            .unwrap()
+    };
+    let before = decisions(&store, &mut labels);
+    assert_eq!(before.1, [true, true, false, false]);
+    assert_eq!(before.2, [true, false]);
+    drop(store);
+
+    let store = Store::open(&path).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    assert_eq!(decisions(&store, &mut labels), before);
+}
+
+#[test]
+fn store_12_recovers_a_process_killed_on_either_side_of_co_commit() {
+    const PATH: &str = "CF_STORE_CO_COMMIT_TEST_PATH";
+    const PHASE: &str = "CF_STORE_CO_COMMIT_TEST_PHASE";
+    const READY: &str = "co-commit fault point reached";
+    let stop_for_kill = || {
+        println!("{READY}");
+        std::io::stdout().flush().unwrap();
+        // The parent keeps this pipe open until it has killed the process.
+        let _ = std::io::stdin().read_exact(&mut [0]);
+        panic!("fault point returned without a process kill");
+    };
+    let policy_key = (LINEAGE, PolicyId(0));
+    let pending_policy = policy(Some("owner"));
+    let pending_grant = grant(1, "release", "owner", Some(30));
+    if let Some(path) = std::env::var_os(PATH) {
+        let mut store = Store::open(path).unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        let phase = std::env::var(PHASE).unwrap();
+        labels
+            .write(&mut store, |tx| {
+                let class = tx.intern_class(private("owner"))?;
+                tx.record_policy(policy_key, pending_policy)?;
+                tx.record_grant(pending_grant)?;
+                tx.upsert_row(
+                    RELATION,
+                    &row(
+                        1,
+                        RowLabels {
+                            existence: class,
+                            ..Default::default()
+                        },
+                    ),
+                )?;
+                if phase == "before" {
+                    stop_for_kill();
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(phase, "after");
+        stop_for_kill();
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    for (phase, present) in [("before", false), ("after", true)] {
+        let path = directory.path().join(phase);
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&relation_plan()).unwrap();
+        let mut labels = LabelStore::open(&store).unwrap();
+        labels
+            .write(&mut store, |tx| {
+                tx.upsert_row(RELATION, &row(0, RowLabels::default()))
+            })
+            .unwrap();
+        store.park().unwrap();
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store_12_recovers_a_process_killed_on_either_side_of_co_commit",
+                "--nocapture",
+            ])
+            .env(PATH, &path)
+            .env(PHASE, phase)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let reached = output.lines().any(|line| line.unwrap().contains(READY));
+        if reached {
+            child.kill().unwrap();
+        }
+        let status = child.wait().unwrap();
+        assert!(
+            reached,
+            "child exited before the {phase} co-commit fault point: {status}"
+        );
+        assert!(!status.success());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(9));
+        }
+
+        let store = Store::open(&path).unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let labels = LabelStore::load(snapshot).unwrap();
+                assert!(snapshot.get(RELATION, &[0; 32])?.is_some());
+                let row = snapshot.get(RELATION, &[1; 32])?;
+                assert_eq!(row.is_some(), present);
+                assert_eq!(labels.resolve(1).is_some(), present);
+                assert_eq!(
+                    labels.policies().get(&policy_key),
+                    present.then_some(&pending_policy)
+                );
+                assert_eq!(
+                    labels.grant(&pending_grant.id),
+                    present.then_some(&pending_grant)
+                );
+                assert_eq!(
+                    (labels.position().policy, labels.position().grants),
+                    (u64::from(present), u64::from(present))
+                );
+                if let Some(row) = row {
+                    assert_eq!(row.labels.existence, 1);
+                    assert_eq!(
+                        labels.class_shape(1),
+                        Some(&FactoredLabel::try_from(private("owner")).unwrap())
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
 }

@@ -40,6 +40,15 @@ impl ExchangeUnit {
         ))
     }
 
+    /// Returns the confidentiality expressions in default, lower, and release order.
+    pub fn components(&self) -> [&[Clause]; 3] {
+        [
+            &self.parts.default_ceiling.confidentiality,
+            &self.parts.lower_ceiling.confidentiality,
+            &self.parts.release_condition.confidentiality,
+        ]
+    }
+
     fn canonicalize(
         default_ceiling: Confidentiality,
         lower_ceiling: Confidentiality,
@@ -147,7 +156,8 @@ impl FactoredLabel {
             || self.exchange_units.iter().any(ExchangeUnit::has_deadlines)
     }
 
-    pub(crate) fn class_shape(&self) -> Self {
+    /// Returns the canonical class with each absolute deadline replaced by a slot.
+    pub fn class_shape(&self) -> Self {
         Self::canonicalize(
             Label {
                 confidentiality: mask_deadlines(self.confidentiality()),

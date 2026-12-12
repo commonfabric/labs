@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
 };
 
-use commonfabric_core_ir::plan::{CodecError, PolicyDef, PolicyId};
+use commonfabric_core_ir::plan::{CodecError, LineageId, PolicyDef, PolicyId};
 use commonfabric_core_kernel::{
     FactoredLabel, KernelFault, Label, LabelDictionary, LabelId, MemoPosition, TimedLabel,
 };
@@ -21,13 +21,14 @@ use rusqlite::{params, types::ValueRef};
 
 use crate::{
     LabelClassId, LabelClasses,
-    binding::{self, Database, Snapshot, Store, Writer},
+    binding::{self, Database, ReferenceLabels, Row, RowLabels, Snapshot, Store, Writer},
+    schema::RelationKey,
 };
 
 use self::{
     class::Class,
     codec::{Record, StoredAtom},
-    plane::{GrantDelta, GrantRecord, GrantState},
+    plane::{ClaimKey, GrantDelta, GrantRecord, GrantState},
 };
 
 pub use self::{
@@ -42,6 +43,8 @@ pub struct DecodeError {
     pub id: i64,
     pub offset: usize,
     pub check: &'static str,
+    pub field: Option<String>,
+    pub detail: Option<String>,
     pub plan_check: Option<CodecError>,
 }
 
@@ -54,6 +57,12 @@ impl fmt::Display for DecodeError {
         )?;
         if let Some(check) = self.plan_check {
             write!(f, " ({check:?})")?;
+        }
+        if let Some(field) = &self.field {
+            write!(f, " in `{field}`")?;
+        }
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
         }
         Ok(())
     }
@@ -112,13 +121,17 @@ impl From<KernelFault> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// The space's current declarations in their portable plan representation.
-pub type PolicySet = BTreeMap<PolicyId, PolicyDef>;
+/// A declaration's permanent ID within its owning plan lineage.
+pub type PolicyKey = (LineageId, PolicyId);
+
+/// The space's current declarations keyed by plan lineage and policy ID.
+pub type PolicySet = BTreeMap<PolicyKey, PolicyDef>;
 
 /// The committed label dictionary and policy state of one space.
 #[derive(Default)]
 pub struct LabelStore {
     path: Option<PathBuf>,
+    instance_id: Option<[u8; 32]>,
     dictionary: LabelDictionary,
     classes: Vec<ClassEntry>,
     class_ids: HashMap<LabelId, LabelClassId>,
@@ -142,6 +155,11 @@ impl LabelStore {
         let mut labels = reader
             .read(|snapshot| binding_result(Self::load(snapshot), &mut rejected))
             .map_err(|error| restore_error(error, rejected))?;
+        if labels.instance_id != Some(store.db().instance_id()?) {
+            return Err(Error::Write(
+                "label snapshot belongs to a different database",
+            ));
+        }
         labels.path = Some(store.path().canonicalize().map_err(binding::Error::from)?);
         Ok(labels)
     }
@@ -149,7 +167,10 @@ impl LabelStore {
     /// Rebuilds a read-only label state from the same snapshot as its rows.
     pub fn load(snapshot: &Snapshot<'_>) -> Result<Self> {
         let db = snapshot.db();
-        let mut labels = Self::default();
+        let mut labels = Self {
+            instance_id: Some(db.instance_id()?),
+            ..Self::default()
+        };
         let mut atoms = Vec::new();
         scan(db, "label_atoms", "atom", |record| {
             let id = check_id(record, atoms.len())?;
@@ -190,10 +211,8 @@ impl LabelStore {
             let position = check_position(record, labels.position.grants)?;
             let grant = codec::decode_grant(record)?;
             grants
-                .stage(&labels.grant_state, grant, |id| {
-                    labels.resolve(id).is_some()
-                })
-                .map_err(|check| record.error(2, check))?;
+                .stage(&labels.grant_state, grant, |claim| labels.claim_key(claim))
+                .map_err(|failure| codec::grant_replay_error(record, failure))?;
             labels.position.grants = position;
             Ok(())
         })?;
@@ -246,13 +265,63 @@ impl LabelStore {
         let Some(entry) = self.classes.get(id as usize) else {
             return Err(Error::Write("unknown durable class"));
         };
-        let mut checker = LabelDictionary::new();
-        let class = checker.intern(entry.class.label.clone())?;
-        let bound = checker.intern(label.clone())?;
-        if class.class_id() != bound.class_id() {
+        if entry.class.label != label.class_shape() {
             return Err(Error::Write("bound label does not match durable class"));
         }
         Ok(self.dictionary.intern(label)?)
+    }
+
+    /// Resolves a row's class with the deadline bindings from its read snapshot.
+    pub fn row_label(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        relation: RelationKey,
+        row: &Row,
+        id: LabelClassId,
+    ) -> Result<TimedLabel> {
+        let db = snapshot.db();
+        if self.instance_id != Some(db.instance_id()?) {
+            return Err(Error::Write("row snapshot belongs to a different database"));
+        }
+        if !row_classes(row).any(|class| class == id) {
+            return Err(Error::Write("class is not used by this row"));
+        }
+        if let Some(handle) = self.label(id) {
+            return Ok(handle.clone());
+        }
+        let bindings: Vec<Vec<u8>> = db.query(
+            "SELECT binding FROM label_deadlines
+             WHERE lineage = ? AND relation = ? AND row_id = ? AND class = ?",
+            params![relation.lineage.0, relation.relation.0, row.id, id],
+            |row| row.get(0),
+        )?;
+        if let [bytes] = bindings.as_slice() {
+            let record = Record {
+                table: "label_deadlines",
+                id: i64::from(id),
+                bytes,
+            };
+            let label = codec::decode_deadlines(record)?;
+            if self.class_shape(id) != Some(&label.class_shape()) {
+                return Err(record.error(2, "deadline binding does not match durable class"));
+            }
+            return self.bind_timed_label(id, label);
+        }
+        let deadline = row
+            .expiry
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or(Error::Write("row is missing its label deadline"))?;
+        self.bind_expiry(id, deadline)
+    }
+
+    /// Joins two handles owned by the store's kernel dictionary.
+    pub fn join(&mut self, left: &TimedLabel, right: &TimedLabel) -> Result<TimedLabel> {
+        Ok(self.dictionary.join_ids(left, right)?)
+    }
+
+    /// Checks writer-fit with the store's kernel dictionary and memo position.
+    pub fn can_write(&mut self, source: &TimedLabel, destination: &TimedLabel) -> Result<bool> {
+        Ok(self.dictionary.can_write_ids(source, destination)?)
     }
 
     /// Returns the currently declared policies.
@@ -267,7 +336,12 @@ impl LabelStore {
 
     /// Returns whether a claim has been consumed at its confidentiality class.
     pub fn is_consumed(&self, claim: &ConsumedClaim) -> bool {
-        self.grant_state.claims.contains(claim)
+        self.claim_key(*claim)
+            .is_some_and(|key| self.grant_state.claims.contains(&key))
+    }
+
+    fn claim_key(&self, claim: ConsumedClaim) -> Option<ClaimKey> {
+        Some(ClaimKey::new(self.class_shape(claim.class)?, claim.id))
     }
 
     /// Returns the policy and grant log positions used by kernel memoization.
@@ -314,6 +388,9 @@ impl LabelStore {
     }
 
     fn check_head(&self, db: &Database) -> Result<()> {
+        if self.instance_id != Some(db.instance_id()?) {
+            return Err(Error::Write("label state belongs to a different database"));
+        }
         let heads: Vec<[Option<i64>; 4]> = db.query(
             "SELECT (SELECT max(id) FROM label_atoms), (SELECT max(id) FROM label_dict),
                     (SELECT max(id) FROM policies), (SELECT max(id) FROM grants)",
@@ -384,10 +461,90 @@ pub struct LabelWriteTx<'batch, 'connection> {
     delta: PendingLabelDelta,
 }
 
-impl<'batch, 'connection> LabelWriteTx<'batch, 'connection> {
-    /// Returns the writer for rows that use these label classes.
-    pub fn writer(&self) -> &'batch Writer<'connection> {
-        self.writer
+impl LabelWriteTx<'_, '_> {
+    /// Inserts a row whose timed classes all use the row's scalar expiry.
+    /// A row with existing exact bindings requires an explicit replacement.
+    pub fn upsert_row(&mut self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.upsert_with_bindings(relation, row, None)
+    }
+
+    /// Inserts a row and replaces its exact bindings with the bindings supplied.
+    /// Other timed classes use the row's scalar expiry.
+    pub fn upsert_row_with_deadlines(
+        &mut self,
+        relation: RelationKey,
+        row: &Row,
+        bindings: &[(LabelClassId, FactoredLabel)],
+    ) -> Result<()> {
+        self.upsert_with_bindings(relation, row, Some(bindings))
+    }
+
+    fn upsert_with_bindings(
+        &mut self,
+        relation: RelationKey,
+        row: &Row,
+        bindings: Option<&[(LabelClassId, FactoredLabel)]>,
+    ) -> Result<()> {
+        self.mutate(|base, delta, db| {
+            let mut bindings_by_class = BTreeMap::new();
+            for (id, label) in bindings.unwrap_or_default() {
+                if bindings_by_class.insert(*id, label).is_some() {
+                    return Err(Error::Write("duplicate deadline binding for row class"));
+                }
+            }
+            for id in row_classes(row) {
+                let class = delta.class(base, id)?;
+                if class.needs_expiry_binding
+                    && !bindings_by_class.contains_key(&id)
+                    && row.expiry.is_none_or(|expiry| expiry < 0)
+                {
+                    return Err(Error::Write("row is missing its label deadline"));
+                }
+            }
+            if clear_row_deadlines(db, relation, &row.id)? != 0 && bindings.is_none() {
+                return Err(Error::Write(
+                    "replacement requires explicit deadline bindings",
+                ));
+            }
+            for (id, label) in bindings_by_class {
+                let class = delta.class(base, id)?;
+                if !class.needs_expiry_binding
+                    || class.label != label.class_shape()
+                    || !row_classes(row).any(|class| class == id)
+                {
+                    return Err(Error::Write(
+                        "deadline binding does not match a timed row class",
+                    ));
+                }
+                db.execute(
+                    "INSERT INTO label_deadlines VALUES (?, ?, ?, ?, ?)",
+                    params![
+                        relation.lineage.0,
+                        relation.relation.0,
+                        row.id,
+                        id,
+                        codec::encode_deadlines(label)?
+                    ],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(self.writer.upsert(relation, row)?)
+    }
+
+    /// Deletes a row and its exact deadline bindings in the same batch.
+    pub fn delete_row(&mut self, relation: RelationKey, id: &[u8; 32]) -> Result<bool> {
+        let writer = self.writer;
+        self.mutate(|base, delta, db| {
+            if let Some(row) = writer.get(relation, id)? {
+                for class in row_classes(&row) {
+                    delta.class(base, class)?;
+                }
+                clear_row_deadlines(db, relation, id)?;
+            }
+            Ok(())
+        })?;
+        Ok(writer.delete(relation, id)?)
     }
 
     /// Interns a plain label and returns its durable ID for use in this batch.
@@ -395,15 +552,34 @@ impl<'batch, 'connection> LabelWriteTx<'batch, 'connection> {
         self.intern_factored_class(label, Vec::new())
     }
 
-    /// Interns a label with structured exchange factors. Absolute expiry
-    /// bindings belong with the event or row that uses the class.
+    /// Interns the class of a label whose expiry slots share one deadline.
     pub fn intern_factored_class(
         &mut self,
         label: Label,
         exchanges: Vec<Exchange>,
     ) -> Result<LabelClassId> {
+        let label = self.mutate(|_, _, _| {
+            let label = class::factored(label, exchanges)?;
+            let independent = {
+                let mut deadlines = class::deadlines(&label);
+                deadlines
+                    .next()
+                    .is_some_and(|first| deadlines.any(|deadline| deadline != first))
+            };
+            if independent {
+                return Err(Error::Write(
+                    "independent deadlines require exact row bindings",
+                ));
+            }
+            Ok(label)
+        })?;
+        self.intern_class_shape(&label)
+    }
+
+    /// Interns a resolved kernel label's shape. The row supplies its deadline bindings.
+    pub fn intern_class_shape(&mut self, label: &FactoredLabel) -> Result<LabelClassId> {
         self.mutate(|base, delta, db| {
-            let class = Class::new(label, exchanges)?;
+            let class = Class::from_label(label);
             if let Some(id) = delta.class_ids.get(&class.label) {
                 return Ok(*id);
             }
@@ -431,15 +607,15 @@ impl<'batch, 'connection> LabelWriteTx<'batch, 'connection> {
     }
 
     /// Appends the declaration admitted by the policy writer and advances its position.
-    pub fn record_policy(&mut self, id: PolicyId, policy: PolicyDef) -> Result<()> {
+    pub fn record_policy(&mut self, key: PolicyKey, policy: PolicyDef) -> Result<()> {
         self.mutate(|_, delta, db| {
             let position = next_position(delta.position.policy)?;
-            let bytes = codec::encode_policy(id, &policy)?;
+            let bytes = codec::encode_policy(key, &policy)?;
             db.execute(
                 "INSERT INTO policies VALUES (?, ?)",
                 params![position, bytes],
             )?;
-            delta.policies.insert(id, policy);
+            delta.policies.insert(key, policy);
             delta.position.policy = position as u64;
             Ok(())
         })
@@ -465,11 +641,14 @@ impl<'batch, 'connection> LabelWriteTx<'batch, 'connection> {
         self.mutate(|base, delta, db| {
             let position = next_position(delta.position.grants)?;
             let bytes = codec::encode_grant(&record)?;
-            let count = base.classes.len() + delta.classes.len();
+            let classes = &delta.classes;
             delta
                 .grants
-                .stage(&base.grant_state, record, |id| (id as usize) < count)
-                .map_err(Error::Write)?;
+                .stage(&base.grant_state, record, |claim| {
+                    let class = class_entry(base, classes, claim.class)?;
+                    Some(ClaimKey::new(&class.label, claim.id))
+                })
+                .map_err(|error| Error::Write(error.check()))?;
             db.execute("INSERT INTO grants VALUES (?, ?)", params![position, bytes])?;
             delta.position.grants = position as u64;
             Ok(())
@@ -486,6 +665,53 @@ impl<'batch, 'connection> LabelWriteTx<'batch, 'connection> {
             .write_op(|db| binding_result(f(self.base, &mut self.delta, db), &mut rejected))
             .map_err(|error| restore_error(error, rejected))
     }
+}
+
+impl PendingLabelDelta {
+    fn class<'a>(&'a self, base: &'a LabelStore, id: LabelClassId) -> Result<&'a Class> {
+        class_entry(base, &self.classes, id).ok_or(Error::Write("unknown durable row label class"))
+    }
+}
+
+fn class_entry<'a>(
+    base: &'a LabelStore,
+    staged: &'a [Class],
+    id: LabelClassId,
+) -> Option<&'a Class> {
+    let index = id as usize;
+    if let Some(entry) = base.classes.get(index) {
+        Some(&entry.class)
+    } else {
+        staged.get(index - base.classes.len())
+    }
+}
+
+fn row_classes(row: &Row) -> impl Iterator<Item = LabelClassId> + '_ {
+    let RowLabels {
+        declared,
+        derived,
+        integrity,
+        existence,
+        link,
+    } = row.labels;
+    [declared, derived, integrity, existence, link]
+        .into_iter()
+        .chain(row.field_labels.values().copied())
+        .chain(row.reference_labels.values().flat_map(
+            |&ReferenceLabels {
+                 link,
+                 supplier,
+                 requirement,
+             }| [link, supplier, requirement],
+        ))
+        .chain(row.visibility.values().copied())
+}
+
+fn clear_row_deadlines(db: &Database, relation: RelationKey, id: &[u8; 32]) -> Result<usize> {
+    Ok(db.execute(
+        "DELETE FROM label_deadlines WHERE lineage = ? AND relation = ? AND row_id = ?",
+        params![relation.lineage.0, relation.relation.0, id],
+    )?)
 }
 
 fn next_class_id(committed: usize, staged: usize) -> Result<u32> {

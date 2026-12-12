@@ -6,7 +6,7 @@ publish = false
 
 [features]
 default = ["server"]
-server = ["dep:libsqlite3-sys", "dep:rusqlite", "dep:sha2"]
+server = ["dep:libsqlite3-sys", "dep:rusqlite", "dep:serde_path_to_error", "dep:sha2"]
 
 [dependencies]
 commonfabric-core-ir = { path = "../ir" }
@@ -19,6 +19,7 @@ serde_bytes = "0.11"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libsqlite3-sys = { version = "0.30.1", features = ["bundled"], optional = true }
 rusqlite = { version = "0.32.1", features = ["bundled"], optional = true }
+serde_path_to_error = { version = "0.1", optional = true }
 sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]

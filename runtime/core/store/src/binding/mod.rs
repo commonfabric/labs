@@ -213,6 +213,11 @@ impl Store {
             if versions.as_slice() != [FORMAT] {
                 return Err(Error::Format("Unsupported store format"));
             }
+            db.execute(
+                "INSERT OR IGNORE INTO meta (k, v) VALUES ('store_instance_id', randomblob(32))",
+                [],
+            )?;
+            db.instance_id()?;
             Ok(())
         })?;
         let catalog = Catalog::load(&db)?;
@@ -354,12 +359,10 @@ impl Store {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub(crate) fn db(&self) -> &Database {
         &self.db
     }
 
-    #[allow(dead_code)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -411,7 +414,6 @@ impl Writer<'_> {
         self.db
     }
 
-    #[allow(dead_code)]
     pub(crate) fn write_op<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
         self.row_operation(|| f(self.db))
     }
@@ -486,7 +488,6 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
-    #[allow(dead_code)]
     pub(crate) fn db(&self) -> &Database {
         self.db
     }

@@ -3,13 +3,18 @@
 use std::{collections::BTreeMap, io::Cursor};
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, Header, LineageId, PolicyDef, PolicyId, ProfileHash, decode_executable_located,
-    encode_executable,
+    ExecutablePlan, Header, PolicyDef, ProfileHash, decode_executable_located, encode_executable,
 };
-use commonfabric_core_kernel::{Atom, Clause, Confidentiality, IntegrityAtom, Label};
+use commonfabric_core_kernel::{
+    Atom, Clause, Confidentiality, FactoredLabel, IntegrityAtom, Label,
+};
 use serde::{Deserialize, Serialize};
 
-use super::{DecodeError, Error, Result, class::Class, class::Exchange, plane::GrantRecord};
+use super::{
+    DecodeError, Error, PolicyKey, Result,
+    class::{Class, Exchange, factored},
+    plane::{GrantRecord, ReplayError},
+};
 
 const VERSION: u8 = 1;
 
@@ -34,6 +39,27 @@ impl Record<'_> {
             id: self.id,
             offset,
             check,
+            field: None,
+            detail: None,
+            plan_check: None,
+        }
+        .into()
+    }
+
+    fn field_error(
+        self,
+        offset: usize,
+        check: &'static str,
+        field: String,
+        detail: Option<String>,
+    ) -> Error {
+        DecodeError {
+            table: self.table,
+            id: self.id,
+            offset,
+            check,
+            field: Some(field),
+            detail,
             plan_check: None,
         }
         .into()
@@ -64,8 +90,8 @@ pub(super) fn encode_atom(atom: &StoredAtom) -> Result<Vec<u8>> {
 pub(super) fn decode_atom(record: Record<'_>) -> Result<StoredAtom> {
     let mut reader = Reader::new(record)?;
     let atom = match reader.byte()? {
-        0 => StoredAtom::Confidentiality(reader.payload()?),
-        1 => StoredAtom::Integrity(reader.payload()?),
+        0 => StoredAtom::Confidentiality(reader.payload("confidentiality atom")?),
+        1 => StoredAtom::Integrity(reader.payload("integrity atom")?),
         _ => return Err(record.error(1, "unknown atom tag")),
     };
     if matches!(atom, StoredAtom::Confidentiality(Atom::Expires(time)) if time != 0) {
@@ -85,8 +111,8 @@ pub(super) fn encode_class(
     for atom in class.label.integrity() {
         bytes.extend(atom_id(StoredAtom::Integrity(atom.clone()))?.to_le_bytes());
     }
-    write_count(&mut bytes, class.exchanges.len())?;
-    for exchange in &class.exchanges {
+    write_count(&mut bytes, class.label.exchange_units().len())?;
+    for exchange in class.label.exchange_units() {
         for clauses in exchange.components() {
             write_clauses(&mut bytes, clauses, &mut atom_id)?;
         }
@@ -115,7 +141,7 @@ pub(super) fn decode_class(
             release_condition: reader.clauses(atoms)?,
         })
     })?;
-    let class = Class::new(
+    let label = factored(
         Label {
             confidentiality,
             integrity,
@@ -123,6 +149,7 @@ pub(super) fn decode_class(
         exchanges,
     )
     .map_err(|_| record.error(1, "invalid kernel class structure"))?;
+    let class = Class::from_label(&label);
     let encoded = encode_class(&class, |atom| {
         atom_ids
             .get(&atom)
@@ -135,13 +162,13 @@ pub(super) fn decode_class(
 
 /// Uses a policy-only executable frame to preserve the IR's typed policy
 /// representation and its located decoder errors.
-pub(super) fn encode_policy(id: PolicyId, policy: &PolicyDef) -> Result<Vec<u8>> {
-    Ok(encode_executable(&ExecutablePlan {
+pub(super) fn encode_policy((lineage, id): PolicyKey, policy: &PolicyDef) -> Result<Vec<u8>> {
+    let executable = encode_executable(&ExecutablePlan {
         header: Header {
             format_version: 1,
             language_version: 1,
             execution_profile: ProfileHash([0; 32]),
-            lineage: LineageId([0; 32]),
+            lineage,
         },
         types: Vec::new(),
         relations: BTreeMap::new(),
@@ -159,25 +186,36 @@ pub(super) fn encode_policy(id: PolicyId, policy: &PolicyDef) -> Result<Vec<u8>>
         labels: BTreeMap::new(),
         interface: Default::default(),
     })
-    .map_err(crate::binding::Error::from)?)
+    .map_err(crate::binding::Error::from)?;
+    let mut bytes = vec![VERSION];
+    bytes.extend(executable);
+    Ok(bytes)
 }
 
-pub(super) fn decode_policy(record: Record<'_>) -> Result<(PolicyId, PolicyDef)> {
-    let mut policies = decode_executable_located(record.bytes)
-        .map_err(|failure| DecodeError {
-            table: record.table,
-            id: record.id,
-            offset: failure.offset,
-            check: "policy frame",
-            plan_check: Some(failure.rule),
-        })?
-        .policies;
-    if policies.len() != 1 {
-        return Err(record.error(0, "expected one policy declaration"));
+pub(super) fn decode_policy(record: Record<'_>) -> Result<(PolicyKey, PolicyDef)> {
+    if record.bytes.starts_with(b"CRPL") {
+        return Err(record.error(0, "unscoped policy declaration has no owning lineage"));
     }
-    let (id, policy) = policies.pop_first().expect("one policy");
-    record.check_canonical(&encode_policy(id, &policy)?, "noncanonical policy frame")?;
-    Ok((id, policy))
+    let reader = Reader::new(record)?;
+    let mut plan =
+        decode_executable_located(&record.bytes[reader.offset..]).map_err(|failure| {
+            DecodeError {
+                table: record.table,
+                id: record.id,
+                offset: reader.offset + failure.offset,
+                check: "policy frame",
+                field: None,
+                detail: None,
+                plan_check: Some(failure.rule),
+            }
+        })?;
+    if plan.policies.len() != 1 {
+        return Err(record.error(reader.offset, "expected one policy declaration"));
+    }
+    let (id, policy) = plan.policies.pop_first().expect("one policy");
+    let key = (plan.header.lineage, id);
+    record.check_canonical(&encode_policy(key, &policy)?, "noncanonical policy frame")?;
+    Ok((key, policy))
 }
 
 pub(super) fn encode_grant(record: &GrantRecord) -> Result<Vec<u8>> {
@@ -191,13 +229,59 @@ pub(super) fn encode_grant(record: &GrantRecord) -> Result<Vec<u8>> {
 pub(super) fn decode_grant(record: Record<'_>) -> Result<GrantRecord> {
     let mut reader = Reader::new(record)?;
     let value = match reader.byte()? {
-        0 => GrantRecord::Grant(reader.payload()?),
-        1 => GrantRecord::Revocation(reader.payload()?),
-        2 => GrantRecord::ConsumedClaim(reader.payload()?),
+        0 => GrantRecord::Grant(reader.payload("grant")?),
+        1 => GrantRecord::Revocation(reader.payload("revocation.id")?),
+        2 => GrantRecord::ConsumedClaim(reader.payload("consumed claim")?),
         _ => return Err(record.error(1, "unknown grant record tag")),
     };
     record.check_canonical(&encode_grant(&value)?, "noncanonical grant encoding")?;
     Ok(value)
+}
+
+/// Locates a replay violation in a grant record whose wire form was validated.
+pub(super) fn grant_replay_error(record: Record<'_>, failure: ReplayError) -> Error {
+    let (offset, field) = match failure {
+        // Grant and claim maps write the named field first. The prefix is
+        // version, tag, map marker, and the field name's marker and bytes.
+        ReplayError::DuplicateGrant => (4 + "id".len(), "grant.id"),
+        ReplayError::InactiveRevocation => (2, "revocation.id"),
+        ReplayError::UnknownClaimClass => (4 + "class".len(), "consumed claim.class"),
+        ReplayError::DuplicateClaim => (4 + "class".len(), "consumed claim.class/id"),
+    };
+    record.field_error(offset, failure.check(), field.into(), None)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BoundLabel {
+    plain: Label,
+    exchanges: Vec<Exchange>,
+}
+
+/// Encodes the resolved expression so an expiry stays with its exact component.
+pub(super) fn encode_deadlines(label: &FactoredLabel) -> Result<Vec<u8>> {
+    encode_tagged(
+        0,
+        &BoundLabel {
+            plain: Label {
+                confidentiality: label.confidentiality().to_vec(),
+                integrity: label.integrity().to_vec(),
+            },
+            exchanges: label.exchange_units().iter().map(Exchange::from).collect(),
+        },
+    )
+}
+
+pub(super) fn decode_deadlines(record: Record<'_>) -> Result<FactoredLabel> {
+    let mut reader = Reader::new(record)?;
+    if reader.byte()? != 0 {
+        return Err(record.error(1, "unknown deadline binding tag"));
+    }
+    let BoundLabel { plain, exchanges } = reader.payload("deadline binding")?;
+    let label = factored(plain, exchanges)
+        .map_err(|_| record.error(2, "invalid deadline binding structure"))?;
+    record.check_canonical(&encode_deadlines(&label)?, "noncanonical deadline binding")?;
+    Ok(label)
 }
 
 /// Encodes kernel atom payloads and host records with their named fields.
@@ -298,18 +382,48 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn payload<T: for<'de> Deserialize<'de>>(&mut self) -> Result<T> {
+    fn payload<T: for<'de> Deserialize<'de>>(&mut self, field: &str) -> Result<T> {
         let cursor = Cursor::new(&self.record.bytes[self.offset..]);
         let mut decoder = rmp_serde::Deserializer::new(cursor);
-        let value = T::deserialize(&mut decoder).map_err(|error| {
-            use rmp_serde::decode::Error::{InvalidDataRead, InvalidMarkerRead, Utf8Error};
-            let check = match error {
+        let value = serde_path_to_error::deserialize(&mut decoder).map_err(|error| {
+            use rmp_serde::decode::Error::*;
+            let check = match error.inner() {
                 InvalidDataRead(_) | InvalidMarkerRead(_) => "truncated payload",
                 Utf8Error(_) => "invalid payload UTF-8",
-                _ => "invalid payload structure",
+                TypeMismatch(_) => "wrong payload field type",
+                OutOfRange => "payload number out of range",
+                LengthMismatch(_) => "wrong payload length",
+                DepthLimitExceeded => "payload nesting exceeds limit",
+                Syntax(message) if message.starts_with("unknown variant") => {
+                    "unknown payload variant"
+                }
+                Syntax(message) if message.starts_with("unknown field") => "unknown payload field",
+                Syntax(message) if message.starts_with("missing field") => "missing payload field",
+                Syntax(message) if message.starts_with("duplicate field") => {
+                    "duplicate payload field"
+                }
+                Syntax(message) if message.starts_with("invalid type") => {
+                    "wrong payload field type"
+                }
+                _ => "invalid payload value",
             };
-            self.record
-                .error(self.offset + decoder.position() as usize, check)
+            let path = error.path().to_string();
+            let field = if path == "." {
+                field.into()
+            } else {
+                format!("{field}.{path}")
+            };
+            let end = decoder.position() as usize;
+            let offset = match error.inner() {
+                TypeMismatch(_) => end.saturating_sub(1),
+                _ => end,
+            };
+            self.record.field_error(
+                self.offset + offset,
+                check,
+                field,
+                Some(error.inner().to_string()),
+            )
         })?;
         self.offset += decoder.position() as usize;
         if self.offset != self.record.bytes.len() {
