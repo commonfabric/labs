@@ -62,8 +62,8 @@ type Locals = Vec<Option<Provenance>>;
 
 #[derive(Default)]
 struct ArrayWrites {
-    invalidated: Vec<bool>,
-    invalidated_elements: BTreeSet<TypeId>,
+    inserted: Vec<u128>,
+    changed_elements: BTreeSet<TypeId>,
     unknown_aliases: BTreeSet<TypeId>,
 }
 

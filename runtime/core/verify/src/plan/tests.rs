@@ -1957,16 +1957,30 @@ fn array_push_and_pop_use_the_length_and_optional_element_result_types() {
 }
 
 #[test]
-fn array_writes_invalidate_incompatible_reference_origins_through_aliases() {
+fn array_writes_join_proven_reference_origins_through_tracked_aliases() {
     let (mut plan, _) = Observation::Remove.fixture(0);
     let array = TypeId(plan.types.len() as u32);
     plan.types.push(TypeDef::Array { element: ROW_REF });
+    let zero = ConstantId(plan.constants.len() as u32);
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 0 },
+    });
     let original = ValueId(6);
     let alias = ValueId(7);
     let index = ValueId(5);
+    let row = ValueId(9);
     let caller = &mut plan.functions[0];
     caller.effects.context.insert(ContextValue::Owner);
     caller.effects.creates.insert(RELATION);
+    caller.effects.writes.insert(FieldUse {
+        relation: RELATION,
+        field: FIELD,
+    });
+    caller
+        .effects
+        .writes_through_parameters
+        .insert(REF_PARAM, BTreeSet::from([FIELD]));
     plan.handlers.get_mut(&HANDLE).unwrap().effects = caller.effects.clone();
     caller.body.instructions = vec![
         instruction(
@@ -1983,12 +1997,7 @@ fn array_writes_invalidate_incompatible_reference_origins_through_aliases() {
                 record: ValueId(0),
             },
         ),
-        instruction(
-            Some(INT),
-            Operation::Constant {
-                constant: ConstantId(0),
-            },
-        ),
+        instruction(Some(INT), Operation::Constant { constant: zero }),
         instruction(
             Some(array),
             Operation::ArrayNew {
@@ -1997,10 +2006,11 @@ fn array_writes_invalidate_incompatible_reference_origins_through_aliases() {
         ),
         instruction(Some(array), Operation::Copy { value: original }),
         instruction(
-            Some(INT),
-            Operation::ArrayPush {
+            Some(array),
+            Operation::ArraySet {
                 array: alias,
-                value: ValueId(1),
+                index,
+                value: ValueId(4),
             },
         ),
         instruction(
@@ -2011,7 +2021,15 @@ fn array_writes_invalidate_incompatible_reference_origins_through_aliases() {
                 out_of_range: OutOfRange::Fault,
             },
         ),
-        instruction(None, Operation::RowRemove { row: ValueId(9) }),
+        instruction(
+            None,
+            Operation::RowSet {
+                row,
+                field: FIELD,
+                value: index,
+            },
+        ),
+        instruction(None, Operation::RowRemove { row }),
     ];
     let writes = |value| {
         [
@@ -2050,21 +2068,59 @@ fn array_writes_invalidate_incompatible_reference_origins_through_aliases() {
             ),
         ]
     };
-    for write in writes(ValueId(3)).into_iter().chain(writes(ValueId(4))) {
+    let array_set = caller.body.instructions[5].clone();
+    for (proven, unbound) in writes(ValueId(4)).into_iter().zip(writes(ValueId(3))) {
+        plan.functions[0].body.instructions[5] = proven;
+        mutation(&plan, UndeclaredWrite, |changed| {
+            changed.functions[0].effects.writes.clear();
+        });
+        mutation(&plan, UndeclaredReferenceWrite, |changed| {
+            changed.functions[0]
+                .effects
+                .writes_through_parameters
+                .clear();
+        });
         mutation(&plan, InvalidReferenceOrigin, |changed| {
-            let instructions = &mut changed.functions[0].body.instructions;
-            if matches!(
-                write.operation,
-                Operation::ArraySet { .. } | Operation::ArrayFill { .. }
-            ) {
-                let Operation::ArrayNew { elements } = &mut instructions[3].operation else {
-                    unreachable!()
-                };
-                elements.push(ValueId(1));
-            }
-            instructions[5] = write;
+            changed.functions[0].body.instructions[5] = unbound;
         });
     }
+
+    plan.functions[0].body.instructions[5] = array_set;
+    mutation(&plan, InvalidReferenceOrigin, |changed| {
+        let nested = TypeId(changed.types.len() as u32);
+        changed.types.push(TypeDef::Array { element: array });
+        let instructions = &mut changed.functions[0].body.instructions;
+        instructions.remove(7);
+        // Projecting an array from another array loses its identity.
+        instructions[4].operation = Operation::Block {
+            arm: Box::new(Arm {
+                arguments: vec![original, index],
+                body: Block {
+                    parameters: vec![array, INT],
+                    result: Some(array),
+                    instructions: vec![
+                        instruction(
+                            Some(nested),
+                            Operation::ArrayNew {
+                                elements: vec![ValueId(0)],
+                            },
+                        ),
+                        instruction(
+                            Some(array),
+                            Operation::ArrayGet {
+                                array: ValueId(2),
+                                index: ValueId(1),
+                                out_of_range: OutOfRange::Fault,
+                            },
+                        ),
+                    ],
+                    exit: Exit::Yield {
+                        value: Some(ValueId(3)),
+                    },
+                },
+            }),
+        };
+    });
 }
 
 #[test]
@@ -2198,8 +2254,8 @@ fn bootstrap_profile_admits_and_executes_structured_library_calls() {
 }
 
 #[test]
-fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
-    use commonfabric_core_oplib::{Fuel, collections::Data, profile, value::ScalarValue};
+fn bootstrap_profile_admits_and_executes_entries_with_typed_key_and_value_fields() {
+    use commonfabric_core_oplib::{Fuel, collections::Data, profile};
 
     let text = "value";
     let number = 42.0;
@@ -2250,46 +2306,43 @@ fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
         (
             BootstrapLibraryOp::RecordEntries,
             STRING,
-            INT,
+            NUMBER,
             TypeDef::Record {
-                fields: BTreeMap::from([(0, field(INT))]),
+                fields: BTreeMap::from([(0, field(NUMBER))]),
             },
             Literal::Record {
                 fields: vec![LiteralField {
                     field: 0,
-                    value: Literal::Int { value: 42 },
+                    value: Literal::Number {
+                        value: Number::new(number),
+                    },
                 }],
             },
-            Data::Record(vec![(
-                vec![u16::from(b'0')],
-                Data::Scalar(ScalarValue::Int(42)),
-            )]),
+            Data::Record(vec![(vec![u16::from(b'0')], Data::number(number))]),
             Data::text("0"),
-            Data::Scalar(ScalarValue::Int(42)),
+            Data::number(number),
         ),
     ] {
         let mut plan = fixture();
-        let element = if key_type == value_type {
-            key_type
-        } else {
-            let union = TypeId(plan.types.len() as u32);
-            plan.types.push(TypeDef::Union {
-                cases: BTreeMap::from([(0, key_type), (1, value_type)]),
-            });
-            union
-        };
         let input = TypeId(plan.types.len() as u32);
         let entry = TypeId(input.0 + 1);
         let entries = TypeId(input.0 + 2);
         plan.types.extend([
             input_type,
-            TypeDef::Array { element },
+            TypeDef::Record {
+                fields: BTreeMap::from([(0, field(key_type)), (1, field(value_type))]),
+            },
             TypeDef::Array { element: entry },
         ]);
         let constant = ConstantId(plan.constants.len() as u32);
         plan.constants.push(Constant::Value {
             ty: input,
             value: literal,
+        });
+        let zero = ConstantId(plan.constants.len() as u32);
+        plan.constants.push(Constant::Value {
+            ty: INT,
+            value: Literal::Int { value: 0 },
         });
         plan.functions[2].body.instructions = vec![
             instruction(Some(input), Operation::Constant { constant }),
@@ -2301,21 +2354,42 @@ fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
                     regex: None,
                 },
             ),
+            instruction(Some(INT), Operation::Constant { constant: zero }),
+            instruction(
+                Some(entry),
+                Operation::ArrayGet {
+                    array: ValueId(1),
+                    index: ValueId(2),
+                    out_of_range: OutOfRange::Fault,
+                },
+            ),
+            instruction(
+                Some(key_type),
+                Operation::RecordGet {
+                    record: ValueId(3),
+                    field: 0,
+                },
+            ),
+            instruction(
+                Some(value_type),
+                Operation::RecordGet {
+                    record: ValueId(3),
+                    field: 1,
+                },
+            ),
         ];
         install(&plan, &[]).unwrap();
         mutation(&plan, ResultType, |changed| {
-            changed.types[entry.0 as usize] = TypeDef::Record {
-                fields: BTreeMap::from([(0, field(element)), (1, field(element))]),
-            };
+            changed.types[entry.0 as usize] = TypeDef::Array { element: key_type };
         });
         if key_type != value_type {
             mutation(&plan, ResultType, |changed| {
-                changed.types[element.0 as usize] = TypeDef::Union {
-                    cases: BTreeMap::from([(0, value_type), (1, key_type)]),
+                changed.types[entry.0 as usize] = TypeDef::Record {
+                    fields: BTreeMap::from([(0, field(value_type)), (1, field(key_type))]),
                 };
             });
             mutation(&plan, ResultType, |changed| {
-                changed.types[entry.0 as usize] = TypeDef::Array { element: key_type };
+                changed.functions[2].body.instructions[5].result = Some(key_type);
             });
         }
         assert_eq!(
@@ -2324,7 +2398,10 @@ fn bootstrap_profile_admits_and_executes_entries_as_nested_arrays() {
                 None,
                 &mut Fuel::new(100_000)
             ),
-            Ok(Data::Array(vec![Data::Array(vec![key, value])])),
+            Ok(Data::Array(vec![Data::Record(vec![
+                (vec![u16::from(b'0')], key),
+                (vec![u16::from(b'1')], value),
+            ])])),
             "{op:?}",
         );
     }

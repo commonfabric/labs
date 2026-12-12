@@ -29,10 +29,6 @@ pub enum Shape {
     Optional(&'static Shape),
     Nullable(&'static Shape),
     Record(&'static [Shape]),
-    /// An array of exactly two values with positional shapes. The plan's array
-    /// element type is shared for equal shapes, or a union with key case `0`
-    /// and value case `1` for mixed shapes. Execution returns a plain array.
-    ArrayPair(&'static Shape, &'static Shape),
     Either(&'static Shape, &'static Shape),
     RegExpGroups,
 }
@@ -79,6 +75,7 @@ impl Operation {
     }
 
     /// Executes the operation with the arguments checked against its signature.
+    /// Entries operations return records keyed by the decimal IR field IDs.
     pub fn run(&self, args: Vec<Data>, regex: Option<RegExp<'_>>, fuel: &mut Fuel) -> Result<Data> {
         if self.arguments(args.len()).is_none()
             || match (&regex, self.regex) {
@@ -336,7 +333,8 @@ profile! {
     73 => ArraySpread [ARRAY] [] None, ARRAY, None, collection!(Array, "spread");
     74 => ArrayLength [ARRAY] [] None, Number, None, collection!(Array, "length");
     75 => ArrayKeys [ARRAY] [] None, Array(&Number), None, collection!(Array, "keys");
-    76 => ArrayEntries [ARRAY] [] None, Array(&ArrayPair(&Number, &ITEM)), None, collection!(Array, "entries");
+    76 => ArrayEntries [ARRAY] [] None, Array(&Record(&[Number, ITEM])), None,
+        |args, _, fuel| entries(Family::Array, "entries", args, fuel);
     77 => ArrayDestructure [ARRAY] [] None, Record(&[OPTIONAL_ITEM, ARRAY]), None, collection!(Array, "destructure");
     78 => ArrayIndex [ARRAY, Number] [] None, OPTIONAL_ITEM, None, collection!(Array, "index");
     79 => ArrayAt [ARRAY, Number] [] None, OPTIONAL_ITEM, None, collection!(Array, "at");
@@ -367,8 +365,8 @@ profile! {
         Record(&[OPTIONAL_ITEM, RecordRest]), None, collection!(Record, "destructure");
     104 => RecordKeys [RECORD] [] None, STRINGS, None, collection!(Record, "Object.keys");
     105 => RecordValues [HOMOGENEOUS_RECORD] [] None, ARRAY, None, collection!(Record, "Object.values");
-    106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&ArrayPair(&String, &ITEM)), None,
-        collection!(Record, "Object.entries");
+    106 => RecordEntries [HOMOGENEOUS_RECORD] [] None, Array(&Record(&[String, ITEM])), None,
+        |args, _, fuel| entries(Family::Record, "Object.entries", args, fuel);
     107 => RecordAssign [RECORD] [] Some(RECORD), RECORD, None, collection!(Record, "Object.assign");
 }
 
@@ -378,6 +376,30 @@ pub fn operation(id: u32) -> Option<&'static Operation> {
         .binary_search_by_key(&id, |entry| entry.id as u32)
         .ok()
         .map(|index| &OPERATIONS[index])
+}
+
+/// Executes an entries operation and encodes each pair as a profile record
+/// whose UTF-16 keys name the IR field IDs `0` (key) and `1` (value).
+fn entries(family: Family, op: &str, args: Vec<Data>, fuel: &mut Fuel) -> Result<Data> {
+    let Data::Array(pairs) = collections::run(family, op, args, fuel)? else {
+        return Err(Error::InvalidOperands);
+    };
+    // Each record adds two one-unit field names to the pair's weight.
+    fuel.charge((pairs.len() * 2 * size_of::<u16>()) as u64)?;
+    let mut records = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let Data::Array(pair) = pair else {
+            return Err(Error::InvalidOperands);
+        };
+        let [key, value]: [Data; 2] = pair.try_into().map_err(|_| Error::InvalidOperands)?;
+        records.push(Data::Record(vec![
+            (vec![u16::from(b'0')], key),
+            (vec![u16::from(b'1')], value),
+        ]));
+    }
+    let output = Data::Array(records);
+    output.weight()?;
+    Ok(output)
 }
 
 fn scalar(args: &[Data], at: usize) -> Result<&ScalarValue> {

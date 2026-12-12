@@ -447,8 +447,8 @@ impl InstructionCheck<'_, '_, '_> {
                     .contains_reference(self.result.ok_or(ResultType)?)?
                 {
                     let mut writes = self.body.array_writes.borrow_mut();
-                    let array = writes.invalidated.len();
-                    writes.invalidated.push(false);
+                    let array = writes.inserted.len();
+                    writes.inserted.push(0);
                     return Ok(Provenance {
                         array: Some(array),
                         ..origins.into()
@@ -598,11 +598,14 @@ impl InstructionCheck<'_, '_, '_> {
 
     fn array_origins(&self, value: Value, element: TypeId) -> u128 {
         let writes = self.body.array_writes.borrow();
-        let invalidated = match value.provenance.array {
-            Some(id) => writes.invalidated[id] || writes.unknown_aliases.contains(&element),
-            None => writes.invalidated_elements.contains(&element),
+        let (inserted, invalidated) = match value.provenance.array {
+            Some(id) => (
+                writes.inserted[id],
+                writes.unknown_aliases.contains(&element),
+            ),
+            None => (0, writes.changed_elements.contains(&element)),
         };
-        value.provenance.origins | if invalidated { UNBOUND } else { 0 }
+        value.provenance.origins | inserted | if invalidated { UNBOUND } else { 0 }
     }
 
     fn array_write(&self, array: Value, element: TypeId, inserted: u128) {
@@ -611,15 +614,15 @@ impl InstructionCheck<'_, '_, '_> {
         }
         let mut writes = self.body.array_writes.borrow_mut();
         if let Some(id) = array.provenance.array {
-            if inserted & !array.provenance.origins == 0 {
+            if inserted & !(array.provenance.origins | writes.inserted[id]) == 0 {
                 return;
             }
-            writes.invalidated[id] = true;
+            writes.inserted[id] |= inserted;
         } else {
             // Control-flow joins and aggregate projections can lose the array's identity.
             writes.unknown_aliases.insert(element);
         }
-        writes.invalidated_elements.insert(element);
+        writes.changed_elements.insert(element);
     }
 
     fn elements(&self, elements: &[ValueId], ty: TypeId) -> Check<u128> {

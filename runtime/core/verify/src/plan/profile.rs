@@ -128,20 +128,6 @@ impl Signature<'_, '_> {
             (Shape::Record(shapes), TypeDef::Record { fields }) => {
                 self.fields(fields, shapes.iter().copied())?
             }
-            (Shape::ArrayPair(left, right), TypeDef::Array { element }) => {
-                let mut homogeneous = *self;
-                if homogeneous.matches(*element, *left)? && homogeneous.matches(*element, *right)? {
-                    *self = homogeneous;
-                    true
-                } else if let TypeDef::Union { cases } = self.schema.ty(*element)?
-                    && cases.len() == 2
-                    && let (Some(&key), Some(&value)) = (cases.get(&0), cases.get(&1))
-                {
-                    key != value && self.matches(key, *left)? && self.matches(value, *right)?
-                } else {
-                    false
-                }
-            }
             (Shape::Either(left, right), _) => {
                 let mut candidate = *self;
                 if candidate.matches(id, *left)? {
