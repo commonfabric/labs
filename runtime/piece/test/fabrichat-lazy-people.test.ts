@@ -50,6 +50,13 @@ const outcomeSchema = {
   },
 } as const;
 
+/** Whether `read` is of `room`'s own `participants`, a link to its roster. */
+const readsParticipantsOf = (room: Cell<unknown>, read: string): boolean => {
+  const { space, id } = room.getAsNormalizedFullLink();
+  return read.startsWith(`${space}/${id}/`) &&
+    read.endsWith("/value/participants");
+};
+
 /** `event` as the renderer delivers a click on `surface`'s `action`. */
 const trusted = (
   event: Record<string, unknown>,
@@ -199,9 +206,8 @@ describe("fabrichat-lazy-people", () => {
 
   /**
    * How many of `runtime`'s actions read the roster of a room of `rooms`,
-   * which a room's `participants` links and which stores its list under
-   * `participants`, and how many times they have run, by the scheduler's own
-   * record of each action's reads.
+   * and how many times they have run, by the scheduler's own record of each
+   * action's reads.
    */
   const rosterReadersOf = (
     runtime: Runtime,
@@ -210,8 +216,7 @@ describe("fabrichat-lazy-people", () => {
     const readers = runtime.scheduler.getGraphSnapshot().nodes.filter(
       (node) =>
         (node.reads ?? []).some((read) =>
-          of.some((room) => read.startsWith(`${room.space}/`)) &&
-          read.includes("/participants")
+          of.some((room) => readsParticipantsOf(room, read))
         ),
     );
     return {

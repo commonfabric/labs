@@ -163,12 +163,17 @@ launch_server() {
 # ---------- toolshed (with --inspect) ----------
 # SHELL_URL tells the toolshed where to proxy the shell from. It has no default,
 # and our shell is on an OFFSET port — without this the toolshed serves
-# "Shell app not available" and the shared URL is broken.
+# "Shell app not available" and the shared URL is broken. API_URL is the name
+# teammates reach it at: the routes that require a signed request refuse a
+# request naming any other host but localhost or an IP address.
+# API_INTERNAL_URL=self keeps the toolshed's own requests to that name on its
+# own listener.
 cd "$REPO_ROOT/runtime/toolshed"
 [ -f .env ] || printf 'ENV=development\nLOG_LEVEL=info\nCFTS_AI_GATEWAY_URL=\n' > .env
 echo "Starting toolshed..."
 launch_server "$STATE_DIR/toolshed.log" \
   env SHELL_URL="http://localhost:$SHELL_PORT" \
+  API_URL="$PUBLIC_URL" API_INTERNAL_URL=self \
   deno run --unstable-otel -A --inspect=127.0.0.1:"$INSPECT_PORT" \
   --env-file=.env index.ts --port="$TOOLSHED_PORT"
 

@@ -26,6 +26,7 @@ import {
   metadataMatchesSharedExtension,
   metadataNamesFilename,
   metadataPatternMatchesFilename,
+  prepareLanguages,
   renderedLinesFor,
 } from "../lib/view/languages/language.ts";
 import type { LanguageDecoder } from "../lib/view/languages/decoder.ts";
@@ -97,6 +98,8 @@ import {
 import { parseDiff } from "../lib/view/diff.ts";
 import type { Line } from "../lib/view/model.ts";
 import { describe, it, test } from "@commonfabric/test-support/test";
+
+await prepareLanguages([typeScriptLanguage]);
 
 test("languageForFile: named files resolve and missing names use plain text", () => {
   for (const ts of ["a.ts", "a.tsx", "a.mts", "a.cts", "a.js", "a.jsx"]) {

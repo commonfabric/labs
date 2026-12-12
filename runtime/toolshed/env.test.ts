@@ -330,6 +330,40 @@ test("API_INTERNAL_URL is `self`, an HTTP or HTTPS origin, or nothing, beside AP
   }
 });
 
+test("SANDBOX_TOOLSHED_URL is an HTTP or HTTPS origin, or nothing", () => {
+  const parse = (value: string | undefined) =>
+    EnvSchema.safeParse(
+      value === undefined ? {} : { SANDBOX_TOOLSHED_URL: value },
+    );
+
+  assertEquals(parse(undefined).data?.SANDBOX_TOOLSHED_URL, undefined);
+  assertEquals(parse("  ").data?.SANDBOX_TOOLSHED_URL, undefined);
+  assertEquals(
+    parse("HTTP://Host.Docker.Internal:8000/").data?.SANDBOX_TOOLSHED_URL,
+    "http://host.docker.internal:8000",
+  );
+  for (
+    const [value, reason] of [
+      ["not a url", "Invalid SANDBOX_TOOLSHED_URL"],
+      ["toolshed:8000", "Unsupported SANDBOX_TOOLSHED_URL protocol"],
+      [
+        "http://toolshed:8000/api",
+        "SANDBOX_TOOLSHED_URL must not include a path",
+      ],
+    ]
+  ) {
+    const result = parse(value);
+    assert(!result.success, value);
+    const issue = result.error.issues.find((issue) =>
+      issue.path[0] === "SANDBOX_TOOLSHED_URL"
+    );
+    assertEquals(
+      issue?.message,
+      `SANDBOX_TOOLSHED_URL must be an HTTP or HTTPS origin: ${reason}`,
+    );
+  }
+});
+
 test("TOOLSHED_RELEASED_AT is an RFC 3339 date-time, or nothing", () => {
   const parse = (value: string | undefined) =>
     EnvSchema.safeParse(
