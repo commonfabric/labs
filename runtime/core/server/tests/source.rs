@@ -47,7 +47,10 @@ fn bundle() -> SourceBundle {
     SourceBundle {
         entry: "main.ts".into(),
         modules: [
-            ("main.ts".into(), "export const x = 1;\r\n".into()),
+            (
+                "main.ts".into(),
+                "import \"./other.ts\";\r\nexport const x = 1;\r\n".into(),
+            ),
             ("other.ts".into(), "// café".into()),
         ]
         .into(),

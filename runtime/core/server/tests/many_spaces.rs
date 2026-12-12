@@ -1087,7 +1087,9 @@ fn compile_load(input: &[u8], measure: impl FnOnce()) {
 fn t_server_16_full_compile_queue_keeps_93_spaces_readable_and_committing() {
     let dir = TempDir::new().unwrap();
     let runtime = start(directory(dir.path(), 93), Fixture::default(), WORKERS);
-    let mut request = compiler::request(&" ".repeat(64 << 10));
+    let imports: String = (1..16).map(|n| format!("import \"./m{n}.ts\";\n")).collect();
+    let pad = (64 << 10) - imports.len();
+    let mut request = compiler::request(&format!("{imports}{}", " ".repeat(pad)));
     for n in 1..16 {
         request
             .modules
