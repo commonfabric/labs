@@ -57,6 +57,51 @@ export function propertyNode(symbol: ts.Symbol, fallback: ts.Node): ts.Node {
   return declaration;
 }
 
+/** Locates the policy syntax behind an inferred output expression. */
+export function outputPolicyNode(
+  checker: ts.TypeChecker,
+  node: ts.Node,
+  seen = new Set<ts.Node>(),
+): ts.Node {
+  if (seen.has(node)) return node;
+  seen.add(node);
+  if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
+    return node.type;
+  }
+  if (ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) {
+    return outputPolicyNode(checker, node.expression, seen);
+  }
+  const symbol = ts.isShorthandPropertyAssignment(node)
+    ? checker.getShorthandAssignmentValueSymbol(node)
+    : ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) ||
+        ts.isElementAccessExpression(node)
+    ? symbolAt(checker, node)
+    : undefined;
+  const declaration = symbol?.valueDeclaration;
+  if (declaration && ts.isVariableDeclaration(declaration)) {
+    return declaration.type ??
+      (declaration.initializer
+        ? outputPolicyNode(checker, declaration.initializer, seen)
+        : declaration);
+  }
+  if (
+    declaration && ts.isBindingElement(declaration) &&
+    ts.isObjectBindingPattern(declaration.parent) &&
+    !declaration.dotDotDotToken
+  ) {
+    const key = declaration.propertyName ?? declaration.name;
+    if (
+      ts.isIdentifier(key) || ts.isStringLiteralLike(key) ||
+      ts.isNumericLiteral(key)
+    ) {
+      const property = checker.getTypeAtLocation(declaration.parent)
+        .getProperty(key.text);
+      if (property) return propertyNode(property, node);
+    }
+  }
+  return symbol ? propertyNode(symbol, node) : node;
+}
+
 /** Returns authored properties in the order used to allocate local record slots. */
 export function properties(source: SourceType, symbols: Symbols): Property[] {
   return source.type.getProperties().filter((symbol) => {

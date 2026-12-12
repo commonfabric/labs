@@ -15,6 +15,7 @@ import {
   constInitializer,
   forEachReturnExpression,
   memberKey,
+  resolveValue,
   signatureTypeBindings,
   symbolAt,
   Symbols,
@@ -61,9 +62,11 @@ import type {
 } from "../../plan/schema.ts";
 import {
   canonicalKey,
+  joinPolicies,
   lowerPolicy,
   PolicyError,
   type PolicyRole,
+  type PolicySource,
   policySources,
   validatePolicyConstants,
 } from "./policies.ts";
@@ -74,9 +77,9 @@ import {
   bindingDeclaration,
   bindingName,
   brand,
+  outputPolicyNode,
   properties,
   type Property,
-  propertyNode,
   type SourceType,
   typeArguments,
 } from "./source.ts";
@@ -188,7 +191,7 @@ export interface DeclarationSymbols {
   readonly exportFieldByPath: ReadonlyMap<string, ExportFieldId>;
   readonly exportQueryByPath: ReadonlyMap<string, ExportQueryId>;
   readonly verbByPath: ReadonlyMap<string, VerbId>;
-  readonly handlerBySymbol: ReadonlyMap<ts.Symbol, number>;
+  readonly handlerBySymbol: ReadonlyMap<ts.Symbol, VerbId>;
   readonly siteByPath: ReadonlyMap<string, SiteId>;
   readonly keptByPath: ReadonlyMap<string, KeptDeclaration>;
 }
@@ -269,7 +272,7 @@ export function lowerDeclarations(
   const exportFieldByPath = new Map<string, ExportFieldId>();
   const exportQueryByPath = new Map<string, ExportQueryId>();
   const verbByPath = new Map<string, VerbId>();
-  const handlerBySymbol = new Map<ts.Symbol, number>();
+  const handlerBySymbol = new Map<ts.Symbol, VerbId>();
   const siteByPath = new Map<string, SiteId>();
   const keptByPath = new Map<string, KeptDeclaration>();
   const relationAliases: [string, RelationId][] = [];
@@ -281,6 +284,7 @@ export function lowerDeclarations(
     { key: string; kind: "input" | "output" | "query" | "verb" }
   >();
   const stateFields = new Map<string, FieldDeclaration>();
+  const outputShapes: FieldDeclaration[] = [];
   const policyOutputs = new Map<string, FieldDeclaration>();
   const keptCandidates = new Map<
     string,
@@ -293,7 +297,7 @@ export function lowerDeclarations(
   const rowPathsBySymbol = new Map<ts.Symbol, Set<string>>();
   const statementTargets = new Map<string, string>();
   const nestedByRow = new Map<string, Map<string, NestedDeclaration>>();
-  const policySites = new Map<string, SourceType>();
+  const policySites = new Map<string, SourceType[]>();
   const writableTargets = new Map<string, string>();
   const eventTargets = new Map<string, string>();
   const rowCollections = new Set<string>();
@@ -510,6 +514,9 @@ export function lowerDeclarations(
     for (const row of sortedRows()) {
       discoverRowFields(row);
     }
+    for (const output of outputShapes) {
+      at(output.node, () => checkOutputArrays(output, output.path));
+    }
     for (const field of stateFields.values()) {
       if (
         !discoveredFields.has(field.path) && !rowCollections.has(field.path)
@@ -612,7 +619,10 @@ export function lowerDeclarations(
       node: stateArgument ?? parameter?.type ?? parameter ?? call,
     };
     const outputs = new Map<string, "output" | "query" | "verb">();
+    const outputBranches = new Map<string, FieldDeclaration[]>();
+    let branchCount = 0;
     const addOutputs = (source: SourceType) => {
+      branchCount++;
       for (const field of properties(source, authoring)) {
         const kind = brand(field.type, "verb", authoring)
           ? "verb"
@@ -634,30 +644,57 @@ export function lowerDeclarations(
         exports.set(`${kind}:${key}`, { key, kind });
         nodeByPath.set(`${kind}:${key}`, field.node);
         if (kind === "output") {
-          at(field.node, () => {
-            const output = {
-              ...field,
-              node: outputPolicyNode(field.node),
-              path: childPath(`${path}/output`, field.name),
-            };
-            collectPolicy(output, output.path);
-            if (policySites.has(output.path)) policyOutputs.set(key, output);
-          }, "LANG-27");
+          const branches = outputBranches.get(key) ?? [];
+          branches.push({
+            ...field,
+            node: outputPolicyNode(checker, field.node),
+            path: childPath(`${path}/output`, field.name),
+          });
+          outputBranches.set(key, branches);
         }
       }
     };
     const explicitOutput = call.typeArguments?.[1] ?? body.type;
+    const signature = checker.getSignatureFromDeclaration(body);
+    const resolvedOutput = explicitOutput
+      ? checker.getTypeFromTypeNode(explicitOutput)
+      : signature && checker.getReturnTypeOfSignature(signature);
     if (explicitOutput) {
-      addOutputs({
-        type: checker.getTypeFromTypeNode(explicitOutput),
-        node: explicitOutput,
-      });
+      for (
+        const type of alternatives(checker.getTypeFromTypeNode(explicitOutput))
+      ) {
+        addOutputs({ type, node: explicitOutput });
+      }
     } else {
       forEachReturnExpression(body, (expression) => {
         const type = checker.getTypeAtLocation(expression);
         for (const part of alternatives(type)) {
           addOutputs({ type: part, node: expression });
         }
+      });
+    }
+    for (const [key, branches] of outputBranches) {
+      const [field] = branches;
+      for (const branch of branches) {
+        at(branch.node, () => collectPolicy(branch, branch.path), "LANG-27");
+        outputShapes.push(branch);
+      }
+      if (!policySites.has(field.path)) continue;
+      const common = resolvedOutput?.getProperty(field.name);
+      if (!common && branches.some(({ type }) => type !== field.type)) {
+        fail(
+          field.node,
+          new Error(
+            `Output \`${field.name}\` needs a shared type across the branches that declare it.`,
+          ),
+        );
+        continue;
+      }
+      policyOutputs.set(key, {
+        ...field,
+        type: common ? checker.getTypeOfSymbol(common) : field.type,
+        optional: branches.length < branchCount ||
+          branches.some(({ optional }) => optional),
       });
     }
     patterns.set(path, { call, path, name, state, outputs });
@@ -724,32 +761,6 @@ export function lowerDeclarations(
         parameter: body.parameters[0],
       });
     });
-  }
-
-  /** Locates the policy syntax behind an inferred output expression. */
-  function outputPolicyNode(node: ts.Node, seen = new Set<ts.Node>()): ts.Node {
-    if (seen.has(node)) return node;
-    seen.add(node);
-    if (ts.isCallExpression(node)) {
-      const signature = checker.getResolvedSignature(node)?.declaration;
-      if (signature && !ts.isJSDocSignature(signature) && signature.type) {
-        return signature.type;
-      }
-    }
-    const symbol = ts.isShorthandPropertyAssignment(node)
-      ? checker.getShorthandAssignmentValueSymbol(node)
-      : ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) ||
-          ts.isElementAccessExpression(node)
-      ? symbolAt(checker, node)
-      : undefined;
-    const declaration = symbol?.valueDeclaration;
-    if (declaration && ts.isVariableDeclaration(declaration)) {
-      return declaration.type ??
-        (declaration.initializer
-          ? outputPolicyNode(declaration.initializer, seen)
-          : declaration);
-    }
-    return symbol ? propertyNode(symbol, node) : node;
   }
 
   /** Classifies a kept declaration after its pattern's stored fields are known. */
@@ -1092,10 +1103,64 @@ export function lowerDeclarations(
     statementTargets.set(subject.path, path);
   }
 
+  /** Records every authored policy declaration for the same plan path. */
   function collectPolicy(source: SourceType, path: string): void {
     if (policySources(source.type, authoring).length) {
       validatePolicyConstants(source.node, authoring);
-      policySites.set(path, source);
+      const sites = policySites.get(path) ?? [];
+      if (
+        !sites.some(({ type, node }) =>
+          type === source.type && node === source.node
+        )
+      ) {
+        sites.push(source);
+        policySites.set(path, sites);
+      }
+    }
+  }
+
+  /** Rejects policies on individual array elements in a packed value. */
+  function checkArrayPolicy(source: SourceType, path: string): void {
+    if (
+      policySources(source.type, authoring).length ||
+      options.indexedFields?.has(path)
+    ) {
+      throw new PolicyError(
+        `Nested field \`${path}\` crosses an array boundary that the plan cannot represent.`,
+        source.node,
+      );
+    }
+  }
+
+  /** Walks output value shapes, which have no stored row layout to discover. */
+  function checkOutputArrays(
+    source: SourceType,
+    path: string,
+    insideArray = false,
+    active: ReadonlySet<ts.Type> = new Set(),
+  ): void {
+    const type = checker.getNonNullableType(source.type);
+    if (active.has(type)) return;
+    if (insideArray) checkArrayPolicy(source, path);
+    const seen = new Set(active).add(type);
+    if (type.isUnion()) {
+      for (const part of type.types) {
+        checkOutputArrays({ ...source, type: part }, path, insideArray, seen);
+      }
+      return;
+    }
+    if (
+      terminal(type) || compositionKind(type) || membersType(source) ||
+      type.getCallSignatures().length || authoring.isType(type, "Writable") ||
+      rowPath(type, path)
+    ) return;
+    const item = arrayElement(type, checker);
+    if (item) {
+      checkOutputArrays({ ...source, type: item }, `${path}[]`, true, seen);
+      return;
+    }
+    for (const field of properties({ ...source, type }, authoring)) {
+      checkOutputArrays(field, childPath(path, field.name), insideArray, seen);
     }
   }
 
@@ -1126,14 +1191,7 @@ export function lowerDeclarations(
     }
     const seen = new Set(active).add(source.type);
     at(source.node, () => {
-      if (
-        insideArray && (policySources(source.type, authoring).length ||
-          options.indexedFields?.has(path))
-      ) {
-        throw new Error(
-          `Nested field \`${path}\` crosses an array boundary that the plan cannot represent.`,
-        );
-      }
+      if (insideArray) checkArrayPolicy(source, path);
       collectPolicy(source, path);
     }, insideArray ? "PLAN-61" : "LANG-27");
     if (
@@ -1292,7 +1350,7 @@ export function lowerDeclarations(
     const matches = new Set(
       names.flatMap((name) => [...rowPathsBySymbol.get(name) ?? []]),
     );
-    if (matches.has(path)) return path;
+    if (!statement && matches.has(path)) return path;
     const stored = [...matches].filter((candidate) =>
       rows.get(candidate)?.storage
     );
@@ -1306,18 +1364,47 @@ export function lowerDeclarations(
         candidate.startsWith(pattern + "/"))
     );
     const paths = local.length ? local : candidates;
+    if (statement && paths.length) {
+      const generic = type.aliasSymbol ?? type.getSymbol();
+      const argumentsOfSubject = typeArguments(type, checker);
+      const compatible = (left: ts.Type, right: ts.Type) =>
+        checker.isTypeAssignableTo(left, right) &&
+        checker.isTypeAssignableTo(right, left);
+      const sameShape = paths.filter((candidate) => {
+        const row = rows.get(candidate)!.source.type;
+        if (!compatible(type, row)) return false;
+        if (!generic || generic !== (row.aliasSymbol ?? row.getSymbol())) {
+          return true;
+        }
+        const argumentsOfRow = typeArguments(row, checker);
+        return argumentsOfSubject.length === argumentsOfRow.length &&
+          argumentsOfSubject.every((argument, index) =>
+            compatible(argument, argumentsOfRow[index])
+          );
+      });
+      if (!sameShape.length) {
+        throw new Error(
+          `No compatible relation for statement subject \`${
+            checker.typeToString(type)
+          }\` among ${paths.toSorted(utf8Compare).join(", ")}.`,
+        );
+      }
+      const exact = sameShape.filter((candidate) =>
+        rows.get(candidate)?.source.type === type
+      );
+      const matching = exact.length ? exact : sameShape;
+      if (matching.length === 1) return matching[0];
+      throw new Error(
+        `Ambiguous statement subject \`${
+          checker.typeToString(type)
+        }\`; matches ${matching.toSorted(utf8Compare).join(", ")}.`,
+      );
+    }
     if (paths.length > 1) {
       const sameShape = paths.filter((candidate) =>
         rows.get(candidate)?.source.type === type
       );
       if (sameShape.length === 1) return sameShape[0];
-      if (statement) {
-        throw new Error(
-          `Ambiguous statement subject \`${
-            checker.typeToString(type)
-          }\`; matches ${paths.toSorted(utf8Compare).join(", ")}.`,
-        );
-      }
       const sameRow = paths.every((candidate) =>
         rows.get(candidate)?.source.type === rows.get(paths[0])?.source.type
       );
@@ -1352,10 +1439,8 @@ export function lowerDeclarations(
           !/^(input|output|query|verb):/u.test(path)
         ),
       ],
-      policies: [...policySites].flatMap(([path, source]) =>
-        policySources(source.type, authoring).map(({ role }) =>
-          `${path}:${role}`
-        )
+      policies: [...policySites].flatMap(([path, sources]) =>
+        [...policyBindings(sources).keys()].map((role) => `${path}:${role}`)
       ),
       views: Object.keys(initial.views.active),
       templates: Object.keys(initial.templates.active),
@@ -1419,14 +1504,29 @@ export function lowerDeclarations(
 
   /** Finds the Members type through an alias that erases its authoring symbol. */
   function membersType(source: SourceType): ts.Type | undefined {
-    if (authoring.isType(source.type, "Members")) return source.type;
+    const present = checker.getNonNullableType(source.type);
+    if (authoring.isType(present, "Members")) return present;
     const active = new Set<ts.Symbol>();
     const visit = (node: ts.Node): ts.Type | undefined => {
       if (ts.isParenthesizedTypeNode(node)) return visit(node.type);
+      if (ts.isUnionTypeNode(node)) {
+        const members = node.types.filter((part) =>
+          checker.getTypeFromTypeNode(part).flags !== ts.TypeFlags.Undefined
+        );
+        return members.length === 1 ? visit(members[0]) : undefined;
+      }
       if (!ts.isTypeReferenceNode(node)) return undefined;
       const symbol = symbolAt(checker, node.typeName);
       if (authoring.isNamed(symbol, "Members")) {
         return checker.getTypeFromTypeNode(node);
+      }
+      if (
+        ["PerSpace", "PerUser", "PerSession", "Default"].some((name) =>
+          authoring.isNamed(symbol, name)
+        )
+      ) {
+        const value = node.typeArguments?.[0];
+        return value && visit(value);
       }
       if (!symbol || active.has(symbol)) return undefined;
       active.add(symbol);
@@ -1497,36 +1597,69 @@ export function lowerDeclarations(
     if (row) return { variant: "RowRef", rowType: rowTypes.get(row)! };
   }
 
+  /** Groups the authored declarations that contribute to each policy role. */
+  function policyBindings(sources: readonly SourceType[]) {
+    const bindings = new Map<
+      PolicyRole,
+      { source: SourceType; policy: PolicySource }[]
+    >();
+    for (const source of sources) {
+      for (const policy of policySources(source.type, authoring)) {
+        const entries = bindings.get(policy.role) ?? [];
+        entries.push({ source, policy });
+        bindings.set(policy.role, entries);
+      }
+    }
+    return new Map([...bindings].sort(([a], [b]) => utf8Compare(a, b)));
+  }
+
   /** Emits rows before inputs so references and defaults share their type IDs. */
   function emit(): void {
+    const handlerIds = new Map<ts.Node, VerbId>();
     for (
       const [key, symbol] of [...handlers].sort(([a], [b]) =>
         lock.handlers.active[a] - lock.handlers.active[b]
       )
     ) {
-      handlerBySymbol.set(symbol, lock.handlers.active[key]);
+      const id = lock.handlers.active[key];
+      handlerBySymbol.set(symbol, id);
+      handlerIds.set(nodeByPath.get(key)!, id);
     }
+    /** Resolves a handler factory or a verb bound to that factory. */
+    const resolveHandler = (query: ts.TypeQueryNode): VerbId | undefined => {
+      const symbol = symbolAt(checker, query.exprName);
+      const value = constInitializer(symbol?.valueDeclaration);
+      if (!value) return;
+      const binding = resolveValue(checker, value);
+      const id = handlerIds.get(binding);
+      if (id !== undefined || !ts.isCallExpression(binding)) return id;
+      const factory = binding.expression;
+      const factorySymbol = symbolAt(checker, factory);
+      return (factorySymbol && handlerBySymbol.get(factorySymbol)) ??
+        handlerIds.get(resolveValue(checker, factory));
+    };
     const policyEntries: [PolicyId, PolicyDef][] = [];
     for (
-      const [path, source] of [...policySites].sort(([a], [b]) =>
+      const [path, sources] of [...policySites].sort(([a], [b]) =>
         utf8Compare(a, b)
       )
     ) {
-      at(source.node, () => {
-        const bindings = policySources(source.type, authoring);
-        const definitions = new Map(bindings.flatMap((policy) => {
-          const definition = at(
-            source.node,
-            () => lowerPolicy(policy, source, authoring),
-            "LANG-27",
-          );
-          return definition ? [[policy.role, definition] as const] : [];
+      at(sources[0].node, () => {
+        const bindings = policyBindings(sources);
+        const definitions = new Map([...bindings].flatMap(([role, entries]) => {
+          const lowered = entries.flatMap(({ source, policy }) => {
+            const definition = at(
+              source.node,
+              () => lowerPolicy(policy, source, authoring, resolveHandler),
+              "LANG-27",
+            );
+            return definition ? [definition] : [];
+          });
+          return lowered.length ? [[role, joinPolicies(lowered)] as const] : [];
         }));
+        const firstFloor = (["authorship", "representedPrincipal"] as const)
+          .find((role) => definitions.has(role));
         for (const [role, definition] of definitions) {
-          const firstFloor = bindings.find(({ role }) =>
-            role === "floor" || role === "authorship" ||
-            role === "representedPrincipal"
-          )?.role;
           if (role === (definitions.has("floor") ? "floor" : firstFloor)) {
             policyEntries.push([policyAt(path, role)!, {
               ...definition,
@@ -1621,9 +1754,9 @@ export function lowerDeclarations(
     path: string,
     target: (role: PolicyRole) => DeclarationLabelTarget,
   ): void {
-    const source = policySites.get(path);
-    if (!source) return;
-    for (const { role } of policySources(source.type, authoring)) {
+    const sources = policySites.get(path);
+    if (!sources) return;
+    for (const role of policyBindings(sources).keys()) {
       labels.set(target(role), {
         variant: "Declared",
         policy: policyAt(path, role)!,

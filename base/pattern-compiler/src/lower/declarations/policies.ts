@@ -6,23 +6,31 @@ import { utf8Compare } from "@commonfabric/text/utf8";
 
 import {
   constInitializer,
+  forEachReturnExpression,
+  isBody,
   resolveValue,
   symbolAt,
   type Symbols,
   unwrap,
 } from "../../check/symbols.ts";
-import type {
-  AtomParameter,
-  Confidentiality,
-  IntegrityExpr,
-  PolicyAtom,
-  PolicyDef,
+import {
+  type AtomParameter,
+  type Confidentiality,
+  type IntegrityExpr,
+  integrityExpr,
+  type PolicyAtom,
+  policyAtom,
+  policyClause,
+  type PolicyDef,
+  type VerbId,
 } from "../../plan/schema.ts";
+import { type Codec, Writer } from "../../plan/wire.ts";
 import {
   alternatives,
   bigintLiteral,
   brand,
   member,
+  outputPolicyNode,
   propertyNode,
   type SourceType,
   typeArguments,
@@ -63,7 +71,86 @@ const atomKinds = {
   DisplayableToUser: 2,
   Expires: 3,
   TTL: 4,
+  Handler: 5,
 } as const;
+
+const noIntegrity: IntegrityExpr = { variant: "None" };
+const emptyPolicy: PolicyDef = {
+  confidentiality: { clauses: new Set() },
+  integrity: noIntegrity,
+  authorship: undefined,
+  representedPrincipal: undefined,
+  authorizedWriters: undefined,
+};
+
+/** Deduplicates policy values by their complete encoded key. */
+function wireSet<T>(values: readonly T[], codec: Codec<T>): T[] {
+  const entries = new Map<string, T>();
+  for (const value of values) {
+    const writer = new Writer();
+    codec.write(writer, value);
+    entries.set(writer.view().toHex(), value);
+  }
+  return [...entries].sort(([a], [b]) => utf8Compare(a, b)).map(([, value]) =>
+    value
+  );
+}
+
+/** Combines requirements and flattens a conjunction of conjunctions. */
+function combineIntegrity(
+  variant: "All" | "Any",
+  terms: readonly IntegrityExpr[],
+): IntegrityExpr {
+  const unique = wireSet(
+    terms.flatMap((term) => term.variant === variant ? term.terms : [term]),
+    integrityExpr,
+  );
+  if (!unique.length) return noIntegrity;
+  return unique.length === 1 ? unique[0] : { variant, terms: unique };
+}
+
+/** Joins policies for a field shared by several output alternatives. */
+export function joinPolicies(definitions: readonly PolicyDef[]): PolicyDef {
+  if (definitions.length === 1) return definitions[0];
+  const attestation = (role: "authorship" | "representedPrincipal") => {
+    const atoms = wireSet(
+      definitions.flatMap((definition) => {
+        const atom = definition[role];
+        return atom ? [atom] : [];
+      }),
+      policyAtom,
+    );
+    if (atoms.length > 1) {
+      throw new PolicyError(`Conflicting output ${role} declarations.`);
+    }
+    return atoms[0];
+  };
+  const joinClauses = (
+    values: readonly Confidentiality[],
+  ): Confidentiality => ({
+    clauses: new Set(wireSet(
+      values.flatMap(({ clauses }) => [...clauses]),
+      policyClause,
+    )),
+  });
+  const writers = definitions.flatMap(({ authorizedWriters }) =>
+    authorizedWriters ? [authorizedWriters] : []
+  );
+  return {
+    confidentiality: joinClauses(
+      definitions.map((policy) => policy.confidentiality),
+    ),
+    integrity: combineIntegrity(
+      "All",
+      definitions.map(({ integrity }) => integrity).filter(({ variant }) =>
+        variant !== "None"
+      ),
+    ),
+    authorship: attestation("authorship"),
+    representedPrincipal: attestation("representedPrincipal"),
+    authorizedWriters: writers.length ? joinClauses(writers) : undefined,
+  };
+}
 
 /** A structural key for interning plan records, whose maps and sets are unordered. */
 export function canonicalKey(value: unknown): string {
@@ -152,6 +239,7 @@ export function lowerPolicy(
   source: PolicySource,
   owner: SourceType,
   symbols: Symbols,
+  resolveHandler: (query: ts.TypeQueryNode) => VerbId | undefined,
 ): PolicyDef {
   const checker = symbols.checker;
   const fail = (type: ts.Type): never => {
@@ -161,15 +249,6 @@ export function lowerPolicy(
       }\`.`,
     );
   };
-  const none: IntegrityExpr = { variant: "None" };
-  const empty: PolicyDef = {
-    confidentiality: { clauses: new Set() },
-    integrity: none,
-    authorship: undefined,
-    representedPrincipal: undefined,
-    authorizedWriters: undefined,
-  };
-
   const tuple = (type: ts.Type): readonly ts.Type[] =>
     checker.isTupleType(type) &&
       !type.getProperties().some((property) =>
@@ -184,6 +263,35 @@ export function lowerPolicy(
     guards: new Map(),
     evidence: new Map(),
   });
+
+  if (source.role === "authorizedWriters") {
+    const queries = policyQueries(owner.node, symbols, true);
+    if (!queries.length) {
+      throw new PolicyError(
+        "WriteAuthorizedBy requires a resolved handler type query.",
+      );
+    }
+    const atoms = queries.map((query) => {
+      const id = resolveHandler(query);
+      if (id === undefined) {
+        throw new PolicyError(
+          `Unresolved WriteAuthorizedBy handler \`${query.exprName.getText()}\`.`,
+          query,
+        );
+      }
+      return makeAtom(atomKinds.Handler, { variant: "Int", value: BigInt(id) });
+    });
+    return {
+      ...emptyPolicy,
+      authorizedWriters: {
+        clauses: new Set(
+          wireSet(atoms, policyAtom).map((atom) => ({
+            alternatives: new Set([atom]),
+          })),
+        ),
+      },
+    };
+  }
 
   const principal = (type: ts.Type): AtomParameter | undefined => {
     if (type.isStringLiteral()) {
@@ -227,27 +335,49 @@ export function lowerPolicy(
 
   // The constructor returns a widened parameter type. Read the checked
   // argument of a constant constructor call to recover its exact value.
-  const constants = new Map<ts.Type, PolicyAtom>();
-  for (const query of policyQueries(owner.node, symbols, false)) {
-    const value = constInitializer(
-      symbolAt(checker, query.exprName)?.valueDeclaration,
-    );
-    const call = value && resolveValue(checker, value);
+  type ConstantPolicy = PolicyAtom | readonly (PolicyAtom | undefined)[];
+  const constants = new Map<ts.Type, ConstantPolicy>();
+  const readConstant = (
+    call: ts.Expression,
+    query: ts.TypeQueryNode,
+  ): ConstantPolicy | undefined => {
+    if (ts.isArrayLiteralExpression(call)) {
+      const items: (PolicyAtom | undefined)[] = [];
+      for (const entry of call.elements) {
+        if (ts.isSpreadElement(entry)) {
+          const spread = readConstant(
+            resolveValue(checker, entry.expression),
+            query,
+          );
+          if (spread && !("kind" in spread)) {
+            for (const item of spread) items.push(item);
+          } else {
+            const type = checker.getTypeAtLocation(entry.expression);
+            if (!checker.isTupleType(type)) return;
+            for (const _ of typeArguments(type, checker)) items.push(undefined);
+          }
+        } else {
+          const atom = readConstant(resolveValue(checker, entry), query);
+          items.push(atom && "kind" in atom ? atom : undefined);
+        }
+      }
+      return items;
+    }
     if (
-      !call || !ts.isCallExpression(call) ||
+      !ts.isCallExpression(call) ||
       !ts.isPropertyAccessExpression(call.expression) ||
       !symbols.isNamed(
         symbolAt(checker, call.expression.expression),
         "cfcAtom",
       ) ||
       call.arguments.length !== 1
-    ) continue;
+    ) return;
     const name = call.expression.name.text === "expires"
       ? "Expires"
       : call.expression.name.text === "user"
       ? "User"
       : undefined;
-    if (!name) continue;
+    if (!name) return;
     const argument = checker.getTypeAtLocation(
       resolveValue(checker, call.arguments[0]),
     );
@@ -258,19 +388,39 @@ export function lowerPolicy(
         query,
       );
     }
+    return makeAtom(atomKinds[name], exact);
+  };
+  for (const query of policyQueries(owner.node, symbols, false)) {
+    const value = constInitializer(
+      symbolAt(checker, query.exprName)?.valueDeclaration,
+    );
+    const constant = value && readConstant(resolveValue(checker, value), query);
+    if (!constant) continue;
     const type = checker.getTypeFromTypeNode(query);
-    const atom = makeAtom(atomKinds[name], exact);
     const previous = constants.get(type);
-    if (previous && canonicalKey(previous) !== canonicalKey(atom)) {
+    if (previous && canonicalKey(previous) !== canonicalKey(constant)) {
       throw new PolicyError(
-        `Ambiguous widened \`${name}\` constants. Use literal atom types.`,
+        "Ambiguous widened policy constants. Use literal atom types.",
         query,
       );
     }
-    constants.set(type, atom);
+    constants.set(type, constant);
   }
 
-  const atom = (type: ts.Type): PolicyAtom => {
+  interface AtomSource {
+    readonly type: ts.Type;
+    readonly constant?: PolicyAtom;
+  }
+  const entries = (type: ts.Type): AtomSource[] => {
+    const constantsInTuple = constants.get(type);
+    return tuple(type).map((type, index) => ({
+      type,
+      constant: Array.isArray(constantsInTuple)
+        ? constantsInTuple[index]
+        : undefined,
+    }));
+  };
+  const atom = ({ type, constant }: AtomSource): PolicyAtom => {
     const key = type.getProperty("type") ? "type" : "kind";
     const discriminator = type.getProperty(key);
     const name = discriminator &&
@@ -288,9 +438,12 @@ export function lowerPolicy(
         location,
       );
     }
-    const constant = constants.get(type);
-    if (constant?.kind === atomKinds[kind as keyof typeof atomKinds]) {
-      return constant;
+    const resolved = constant ?? constants.get(type);
+    if (
+      resolved && "kind" in resolved &&
+      resolved.kind === atomKinds[kind as keyof typeof atomKinds]
+    ) {
+      return resolved;
     }
     const field = kind === "Expires"
       ? "timestamp"
@@ -312,10 +465,7 @@ export function lowerPolicy(
     return makeAtom(atomKinds[kind as keyof typeof atomKinds], exact);
   };
 
-  const unique = <T>(values: readonly T[]): T[] =>
-    [...new Map(values.map((value) => [canonicalKey(value), value]))]
-      .sort(([a], [b]) => utf8Compare(a, b)).map(([, value]) => value);
-  const any = (type: ts.Type): readonly ts.Type[] | undefined => {
+  const any = (type: ts.Type): readonly AtomSource[] | undefined => {
     const property = type.getProperty("__ct_cfc_any_of__");
     if (
       !property?.declarations?.some((decl) =>
@@ -324,30 +474,25 @@ export function lowerPolicy(
     ) {
       return undefined;
     }
-    return tuple(checker.getNonNullableType(checker.getTypeOfSymbol(property)));
+    return entries(
+      checker.getNonNullableType(checker.getTypeOfSymbol(property)),
+    );
   };
-  const clauses = (
-    types: readonly ts.Type[],
-    convert = atom,
-  ): Confidentiality => ({
-    clauses: new Set(unique(types.map((type) => ({
-      alternatives: new Set(unique((any(type) ?? [type]).map(convert))),
-    })))),
+  const clauses = (items: readonly AtomSource[]): Confidentiality => ({
+    clauses: new Set(wireSet(
+      items.map((item) => ({
+        alternatives: new Set(
+          wireSet((any(item.type) ?? [item]).map(atom), policyAtom),
+        ),
+      })),
+      policyClause,
+    )),
   });
-  const combine = (
-    variant: "All" | "Any",
-    terms: IntegrityExpr[],
-  ): IntegrityExpr =>
-    terms.length === 0
-      ? none
-      : terms.length === 1
-      ? terms[0]
-      : { variant, terms: unique(terms) };
-  const requirement = (type: ts.Type): IntegrityExpr => {
-    const parts = any(type);
-    if (!parts) return { variant: "Atom", atom: atom(type) };
-    if (!parts.length) return fail(type);
-    return combine("Any", parts.map(requirement));
+  const requirement = (item: AtomSource): IntegrityExpr => {
+    const parts = any(item.type);
+    if (!parts) return { variant: "Atom", atom: atom(item) };
+    if (!parts.length) return fail(item.type);
+    return combineIntegrity("Any", parts.map(requirement));
   };
   if (source.role === "authorship" || source.role === "representedPrincipal") {
     const [entry, ...rest] = source.values.flatMap(tuple);
@@ -359,27 +504,27 @@ export function lowerPolicy(
       principal(checker.getTypeOfSymbol(subject));
     if (!parameter) return fail(entry);
     // The policy slot distinguishes what this user principal attests.
-    return { ...empty, [source.role]: makeAtom(atomKinds.User, parameter) };
-  }
-  if (source.role === "authorizedWriters") {
-    const query = policyQueries(owner.node, symbols, true)[0];
-    const target = query?.exprName.getText() ??
-      source.values.map((value) => checker.typeToString(value)).join(", ");
-    throw new PolicyError(
-      `Policy atom \`WriteAuthorizedBy\` has no registered portable representation for writer \`${target}\`.`,
-      query,
-    );
+    return {
+      ...emptyPolicy,
+      [source.role]: makeAtom(atomKinds.User, parameter),
+    };
   }
   if (source.role === "requirement") {
     return {
-      ...empty,
-      integrity: combine("All", source.values.flatMap(tuple).map(requirement)),
+      ...emptyPolicy,
+      integrity: combineIntegrity(
+        "All",
+        source.values.flatMap(entries).map(requirement),
+      ),
     };
   }
   if (source.role === "ceiling") {
-    return { ...empty, confidentiality: clauses(source.values.flatMap(tuple)) };
+    return {
+      ...emptyPolicy,
+      confidentiality: clauses(source.values.flatMap(entries)),
+    };
   }
-  const confidentiality: ts.Type[] = [];
+  const confidentiality: AtomSource[] = [];
   const integrity: IntegrityExpr[] = [];
   const values = new Set(source.values);
   const visit = (type: ts.Type) => {
@@ -395,7 +540,7 @@ export function lowerPolicy(
       if (!property) continue;
       const value = checker.getTypeOfSymbol(property);
       if (!values.has(value)) continue;
-      for (const entry of tuple(value)) {
+      for (const entry of entries(value)) {
         if (key === "confidentiality") confidentiality.push(entry);
         else integrity.push(requirement(entry));
       }
@@ -403,9 +548,9 @@ export function lowerPolicy(
   };
   alternatives(owner.type).forEach(visit);
   return {
-    ...empty,
+    ...emptyPolicy,
     confidentiality: clauses(confidentiality),
-    integrity: combine("All", integrity),
+    integrity: combineIntegrity("All", integrity),
   };
 }
 
@@ -420,9 +565,34 @@ function policyQueries(
   const visit = (
     node: ts.Node,
     bindings: ReadonlyMap<ts.Symbol, ts.TypeNode>,
-    active: ReadonlySet<ts.Symbol>,
+    active: ReadonlySet<ts.Symbol | ts.SignatureDeclaration>,
     inPolicy: boolean,
   ): void => {
+    if (ts.isCallExpression(node)) {
+      const signature = checker.getResolvedSignature(node)?.declaration;
+      if (
+        !signature || ts.isJSDocSignature(signature) || active.has(signature)
+      ) {
+        return;
+      }
+      const scope = new Map(bindings);
+      signature.typeParameters?.forEach((parameter, index) => {
+        const key = symbolAt(checker, parameter.name);
+        const argument = node.typeArguments?.[index] ?? parameter.default;
+        if (key && argument) scope.set(key, argument);
+      });
+      const path = new Set(active).add(signature);
+      if (signature.type) {
+        visit(signature.type, scope, path, inPolicy);
+      } else if (isBody(signature)) {
+        forEachReturnExpression(
+          signature,
+          (expression) =>
+            visit(outputPolicyNode(checker, expression), scope, path, inPolicy),
+        );
+      }
+      return;
+    }
     if (ts.isTypeQueryNode(node)) {
       if (inPolicy) queries.add(node);
       return;

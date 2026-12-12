@@ -227,6 +227,25 @@ export function typeTables(context: TypeContext) {
           cases: new Map(values.map((value, index) => [index, value])),
         });
       }
+      const representations = parts.map((part) =>
+        part.isIntersection() ? part.types : [part]
+      );
+      for (
+        const [base, like, variant] of [
+          [ts.TypeFlags.String, ts.TypeFlags.StringLike, "String"],
+          [ts.TypeFlags.Number, ts.TypeFlags.NumberLike, "Number"],
+          [ts.TypeFlags.BigInt, ts.TypeFlags.BigIntLike, "Int"],
+        ] as const
+      ) {
+        if (
+          representations.some((items) =>
+            items.some(({ flags }) => flags & base)
+          ) &&
+          representations.every((items) =>
+            items.some(({ flags }) => flags & like)
+          )
+        ) return addType({ variant });
+      }
       if (
         parts.every((part) =>
           part.flags & ts.TypeFlags.BooleanLike ||

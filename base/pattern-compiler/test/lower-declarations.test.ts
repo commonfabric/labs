@@ -503,13 +503,34 @@ describe("lowerDeclarations", () => {
     expect(result.relations.size).toBe(0);
   });
 
+  it("rejects a statement subject with a different instantiation of the stored row", () => {
+    const result = lower(`
+      type Entity<Kind extends string> = { kind: Kind; title: string };
+      interface Rating extends Statement { subject: Entity<"expected">; value: number }
+      export const App = pattern<{ ratings: Rating[]; entities: Entity<"actual">[] }>(() => ({}));
+    `);
+    expect(result.diagnostics).toEqual([expect.objectContaining({
+      message: expect.stringContaining(
+        'No compatible relation for statement subject `Entity<"expected">`',
+      ),
+    })]);
+    expect(result.relations.size).toBe(0);
+  });
+
   it("lowers Members as an input reference with its minimum interface", () => {
     const file = "/fixture.tsx";
     const program = programFor(
       authoringImports + `
       interface Item { title: string }
       type Shelf = Members<Item>;
-      export const App = pattern<{ items?: Shelf }>(() => ({}));
+      type DefaultShelf = Default<Shelf, Shelf>;
+      export const App = pattern<{
+        plain?: Shelf;
+        space: PerSpace<Shelf>;
+        user: PerUser<Shelf>;
+        session: PerSession<Shelf>;
+        optional: PerSpace<Shelf> | undefined;
+      }>(() => ({}));
     `,
       file,
     );
@@ -528,9 +549,24 @@ describe("lowerDeclarations", () => {
     });
     expect(result.diagnostics).toEqual([]);
     expect(result.relations.size).toBe(0);
-    const input = result.inputs.get(result.symbols.inputByName.get("items")!)!;
-    expect(input.kind.variant).toBe("Reference");
-    expect(result.types[input.ty]).toEqual({
+    expect(result.inputs.size).toBe(5);
+    for (const input of result.inputs.values()) {
+      expect(input.kind.variant).toBe("Reference");
+      expect(result.types[input.ty]).toEqual({
+        variant: "Reference",
+        kind: { variant: "Members", interface: 7 },
+      });
+    }
+    const defaulted = source.statements.find((
+      node,
+    ): node is ts.TypeAliasDeclaration =>
+      ts.isTypeAliasDeclaration(node) && node.name.text === "DefaultShelf"
+    )!;
+    const defaultedType = result.internType(
+      checker.getTypeFromTypeNode(defaulted.type),
+      defaulted.type,
+    );
+    expect(result.types[defaultedType]).toEqual({
       variant: "Reference",
       kind: { variant: "Members", interface: 7 },
     });
@@ -772,6 +808,29 @@ describe("lowerDeclarations", () => {
     encode(result);
   });
 
+  it("preserves constructor parameters in constant policy tuples", () => {
+    const result = lower(`
+      const expiry = [cfcAtom.expires(123), cfcAtom.expires(456)] as const;
+      const audience = [...expiry, cfcAtom.user("did:key:reader")] as const;
+      export const App = pattern<{ text: Confidential<string, typeof audience> }>(() => ({}));
+    `);
+    expect(result.diagnostics).toEqual([]);
+    const [policy] = result.policies.values();
+    const atoms = [...policy.confidentiality.clauses].flatMap(
+      ({ alternatives }) => [...alternatives],
+    );
+    expect(atoms.map(({ kind, parameters }) => ({ kind, parameters })))
+      .toEqual([
+        {
+          kind: 0,
+          parameters: [{ variant: "Principal", value: "did:key:reader" }],
+        },
+        { kind: 3, parameters: [{ variant: "Time", ticks: 456n }] },
+        { kind: 3, parameters: [{ variant: "Time", ticks: 123n }] },
+      ]);
+    encode(result);
+  });
+
   it("attaches the output type and each declared policy to its locked export", () => {
     const result = lower(`
       type Reader = { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal };
@@ -863,35 +922,134 @@ describe("lowerDeclarations", () => {
     })]);
   });
 
-  for (
-    const [kind, binding] of [
-      ["handler", "const write = handler<void, {}>(() => {});"],
-      ["verb", "const write: Verb<void> = handler<void, {}>(() => {})({});"],
-    ]
-  ) {
-    it(`diagnoses an unregistered ${kind} writer on an output`, () => {
-      const source = `
-        ${binding}
-        type Output = { text: WriteAuthorizedBy<string, typeof write> };
-        export const App = pattern<{}, Output>(() => ({ text: "" }));
-      `;
-      const result = lower(source);
-      expect(result.diagnostics).toEqual([expect.objectContaining({
-        rule: "LANG-27",
-        message:
-          "Policy atom `WriteAuthorizedBy` has no registered portable representation for writer `write`.",
-      })]);
-      const [problem] = result.diagnostics;
-      expect(
-        (authoringImports + source).slice(
-          problem.start.offset,
-          problem.end.offset,
-        ),
-      )
-        .toBe("typeof write");
-      expect(result.policies.size).toBe(0);
-    });
-  }
+  it("diagnoses an unresolved typeof in an inferred generic output", () => {
+    const source = `
+      type Reader = { type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:reader" };
+      declare const reader: Reader;
+      function read<A extends Reader>(): Confidential<string, readonly [A]> { return ""; }
+      export const App = pattern<{}>(() => ({ text: read<typeof reader>() }));
+    `;
+    const result = lower(source);
+    expect(result.diagnostics).toEqual([expect.objectContaining({
+      rule: "LANG-27",
+      message: "Unresolved policy constant `reader`.",
+    })]);
+    const [problem] = result.diagnostics;
+    expect((authoringImports + source).slice(
+      problem.start.offset,
+      problem.end.offset,
+    )).toBe("typeof reader");
+  });
+
+  it("lowers a constant passed through a generic policy argument", () => {
+    const result = lower(`
+      const reader = cfcAtom.user("did:key:reader");
+      function read<A>() { return "" as Confidential<string, readonly [A]>; }
+      export const App = pattern<{}>(() => ({ text: read<typeof reader>() }));
+    `);
+    expect(result.diagnostics).toEqual([]);
+    const [policy] = result.policies.values();
+    const [clause] = policy.confidentiality.clauses;
+    const [atom] = clause.alternatives;
+    expect(atom.parameters).toEqual([
+      { variant: "Principal", value: "did:key:reader" },
+    ]);
+  });
+
+  it("encodes authorized writers with their lock-assigned handler ID", () => {
+    const result = lower(`
+      const another = handler<void, {}>(() => {});
+      const write = handler<void, {}>(() => {});
+      const bound: Verb<void> = write({});
+      type Output = {
+        fromHandler: WriteAuthorizedBy<string, typeof write>;
+        fromVerb: WriteAuthorizedBy<string, typeof bound>;
+      };
+      export const App = pattern<{}, Output>(() => ({ fromHandler: "", fromVerb: "" }));
+    `);
+    expect(result.diagnostics).toEqual([]);
+    const id = result.lock.handlers.active["fixture.tsx#write"];
+    expect(id).not.toBe(result.lock.handlers.active["fixture.tsx#another"]);
+    expect(result.policies.size).toBe(2);
+    for (const policy of result.policies.values()) {
+      expect(policy.authorizedWriters?.clauses).toEqual(
+        new Set([{
+          alternatives: new Set([{
+            kind: 5,
+            parameters: [{ variant: "Int", value: BigInt(id) }],
+            guards: new Map(),
+            evidence: new Map(),
+          }]),
+        }]),
+      );
+    }
+    encode(result);
+  });
+
+  it("diagnoses an unresolved writer at its type query", () => {
+    const source = `
+      declare const write: Verb<void>;
+      type Output = { text: WriteAuthorizedBy<string, typeof write> };
+      export const App = pattern<{}, Output>(() => ({ text: "" }));
+    `;
+    const result = lower(source);
+    expect(result.diagnostics).toEqual([expect.objectContaining({
+      rule: "LANG-27",
+      message: "Unresolved WriteAuthorizedBy handler `write`.",
+    })]);
+    const [problem] = result.diagnostics;
+    expect((authoringImports + source).slice(
+      problem.start.offset,
+      problem.end.offset,
+    )).toBe("typeof write");
+    expect(result.policies.size).toBe(0);
+  });
+
+  it("joins union output policies independent of branch and declaration order", () => {
+    const one = `
+      type FirstReader = { type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:first" };
+      type FirstProof = { type: "https://commonfabric.org/cfc/atom/Service"; subject: "did:web:z" };
+      type First = { text: RequiresIntegrity<Confidential<string, readonly [FirstReader]>, readonly [FirstProof]> };
+    `;
+    const two = `
+      type SecondReader = { type: "https://commonfabric.org/cfc/atom/User"; subject: "did:key:second" };
+      type SecondProof = { type: "https://commonfabric.org/cfc/atom/Service"; subject: "did:web:alpha" };
+      type Second = { text: RequiresIntegrity<Confidential<string, readonly [SecondReader]>, readonly [SecondProof]> };
+    `;
+    const run = (first: string, second: string, union: string) =>
+      lower(`
+      ${first}
+      ${second}
+      declare const combined: ${union};
+      export const App = pattern<{}>(() => combined);
+    `);
+    const result = run(one, two, "First | Second");
+    const reordered = run(two, one, "Second | First");
+    expect(result.diagnostics).toEqual([]);
+    expect(reordered.diagnostics).toEqual([]);
+    const output = [...result.outputFields.values()][0];
+    expect(result.types[output.ty]).toEqual({ variant: "String" });
+    expect(result.policies.get(output.requiresIntegrity!)?.integrity)
+      .toMatchObject({
+        variant: "All",
+        terms: ["did:web:z", "did:web:alpha"].map((value) => ({
+          variant: "Atom",
+          atom: { parameters: [{ variant: "Principal", value }] },
+        })),
+      });
+    const [floor] = result.policies.values();
+    const subjects = [...floor.confidentiality.clauses].flatMap(
+      ({ alternatives }) =>
+        [...alternatives].flatMap((atom) => atom.parameters),
+    );
+    expect(subjects).toEqual(
+      ["did:key:first", "did:key:second"].map((value) => ({
+        variant: "Principal",
+        value,
+      })),
+    );
+    expect(encode(result)).toEqual(encode(reordered));
+  });
 
   it("keeps packed arrays when their elements have no nested policies", () => {
     const result = lower(`
@@ -929,6 +1087,27 @@ describe("lowerDeclarations", () => {
     )
       .toBe("Confidential<string, readonly [Reader]>");
     expect(result.relations.size).toBe(0);
+  });
+
+  it("diagnoses a nested output policy across an array boundary", () => {
+    const source = `
+      type Reader = { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal };
+      declare const rows: Array<{ label: Confidential<string, readonly [Reader]> }>;
+      export const App = pattern<{}>(() => ({ value: { rows } }));
+    `;
+    const result = lower(source);
+    expect(result.diagnostics).toEqual([expect.objectContaining({
+      rule: "PLAN-61",
+      message: expect.stringContaining(
+        "value.rows[].label` crosses an array boundary",
+      ),
+    })]);
+    const [problem] = result.diagnostics;
+    expect((authoringImports + source).slice(
+      problem.start.offset,
+      problem.end.offset,
+    )).toBe("Confidential<string, readonly [Reader]>");
+    expect(result.outputFields.size).toBe(0);
   });
 
   it("diagnoses unresolved policy atoms and points to the declaration", () => {
@@ -999,10 +1178,10 @@ describe("lowerDeclarations", () => {
   }
 
   for (
-    const [name, source, extension, span, atom] of [
-      ["lunch-poll", lunchPoll, "tsx", "typeof join", "WriteAuthorizedBy"],
-      ["topics", topics, "ts", "typeof file", "WriteAuthorizedBy"],
-      ["mixed-list", mixedList, "tsx", "StoredTitle", "StoredTitle"],
+    const [name, source, extension, atom] of [
+      ["lunch-poll", lunchPoll, "tsx", "represents-principal"],
+      ["topics", topics, "ts", "represents-principal"],
+      ["mixed-list", mixedList, "tsx", "StoredTitle"],
     ]
   ) {
     it(`diagnoses unregistered policy atoms in the ${name} survey`, () => {
@@ -1011,12 +1190,14 @@ describe("lowerDeclarations", () => {
       const diagnostic = result.diagnostics.find((problem) =>
         problem.rule === "LANG-27" &&
         problem.message.includes(atom) &&
-        source.slice(problem.start.offset, problem.end.offset).includes(span)
+        source.slice(problem.start.offset, problem.end.offset).includes(atom)
       );
       expect(diagnostic).toBeDefined();
-      if (name === "topics") {
-        expect(diagnostic?.start.offset).toBe(source.indexOf(span));
-      }
+      expect(
+        result.diagnostics.every(({ message }) =>
+          message.includes("has no registered portable representation")
+        ),
+      ).toBe(true);
       expect(result.policies.size).toBe(0);
       expect(result.lockChanged).toBe(false);
     });
