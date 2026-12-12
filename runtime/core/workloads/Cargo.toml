@@ -34,3 +34,16 @@ path = "topics/tests.rs"
 name = "topics-figures"
 path = "topics/figures.rs"
 harness = false
+
+[[test]]
+name = "gate-a"
+path = "document_control/tests.rs"
+
+[[example]]
+name = "gate-a"
+path = "document_control/figures.rs"
+
+[[test]]
+name = "gate-a-parked"
+path = "document_control/parked.rs"
+harness = false

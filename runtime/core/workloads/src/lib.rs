@@ -11,8 +11,18 @@ use commonfabric_core_ir::{
     },
 };
 
+#[path = "../document_control/mod.rs"]
+pub mod document_control;
 mod examples;
+#[path = "../fabrichat/mod.rs"]
+pub mod fabrichat;
+#[path = "../home/mod.rs"]
+pub mod home;
 pub mod lunch_poll;
+#[path = "../mixed/mod.rs"]
+pub mod mixed;
+#[path = "../document_control/plan.rs"]
+mod tables;
 #[path = "../topics/mod.rs"]
 pub mod topics;
 pub use examples::{generated_plan, sample_flow_check, sample_plan};
