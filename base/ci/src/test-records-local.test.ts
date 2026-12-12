@@ -1,6 +1,7 @@
 import { expect } from "@std/expect";
 import { assert } from "@std/assert";
 import { dirname, fromFileUrl, join, resolve } from "@std/path";
+import { stub } from "@std/testing/mock";
 
 import {
   buildLocalContext,
@@ -383,6 +384,30 @@ describe("test-records-local", () => {
         return undefined;
       });
       expect(recording).toEqual({ mode: "off" });
+    });
+
+    it("is off, with a warning, when the working directory is gone", async () => {
+      const keyPath = join(root, "key.json");
+      await Deno.writeTextFile(keyPath, JSON.stringify(KEY));
+      const tree = join(root, "tree");
+      await Deno.mkdir(tree);
+      const cwd = Deno.cwd();
+      using warned = stub(console, "warn");
+      Deno.chdir(tree);
+      try {
+        await Deno.remove(tree);
+        const recording = await startRunRecording(BAKERY, (name) => {
+          if (name === "CF_TEST_RECORDS_KEY_FILE") return keyPath;
+          if (name === "CF_TEST_RECORDS_SPOOL_ROOT") return root;
+          return undefined;
+        });
+        expect(recording).toEqual({ mode: "off" });
+      } finally {
+        Deno.chdir(cwd);
+      }
+      expect(warned.calls.flatMap((call) => call.args).join("\n")).toContain(
+        `cannot record this run under ${root}`,
+      );
     });
 
     it("is off when no spool root can be derived at all", async () => {

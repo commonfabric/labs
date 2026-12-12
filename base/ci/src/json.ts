@@ -16,7 +16,10 @@ export function objectOf(
     : undefined;
 }
 
-/** `value`'s property `key`, where `value` is an object that has one. */
+/** `value`'s own property `key`, where `value` is an object that has one. */
 export function field(value: Json | undefined, key: string): Json | undefined {
-  return objectOf(value)?.[key];
+  const object = objectOf(value);
+  return object !== undefined && Object.hasOwn(object, key)
+    ? object[key]
+    : undefined;
 }
