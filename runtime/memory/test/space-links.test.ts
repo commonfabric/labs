@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import type { DIDKey } from "@commonfabric/identity/did";
+import type { PrincipalDID } from "@commonfabric/identity/did";
 import { describe, it } from "@commonfabric/test-support/test";
 import {
   buildInviteLink,
@@ -13,7 +13,7 @@ import {
   SpaceLinkError,
 } from "../space-links.ts";
 
-const space: DIDKey =
+const space: PrincipalDID =
   "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX";
 const loom = { host: "https://service.example", space };
 const link = buildSpaceLink("https://links.example", loom);

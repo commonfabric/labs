@@ -79,7 +79,7 @@ export async function closeMemory(
  * Mode A is configured without directory storage and enforced explicit ACLs,
  * or `MEMORY_DELEGATING_DIDS` without directory storage and enforced ACLs;
  * or if `MEMORY_DELEGATING_DIDS` is configured without server execution, or
- * lists a DID that is not an Ed25519 DID, is this process's own identity, or
+ * lists a DID that is not a principal's DID, is this process's own identity, or
  * is also in `MEMORY_SERVICE_DIDS`.
  */
 export async function openMemory(

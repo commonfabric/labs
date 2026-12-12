@@ -732,10 +732,10 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
 
   describe("recordVersionInIndex()", () => {
     it("records a joined machine's deploy in the index the environment names, signed as the identity", async () => {
-      const key = await Identity.generatePkcs8();
+      const key = await Identity.generateKeyFile();
       const keyFile = join(dir, "identity.key");
       await Deno.writeFile(keyFile, key);
-      const signer = (await Identity.fromPkcs8(key)).did();
+      const signer = (await Identity.fromKeyFile(key)).did();
       const calls: {
         fn: string;
         did: string;

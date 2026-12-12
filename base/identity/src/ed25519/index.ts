@@ -2,18 +2,10 @@ import type { FabricKeyPair } from "@commonfabric/data-model/fabric-primitives";
 import * as bip39 from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 
-import type { AsBytes, DIDKey, Signer, Verifier } from "../interface.ts";
+import type { AsBytes, DIDKey, Principal, Verifier } from "../interface.ts";
 import { NativeEd25519Signer, NativeEd25519Verifier } from "./native.ts";
 import { NobleEd25519Signer, NobleEd25519Verifier } from "./noble.ts";
-import {
-  ED25519_ALG,
-  ed25519RawToPkcs8,
-  fromPEM,
-  generateEd25519Pkcs8,
-  isNativeEd25519Supported,
-  pkcs8ToEd25519Raw,
-  toPEM,
-} from "./utils.ts";
+import { ED25519_ALG, isNativeEd25519Supported } from "./utils.ts";
 
 // Creation options used in `Ed25519Signer` instantiation.
 export interface Ed25519CreateConfig {
@@ -31,7 +23,7 @@ export interface Ed25519CreateConfig {
 // is used.
 //
 // [0]: https://caniuse.com/mdn-api_subtlecrypto_sign_ed25519
-export class Ed25519Signer<ID extends DIDKey> implements Signer<ID> {
+export class Ed25519Signer<ID extends DIDKey> implements Principal<ID> {
   #impl: NativeEd25519Signer<ID> | NobleEd25519Signer<ID>;
   constructor(impl: NativeEd25519Signer<ID> | NobleEd25519Signer<ID>) {
     this.#impl = impl;
@@ -51,40 +43,6 @@ export class Ed25519Signer<ID extends DIDKey> implements Signer<ID> {
 
   sign<T>(payload: AsBytes<T>) {
     return this.#impl.sign(payload);
-  }
-
-  /**
-   * This signer's key in PKCS8 form.
-   *
-   * Narrows to the implementation rather than asking the key pair which state
-   * it is in: the bytes come from that class's own `privateKey()`, and the
-   * narrowing is what makes that call reachable.
-   *
-   * @throws If this is not a "noble" implementation, the raw material being
-   *   what the conversion needs.
-   */
-  toPkcs8() {
-    if (this.#impl instanceof NobleEd25519Signer) {
-      return toPEM(ed25519RawToPkcs8(this.#impl.privateKey().slice()));
-    }
-    throw new Error(
-      'Cannot convert identity to PKCS8 format: requires "noble" implementation.',
-    );
-  }
-
-  /**
-   * Returns the raw 32-byte ed25519 seed. Like `toPkcs8()`, only noble
-   * implementations expose the private material; WebCrypto (native) hides it,
-   * so this throws. The array is freshly allocated, so the caller owns it
-   * outright.
-   */
-  toRaw(): Uint8Array {
-    if (this.#impl instanceof NobleEd25519Signer) {
-      return this.#impl.privateKey().slice();
-    }
-    throw new Error(
-      'Cannot export raw key material: requires "noble" implementation.',
-    );
   }
 
   static async fromRaw<ID extends DIDKey>(
@@ -115,18 +73,6 @@ export class Ed25519Signer<ID extends DIDKey> implements Signer<ID> {
   > {
     const mnemonic = bip39.generateMnemonic(wordlist, 256);
     return [await Ed25519Signer.fromMnemonic(mnemonic, config), mnemonic];
-  }
-
-  static generatePkcs8(): Uint8Array {
-    return toPEM(generateEd25519Pkcs8());
-  }
-
-  static async fromPkcs8<ID extends DIDKey>(
-    pkcs8: Uint8Array,
-    config: Ed25519CreateConfig = {},
-  ): Promise<Ed25519Signer<ID>> {
-    const raw = pkcs8ToEd25519Raw(fromPEM(pkcs8));
-    return await Ed25519Signer.fromRaw(raw, config);
   }
 
   static async fromMnemonic<ID extends DIDKey>(

@@ -89,6 +89,22 @@ describe("AppState", () => {
     assertEquals((await resolveIdentity(encoded))?.did(), identity.did());
   });
 
+  it("resolves an encoded identity that binds an ML-DSA-65 key with both its seeds, and an ML-DSA-65 principal", async () => {
+    const bound = await Identity.fromRaw(new Uint8Array(32).fill(3), {
+      mldsa65Seed: new Uint8Array(32).fill(4),
+    });
+    const resolved = await resolveIdentity(jsonFromFabricValue(bound.keyPair));
+    assertEquals(resolved?.did(), bound.did());
+    assertEquals(resolved?.mldsa65Did, bound.mldsa65Did);
+
+    const mldsa65Did = Identity.generateMldsa65();
+    assertEquals(
+      (await resolveIdentity(jsonFromFabricValue(mldsa65Did.keyPair)))
+        ?.did(),
+      mldsa65Did.did(),
+    );
+  });
+
   it("refuses an encoding that is not a key pair", async () => {
     // Well-formed in the format and wrong as a payload, which is the case a
     // string arriving over the page boundary can actually be in.

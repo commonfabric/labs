@@ -1,0 +1,2 @@
+{"date": "2026-12-11", "from": {"k": "unit", "s": "identity", "n": "legacySpaceDid returns the DID the published derivation gives the name"}, "to": {"k": "unit", "s": "identity", "n": "legacySpaceDid returns the DID the published derivation has always given the name"}}
+{"date": "2026-12-11", "from": {"k": "browser", "s": "identity", "n": "legacySpaceDid returns the DID the published derivation gives the name"}, "to": {"k": "browser", "s": "identity", "n": "legacySpaceDid returns the DID the published derivation has always given the name"}}

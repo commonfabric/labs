@@ -32,9 +32,9 @@ import {
   toUnpaddedBase64url,
 } from "@commonfabric/bytes/base64url";
 import { hashStringOf, isValidFabricValue } from "@commonfabric/data-model";
+import { verifySignatureSync } from "@commonfabric/identity";
 import { encodeDagCbor } from "@commonfabric/identity/dag-cbor";
 import { isDID } from "@commonfabric/identity/did";
-import { verifyEd25519SignatureSync } from "@commonfabric/identity/verify-sync";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import { aclOwner, hasConcreteOwner, isACL } from "../acl.ts";
@@ -102,8 +102,8 @@ export interface SignedOwnerReleaseByIntentRequest {
   readonly request: OwnerReleaseByIntentRequest;
 
   /**
-   * The Ed25519 signature over {@link ownerReleaseByIntentSignedBytes}, as
-   * unpadded base64url.
+   * The signer's principal signature over
+   * {@link ownerReleaseByIntentSignedBytes}, as unpadded base64url.
    */
   readonly signature: string;
 }
@@ -370,7 +370,7 @@ export const verifyOwnerReleaseByIntentSignature = (
   } catch {
     return false;
   }
-  return verifyEd25519SignatureSync(
+  return verifySignatureSync(
     signed.request.signer,
     ownerReleaseByIntentSignedBytes(signed.request),
     signature,

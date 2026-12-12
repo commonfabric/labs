@@ -30,5 +30,5 @@ const LEGACY_SPACE_PASSPHRASE = "common user";
 export async function legacySpaceDid(name: string): Promise<DID> {
   assertNotDID(name, "A space name");
   const root = await Identity.fromPassphrase(LEGACY_SPACE_PASSPHRASE);
-  return (await root.derive(name)).did();
+  return await root.legacyDerivedDid(name);
 }

@@ -1,0 +1,2 @@
+{"date": "2026-12-11", "from": {"k": "unit", "s": "identity", "n": "toRaw throws cleanly for a non-noble implementation"}, "to": {"k": "unit", "s": "identity", "n": "toRaw throws naming the missing seed for an identity held as WebCrypto handles"}}
+{"date": "2026-12-11", "from": {"k": "browser", "s": "identity", "n": "toRaw throws cleanly for a non-noble implementation"}, "to": {"k": "browser", "s": "identity", "n": "toRaw throws naming the missing seed for an identity held as WebCrypto handles"}}

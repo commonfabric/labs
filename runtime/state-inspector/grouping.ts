@@ -206,7 +206,7 @@ export function analyzeSpaceSignals(
     const id of candidatesMatching(space, {
       branch,
       scope,
-      like: ['%"space":"did:key:%'],
+      like: ['%"space":"did:%'],
     })
   ) {
     let doc;

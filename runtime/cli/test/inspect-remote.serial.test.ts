@@ -197,7 +197,7 @@ beforeAll(async () => {
   // The snapshot cache lives under `HOME`, so a temporary one keeps pulled
   // snapshots out of the real cache that local discovery reads.
   Deno.env.set("HOME", tmpRoot);
-  await Deno.writeFile(keyPath, await Identity.generatePkcs8());
+  await Deno.writeFile(keyPath, await Identity.generateKeyFile());
   Deno.env.set("CF_IDENTITY", keyPath);
   Deno.env.delete("CF_API_URL");
 });

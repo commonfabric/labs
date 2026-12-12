@@ -42,8 +42,8 @@ function makeIdentity(seed: number): Promise<Identity> {
 
 /** A fresh key as the Loom sends it, and the DID it is. */
 async function makeKey(): Promise<{ pkcs8: Uint8Array; did: string }> {
-  const pkcs8 = await Identity.generatePkcs8();
-  return { pkcs8, did: (await Identity.fromPkcs8(pkcs8)).did() };
+  const pkcs8 = await Identity.generateKeyFile();
+  return { pkcs8, did: (await Identity.fromKeyFile(pkcs8)).did() };
 }
 
 /** Base64 of `bytes`, the encoding the Loom sends a key in. */

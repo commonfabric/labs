@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 import { assert } from "@std/assert";
-import { Identity, isCanonicalEd25519DID } from "@commonfabric/identity";
+import { Identity, isPrincipalDID } from "@commonfabric/identity";
 import { describe, it } from "@commonfabric/test-support/test";
 import { gzipSync } from "fflate";
 import {
@@ -225,7 +225,7 @@ describe("routed untrusted parsers", () => {
     ).toThrow();
   });
   it("checks DIDs rather than accepting a did:key prefix", () => {
-    expect(isCanonicalEd25519DID(space)).toBe(true);
+    expect(isPrincipalDID(space)).toBe(true);
     for (
       const did of [
         "did:key:z6Mk-test",
@@ -233,7 +233,7 @@ describe("routed untrusted parsers", () => {
         space + "#key-1",
         "did:key:z" + "1".repeat(34),
       ]
-    ) expect(isCanonicalEd25519DID(did)).toBe(false);
+    ) expect(isPrincipalDID(did)).toBe(false);
   });
   it("accepts the modern routed codec and independently checks header and body", () => {
     const payload = `fvj1:${

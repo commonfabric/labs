@@ -17,7 +17,7 @@ import {
   type FabricValue,
   isFabricPlainObject,
 } from "@commonfabric/data-model";
-import { type Identity, isCanonicalEd25519DID } from "@commonfabric/identity";
+import { type Identity, isPrincipalDID } from "@commonfabric/identity";
 import { isPlainObject } from "@commonfabric/js-values/types";
 
 import {
@@ -44,6 +44,7 @@ import {
 } from "./routed-parser.ts";
 import {
   equalRoutedBytes,
+  MAX_ROUTED_FRAME_BYTES,
   readRoutedBase64,
   readRoutedHex,
   readRoutedProof,
@@ -51,6 +52,7 @@ import {
   routedHex,
   type RoutedProof,
   RoutedReader,
+  routedRecordPayload,
   type RoutedStatement,
   RoutedWriter,
   verifyRoutedProof,
@@ -1139,7 +1141,7 @@ export class RoutedMemoryHost {
     );
     for (const [router, peers] of options.routers) {
       requireRouted(
-        isCanonicalEd25519DID(router) && peers.size > 0 && peers.size <= 4,
+        isPrincipalDID(router) && peers.size > 0 && peers.size <= 4,
       );
       requireRouted(
         !options.server.options.acl?.serviceDids?.includes(router) &&
@@ -1448,11 +1450,13 @@ export class RoutedMemoryHost {
     }, { once: true });
     socket.addEventListener("message", (event: { data: unknown }) => {
       if (
-        !(event.data instanceof ArrayBuffer) || event.data.byteLength > 4096 ||
-        ++pending > 32 || (pendingBytes += event.data.byteLength) > 128 * 1024
+        !(event.data instanceof ArrayBuffer) ||
+        event.data.byteLength > MAX_ROUTED_FRAME_BYTES ||
+        ++pending > 32 || (pendingBytes += event.data.byteLength) > 512 * 1024
       ) {
         rememberClose(
-          !(event.data instanceof ArrayBuffer) || event.data.byteLength > 4096
+          !(event.data instanceof ArrayBuffer) ||
+            event.data.byteLength > MAX_ROUTED_FRAME_BYTES
             ? "control-frame-invalid"
             : "control-queue-limit",
         );
@@ -1492,9 +1496,17 @@ export class RoutedMemoryHost {
         progress.start(entry);
         requireRouted(socket.readyState === WebSocket.OPEN && !this.#closed);
         if (link === undefined) {
-          const r = new RoutedReader(bytes.slice(0, -64), "rpc1");
+          // The signer is the record's second field, and its kind fixes the
+          // signature's length.
+          const signer = new RoutedReader(bytes, "rpc1");
+          signer.text();
+          const router = signer.text();
+          const r = new RoutedReader(
+            routedRecordPayload(bytes, router),
+            "rpc1",
+          );
           requireRouted(r.text() === this.#options.deployment);
-          const router = r.text();
+          requireRouted(r.text() === router);
           requireRouted(
             !this.#revoked.has(router) &&
               this.#options.routers.get(router)?.has(peer),
@@ -1613,7 +1625,7 @@ export class RoutedMemoryHost {
       const epoch = r.time();
       r.end();
       requireRouted(
-        isCanonicalEd25519DID(space) && epoch > 0 &&
+        isPrincipalDID(space) && epoch > 0 &&
           this.#options.ownership(space) === epoch,
       );
       let context = link.contexts.get(routedHex(id));
@@ -1723,7 +1735,7 @@ export class RoutedMemoryHost {
     if (op === 4) {
       const principal = r.text();
       r.end();
-      requireRouted(isCanonicalEd25519DID(principal));
+      requireRouted(isPrincipalDID(principal));
       if (!context.grants.has(principal) || context.released.has(principal)) {
         return new Uint8Array();
       }
@@ -1738,7 +1750,7 @@ export class RoutedMemoryHost {
       const epoch = r.time();
       r.end();
       requireRouted(
-        isCanonicalEd25519DID(space) && epoch > 0 &&
+        isPrincipalDID(space) && epoch > 0 &&
           this.#options.ownership(space) === epoch &&
           (context.spaces.has(space) ||
             !exceedsLimit(

@@ -110,6 +110,8 @@ describe("LoopbackStorageManager", () => {
     let first = true;
     const signer: Signer = {
       did: () => identity.did(),
+      signatureKind: identity.signatureKind,
+      namedSecret: (label: string) => identity.namedSecret(label),
       verifier: identity.verifier,
       async sign(bytes) {
         if (first) {

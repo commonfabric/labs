@@ -3,7 +3,7 @@ import {
   comparePeerBuilds,
   normalizeBuildMarker,
 } from "@commonfabric/platform/peer-build";
-import { isCanonicalEd25519DID } from "@commonfabric/identity";
+import { isPrincipalDID } from "@commonfabric/identity";
 import type { FabricPlainObject, FabricValue } from "@commonfabric/api";
 import { cloneIfNecessary, debugStr } from "@commonfabric/data-model";
 import { SlotLimitError } from "@commonfabric/data-model/codec-json";
@@ -6941,7 +6941,7 @@ const requireSessionOpenAuthMetadata = (
   }
   return {
     audience: sessionOpen.deployment === undefined ||
-        isCanonicalEd25519DID(sessionOpen.audience)
+        isPrincipalDID(sessionOpen.audience)
       ? sessionOpen.audience
       : (() => {
         throw protocolError("malformed routed audience");

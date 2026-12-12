@@ -5,7 +5,7 @@ import type {
   SchemaPathSelector,
   TextChange,
 } from "@commonfabric/api";
-import type { DIDKey } from "@commonfabric/identity/did";
+import type { PrincipalDID } from "@commonfabric/identity/did";
 import type {
   ACL,
   AuthorizationError as IAuthorizationError,
@@ -536,7 +536,7 @@ export interface IStorageManager extends IStorageSubscriptionCapability {
   createSelfOwnedSpace?(
     options: {
       grants?: ACL;
-      delegateTo: DIDKey;
+      delegateTo: PrincipalDID;
       root?: GenesisRoot | ((space: MemorySpace) => GenesisRoot);
       spaceKind?: string;
     },

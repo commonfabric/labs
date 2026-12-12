@@ -46,7 +46,7 @@ describe("retireIdentity()", () => {
     });
     keyDir = await Deno.makeTempDir();
     aliceKey = join(keyDir, "alice.key");
-    await Deno.writeFile(aliceKey, alice.toPkcs8());
+    await Deno.writeFile(aliceKey, alice.toKeyFile());
     cleanups = [];
     resetWriteReceipts();
   });

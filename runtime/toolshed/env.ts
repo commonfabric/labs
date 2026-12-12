@@ -448,7 +448,7 @@ export const EnvSchema = z.object({
   // serving identities of the provider that person chose. They read, through
   // sessions bound to each space's owner or as themselves, and change nothing
   // here. Requires server execution, `MEMORY_ACL_MODE=enforce`, directory
-  // storage and no `MEMORY_ROUTER_CONFIG_FILE`; each DID must be an Ed25519
+  // storage and no `MEMORY_ROUTER_CONFIG_FILE`; each DID must be a principal's
   // DID that is neither this toolshed's own identity nor in
   // `MEMORY_SERVICE_DIDS`. See
   // docs/specs/memory-v2/04-protocol.md §4.3.13.

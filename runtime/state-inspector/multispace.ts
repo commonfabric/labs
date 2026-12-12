@@ -358,7 +358,7 @@ const CROSS_SPACE_LINK_WALK: LinkWalkBounds = {
 /**
  * Build a cross-space link index over the given spaces: every link whose `space`
  * field names a DIFFERENT space than the one holding it. Only entities whose
- * stored data carries an explicit `"space":"did:key:` are reconstructed, which
+ * stored data carries an explicit `"space":"did:` are reconstructed, which
  * keeps the index cheap (most links omit `space` = same-space and can't be
  * cross-space). Decode failures on individual entities are skipped, not fatal.
  */
@@ -381,7 +381,7 @@ export function buildCrossSpaceLinkIndex(
     const candidates = candidatesMatching(space, {
       branch,
       scope,
-      like: ['%"space":"did:key:%'],
+      like: ['%"space":"did:%'],
     });
     for (const id of candidates) {
       examinedEntities++;

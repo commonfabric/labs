@@ -93,8 +93,8 @@ describe("cli", () => {
 
   beforeEach(async () => {
     directory = await Deno.makeTempDir({ prefix: "pattern-index-cli-" });
-    const key = await Identity.generatePkcs8();
-    did = (await Identity.fromPkcs8(key)).did();
+    const key = await Identity.generateKeyFile();
+    did = (await Identity.fromKeyFile(key)).did();
     await Deno.writeFile(`${directory}/identity.key`, key);
     calls = [];
     reply = () => Response.json({ ok: true });
@@ -214,10 +214,15 @@ describe("cli", () => {
         ],
       },
     });
-    expect(calls.map((call) => [call.fn, call.body])).toEqual([
+    // The helper reads concurrently, so the index may hear either first.
+    const asked = calls.map((call) => [call.fn, call.body]);
+    expect(asked).toHaveLength(2);
+    expect(asked).toContainEqual(
       ["getPattern", { patternId: "lunch", includeSource: true }],
+    );
+    expect(asked).toContainEqual(
       ["getPattern", { patternId: "gone", includeSource: true }],
-    ]);
+    );
   });
 
   it("answers a source request the index refuses as a whole with the index's status, and a withheld program as 403", async () => {

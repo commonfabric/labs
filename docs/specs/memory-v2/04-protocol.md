@@ -909,9 +909,13 @@ The current wire protocol uses JSON message envelopes serialized at the wire
 boundary with the shared flag-dispatched value codec. The `modernCellRep` flag
 MUST match between peers; optional capabilities govern accepted operations,
 and `stableExpressionResultIds` governs session admission as described above.
-`session.open` currently carries the
-only signed authorization material in this pass; `transact` carries just the
-semantic commit body. Per-commit signed UCAN envelopes remain deferred.
+`session.open`, or the `connection.auth` that authenticated its connection,
+carries the only signed authorization material; `transact` carries just the
+semantic commit body. Commits are never signed one by one: a commit is
+attributed to the session that wrote it, which a signature authenticated when
+it was opened.
+Verifiable history will come from signed checkpoints over many commits
+([`hybrid-identity.md`](../hybrid-identity.md), "What is signed").
 
 ```typescript
 // Shown at module scope.

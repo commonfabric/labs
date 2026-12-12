@@ -44,7 +44,7 @@ async function withDeployment(
     implementation: "noble",
   });
   const keyPath = await Deno.makeTempFile();
-  await Deno.writeFile(keyPath, identity.toPkcs8());
+  await Deno.writeFile(keyPath, identity.toKeyFile());
   const storage = StorageManager.emulate({ as: identity });
   const observed = {
     memoryHosts: [] as string[],

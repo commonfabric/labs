@@ -180,7 +180,7 @@ export const main = async (
   }
 
   const set: QuerySet = JSON.parse(await Deno.readTextFile(setPath));
-  const identity = await Identity.fromPkcs8(
+  const identity = await Identity.fromKeyFile(
     await Deno.readFile(requireEnv("CF_IDENTITY", readEnv)),
   );
   const client = new PatternIndexClient({

@@ -81,8 +81,9 @@ memory route.
   `hello`, `session.open`, `transact`, `graph.query`, `session.watch.set`,
   `session.ack`, `response`, and `session/effect`.
 - Do not switch this pass to full UCAN transport framing.
-- Keep `session.open` as the authenticated edge; defer per-commit signed write
-  metadata.
+- Keep `session.open` as the authenticated edge. Individual commits are never
+  signed; verifiable history will come from signed checkpoints over many
+  commits ([`hybrid-identity.md`](../hybrid-identity.md), "What is signed").
 - Session resume may keep using caller-provided `sessionId` values for now.
   Session-id hardening is deferred.
 - Keep blob payload storage content-addressed. The seq rewrite applies to JSON

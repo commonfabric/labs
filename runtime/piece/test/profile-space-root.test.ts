@@ -3,9 +3,9 @@ import { expect } from "@std/expect";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import {
   decodeDelegation,
-  type DIDKey,
   Identity,
   issueDelegation,
+  type PrincipalDID,
   verifyDelegation,
 } from "@commonfabric/identity";
 import * as MemoryV2Server from "@commonfabric/memory/v2/server";
@@ -415,7 +415,7 @@ describe("profile-space-root", () => {
       const { controller, id, space } = await selfOwnedProfile("not-root");
       const issued = await issueDelegation(stranger, {
         aud: owner.did(),
-        sub: space as DIDKey,
+        sub: space as PrincipalDID,
         cmd: "/memory",
         pol: [],
       });

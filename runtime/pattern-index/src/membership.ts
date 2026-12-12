@@ -27,10 +27,10 @@ import {
   decodeDelegation,
   type Delegation,
   DelegationError,
-  type DIDKey,
   type Identity,
-  isCanonicalEd25519DID,
+  isPrincipalDID,
   issueDelegation,
+  type PrincipalDID,
   verifyDelegation,
 } from "@commonfabric/identity";
 import { toUnpaddedBase64url } from "@commonfabric/bytes/base64url";
@@ -58,10 +58,10 @@ const nowInSeconds = (): number => Math.floor(Date.now() / 1000);
 
 export interface IssueIndexChainOptions {
   /** The key issuing the new link: the root, or a key the root delegated to. */
-  issuer: Identity<DIDKey>;
+  issuer: Identity<PrincipalDID>;
 
   /** The key the chain ends at, which signs calls with it. */
-  to: DIDKey;
+  to: PrincipalDID;
 
   /**
    * The chain `issuer` itself acts through, root first, or empty where the
@@ -83,7 +83,7 @@ export interface IssueIndexChainOptions {
  * Issues an `/index` link from `issuer` to `to` about the member's root and
  * returns the whole chain `to` presents, root first.
  *
- * @throws DelegationError when `to` is not an ed25519 `did:key` or is the
+ * @throws DelegationError when `to` is not a principal's DID or is the
  *   issuer, when the expiry is not after now or is further off than the
  *   index accepts for the signer's link, when `held` is not a chain the
  *   index would accept ending at `issuer`, or when another link would make
@@ -102,7 +102,7 @@ export async function issueIndexChain(
       `the chain would be longer than ${MAX_INDEX_CHAIN_LENGTH} delegations, which the index refuses`,
     );
   }
-  let root: DIDKey = issuer.did();
+  let root: PrincipalDID = issuer.did();
   if (held.length > 0) {
     // The held chain's last link is no longer the signer's, so the 90-day
     // bound does not apply to it; every link must still hold now.
@@ -123,10 +123,10 @@ export async function issueIndexChain(
 
 export interface IssueRootMoveOptions {
   /** The member's current root. */
-  root: Identity<DIDKey>;
+  root: Identity<PrincipalDID>;
 
   /** The key that becomes the root; it signs the `moveRoot` call. */
-  to: DIDKey;
+  to: PrincipalDID;
 
   /** Defaults to {@link DEFAULT_SIGNER_LINK_SECONDS} from now. */
   expiresAt?: number;
@@ -160,7 +160,7 @@ export async function issueRootMove(
 /** What a chain the index would accept says about who acts. */
 export interface CheckedIndexChain {
   /** The member's root: the first link's issuer and every link's subject. */
-  root: DIDKey;
+  root: PrincipalDID;
 
   /** The decoded links, root first. */
   links: readonly Delegation[];
@@ -180,7 +180,7 @@ export interface CheckedIndexChain {
  */
 export async function checkIndexChain(
   chain: readonly Uint8Array[],
-  signer: DIDKey,
+  signer: PrincipalDID,
   nowSeconds: number = nowInSeconds(),
 ): Promise<CheckedIndexChain> {
   return await checkIndexChainLinks(chain, nowSeconds, signer, {
@@ -191,7 +191,7 @@ export async function checkIndexChain(
 async function checkIndexChainLinks(
   chain: readonly Uint8Array[],
   now: number,
-  endsAt: DIDKey,
+  endsAt: PrincipalDID,
   options: { signerLinkBound: boolean },
 ): Promise<CheckedIndexChain> {
   if (chain.length === 0) {
@@ -274,9 +274,12 @@ async function checkIndexChainLinks(
 export const indexProofs = (chain: readonly Uint8Array[]): string[] =>
   chain.map(toUnpaddedBase64url);
 
-const checkAudience = (issuer: Identity<DIDKey>, to: DIDKey): void => {
-  if (!isCanonicalEd25519DID(to)) {
-    throw new DelegationError(`"${to}" is not an ed25519 did:key`);
+const checkAudience = (
+  issuer: Identity<PrincipalDID>,
+  to: PrincipalDID,
+): void => {
+  if (!isPrincipalDID(to)) {
+    throw new DelegationError(`"${to}" is not a principal's DID`);
   }
   if (to === issuer.did()) {
     throw new DelegationError("the audience is the issuing key itself");

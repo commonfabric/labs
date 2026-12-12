@@ -1,8 +1,6 @@
-import { decode, encode } from "@commonfabric/text/utf8";
 import * as ed25519 from "@noble/ed25519";
 import { varint } from "multiformats";
 import { base58btc } from "multiformats/bases/base58";
-import { base64pad } from "multiformats/bases/base64";
 
 import { DID_KEY_PREFIX, DIDKey } from "../did.ts";
 
@@ -60,53 +58,6 @@ export function pkcs8ToEd25519Raw(pkcs8: Uint8Array): Uint8Array {
 // via https://stackoverflow.com/a/79135112
 export function ed25519RawToPkcs8(rawPrivateKey: Uint8Array): Uint8Array {
   return new Uint8Array([...PKCS8_PREFIX, ...rawPrivateKey]);
-}
-
-// Generates a new random key in pkcs8 format, pem encoded.
-export function generateEd25519Pkcs8(): Uint8Array {
-  return ed25519RawToPkcs8(ed25519.utils.randomSecretKey());
-}
-
-const BEGIN_PRIVATE_KEY = "-----BEGIN PRIVATE KEY-----";
-const END_PRIVATE_KEY = "-----END PRIVATE KEY-----";
-const NEW_LINE = "\n";
-
-/**
- * Encodes `input` as a PEM private key as RFC 7468 describes it: padded base64
- * in lines of 64 characters between the two marker lines.
- */
-export function toPEM(input: Uint8Array): Uint8Array {
-  const lines = base64pad.baseEncode(input).match(/.{1,64}/g) ?? [];
-  return encode(
-    [BEGIN_PRIVATE_KEY, ...lines, END_PRIVATE_KEY].join(NEW_LINE),
-  );
-}
-
-/** The first private key block in a text, capturing its body. */
-const PEM_BLOCK = new RegExp(
-  `${BEGIN_PRIVATE_KEY}([\\s\\S]*?)${END_PRIVATE_KEY}`,
-);
-
-/** Padded base64: groups of four characters, the last ending in `=` or `==`. */
-const PADDED_BASE64 =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-
-/**
- * Decodes the first PEM private key block in `input`, ignoring any text around
- * it. The body is standard padded base64, or the same preceded by the
- * multibase prefix `M`. Padded base64 always has a multiple of four
- * characters, so a body with one more than that carries the prefix. Input
- * with no block, or a body of any other form, throws.
- */
-export function fromPEM(input: Uint8Array): Uint8Array {
-  const block = PEM_BLOCK.exec(decode(input));
-  if (!block) throw new SyntaxError("The input holds no PEM private key.");
-  let body = block[1].replace(/\s/g, "");
-  if (body.length % 4 === 1 && body.startsWith("M")) body = body.slice(1);
-  if (!PADDED_BASE64.test(body)) {
-    throw new SyntaxError("The PEM body is not padded base64.");
-  }
-  return base64pad.baseDecode(body);
 }
 
 // Convert public key bytes into a `did:key:z...`.

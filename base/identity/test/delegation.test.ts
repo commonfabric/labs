@@ -121,7 +121,7 @@ test("issueDelegation() throws for a command that is not a path", async () => {
   ).rejects.toThrow(DelegationError);
 });
 
-test("issueDelegation() throws a `DelegationError` naming a field that is not an ed25519 did:key", async () => {
+test("issueDelegation() throws a `DelegationError` naming a field that is not a principal's DID", async () => {
   const issueWith = (extra: object) =>
     issueDelegation(profile, {
       aud: core.did(),
@@ -134,10 +134,10 @@ test("issueDelegation() throws a `DelegationError` naming a field that is not an
     "did:key:z6DtMrg4Kv51UMAM8vJcCLcRywJfEB4dpHVxPCR6qm6hSV3N" as const;
 
   await expect(issueWith({ aud: notEd25519 })).rejects.toThrow(
-    "aud is not an ed25519 did:key",
+    "aud is not a principal's DID",
   );
   await expect(issueWith({ sub: notEd25519 })).rejects.toThrow(
-    "sub is not an ed25519 did:key or null",
+    "sub is not a principal's DID or null",
   );
 });
 
@@ -163,6 +163,8 @@ test("issueDelegation() throws the error its signer fails with", async () => {
   const failure = new Error("the signer is gone");
   const failing = {
     did: () => profile.did(),
+    signatureKind: profile.signatureKind,
+    namedSecret: (label: string) => profile.namedSecret(label),
     verifier: profile.verifier,
     keyPair: profile.keyPair,
     sign: () => Promise.resolve({ error: failure }),

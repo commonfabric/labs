@@ -7,7 +7,7 @@
  */
 
 import type { Identity } from "@commonfabric/identity";
-import { isDIDKey } from "@commonfabric/identity/did";
+import { hasPrincipalMethod } from "@commonfabric/identity/did";
 import { loadHarnessIdentity } from "./identity-key.ts";
 import { PiecesController } from "@commonfabric/piece/ops";
 import {
@@ -165,7 +165,7 @@ async () => {
   }
   try {
     for (const [space, host] of Object.entries(foreignSpaces)) {
-      if (!isDIDKey(space) || space === pieces.getSpace()) {
+      if (!hasPrincipalMethod(space) || space === pieces.getSpace()) {
         throw new Error("Foreign space host route was refused by the session");
       }
       // Against a deployment that publishes a memory URL, this first reads

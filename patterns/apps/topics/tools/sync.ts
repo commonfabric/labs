@@ -530,7 +530,7 @@ async function loadIdentity(path: string): Promise<Identity> {
       { cause: error },
     );
   }
-  return await Identity.fromPkcs8(pkcs8);
+  return await Identity.fromKeyFile(pkcs8);
 }
 
 /** The DID of the identity the keyfile at `path` holds. */

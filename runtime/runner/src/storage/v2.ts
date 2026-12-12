@@ -23,7 +23,7 @@ import {
   Identity,
   issueDelegation,
 } from "@commonfabric/identity";
-import type { DIDKey } from "@commonfabric/identity/did";
+import type { PrincipalDID } from "@commonfabric/identity/did";
 import { aclDocId } from "@commonfabric/memory/acl";
 import type {
   ACL,
@@ -2485,7 +2485,7 @@ export class StorageManager implements IStorageManager {
   async createSelfOwnedSpace(
     options: {
       grants?: ACL;
-      delegateTo: DIDKey;
+      delegateTo: PrincipalDID;
       root?: GenesisRoot | ((space: MemorySpace) => GenesisRoot);
       spaceKind?: string;
     },

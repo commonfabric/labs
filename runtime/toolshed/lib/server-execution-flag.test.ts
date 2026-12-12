@@ -199,7 +199,7 @@ describe("memoryAclPrincipalsFor", () => {
       ).toThrow("requires server execution");
     });
 
-    it("throws for a DID that is not an Ed25519 DID", () => {
+    it("throws for a DID that is not a principal's DID", () => {
       expect(() =>
         memoryAclPrincipalsFor({
           configured: [],
@@ -207,7 +207,7 @@ describe("memoryAclPrincipalsFor", () => {
           serverExecution: true,
           delegating: ["did:key:z6MkNotAKey"],
         })
-      ).toThrow("not an Ed25519 DID");
+      ).toThrow("not a principal's DID");
     });
 
     it("throws for the process identity", async () => {

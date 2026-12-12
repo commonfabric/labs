@@ -4,10 +4,10 @@ import { join, resolve } from "@std/path";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import {
   decodeDelegation,
-  type DIDKey,
   encodeDelegationChains,
   Identity,
   issueDelegation,
+  type PrincipalDID,
   verifyDelegation,
 } from "@commonfabric/identity";
 import { isDIDKey } from "@commonfabric/identity/did";
@@ -134,9 +134,9 @@ describe("delegation", () => {
       await expect(issueDelegationChain({
         signer: core,
         space,
-        to: "did:key:nope" as DIDKey,
+        to: "did:key:nope" as PrincipalDID,
         held: [],
-      })).rejects.toThrow('"did:key:nope" is not an ed25519 did:key');
+      })).rejects.toThrow(`"did:key:nope" is not a principal's DID`);
     });
 
     it("throws for the signer as its own audience", async () => {
@@ -547,7 +547,7 @@ describe("delegation", () => {
     // against the server's address.
     let server: StandaloneMemoryServer;
     let dir: string;
-    let profile: DIDKey;
+    let profile: PrincipalDID;
     let profileToOwner: Uint8Array;
     let keys: Record<"owner" | "agent" | "third", Identity>;
 
@@ -556,9 +556,9 @@ describe("delegation", () => {
 
     /** A new key, written to `name`'s key file. */
     const newKey = async (name: keyof typeof keys) => {
-      const pkcs8 = await Identity.generatePkcs8();
+      const pkcs8 = await Identity.generateKeyFile();
       await Deno.writeFile(keyFile(name), pkcs8);
-      return await Identity.fromPkcs8(pkcs8);
+      return await Identity.fromKeyFile(pkcs8);
     };
 
     /** Runs `cf` with `args`, then the identity and target flags of `as`. */

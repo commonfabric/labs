@@ -18,8 +18,8 @@ import type { FabricValue } from "@commonfabric/api";
 import { FabricBytes } from "@commonfabric/data-model/fabric-primitives";
 import {
   type Delegation,
-  type DIDKey,
   issueDelegation,
+  type PrincipalDID,
 } from "@commonfabric/identity";
 import {
   afterAll,
@@ -126,7 +126,7 @@ const attribution = (name: string) =>
       person: attributes["enduser.id"],
     }));
 
-const spaceTo = (audience: DIDKey) =>
+const spaceTo = (audience: PrincipalDID) =>
   issueDelegation(space, {
     aud: audience,
     sub: space.did(),

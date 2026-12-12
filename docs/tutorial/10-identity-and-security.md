@@ -10,23 +10,31 @@ code. Code: `base/identity`, the auth hooks in `runtime/toolshed` and
 
 ## Identity: keypairs all the way down
 
-There are no usernames or server-side accounts. An identity *is* an Ed25519
-keypair, named by its public key as a DID:
-`did:key:z6Mk...` (`base/identity/src/identity.ts`). Everything that
-acts or is acted upon — users, services, spaces — is a DID.
+There are no usernames or server-side accounts. Every identity is named by a
+DID (`base/identity/src/identity.ts`). An ML-DSA-65 principal is a 32-byte
+ML-DSA-65 seed, from which its ML-DSA-65 key derives, and is named by a hash of
+that key, `did:peer:3zQm...`. An Ed25519 principal, the kind every identity
+was before ML-DSA-65 keys, is a 32-byte Ed25519 seed, the private key of its
+Ed25519 key, and is named by that key, `did:key:z6Mk...`. It may also hold an
+ML-DSA-65 seed of its own and bind that seed's key, and from step 2 of the
+rollout it then signs with it. Everything that acts or is acted upon — users,
+services, spaces — is a DID.
+[`docs/specs/hybrid-identity.md`](../specs/hybrid-identity.md) specifies both.
 
 Two derivation tricks recur:
 
 - **Passphrase derivation.** `Identity.fromPassphrase(s)` hashes a string
-  into a keypair deterministically.
-- **Hierarchical derivation.** `identity.derive(name)` deterministically
-  derives a child keypair from a parent and a label.
+  into a seed deterministically.
+- **Hierarchical derivation.** `identity.deriveChild(name)` deterministically
+  derives a child identity from a parent's ML-DSA-65 seed and a label, so it
+  needs a parent that holds one.
 
 A user's **Home space** has the user's own DID. Every other space gets its
 DID from a fresh random key when it is created (see the ACL section below), so
 no string recomputes it, and it is reached by its DID. A **legacy** space, one
-created under the earlier naming scheme, has the DID that hierarchical
-derivation gives its name under a well-known passphrase. `legacySpaceDid(name)`
+created under the earlier naming scheme, has the DID that the earlier
+derivation (`identity.legacyDerivedDid(name)`) gives its name under a
+well-known passphrase. `legacySpaceDid(name)`
 (`base/identity/src/legacy-space.ts`) resolves such a name to that DID,
 offline and with no registry, which is why two setups agree on what
 `did:key:...` a legacy space name means. It returns the DID and never the key,
@@ -50,8 +58,8 @@ server. Login (`base/identity/src/pass-key.ts`):
    key, e.g. in iCloud Keychain or a security key), requesting the **PRF
    extension**.
 2. The PRF extension lets the authenticator evaluate a pseudo-random
-   function; its 32-byte output becomes the seed for the user's root
-   Ed25519 key (`Identity.fromRaw(seed)`).
+   function; its 32-byte output becomes the seed of the user's root
+   identity (`Identity.fromRaw(seed)`).
 3. The root identity is cached in IndexedDB (`common-key-store`) for the
    session; its DID is also the DID of the user's Home space.
 

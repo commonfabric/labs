@@ -4564,9 +4564,9 @@ describe("console/server", () => {
       const root = await Deno.makeTempDir();
       try {
         const keyPath = join(root, "owner.pkcs8");
-        const key = await Identity.generatePkcs8();
+        const key = await Identity.generateKeyFile();
         await Deno.writeFile(keyPath, key);
-        const owner = (await Identity.fromPkcs8(key)).did();
+        const owner = (await Identity.fromKeyFile(key)).did();
 
         const { detail, mine, theirs } = await runDetailFrom(
           keyPath,

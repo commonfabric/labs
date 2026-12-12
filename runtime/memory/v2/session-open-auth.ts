@@ -230,7 +230,9 @@ export const verifySignedInvocation = async (
 
   const issuer = await fromDID(invocation.iss);
   if (issuer.error) {
-    throw issuer.error;
+    throw authorizationError(
+      `${what} issuer names no principal: ${issuer.error.message}`,
+    );
   }
 
   const verified = await issuer.ok.verify({

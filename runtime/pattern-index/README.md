@@ -77,9 +77,11 @@ and FFI grants are not required; the subprocess tests run without them. Loom
 resolves its generated `deno.json` or the checkout's `deno.jsonc` through its
 vendor-config helper.
 
-The identity file contains PKCS#8 bytes. The helper reads one JSON value until
-stdin closes, writes one JSON answer followed by a newline on stdout, and exits.
-Its operations are:
+The identity file is a key file: an Ed25519 PKCS#8 block, optionally followed by
+the ML-DSA-65 seed block it binds, or an ML-DSA-65 seed block alone
+(`docs/specs/hybrid-identity.md`, "Key files and stored keys"). The helper reads
+one JSON value until stdin closes, writes one JSON answer followed by a newline
+on stdout, and exits. Its operations are:
 
 - Search: `{"op":"search","text":"calendar","limit":10,"tags":["time"]}`. Search
   fields are optional and use the read frontend's shaping: string text, numeric

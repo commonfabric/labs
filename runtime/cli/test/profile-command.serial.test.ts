@@ -65,7 +65,7 @@ describe("profile-command", () => {
 
   beforeEach(async () => {
     keyPath = await Deno.makeTempFile({ suffix: ".key" });
-    await Deno.writeFile(keyPath, await Identity.generatePkcs8());
+    await Deno.writeFile(keyPath, await Identity.generateKeyFile());
     options = { apiUrl: "http://127.0.0.1:8000", identity: keyPath };
   });
 

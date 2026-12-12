@@ -28,7 +28,9 @@ describe("identity", () => {
   async function writeKeyfile(path: string): Promise<string> {
     const pkcs8 = await pkcs8FromEntropy();
     await Deno.writeTextFile(path, pkcs8);
-    const identity = await Identity.fromPkcs8(new TextEncoder().encode(pkcs8));
+    const identity = await Identity.fromKeyFile(
+      new TextEncoder().encode(pkcs8),
+    );
     return identity.did();
   }
 
@@ -104,7 +106,7 @@ describe("identity", () => {
       await Deno.writeTextFile(path, "\u0001\u0002not-a-key");
       const error = await failureOf(loadIdentity(path));
       expect(error.message).toContain(
-        `Identity keyfile ${path} does not hold an Ed25519 PKCS#8 key. ` +
+        `Identity keyfile ${path} does not hold an Ed25519 PKCS#8 key or an ML-DSA-65 seed. ` +
           "Point --identity or CF_IDENTITY at a keyfile written by `",
       );
       expect(error.message).toContain("id from-mnemonic`.");

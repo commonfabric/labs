@@ -354,7 +354,7 @@ export class XLoginView extends BaseView {
 
   async #importKeyFile(file: File) {
     this.error = await this.#attempt("Could not import key file", async () => {
-      const identity = await Identity.fromPkcs8(
+      const identity = await Identity.fromKeyFile(
         new Uint8Array(await file.arrayBuffer()),
       );
       await this.#keepRootKey(identity);

@@ -14,7 +14,7 @@ async function main() {
     throw new Error("No KEY_PATH argument provided.");
   }
   const keyBuffer = await Deno.readFile(keyFilePath);
-  const identity = await Identity.fromPkcs8(keyBuffer);
+  const identity = await Identity.fromKeyFile(keyBuffer);
   await Deno.stdout.write(encode(identity.did()));
 }
 

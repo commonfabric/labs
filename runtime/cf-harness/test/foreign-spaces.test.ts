@@ -9,8 +9,8 @@ import {
 } from "../src/foreign-spaces.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
-const LOCAL = "did:key:zLocal";
-const FOREIGN = "did:key:zForeign";
+const LOCAL = "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX";
+const FOREIGN = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
 const routes = { [FOREIGN]: "https://foreign.example/" };
 
 describe("foreign-spaces", () => {
@@ -42,6 +42,8 @@ describe("foreign-spaces", () => {
         "foreign",
         { foreign: "https://foreign.example" },
         { "did:key:": "https://foreign.example" },
+        { "did:peer:3": "https://foreign.example" },
+        { "did:peer:3zQmNotAHash": "https://foreign.example" },
         { "did:key:z Foreign": "https://foreign.example" },
         { [FOREIGN]: 1 },
         { [FOREIGN]: "file:///tmp" },

@@ -102,8 +102,10 @@
     "npm:@lezer/markdown@^1.7.2": "1.7.2",
     "npm:@lit/context@^1.1.6": "1.1.6",
     "npm:@lit/task@^1.0.3": "1.0.3",
+    "npm:@noble/curves@^2.5.0": "2.5.0",
     "npm:@noble/ed25519@^3.1.0": "3.1.0",
-    "npm:@noble/hashes@^2.2.0": "2.2.0",
+    "npm:@noble/hashes@^2.2.0": "2.5.0",
+    "npm:@noble/post-quantum@0.8": "0.8.0",
     "npm:@opentelemetry/api@^1.9.1": "1.9.1",
     "npm:@opentelemetry/context-async-hooks@^2.9.0": "2.9.0_@opentelemetry+api@1.9.1",
     "npm:@opentelemetry/core@^2.9.0": "2.9.0_@opentelemetry+api@1.9.1",
@@ -1156,11 +1158,27 @@
     "@msgpack/msgpack@3.1.3": {
       "integrity": "sha512-47XIizs9XZXvuJgoaJUIE2lFoID8ugvc0jzSHP+Ptfk8nTbnR8g788wv48N03Kx0UkAv559HWRQ3yzOgzlRNUA=="
     },
+    "@noble/curves@2.5.0": {
+      "integrity": "sha512-5PmvPl+TYtKIANX9oGbLxmwjRI2LDwO4jtu5KdHZxm+jVKpRcs8BGlBj3kZjIPkYnVMyEzEzdSXHtsuhcMuidQ==",
+      "dependencies": [
+        "@noble/hashes@2.5.0"
+      ]
+    },
     "@noble/ed25519@3.1.0": {
       "integrity": "sha512-pfcObRY3CtvwfaG9Mt5XqZdKmAQppl37tHUeuBhDUbiwJBCVY4/A4lbMvb1xKhMDx96AqAqZpMWuBX1HulhX4g=="
     },
     "@noble/hashes@2.2.0": {
       "integrity": "sha512-IYqDGiTXab6FniAgnSdZwgWbomxpy9FtYvLKs7wCUs2a8RkITG+DFGO1DM9cr+E3/RgADRpFjrKVaJ1z6sjtEg=="
+    },
+    "@noble/hashes@2.5.0": {
+      "integrity": "sha512-SJV8dKyHXdSX3YveupF9LGoP5fzCZVsB0uC9m30zc0b3/K6yElQq4VKAaCnw06yr2/sznoE7FrBBFRVtiUi7nA=="
+    },
+    "@noble/post-quantum@0.8.0": {
+      "integrity": "sha512-9ce7fJde2iItyW7zUS4GH3d3xhOshmLs9+a7Lv1nKyNELuLs0ylq9+wT6ASuERGjac0wH0MqaNlMcCAJRDYAtw==",
+      "dependencies": [
+        "@noble/curves",
+        "@noble/hashes@2.5.0"
+      ]
     },
     "@opentelemetry/api-logs@0.220.0": {
       "integrity": "sha512-CmVa4ImJ+ynfrPMNaAXHET6Bhb44SwzmfyVJFq9ni2jgXJR/l7C6gfVFddNmHP+ZOkP9cf4f9DBe68qVLTHc9w==",
@@ -1465,7 +1483,7 @@
     "@scure/bip39@2.2.0": {
       "integrity": "sha512-T/Bj/YvYMNkIPq6EENO6/rcs2e7qTNuyoUXf0KBFDmp0ZDu0H2X4Lq6yC3i0c8PcWkov5EbW+yQZZbdMmk154A==",
       "dependencies": [
-        "@noble/hashes",
+        "@noble/hashes@2.2.0",
         "@scure/base"
       ]
     },
@@ -3084,8 +3102,10 @@
       },
       "base/identity": {
         "dependencies": [
+          "npm:@noble/curves@^2.5.0",
           "npm:@noble/ed25519@^3.1.0",
           "npm:@noble/hashes@^2.2.0",
+          "npm:@noble/post-quantum@0.8",
           "npm:@scure/bip39@^2.2.0"
         ]
       },

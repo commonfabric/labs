@@ -6,7 +6,11 @@
 import { sha256 } from "@commonfabric/content-hash";
 import { decodeHex, encodeHex } from "@std/encoding/hex";
 import {
-  isCanonicalEd25519DID,
+  BOUND_SIGNATURE_LENGTH,
+  ED25519_SIGNATURE_LENGTH,
+  isMldsa65Did,
+  isPrincipalDID,
+  MLDSA65_PRINCIPAL_SIGNATURE_LENGTH,
   VerifierIdentity,
 } from "@commonfabric/identity";
 import {
@@ -34,6 +38,40 @@ export const ROUTED_CLOCK_SKEW_SECONDS = 120;
  */
 export const ROUTED_PROOF_HORIZON_SECONDS = MAX_ROUTED_LEASE_SECONDS +
   ROUTED_CHALLENGE_SECONDS + ROUTED_CLOCK_SKEW_SECONDS;
+
+/**
+ * The most bytes a routed control frame, and any record or field within it,
+ * may hold: enough for a forwarded proof of three signed records.
+ */
+export const MAX_ROUTED_FRAME_BYTES = 32 * 1024;
+
+/** The most bytes a signed routed record may hold, its signature included. */
+export const MAX_SIGNED_ROUTED_RECORD_BYTES = 8192;
+
+/**
+ * The most bytes a record signed with a bare Ed25519 signature may hold. A
+ * longer record from an Ed25519 signer ends in the bound form instead.
+ */
+const MAX_ED25519_SIGNED_RECORD_BYTES = 4096;
+
+/** The most bytes a client statement may hold before its signature. */
+const MAX_STATEMENT_PAYLOAD_BYTES = 1024;
+
+/**
+ * The length of the principal signature that ends a record `signer` signed,
+ * `recordLength` bytes long (`docs/specs/hybrid-identity.md`, "Routed memory
+ * records"): an ML-DSA-65 key's, or for an Ed25519 signer the bound form when
+ * the record is longer than a bare-signed record can be.
+ */
+export function routedSignatureLength(
+  signer: string,
+  recordLength: number,
+): number {
+  if (isMldsa65Did(signer)) return MLDSA65_PRINCIPAL_SIGNATURE_LENGTH;
+  return recordLength > MAX_ED25519_SIGNED_RECORD_BYTES
+    ? BOUND_SIGNATURE_LENGTH
+    : ED25519_SIGNATURE_LENGTH;
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -63,7 +101,7 @@ export class RoutedWriter {
       result.set(part, offset);
       offset += part.length;
     }
-    requireRouted(result.length <= 4096);
+    requireRouted(result.length <= MAX_ROUTED_FRAME_BYTES);
     return result;
   }
 
@@ -75,7 +113,7 @@ export class RoutedWriter {
 
   /** Appends a two-byte-length-prefixed field. */
   blob(bytes: Uint8Array): this {
-    requireRouted(bytes.length <= 4096);
+    requireRouted(bytes.length <= MAX_ROUTED_FRAME_BYTES);
     return this.fixed(new Uint8Array([bytes.length >> 8, bytes.length & 255]))
       .fixed(bytes);
   }
@@ -96,11 +134,22 @@ export class RoutedWriter {
     return this.fixed(bytes);
   }
 
-  /** Signs the exact record bytes with their domain tag. */
+  /**
+   * Signs the exact record bytes with their domain tag. A record signed with
+   * a bare Ed25519 signature must stay short enough for a verifier to read
+   * that signature's length from the record's.
+   */
   async sign(identity: Signer): Promise<Uint8Array> {
-    const signature = await identity.sign(this.bytes);
+    const payload = this.bytes;
+    const signature = await identity.sign(payload);
     if (signature.error) throw signature.error;
-    return this.fixed(signature.ok).bytes;
+    const signed = this.fixed(signature.ok).bytes;
+    requireRouted(
+      signed.length <= MAX_SIGNED_ROUTED_RECORD_BYTES &&
+        signed.length - payload.length ===
+          routedSignatureLength(identity.did(), signed.length),
+    );
+    return signed;
   }
 }
 
@@ -111,7 +160,7 @@ export class RoutedReader {
 
   /** Checks a record's size and domain tag. */
   constructor(bytes: Uint8Array, tag: string) {
-    requireRouted(bytes.length >= 4 && bytes.length <= 4096);
+    requireRouted(bytes.length >= 4 && bytes.length <= MAX_ROUTED_FRAME_BYTES);
     requireRouted(decoder.decode(bytes.subarray(0, 4)) === tag);
     this.#bytes = bytes;
   }
@@ -159,16 +208,30 @@ export async function verifyRoutedRecord(
   did: string,
 ): Promise<Uint8Array> {
   requireRouted(
-    bytes.length >= 68 && bytes.length <= 4096 && isCanonicalEd25519DID(did),
+    bytes.length <= MAX_SIGNED_ROUTED_RECORD_BYTES && isPrincipalDID(did),
   );
+  const payload = routedRecordPayload(bytes, did);
   const identity = await VerifierIdentity.fromDid(did);
-  const payload = bytes.slice(0, -64);
   const verified = await identity.verify({
     payload,
-    signature: bytes.slice(-64),
+    signature: bytes.slice(payload.length),
   });
   if (verified.error) throw verified.error;
   return payload;
+}
+
+/**
+ * The payload of a record `did` signed: the record less the signature its
+ * length and signer imply. Refuses a record too short to hold its tag and
+ * that signature.
+ */
+export function routedRecordPayload(
+  bytes: Uint8Array,
+  did: string,
+): Uint8Array {
+  const length = routedSignatureLength(did, bytes.length);
+  requireRouted(bytes.length >= 4 + length);
+  return bytes.slice(0, -length);
 }
 
 /** A routed connection-auth invocation decoded after client verification. */
@@ -186,8 +249,8 @@ export function routedStatementPayload(
   statement: RoutedStatement,
 ): RoutedWriter {
   requireRouted(
-    isCanonicalEd25519DID(statement.principal) &&
-      isCanonicalEd25519DID(statement.router) &&
+    isPrincipalDID(statement.principal) &&
+      isPrincipalDID(statement.router) &&
       statement.challenge.length === 32,
   );
   return new RoutedWriter("mra1").text(statement.principal)
@@ -200,9 +263,12 @@ export function routedStatementPayload(
 export async function readRoutedStatement(
   bytes: Uint8Array,
 ): Promise<RoutedStatement> {
-  requireRouted(bytes.length <= 1024 && bytes.length >= 68);
-  const reader = new RoutedReader(bytes.slice(0, -64), "mra1");
-  const principal = reader.text();
+  requireRouted(bytes.length <= MAX_SIGNED_ROUTED_RECORD_BYTES);
+  const principal = new RoutedReader(bytes, "mra1").text();
+  const payload = routedRecordPayload(bytes, principal);
+  requireRouted(payload.length <= MAX_STATEMENT_PAYLOAD_BYTES);
+  const reader = new RoutedReader(payload, "mra1");
+  requireRouted(reader.text() === principal);
   requireRouted(reader.text() === "connection.auth");
   const router = reader.text();
   requireRouted(reader.text() === "memory");
@@ -215,7 +281,7 @@ export async function readRoutedStatement(
     exp: reader.time(),
   };
   reader.end();
-  requireRouted(isCanonicalEd25519DID(router));
+  requireRouted(isPrincipalDID(router));
   await verifyRoutedRecord(bytes, principal);
   return statement;
 }
@@ -301,7 +367,8 @@ export function routedBase64(bytes: Uint8Array): string {
 /** Decodes a canonical, bounded statement transport string. */
 export function readRoutedBase64(value: unknown): Uint8Array {
   requireRouted(
-    typeof value === "string" && value.length <= 1366 &&
+    typeof value === "string" &&
+      value.length <= Math.ceil(MAX_SIGNED_ROUTED_RECORD_BYTES * 4 / 3) &&
       /^[A-Za-z0-9_-]+$/.test(value),
   );
   let bytes: Uint8Array | undefined;
@@ -313,7 +380,7 @@ export function readRoutedBase64(value: unknown): Uint8Array {
   }
   requireRouted(
     bytes !== undefined && routedBase64(bytes) === value &&
-      bytes.length <= 1024,
+      bytes.length <= MAX_SIGNED_ROUTED_RECORD_BYTES,
   );
   return bytes;
 }
