@@ -53,12 +53,14 @@ milestones 0 to 6.
       The result is recorded, and a person decides whether the work
       continues.
 - [ ] [The language lane](language-lane.md), beside M0 to M6. The language
-      survey, the strict checker, the static flow check with its diagnostics
-      for patterns on today's runtime, and the language's definition. It
-      emits no plans before Gate A.
+      survey, the transition checker and its static flow check, with
+      their diagnostics for patterns on today's runtime, the compiler's
+      own checker in Rust, and the language's definition. It emits no
+      plans before Gate A.
 - [ ] [M7 The compiler](m7-compiler.md). Lowering to plans, the complete plan
-      verifier, the plain-evaluation test, and the four workload patterns
-      compiled from source and holding Gate A's targets.
+      verifier, the plain-evaluation test, the four workload patterns
+      compiled from source and holding Gate A's targets, and a pattern
+      saved to a server as its source and compiled there.
 - [ ] [M8 The client](m8-client.md). Templates from JSX, bindings for the
       existing components, pending events, and trusted actions.
 - [ ] [M9 Effects and agents](m9-effects-and-agents.md). Sinks, requests
@@ -78,7 +80,7 @@ milestones 0 to 6.
 | --- | --- | --- |
 | Measurement | M0, then the benchmark work packages of each milestone | Today's runtime, then each milestone's output |
 | Core | M1, M2, M3, M4, M5, M6 in order | The lane's previous milestone |
-| Language | The language lane, then M7 | Nothing, then Gate A |
+| Language | The language lane, then M7 | The Cargo workspace of M0 for the compiler's checker, then Gate A |
 | Client | The browser part of M3, then M8 | The entry points from M1 |
 | Outside | M9, M10 | Gate A, and M7 for compiled workloads |
 | Lifecycle | M11, M12 | M7 and M8 |

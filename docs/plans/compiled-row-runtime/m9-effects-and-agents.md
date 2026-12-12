@@ -100,7 +100,7 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
       freshness bucket where the call site declares one.
 - **Needs.** M9.2.
 - **Read first.** Effects and agents: "Requests from derived values".
-- **Files owned.** The lowering in `base/pattern-compiler/` and the rule
+- **Files owned.** The lowering in `runtime/core/compiler/` and the rule
   template in `runtime/core/exec/`.
 - **Rules.** Only a repeatable effect is admitted in derived position
   (D14). An effect that changes the world is issued from a handler. Who is

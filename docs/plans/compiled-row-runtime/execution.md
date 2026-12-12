@@ -129,7 +129,7 @@ of the specification is named neither by a work package nor here.
 | T-VERIFY-4 | M0.4, as a task beside the Rust checks |
 | T-LANG-2, T-LANG-3 | The language lane's L.7 on plain evaluation alone, and M7.1 against the engine |
 | T-LANG-16 | M11.1, with its parity harness, for the four workloads. M11.7 for each other pattern on the owner's list. |
-| T-LANG-17 | The language lane's L.3 for the compile errors, and M8.2 for the bakery example in a browser |
+| T-LANG-17 | The language lane's L.11 for the compile errors, and M8.2 for the bakery example in a browser |
 | T-PLAN-23 | M1.1 |
 | T-CORE-17 | M5.1 writes it. M3.3 owns the point read in the executor, and M7.8 the plan's statement of how a handler reads each collection (PLAN-89). |
 | T-CORE-14 | The package that first adds a compiled function. No milestone of this plan adds one, so the test is written with that change. |

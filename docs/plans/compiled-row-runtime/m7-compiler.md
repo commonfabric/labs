@@ -4,13 +4,18 @@ Milestone 7 of [the implementation plan](README.md). It turns pattern source
 into plans. The checker, the language's definition, and the four workload
 patterns as source already exist from [the language lane](language-lane.md),
 and the hand-written plans of M3 to M6 say what a good plan for each
-workload looks like.
+workload looks like. The milestone also puts the compiler in the server: a
+pattern is saved as its source, compiled there, and stored with its plan.
 
 Specification:
 [Compiler and plan](../../specs/compiled-row-runtime/03-compiler-and-plan.md),
 [Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md),
-and the plan verifier in
-[Core execution](../../specs/compiled-row-runtime/04-core-execution.md).
+the plan verifier in
+[Core execution](../../specs/compiled-row-runtime/04-core-execution.md),
+"Compiling" in
+[Server host](../../specs/compiled-row-runtime/11-server-host.md#compiling),
+and "Saving a pattern" in
+[Lifecycle and migration](../../specs/compiled-row-runtime/13-lifecycle-and-migration.md#saving-a-pattern).
 
 Needs: Gate A, and the language lane's gate.
 
@@ -30,7 +35,8 @@ counts a compiled plan has to match.
    module and its fixtures.
 3. M7.6 and M7.7 after M7.2.
 4. M7.8 after M7.3 to M7.7.
-5. M7.9 last.
+5. M7.10 with M7.2. M7.11 after M7.10, and M7.12 after M7.11.
+6. M7.9 last.
 
 ## Work packages
 
@@ -41,9 +47,11 @@ counts a compiled plan has to match.
       compared with the source run as JavaScript over the rows a viewer may
       read.
 - **Role.** Tester.
-- **Files owned.** `base/pattern-compiler/test/harness/`.
-- **Rules.** A lowering that meets a construct it does not handle fails
-  with a diagnostic that names the construct and its location. The harness
+- **Files owned.** `runtime/core/compiler/tests/harness/`.
+- **Rules.** The comparison with the source run as JavaScript calls the
+  plain-evaluation harness of [L.7](language-lane.md), which stays a
+  TypeScript program. A lowering that meets a construct it does not handle
+  fails with a diagnostic that names the construct and its location. The harness
   has a fixture for every syntax kind of TypeScript and JSX, declarations
   and JSX forms included, and for every member of the standard-library
   types, as T-PLAN-1 requires. A fixture for a form inside the language
@@ -62,7 +70,7 @@ counts a compiled plan has to match.
 - [ ] **Goal.** Row types, references, collections, scopes, defaults,
       statements, and policy types lower to the plan's relation, field, and
       policy sections.
-- **Files owned.** `base/pattern-compiler/src/lower/declarations/`.
+- **Files owned.** `runtime/core/compiler/src/lower/declarations/`.
 - **Read first.** Compiler and plan: "The lock", PLAN-8 to PLAN-12.
 - **Rules.** The identifier of a relation, a field, a site, and an export
   comes from the pattern's committed lock and never from a position, a
@@ -82,7 +90,7 @@ counts a compiled plan has to match.
 
 - [ ] **Goal.** Expressions over rows and collections lower to operators
       where the compiler recognizes them, and to functions otherwise.
-- **Files owned.** `base/pattern-compiler/src/lower/expressions/`.
+- **Files owned.** `runtime/core/compiler/src/lower/expressions/`.
 - **Rules.** What is recognized is decided by the type and the method's
   symbol. Anything not recognized is correct as a recomputed function, and
   the compiler reports a recompute whose input it cannot bound.
@@ -125,7 +133,7 @@ counts a compiled plan has to match.
 
 - [ ] **Goal.** Handlers lower to functions with declared reads, writes,
       and effects, label derivations, and allocation sites.
-- **Files owned.** `base/pattern-compiler/src/lower/handlers/`.
+- **Files owned.** `runtime/core/compiler/src/lower/handlers/`.
 - **Rules.** Effects are inferred through helpers. Identity, time, and the
   acting principal come from the context. An assignment to a destructured
   binding is an error.
@@ -134,7 +142,7 @@ counts a compiled plan has to match.
 
 - [ ] **Goal.** JSX lowers to templates with holes, keyed lists, bindings
       to components, and sub-patterns per row.
-- **Files owned.** `base/pattern-compiler/src/lower/views/`.
+- **Files owned.** `runtime/core/compiler/src/lower/views/`.
 - **Rules.** Every element and attribute is lowered or is an error.
 
 ### M7.6 Composition
@@ -142,7 +150,7 @@ counts a compiled plan has to match.
 - [ ] **Goal.** Inputs, outputs, bound queries with parameters, references
       passed for writing, and collections of instances lower to the plan's
       interface, with its counts of work and round trips.
-- **Files owned.** `base/pattern-compiler/src/lower/composition/`.
+- **Files owned.** `runtime/core/compiler/src/lower/composition/`.
 
 ### M7.7 The complete verifier
 
@@ -156,22 +164,23 @@ counts a compiled plan has to match.
 
 ### M7.8 Static verdicts in the plan
 
-- [ ] **Goal.** The static flow check of the
-      [language lane](language-lane.md) is given the kernel's `check_flows`
-      as its flow decision, its influences are written to the plan's debug
-      section, and a refusal by the core records its site.
+- [ ] **Goal.** The compiler gives each sink site its static verdict by
+      asking the kernel's `check_flows`, writes the site's influences to
+      the plan's debug section, and a refusal by the core records its
+      site.
 - **Read first.** Compiler and plan: PLAN-76 to PLAN-86. Core execution:
   CORE-99, CORE-100. Labels and policy: LABEL-88, LABEL-89.
-- **Files owned.** `base/pattern-compiler/src/flow/`, the debug section's
+- **Files owned.** `runtime/core/compiler/src/flow/`, the debug section's
   writer, and the tool that maps a refusal's site to source locations.
-- **Rules.** `base/pattern-compiler` still imports nothing from `runtime/`.
-  The command that runs the checker, which lives in `runtime/`, loads the
-  kernel's WebAssembly build and passes `check_flows` in as the parameter
-  the language lane's L.8 defined, so `deno task check-dependency-direction`
-  passes.
+- **Rules.** The analysis is written in the `compiler` crate from PLAN-76
+  to PLAN-85. It calls `check_flows` of the `kernel` crate as one
+  function and holds no rule about which label flows to which (PLAN-79,
+  PLAN-95). On T-PLAN-19's three handlers it gives the verdicts the
+  transition checker of [L.8](language-lane.md) gives.
 - **Tests.** T-PLAN-19 against the reference interpreter and the executor
-  in both builds. T-PLAN-21. T-LABEL-28. A plan compiled with the analysis
-  off gives the same outcome for every event of the workloads.
+  in both builds. T-PLAN-20, T-PLAN-21, and T-PLAN-22. T-LABEL-28. A plan
+  compiled with the analysis off gives the same outcome for every event
+  of the workloads.
 - **Done when.** The four workloads compile with no refused site, and each
   site decided at run time is listed in the compile's report.
 
@@ -179,9 +188,9 @@ counts a compiled plan has to match.
 
 - [ ] **Goal.** The four workload patterns compile from source, pass every
       meaning test their hand-written plans pass, and hold Gate A's targets.
-      The census runs the whole compiler over every pattern that
-      `deno task cfcheck` compiles and reports what PLAN-71 to PLAN-75
-      require.
+      The language census runs the compiler over every pattern in the
+      tree that is written in the language and reports what PLAN-71 to
+      PLAN-75 require.
 - **Role.** One implementer, and the measurer for the record.
 - **Read first.** Compiler and plan: "The census".
 - **Tests.** The server run of T-VERIFY-5 on the plans compiled from
@@ -192,14 +201,60 @@ counts a compiled plan has to match.
   hand-written plan's. A compiled plan that reads more rows than the
   hand-written one is a finding against the compiler and not against the
   source. The census reports per module, and not one result per pattern:
-  accepted or rejected, each rejected construct by class, and the other
-  counts PLAN-74 lists. It counts each executable body exactly once,
-  nested ones included (PLAN-72). It fails when it is given no files, and
-  states which directories it read (PLAN-73). For each accepted module it
-  runs the plan verifier and the plain-evaluation test, so a module counts
-  as accepted only when its plan runs and agrees with its source
-  (PLAN-75).
-- **Tests.** T-PLAN-12.
+  accepted or rejected, and each rejected construct by class (PLAN-74).
+  It counts each executable body exactly once, nested ones included
+  (PLAN-72). It fails when it is given no files, and states which
+  directories it read (PLAN-73). For each accepted module it runs the
+  plan verifier and the plain-evaluation test, so a module counts as
+  accepted only when its plan runs and agrees with its source (PLAN-75).
+- **Tests.** T-PLAN-12, and T-PLAN-2.
+
+### M7.10 Bundles and the compiler's program
+
+- [ ] **Goal.** The compiler is a function of a bundle. Its program builds
+      a bundle from files, compiles it, and prints the result, and each
+      plan it emits has a source record.
+- **Read first.** Compiler and plan: "The compiler as a function",
+  PLAN-90 to PLAN-96.
+- **Files owned.** `runtime/core/compiler/src/bundle/`, the program in
+  `runtime/core/compiler/src/bin/`, and the bundle's codec in
+  `runtime/core/ir/`.
+- **Rules.** Every limit of PLAN-94 is checked before a module is parsed.
+  The identifier of a new lineage comes from entropy passed as an option
+  of the compile. The crate reads a file and an environment variable only
+  in its program (PLAN-90).
+- **Tests.** The rest of T-PLAN-24, and T-PLAN-5 run through the program.
+
+### M7.11 Compiling in the server
+
+- [ ] **Goal.** The server compiles a bundle that a session sends, in a
+      child process by default and in its own process where configured,
+      on a pool of its own.
+- **Needs.** M7.10.
+- **Read first.** Server host: "Compiling", and the faults table.
+- **Files owned.** `runtime/core/server/src/compile/`.
+- **Tests.** T-SERVER-16, written first.
+- **Done when.** T-SERVER-16 passes on the platform the server is deployed
+  on, and the milestone's record states what the operating system denies
+  the child there.
+
+### M7.12 Saving a pattern
+
+- [ ] **Goal.** A `save` compiles a bundle and installs the plan with its
+      bundle, its source record, and its debug section in one event, and
+      a `source` request returns them.
+- **Needs.** M7.11.
+- **Read first.** Lifecycle and migration: "Saving a pattern". Store and
+  commit: STORE-82. Core execution: CORE-107. Client and rendering: the
+  `save`, `saved`, `source`, and `bundle` messages. Labels and policy:
+  LABEL-96.
+- **Files owned.** `runtime/core/store/src/bundles/`, the event that
+  installs a plan in `runtime/core/exec/src/install/`, and the four
+  messages in `runtime/core/abi/` and `runtime/core/server/`.
+- **Rules.** The space's owner alone saves (LIFE-59), and that decision
+  is made at one site (LIFE-60). A replay of the log runs no compiler
+  (LIFE-55). A plan with no bundle stays installable (LIFE-58).
+- **Tests.** T-LIFE-13, T-LIFE-14, T-STORE-26, and T-LABEL-31.
 
 ## Gate
 
@@ -209,6 +264,8 @@ counts a compiled plan has to match.
   hand-written plans', or the record says which and why.
 - The compiler has no case that emits a placeholder, and the harness proves
   it by fixture.
+- A pattern saved to the server is compiled in a child process and stored
+  with its bundle, and T-SERVER-16, T-LIFE-13, and T-LIFE-14 pass.
 - The census is recorded, with its counts per module and per executable
   body, and every module it counts as accepted passed the verifier and
   plain evaluation.

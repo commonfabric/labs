@@ -15,7 +15,8 @@ pending-event work can start after Gate A.
 
 M8.1 first. M8.2, M8.4 to M8.6, and M8.8 own different modules and run at
 the same time. M8.3 needs M8.8, and M8.8 needs nothing from M8.3.
-M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.7 last.
+M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.11 needs
+[M7.12](m7-compiler.md). M8.7 last.
 
 ### M8.1 Tests in browsers
 
@@ -176,6 +177,16 @@ M8.9 needs M8.3 and M8.4. M8.10 needs M8.2 to M8.6 and M8.9. M8.7 last.
   on a time. It runs with both settings off and with both on.
 - **Tests.** T-VERIFY-5, for the browser run.
 - **Role.** One implementer.
+
+### M8.11 Source on demand
+
+- [ ] **Goal.** The browser host sends `save` and `source`, shows the
+      diagnostics of a `saved` message at their locations, and receives
+      no source it did not ask for.
+- **Needs.** [M7.12](m7-compiler.md).
+- **Read first.** Client and rendering: CLIENT-86 and CLIENT-87.
+- **Files owned.** `runtime/row-client/src/source/`.
+- **Tests.** T-CLIENT-22.
 
 ### M8.7 The figures
 

@@ -98,8 +98,10 @@ something others depend on. Each is confirmed by the owner before it runs.
   `docs/development/EXPERIMENTAL_OPTIONS.md` for the flags.
 - **Rules.** One pull request per package. Nothing is removed before the
   switch. The patterns that were not rewritten, the originals of those
-  that were, and M11.4's transition tool are removed here, and the
-  rewrites move into `patterns/`. `deno task check-dependency-direction`,
+  that were, M11.4's transition tool, and the transition checker in
+  `base/pattern-compiler/` (PLAN-86) are removed here, which leaves the
+  plain-evaluation harness as that package's content, and the rewrites
+  move into `patterns/`. `deno task check-dependency-direction`,
   `deno task check-package-cycles`, and `deno task check-unused-deps` hold
   after each.
 

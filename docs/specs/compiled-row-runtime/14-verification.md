@@ -236,14 +236,14 @@ code it tests.
 | [Compiler and plan](03-compiler-and-plan.md#tests) | `T-PLAN-1` to `T-PLAN-24` | 24 | The language lane for the checker and the static flow check, M1 for the plan format, M7 for lowering |
 | [Core execution](04-core-execution.md#tests) | `T-CORE-1` to `T-CORE-17` | 17 | M1, M3 for the executor, and M5 for one item of a list (T-CORE-17) |
 | [Data model](05-data-model.md#tests) | `T-DATA-1` to `T-DATA-23` | 23 | M1 for identity, M2 for events, M5 for composition |
-| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-26` | 26 | M2, and M8 for evidence of a gesture |
+| [Store and commit](06-store-and-commit.md#tests) | `T-STORE-1` to `T-STORE-26` | 26 | M2, M7 for bundles, and M8 for evidence of a gesture |
 | [Queries, views, and rules](07-queries-views-and-rules.md#tests) | `T-VIEW-1` to `T-VIEW-24` | 24 | M3 for the recomputing evaluator, M4 for views, M6 for rules across spaces |
-| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-32` | 32 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M7 for static verdicts, M8 for trusted actions, M11 for carried data, and with each ruling |
+| [Labels and policy](08-labels-and-policy.md#tests) | `T-LABEL-1` to `T-LABEL-32` | 32 | M1 for the kernel, M3 for the checks, M5 for writes through a reference, M7 for static verdicts and for reading source, M8 for trusted actions, M11 for carried data and for trust in a successor, and with each ruling |
 | [Client and rendering](09-client-and-rendering.md#tests) | `T-CLIENT-1` to `T-CLIENT-22` | 22 | M3 for the first browser host, M7 for what the compiler reports about a binding, M8 |
 | [Effects and agents](10-effects-and-agents.md#tests) | `T-EFFECT-1` to `T-EFFECT-17` | 17 | M9 |
-| [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-16` | 16 | M3 for the first server host, M6 |
+| [Server host](11-server-host.md#tests) | `T-SERVER-1` to `T-SERVER-16` | 16 | M3 for the first server host, M6, and M7 for compiling |
 | [Across spaces and servers](12-across-spaces-and-servers.md#tests) | `T-XSPACE-1` to `T-XSPACE-14` | 14 | M6 on one server, M10 across servers |
-| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-15` | 15 | M7 for the lock, M11, M12 |
+| [Lifecycle and migration](13-lifecycle-and-migration.md#tests) | `T-LIFE-1` to `T-LIFE-15` | 15 | M7 for the lock and for saving a pattern, M11, M12 |
 | [Verification](14-verification.md#tests) | `T-VERIFY-1` to `T-VERIFY-5` | 5 | M0 for the catalog's script, M1 to M6 as each of the six tests first applies, and M5, M7, and M8 for the chat extensions (T-VERIFY-5) |
 | [Search](15-search.md#tests) | `T-SEARCH-1` to `T-SEARCH-17` | 17 | M4 for text and vector indexes and kept collections, M6 across spaces, M7 for what the compiler reports, M8 for a pending event, M9 for embeddings |
 
