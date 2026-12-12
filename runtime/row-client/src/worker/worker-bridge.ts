@@ -1,0 +1,106 @@
+/** Main-thread connection to a dedicated browser-core worker. */
+
+import type { Bytes } from "../protocol/mod.ts";
+import type { CoreBridge } from "./core-bridge.ts";
+import type { WorkerCall, WorkerReply, WorkerRequest } from "./messages.ts";
+
+interface PendingCall {
+  readonly resolve: (reply: Bytes) => void;
+  readonly reject: (error: Error) => void;
+}
+
+/** A bridge and its worker's independently managed lifetime. */
+export interface WorkerCore {
+  /** The four browser core entry points. */
+  readonly core: CoreBridge;
+
+  /** Terminates the worker and rejects its outstanding calls. */
+  close(): void;
+}
+
+/** Starts a dedicated worker and transfers one buffer for each byte request. */
+export function openWorkerCore(
+  source: URL | WebAssembly.Module,
+  workerUrl?: URL,
+): WorkerCore {
+  const worker = workerUrl
+    ? new Worker(workerUrl, { type: "module" })
+    : new Worker(new URL("./core-worker.ts", import.meta.url), {
+      type: "module",
+    });
+  const calls = new Map<number, PendingCall>();
+  let nextId = 0;
+  let failure: Error | undefined;
+
+  function stop(error: Error): void {
+    if (failure) return;
+    failure = error;
+    worker.onmessage = null;
+    worker.onmessageerror = null;
+    worker.onerror = null;
+    for (const call of calls.values()) call.reject(error);
+    calls.clear();
+    worker.terminate();
+  }
+
+  worker.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
+    if ("failed" in data) {
+      stop(new Error("Browser core worker failed"));
+      return;
+    }
+    const call = calls.get(data.id);
+    if (!call) {
+      stop(new Error("Unexpected browser core reply"));
+      return;
+    }
+    calls.delete(data.id);
+    call.resolve(data.bytes);
+  };
+  worker.onmessageerror = () => stop(new Error("Invalid browser core reply"));
+  worker.onerror = (error) => {
+    error.preventDefault();
+    stop(new Error("Browser core worker failed"));
+  };
+
+  function send(request: WorkerRequest, transfer: Transferable[] = []): void {
+    worker.postMessage(request, transfer);
+  }
+
+  try {
+    send({ source: source instanceof URL ? source.href : source });
+  } catch (error) {
+    const failure = new Error("Browser core worker initialization failed", {
+      cause: error,
+    });
+    stop(failure);
+    throw failure;
+  }
+
+  function call(request: WorkerCall): Promise<Bytes> {
+    if (failure) return Promise.reject(failure);
+    return new Promise((resolve, reject) => {
+      calls.set(request.id, { resolve, reject });
+      try {
+        const transfer = "bytes" in request ? [request.bytes.buffer] : [];
+        send(request, transfer);
+      } catch (error) {
+        stop(
+          new Error("Browser core request could not be sent", { cause: error }),
+        );
+      }
+    });
+  }
+
+  return {
+    core: {
+      deliver: (bytes) =>
+        call({ id: ++nextId, entry: "deliver", bytes: bytes.slice() }),
+      submit: (bytes, nowMs) =>
+        call({ id: ++nextId, entry: "submit", bytes: bytes.slice(), nowMs }),
+      tick: (nowMs) => call({ id: ++nextId, entry: "tick", nowMs }),
+      unsubscribe: (target) =>
+        call({ id: ++nextId, entry: "unsubscribe", target }),
+    },
+    close: () => stop(new Error("Browser core worker shut down")),
+  };
+}

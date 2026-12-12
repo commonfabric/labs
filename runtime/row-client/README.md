@@ -1,4 +1,40 @@
-# Row client renderer
+# Row client
+
+## Browser host and wire contract
+
+`RowClientHost` connects an authenticated row transport, a browser core, and the
+renderer. The TypeScript CRAB v1 envelope in
+[`src/protocol/codec.ts`](src/protocol/codec.ts) defines the browser-host wire
+contract. M3.5 and M3.7 will wire it to the matching Rust `abi` encoding and
+`wasm` browser exports (`deliver`, `submit`, `tick`, and `unsubscribe`) and
+verify cross-language parity with golden vectors.
+
+After a sequence gap, the host delivers a space's frame deltas and outcomes
+together once all its recovering subscriptions install replacement baselines.
+Each baseline covers earlier deltas for its view. Frames for spaces with
+installed baselines continue to reach the core during recovery. The host checks
+transport sequence numbers before splitting frames, and deferred fragments
+retain their original frame numbers. Paint and event replay resume after all
+recovering subscriptions are resolved and deferred frames are drained. If the
+connection drops during the drain, replacement baselines and replay supersede
+the remaining deltas and committed outcomes together. A plan reload pauses event
+sends and retries for the affected space until its replacement baselines arrive.
+Unmounting a subscription cancels its sends and retries. Disconnecting expires
+unanswered sends. Replies retained during recovery can settle after recovery,
+and a `plan-changed` outcome can still reload mounted views in the same space.
+
+Queued deliveries and deferred frames share a limit of 256 messages and a
+default byte budget of two maximum-size CRAB frames. Set
+`maxQueuedDeliveryBytes` to change the byte budget. Overflow closes the session
+and reports the error through `onError`. When using `openWorkerCore()`, pass its
+`close` callback as `releaseCore`. The host terminates an owned worker
+immediately if a core call is outstanding. When the core is idle, it gives the
+session unsubscribe up to `shutdownTimeoutMs` (100 ms by default) before
+terminating the worker. For a caller-owned core with a call still running, the
+host closes the transport and disposes the renderer immediately, then calls
+session unsubscribe when that call settles.
+
+## Renderer
 
 `@commonfabric/row-client/render` applies decoded core change lists to HTML
 under a browser root. Pass a browser `Document` and root container to

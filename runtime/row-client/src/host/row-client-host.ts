@@ -1,0 +1,933 @@
+/** Coordinates a row session's transport, browser core, and renderer. */
+
+import {
+  type Bytes,
+  type ClientMessage,
+  decodeServerMessage,
+  encodeMessage,
+  type EventOutcome,
+  type FrameMessage,
+  type Positions,
+  type RefusalMessage,
+  type ServerMessage,
+  type SubscribeMessage,
+  type SubscriptionDelta,
+  type ViewWindow,
+  type WindowMessage,
+} from "../protocol/mod.ts";
+import { MAX_FRAME_BYTES, readCoreReply } from "../protocol/binary.ts";
+import {
+  type DomContainer,
+  type DomHost,
+  Renderer,
+  type RendererOptions,
+  type RenderEvent,
+  type RenderIssue,
+} from "../render/mod.ts";
+import type {
+  CoreBridge,
+  CoreEntry,
+  CoreReply,
+  EntryCounter,
+} from "../worker/mod.ts";
+import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
+import { PendingEvents } from "./pending-events.ts";
+import {
+  browserClock,
+  browserFrameScheduler,
+  type Clock,
+  type FrameScheduler,
+} from "./scheduler.ts";
+import type { RowTransport } from "./transport.ts";
+
+/** The application-independent identity and parameters of a mounted view. */
+export type ViewSubscription = Omit<
+  SubscribeMessage,
+  "kind" | "requestId" | "heldPlanHashes" | "positions"
+>;
+
+/** Dependencies and callbacks for one browser row session. */
+export interface RowClientHostOptions {
+  readonly document: DomHost;
+  readonly root: DomContainer;
+  readonly sessionId: string;
+  readonly transport: RowTransport;
+  readonly core: CoreBridge;
+  readonly codec: HostCoreCodec;
+  readonly entryCounter: EntryCounter;
+  readonly clock?: Clock;
+  readonly scheduler?: FrameScheduler;
+  readonly renderer?: Omit<RendererOptions, "onEvent">;
+  readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
+  readonly onLoadingChange?: (subId: number, loading: boolean) => void;
+  readonly onSubscriptionRefused?: (subId: number) => void;
+  readonly onError?: (error: unknown) => void;
+  /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
+  readonly maxQueuedDeliveryBytes?: number;
+  /** Milliseconds to wait for an idle core's session unsubscribe. Defaults to 100. */
+  readonly shutdownTimeoutMs?: number;
+  /** Terminates an owned worker and aborts any outstanding worker calls. */
+  readonly releaseCore?: () => void;
+}
+
+type Request = SubscribeMessage | WindowMessage;
+type SubscriptionReply = Extract<ServerMessage, { kind: "first" | "refusal" }>;
+
+interface Subscription {
+  readonly view: ViewSubscription;
+  window: ViewWindow;
+  confirmedWindow?: ViewWindow;
+  positions?: Positions;
+  request?: Request;
+  cancelRetry?: () => void;
+  retryAt?: number;
+  loading: boolean;
+  includeChanges: boolean;
+}
+
+interface Job {
+  readonly run: () => void | Promise<void>;
+  readonly connectionScoped: boolean;
+  readonly deliveryBytes: number;
+  readonly recoveryFrame?: FrameMessage;
+}
+
+/** The part of a server frame still waiting for replacement baselines. */
+interface DeferredFrame {
+  message: FrameMessage;
+  readonly deliveryBytes: number;
+  readonly outcomeSpaces: ReadonlyMap<string, string>;
+}
+
+const maxQueuedDeliveries = 256;
+
+function copyWindow(window: ViewWindow): ViewWindow {
+  return { cursor: window.cursor.slice(), count: window.count };
+}
+
+/**
+ * Owns the DOM and pending transmissions for one authenticated row session.
+ * The session opener supplies the transport, byte codec, and core. Use
+ * `releaseCore` to terminate an owned worker when the session closes.
+ */
+export class RowClientHost {
+  readonly #options: RowClientHostOptions;
+  readonly #renderer: Renderer;
+  readonly #clock: Clock;
+  readonly #scheduler: FrameScheduler;
+  readonly #pending = new PendingEvents();
+  readonly #subscriptions = new Map<number, Subscription>();
+  readonly #usedSubIds = new Set<number>();
+  readonly #recoveringSubs = new Map<number, string>();
+  readonly #recoveryReplies = new Set<number>();
+  readonly #deferredFrames = new Set<DeferredFrame>();
+  readonly #reloadingSpaces = new Map<string, Set<number>>();
+  readonly #maxQueuedDeliveryBytes: number;
+  readonly #shutdownTimeoutMs: number;
+  #removeTransportListener = () => {};
+  #queue: Job[] = [];
+  #queuedDeliveryBytes = 0;
+  #deferredDeliveryBytes = 0;
+  #deliveringOutcomes: readonly EventOutcome[] = [];
+  #drainingDeferredFrame = false;
+  #running = false;
+  #inFlight: Promise<void> | undefined;
+  #closing: Promise<void> | undefined;
+  #connected = false;
+  #restoringConnection = false;
+  #lastSeq = 0n;
+  #recoveryEpoch = 0;
+  #awaitingRecoveryAnchor = false;
+  #nextRequest = 0;
+  #heldPlanHashes: readonly string[] = [];
+  #dirty = false;
+  #cancelFrame: (() => void) | undefined;
+  #tickQueued = false;
+  #cancelEventRetry: (() => void) | undefined;
+
+  /** Constructs an instance and attaches the session's transport and renderer. */
+  constructor(options: RowClientHostOptions) {
+    this.#options = options;
+    this.#maxQueuedDeliveryBytes = options.maxQueuedDeliveryBytes ??
+      MAX_FRAME_BYTES * 2;
+    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 100;
+    if (
+      !Number.isSafeInteger(this.#maxQueuedDeliveryBytes) ||
+      this.#maxQueuedDeliveryBytes <= 0 ||
+      !Number.isFinite(this.#shutdownTimeoutMs) || this.#shutdownTimeoutMs < 0
+    ) {
+      throw new RangeError("Invalid row client delivery or shutdown limits");
+    }
+    this.#clock = options.clock ?? browserClock;
+    this.#scheduler = options.scheduler ?? browserFrameScheduler;
+    this.#renderer = new Renderer(options.document, options.root, {
+      ...options.renderer,
+      onEvent: (event) => this.submit(event),
+    });
+    this.#removeTransportListener = options.transport.listen({
+      connected: (connected) => this.#connectionChanged(connected),
+      receive: (bytes) => this.#receive(bytes),
+      fail: (error) => this.#fail(error),
+    });
+    if (this.#closing) this.#removeTransportListener();
+  }
+
+  /** Exposes the target space of events retained by the host. */
+  get accessForTestingOnly(): {
+    readonly pendingEventSpace: (clientEventId: string) => string | undefined;
+  } {
+    return { pendingEventSpace: (id) => this.#pending.spaceFor(id) };
+  }
+
+  /** Opens a subscription. A subscription number identifies one view lifetime. */
+  subscribe(view: ViewSubscription): void {
+    if (this.#closing) return;
+    if (this.#usedSubIds.has(view.subId)) {
+      throw new Error("Subscription number already used");
+    }
+    this.#usedSubIds.add(view.subId);
+    const sub: Subscription = {
+      view: { ...view, parameters: view.parameters.slice() },
+      window: copyWindow(view.window),
+      loading: false,
+      includeChanges: view.includeChanges,
+    };
+    this.#subscriptions.set(view.subId, sub);
+    this.#reloadingSpaces.get(view.space)?.add(view.subId);
+    if (this.#recoveringSubs.size) {
+      this.#recoveringSubs.set(view.subId, view.space);
+    }
+    this.#enqueue(() => {
+      if (!this.#restoringConnection && !sub.request) {
+        this.#request(sub, "subscribe");
+      }
+    });
+  }
+
+  /** Sets a subscription's desired window. */
+  window(subId: number, window: ViewWindow): void {
+    const sub = this.#subscriptions.get(subId);
+    if (!sub || this.#closing) return;
+    const desired = sub.window = copyWindow(window);
+    this.#enqueue(() => {
+      if (
+        !this.#restoringConnection && sub.window === desired &&
+        sub.request?.window !== desired
+      ) {
+        this.#syncWindow(sub);
+      }
+    });
+  }
+
+  /** Enters the core once for a gesture and applies its result on return. */
+  submit(event: RenderEvent): void {
+    if (this.#closing) return;
+    this.#enqueue(() => {
+      const { core, codec } = this.#options;
+      const bytes = codec.encodeGesture(event);
+      const now = this.#clock.now();
+      return this.#enter("submit", () => core.submit(bytes, now), (payload) => {
+        const result = codec.decodeSubmit(payload);
+        if (result.event) {
+          if (!this.#subscriptions.has(result.subId)) return;
+          this.#pending.add(result.subId, result.event);
+        }
+        this.#apply(result);
+        this.#flushEvents();
+      });
+    });
+  }
+
+  /** Unmounts a view by releasing its subscription in the core and server. */
+  unmount(subId: number): void {
+    if (this.#closing) return;
+    const sub = this.#subscriptions.get(subId);
+    if (!sub) return;
+    this.#subscriptions.delete(subId);
+    this.#cancelRequest(sub);
+    this.#pending.retire(subId);
+    this.#cancelEventRetry?.();
+    this.#cancelEventRetry = undefined;
+    this.#enqueue(() => {
+      const { core, codec } = this.#options;
+      this.#send({ kind: "unsubscribe", subId });
+      this.#finishBaseline(sub);
+      return this.#enter(
+        "unsubscribe",
+        () => core.unsubscribe({ kind: "subscription", subId }),
+        (payload) => {
+          this.#apply(codec.decodeChanges(payload));
+          return this.#resumeAfterBaseline(this.#recoveryEpoch);
+        },
+      );
+    });
+  }
+
+  /** Releases the session, rendered DOM, listeners, and scheduled work. */
+  close(): Promise<void> {
+    if (this.#closing) return this.#closing;
+    // Cleanup can dispose the renderer once a synchronous callback returns.
+    this.#closing = Promise.resolve().then(() => this.#releaseSession());
+    this.#queue = [];
+    this.#queuedDeliveryBytes = 0;
+    return this.#closing;
+  }
+
+  async #releaseSession(): Promise<void> {
+    const { releaseCore, onError } = this.#options;
+    try {
+      this.#removeTransportListener();
+      this.#cancelFrame?.();
+      this.#cancelEventRetry?.();
+      for (const sub of this.#subscriptions.values()) this.#cancelRequest(sub);
+      this.#subscriptions.clear();
+      this.#usedSubIds.clear();
+      this.#pending.clear();
+      this.#heldPlanHashes = [];
+      this.#deliveringOutcomes = [];
+      this.#recoveringSubs.clear();
+      this.#recoveryReplies.clear();
+      this.#deferredFrames.clear();
+      this.#deferredDeliveryBytes = 0;
+      this.#reloadingSpaces.clear();
+      this.#options.transport.close();
+      this.#renderer.dispose();
+
+      if (this.#inFlight) {
+        // An owned worker can terminate now. A caller-owned core needs its
+        // current entry to settle before it can release the session.
+        if (!releaseCore) {
+          const unsubscribe = () => this.#unsubscribeSession();
+          this.#inFlight.then(unsubscribe, unsubscribe).catch((error) => {
+            onError?.(error);
+          });
+        }
+        return;
+      }
+      await this.#unsubscribeSession();
+    } finally {
+      releaseCore?.();
+    }
+  }
+
+  /** Helper for session cleanup, which bounds the wait for an async reply. */
+  async #unsubscribeSession(): Promise<void> {
+    const { core, sessionId, entryCounter } = this.#options;
+    entryCounter.count("unsubscribe");
+    const reply = core.unsubscribe({ kind: "session", sessionId });
+    if (!(reply instanceof Promise)) {
+      readCoreReply(reply);
+      return;
+    }
+    const timeout = Promise.withResolvers<void>();
+    const cancel = this.#scheduler.delay(
+      () => timeout.resolve(),
+      this.#shutdownTimeoutMs,
+    );
+    try {
+      await Promise.race([reply.then(readCoreReply), timeout.promise]);
+    } finally {
+      cancel();
+    }
+  }
+
+  #connectionChanged(connected: boolean): void {
+    if (this.#closing || connected === this.#connected) return;
+    this.#connected = connected;
+    this.#restoringConnection = connected;
+    this.#lastSeq = 0n;
+    this.#recoveryEpoch++;
+    const interruptedDrain = !connected && this.#drainingDeferredFrame;
+    const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
+    this.#recoveringSubs.clear();
+    this.#recoveryReplies.clear();
+    this.#discardQueuedDeliveries(interruptedDrain);
+    for (const sub of this.#subscriptions.values()) {
+      if (recovering) {
+        this.#recoveringSubs.set(sub.view.subId, sub.view.space);
+      }
+      this.#cancelRequest(sub, true);
+    }
+    this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
+    if (!connected) {
+      this.#pending.disconnect([
+        this.#deliveringOutcomes,
+        ...Array.from(this.#deferredFrames, ({ message }) => message.outcomes),
+      ]);
+      return;
+    }
+    this.#enqueue(() => {
+      for (const sub of this.#subscriptions.values()) {
+        this.#request(sub, "subscribe");
+      }
+      this.#pending.resend();
+      this.#restoringConnection = false;
+      return this.#resumeAfterBaseline(this.#recoveryEpoch);
+    }, true);
+  }
+
+  #receive(bytes: Bytes): void {
+    if (this.#closing || !this.#connected) return;
+    let message: ServerMessage;
+    try {
+      message = decodeServerMessage(bytes);
+    } catch (error) {
+      this.#fail(error);
+      return;
+    }
+    if (message.seq <= this.#lastSeq) return;
+    const deliveryBytes = bytes.buffer.byteLength;
+    if (
+      !this.#awaitingRecoveryAnchor && message.seq !== this.#lastSeq + 1n
+    ) {
+      this.#recover(message, deliveryBytes);
+      return;
+    }
+    this.#lastSeq = message.seq;
+    const response = message.kind === "first" || message.kind === "refusal"
+      ? message
+      : undefined;
+    if (response) {
+      if (
+        !this.#matchesRequest(response) ||
+        this.#recoveryReplies.has(response.subId)
+      ) return;
+      if (
+        this.#recoveringSubs.has(response.subId) &&
+        (response.kind === "first" || response.reason === "refused")
+      ) {
+        this.#recoveryReplies.add(response.subId);
+        // Later frames may carry deltas for a view whose baseline is queued.
+        if (
+          response.kind === "first" ||
+          this.#recoveringSubs.size === this.#recoveryReplies.size
+        ) this.#awaitingRecoveryAnchor = false;
+      }
+    }
+    if (!response && this.#awaitingRecoveryAnchor && message.kind !== "frame") {
+      return;
+    }
+    if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
+    if (message.kind === "frame" && this.#awaitingRecoveryAnchor) {
+      this.#deferFrame({ ...message, deltas: [] }, deliveryBytes);
+      return;
+    }
+    const epoch = this.#recoveryEpoch;
+    this.#enqueue(
+      () => {
+        if (response && !this.#matchesRequest(response)) return;
+        if (
+          message.kind === "stream" && this.#recoveringSubs.has(message.subId)
+        ) {
+          return;
+        }
+        let delivery = message;
+        if (message.kind === "frame" && this.#recoveringSubs.size) {
+          const { ready, deferred } = this.#partitionFrame(message);
+          delivery = ready;
+          if (deferred) this.#deferFrame(deferred, deliveryBytes);
+        }
+        return this.#deliver(delivery, epoch, () => {
+          if (response) return this.#resumeAfterBaseline(epoch);
+          this.#flushEvents();
+          this.#requestPaint();
+        }, delivery === message ? bytes : undefined);
+      },
+      true,
+      deliveryBytes,
+      message.kind === "frame" && this.#recoveringSubs.size
+        ? message
+        : undefined,
+    );
+  }
+
+  /** Helper for receiving deliveries, which correlates a subscription reply. */
+  #matchesRequest(reply: SubscriptionReply): boolean {
+    const request = this.#subscriptions.get(reply.subId)?.request;
+    return request?.requestId === reply.requestId &&
+      (reply.kind !== "first" || request.kind === "subscribe");
+  }
+
+  /** Partitions a frame by space so a write and its outcome stay together. */
+  #partitionFrame(
+    message: FrameMessage,
+    outcomeSpaces?: ReadonlyMap<string, string>,
+  ): {
+    ready: FrameMessage;
+    deferred?: FrameMessage;
+  } {
+    const recoveringSpaces = new Set(this.#recoveringSubs.values());
+    const deltas: SubscriptionDelta[] = [];
+    const deferredDeltas: SubscriptionDelta[] = [];
+    for (const delta of message.deltas) {
+      const sub = this.#subscriptions.get(delta.subId);
+      // A replacement baseline covers deltas for its view up to that point.
+      if (!sub || this.#recoveringSubs.has(delta.subId)) continue;
+      const target = recoveringSpaces.has(sub.view.space)
+        ? deferredDeltas
+        : deltas;
+      target.push(delta);
+    }
+    const outcomes: EventOutcome[] = [];
+    const deferredOutcomes: EventOutcome[] = [];
+    for (const outcome of message.outcomes) {
+      const space = outcomeSpaces?.get(outcome.clientEventId) ??
+        this.#pending.spaceFor(outcome.clientEventId);
+      const target = space !== undefined && recoveringSpaces.has(space)
+        ? deferredOutcomes
+        : outcomes;
+      target.push(outcome);
+    }
+    const ready = deltas.length === message.deltas.length &&
+        outcomes.length === message.outcomes.length
+      ? message
+      : { ...message, deltas, outcomes };
+    const deferred = deferredDeltas.length || deferredOutcomes.length
+      ? { ...message, deltas: deferredDeltas, outcomes: deferredOutcomes }
+      : undefined;
+    return { ready, deferred };
+  }
+
+  /** Retains a frame fragment and the space of each known reply. */
+  #deferFrame(message: FrameMessage, deliveryBytes: number): void {
+    const outcomeSpaces = new Map<string, string>();
+    const outcomes = message.outcomes.filter(({ clientEventId }) => {
+      const space = this.#pending.spaceFor(clientEventId);
+      if (space === undefined) return false;
+      outcomeSpaces.set(clientEventId, space);
+      return true;
+    });
+    if (!message.deltas.length && !outcomes.length) return;
+    this.#deferredFrames.add({
+      message: { ...message, outcomes },
+      deliveryBytes,
+      outcomeSpaces,
+    });
+    this.#deferredDeliveryBytes += deliveryBytes;
+  }
+
+  /** Delivers a frame or baseline and applies its host state on success. */
+  #deliver(
+    delivery: ServerMessage,
+    epoch: number,
+    done?: () => void | Promise<void>,
+    input = encodeMessage(delivery),
+  ): void | Promise<void> {
+    const { core, codec } = this.#options;
+    if (delivery.kind === "frame") this.#deliveringOutcomes = delivery.outcomes;
+    return this.#enter("deliver", () => core.deliver(input), (payload) => {
+      this.#heldPlanHashes = [...codec.decodeHeldPlanHashes(payload)];
+      this.#applyDelivery(delivery, epoch);
+      this.#dirty = true;
+      return done?.();
+    });
+  }
+
+  /** Releases a space's deferred frames before scheduling paint or replay. */
+  #resumeAfterBaseline(epoch: number): void | Promise<void> {
+    if (this.#closing || epoch !== this.#recoveryEpoch) return;
+    for (const frame of this.#deferredFrames) {
+      const { ready, deferred } = this.#partitionFrame(
+        frame.message,
+        frame.outcomeSpaces,
+      );
+      if (deferred) frame.message = deferred;
+      else this.#removeDeferredFrame(frame);
+      if (!ready.deltas.length && !ready.outcomes.length) continue;
+      this.#drainingDeferredFrame = true;
+      const delivery = this.#deliver(ready, epoch);
+      if (delivery instanceof Promise) {
+        return delivery.then(() => {
+          this.#drainingDeferredFrame = false;
+          return this.#resumeAfterBaseline(epoch);
+        });
+      }
+      this.#drainingDeferredFrame = false;
+      if (this.#closing || epoch !== this.#recoveryEpoch) return;
+    }
+    this.#flushEvents();
+    this.#requestPaint();
+  }
+
+  /** Releases the backlog budget for a deferred frame. */
+  #removeDeferredFrame(frame: DeferredFrame): void {
+    this.#deferredFrames.delete(frame);
+    this.#deferredDeliveryBytes -= frame.deliveryBytes;
+  }
+
+  /** Closes the session if queued and deferred frames exceed the backlog limit. */
+  #checkDeliveryCapacity(deliveryBytes: number): boolean {
+    if (
+      this.#queue.length + this.#deferredFrames.size < maxQueuedDeliveries &&
+      this.#queuedDeliveryBytes + this.#deferredDeliveryBytes + deliveryBytes <=
+        this.#maxQueuedDeliveryBytes
+    ) return true;
+    this.#fail(new Error("Row client delivery backlog exceeded"));
+    return false;
+  }
+
+  #recover(gap: ServerMessage, deliveryBytes: number): void {
+    if (this.#subscriptions.size === 0) {
+      this.#fail(
+        new Error("Cannot recover row sequence without a subscription"),
+      );
+      return;
+    }
+    this.#recoveryEpoch++;
+    this.#lastSeq = gap.seq;
+    this.#awaitingRecoveryAnchor = true;
+    this.#restoringConnection = true;
+    this.#recoveringSubs.clear();
+    this.#recoveryReplies.clear();
+    this.#discardQueuedDeliveries();
+    if (gap.kind === "frame" && gap.outcomes.length) {
+      if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
+      this.#deferFrame({ ...gap, deltas: [] }, deliveryBytes);
+    }
+    for (const sub of this.#subscriptions.values()) {
+      this.#recoveringSubs.set(sub.view.subId, sub.view.space);
+      this.#cancelRequest(sub, true);
+    }
+    this.#enqueue(() => {
+      for (const sub of this.#subscriptions.values()) {
+        this.#request(sub, "subscribe");
+      }
+      this.#pending.resend();
+      this.#restoringConnection = false;
+      this.#flushEvents();
+    }, true);
+  }
+
+  /** Discards deliveries from the old epoch and carries replies into recovery. */
+  #discardQueuedDeliveries(discardCommits = false): void {
+    // An interrupted drain replaces the remaining writes and commits together
+    // through fresh baselines and replay.
+    const outcomesOnly = (message: FrameMessage): FrameMessage => ({
+      ...message,
+      deltas: [],
+      outcomes: discardCommits
+        ? message.outcomes.filter(({ kind }) => kind !== "committed")
+        : message.outcomes,
+    });
+    for (const frame of this.#deferredFrames) {
+      const message = outcomesOnly(frame.message);
+      if (message.outcomes.length) frame.message = message;
+      else this.#removeDeferredFrame(frame);
+    }
+    this.#queue = this.#queue.filter((job) => {
+      if (job.recoveryFrame) {
+        this.#deferFrame(
+          outcomesOnly(job.recoveryFrame),
+          job.deliveryBytes,
+        );
+      }
+      return !job.connectionScoped;
+    });
+    this.#queuedDeliveryBytes = 0;
+    this.#cancelEventRetry?.();
+    this.#cancelEventRetry = undefined;
+  }
+
+  #applyDelivery(message: ServerMessage, epoch: number): void {
+    switch (message.kind) {
+      case "first": {
+        const sub = this.#subscriptions.get(message.subId);
+        if (sub) {
+          sub.positions = message.positions;
+          sub.includeChanges = false;
+          if (
+            epoch === this.#recoveryEpoch &&
+            sub.request?.requestId === message.requestId
+          ) {
+            this.#completeRequest(sub);
+            this.#finishBaseline(sub);
+          }
+        }
+        break;
+      }
+      case "frame": {
+        for (const delta of message.deltas) {
+          const sub = this.#subscriptions.get(delta.subId);
+          if (!sub) continue;
+          sub.positions = delta.positions;
+          if (
+            delta.requestId !== undefined &&
+            sub.request?.kind === "window" &&
+            delta.requestId === sub.request?.requestId
+          ) {
+            this.#completeRequest(sub);
+          }
+        }
+        this.#deliveringOutcomes = [];
+        const reloads = this.#pending.settle(
+          message.outcomes,
+          this.#clock.now(),
+        );
+        this.#reloadPlans(reloads);
+        break;
+      }
+      case "refusal":
+        if (epoch === this.#recoveryEpoch) this.#refusal(message);
+        break;
+      case "stream":
+        break;
+    }
+  }
+
+  /** Helper for applying deliveries, which fences events while plans reload. */
+  #reloadPlans(reloads: Map<string, Set<number>>): void {
+    const affected = new Set<Subscription>();
+    for (const [space, owners] of reloads) {
+      let waiting = this.#reloadingSpaces.get(space);
+      for (const [subId, sub] of this.#subscriptions) {
+        if (sub.view.space !== space && !owners.has(subId)) continue;
+        if (!waiting) this.#reloadingSpaces.set(space, waiting = new Set());
+        waiting.add(subId);
+        affected.add(sub);
+      }
+    }
+    if (this.#restoringConnection || !this.#connected) return;
+    for (const sub of affected) this.#request(sub, "subscribe");
+  }
+
+  /** Helper for completing recovery, which releases a view from the fences. */
+  #finishBaseline(sub: Subscription): void {
+    const subId = sub.view.subId;
+    for (const [space, waiting] of this.#reloadingSpaces) {
+      if (waiting.delete(subId) && waiting.size === 0) {
+        this.#reloadingSpaces.delete(space);
+      }
+    }
+    if (this.#recoveringSubs.delete(subId) && !this.#recoveringSubs.size) {
+      this.#awaitingRecoveryAnchor = false;
+      for (const active of this.#subscriptions.values()) {
+        this.#syncWindow(active);
+      }
+    }
+  }
+
+  #request(sub: Subscription, kind: Request["kind"]): void {
+    const subId = sub.view.subId;
+    if (this.#closing || !this.#subscriptions.has(subId)) return;
+    const retryAt = kind === "subscribe" &&
+        (this.#restoringConnection || this.#recoveringSubs.has(subId))
+      ? sub.retryAt
+      : undefined;
+    this.#cancelRequest(sub);
+    if (!this.#connected) {
+      this.#setLoading(sub, true);
+      return;
+    }
+
+    const requestId = ++this.#nextRequest;
+    const { window, positions } = sub;
+    const request: Request = kind === "subscribe"
+      ? {
+        ...sub.view,
+        kind,
+        requestId,
+        window,
+        positions,
+        includeChanges: sub.includeChanges,
+        heldPlanHashes: this.#heldPlanHashes,
+      }
+      : { kind, requestId, subId, window };
+    sub.request = request;
+    this.#setLoading(sub, true);
+    if (sub.request !== request) return;
+    if (retryAt !== undefined && retryAt > this.#clock.now()) {
+      this.#scheduleRequestRetry(sub, request, retryAt);
+    } else {
+      this.#send(request);
+    }
+  }
+
+  #refusal(message: RefusalMessage): void {
+    const sub = this.#subscriptions.get(message.subId);
+    const request = sub?.request;
+    if (!sub || !request || request.requestId !== message.requestId) return;
+    if (message.reason === "refused") {
+      this.#cancelRequest(sub);
+      if (request.kind === "subscribe") {
+        sub.confirmedWindow = undefined;
+        this.#pending.retire(message.subId);
+        this.#finishBaseline(sub);
+      }
+      this.#setLoading(sub, false);
+      this.#options.onSubscriptionRefused?.(message.subId);
+      return;
+    }
+    const retryAt = this.#clock.now() + message.retryAfterMs;
+    this.#scheduleRequestRetry(sub, request, retryAt);
+  }
+
+  #scheduleRequestRetry(
+    sub: Subscription,
+    request: Request,
+    retryAt: number,
+  ): void {
+    sub.retryAt = retryAt;
+    sub.cancelRetry?.();
+    const retry = () => {
+      sub.cancelRetry = undefined;
+      if (
+        sub.request !== request || !this.#connected || this.#closing
+      ) {
+        return;
+      }
+      const remaining = retryAt - this.#clock.now();
+      if (remaining > 0) {
+        sub.cancelRetry = this.#scheduler.delay(retry, remaining);
+      } else {
+        sub.retryAt = undefined;
+        this.#send(request);
+      }
+    };
+    sub.cancelRetry = this.#scheduler.delay(
+      retry,
+      Math.max(0, retryAt - this.#clock.now()),
+    );
+  }
+
+  #completeRequest(sub: Subscription): void {
+    sub.confirmedWindow = sub.request?.window;
+    this.#cancelRequest(sub);
+    this.#syncWindow(sub);
+  }
+
+  /** Helper for completing requests, which sends a deferred window change. */
+  #syncWindow(sub: Subscription): void {
+    if (sub.request?.kind === "subscribe" || !sub.confirmedWindow) return;
+    if (sub.confirmedWindow === sub.window && !sub.request) {
+      this.#setLoading(sub, false);
+    } else if (
+      !this.#recoveringSubs.size && sub.request?.window !== sub.window
+    ) {
+      this.#request(sub, "window");
+    }
+  }
+
+  #cancelRequest(sub: Subscription, preserveRetry = false): void {
+    this.#recoveryReplies.delete(sub.view.subId);
+    sub.cancelRetry?.();
+    sub.cancelRetry = undefined;
+    sub.request = undefined;
+    if (!preserveRetry) sub.retryAt = undefined;
+  }
+
+  #setLoading(sub: Subscription, loading: boolean): void {
+    if (sub.loading === loading) return;
+    sub.loading = loading;
+    this.#options.onLoadingChange?.(sub.view.subId, loading);
+  }
+
+  #send(message: ClientMessage): void {
+    if (!this.#connected || this.#closing) return;
+    this.#options.transport.send(encodeMessage(message));
+  }
+
+  #flushEvents(): void {
+    this.#cancelEventRetry?.();
+    this.#cancelEventRetry = undefined;
+    if (
+      !this.#connected || this.#closing || this.#recoveringSubs.size ||
+      this.#restoringConnection
+    ) return;
+    const now = this.#clock.now();
+    const retryAt = this.#pending.flush(now, this.#reloadingSpaces, (bytes) => {
+      return this.#options.transport.send(bytes);
+    });
+    if (retryAt !== undefined) {
+      this.#cancelEventRetry = this.#scheduler.delay(() => {
+        this.#enqueue(() => this.#flushEvents());
+      }, retryAt - now);
+    }
+  }
+
+  #requestPaint(): void {
+    if (
+      this.#closing || this.#recoveringSubs.size || !this.#dirty ||
+      this.#cancelFrame || this.#tickQueued
+    ) return;
+    this.#cancelFrame = this.#scheduler.requestFrame(() => {
+      this.#cancelFrame = undefined;
+      this.#tickQueued = true;
+      this.#enqueue(() => {
+        this.#tickQueued = false;
+        if (this.#recoveringSubs.size) return;
+        this.#dirty = false;
+        const { core, codec } = this.#options;
+        const now = this.#clock.now();
+        return this.#enter("tick", () => core.tick(now), (payload) => {
+          this.#apply(codec.decodeChanges(payload));
+        });
+      });
+    });
+  }
+
+  #apply(batch: RenderBatch): void {
+    for (const template of batch.templates ?? []) {
+      this.#renderer.registerTemplate(
+        template.key,
+        template.definition,
+        template.constants,
+      );
+    }
+    const issues = this.#renderer.apply(batch.changes);
+    if (issues.length) this.#options.onRenderIssues?.(issues);
+  }
+
+  #enter(
+    entry: CoreEntry,
+    call: () => CoreReply,
+    accept: (payload: Bytes) => void | Promise<void>,
+  ): void | Promise<void> {
+    this.#options.entryCounter.count(entry);
+    const result = call();
+    const receive = (bytes: Bytes) => {
+      if (!this.#closing) return accept(readCoreReply(bytes));
+    };
+    if (result instanceof Promise) return result.then(receive);
+    return receive(result);
+  }
+
+  #enqueue(
+    run: Job["run"],
+    connectionScoped = false,
+    deliveryBytes = 0,
+    recoveryFrame?: FrameMessage,
+  ): void {
+    if (this.#closing) return;
+    this.#queuedDeliveryBytes += deliveryBytes;
+    this.#queue.push({ run, connectionScoped, deliveryBytes, recoveryFrame });
+    if (!this.#running) this.#drain();
+  }
+
+  #drain(): void {
+    this.#running = true;
+    let job: Job | undefined;
+    while ((job = this.#queue.shift()) !== undefined) {
+      this.#queuedDeliveryBytes -= job.deliveryBytes;
+      try {
+        const result = job.run();
+        if (result instanceof Promise) {
+          this.#inFlight = result;
+          result.catch((error) => this.#fail(error)).then(() => {
+            this.#inFlight = undefined;
+            this.#drain();
+          });
+          return;
+        }
+      } catch (error) {
+        this.#fail(error);
+      }
+    }
+    this.#running = false;
+  }
+
+  #fail(error: unknown): void {
+    if (this.#closing) return;
+    this.close().catch(() => {});
+    this.#options.onError?.(error);
+  }
+}
