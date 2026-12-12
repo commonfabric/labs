@@ -469,11 +469,13 @@ export class Identity<ID extends PrincipalDID = PrincipalDID>
     config: Omit<IdentityCreateConfig, "mldsa65Seed"> = {},
   ): Promise<Identity<ID>> {
     const { pkcs8, mldsa65Seed } = readKeyFile(keyFile);
+    // The file alone decides the ML-DSA-65 seed, so one in `config` is
+    // overwritten, with `undefined` when the file holds none.
     return pkcs8 === undefined
       ? Identity.fromMldsa65Seed(mldsa65Seed)
       : await Identity.fromRaw(pkcs8ToEd25519Raw(pkcs8), {
         ...config,
-        ...(mldsa65Seed === undefined ? {} : { mldsa65Seed }),
+        mldsa65Seed,
       });
   }
 

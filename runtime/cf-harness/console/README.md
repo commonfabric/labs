@@ -500,12 +500,12 @@ fails the turn rather than starting it without what the caller attached, and
 that turn is terminal like any other failed one.
 
 The operator can admit foreign references at startup with
-`--fabric-foreign-spaces '{"did:key:zForeign":"https://foreign.example/"}'`. The
-value maps explicit space DIDs to HTTP(S) origins. It registers the routes for
-the session and governs attachment minting, `describe_handle`, and `run_pattern`
-together. `{}` clears an environment default. A task body and a model tool call
-cannot change this setting. Reads use the session identity's existing rights and
-retain the source CFC labels; handles do not declassify. See
+`--fabric-foreign-spaces '{"did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK":"https://foreign.example/"}'`.
+The value maps explicit space DIDs to HTTP(S) origins. It registers the routes
+for the session and governs attachment minting, `describe_handle`, and
+`run_pattern` together. `{}` clears an environment default. A task body and a
+model tool call cannot change this setting. Reads use the session identity's
+existing rights and retain the source CFC labels; handles do not declassify. See
 [foreign reference admission](../README.md#running-patterns-against-a-fabric-space).
 
 A `ref` may also name a piece the way a person sees it named, which is what a

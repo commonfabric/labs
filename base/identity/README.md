@@ -25,8 +25,9 @@ the `RootKey` binds; the Ed25519 seed never derives the ML-DSA-65 key. The
 load, is retrieved, acting as a pseudo-cookie for authentication, so that the
 user does not need to reauthenticate their passkey.
 
-Every identity's keys derive from a 32-byte seed (a space's generated key,
-below, does not). An identity is either an ML-DSA-65 principal, named by the
+Every identity's keys derive from a 32-byte seed, though one made by
+`Identity.generate()` may hold its Ed25519 key as a WebCrypto handle, whose seed
+nothing can read. An identity is either an ML-DSA-65 principal, named by the
 `did:peer:3` of the ML-DSA-65 key its ML-DSA-65 seed derives, or an Ed25519
 principal, named by its Ed25519 public key, which may bind an ML-DSA-65 key
 derived from an ML-DSA-65 seed of its own and sign with it. Both are specified

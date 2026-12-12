@@ -79,7 +79,8 @@ describe("fabric-session", () => {
     it("registers admitted hosts before returning the session under its own identity", async () => {
       const routed: Array<[string, string]> = [];
       const controller = {
-        getSpace: () => "did:key:zLocal",
+        getSpace: () =>
+          "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX",
         runtime: {
           resolveSpaceHost: (space: string, host: string) => {
             routed.push([space, host]);
@@ -91,7 +92,10 @@ describe("fabric-session", () => {
         apiUrl: "https://local.example/",
         identityKeyPath: "/fixture.key",
         space: "local",
-        foreignSpaces: { "did:key:zForeign": "https://foreign.example" },
+        foreignSpaces: {
+          "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK":
+            "https://foreign.example",
+        },
       }, {
         loadIdentity: () => Promise.resolve(identity),
         initialize: (options) => {
@@ -105,7 +109,7 @@ describe("fabric-session", () => {
         },
       })();
       expect(routed).toEqual([[
-        "did:key:zForeign",
+        "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
         "https://foreign.example/",
       ]]);
       expect(session.foreignSpaces).toEqual(Object.fromEntries(routed));
@@ -115,7 +119,8 @@ describe("fabric-session", () => {
     it("disposes the session when an admitted route is refused, naming why", async () => {
       const disposed: string[] = [];
       const controller = controllerBoundedBy({}, disposed);
-      controller.getSpace = () => "did:key:zLocal";
+      controller.getSpace = () =>
+        "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX";
       // The deployment publishes a memory URL and the foreign host's own
       // memory host could not be read, so the route is refused.
       controller.runtime.resolveSpaceHost = () =>
@@ -127,7 +132,10 @@ describe("fabric-session", () => {
         apiUrl: "https://local.example/",
         identityKeyPath: "/fixture.key",
         space: "local",
-        foreignSpaces: { "did:key:zForeign": "https://foreign.example" },
+        foreignSpaces: {
+          "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK":
+            "https://foreign.example",
+        },
       }, {
         loadIdentity: () => Promise.resolve(identity),
         initialize: () => Promise.resolve(controller),
@@ -142,7 +150,8 @@ describe("fabric-session", () => {
       const disposed: string[] = [];
       const registered: string[] = [];
       const controller = controllerBoundedBy({}, disposed);
-      controller.getSpace = () => "did:key:zLocal";
+      controller.getSpace = () =>
+        "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX";
       controller.runtime.resolveSpaceHost = (space) => {
         registered.push(space);
         return Promise.resolve({ accepted: true });
@@ -151,7 +160,10 @@ describe("fabric-session", () => {
         apiUrl: "https://local.example/",
         identityKeyPath: "/fixture.key",
         space: "local",
-        foreignSpaces: { "did:key:zLocal": "https://foreign.example" },
+        foreignSpaces: {
+          "did:key:z6MkiTBz1ymuepAQ4HEHYSF1H8MuKWGmRfDCwAZDGBnSpXXX":
+            "https://foreign.example",
+        },
       }, {
         loadIdentity: () => Promise.resolve(identity),
         initialize: () => Promise.resolve(controller),
