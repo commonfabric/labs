@@ -15,6 +15,7 @@ import { stub } from "@std/testing/mock";
 import { createSession, Identity } from "@commonfabric/identity";
 import {
   getPatternIdentityRef,
+  getPieceSourceRevisions,
   getPieceSourceSnapshot,
   Runtime,
   type RuntimeProgram,
@@ -29,6 +30,7 @@ import {
 } from "@commonfabric/test-support/test";
 import {
   PieceController,
+  type PieceSourceAction,
   PieceSourceChangedError,
   PieceSourceRevisionExistsError,
 } from "../src/ops/piece-controller.ts";
@@ -144,7 +146,8 @@ describe("setsrc-check-apply-agree", () => {
     return work.then(
       (result) =>
         result !== null && typeof result === "object" &&
-          "compatible" in result && result.compatible === false
+          (("compatible" in result && result.compatible === false) ||
+            ("status" in result && result.status === "incompatible"))
           ? "refused"
           : "passed",
       (error) =>
@@ -164,12 +167,16 @@ describe("setsrc-check-apply-agree", () => {
    * the first load of the piece's own pattern.
    */
   async function run(
-    verb: "check" | "setsrc",
+    verb:
+      | "check"
+      | "setsrc"
+      | ((piece: PieceController) => Promise<PieceSourceAction>),
     start: () => Promise<PieceController>,
     arrange: (piece: PieceController) => Promise<Arranged>,
   ): Promise<Verdict | string> {
     const piece = await start();
     const arranged = await arrange(piece);
+    const action = typeof verb === "function" ? await verb(piece) : undefined;
     // The pointer alone: a row's source log need not validate.
     const before = getPatternIdentityRef(piece.getCell());
     const load = runtime.patternManager.loadPatternByIdentity.bind(
@@ -198,9 +205,12 @@ describe("setsrc-check-apply-agree", () => {
     );
     try {
       const candidate = arranged.candidate ?? named("R");
+      const { revisionId: _id, ...pins } = arranged.options;
       const call = verb === "check"
         ? piece.checkPattern(candidate, arranged.options)
-        : piece.setPattern(candidate, arranged.options);
+        : verb === "setsrc"
+        ? piece.setPattern(candidate, arranged.options)
+        : piece.changeSource(action!, pins);
       if (arranged.duringLoad !== undefined) {
         await loaded.promise;
         await arranged.duringLoad.act();
@@ -208,7 +218,18 @@ describe("setsrc-check-apply-agree", () => {
         await piece.getCell().pull();
         released.resolve();
       }
-      return await verdictOf(call);
+      const verdict = await verdictOf(call);
+      if (verdict !== "passed" || verb === "check") return verdict;
+      // A write that went ahead records, as its revision, the pattern the
+      // piece runs after it.
+      await state(piece);
+      const recorded = getPieceSourceRevisions(piece.getCell()).at(-1)
+        ?.pattern;
+      const runs = getPatternIdentityRef(piece.getCell());
+      return recorded?.identity === runs?.identity &&
+          recorded?.symbol === runs?.symbol
+        ? verdict
+        : "passed, recording a pattern the piece does not run";
     } finally {
       loads.restore();
     }
@@ -398,6 +419,108 @@ describe("setsrc-check-apply-agree", () => {
       const check = await run("check", start ?? fresh, arrange);
       const update = await run("setsrc", start ?? fresh, arrange);
       expect({ check, update }).toEqual({ check: verdict, update: verdict });
+    });
+  }
+
+  // The source actions read the piece through the same fallback for a
+  // pattern that fails to load (`#sourceChangeBasis`), and have no check of
+  // their own to agree with. Each row runs one, and asserts its verdict and,
+  // for one that goes ahead, that the revision it appends names the pattern
+  // the piece runs. `follow`, `adopt` and `repoint` resolve an origin over
+  // the network, which this runtime cannot; they run the same basis.
+  const actionRows: {
+    row: string;
+    action: (piece: PieceController) => Promise<PieceSourceAction>;
+    arrange: (piece: PieceController) => Promise<Arranged>;
+    verdict: Verdict;
+  }[] = [
+    {
+      row:
+        "a detach while a write lands Q with an origin and P's load fails (#10535 round 5, 1)",
+      action: () => Promise.resolve({ kind: "detach" }),
+      arrange: async (piece) => {
+        const writer = await otherWriter(piece);
+        return {
+          options: {},
+          duringLoad: {
+            fails: true,
+            act: async () => {
+              await writer.setPattern(named("Q"), {
+                origin: "system:q.tsx",
+              });
+            },
+          },
+        };
+      },
+      verdict: "passed",
+    },
+    {
+      row: "the same detach, with P's load succeeding",
+      action: () => Promise.resolve({ kind: "detach" }),
+      arrange: async (piece) => {
+        const writer = await otherWriter(piece);
+        return {
+          options: {},
+          duringLoad: {
+            fails: false,
+            act: async () => {
+              await writer.setPattern(named("Q"), {
+                origin: "system:q.tsx",
+              });
+            },
+          },
+        };
+      },
+      verdict: "passed",
+    },
+    {
+      row: "a detach under a pattern pin, while a write lands Q",
+      action: () => Promise.resolve({ kind: "detach" }),
+      arrange: async (piece) => {
+        await piece.setPattern(named("P2"), { origin: "system:p.tsx" });
+        const read = await state(piece);
+        const writer = await otherWriter(piece);
+        return {
+          options: { expectedPattern: read.pattern },
+          duringLoad: {
+            fails: true,
+            act: async () => {
+              await writer.setPattern(named("Q"), {
+                origin: "system:q.tsx",
+              });
+            },
+          },
+        };
+      },
+      verdict: "moved",
+    },
+    {
+      row:
+        "a restore of P's first revision while a write lands Q and P's load fails",
+      action: (piece) =>
+        Promise.resolve({
+          kind: "restore",
+          revisionId: getPieceSourceRevisions(piece.getCell())[0].revisionId,
+        }),
+      arrange: async (piece) => {
+        const writer = await otherWriter(piece);
+        return {
+          options: {},
+          duringLoad: {
+            fails: true,
+            act: async () => {
+              await writer.setPattern(named("Q"));
+            },
+          },
+        };
+      },
+      verdict: "passed",
+    },
+  ];
+
+  for (const { row, action, arrange, verdict } of actionRows) {
+    it(`gives a source action the verdict ${verdict}, recording what the piece runs, for: ${row}`, async () => {
+      expect(await run(action, fresh, arrange)).toEqual(verdict);
     });
   }
 

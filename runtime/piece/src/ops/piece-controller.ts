@@ -61,6 +61,7 @@ import {
   type PatternSetupCommitReceipt,
   PatternSetupPostCommitError,
   type PieceReconciliation,
+  PieceSourceMovedError,
   type PieceSourceRevision,
   type PieceSourceSnapshot,
   type PieceSourceTransition,
@@ -812,6 +813,20 @@ export type PieceSourcePreparation =
     prepared: PreparedPieceSourceChange;
   }
   | { status: "current" };
+
+/**
+ * How many times an unpinned source change reads the pattern and the source
+ * state before it gives up on a piece that moves during every read.
+ */
+const SOURCE_BASIS_READS = 3;
+
+/** Whether two pattern pointers name the same pattern. */
+function sameSourcePattern(
+  left: { identity: string; symbol: string },
+  right: { identity: string; symbol: string },
+): boolean {
+  return left.identity === right.identity && left.symbol === right.symbol;
+}
 
 /**
  * The piece's current pattern where it loads, and its stored pattern pointer
@@ -4982,9 +4997,35 @@ export class PieceController<T = unknown> {
     // that adopts a candidate loses is the comparison of that candidate with
     // what the piece ran. The review reports the loss as an incompatibility,
     // so such a change applies only once confirmed.
-    const previous = await this.#loadCurrentPatternOrPointer({
-      repairCache: options.repairCache,
-    });
+    //
+    // The pattern loaded (or the pointer whose load failed) and the state
+    // read after it are one basis only when they name the same pattern: a
+    // write landing during the load leaves the state on a pattern the load
+    // never saw, and a change made on the pair would review against one
+    // pattern and commit over another, or, for a detach, record the one it
+    // loaded as the pattern the piece runs on. Under a pin that is refused
+    // below as a move; an unpinned change, which adopts whatever it finds,
+    // reads again, a bounded number of times.
+    const anyPin = pins.expectedPattern !== undefined ||
+      pins.expectedRevision !== undefined;
+    let previous: CurrentPatternOrPointer;
+    let expected: PieceSourceSnapshot | undefined;
+    for (let attempt = 1;; attempt++) {
+      previous = await this.#loadCurrentPatternOrPointer({
+        repairCache: options.repairCache,
+      });
+      expected = getPieceSourceSnapshot(
+        this.#cell,
+        this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
+      );
+      if (
+        anyPin || expected === undefined ||
+        sameSourcePattern(previous.ref, expected.pattern)
+      ) {
+        break;
+      }
+      if (attempt >= SOURCE_BASIS_READS) throw new PieceSourceMovedError();
+    }
     const previousRef = previous.ref;
     // Why the load failed is in no review, since a review has to read the
     // same on the call that confirms it.
@@ -4996,10 +5037,6 @@ export class PieceController<T = unknown> {
         previous.failure,
       ]);
     }
-    const expected = getPieceSourceSnapshot(
-      this.#cell,
-      this.#pieces.runtime.runner.sessionPatternPointerFor(this.#cell),
-    );
     if (expected === undefined) {
       throw new Error("piece missing source state");
     }
@@ -5017,6 +5054,13 @@ export class PieceController<T = unknown> {
     }
     const pinnedRevision = pins.expectedRevision;
     assertRevisionPin(expected, pinnedRevision, "change");
+    if (anyPin && !sameSourcePattern(previousRef, expected.pattern)) {
+      throw new PieceSourceChangedError(
+        `The piece moved to ${expected.pattern.identity}#` +
+          `${expected.pattern.symbol} while this change loaded ` +
+          `${previousRef.identity}#${previousRef.symbol}.`,
+      );
+    }
     // What a pinned caller proved the piece runs: past the checks above it is
     // the snapshot's pattern, which a move inside the write is refused off.
     const proved = pinned === undefined && pinnedRevision === undefined
@@ -5378,13 +5422,16 @@ export class PieceController<T = unknown> {
       if (expected.origin === null) {
         throw new Error("piece is not following a source");
       }
-      // A detach keeps the pattern the piece runs.
+      // A detach keeps the pattern the piece runs: the snapshot's, which
+      // the transaction checks again, and which the basis matched with the
+      // pattern it loaded.
+      const kept = expected.pattern;
       const baseline = await preparePinnedBaseline(
         this.#pieces.runtime,
         this.#cell,
         expected,
         proved,
-        { candidateIdentity: previousRef.identity },
+        { candidateIdentity: kept.identity },
       );
       const transition = pieceSourceTransition(
         expected,
@@ -5406,7 +5453,7 @@ export class PieceController<T = unknown> {
               this.#pieces.runtime,
               this.#cell,
               tx,
-              previousRef,
+              kept,
               transition,
             );
             return true;
