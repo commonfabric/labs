@@ -1,6 +1,6 @@
 /**
  * Reports the repository's whole coverage debt and which way it is moving,
- * from what each day's `main` runs measured.
+ * from what each day's runs of its default branch measured.
  *
  * The headline is the count of uncovered lines the newest qualifying run
  * measured. Under it is the median day's change over the recent window, which
@@ -70,8 +70,8 @@ export const COVERAGE_STALE_DAYS = 5;
 
 /**
  * How often the tile looks for a landing. The figure it reports cannot exist
- * until the `main` run for a landed commit has finished and the relay has
- * stored that run's coverage measurements, which takes longer than this, so
+ * until the default branch's run for a landed commit has finished and the relay
+ * has stored that run's coverage measurements, which takes longer than this, so
  * five minutes tracks the number about as closely as the number can be known.
  * A refresh that finds nothing new costs a listing of the store for each of
  * today and yesterday, and a reading of the shared run lists, which the
@@ -181,7 +181,7 @@ export function coverageDebtView(
       status: "unknown",
       value: "—",
       sub: samples.length === 0
-        ? "no main run has measured coverage yet"
+        ? "no run has measured coverage yet"
         : "not enough history for a direction yet",
     };
   }
@@ -212,9 +212,10 @@ export function coverageDebtView(
 
 /**
  * Returns where to read whether the runs of the workflow that writes
- * `dataset`'s coverage measurements passed: its `main` runs through `lists`,
- * the dashboard's shared lists of workflow runs, and one run by its id, with
- * `request`, which defaults to the dashboard's own GitHub client.
+ * `dataset`'s coverage measurements passed: the runs of its default branch
+ * through `lists`, the dashboard's shared lists of workflow runs, and one run
+ * by its id, with `request`, which defaults to the dashboard's own GitHub
+ * client.
  */
 export function coverageRunsOf(
   dataset: CiDataset,
@@ -225,8 +226,8 @@ export function coverageRunsOf(
     list: (since) =>
       lists.runs(request, dataset.repo, dataset.coverageWorkflow, {
         reader: `${dataset.name} coverage debt`,
-        wants: (run) => run.head_branch === "main",
-        recheck: [{ branch: "main" }],
+        wants: (run) => run.head_branch === dataset.defaultBranch,
+        recheck: [{ branch: dataset.defaultBranch }],
         until: (run) => Date.parse(run.created_at) < since,
       }),
     get: (id) => runById<GitHubRun>(request, dataset.repo, id),

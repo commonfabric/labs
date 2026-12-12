@@ -80,7 +80,7 @@ export interface CiDataset {
    */
   defaultBranch: string;
 
-  /** The workflow whose runs on `main` upload coverage measurements. */
+  /** The workflow whose runs on `defaultBranch` upload coverage measurements. */
   coverageWorkflow: string;
 
   /**

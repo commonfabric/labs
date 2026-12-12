@@ -1037,10 +1037,10 @@ export async function main(
   const suites = await repository.topology(root);
   const { placed, unplaced } = locateSurfaces(suites, folded.surfaces);
   // A test renamed or deleted in a file the tree still holds is placed by
-  // that file, so it is `main` having stopped recording it that says it
-  // is gone. It is left out of the manifest, where it would be neither
-  // run nor able to record the passes that would lower its flake share,
-  // and its state stays in the aggregate until `departed` drops it.
+  // that file, so it is the default branch having stopped recording it that
+  // says it is gone. It is left out of the manifest, where it would be
+  // neither run nor able to record the passes that would lower its flake
+  // share, and its state stays in the aggregate until `departed` drops it.
   const stopped = vanished(folded.states, placed);
   // A test the tree no longer holds leaves the aggregate here rather
   // than being carried and rescored for the rest of the store's life.
@@ -1075,8 +1075,8 @@ export async function main(
     calibration: calibrate(observed, dials, folded.aggregate.hooks),
   });
   // What the coverage gate compares a pull request against. The full run on
-  // `main` writes the counts as measurements, which the fold passes over,
-  // so they are collected beside it.
+  // the default branch writes the counts as measurements, which the fold
+  // passes over, so they are collected beside it.
   // Ordered by attempt, stably, so that of two attempts stamped with one
   // start the later is the one kept.
   manifest.coverageBaselines = mergeBaselines(

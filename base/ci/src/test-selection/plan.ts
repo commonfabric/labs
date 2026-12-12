@@ -39,8 +39,8 @@ export type SelectionReason =
   | "full";
 
 /**
- * How much of the corpus a plan runs, which is the whole of the
- * difference between what a pull request runs and what `main` runs.
+ * How much of the corpus a plan runs, which is the whole of the difference
+ * between what a pull request runs and what the default branch runs.
  *
  * `budgeted` spends a bounded amount on the tests worth the most, which
  * is the four passes below. `everything` runs the corpus it was given,

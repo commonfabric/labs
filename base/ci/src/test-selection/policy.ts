@@ -59,9 +59,9 @@ export interface ChosenDials {
   readonly LANE_SAFETY_SECONDS: number;
 
   /**
-   * What a lane of the full run on `main` is packed to finish inside.
-   * `main` makes no promise about a first answer the way a pull request
-   * does, so this is chosen for how many jobs the run should take rather
+   * What a lane of the full run on the default branch is packed to finish
+   * inside. That run makes no promise about a first answer the way a pull
+   * request does, so this is chosen for how many jobs the run should take rather
    * than for how long anybody waits.
    */
   readonly FULL_LANE_BOUND_SECONDS: number;
@@ -143,7 +143,7 @@ export interface ChosenDials {
    */
   readonly NEW_REAL_TEST_FAILURE_WEIGHT_PR: number;
 
-  /** What a new real test failure on `main` counts for. */
+  /** What a new real test failure on the default branch counts for. */
   readonly NEW_REAL_TEST_FAILURE_WEIGHT_MAIN: number;
 
   /** Distinct sources at which `breadth` reaches half its ceiling. */

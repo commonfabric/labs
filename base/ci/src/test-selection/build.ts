@@ -150,10 +150,10 @@ export interface AggregateState {
   states: Record<string, IdentityState>;
 
   /**
-   * The file each identity's records from `main` named, by identity key,
-   * for the identities whose records from `main` named one at all. No
-   * other record says where an identity runs. Everything else about an
-   * identity's surface follows from the identity, and an identity absent
+   * The file each identity's records from the default branch named, by
+   * identity key, for the identities whose records from there named one at
+   * all. No other record says where an identity runs. Everything else about
+   * an identity's surface follows from the identity, and an identity absent
    * here is its own invocation unit.
    *
    * Carried so that a manifest holds every identity the aggregate scores
@@ -411,15 +411,15 @@ export function parseAggregate(
     readCostsForward(identity);
     readNewRealTestFailuresForward(identity);
     readFailuresForward(identity);
-    // An aggregate written before failures on `main` were counted apart
-    // does not say which of its failures were there. That count is read
-    // as empty, so the last failure comes from the disagreements alone
-    // until `main` fails the test again.
+    // An aggregate written before failures on the default branch were counted
+    // apart does not say which of its failures were there. That count is read
+    // as empty, so the last failure comes from the disagreements alone until
+    // the default branch fails the test again.
     if (!isObjectNotArray(identity.mainFailuresByDay)) {
       identity.mainFailuresByDay = {};
     }
     // Only what reads as a day is kept, and the next record of the
-    // identity on `main` adds to it.
+    // identity on the default branch adds to it.
     const held: unknown = identity.ordersOnMain;
     const days = Array.isArray(held) ? held.filter(isDay) : [];
     if (days.length > 0) identity.ordersOnMain = latestOrdersOnMain([], days);
@@ -816,21 +816,21 @@ export function locateSurfaces(
 }
 
 /**
- * The placed identities `main` has stopped recording in a unit it still
- * runs, which are tests the unit no longer holds under those names.
+ * The placed identities the default branch has stopped recording in a unit it
+ * still runs, which are tests the unit no longer holds under those names.
  *
- * `main` runs every unit the tree holds, each one whole, and records every
- * test a run reaches, skipped or not. A push to `main` shuffles its tests in
- * the order its seed names, which is the date of the commit it tests, so a
- * later order is a later tree. Only pushes count, since the run of the next
- * day's order runs an earlier tree in a later order. A test `main` has not
- * recorded in `MAIN_ORDERS_COUNTED` orders in which it recorded others of
- * its unit, all later than the last order it recorded the test in, has been
- * renamed or deleted, with an alias line or without one; so has a test it
- * has never recorded while recording others of its unit in that many orders.
- * A branch that has not yet taken the change goes on recording the old name,
- * and those records do not bring the name back; a push to `main` that
- * records it does.
+ * The default branch runs every unit the tree holds, each one whole, and
+ * records every test a run reaches, skipped or not. A push to it shuffles its
+ * tests in the order its seed names, which is the date of the commit it tests,
+ * so a later order is a later tree. Only pushes count, since the run of the
+ * next day's order runs an earlier tree in a later order. A test the default
+ * branch has not recorded in `MAIN_ORDERS_COUNTED` orders in which it recorded
+ * others of its unit, all later than the last order it recorded the test in,
+ * has been renamed or deleted, with an alias line or without one; so has a
+ * test it has never recorded while recording others of its unit in that many
+ * orders. Another branch that has not yet taken the change goes on recording
+ * the old name, and those records do not bring the name back; a push to the
+ * default branch that records it does.
  *
  * More than one order, because a run that stops part way through a unit
  * records only the tests it reached, and every run in one order can stop
@@ -851,10 +851,10 @@ export function vanished(
   states: ReadonlyMap<string, IdentityState>,
   surfaces: ReadonlyMap<string, Surface>,
 ): Set<string> {
-  // The last order `main` recorded each name or anything inside it in, and
-  // every order it recorded anything in, by unit, each as the day its seed
-  // names. No order at all is the empty string, which sorts before every
-  // day.
+  // The last order the default branch recorded each name or anything inside
+  // it in, and every order it recorded anything in, by unit, each as the day
+  // its seed names. No order at all is the empty string, which sorts before
+  // every day.
   type Runs = { days: Set<string>; names: Map<string, string> };
   const units = new Map<string, Runs>();
   const placedIn = new Map<string, { runs: Runs; name: string }>();
@@ -898,8 +898,8 @@ export function vanished(
  *
  * Two things have to hold before one is dropped, and neither is enough
  * alone. The tree has lost it: no suite claims it at all, or it is in
- * `stopped`, the identities `vanished` finds `main` has stopped recording in
- * a unit it still runs. An identity two suites both claim is a topology
+ * `stopped`, the identities `vanished` finds the default branch has stopped
+ * recording in a unit it still runs. An identity two suites both claim is a topology
  * defect over a test the tree holds twice, and is not here. And no run of it
  * has been recorded inside the longest window a state keeps counters for,
  * which is what `lastRun` having no answer says: the default branch runs
@@ -1006,9 +1006,9 @@ export function lastRun(state: IdentityState): string | undefined {
 }
 
 /**
- * The last day this identity is known to have failed on `main`, for
- * whatever reason, or to have disagreed with itself anywhere. A failure on
- * a pull request or a workstation counts only as part of a disagreement,
+ * The last day this identity is known to have failed on the default branch,
+ * for whatever reason, or to have disagreed with itself anywhere. A failure
+ * on a pull request or a workstation counts only as part of a disagreement,
  * since on its own it may be the change being worked on breaking the
  * test. A test held back has a disagreement inside the flake window, so it
  * always has an answer here.
@@ -1206,14 +1206,14 @@ function absorb(into: Contributions, batch: Contributions): void {
  *
  * Only the default branch says which tests exist and where each one
  * lives: the identities a fold holds, and the file each one's records
- * named, come from `main`'s records alone. A workstation or a pull
+ * named, come from that branch's records alone. A workstation or a pull
  * request may be running a tree that adds, renames, or moves tests, and
  * a manifest that took its word would describe that tree rather than the
  * one the lanes run. So a record from anywhere else is evidence about an
- * identity whose `main` record the fold has already folded, and about
- * nothing else, which is what `foldObservations` holds every batch to. A
- * test a change adds enters once `main` records it, which is once the
- * change lands.
+ * identity whose record from the default branch the fold has already folded,
+ * and about nothing else, which is what `foldObservations` holds every batch
+ * to. A test a change adds enters once the default branch records it, which
+ * is once the change lands.
  */
 export class Fold {
   readonly #states: Map<string, IdentityState>;
@@ -1275,11 +1275,11 @@ export class Fold {
       ]),
     );
     this.#resolved = resolveHistory(this.#states, files, resolver);
-    // A record from `main` produces a state and a surface together, and
-    // no other record produces either, so an identity the aggregate holds
-    // a state for has a surface, and the file its records from `main`
-    // named is the only part of that surface the identity does not
-    // already say. Seeding these is what makes the manifest hold
+    // A record from the default branch produces a state and a surface
+    // together, and no other record produces either, so an identity the
+    // aggregate holds a state for has a surface, and the file its records
+    // from the default branch named is the only part of that surface the
+    // identity does not already say. Seeding these is what makes the manifest hold
     // every identity the aggregate scores rather than the ones whose
     // records this run happened to read.
     this.#held = noContributions();
@@ -1398,7 +1398,7 @@ export class Fold {
    * evidence pass and the final classification pass. A later batch must
    * be later than every earlier one, because the rules that decide
    * whether a failure is a new real test failure look backwards at what
-   * `main` last said and forwards at what it says next.
+   * the default branch last said and forwards at what it says next.
    *
    * The batch lands whole or not at all: what the reports give is held
    * aside until the last of them has arrived, and a read that fails part

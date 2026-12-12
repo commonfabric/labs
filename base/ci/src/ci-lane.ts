@@ -884,8 +884,8 @@ export function batchesOf(
   // Both orders are the tree's rather than the packer's, so what a
   // runner is handed is decided by which units are in the batch and
   // never by which pass put them there. A test that leans on running
-  // after a sibling then behaves the same on `main` as on a pull
-  // request, rather than passing in whichever mode happened to order
+  // after a sibling then behaves the same on the default branch as on a
+  // pull request, rather than passing in whichever mode happened to order
   // them the way it wanted.
   const enumerated = new Map<string, number>();
   for (const suite of suites) {

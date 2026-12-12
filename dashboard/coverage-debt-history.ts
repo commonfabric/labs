@@ -1,9 +1,9 @@
 /**
- * Collects what each day's `main` runs measured for the repository's whole
- * coverage debt, so a tile can chart the direction it has moved in.
+ * Collects what each day's runs of a repository's default branch measured for
+ * its whole coverage debt, so a tile can chart the direction it has moved in.
  *
- * The number comes from the coverage measurements the full run on `main`
- * writes into the test-run record store, whose `workspace` group is the
+ * The number comes from the coverage measurements the full run on the default
+ * branch writes into the test-run record store, whose `workspace` group is the
  * repository-wide total. `docs/development/COVERAGE.md` describes how the
  * groups are counted. The store keeps every run's measurements, and the
  * collection keeps what it has read on disk, a day at a time.
@@ -17,18 +17,19 @@
  * measured through tests that failed or never ran, and reads high by however
  * much those tests would have covered, which can be thousands of lines. A run
  * whose compile byte cache missed covers branches that only a cold compile
- * reaches, which lowers its debt. A run that is not a run of `main` measured
- * code `main` does not carry. A run created more than a day before the day an
- * attempt of it is filed under measured a commit of an earlier day. And a run
- * that recorded no repository-wide figure measured nothing this can use.
+ * reaches, which lowers its debt. A run that is not a run of the default
+ * branch measured code that branch does not carry. A run created more than a
+ * day before the day an attempt of it is filed under measured a commit of an
+ * earlier day. And a run that recorded no repository-wide figure measured
+ * nothing this can use.
  *
  * The store does not say whether a run passed, so that comes from the
- * dashboard's shared lists of workflow runs, which carry each `main` run's
- * latest attempt and how it concluded, back to a day before the oldest day
- * read; a run they do not hold does not qualify. Where an object comes from
- * an attempt newer than the one the lists hold, GitHub's record of that one
- * run is read instead. An object from an attempt that a later attempt of its
- * run has replaced is passed over.
+ * dashboard's shared lists of workflow runs, which carry the latest attempt of
+ * each run of the default branch and how it concluded, back to a day before
+ * the oldest day read; a run they do not hold does not qualify. Where an
+ * object comes from an attempt newer than the one the lists hold, GitHub's
+ * record of that one run is read instead. An object from an attempt that a
+ * later attempt of its run has replaced is passed over.
  *
  * An attempt is filed under the day it started, and its measurements reach the
  * store when the run has finished, so yesterday can still gain some; a day
@@ -65,7 +66,7 @@ const FETCH_CONCURRENCY = 8;
 
 const DAY_MS = 86_400_000;
 
-/** What one day's `main` runs measured. */
+/** What one day's runs of the default branch measured. */
 export interface CoverageDebtSample {
   /** The UTC day, as `YYYY-MM-DD`. */
   day: string;
@@ -100,8 +101,8 @@ export type CoverageRunState = Pick<
  */
 export interface CoverageRunLookup {
   /**
-   * Returns the `main` runs of the workflow that writes the coverage
-   * measurements, every one created at or after `since`, a time in
+   * Returns the default branch's runs of the workflow that writes the
+   * coverage measurements, every one created at or after `since`, a time in
    * milliseconds, among them.
    */
   list(since: number): Promise<readonly CoverageRunState[]>;
@@ -132,10 +133,10 @@ interface StoredDay {
   pending?: true;
 
   /**
-   * For a pending day, the `main` figure each object it has opened holds, or
-   * `null` for one that holds none, by object name. An object's contents
-   * never change once stored, so a later read opens only the objects that are
-   * new.
+   * For a pending day, the default branch's figure each object it has opened
+   * holds, or `null` for one that holds none, by object name. An object's
+   * contents never change once stored, so a later read opens only the objects
+   * that are new.
    */
   figures?: Record<string, number | null>;
 }
@@ -322,9 +323,9 @@ function uploadOf(objectName: string): Upload | undefined {
 }
 
 /**
- * Helper for `readDay()`, which returns the `main` figure one object holds,
- * whether or not the attempt that wrote it passed, or `undefined` for none.
- * Where the object holds several, the last one stands, as with the records
+ * Helper for `readDay()`, which returns the figure of `defaultBranch` one
+ * object holds, whether or not the attempt that wrote it passed, or
+ * `undefined` for none. Where the object holds several, the last one stands, as with the records
  * of one report.
  */
 async function figureOf(
@@ -422,7 +423,7 @@ export async function refreshCoverageDebt(options: {
   runs: CoverageRunLookup;
   store: CoverageDebtStore;
 
-  /** The branch whose runs' figures count. */
+  /** The repository's default branch, whose runs' figures alone count. */
   defaultBranch: string;
 }): Promise<CoverageDebtHistory> {
   const { store, source } = options;
