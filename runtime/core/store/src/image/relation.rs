@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     mem::size_of_val,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError, TryLockError, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
@@ -93,7 +93,7 @@ type IndexEdit = (Slot, Option<IndexKeys>, Option<IndexKeys>);
 
 /// Holds the predecessor's cache and the edits needed to reuse it.
 struct OrderPatch {
-    base: Arc<Allocation<OnceLock<OrderedIndex>>>,
+    base: Option<Arc<Allocation<OrderState>>>,
     edits: Box<[IndexEdit]>,
 }
 
@@ -109,30 +109,56 @@ impl OrderPatch {
                 .sum::<usize>()
     }
 
-    fn apply(&self, arena: &MemoryAccounting, base: &OrderedIndex) -> OrderedIndex {
-        let mut order = base.clone();
+    fn apply(&self, arena: &MemoryAccounting, order: &mut OrderedIndex) {
         for (slot, before, after) in &self.edits {
             order.replace(arena, *slot, before.clone(), after.clone());
         }
-        order
     }
+}
+
+impl Drop for OrderPatch {
+    fn drop(&mut self) {
+        // A paused builder can leave an arbitrarily long chain of edits.
+        let mut base = self.base.take();
+        while let Some(mut state) = base.and_then(Arc::into_inner) {
+            let pending = state
+                .patch
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(mut patch) = pending
+                .take()
+                .and_then(|pending| Arc::into_inner(pending.patch))
+            else {
+                break;
+            };
+            base = patch.base.take();
+        }
+    }
+}
+
+struct PendingOrder {
+    patch: Arc<Allocation<OrderPatch>>,
+    blocked_on: Option<Weak<Allocation<OrderState>>>,
 }
 
 /// Coordinates lazy construction among readers independently of publication.
 struct OrderState {
-    index: Arc<Allocation<OnceLock<OrderedIndex>>>,
-    patch: Mutex<Option<Arc<Allocation<OrderPatch>>>>,
+    index: OnceLock<OrderedIndex>,
+    patch: Mutex<Option<PendingOrder>>,
 }
 
 impl OrderState {
     fn new(arena: &MemoryAccounting, patch: Option<OrderPatch>) -> Arc<Allocation<Self>> {
         let patch = patch.map(|patch| {
             let buffers = patch.buffers();
-            arena.allocate(patch, buffers)
+            PendingOrder {
+                patch: arena.allocate(patch, buffers),
+                blocked_on: None,
+            }
         });
         arena.allocate(
             Self {
-                index: arena.allocate(OnceLock::new(), 0),
+                index: OnceLock::new(),
                 patch: Mutex::new(patch),
             },
             0,
@@ -147,25 +173,88 @@ impl OrderState {
         if let Some(index) = self.index.get() {
             return index;
         }
-        let mut patch = self.patch.lock().expect("Ordered index state is available");
-        self.index.get_or_init(|| {
-            patch
-                .take()
-                .and_then(|patch| patch.base.get().map(|base| patch.apply(arena, base)))
+        let mut pending = self.patch.lock().expect("Ordered index state is available");
+        let index = self.index.get_or_init(|| {
+            pending
+                .as_ref()
+                .and_then(|pending| {
+                    Self::apply_patches(arena, &pending.patch, true)
+                        .expect("Waits for predecessor builders")
+                })
                 .unwrap_or_else(build)
-        })
+        });
+        *pending = None;
+        index
     }
 
     fn inherit(&self, arena: &MemoryAccounting) {
-        // A window inside this lock owns construction and can use the same patch.
-        if self.index.get().is_none()
-            && let Ok(mut pending) = self.patch.try_lock()
-            && let Some(patch) = pending.as_ref()
-            && let Some(base) = patch.base.get()
-        {
-            self.index.get_or_init(|| patch.apply(arena, base));
-            *pending = None;
+        if self.index.get().is_some() {
+            return;
         }
+        let Ok(mut pending) = self.patch.try_lock() else {
+            return;
+        };
+        let Some(edits) = pending.as_mut() else {
+            return;
+        };
+        match Self::apply_patches(arena, &edits.patch, false) {
+            Ok(index) => {
+                if let Some(index) = index {
+                    self.index.get_or_init(|| index);
+                }
+                // When every predecessor is still cold, the next window builds this root.
+                *pending = None;
+            }
+            Err(builder) => edits.blocked_on = Some(builder),
+        }
+    }
+
+    /// Applies pending edits in commit order from the nearest initialized index.
+    /// Returns the busy predecessor when publication encounters a reader.
+    fn apply_patches(
+        arena: &MemoryAccounting,
+        patch: &Arc<Allocation<OrderPatch>>,
+        wait: bool,
+    ) -> std::result::Result<Option<OrderedIndex>, Weak<Allocation<Self>>> {
+        let mut newer = Vec::new();
+        let mut patch = patch.clone();
+        let mut order = loop {
+            let base = patch.base.as_ref().expect("Patch base");
+            if let Some(order) = base.index.get() {
+                break order.clone();
+            }
+            let guard = if wait {
+                base.patch.lock().expect("Ordered index state is available")
+            } else if let Ok(guard) = base.patch.try_lock() {
+                guard
+            } else {
+                return Err(Arc::downgrade(base));
+            };
+            if let Some(order) = base.index.get() {
+                break order.clone();
+            }
+            let Some(pending) = guard.as_ref() else {
+                return Ok(None);
+            };
+            // A chain can grow while a reader is paused. Check that builder
+            // directly so each publication does constant work during the pause.
+            if !wait
+                && let Some(blocked_on) = &pending.blocked_on
+                && let Some(builder) = blocked_on.upgrade()
+                && matches!(builder.patch.try_lock(), Err(TryLockError::WouldBlock))
+            {
+                return Err(blocked_on.clone());
+            }
+            let next = pending.patch.clone();
+            drop(guard);
+            newer.push(patch);
+            patch = next;
+        };
+        patch.apply(arena, &mut order);
+        for patch in newer.iter().rev() {
+            patch.apply(arena, &mut order);
+        }
+        Ok(Some(order))
     }
 
     fn bytes(&self) -> usize {
@@ -173,12 +262,17 @@ impl OrderState {
             .patch
             .lock()
             .expect("Ordered index state is available")
-            .clone();
-        self.index.bytes()
-            + self.index.get().map_or(0, OrderedIndex::bytes)
-            + patch.as_ref().map_or(0, |patch| {
-                patch.bytes() + patch.base.bytes() + patch.base.get().map_or(0, OrderedIndex::bytes)
-            })
+            .as_ref()
+            .map(|pending| pending.patch.clone());
+        let mut bytes = self.index.get().map_or(0, OrderedIndex::bytes);
+        let mut pending = patch;
+        while let Some(patch) = pending {
+            let base = patch.base.as_ref().expect("Patch base");
+            let state = base.patch.lock().expect("Ordered index state is available");
+            bytes += patch.bytes() + base.bytes() + base.index.get().map_or(0, OrderedIndex::bytes);
+            pending = state.as_ref().map(|pending| pending.patch.clone());
+        }
+        bytes
     }
 }
 
@@ -319,6 +413,14 @@ impl RelationImage {
 
     /// Returns slots in a kernel-approved visibility class and key range.
     pub fn window(&self, window: Window<'_>) -> Result<Vec<Slot>> {
+        self.window_with_scan(window, || {})
+    }
+
+    pub(super) fn window_with_scan(
+        &self,
+        window: Window<'_>,
+        on_scan: impl FnOnce(),
+    ) -> Result<Vec<Slot>> {
         self.touch();
         let position = self.index_position(window.index)?;
         let layout = &self.layout.indexes[position];
@@ -328,6 +430,7 @@ impl RelationImage {
         }
         let state = &self.indexes[position];
         let order = state.order.get_or_build(&self.arena, || {
+            on_scan();
             let mut order = OrderedIndex::default();
             for slot in self.slots() {
                 let key = self.slot_keys(slot, layout, state);
@@ -460,7 +563,7 @@ impl RelationImage {
                 state.order = OrderState::new(
                     &self.arena,
                     Some(OrderPatch {
-                        base: previous.order.index.clone(),
+                        base: Some(previous.order.clone()),
                         edits,
                     }),
                 );

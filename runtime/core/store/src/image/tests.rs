@@ -140,6 +140,97 @@ fn column_encodings_round_trip_present_values_and_independent_labels() {
     assert_eq!(arena.total_bytes(), 0);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn store_39_windows_apply_both_commits_after_a_paused_index_build() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    const ORDERED: Index = Index::Declared(1);
+    const SCORE: u32 = 7;
+    let positions = Positions::default();
+    let mut image = MemoryImage::new(positions.clone());
+    let spec = RelationColumnSpec {
+        fields: BTreeMap::from([(SCORE, FieldKind::Value(Kind::Int))]),
+        indexes: BTreeMap::from([(
+            ORDERED,
+            vec![OrderKey {
+                column: OrderColumn::Field(SCORE),
+                descending: false,
+            }],
+        )]),
+    };
+    let ordered_row = |number, score| Row {
+        id: id(number),
+        fields: BTreeMap::from([(SCORE, Value::Int(score))]),
+        visibility: BTreeMap::from([(ORDERED, 0)]),
+        ..Row::default()
+    };
+    let loaded = image
+        .accounting()
+        .build_relation(RELATION, &spec, [ordered_row(1, 10), ordered_row(2, 20)])
+        .unwrap();
+    image.install_relation(loaded, &positions, &[]).unwrap();
+    let reader = image.reader();
+    let initial = reader.durable();
+    let window = || Window {
+        index: ORDERED,
+        class: 0,
+        prefix: &[],
+        reverse: false,
+        limit: 10,
+    };
+    let upsert = |number, score| RowChange::Upsert {
+        relation: RELATION,
+        row: Box::new(ordered_row(number, score)),
+    };
+    thread::scope(|scope| {
+        let (paused, entered) = mpsc::channel();
+        let (resume, released) = mpsc::channel();
+        let (committed, observed) = mpsc::channel();
+        let builder = scope.spawn(move || {
+            initial
+                .relation(RELATION)
+                .unwrap()
+                .window_with_scan(window(), || {
+                    paused.send(()).unwrap();
+                    released.recv().unwrap();
+                })
+                .unwrap()
+        });
+        entered.recv().unwrap();
+        scope.spawn(move || {
+            for (batch, change) in [(1, upsert(1, 30)), (2, upsert(3, 25))] {
+                image
+                    .sequence(DeltaBatch {
+                        positions: PositionDelta {
+                            batch,
+                            ..PositionDelta::default()
+                        },
+                        changes: vec![change],
+                    })
+                    .unwrap();
+                image.publish_durable();
+            }
+            committed.send(()).unwrap();
+        });
+        let result = observed.recv_timeout(Duration::from_secs(5));
+        resume.send(()).unwrap();
+        result.unwrap();
+        assert_eq!(builder.join().unwrap(), [Slot(0), Slot(1)]);
+
+        let newest = reader.durable();
+        assert_eq!(newest.positions().batch, 2);
+        let slots = newest
+            .relation(RELATION)
+            .unwrap()
+            .window_with_scan(window(), || {
+                panic!("A completed predecessor supplies the index")
+            })
+            .unwrap();
+        assert_eq!(slots, [Slot(1), Slot(2), Slot(0)]);
+    });
+}
+
 #[test]
 fn path_copies_preserve_a_historical_map_through_mixed_insertions_and_removals() {
     let arena = MemoryAccounting::default();

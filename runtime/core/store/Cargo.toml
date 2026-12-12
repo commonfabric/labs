@@ -9,6 +9,7 @@ default = ["server"]
 server = ["dep:libsqlite3-sys", "dep:rusqlite", "dep:sha2"]
 
 [dependencies]
+arc-swap = "1.9"
 commonfabric-core-ir = { path = "../ir" }
 commonfabric-core-kernel = { path = "../kernel" }
 commonfabric-core-oplib = { path = "../oplib" }
