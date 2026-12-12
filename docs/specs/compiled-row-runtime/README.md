@@ -16,6 +16,10 @@ to this engine once, and data is carried for a few kinds of pattern on a
 best effort, as [Lifecycle and migration](13-lifecycle-and-migration.md)
 describes. Nothing in the design exists to make that move easier.
 
+[The explainer](explainer.html) is one illustrated page for a reader who
+wants the whole design before reading a module. It summarizes these
+documents, and where the two differ the modules are right.
+
 The reason for a replacement is where the time goes. The profiles on record
 attribute about 0.1% of CPU time to a pattern's own JavaScript
 ([Topic creation](../../history/development/performance/2026-08-topics-create-off-screen.md),
