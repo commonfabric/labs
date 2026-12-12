@@ -68,18 +68,45 @@ pub(crate) struct DatabaseIdentity {
 
 impl Database {
     pub(super) fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
+        let db = Self::connect(path, flags)?;
+        db.configure()?;
+        Ok(db)
+    }
+
+    /// SQLite keeps its WAL index in memory when it is the first opener of
+    /// a read-only shared-memory file. A missing index needs normal recovery.
+    pub(super) fn open_lease(path: &Path) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+        #[cfg(unix)]
+        if crate::park::lock::sidecar(path, "-shm").try_exists()? {
+            use std::os::unix::ffi::{OsStrExt, OsStringExt};
+            let mut uri = b"file:".to_vec();
+            for &byte in path.as_os_str().as_bytes() {
+                match byte {
+                    b'%' => uri.extend_from_slice(b"%25"),
+                    b'?' => uri.extend_from_slice(b"%3F"),
+                    b'#' => uri.extend_from_slice(b"%23"),
+                    _ => uri.push(byte),
+                }
+            }
+            uri.extend_from_slice(b"?readonly_shm=1");
+            // The first pragma parses the schema. Simultaneous parses contend
+            // on SQLite's process-wide allocator mutex at every allocation.
+            static SCHEMA: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = SCHEMA.lock().unwrap_or_else(|error| error.into_inner());
+            return Self::open(
+                Path::new(&std::ffi::OsString::from_vec(uri)),
+                flags | OpenFlags::SQLITE_OPEN_URI,
+            );
+        }
+        Self::open(path, flags)
+    }
+
+    pub(super) fn connect(path: &Path, flags: OpenFlags) -> Result<Self> {
         probe::register()?;
         let before = probe::io_counts()[0];
         let db = Connection::open_with_flags_and_vfs(path, flags, probe::VFS)?;
         db.busy_timeout(Duration::from_secs(2))?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.pragma_update(None, "wal_autocheckpoint", 0)?;
-        db.pragma_update(None, "mmap_size", 0)?;
-        #[cfg(target_os = "macos")]
-        {
-            db.pragma_update(None, "fullfsync", true)?;
-            db.pragma_update(None, "checkpoint_fullfsync", true)?;
-        }
         let pages_read = probe::take_page_reads(&db)?;
         let bytes_read = probe::io_counts()[0].wrapping_sub(before);
         let authorizing_read = Arc::new(AtomicBool::new(false));
@@ -106,6 +133,20 @@ impl Database {
         })
     }
 
+    pub(super) fn configure(&self) -> Result<()> {
+        self.run(|db| {
+            db.pragma_update(None, "synchronous", "FULL")?;
+            db.pragma_update(None, "wal_autocheckpoint", 0)?;
+            db.pragma_update(None, "mmap_size", 0)?;
+            #[cfg(target_os = "macos")]
+            {
+                db.pragma_update(None, "fullfsync", true)?;
+                db.pragma_update(None, "checkpoint_fullfsync", true)?;
+            }
+            Ok(())
+        })
+    }
+
     pub(super) fn keep_wal_on_close(&self) -> Result<()> {
         self.db
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
@@ -123,17 +164,32 @@ impl Database {
         });
     }
 
-    pub(super) fn include_checkpoint_work(&self, checkpoint: Work) {
+    /// Keeps request counters separate from wake work, including on unwind.
+    pub(super) fn request_work<T>(&self, request: impl FnOnce() -> Result<T>) -> Result<(T, Work)> {
+        struct Restore<'a>(&'a Cell<Work>, Work);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(&self.work, self.work.take());
+        Ok((request()?, self.take_work()))
+    }
+
+    pub(super) fn include_work(&self, other: Work) {
         self.update(|work| {
-            work.rows_read += checkpoint.rows_read;
-            work.pages_read += checkpoint.pages_read;
-            work.bytes_read += checkpoint.bytes_read;
-            work.rows_written += checkpoint.rows_written;
-            work.bytes_written += checkpoint.bytes_written;
-            work.syncs += checkpoint.syncs;
-            work.full_syncs += checkpoint.full_syncs;
-            work.read_steps += checkpoint.read_steps;
-            work.read_sorts += checkpoint.read_sorts;
+            work.rows_read += other.rows_read;
+            work.pages_read += other.pages_read;
+            work.bytes_read += other.bytes_read;
+            work.wal_validation_bytes += other.wal_validation_bytes;
+            work.transactions += other.transactions;
+            work.rows_decoded += other.rows_decoded;
+            work.rows_written += other.rows_written;
+            work.bytes_written += other.bytes_written;
+            work.syncs += other.syncs;
+            work.full_syncs += other.full_syncs;
+            work.read_steps += other.read_steps;
+            work.read_sorts += other.read_sorts;
         });
     }
 

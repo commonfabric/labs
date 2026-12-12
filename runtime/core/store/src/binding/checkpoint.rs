@@ -1,11 +1,15 @@
-//! Runs checkpoints on a separate connection, with backpressure at high water.
+//! Runs passive WAL checkpoints on a shared pool and drains them at high water.
 
 #![forbid(unsafe_code)]
 
 use std::{
+    cell::RefCell,
     path::Path,
-    sync::mpsc::{self, SyncSender, TrySendError},
-    thread::{self, JoinHandle},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
+    },
+    thread,
 };
 
 use rusqlite::OpenFlags;
@@ -17,19 +21,57 @@ use super::{
 
 pub(super) const CHECKPOINT_PAGES: u32 = 128;
 pub(super) const BACKPRESSURE_PAGES: u32 = 512;
+const WORKERS: usize = 2;
 
-enum Request {
-    Passive,
-    Reset {
-        truncate: bool,
-        reply: SyncSender<Result<()>>,
-    },
-    Work(SyncSender<Work>),
+struct Connection {
+    db: Database,
+    error: Option<Error>,
+}
+
+struct Job {
+    connection: Box<Connection>,
+    reply: SyncSender<Box<Connection>>,
+}
+
+/// Only the store holding a connection can enqueue it, bounding the queue to
+/// one entry per active writer. Workers hold the queue lock only for dequeue.
+fn pool() -> Result<Sender<Job>> {
+    static POOL: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+    let mut pool = POOL.lock().map_err(|_| Error::CheckpointClosed)?;
+    if let Some(sender) = pool.as_ref() {
+        return Ok(sender.clone());
+    }
+    let (sender, receiver) = mpsc::channel::<Job>();
+    let receiver = Arc::new(Mutex::new(receiver));
+    for _ in 0..WORKERS {
+        let queue = receiver.clone();
+        thread::Builder::new()
+            .name("cf-store-checkpoint".into())
+            .spawn(move || {
+                loop {
+                    let next = queue.lock().expect("checkpoint queue").recv();
+                    let Ok(mut job) = next else { break };
+                    if let Err(error) =
+                        checkpoint(&job.connection.db, "PRAGMA wal_checkpoint(PASSIVE)")
+                    {
+                        job.connection.error = Some(error);
+                    }
+                    let _ = job.reply.send(job.connection);
+                }
+            })?;
+    }
+    *pool = Some(sender.clone());
+    Ok(sender)
+}
+
+enum State {
+    Ready(Box<Connection>),
+    Running(Receiver<Box<Connection>>),
 }
 
 pub(super) struct Checkpointer {
-    sender: Option<SyncSender<Request>>,
-    worker: Option<JoinHandle<()>>,
+    queue: Sender<Job>,
+    state: RefCell<State>,
 }
 
 impl Checkpointer {
@@ -38,95 +80,71 @@ impl Checkpointer {
         if managed {
             db.keep_wal_on_close()?;
         }
-        let (sender, receiver) = mpsc::sync_channel(1);
         #[cfg(all(test, unix))]
         crate::park::fault::wake("checkpoint worker startup")?;
-        let worker = thread::Builder::new()
-            .name("cf-store-checkpoint".into())
-            .spawn(move || {
-                let mut error = None;
-                while let Ok(request) = receiver.recv() {
-                    match request {
-                        Request::Passive => {
-                            if let Err(fault) = checkpoint(&db, "PRAGMA wal_checkpoint(PASSIVE)") {
-                                error = Some(fault);
-                            }
-                        }
-                        Request::Work(reply) => {
-                            let _ = reply.send(db.take_work());
-                        }
-                        Request::Reset { truncate, reply } => {
-                            let sql = if truncate {
-                                "PRAGMA wal_checkpoint(TRUNCATE)"
-                            } else {
-                                "PRAGMA wal_checkpoint(RESTART)"
-                            };
-                            let result = checkpoint(&db, sql);
-                            // A successful truncate also recovers from a previous
-                            // passive checkpoint error.
-                            let result = match (result, error.take()) {
-                                (Err(Error::CheckpointBusy), Some(error)) => Err(error),
-                                (result, _) => result,
-                            };
-                            let _ = reply.send(result);
-                        }
-                    }
-                }
-            })?;
         Ok(Self {
-            sender: Some(sender),
-            worker: Some(worker),
+            queue: pool()?,
+            state: RefCell::new(State::Ready(Box::new(Connection { db, error: None }))),
         })
     }
 
-    pub(super) fn passive(&self) {
-        match self
-            .sender
-            .as_ref()
-            .expect("live checkpoint worker")
-            .try_send(Request::Passive)
-        {
-            Ok(()) | Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
+    /// Coalesces requests while the connection is queued or in use.
+    pub(super) fn passive(&mut self) {
+        let state = self.state.get_mut();
+        if let State::Running(receiver) = state {
+            match receiver.try_recv() {
+                Ok(connection) => *state = State::Ready(connection),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+            }
         }
+        let (reply, receiver) = mpsc::sync_channel(1);
+        let State::Ready(connection) = std::mem::replace(state, State::Running(receiver)) else {
+            unreachable!()
+        };
+        // A disconnected pool drops the reply sender, so the next barrier
+        // reports CheckpointClosed without failing an already durable commit.
+        let _ = self.queue.send(Job { connection, reply });
+    }
+
+    /// Waits only for this store. Synchronous work uses its separate
+    /// connection directly so a busy reader cannot tie up a pool worker.
+    fn with_connection<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut state = self.state.borrow_mut();
+        if let State::Running(receiver) = &*state {
+            *state = State::Ready(receiver.recv().map_err(|_| Error::CheckpointClosed)?);
+        }
+        let State::Ready(connection) = &mut *state else {
+            unreachable!()
+        };
+        f(connection)
     }
 
     pub(super) fn take_work(&self) -> Result<Work> {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .as_ref()
-            .expect("live checkpoint worker")
-            .send(Request::Work(sender))
-            .map_err(|_| Error::CheckpointClosed)?;
-        receiver.recv().map_err(|_| Error::CheckpointClosed)
+        self.with_connection(|connection| Ok(connection.db.take_work()))
     }
 
     pub(super) fn truncate(&self) -> Result<()> {
-        self.reset(true)
+        self.reset("PRAGMA wal_checkpoint(TRUNCATE)")
     }
 
     pub(super) fn restart(&self) -> Result<()> {
-        self.reset(false)
+        self.reset("PRAGMA wal_checkpoint(RESTART)")
     }
 
-    fn reset(&self, truncate: bool) -> Result<()> {
-        let (sender, receiver) = mpsc::sync_channel(1);
-        self.sender
-            .as_ref()
-            .expect("live checkpoint worker")
-            .send(Request::Reset {
-                truncate,
-                reply: sender,
-            })
-            .map_err(|_| Error::CheckpointClosed)?;
-        receiver.recv().map_err(|_| Error::CheckpointClosed)?
+    fn reset(&self, sql: &str) -> Result<()> {
+        self.with_connection(|connection| {
+            match (checkpoint(&connection.db, sql), connection.error.take()) {
+                (Err(Error::CheckpointBusy), Some(error)) => Err(error),
+                (result, _) => result,
+            }
+        })
     }
 }
 
 impl Drop for Checkpointer {
     fn drop(&mut self) {
-        self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let State::Running(receiver) = self.state.get_mut() {
+            let _ = receiver.recv();
         }
     }
 }

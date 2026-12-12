@@ -56,6 +56,54 @@ fn copy_without_index(source: &Path, target: &Path, wal: &[u8]) {
 }
 
 #[test]
+fn cold_lease_recovers_the_wal_without_a_write_and_promotes_before_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let (source, wal, _) = committed_files(directory.path());
+    let target = directory.path().join("reserved%3F?#.sqlite");
+    copy_without_index(&source, &target, &wal);
+    // An abandoned index cannot be trusted after a crash.
+    fs::write(sidecar(&target, "-shm"), [0x55; 32768]).unwrap();
+    let mut space = lifecycle(&target, 16);
+    let open = wake(&mut space, &target).unwrap();
+    assert_eq!(open.durable().batch, 4);
+    let (row, read) = open
+        .read(|snapshot| snapshot.get(RELATION, &id(8)))
+        .unwrap();
+    assert_eq!(row.unwrap().fields[&1], Value::Int(8));
+    assert_eq!(read.rows_decoded, 1);
+    let work = open.take_work();
+    assert_eq!(work.wal_validation_bytes, wal.len() as u64);
+    for observed in [work, read] {
+        assert_eq!(
+            (
+                observed.transactions,
+                observed.bytes_written,
+                observed.syncs
+            ),
+            (0, 0, 0)
+        );
+    }
+    assert_eq!(fs::read(sidecar(&target, "-wal")).unwrap(), wal);
+    let event = admit(open, b"promoted");
+    assert!(event.ingress > 4);
+    let claim = open.take_work();
+    assert!(claim.syncs > 0);
+    if cfg!(target_os = "macos") {
+        assert!(claim.full_syncs > 0);
+    }
+    submit(open, vec![event], false, &[]).unwrap();
+    assert_eq!(open.take_work().syncs, 1);
+    drop(space);
+    assert_eq!(
+        wake(&mut lifecycle(&target, 16), &target)
+            .unwrap()
+            .durable()
+            .batch,
+        5
+    );
+}
+
+#[test]
 fn every_incomplete_last_frame_preserves_earlier_commits() {
     let directory = tempfile::tempdir().unwrap();
     let (source, wal, frame) = committed_files(directory.path());

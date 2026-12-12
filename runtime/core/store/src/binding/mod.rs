@@ -29,6 +29,7 @@ use crate::park::{lock, wal};
 use crate::schema::{
     Index, LABEL_DEADLINES, METADATA, RelationKey, Schema, index_id, packed::Layout, table,
 };
+use crate::sequencer::SpacePositions;
 
 use self::{
     checkpoint::{BACKPRESSURE_PAGES, CHECKPOINT_PAGES, Checkpointer},
@@ -202,10 +203,24 @@ impl Catalog {
     }
 }
 
-/// A space's single sequencer connection and its checkpoint worker.
+/// An exclusive cold turn can reuse its lease. Shared reads have their own
+/// page cache and account for all the work of each request independently.
+#[derive(Clone, Copy)]
+pub(crate) enum ReadConnection {
+    Lease,
+    Independent,
+}
+
+enum OpenMode {
+    Standalone,
+    Writer,
+    Read(ReadConnection),
+}
+
+/// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
     db: Database,
-    checkpointer: Checkpointer,
+    checkpointer: Option<Checkpointer>,
     catalog: Catalog,
     path: PathBuf,
     page_size: u64,
@@ -238,6 +253,27 @@ impl Store {
     }
 
     pub(crate) fn open_locked(path: &Path, generation: Option<u64>, managed: bool) -> Result<Self> {
+        let mode = if managed {
+            OpenMode::Writer
+        } else {
+            OpenMode::Standalone
+        };
+        Self::open_with_head(path, generation, mode).map(|(store, _)| store)
+    }
+
+    pub(crate) fn open_lease(
+        path: &Path,
+        generation: Option<u64>,
+        read: ReadConnection,
+    ) -> Result<(Self, SpacePositions)> {
+        Self::open_with_head(path, generation, OpenMode::Read(read))
+    }
+
+    fn open_with_head(
+        path: &Path,
+        generation: Option<u64>,
+        mode: OpenMode,
+    ) -> Result<(Self, SpacePositions)> {
         #[cfg(all(test, unix))]
         crate::park::fault::wake("lock")?;
         let (path, lock) = lock::acquire(path)?;
@@ -246,14 +282,121 @@ impl Store {
         let wal_bytes_read = wal::validate(&path)?;
         #[cfg(all(test, unix))]
         crate::park::fault::wake("database")?;
-        let db = Database::open(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
-        )?;
-        db.record_wal_validation(wal_bytes_read);
-        if managed {
+        let managed = !matches!(mode, OpenMode::Standalone);
+        let validate = |db: &Database| {
+            #[cfg(all(test, unix))]
+            crate::park::fault::wake("format and generation")?;
+            let identity = db.identity()?;
+            if generation.is_some_and(|expected| expected != identity.generation) {
+                return Err(Error::Format(
+                    "Requested generation differs from the store generation",
+                ));
+            }
+            crate::sequencer::check_positions(db)
+        };
+        // A current database needs only one SQLite schema parse for validation,
+        // the catalog and the first request. Keep the lock across any upgrade.
+        let lease = if let OpenMode::Read(read) = mode
+            && path.try_exists()?
+        {
+            let db = if matches!(read, ReadConnection::Lease) {
+                Database::open_lease(&path)?
+            } else {
+                // Independent snapshots share SQLite's normal WAL index.
+                Database::open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            };
             db.keep_wal_on_close()?;
+            let tx = Transaction::new_unchecked(&db.db, TransactionBehavior::Deferred)?;
+            let mode = db.query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))?;
+            let current = mode.as_slice() == ["wal"] && current_metadata(&db)?;
+            let head = current.then(|| validate(&db)).transpose()?;
+            tx.rollback()?;
+            head.map(|head| (db, head))
+        } else {
+            None
+        };
+        let (db, checkpointer, page_size, head) = if let Some((db, head)) = lease {
+            let page_size = page_size(&db)?;
+            (db, None, page_size, head)
+        } else {
+            let db = Database::open(
+                &path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            )?;
+            if managed {
+                db.keep_wal_on_close()?;
+            }
+            let (checkpointer, page_size) = Self::configure_writer(&db, &path, managed)?;
+            let head = Self::prepare_metadata(
+                &db,
+                &checkpointer,
+                managed,
+                page_size,
+                wal_bytes_read,
+                validate,
+            )?;
+            (db, Some(checkpointer), page_size, head)
+        };
+        db.record_wal_validation(wal_bytes_read);
+        #[cfg(all(test, unix))]
+        crate::park::fault::wake("catalog")?;
+        let catalog = Catalog::load(&db)?;
+        Ok((
+            Self {
+                db,
+                checkpointer,
+                catalog,
+                path,
+                page_size,
+                readers: Arc::default(),
+                _lock: lock,
+            },
+            head,
+        ))
+    }
+
+    fn prepare_metadata(
+        db: &Database,
+        checkpointer: &Checkpointer,
+        managed: bool,
+        page_size: u64,
+        wal_bytes_read: u64,
+        validate: impl FnOnce(&Database) -> Result<SpacePositions>,
+    ) -> Result<SpacePositions> {
+        // A current store with a complete head needs no migration budget.
+        // The exclusive lock covers this check and the subsequent catalog load.
+        if managed && current_metadata(db)? {
+            return validate(db);
         }
+        if wal_bytes_read >= wal_high_water_bytes(page_size) {
+            checkpointer.truncate()?;
+        }
+        transaction(db, page_size, |db| {
+            db.batch(METADATA)?;
+            db.execute(
+                "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
+                [FORMAT],
+            )?;
+            let versions = db.query("SELECT v FROM meta WHERE k = 'format'", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })?;
+            if versions.as_slice() == [b"3"] {
+                migrate_deadline_positions(db)?;
+                db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
+            } else if versions.as_slice() != [FORMAT] {
+                return Err(Error::Format("Unsupported store format"));
+            }
+            db.batch(LABEL_DEADLINES)?;
+            db.execute(
+                "INSERT OR IGNORE INTO meta (k, v)
+                     VALUES ('store_instance_id', randomblob(32))",
+                [],
+            )?;
+            validate(db)
+        })
+    }
+
+    fn configure_writer(db: &Database, path: &Path, managed: bool) -> Result<(Checkpointer, u64)> {
         let mode = db.query("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         })?;
@@ -262,74 +405,31 @@ impl Store {
                 "A file-backed SQLite database in WAL mode is required",
             ));
         }
-        let sizes = db.query("PRAGMA page_size", [], |row| row.get(0))?;
-        let [page_size] = sizes.as_slice() else {
-            return Err(Error::Format("Missing SQLite page size"));
-        };
-        let page_size = *page_size;
+        let page_size = page_size(db)?;
         db.run(|connection| {
             connection.pragma_update(None, "cache_spill", false)?;
             connection.pragma_update(None, "journal_size_limit", wal_bound_bytes(page_size))?;
             Ok(())
         })?;
         probe::watch_wal(&db.db);
-        let checkpointer = Checkpointer::start(&path, managed)?;
-        #[cfg(all(test, unix))]
-        crate::park::fault::wake("format and generation")?;
-        let validate = |db: &Database| {
-            let identity = db.identity()?;
-            if generation.is_some_and(|expected| expected != identity.generation) {
-                return Err(Error::Format(
-                    "Requested generation differs from the store generation",
-                ));
-            }
-            crate::sequencer::check_positions(db)?;
-            Ok(())
-        };
-        // A current store with a complete head needs no migration budget.
-        // The exclusive lock covers this check and the subsequent catalog load.
-        if managed && current_metadata(&db)? {
-            validate(&db)?;
-        } else {
-            if wal_bytes_read >= wal_high_water_bytes(page_size) {
-                checkpointer.truncate()?;
-            }
-            transaction(&db, page_size, |db| {
-                db.batch(METADATA)?;
-                db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
-                    [FORMAT],
-                )?;
-                let versions = db.query("SELECT v FROM meta WHERE k = 'format'", [], |row| {
-                    row.get::<_, Vec<u8>>(0)
-                })?;
-                if versions.as_slice() == [b"3"] {
-                    migrate_deadline_positions(db)?;
-                    db.execute("UPDATE meta SET v = ? WHERE k = 'format'", [FORMAT])?;
-                } else if versions.as_slice() != [FORMAT] {
-                    return Err(Error::Format("Unsupported store format"));
-                }
-                db.batch(LABEL_DEADLINES)?;
-                db.execute(
-                    "INSERT OR IGNORE INTO meta (k, v)
-                     VALUES ('store_instance_id', randomblob(32))",
-                    [],
-                )?;
-                validate(db)
-            })?;
+        let checkpointer = Checkpointer::start(path, managed)?;
+        Ok((checkpointer, page_size))
+    }
+
+    fn ensure_writable_connection(&mut self) -> Result<()> {
+        if self.checkpointer.is_none() {
+            // SQLite shares the WAL index by inode. Release the lease before
+            // the first pragma on the replacement attaches a writable index.
+            let db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.keep_wal_on_close()?;
+            db.include_work(self.db.take_work());
+            self.db = db;
+            self.db.configure()?;
+            let (checkpointer, page_size) = Self::configure_writer(&self.db, &self.path, true)?;
+            self.page_size = page_size;
+            self.checkpointer = Some(checkpointer);
         }
-        #[cfg(all(test, unix))]
-        crate::park::fault::wake("catalog")?;
-        let catalog = Catalog::load(&db)?;
-        Ok(Self {
-            db,
-            checkpointer,
-            catalog,
-            path,
-            page_size,
-            readers: Arc::default(),
-            _lock: lock,
-        })
+        Ok(())
     }
 
     /// Returns the physical indexes whose visibility a writer must supply.
@@ -557,7 +657,9 @@ impl Store {
 
     /// Returns observed work from the dedicated checkpoint connection and resets its counters.
     pub fn take_checkpoint_work(&self) -> Result<Work> {
-        self.checkpointer.take_work()
+        self.checkpointer
+            .as_ref()
+            .map_or(Ok(Work::default()), Checkpointer::take_work)
     }
 
     /// Returns the current allocated WAL file length.
@@ -577,8 +679,18 @@ impl Store {
     /// Parks the space after checkpointing its WAL. All readers must be dropped first.
     pub fn park(self) -> Result<()> {
         self.require_closed_readers()?;
-        self.checkpointer.truncate()?;
+        self.checkpointer()?.truncate()?;
         Ok(())
+    }
+
+    fn checkpointer(&self) -> Result<&Checkpointer> {
+        self.checkpointer.as_ref().ok_or(Error::CheckpointClosed)
+    }
+
+    /// Even a lease with no writes may have recovered an uncheckpointed WAL.
+    pub(crate) fn park_lease(&mut self) -> Result<()> {
+        self.ensure_writable_connection()?;
+        self.checkpoint_for_park()
     }
 
     /// Checkpoints and releases the writer only after the directory is updated.
@@ -586,41 +698,47 @@ impl Store {
         self.require_closed_readers()?;
         #[cfg(all(test, unix))]
         crate::park::fault::crash("before park checkpoint");
-        self.checkpointer.restart()?;
+        self.checkpointer()?.restart()?;
         #[cfg(all(test, unix))]
         crate::park::fault::crash("after park checkpoint");
         Ok(())
     }
 
-    /// Reads the head checked at open under the retained exclusive space lock.
-    pub(crate) fn read_head(&self) -> Result<crate::sequencer::SpacePositions> {
-        let positions = Snapshot {
-            db: &self.db,
-            catalog: &self.catalog,
+    /// Uses the lease's read-only connection and its validated catalog.
+    pub(crate) fn read_request<T>(
+        &self,
+        read: ReadConnection,
+        query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
+    ) -> Result<(T, Work)> {
+        if matches!(read, ReadConnection::Independent)
+            || !self.db.db.is_readonly(rusqlite::DatabaseName::Main)?
+            || !self.db.db.is_autocommit()
+        {
+            let mut reader = self.reader()?;
+            let value = reader.read(query)?;
+            return Ok((value, reader.take_work()));
         }
-        .image_positions()?;
-        Ok(crate::sequencer::SpacePositions {
-            generation: positions.generation,
-            batch: positions.batch,
-            space_position: positions.space_position,
-            partition_positions: positions
-                .partitions
-                .iter()
-                .map(|(&part, &pos)| (part, pos))
-                .collect(),
+        self.db.request_work(|| {
+            let tx = Transaction::new_unchecked(&self.db.db, TransactionBehavior::Deferred)?;
+            let result = query(&Snapshot {
+                db: &self.db,
+                catalog: &self.catalog,
+            });
+            tx.rollback()?;
+            result
         })
     }
 
-    pub(crate) fn restart_wal_for_wake(&self) -> Result<()> {
+    pub(crate) fn restart_wal_for_wake(&mut self) -> Result<()> {
+        self.ensure_writable_connection()?;
         // SQLite can rebuild its shared-memory index after close, losing the
         // old backfill mark. Establish it before the new writer epoch commits
         // so background checkpointing cannot restart the first request's WAL.
-        self.checkpointer.restart()
+        self.checkpointer()?.restart()
     }
 
     pub(crate) fn finish_wake_accounting(&self) -> Result<()> {
-        self.db
-            .include_checkpoint_work(self.checkpointer.take_work()?);
+        self.db.include_work(self.take_checkpoint_work()?);
         Ok(())
     }
 
@@ -648,17 +766,21 @@ impl Store {
 
     fn reset_wal(&self) -> Result<()> {
         let _pause = self.readers.pause()?;
-        self.checkpointer.truncate()
+        self.checkpointer()?.truncate()
     }
 
     fn transact<T>(&mut self, f: impl FnOnce(&Database, &Catalog) -> Result<T>) -> Result<T> {
+        self.ensure_writable_connection()?;
         if self.wal_at_high_water()? {
             self.reset_wal()?;
         }
         probe::take_wal_frames();
         let result = transaction(&self.db, self.page_size, |db| f(db, &self.catalog));
         if probe::take_wal_frames() >= CHECKPOINT_PAGES {
-            self.checkpointer.passive();
+            self.checkpointer
+                .as_mut()
+                .expect("writer connection")
+                .passive();
         }
         result
     }
@@ -668,6 +790,14 @@ impl Drop for Store {
     fn drop(&mut self) {
         self.readers.close();
     }
+}
+
+fn page_size(db: &Database) -> Result<u64> {
+    let sizes = db.query("PRAGMA page_size", [], |row| row.get(0))?;
+    let [size] = sizes.as_slice() else {
+        return Err(Error::Format("Missing SQLite page size"));
+    };
+    Ok(*size)
 }
 
 fn wal_bound_bytes(page_size: u64) -> u64 {

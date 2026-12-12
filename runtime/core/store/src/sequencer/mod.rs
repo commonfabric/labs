@@ -333,8 +333,8 @@ impl DerefMut for State<'_> {
     }
 }
 
-pub(crate) fn check_positions(db: &crate::binding::Database) -> Result<()> {
-    commit::read_positions(db).map(drop)
+pub(crate) fn check_positions(db: &crate::binding::Database) -> Result<SpacePositions> {
+    commit::read_positions(db).map(|(head, _)| head)
 }
 
 impl SequencerState {
