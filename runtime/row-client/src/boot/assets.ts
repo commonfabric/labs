@@ -166,7 +166,7 @@ export function prepareShell(
   function publish(bytes: Bytes, extension: "js" | "wasm") {
     const hash = sha256(bytes).toHex();
     const path = "/assets/" + hash + "." + extension;
-    const body = gzipSync(bytes, { level: 9 });
+    const body = new Uint8Array(gzipSync(bytes, { level: 9 }));
     const tag = '"' + hash + '"';
     const headers = {
       "cache-control": "public, max-age=31536000, immutable",
