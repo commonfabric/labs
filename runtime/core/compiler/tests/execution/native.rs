@@ -336,43 +336,47 @@ impl Survey {
                     &private
                 };
                 world.policies.insert(id, label.clone());
-                if let IntegrityExpr::All { terms } = &policy.integrity {
-                    let required = terms
-                        .iter()
-                        .map(|term| {
-                            let IntegrityExpr::Atom { atom } = term else {
-                                panic!()
-                            };
-                            match (atom.kind, atom.parameters.as_slice()) {
-                                (
-                                    commonfabric_core_compiler::POLICY_CERTIFIED,
-                                    [AtomParameter::Text { value }],
-                                ) => IntegrityPattern::PolicyCertified {
-                                    policy_id: Some(String::from_utf16(&value.to_utf16()).unwrap()),
-                                    enforcer: None,
-                                },
-                                (atom_kind::REPRESENTS_PRINCIPAL, _) => {
-                                    IntegrityPattern::RepresentsPrincipal {
-                                        subject: "alice".into(),
-                                    }
+                let terms = match &policy.integrity {
+                    IntegrityExpr::None => continue,
+                    atom @ IntegrityExpr::Atom { .. } => std::slice::from_ref(atom),
+                    IntegrityExpr::All { terms } => terms.as_slice(),
+                    IntegrityExpr::Any { .. } => panic!("unexpected disjunction"),
+                };
+                let required = terms
+                    .iter()
+                    .map(|term| {
+                        let IntegrityExpr::Atom { atom } = term else {
+                            panic!()
+                        };
+                        match (atom.kind, atom.parameters.as_slice()) {
+                            (
+                                commonfabric_core_compiler::POLICY_CERTIFIED,
+                                [AtomParameter::Text { value }],
+                            ) => IntegrityPattern::PolicyCertified {
+                                policy_id: Some(String::from_utf16(&value.to_utf16()).unwrap()),
+                                enforcer: None,
+                            },
+                            (atom_kind::REPRESENTS_PRINCIPAL, _) => {
+                                IntegrityPattern::RepresentsPrincipal {
+                                    subject: "alice".into(),
                                 }
-                                (atom_kind::AUTHORED_BY, _) => IntegrityPattern::AuthoredBy {
-                                    sender: Some("alice".into()),
-                                    message_id: None,
-                                },
-                                _ => panic!("unknown integrity requirement {atom:?}"),
                             }
-                        })
-                        .collect::<Vec<_>>();
-                    world.integrity.insert(
-                        id,
-                        Clearance::new(
-                            &make_principal(0, &[Atom::User("alice".into())]),
-                            &required,
-                            MemoPosition::default(),
-                        ),
-                    );
-                }
+                            (atom_kind::AUTHORED_BY, _) => IntegrityPattern::AuthoredBy {
+                                sender: Some("alice".into()),
+                                message_id: None,
+                            },
+                            _ => panic!("unknown integrity requirement {atom:?}"),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                world.integrity.insert(
+                    id,
+                    Clearance::new(
+                        &make_principal(0, &[Atom::User("alice".into())]),
+                        &required,
+                        MemoPosition::default(),
+                    ),
+                );
             }
             for (path, &id) in &lock.relations.active {
                 let relation = RelationId(id);

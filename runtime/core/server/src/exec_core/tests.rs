@@ -208,7 +208,64 @@ fn integrity_floors_preserve_each_required_atom() {
             }
         ]
     );
-    assert!(integrity_floor(&IntegrityExpr::Any { terms }, "viewer").is_err());
+    let wrapped = |term| IntegrityExpr::Any {
+        terms: vec![IntegrityExpr::All { terms: vec![term] }],
+    };
+    for term in &terms {
+        assert_eq!(
+            integrity_floor(&wrapped(term.clone()), "viewer").unwrap(),
+            integrity_floor(term, "viewer").unwrap()
+        );
+    }
+    let conjunction = IntegrityExpr::All {
+        terms: terms.iter().cloned().map(wrapped).collect(),
+    };
+    assert_eq!(
+        integrity_floor(&wrapped(conjunction), "viewer").unwrap(),
+        integrity_floor(
+            &IntegrityExpr::All {
+                terms: terms.clone()
+            },
+            "viewer"
+        )
+        .unwrap()
+    );
+    assert!(integrity_floor(&wrapped(IntegrityExpr::None), "viewer").is_err());
+    assert!(integrity_floor(&wrapped(IntegrityExpr::Any { terms }), "viewer").is_err());
+    assert!(integrity_floor(&IntegrityExpr::All { terms: vec![] }, "viewer").is_err());
+    assert!(integrity_floor(&IntegrityExpr::Any { terms: vec![] }, "viewer").is_err());
+}
+
+#[test]
+fn certification_floors_require_one_named_policy() {
+    let certified = |parameters| IntegrityExpr::Atom {
+        atom: PolicyAtom {
+            kind: commonfabric_core_compiler::POLICY_CERTIFIED,
+            parameters,
+            guards: Default::default(),
+            evidence: Default::default(),
+        },
+    };
+    let policy = AtomParameter::Text {
+        value: "review".into(),
+    };
+    assert_eq!(
+        integrity_floor(&certified(vec![policy.clone()]), "viewer").unwrap(),
+        vec![IntegrityPattern::PolicyCertified {
+            policy_id: Some("review".into()),
+            enforcer: None,
+        }]
+    );
+    for invalid in [
+        vec![],
+        vec![AtomParameter::Text { value: "".into() }],
+        vec![AtomParameter::Principal {
+            value: "review".into(),
+        }],
+        vec![policy.clone(), policy],
+    ] {
+        assert!(integrity_floor(&certified(invalid), "viewer").is_err());
+    }
 }
 
 fn scan_request(hash: PlanHash) -> SubscribeMessage {

@@ -528,7 +528,12 @@ fn policies_link_to_the_locked_writer_and_current_principal() {
         .values()
         .find_map(|f| f.ty.requires_integrity)
         .unwrap();
-    assert!(matches!(&p.policies[&req].integrity, IntegrityExpr::All{terms} if terms.len()==1));
+    assert_eq!(
+        p.policies[&req].integrity,
+        IntegrityExpr::Atom {
+            atom: claim.clone()
+        }
+    );
     refused(&request(&src.replace("typeof set", "string")), "PLAN-50");
 }
 

@@ -15,9 +15,11 @@ mod socket;
 
 use std::{fs, path::Path, sync::Arc};
 
+use commonfabric_core_abi::Core;
 use commonfabric_core_abi::source::{self as crab, SaveResult, SourceMessage, SourceResult};
 use commonfabric_core_compiler::{
-    Analysis, CompileRequest, CompiledPlan, Diagnostic, LockMode, PlanLock, SourceBundle,
+    Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
+    SourceBundle,
     emit::{Artifact, emit},
 };
 use commonfabric_core_ir::plan::*;
@@ -33,6 +35,7 @@ use commonfabric_core_server::{
 use commonfabric_core_store::{
     binding::{SourceBundleRecord, SourceFiles, SourcePlan, Store},
     events::PrincipalId,
+    schema::{RelationKey, Value as Stored},
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
@@ -774,6 +777,56 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
 
 #[tokio::test]
 async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile() {
+    survey(Survey::LunchPoll).await;
+}
+
+#[tokio::test]
+async fn topics_survives_isolated_save_reopen_fetch_and_explicit_recompile() {
+    survey(Survey::Topics).await;
+}
+
+#[derive(Clone, Copy)]
+enum Survey {
+    LunchPoll,
+    Topics,
+}
+
+/// Installs an attested profile for each viewer so joining exercises the
+/// principal floor on the selected reference.
+fn poll_rows(compiled: &CompiledPlan, plan: &ExecutablePlan) -> serde_json::Value {
+    let lock = &compiled.updated_lock;
+    let user = lock.relations.active[&format!("{}/PerUser", compiled.root)];
+    let selected = lock.fields[&user].active["profile"];
+    let column = &plan.relations[&RelationId(user)].fields[&FieldId(selected)];
+    let requirement = column.ty.requires_integrity.unwrap();
+    let IntegrityExpr::Atom { atom } = &plan.policies[&requirement].integrity else {
+        panic!("Expected a canonical profile requirement")
+    };
+    assert_eq!(atom.kind, atom_kind::REPRESENTS_PRINCIPAL);
+    let profile = lock.relations.active[&format!("{}.people.profile/row", compiled.root)];
+    let fields = &lock.fields[&profile].active;
+    json!([
+        {"relation": user, "fields": {selected.to_string(): {"row":profile}}, "attest":[selected]},
+        {"relation":profile, "each_principal":true, "fields":{
+            fields["principal"].to_string(): {"context":"principal"},
+            fields["name"].to_string(): "Alice"
+        }}
+    ])
+}
+
+/// Saves the source with an isolated compiler, then restarts using its exact
+/// executable and checks LABEL-96 through both source transports.
+async fn survey(survey: Survey) {
+    let (entry, source) = match survey {
+        Survey::LunchPoll => (
+            "main.tsx",
+            include_str!("../../../../base/pattern-language/survey/lunch-poll/main.tsx"),
+        ),
+        Survey::Topics => (
+            "ui.tsx",
+            include_str!("../../../../base/pattern-language/survey/topics/ui.tsx"),
+        ),
+    };
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let path = root.join("space.sqlite");
@@ -782,20 +835,24 @@ async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile()
     let space = start(&root);
     let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
     let request = CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [(
-            "main.tsx".into(),
-            include_str!("../../../../base/pattern-language/survey/lunch-poll/main.tsx").into(),
-        )]
-        .into(),
+        entry: entry.into(),
+        modules: [(entry.into(), source.into())].into(),
         lock: None,
         lock_mode: LockMode::Init,
         limits: Default::default(),
     };
-    let saved = service
-        .save(owner, &request.encode().unwrap())
-        .await
-        .unwrap();
+    let frame = request.encode().unwrap();
+    let response = pool.submit(owner, &frame).unwrap().await.unwrap().unwrap();
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = CompileResponse::decode(&response).unwrap()
+    else {
+        panic!("Expected a compiled survey")
+    };
+    let saved = service.save(owner, &frame).await.unwrap();
+    assert_eq!(saved.source.plan_hash.0, compiled.plan_hash);
+    assert_eq!(saved.lock, compiled.updated_lock);
     let hash = saved.source.plan_hash;
     space.shutdown().await.unwrap();
 
@@ -817,7 +874,7 @@ async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile()
     assert_eq!(saved.source.bundle_hash, manifest.bundle_hash);
     let plans = store.retained_plans().unwrap();
     let [plan] = plans.as_slice() else {
-        panic!("Expected one Lunch Poll plan")
+        panic!("Expected one survey plan")
     };
     assert_eq!(
         commonfabric_core_verify::verify_plan(plan).unwrap().hash(),
@@ -840,22 +897,20 @@ async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile()
             }
         }
     }
-    let (&view, _) = plan
-        .interface
-        .outputs
-        .iter()
-        .find(|(_, output)| {
-            output.name.current == commonfabric_core_ir::plan::Text::from("options")
-        })
-        .unwrap();
+    let ui = saved.lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let rows = match survey {
+        Survey::LunchPoll => poll_rows(&compiled, plan),
+        Survey::Topics => json!([]),
+    };
+    let bootstrap = json!({"inputs":inputs,"rows":rows});
     let asset = root.join(format!("{}.plan", hex(&hash.0)));
-    fs::write(&asset, encode_executable(plan).unwrap()).unwrap();
+    fs::write(&asset, &compiled.plan_bytes).unwrap();
     let public = root.join("public");
     fs::create_dir(&public).unwrap();
     let config = serde_json::from_value(json!({
         "spaces":[{"space_id":hex(&[7;32]),"sqlite_path":path,"plan_hash":hex(&hash.0)}],
         "plans_dir":root,"workers":1,"readers":1,"idle_ms":0,
-        "bootstrap":{"inputs":inputs}
+        "bootstrap":bootstrap
     }))
     .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -864,7 +919,18 @@ async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile()
     let task = tokio::spawn(serve_multi(listener, public, auth(), config, async {
         let _ = done.await;
     }));
-    let (mut viewer, first) = connect_view(addr, 7, hash, 1, false, view.0).await;
+    if let Survey::LunchPoll = survey {
+        let (&options, _) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| o.name.current == commonfabric_core_ir::plan::Text::from("options"))
+            .unwrap();
+        let (_, first) = connect_view(addr, 7, hash, 1, false, options.0).await;
+        assert_plan(&first, &compiled);
+    }
+    let (mut viewer, first) = connect_view(addr, 7, hash, 1, false, ui).await;
+    assert_plan(&first, &compiled);
     let bearer = token(&mut viewer).await;
     let url = format!("/spaces/{}/api/source/{}", hex(&[7; 32]), hex(&hash.0));
     assert_eq!(get(addr, &url).await.0, 401);
@@ -913,6 +979,10 @@ async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile()
             }
         }
     );
+    // A fresh connection starts the browser delivery sequence at one.
+    let (mut session, initial) = connect_view(addr, 7, hash, 1, true, ui).await;
+    assert_plan(&initial, &compiled);
+    click(&mut session, initial, survey).await;
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 
@@ -920,10 +990,7 @@ async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile()
         &root,
         7,
         PlanAssets::load(&[asset]).unwrap(),
-        Bootstrap {
-            inputs,
-            ..Default::default()
-        },
+        serde_json::from_value(bootstrap).unwrap(),
     );
     let service = PatternService::new(&space, owner, &pool, Arc::new(NativeEmitter)).unwrap();
     let again = service.recompile_plan(owner, hash).await.unwrap();
@@ -933,7 +1000,94 @@ async fn lunch_poll_survives_isolated_save_reopen_fetch_and_explicit_recompile()
     space.shutdown().await.unwrap();
     let store = Store::open(path).unwrap();
     assert_eq!(store.source_bundle(hash).unwrap(), Some(stored));
+    let (suffix, field, expected) = match survey {
+        Survey::LunchPoll => (".people", "joinedName", Stored::text(&"Alice".into())),
+        Survey::Topics => ("/PerUser", "shown", Stored::number(100.)),
+    };
+    let relation = saved.lock.relations.active[&format!("{}{suffix}", compiled.root)];
+    let field = saved.lock.fields[&relation].active[field];
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: RelationId(relation),
+    };
+    let rows = store
+        .reader()
+        .unwrap()
+        .read(|s| s.scan_relation(key))
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.fields.get(&field) == Some(&expected))
+    );
     assert_eq!(store.retained_plans().unwrap(), plans);
+}
+
+/// Checks the single entry in the CRAB plan dictionary against the isolated
+/// compiler's original executable, including its digest.
+fn assert_plan(first: &FirstMessage, compiled: &CompiledPlan) {
+    let plans = &first.dictionaries.plans;
+    assert_eq!(plans[..4], 1u32.to_le_bytes());
+    assert_eq!(plans[4..36], compiled.plan_hash);
+    assert_eq!(
+        plans[36..40],
+        (compiled.plan_bytes.len() as u32).to_le_bytes()
+    );
+    assert_eq!(plans[40..], compiled.plan_bytes);
+}
+
+/// Renders through the browser ABI and sends the event it resolves for
+/// Join poll (second conditional region) or Show More (eighth root binding).
+async fn click(session: &mut Socket, first: FirstMessage, survey: Survey) {
+    let mut core = Core::default();
+    let delivered = core.deliver(&ServerMessage::First(first).encode().unwrap());
+    assert!(delivered.starts_with(b"CRAB\x01\0"), "{delivered:?}");
+    let mut gesture = b"CRAB\x01".to_vec();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as f64;
+    gesture.extend(now.to_le_bytes());
+    // Delivery verifies the server paint and adopts the root as instance 1.
+    let (region, binding) = match survey {
+        Survey::LunchPoll => (Some(1u32), 0u32),
+        Survey::Topics => (None, 7u32),
+    };
+    if region.is_some() {
+        gesture.push(1);
+    }
+    gesture.push(0);
+    gesture.extend(1u32.to_le_bytes());
+    if let Some(region) = region {
+        gesture.extend(region.to_le_bytes());
+    }
+    gesture.extend(binding.to_le_bytes());
+    gesture.extend(5u32.to_le_bytes());
+    gesture.extend("click".encode_utf16().flat_map(u16::to_le_bytes));
+    gesture.extend([0; 8]);
+    let reply = core.submit(&gesture);
+    // Both bindings wait for confirmation. The successful reply has no
+    // speculative templates or changes and one event on subscription 1.
+    let payload = reply.strip_prefix(b"CRAB\x01\0").unwrap();
+    assert_eq!(&payload[..8], &[0; 8]);
+    assert_eq!(&payload[8..13], &[1, 1, 0, 0, 0]);
+    assert_eq!(payload[13..17], ((payload.len() - 17) as u32).to_le_bytes());
+    let message = ClientMessage::decode(&payload[17..]).unwrap();
+    let ClientMessage::Event(event) = &message else {
+        panic!()
+    };
+    let id = event.client_event_id.clone();
+    send(session, message).await;
+    let ServerMessage::Frame(frame) = receive(session).await else {
+        panic!("Expected a frame for the UI click")
+    };
+    let [event] = frame.outcomes.as_slice() else {
+        panic!("Expected one outcome")
+    };
+    assert_eq!(event.client_event_id, id);
+    assert!(matches!(event.kind, Outcome::Committed { .. }), "{event:?}");
+    assert!(!frame.deltas.is_empty());
+    let delivered = core.deliver(&ServerMessage::Frame(frame).encode().unwrap());
+    assert!(delivered.starts_with(b"CRAB\x01\0"), "{delivered:?}");
 }
 
 async fn exchange(socket: &mut Socket, request: SourceMessage) -> SourceMessage {
