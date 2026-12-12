@@ -16,6 +16,7 @@ pub(crate) struct Graph<'a, 'b> {
     pub request: &'b CompileRequest,
     pub sources: &'b BTreeMap<&'a str, Source<'a>>,
     pub facts: Facts<'a>,
+    pub exports: &'b BTreeMap<String, crate::frontend::Exports>,
     pub analysis: &'b Analysis,
     pub budget: &'b mut Budget,
 }

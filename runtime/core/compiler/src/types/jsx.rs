@@ -11,19 +11,7 @@ impl<'a> Checker<'a, '_> {
                 JSXChild::Fragment(f) => self.step(|c| c.children(&f.children))?,
                 JSXChild::ExpressionContainer(e) => {
                     if let Some(x) = e.expression.as_expression() {
-                        let ty = self.expr(x, None)?;
-                        let inner = x.get_inner_expression();
-                        if ty == T::View
-                            && matches!(
-                                inner,
-                                Expression::ConditionalExpression(_)
-                                    | Expression::LogicalExpression(_)
-                            )
-                        {
-                            self.facts
-                                .regions
-                                .insert((self.file.clone(), inner.span().start));
-                        }
+                        self.expr(x, None)?;
                     }
                 }
                 JSXChild::Spread(x) => {
@@ -33,6 +21,38 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(())
     }
+    /// Records static application targets by symbol, including namespace exports.
+    pub(super) fn application(
+        &mut self,
+        start: u32,
+        id: &IdentifierReference,
+        member: Option<&str>,
+    ) {
+        let Some((file, symbol)) = self.symbol(id) else {
+            return;
+        };
+        let mut origin = self
+            .source()
+            .origins
+            .get(&symbol)
+            .cloned()
+            .unwrap_or(Origin::Local(file, symbol));
+        if let Some(name) = member {
+            let Origin::Namespace(path) = origin else {
+                return;
+            };
+            let Some(target) = self.lookup(&path, name) else {
+                return;
+            };
+            origin = target;
+        }
+        if let Origin::Local(module, symbol) = origin {
+            self.facts
+                .applications
+                .insert((self.file.clone(), start), (module, symbol));
+        }
+    }
+
     fn component(&mut self, m: &'a JSXMemberExpression<'a>) -> Result<Ty> {
         self.step(|c| {
             let obj = match &m.object {
@@ -67,6 +87,17 @@ impl<'a> Checker<'a, '_> {
         let mut special = Map::new();
         if let Some(t) = target {
             if let T::Pattern(input, _) = t {
+                match &open.name {
+                    JSXElementName::IdentifierReference(id) => {
+                        c.application(open.span.start, id, None)
+                    }
+                    JSXElementName::MemberExpression(m) => {
+                        if let JSXMemberExpressionObject::IdentifierReference(id) = &m.object {
+                            c.application(open.span.start, id, Some(m.property.name.as_str()));
+                        }
+                    }
+                    _ => {}
+                }
                 if let T::Record(fields) = c.creation(&input, open.span)? {
                     props = (*fields).clone()
                 }

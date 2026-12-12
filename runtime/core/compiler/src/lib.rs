@@ -94,10 +94,28 @@ impl Diagnostic {
 /// Canonical executable bytes and the accompanying, unhashed compiler report.
 #[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CompiledPlan {
+    /// Declaration path of the selected entry in the shared lock.
+    pub root: String,
+
+    /// Other bundle declarations in dependency order. Application targets
+    /// in the executable select these artifacts by content hash.
+    pub links: Vec<LinkedPlan>,
+
     pub plan_bytes: Vec<u8>,
     pub plan_hash: [u8; 32],
     pub debug_frame: Vec<u8>,
     pub updated_lock: PlanLock,
+    pub diagnostics: Vec<Diagnostic>,
+    pub flows: Vec<flow::Verdict>,
+}
+
+/// A separately verified library executable with its own debug frame and flows.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LinkedPlan {
+    pub root: String,
+    pub plan_bytes: Vec<u8>,
+    pub plan_hash: [u8; 32],
+    pub debug_frame: Vec<u8>,
     pub diagnostics: Vec<Diagnostic>,
     pub flows: Vec<flow::Verdict>,
 }

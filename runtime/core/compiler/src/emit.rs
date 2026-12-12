@@ -4,7 +4,9 @@ use commonfabric_core_ir::plan::{
     CodecError, DebugInfo, ExecutablePlan, Header, LineageId, Plan, PlanHash,
     decode_hashed_executable, encode_executable, encode_plan,
 };
-use commonfabric_core_verify::{BOOTSTRAP_EXECUTION_PROFILE, PlanRejection, verify_plan};
+use commonfabric_core_verify::{
+    BOOTSTRAP_EXECUTION_PROFILE, InstalledPlan, PlanRejection, verify_plan_with_imports,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Artifact {
@@ -47,10 +49,17 @@ pub fn new_plan(lineage: LineageId) -> ExecutablePlan {
 
 /// Publishes bytes only after the verifier accepts the complete executable.
 pub fn emit(plan: &ExecutablePlan) -> Result<Artifact, EmitError> {
+    emit_with_imports(plan, &[])
+}
+
+fn emit_with_imports(
+    plan: &ExecutablePlan,
+    imports: &[&InstalledPlan],
+) -> Result<Artifact, EmitError> {
     let bytes = encode_executable(plan).map_err(|e| EmitError::Invalid(e.into()))?;
     let (decoded, hash) =
         decode_hashed_executable(&bytes).map_err(|e| EmitError::Invalid(e.rule.into()))?;
-    let verified = verify_plan(&decoded).map_err(EmitError::Invalid)?;
+    let verified = verify_plan_with_imports(&decoded, imports).map_err(EmitError::Invalid)?;
     if verified.hash() != hash {
         return Err(EmitError::Invalid(PlanRejection::HashMismatch));
     }
@@ -62,8 +71,9 @@ pub fn emit(plan: &ExecutablePlan) -> Result<Artifact, EmitError> {
 pub(crate) fn with_debug(
     executable: ExecutablePlan,
     debug: DebugInfo,
+    imports: &[&InstalledPlan],
 ) -> Result<(Artifact, Vec<u8>), EmitError> {
-    let artifact = emit(&executable)?;
+    let artifact = emit_with_imports(&executable, imports)?;
     let bytes = encode_plan(&Plan {
         executable,
         debug: Some(debug),

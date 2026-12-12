@@ -171,6 +171,15 @@ impl<'a> Checker<'a, '_> {
             }
             (T::Pattern(input, output), [x]) => {
                 self.checked(x, &self.creation(&input, s)?)?;
+                match call.callee.get_inner_expression() {
+                    Expression::Identifier(id) => self.application(s.start, id, None),
+                    Expression::StaticMemberExpression(m) => {
+                        if let Expression::Identifier(id) = m.object.get_inner_expression() {
+                            self.application(s.start, id, Some(m.property.name.as_str()));
+                        }
+                    }
+                    _ => {}
+                }
                 Ok(T::Instance(output))
             }
             (T::Method(obj, n), _) => self.method(&obj, &n, args, s, expected),

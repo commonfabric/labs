@@ -2,11 +2,13 @@
 //! resolved policy atoms, including separate read floors and write ceilings.
 use super::*;
 
+#[derive(Clone)]
 pub(super) struct Row {
     path: String,
     scope: Scope,
     fields: Fields,
-    collection: Option<(String, Field)>,
+    collection: Option<Field>,
+    input: Option<String>,
     key: Option<Key>,
 }
 
@@ -50,32 +52,117 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
     Ok(())
 }
 
+/// A child that receives a row must resolve it with the owner's permanent
+/// relation and field IDs. A second owner makes that choice ambiguous.
+#[derive(Default)]
+pub(super) struct Owners(Map<Key, Option<Row>>);
+
+impl Owners {
+    /// Propagates the exact storage shape down application edges only.
+    pub fn inherit(&mut self, rows: &[Row]) {
+        for row in rows {
+            if let Some(key) = &row.key {
+                self.0
+                    .entry(key.clone())
+                    .and_modify(|prior| {
+                        if prior.as_ref().is_some_and(|r| r.path != row.path) {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert_with(|| {
+                        let mut shared = row.clone();
+                        shared.input = None;
+                        Some(shared)
+                    });
+            }
+        }
+    }
+
+    fn provider(&self, key: &Key) -> std::result::Result<Option<Row>, String> {
+        match self.0.get(key) {
+            None => Ok(None),
+            Some(Some(row)) => Ok(Some(row.clone())),
+            Some(None) => Err("ambiguous row provider".into()),
+        }
+    }
+}
+
+/// A handler's reference type includes the complete row and the durable
+/// field ID of the supplying pattern. Retain that schema for its consumers.
+#[derive(Default)]
+pub(super) struct Providers {
+    rows: Map<RelationId, Row>,
+    fields: Map<InputId, (RelationId, FieldId)>,
+}
+
+impl Providers {
+    pub fn forward(&mut self, input: InputId, slot: &Slot) -> Result<()> {
+        let field = slot
+            .field
+            .ok_or_else(|| policy_error("expected a singleton field"))?;
+        let source = (slot.relation, field);
+        if self
+            .fields
+            .insert(input, source)
+            .is_some_and(|prior| prior != source)
+        {
+            return Err(policy_error("ambiguous writable field provider"));
+        }
+        Ok(())
+    }
+}
+
+fn scope(f: &Field) -> std::result::Result<Scope, String> {
+    let mut scope = None;
+    for (n, _) in &f.attributes {
+        let s = match n.as_str() {
+            "PerSpace" => Scope::PerSpace,
+            "PerUser" => Scope::PerUser,
+            "PerSession" => Scope::PerSession,
+            _ => continue,
+        };
+        if scope.replace(s).is_some() {
+            return Err("multiple scopes".into());
+        }
+    }
+    Ok(scope.unwrap_or(Scope::PerSpace))
+}
+
 pub(super) fn inventory(
+    owners: &Owners,
     root: &str,
     state: &Fields,
     d: &mut Declarations,
 ) -> std::result::Result<Vec<Row>, String> {
     let mut rows = Map::new();
+    let mut borrowed = Set::new();
     for (name, f) in state {
         let path = format!("{root}.{name}");
-        let mut scope = None;
-        for (n, _) in &f.attributes {
-            let s = match n.as_str() {
-                "PerSpace" => Scope::PerSpace,
-                "PerUser" => Scope::PerUser,
-                "PerSession" => Scope::PerSession,
-                _ => continue,
-            };
-            if scope.replace(s).is_some() {
-                return Err(format!("multiple scopes on {name}"));
-            }
-        }
-        let scope = scope.unwrap_or(Scope::PerSpace);
+        let scope = scope(f).map_err(|e| format!("{e} on {name}"))?;
         declare_policies(&path, f, d).map_err(|e| e.message)?;
         d.exports.push(format!("input:{path}"));
         if let Ty::Array(element, _) = &f.ty
             && let Some(fields) = element.fields()
         {
+            if let Ty::Row(key, _) = element.as_ref()
+                && !f.default
+                && let Some(mut provider) = owners.provider(key)?
+            {
+                let Some(source) = &provider.collection else {
+                    return Err("expected a collection provider".into());
+                };
+                if provider.fields != *fields
+                    || f.attributes.iter().any(|a| !source.attributes.contains(a))
+                {
+                    return Err("incompatible collection policy or shape".into());
+                }
+                provider.input = Some(name.clone());
+                borrowed.insert(provider.path.clone());
+                if rows.insert(provider.path.clone(), provider).is_some() {
+                    return Err("ambiguous collection input".into());
+                }
+                continue;
+            }
             if f.attributes.iter().any(|(name, _)| {
                 matches!(
                     name.as_str(),
@@ -101,7 +188,8 @@ pub(super) fn inventory(
                     } else {
                         None
                     },
-                    collection: Some((name.clone(), f.clone())),
+                    collection: Some(f.clone()),
+                    input: Some(name.clone()),
                 },
             );
         } else {
@@ -113,6 +201,7 @@ pub(super) fn inventory(
                     scope,
                     fields: Map::new(),
                     collection: None,
+                    input: None,
                     key: None,
                 })
                 .fields
@@ -146,6 +235,7 @@ pub(super) fn inventory(
             }
         })
         .collect::<Set<_>>();
+
     let mut pending = rows
         .keys()
         .cloned()
@@ -160,6 +250,11 @@ pub(super) fn inventory(
             };
             let Ty::Row(key, fields) = ty else { continue };
             if !standalone.contains(key) || !known.insert(key.clone()) {
+                continue;
+            }
+            if let Some(owner) = owners.provider(key)? {
+                borrowed.insert(owner.path.clone());
+                nested.push(owner);
                 continue;
             }
             let parent = if row.key.is_some() || row.collection.is_some() {
@@ -179,6 +274,7 @@ pub(super) fn inventory(
                 scope: row.scope,
                 fields: (**fields).clone(),
                 collection: None,
+                input: None,
                 key: Some(key.clone()),
             });
         }
@@ -188,6 +284,9 @@ pub(super) fn inventory(
         }
     }
     for row in rows.values() {
+        if borrowed.contains(&row.path) {
+            continue;
+        }
         d.relations
             .push((row.path.clone(), row.fields.keys().cloned().collect()))
     }
@@ -561,15 +660,38 @@ impl Lower<'_, '_> {
                 self.row_types.insert(key.clone(), (id, row.fields.clone()));
             }
         }
+        // Install referenced schemas before any input that uses them.
+        let mut rows = rows;
+        let mut shared = Set::new();
+        for row in rows
+            .iter()
+            .filter(|r| r.key.is_none() && r.collection.is_none())
+        {
+            let relation = RelationId(self.lock.relations.active[&row.path]);
+            self.providers.rows.insert(relation, row.clone());
+            for name in row.fields.keys() {
+                let input = InputId(self.lock.exports.active[&format!("state:{root}.{name}")]);
+                if let Some((source, _)) = self.providers.fields.get(&input) {
+                    shared.insert(*source);
+                }
+            }
+        }
+        rows.extend(shared.iter().map(|id| self.providers.rows[id].clone()));
+        rows.sort_by_key(|r| {
+            r.key.is_none() && !shared.contains(&RelationId(self.lock.relations.active[&r.path]))
+        });
         for row in rows {
             let relation = RelationId(self.lock.relations.active[&row.path]);
             let mut fields = Map::new();
             let mut policies = RelationPolicies::default();
             for (name, f) in &row.fields {
                 let parent = if row.collection.is_some() || row.key.is_some() {
-                    &row.path
+                    row.path.as_str()
                 } else {
-                    root
+                    row.path
+                        .rsplit_once('/')
+                        .ok_or_else(|| policy_error("missing singleton owner"))?
+                        .0
                 };
                 let path = format!("{parent}.{name}");
                 let field = FieldId(self.lock.fields[&relation.0].active[name]);
@@ -641,8 +763,7 @@ impl Lower<'_, '_> {
             } else {
                 self.ty(definition)
             };
-            if let Some((name, f)) = row.collection {
-                let input = InputId(self.lock.exports.active[&format!("input:{}", row.path)]);
+            if let Some(f) = row.collection {
                 policies.declared_floor = self.policy(&row.path, &f, "Confidential")?;
                 policies.existence = policies.declared_floor;
                 policies.authorized_writers = self.writer(&row.path, &f, None)?;
@@ -650,65 +771,111 @@ impl Lower<'_, '_> {
                     .policy(&row.path, &f, "MaxConfidentiality")?
                     .or(policies.declared_floor);
 
-                let (ty, kind, default) = if let Some(Ty::Tuple(items)) = attribute(&f, "Default")
-                    && items.is_empty()
-                {
-                    let element = self.ty(TypeDef::Reference {
-                        kind: RefKind::RowRef { row_type },
-                    });
-                    let ty = self.ty(TypeDef::Array { element });
-                    (
-                        ty,
-                        InputKind::Value,
-                        Some(self.constant(ty, Literal::Array { elements: vec![] })),
-                    )
-                } else {
-                    if attribute(&f, "Default").is_some() {
-                        return Err(policy_error("use an empty collection default"));
-                    }
-                    (
-                        self.ty(TypeDef::Reference {
-                            kind: RefKind::Collection { row_type },
-                        }),
-                        InputKind::Reference {
-                            reads: Set::new(),
-                            writes: Set::new(),
-                        },
-                        None,
-                    )
-                };
-                self.plan.inputs.insert(
-                    input,
-                    InputDef {
-                        ty,
-                        kind,
-                        default,
-                        requires_integrity: None,
-                    },
-                );
-                self.state.insert(
-                    name,
-                    Slot {
-                        explicit_ref: false,
+                if let Some(name) = row.input {
+                    let path = format!("{root}.{name}");
+                    let input = InputId(self.lock.exports.active[&format!("input:{path}")]);
+                    let default = if path == row.path {
+                        attribute(&f, "Default")
+                    } else {
+                        None
+                    };
+                    let (ty, kind, default) = if let Some(Ty::Tuple(items)) = default
+                        && items.is_empty()
+                    {
+                        let element = self.ty(TypeDef::Reference {
+                            kind: RefKind::RowRef { row_type },
+                        });
+                        let ty = self.ty(TypeDef::Array { element });
+                        (
+                            ty,
+                            InputKind::Value,
+                            Some(self.constant(ty, Literal::Array { elements: vec![] })),
+                        )
+                    } else {
+                        if default.is_some() {
+                            return Err(policy_error("use an empty collection default"));
+                        }
+                        (
+                            self.ty(TypeDef::Reference {
+                                kind: RefKind::Collection { row_type },
+                            }),
+                            InputKind::Reference {
+                                reads: Set::new(),
+                                writes: Set::new(),
+                            },
+                            None,
+                        )
+                    };
+                    self.plan.inputs.insert(
                         input,
-                        writable: None,
-                        relation,
-                        field: None,
-                    },
-                );
-            } else if row.key.is_none() {
+                        InputDef {
+                            ty,
+                            kind,
+                            default,
+                            requires_integrity: None,
+                        },
+                    );
+                    self.state.insert(
+                        name,
+                        Slot {
+                            explicit_ref: false,
+                            input,
+                            writable: None,
+                            relation,
+                            field: None,
+                        },
+                    );
+                }
+            } else if row.key.is_none() && !shared.contains(&relation) {
                 for name in row.fields.keys() {
                     let path = format!("{root}.{name}");
                     let input = InputId(self.lock.exports.active[&format!("input:{path}")]);
                     let writable = InputId(self.lock.exports.active[&format!("state:{path}")]);
                     let field = FieldId(self.lock.fields[&relation.0].active[name]);
-                    let def = &fields[&field];
+                    let (relation, field, row_type, def) =
+                        if let Some(&(provider, id)) = self.providers.fields.get(&writable) {
+                            let source = &self.plan.relations[&provider];
+                            let def = &source.fields[&id];
+                            let local = &fields[&field];
+                            if def.ty != local.ty
+                                || source.scope != row.scope
+                                || [local.floor, local.write_ceiling]
+                                    .into_iter()
+                                    .zip([def.floor, def.write_ceiling])
+                                    .any(|(a, b)| {
+                                        a.is_some()
+                                            && a.map(|i| &self.plan.policies[&i])
+                                                != b.map(|i| &self.plan.policies[&i])
+                                    })
+                            {
+                                return Err(policy_error(
+                                    "incompatible writable field type, scope or policy",
+                                ));
+                            }
+                            (provider, id, source.row_type, def.clone())
+                        } else {
+                            (relation, field, row_type, fields[&field].clone())
+                        };
                     let value_ty = self.read_type(&def.ty);
                     self.plan.inputs.insert(
                         input,
                         InputDef {
                             ty: value_ty,
-                            kind: InputKind::Value,
+                            kind: if let TypeDef::Reference {
+                                kind: RefKind::RowRef { row_type },
+                            } = self.plan.types[value_ty.0 as usize]
+                            {
+                                let TypeDef::Row { fields } = &self.plan.types[row_type.0 as usize]
+                                else {
+                                    return Err(policy_error("unresolved input row"));
+                                };
+                                InputKind::Reference {
+                                    reads: fields.keys().copied().collect(),
+                                    writes: Set::new(),
+                                }
+                            } else {
+                                InputKind::Value
+                            },
                             default: def.default,
                             requires_integrity: def.ty.requires_integrity,
                         },

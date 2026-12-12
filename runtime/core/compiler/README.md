@@ -6,6 +6,28 @@ source files, and optional canonical lock. A hash of the transport frame is a
 different value. The compiler subprocess uses separate request and response
 frames.
 
+## Linked patterns
+
+Select an entry with a default export or a single top-level pattern in the entry
+module. The compiler reconciles one lock for all reachable declarations. Each
+entry in `CompiledPlan.links` contains an executable, hash, debug frame and D18
+report. Install the links in order with `InstalledPlan::install_with_imports`,
+then check the entry with `verify_plan_with_imports`. A parent names each child
+by its verified hash.
+
+A named pattern imported directly, through a re-export, or through a namespace
+can appear in JSX or supply a view through a call followed by `[UI]`. Within a
+collection map the child follows the row identity. Name separate calls when two
+applications of one pattern would otherwise have indistinguishable sites. A
+child handler can share a parent singleton field. Its binding retains the
+provider's row shape, field ID and policies. A child that needs different
+providers for the same writable input requires separate declarations.
+
+For a pure value library, pass scalar inputs or constants in a record. The
+compiler projects the library result in the caller and also emits the library
+plan. D18 checks each plan and follows argument influences through nested
+applications.
+
 ## Survey coverage
 
 Run `cargo test --offline -p commonfabric-core-compiler --test survey` from
@@ -34,6 +56,16 @@ atomically. The prior query label affects admission of the mode write, so the
 native test checks that the executor refuses this batch. It checks the search
 projection separately with a saved query and mode. The UI entry changes these
 inputs in separate handlers.
+
+## Composite fixtures
+
+The two source bundles in `tests/fixtures/composites.rs` exercise composition
+independently of the survey files. The lowering tests compare both compiler
+hosts and replay the lock. The native tests render through
+`commonfabric_core_exec::render::Composition`. Home adds, removes and re-adds a
+favorite, with a summary over the collection and an item view per row. FabriChat
+links replies to messages, routes a thread editor event and checks the room and
+thread drafts against two principals.
 
 ## Entries blocked during type checking
 

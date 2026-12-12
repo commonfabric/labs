@@ -230,6 +230,9 @@ impl<'a> Checker<'a, '_> {
         })
     }
     pub(super) fn index(&mut self, obj: Ty, key: Ty, s: Span) -> Result<Ty> {
+        if matches!(&key,T::Author(n) if n=="UI") && matches!(obj, T::Instance(_)) {
+            return self.member(obj, "[UI]", s);
+        }
         if let T::Literal(n) = key {
             return self.member(obj, &n, s);
         }
@@ -440,7 +443,16 @@ impl<'a> Checker<'a, '_> {
     }
     pub(super) fn expr(&mut self, e: &'a Expression<'a>, expected: Option<&Ty>) -> Result<Ty> {
         let ty = self.step(|c| c.expression(e, expected))?;
-        let span = e.get_inner_expression().span();
+        let inner = e.get_inner_expression();
+        let span = inner.span();
+        if ty == T::View
+            && matches!(
+                inner,
+                Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
+            )
+        {
+            self.facts.regions.insert((self.file.clone(), span.start));
+        }
         self.facts
             .expressions
             .insert((self.file.clone(), span.start, span.end), ty.clone());

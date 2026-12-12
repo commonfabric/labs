@@ -272,6 +272,8 @@ impl<'a> Lower<'a, '_> {
                 self.statement(&mut f, st)?
             }
             let mut projection = Projection::new(view);
+            projection.item = true;
+            f.branch.extend(pipe.trace.iter().cloned());
             let root = self.template_root(&mut f, &mut projection, body.returned())?;
             self.install_template(template, root, &mut projection);
             let fields = projection

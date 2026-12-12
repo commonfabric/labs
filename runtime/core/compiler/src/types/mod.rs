@@ -347,6 +347,7 @@ pub(crate) struct Facts<'a> {
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
     pub regions: Set<(String, u32)>,
+    pub applications: Map<(String, u32), Key>,
     pub decorated_records: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
 }
