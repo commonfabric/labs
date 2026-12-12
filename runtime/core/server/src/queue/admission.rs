@@ -31,6 +31,7 @@ pub type EventPreparer = Box<dyn Fn(ActingSession, &EventMessage) -> Option<Even
 
 /// A fresh event with the session identity and sequencer-assigned inputs.
 pub struct AdmittedRequest {
+    pub(crate) rule: Option<commonfabric_core_ir::plan::RuleId>,
     pub session: ActingSession,
     pub message: EventMessage,
     pub target: EventTarget,
@@ -63,6 +64,7 @@ impl AdmittedRequest {
             random_seed,
         };
         Ok(Self {
+            rule: None,
             session,
             message,
             target,

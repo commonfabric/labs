@@ -98,7 +98,7 @@ pub struct Receipt {
     pub completed: Instant,
 }
 
-pub(super) struct Live {
+pub struct Live {
     pub lifecycle: SpaceLifecycle<'static>,
     journal: PathBuf,
 }

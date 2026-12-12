@@ -1,5 +1,6 @@
 //! Installs verified instances and sequences their authenticated events.
 
+pub(crate) mod across;
 mod candidates;
 mod demand;
 use demand::Demand;
@@ -53,7 +54,7 @@ use std::{
 };
 
 /// Numeric column bindings supplied by the instance installer.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Bootstrap {
     pub inputs: Vec<[u32; 3]>,
@@ -101,7 +102,7 @@ pub struct BrowserBindings {
     session_edits:
         BTreeMap<commonfabric_core_store::events::IngressId, BTreeMap<FieldUse, views::Field>>,
     identity: Option<SpaceIdentity>,
-    connections: SpaceIdentity,
+    connections: Arc<SpaceIdentity>,
     installations: BTreeMap<LineageId, ([u8; 32], Vec<u8>)>,
     root: Option<image::Root>,
     supplied: BTreeMap<[u8; 32], u32>,
@@ -206,9 +207,9 @@ impl BrowserBindings {
             installations: Default::default(),
             root: None,
             supplied: Default::default(),
-            connections: SpaceIdentity::new(
+            connections: Arc::new(SpaceIdentity::new(
                 &crate::auth::random_key().expect("space entropy").to_bytes(),
-            ),
+            )),
         }
     }
 
@@ -535,7 +536,7 @@ fn allocations(payload: &[u8]) -> HostResult<Vec<client::Allocation>> {
         .collect()
 }
 
-fn browser(identity: &SpaceIdentity, actor: ActingSession) -> BrowserSession {
+pub(crate) fn browser(identity: &SpaceIdentity, actor: ActingSession) -> BrowserSession {
     let id = mint(
         identity,
         &Cause::Created {
@@ -572,7 +573,7 @@ impl BrowserBindings {
     ) -> HostResult<EventOverlay> {
         let actor = request.session;
         let plan = verified.executable();
-        if VerbId(request.target.verb) == views::REFRESH {
+        if request.rule.is_none() && VerbId(request.target.verb) == views::REFRESH {
             let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
             let Some(peer) = self.peers.get(&actor.id) else {
                 return Ok(declined("unknown session"));
@@ -624,7 +625,11 @@ impl BrowserBindings {
             self.session_edits.insert(request.ingress(), edits);
             return Ok(EventOverlay::new(EventOutcome::Accepted(vec![0; 4])));
         }
-        let handler = plan.interface.verbs[&VerbId(request.target.verb)].handler;
+        let rule = request.rule.map(|id| &plan.rules[&id]);
+        let handler = match rule {
+            Some(rule) => rule.handler,
+            None => plan.interface.verbs[&VerbId(request.target.verb)].handler,
+        };
         let message = &request.message;
         let mut resolved = BTreeMap::new();
         for dependency in &message.dependencies {
@@ -666,12 +671,17 @@ impl BrowserBindings {
                 return Ok(declined("missing owner"));
             }
         }
-        let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
-            &message.arguments,
-            &dictionary.public(),
-            &resolved,
-        ) else {
-            return Ok(declined("invalid arguments"));
+        let argument = if rule.is_none() {
+            let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
+                &message.arguments,
+                &dictionary.public(),
+                &resolved,
+            ) else {
+                return Ok(declined("invalid arguments"));
+            };
+            Some(event)
+        } else {
+            None
         };
         let supplied = dictionary.intern(claim(IntegrityAtom::AuthoredBy {
             sender: subject(actor.principal),
@@ -729,12 +739,29 @@ impl BrowserBindings {
             &bindings,
             &authority,
         );
+        let mut fuel = request.fuel();
+        let event = if let Some(rule) = rule {
+            let mut counters = Default::default();
+            let Ok(output) = evaluator.query(rule.query, &[], dictionary, fuel, &mut counters)
+            else {
+                return Ok(declined("Rule query refused"));
+            };
+            fuel = fuel.saturating_sub(counters.fuel_used);
+            if output.existence != dictionary.public()
+                || output.rows.len() != 1
+                || output.rows[0].record.label != dictionary.public()
+            {
+                return Ok(declined("Expected one public rule input"));
+            }
+            output.rows.into_iter().next().unwrap().record
+        } else {
+            argument.expect("Browser invocation has decoded arguments")
+        };
         let mut args = vec![event];
         for &input in definition.state.values() {
             args.push(checked(evaluator.input(input, dictionary))?);
         }
-        let execution =
-            evaluator.run_handler(handler, args, request.ingress(), dictionary, request.fuel());
+        let execution = evaluator.run_handler(handler, args, request.ingress(), dictionary, fuel);
         for (row, field, value) in previous {
             let fields = &mut world
                 .rows
@@ -1553,10 +1580,15 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
     assets: Arc<PlanAssets>,
     bindings: B,
     image: Option<MemoryImage>,
+    members: Option<crate::plans::ReaderPlans>,
     observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn connections(&self) -> Arc<SpaceIdentity> {
+        self.bindings.connections.clone()
+    }
+
     pub fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self::bind(
             assets.clone(),
@@ -1566,6 +1598,11 @@ impl ExecSpaceCore {
 }
 
 impl<B: Bindings> ExecSpaceCore<B> {
+    pub(crate) fn cache_members(&mut self, store: &Store) -> HostResult<()> {
+        self.members = Some(crate::plans::open(store, 32)?);
+        Ok(())
+    }
+
     /// Reports binding measurements immediately after each durable batch.
     pub fn observe_commits(&mut self, observer: impl Fn(usize, binding::Work) + Send + 'static) {
         self.observer = Some(Box::new(observer));
@@ -1576,6 +1613,7 @@ impl<B: Bindings> ExecSpaceCore<B> {
             assets,
             bindings,
             image: None,
+            members: None,
             observer: None,
         }
     }
@@ -1640,8 +1678,14 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 .entries
                 .get(&PlanHash(queued.plan_hash))
                 .ok_or(binding::Error::Format("Missing executable"))?;
+            let installed = match &mut self.members {
+                Some(cache) if asset.installed.verified().executable().sub_plans.is_empty() => {
+                    cache.load(PlanHash(queued.plan_hash))?
+                }
+                _ => &asset.installed,
+            };
             self.bindings.invoke(
-                asset.installed.verified(),
+                installed.verified(),
                 request,
                 overlay,
                 resources.labels,
