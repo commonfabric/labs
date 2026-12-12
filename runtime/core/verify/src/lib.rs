@@ -6,7 +6,7 @@ mod plan;
 
 pub use plan::{
     BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp, InstalledPlan, PlanRejection, VerifiedPlan,
-    safe_property, verify_plan, verify_plan_with_imports,
+    numeric_window_sort, safe_property, verify_plan, verify_plan_with_imports,
 };
 
 use commonfabric_core_ir::function::{

@@ -48,6 +48,7 @@ import {
 } from "./context.ts";
 import {
   availabilityGuards,
+  identityTarget,
   initializer,
   isMember,
   type Member,
@@ -382,7 +383,7 @@ class QueryBuilder {
       relationsScanned: new Set(relations),
       referenceHops: 0,
       otherSpaces: 0,
-      firstResultRoundTrips: 0,
+      firstResultRoundTrips: 1,
     });
   }
 
@@ -481,6 +482,44 @@ class QueryBuilder {
     try {
       const alias = initializer(this.#context, node);
       if (alias) return this.#lower(alias);
+      if (ts.isConditionalExpression(node)) {
+        const empty = unwrap(node.whenFalse);
+        const slice = unwrap(node.whenTrue);
+        if (
+          ts.isArrayLiteralExpression(empty) && !empty.elements.length &&
+          ts.isCallExpression(slice) && isMember(slice.expression) &&
+          method(this.#context, slice.expression) === "Array.slice"
+        ) {
+          const sorted = this.#sortable(slice.expression.expression);
+          if (
+            sorted && ts.isIdentifier(sorted.source) &&
+            sorted.compare.parameters.length === 2 &&
+            this.#rowOnly(sorted.compare) &&
+            slice.arguments.length <= 2 && slice.arguments.every((arg) =>
+              this.#simpleBound(arg)
+            )
+          ) {
+            const element = this.#collectionType(sorted.source);
+            if (element !== undefined) {
+              // Gate the input so the comparator only runs on the selected arm.
+              const from = this.#apply(
+                node,
+                element,
+                undefined,
+                undefined,
+                undefined,
+                { slice, source: sorted.source },
+              );
+              const ordered = this.#sort(
+                slice.expression.expression,
+                from,
+                sorted.compare,
+              );
+              return this.#window(slice, slice.expression.expression, ordered)!;
+            }
+          }
+        }
+      }
       const distinct = this.#distinct(node);
       if (distinct) return distinct;
       if (ts.isArrayLiteralExpression(node) && node.elements.length) {
@@ -553,19 +592,7 @@ class QueryBuilder {
       if (
         compare && compare.parameters.length === 2 && this.#rowOnly(compare)
       ) {
-        const from = this.#lower(receiver);
-        const fn = this.#dependency(
-          buildFunction(this.#context, compare, {
-            parameters: [element, element],
-            result: this.#context.internTypeDef({ variant: "Number" }),
-          }),
-        );
-        this.#record(node, "sort", "Set", true);
-        return this.#add(element, {
-          variant: "Sort",
-          from: from.edge,
-          compare: fn,
-        }, { identity: from.identity, bound: from.bound });
+        return this.#sort(node, this.#lower(receiver), compare);
       }
     }
     if (name === "Array.slice") return this.#window(node, receiver);
@@ -1289,19 +1316,48 @@ class QueryBuilder {
     }
   }
 
+  /** Keeps an authored comparator and its stable input order in the graph. */
+  #sort(node: ts.Expression, from: Collection, compare: Body): Collection {
+    const element = from.edge.rowType;
+    const fn = this.#dependency(buildFunction(this.#context, compare, {
+      parameters: [element, element],
+      result: this.#context.internTypeDef({ variant: "Number" }),
+    }));
+    this.#record(node, "sort", "Set", true);
+    return this.#add(
+      element,
+      { variant: "Sort", from: from.edge, compare: fn },
+      { identity: from.identity, bound: from.bound },
+    );
+  }
+
+  #simpleBound(node: ts.Expression): boolean {
+    if (this.#nonnegative(node) !== undefined) return true;
+    const scalar = this.#scalarBinding(node);
+    return !!scalar && scalar.binding?.requiresIntegrity === undefined;
+  }
+
   #window(
     call: ts.CallExpression,
     receiver: ts.Expression,
+    prepared?: Collection,
   ): Collection | undefined {
     const [start, end] = call.arguments;
     if (call.arguments.length > 2) return;
     const offset = start ? this.#nonnegative(start) : 0;
     const endIndex = end && this.#nonnegative(end);
-    const sorted = this.#sortable(receiver);
+    const sorted = prepared ? undefined : this.#sortable(receiver);
     if (sorted === null) return;
-    const from = this.#lower(sorted?.source ?? receiver);
+    let from = prepared ?? this.#lower(sorted?.source ?? receiver);
     const order = sorted && this.#sortKeys(sorted.compare, from.edge.rowType);
-    if (sorted && !order) return;
+    if (sorted && !order) {
+      if (
+        !this.#rowOnly(sorted.compare) ||
+        sorted.compare.parameters.length !== 2 ||
+        !call.arguments.every((arg) => this.#simpleBound(arg))
+      ) return;
+      from = this.#sort(receiver, from, sorted.compare);
+    }
     if (offset !== undefined && endIndex !== undefined) {
       const count = Math.max(0, endIndex - offset);
       return this.#addWindow(
@@ -1646,6 +1702,7 @@ class QueryBuilder {
     reason?: string,
     projection?: QueryProjection,
     prepared?: Collection,
+    guardedSort?: { slice: ts.CallExpression; source: ts.Expression },
   ): Collection {
     const item = projection?.item;
     const from = prepared ?? (item && this.#lower(item.source));
@@ -1679,6 +1736,31 @@ class QueryBuilder {
         }
       }
       if (ts.isCallExpression(part)) {
+        if (part === guardedSort?.slice) {
+          visit(guardedSort.source);
+          return;
+        }
+        if (isMember(part.expression)) {
+          const target = identityTarget(this.#context, part, part.expression);
+          const relation = target &&
+            relationAt(this.#context, part.expression.expression);
+          if (
+            target && relation && this.#type(target) === relation.rowType &&
+            this.#context.typeDef(relation.rowType).variant === "Reference"
+          ) {
+            const includes =
+              method(this.#context, part.expression) === "Array.includes";
+            searches.set(
+              part,
+              (scope) =>
+                scope.membership(part, relation.relation, target, includes),
+            );
+            this.#scoped ||= relation.scope === "Session" ||
+              relation.scope === "User";
+            visit(target);
+            return;
+          }
+        }
         const name = this.#context.symbols.callName(part);
         const raw = part.arguments[0] && unwrap(part.arguments[0]);
         if (
@@ -1987,6 +2069,12 @@ class QueryBuilder {
           }
           if (scalars[index].guard) scope.bindOccurrence(node, value);
           else scope.bind(node, value);
+        }
+        if (guardedSort) {
+          scope.bindComputation(
+            guardedSort.slice,
+            () => scope.expression(guardedSort.source),
+          );
         }
         for (const [call, emit] of searches) {
           scope.bindComputation(call, () => emit(scope));

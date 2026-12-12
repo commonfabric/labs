@@ -1305,3 +1305,72 @@ impl QueryCheck<'_, '_> {
         require(valid, QueryOperatorType)
     }
 }
+
+/// Recognizes a verified sort by subtraction of the same numeric record
+/// field, consumed in input order. Arbitrary comparators may fault or read
+/// other data and must run through the full comparison schedule.
+pub fn numeric_window_sort(
+    plan: &ExecutablePlan,
+    compare: FunctionId,
+    spec: &Window,
+) -> Option<(FieldId, Direction)> {
+    if !matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice)
+        || spec.direction != Direction::Ascending
+        || !matches!(
+            spec.order.as_slice(),
+            [
+                OrderKey {
+                    column: OrderColumn::InputOrder,
+                    direction: Direction::Ascending
+                },
+                OrderKey {
+                    column: OrderColumn::RowIdentity,
+                    ..
+                }
+            ]
+        )
+    {
+        return None;
+    }
+    let body = &plan.functions.get(compare.0 as usize)?.body;
+    let [a, b, diff] = body.instructions.as_slice() else {
+        return None;
+    };
+    let (
+        Operation::RecordGet {
+            record: first,
+            field,
+        },
+        Operation::RecordGet {
+            record: second,
+            field: other,
+        },
+    ) = (&a.operation, &b.operation)
+    else {
+        return None;
+    };
+    if field != other
+        || !matches!(
+            diff.operation,
+            Operation::NumberArithmetic {
+                op: Arithmetic::Subtract,
+                left: ValueId(2),
+                right: ValueId(3)
+            }
+        )
+        || !matches!(
+            body.exit,
+            Exit::Return {
+                value: Some(ValueId(4))
+            }
+        )
+    {
+        return None;
+    }
+    let direction = match (first.0, second.0) {
+        (0, 1) => Direction::Ascending,
+        (1, 0) => Direction::Descending,
+        _ => return None,
+    };
+    Some((FieldId(*field), direction))
+}

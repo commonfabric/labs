@@ -35,6 +35,110 @@ pub enum Reference {
     },
 }
 
+/// Mutable storage shared by aliases. The index points into insertion order.
+pub(super) struct LocalCollection {
+    pub datum: Datum,
+    pub index: Option<Box<CollectionIndex>>,
+    pub capacity: usize,
+}
+
+impl LocalCollection {
+    pub fn new(datum: Datum) -> Self {
+        let capacity = match &*datum.value {
+            Value::Array(items) | Value::Set(items) => items.len(),
+            Value::Map(items) => items.len(),
+            _ => unreachable!(),
+        };
+        Self {
+            datum,
+            index: None,
+            capacity,
+        }
+    }
+}
+
+/// The height histogram lets a replacement lower the collection's depth.
+#[derive(Default)]
+pub(super) struct CollectionIndex {
+    pub positions: BTreeMap<ScalarKey, usize>,
+    heights: [u16; commonfabric_core_oplib::collections::MAX_DEPTH],
+    aliases: usize,
+}
+
+impl CollectionIndex {
+    pub fn add(&mut self, value: &Datum) {
+        self.heights[value.height] += 1;
+        self.aliases += usize::from(value.has_aliases());
+    }
+
+    pub fn remove(&mut self, value: &Datum) {
+        self.heights[value.height] -= 1;
+        self.aliases -= usize::from(value.has_aliases());
+    }
+
+    pub fn apply(&self, datum: &mut Datum) {
+        datum.height = self
+            .heights
+            .iter()
+            .rposition(|n| *n > 0)
+            .map_or(0, |i| i + 1);
+        datum.nested_aliases = self.aliases != 0;
+    }
+}
+
+/// SameValueZero keys. Each verified collection has one declared key type.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum ScalarKey {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i64),
+    Number(u64),
+    Decimal(i64, u32),
+    Text(Text),
+    Principal(Text),
+    Time(i64),
+    Date(i64),
+    Enum(u32),
+    Bytes(Bytes),
+    Opaque(Bytes),
+    Row(RowKey),
+    Handle(Id),
+    Field(RowKey, FieldId, bool),
+}
+
+impl ScalarKey {
+    pub fn new(value: &Value) -> Option<Self> {
+        Some(match value {
+            Value::Undefined => Self::Undefined,
+            Value::Null => Self::Null,
+            Value::Bool(v) => Self::Bool(*v),
+            Value::Int(v) => Self::Int(*v),
+            Value::Number(v) => Self::Number(if f64::from_bits(v.bits()) == 0.0 {
+                0
+            } else {
+                v.bits()
+            }),
+            Value::Decimal { coefficient, scale } => Self::Decimal(*coefficient, *scale),
+            Value::Text(v) => Self::Text(v.clone()),
+            Value::Principal(v) => Self::Principal(v.clone()),
+            Value::Time(v) => Self::Time(*v),
+            Value::Date(v) => Self::Date(*v),
+            Value::Enum(v) => Self::Enum(*v),
+            Value::Bytes(v) => Self::Bytes(v.clone()),
+            Value::Opaque(v) => Self::Opaque(v.clone()),
+            Value::Reference(Reference::Row(v)) => Self::Row(v.clone()),
+            Value::Reference(Reference::Handle(v)) => Self::Handle(*v),
+            Value::Reference(Reference::Field {
+                row,
+                field,
+                writable,
+            }) => Self::Field(row.clone(), *field, *writable),
+            _ => return None,
+        })
+    }
+}
+
 /// A value with its own label. Nested data retains labels on its components.
 #[derive(Clone)]
 pub struct Datum {
@@ -43,7 +147,7 @@ pub struct Datum {
     pub(super) query_cursor: Option<Rc<QueryCursor>>,
     height: usize,
     nested_aliases: bool,
-    pub(super) alias: Option<Weak<RefCell<Datum>>>,
+    pub(super) alias: Option<Weak<RefCell<LocalCollection>>>,
 }
 
 impl fmt::Debug for Datum {
@@ -106,6 +210,25 @@ impl Datum {
         self.value = other.value.clone();
         self.height = other.height;
         self.nested_aliases = other.nested_aliases;
+    }
+
+    pub(super) fn fits_child(&self) -> bool {
+        self.height < commonfabric_core_oplib::collections::MAX_DEPTH
+    }
+
+    pub(super) fn refresh_shape(&mut self) {
+        self.height = self
+            .value
+            .children()
+            .map(|v| v.height + 1)
+            .max()
+            .unwrap_or(0);
+        self.nested_aliases = self.value.children().any(Datum::has_aliases);
+    }
+
+    pub(super) fn append_child(&mut self, child: &Datum) {
+        self.height = self.height.max(child.height + 1);
+        self.nested_aliases |= child.has_aliases();
     }
 
     pub(super) fn has_aliases(&self) -> bool {

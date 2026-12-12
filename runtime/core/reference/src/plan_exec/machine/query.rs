@@ -95,6 +95,9 @@ impl<'p> Machine<'p, '_, '_> {
         self.charge((end + 1) as u64)?;
         self.allocate((end + 1).saturating_mul(32))?;
         let mut needed = vec![false; end + 1];
+        let mut uses = vec![0usize; end + 1];
+        let mut windowed = vec![true; end + 1];
+        windowed[end] = false;
         needed[end] = true;
         for index in (0..=end).rev() {
             if needed[index] {
@@ -104,17 +107,45 @@ impl<'p> Machine<'p, '_, '_> {
                         return Err(RunFault::InvalidPlan.into());
                     }
                     needed[source] = true;
+                    uses[source] += 1;
+                    windowed[source] &= windowed[index]
+                        || matches!(query.nodes[index].operator, Operator::Window { .. });
                 }
             }
         }
-        let mut nodes = Vec::with_capacity(end + 1);
-        for (node, needed) in query.nodes.iter().zip(needed) {
-            let rows = if needed {
+        let mut nodes: Vec<Vec<QueryRow>> = Vec::with_capacity(end + 1);
+        // Only a single consumer can take ownership of a sort's order.
+        let mut fused = vec![None; end + 1];
+        for (i, node) in query.nodes.iter().take(end + 1).enumerate() {
+            if let Operator::Window { from, spec } = &node.operator {
+                let source = from.node.0 as usize;
+                if needed[i]
+                    && uses[source] == 1
+                    && let Operator::Sort { from, compare } = &query.nodes[source].operator
+                    && let Some(key) =
+                        commonfabric_core_verify::numeric_window_sort(self.plan, *compare, spec)
+                {
+                    needed[source] = false;
+                    fused[i] = Some((from.node.0 as usize, key));
+                }
+            }
+        }
+        for (i, (node, needed)) in query.nodes.iter().zip(needed).enumerate() {
+            let rows = if let Some((source, key)) = fused[i].take() {
+                let Operator::Window { spec, .. } = &node.operator else {
+                    unreachable!()
+                };
+                self.charge(2)?;
+                self.window(&nodes[source], spec, &parameters, calls, Some(key))?
+            } else if needed {
                 self.charge(1)?;
                 self.query_node(node, &query.nodes, &nodes, &parameters, calls)?
             } else {
                 Vec::new()
             };
+            if !windowed[i] && rows.len() > MAX_ELEMENTS {
+                return Err(RunFault::ResourceLimit.into());
+            }
             nodes.push(rows);
         }
 
@@ -357,7 +388,9 @@ impl<'p> Machine<'p, '_, '_> {
                 aggregates,
                 site,
             } => self.group_rows(rows(from)?, *key, aggregates, (*site, node.row_type), calls),
-            Operator::Window { from, spec } => self.window(rows(from)?, spec, parameters, calls),
+            Operator::Window { from, spec } => {
+                self.window(rows(from)?, spec, parameters, calls, None)
+            }
             Operator::Union { sources } => {
                 let mut output = Vec::new();
                 for (index, source) in sources.iter().enumerate() {
@@ -589,6 +622,9 @@ impl<'p> Machine<'p, '_, '_> {
                 let rows = nodes
                     .get(edge.node.0 as usize)
                     .ok_or(RunFault::InvalidPlan)?;
+                if rows.len() > MAX_ELEMENTS {
+                    return Err(RunFault::ResourceLimit.into());
+                }
                 self.reserve_query_values(rows.len(), 64)?;
                 Ok(Datum::new(
                     Value::Array(rows.iter().map(|row| row.record.clone()).collect()),
@@ -784,9 +820,6 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn push_query_row(&mut self, rows: &mut Vec<QueryRow>, row: QueryRow) -> Step<()> {
-        if rows.len() >= MAX_ELEMENTS {
-            return Err(RunFault::ResourceLimit.into());
-        }
         const ROW_ACCOUNTED_BYTES: usize = 128;
         const _: () = assert!(ROW_ACCOUNTED_BYTES >= core::mem::size_of::<QueryRow>());
         self.reserve_query_values(1, ROW_ACCOUNTED_BYTES)?;
@@ -796,11 +829,12 @@ impl<'p> Machine<'p, '_, '_> {
 
     /// Materializes only this relation's rows, including the run's writes and removals.
     pub(super) fn scan_references(&mut self, relation: RelationId) -> Step<Value> {
+        let rows = self.scan(relation, true)?;
+        if rows.len() > MAX_ELEMENTS {
+            return Err(RunFault::ResourceLimit.into());
+        }
         Ok(Value::Array(
-            self.scan(relation, true)?
-                .into_iter()
-                .map(|row| row.record)
-                .collect(),
+            rows.into_iter().map(|row| row.record).collect(),
         ))
     }
 
@@ -1097,6 +1131,7 @@ impl<'p> Machine<'p, '_, '_> {
         spec: &Window,
         parameters: &BTreeMap<ParameterId, BoundParameter<'_>>,
         calls: usize,
+        sort: Option<(FieldId, Direction)>,
     ) -> Step<Vec<QueryRow>> {
         let (offset, count) = if spec.anchor == WindowAnchor::Slice {
             let length = rows.len();
@@ -1113,6 +1148,51 @@ impl<'p> Machine<'p, '_, '_> {
             };
             (offset, self.window_bound(&spec.count, parameters, calls)?)
         };
+        let limit = offset.saturating_add(count).min(rows.len());
+        if let Some((field, direction)) = sort {
+            // Extract each key once, including keys outside the returned prefix:
+            // every candidate can affect order and therefore the result label.
+            self.reserve_query_values(rows.len(), 32)?;
+            self.reserve_query_values(limit.saturating_sub(offset), 128)?;
+            let ranked = commonfabric_core_oplib::collections::sorted_prefix(
+                self,
+                rows.len(),
+                limit,
+                |this, i| {
+                    // A singleton never invokes the authored comparator.
+                    if rows.len() == 1 {
+                        return Ok((0.0, i));
+                    }
+                    let row = &rows[i];
+                    this.use_read_label(&row.record.label)?;
+                    let key = row.field(field)?;
+                    this.query_key(&key)?;
+                    let number = numeric::as_number(&key.value)?;
+                    Ok::<_, super::Failure>((number, i))
+                },
+                |this, (a, _), (b, _)| {
+                    this.charge(1)?;
+                    let order = a.partial_cmp(b).unwrap_or(Ordering::Equal);
+                    Ok(if direction == Direction::Descending {
+                        order.reverse()
+                    } else {
+                        order
+                    })
+                },
+            )?;
+            return ranked
+                .into_iter()
+                .enumerate()
+                .skip(offset)
+                .map(|(position, (_, i))| {
+                    let row = &rows[i];
+                    let mut row = row.clone();
+                    row.order = self.query_order(QueryOrder::Ordinal(position as u64))?;
+                    row.order = self.window_order(OrderPosition::Row(&row), spec)?;
+                    Ok(row)
+                })
+                .collect();
+        }
         let world = self.environment.world;
         let cursor = match &spec.anchor {
             WindowAnchor::Cursor { value } => {
@@ -1138,30 +1218,28 @@ impl<'p> Machine<'p, '_, '_> {
         let cursor = cursor
             .map(|cursor| self.window_order(OrderPosition::Cursor(cursor), spec))
             .transpose()?;
-        let mut ordered = Vec::new();
-        for row in rows {
-            let order = self.window_order(OrderPosition::Row(row), spec)?;
-            self.push_query_row(
-                &mut ordered,
-                QueryRow {
+        let prefix = if matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice)
+            && spec.direction == Direction::Ascending
+        {
+            limit
+        } else {
+            rows.len()
+        };
+        self.reserve_query_values(rows.len(), 128)?;
+        let ordered = commonfabric_core_oplib::collections::sorted_prefix(
+            self,
+            rows.len(),
+            prefix,
+            |this, i| {
+                let row = &rows[i];
+                let order = this.window_order(OrderPosition::Row(row), spec)?;
+                Ok(QueryRow {
                     order,
                     ..row.clone()
-                },
-            )?;
-        }
-        // Insertion sort keeps comparisons fallible.
-        for i in 1..ordered.len() {
-            let mut j = i;
-            while j > 0
-                && self
-                    .compare_query_order(&ordered[j - 1].order, &ordered[j].order)?
-                    .is_gt()
-            {
-                ordered.swap(j - 1, j);
-                j -= 1;
-            }
-        }
-
+                })
+            },
+            |this, a, b| this.compare_query_order(&a.order, &b.order),
+        )?;
         let start = match (&cursor, &spec.anchor, &spec.direction) {
             (Some(cursor), _, _) => {
                 let mut start = 0;

@@ -19,15 +19,16 @@ import {
   type LowerDiagnostic,
   LoweringError,
   refuse,
+  report,
 } from "../expressions/context.ts";
 import {
   buildProjection,
   prepareList,
   type QueryProjection,
 } from "../expressions/query.ts";
-import { nameOf, singleResult } from "../expressions/syntax.ts";
+import { initializer, nameOf, singleResult } from "../expressions/syntax.ts";
 import { handlerEventSource } from "../declarations/source.ts";
-import { resolveBoundHandler } from "../handlers/mod.ts";
+import { handlerRoute, resolveBoundHandler } from "../handlers/mod.ts";
 import {
   lowerView,
   type ViewGuard,
@@ -69,6 +70,9 @@ export function assembleViews(
   const { context, queries, reserveQuery } = state;
   const { checker } = context;
   const templates = new Map<number, TemplateDef>();
+  // Each view has its own hole namespace. Index predictable events by the
+  // singleton input they update, including buttons before their display.
+  const predictions = new Map<number, Map<number, Set<number>[]>>();
   const root = 0;
   const projections = new Map<number, ViewProjection>([[root, {
     node: expression,
@@ -160,6 +164,33 @@ export function assembleViews(
     literalTypes: { string, bool, number },
     internConstant: context.internConstant,
     internTemplate(definition) {
+      const pending = predictions.get(definition.view);
+      if (pending) {
+        const columns = projections.get(definition.view)!.columns;
+        for (const [id, hole] of definition.holes) {
+          if (hole.sink.variant === "Trusted") continue;
+          const column = columns.get(hole.field)!;
+          const seen = new Set<ts.Node>();
+          const visit = (part: ts.Node): void => {
+            if (seen.has(part)) return;
+            seen.add(part);
+            if (ts.isExpression(part)) {
+              const input = context.resolveInput?.(part);
+              if (input?.singleton) {
+                for (const holes of pending.get(input.input) ?? []) {
+                  holes.add(id);
+                }
+                return;
+              }
+              const alias = initializer(context, part);
+              if (alias) return visit(alias);
+            }
+            ts.forEachChild(part, visit);
+          };
+          visit(column.node);
+          for (const guard of column.guards) visit(guard.condition);
+        }
+      }
       const id = templates.size;
       templates.set(id, definition);
       return id;
@@ -322,18 +353,69 @@ export function assembleViews(
         }
         return { query, parameters: new Map<number, EventArgument>() };
       });
-      const sessionReads = new Set([...handler.effects.reads.fields].filter(
-        ({ relation }) =>
-          declarations.relations.get(relation)?.scope.variant === "PerSession",
-      ));
-      return {
-        target: { variant: "Handler", handler: bound.id },
+      const { local, sessionReads, confirmedReason, writtenInputs } =
+        handlerRoute(bound.id, handler, declarations);
+      // A bound verb carries the private handler and its captures over the
+      // event transport without adding it to the public interface.
+      let target: EventBinding["target"] = {
+        variant: "Handler",
+        handler: bound.id,
+      };
+      if (!local && handler.exportedVerb === undefined) {
+        const signature = type({
+          variant: "Signature",
+          parameters: [handler.argumentRowType],
+          result: handler.result,
+        });
+        type({ variant: "Reference", kind: { variant: "Verb", signature } });
+        target = {
+          variant: "VerbRef",
+          reference: {
+            variant: "Verb",
+            handler: bound.id,
+            state: new Map(
+              [...handler.state].map((
+                [parameter, input],
+              ) => [parameter, { variant: "Input", input }]),
+            ),
+          },
+        };
+      }
+      const holes = new Set<number>();
+      const binding: EventBinding = {
+        target,
         argumentRowType: handler.argumentRowType,
         arguments: new Map([...arguments_].sort(([a], [b]) => a - b)),
         lookups,
         sessionReads,
-        prediction: { variant: "ConfirmedOnly" },
+        prediction: local
+          ? { variant: "SessionLocal" }
+          : confirmedReason
+          ? { variant: "ConfirmedOnly" }
+          : { variant: "Predict", holes },
       };
+      if (confirmedReason) {
+        diagnostics.push({
+          ...report(
+            expr,
+            `Waiting for confirmation because ${confirmedReason}.`,
+            "notice",
+            "CLIENT-50",
+            event,
+          ),
+          rewrite: "The server returns the confirmed result in a frame.",
+        });
+      } else if (!local) {
+        const pending = predictions.get(scope.view) ??
+          new Map<number, Set<number>[]>();
+        for (const input of writtenInputs) {
+          const events = pending.get(input) ?? [];
+          events.push(holes);
+          pending.set(input, events);
+        }
+        predictions.set(scope.view, pending);
+      }
+      return binding;
     },
     describeView(view) {
       const projection = projections.get(view)!;

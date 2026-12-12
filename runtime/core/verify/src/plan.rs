@@ -10,6 +10,7 @@ mod flows;
 mod imports;
 mod profile;
 mod query;
+pub use query::numeric_window_sort;
 mod schema;
 mod sections;
 pub use sections::safe_property;

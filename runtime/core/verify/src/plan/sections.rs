@@ -488,7 +488,10 @@ impl Schema<'_> {
                     self.signature(*signature)?.0 == [event.argument_row_type],
                     InvalidEventBinding,
                 )?;
-                None
+                match reference {
+                    Binding::Verb { handler, .. } => Some(self.handler(*handler)?),
+                    _ => None,
+                }
             }
             EventBindingTarget::FieldRef { reference } => {
                 let RefKind::Writable { row_type, field } =
@@ -549,15 +552,34 @@ impl Schema<'_> {
         if let Some(handler) = handler {
             let effects = &self.function(handler.function)?.effects;
             require(lookups == effects.reads.queries, EventLookups)?;
-            require(
-                effects
-                    .reads
-                    .fields
-                    .iter()
-                    .filter(|field| self.plan.relations[&field.relation].scope == Scope::PerSession)
-                    .eq(event.session_reads.iter()),
-                EventSessionReads,
-            )?;
+            let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
+            let mut expected = effects
+                .reads
+                .fields
+                .iter()
+                .filter(|field| session(&field.relation))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            // A captured writable singleton is a field even when the handler
+            // accesses it through a parameter instead of a row instruction.
+            let params = &self.function(handler.function)?.body.parameters;
+            for (&parameter, fields) in &effects.reads.through_parameters {
+                if let RefKind::Writable { row_type, field } =
+                    self.reference(parameter_type(params, parameter)?)?
+                    && fields.contains(field)
+                {
+                    for &relation in self.relations_for(*row_type) {
+                        self.charge(1)?;
+                        if session(&relation) {
+                            expected.insert(FieldUse {
+                                relation,
+                                field: *field,
+                            });
+                        }
+                    }
+                }
+            }
+            require(expected == event.session_reads, EventSessionReads)?;
             match &event.prediction {
                 Prediction::ConfirmedOnly => {}
                 Prediction::Predict { holes } => {
@@ -567,17 +589,30 @@ impl Schema<'_> {
                     require(
                         effects.effects.is_empty()
                             && effects.sends.is_empty()
+                            && effects.creates_instances.is_empty()
                             && !effects.context.contains(&ContextValue::Random)
                             && !effects.context.contains(&ContextValue::Time),
                         EventPrediction,
                     )?;
                 }
                 Prediction::SessionLocal => {
+                    for &parameter in effects.writes_through_parameters.keys() {
+                        let RefKind::Writable { row_type, .. } =
+                            self.reference(parameter_type(params, parameter)?)?
+                        else {
+                            return Err(EventPrediction);
+                        };
+                        let targets = self.relations_for(*row_type);
+                        self.charge(targets.len())?;
+                        require(
+                            !targets.is_empty() && targets.iter().all(session),
+                            EventPrediction,
+                        )?;
+                    }
                     require(
                         effects.effects.is_empty()
                             && effects.sends.is_empty()
                             && effects.creates_instances.is_empty()
-                            && effects.writes_through_parameters.is_empty()
                             && effects
                                 .writes
                                 .iter()

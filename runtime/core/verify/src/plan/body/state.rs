@@ -128,7 +128,11 @@ impl InstructionCheck<'_, '_, '_> {
                 };
                 if let Operation::RowResolve { row, .. } = operation {
                     self.operand(*row, &reference)?;
-                    self.result(&reference)?;
+                    if let TypeDef::Optional { value } = self.outcome()? {
+                        require(s.ty(*value)? == &reference, ResultType)?;
+                    } else {
+                        self.result(&reference)?;
+                    }
                     // A membership check establishes a local origin for an unbound
                     // handle. Every input contract on the same value still applies.
                     let sources = self.value(*row)?.provenance.origins;

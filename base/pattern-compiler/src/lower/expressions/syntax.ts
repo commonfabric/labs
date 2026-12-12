@@ -2,7 +2,7 @@
 
 import ts from "typescript";
 
-import { memberKey, symbolAt, unwrap } from "../../check/symbols.ts";
+import { bodyOf, memberKey, symbolAt, unwrap } from "../../check/symbols.ts";
 import type { UnavailableReason } from "../../plan/schema.ts";
 import type { ExpressionLowerContext } from "./context.ts";
 
@@ -121,3 +121,38 @@ export const availabilityGuards = new Map<
   ["isUnavailable", ["Pending", "Syncing", "Refused", "Error", "Obsolete"]],
   ["isReady", ["Pending", "Syncing", "Refused", "Error", "Obsolete"]],
 ]);
+
+/** Matches a strict row-identity test against a stable, independent reference. */
+export function identityTarget(
+  context: ExpressionLowerContext,
+  call: ts.CallExpression,
+  member: Member,
+): ts.Expression | undefined {
+  if (call.arguments.length !== 1) return;
+  const name = method(context, member);
+  if (name === "Array.includes") return call.arguments[0];
+  if (name !== "Array.find") return;
+  const predicate = bodyOf(context.checker, call.arguments[0]);
+  if (!predicate || predicate.parameters.length !== 1) return;
+  const [parameter] = predicate.parameters;
+  if (
+    !ts.isIdentifier(parameter.name) || parameter.initializer ||
+    parameter.dotDotDotToken
+  ) return;
+  const result = singleResult(predicate.body);
+  if (
+    !result || !ts.isBinaryExpression(result) ||
+    result.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken
+  ) return;
+  const row = symbolAt(context.checker, parameter.name);
+  const isRow = (expr: ts.Expression) =>
+    ts.isIdentifier(expr) && symbolAt(context.checker, expr) === row;
+  const left = unwrap(result.left), right = unwrap(result.right);
+  const target = isRow(left) ? right : isRow(right) ? left : undefined;
+  if (!target) return;
+  let root = target;
+  while (ts.isPropertyAccessExpression(root) && !root.questionDotToken) {
+    root = root.expression;
+  }
+  if (ts.isIdentifier(root) && !isRow(root)) return target;
+}

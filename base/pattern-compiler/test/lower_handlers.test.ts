@@ -111,6 +111,113 @@ interface NativeRun {
 }
 
 describe("lowerHandlers", () => {
+  it("lowers row find and includes to membership probes in queries and handlers", async () => {
+    const result = compile(
+      imports + `
+      interface Item { title: string }
+      interface State { items: PerSpace<Default<Item[], []>>; selected: Item; found: Default<boolean,false> }
+      const check = handler<{target:Item},State>(({target},state)=>{
+        state.found = state.items.includes(target);
+      });
+      export const App = pattern((state:PatternState<State>)=>({
+        found:state.items.includes(state.selected),
+        chosen:state.items.find(item=>item===state.selected),
+        check:check(state),
+      }));
+    `,
+    );
+    const operations = result.plan.functions.flatMap((fn) => ops(fn.body));
+    expect(operations.filter((op) => op.variant === "RowResolve")).toHaveLength(
+      3,
+    );
+    expect(operations.some((op) => op.variant === "RowScan")).toBe(false);
+    for (const query of result.plan.queries.values()) {
+      expect(query.nodes.some((node) => node.operator.variant === "Scan")).toBe(
+        false,
+      );
+    }
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
+  it("indexes 4,000 local map and set entries and updates a returned alias", async () => {
+    const result = compile(
+      imports + `
+      interface State { count: Default<number,0> }
+      function accumulate(values:number[]):number[]{
+        const items:number[] = [];
+        for (const value of values) items.push(value);
+        return items;
+      }
+      const count = handler<{values:number[]},State>(({values},state)=>{
+        const items = accumulate(values);
+        items.push(4001);
+        const table = new Map<number,number>();
+        for(const item of items) table.set(item,item);
+        const distinct = new Set<number>(values);
+        table.set(1,7);
+        if(distinct.has(4000) && !distinct.has(4001)) {
+          state.count = (table.get(1) ?? 0) + (table.get(4001) ?? 0);
+        }
+      });
+      export const App = pattern((state: PatternState<State>)=>({count:count(state)}));
+    `,
+    );
+    const relation = result.lock.relations.active["entry#App/PerSpace"];
+    const field = result.lock.fields[relation].active.count;
+    const ref = { relation, id: 1 };
+    const values = Array.from({ length: 4000 }, (_, i) => i + 1);
+    for (const engine of ["exec", "reference"] as const) {
+      const [run] = await runNativePlan<NativeRun[]>({
+        plan: result.planBytes.toHex(),
+        rows: [{ ...ref, fields: { [field]: 0 } }],
+        handlerRuns: [{
+          handler: handlerFor(result, "count").id,
+          ingress: 1,
+          args: [{ 0: values }, { ...ref, field }],
+        }],
+      }, engine);
+      expect(run.fault).toBeNull();
+      expect(run.changes.map((change) => change.value)).toEqual([4008]);
+    }
+  });
+
+  it("routes exported session writes locally and tracks session reads of a private durable click", async () => {
+    const result = compile(
+      imports.replace("type PerSpace", "type PerSession") + `
+      interface State { draft: PerSession<Default<number,0>>; count: Default<number,0> }
+      const next = handler<void,State>((_,state)=>{state.draft += 1;});
+      const save = handler<void,State>((_,state)=>{state.count = state.draft;});
+      export const App = pattern((state: PatternState<State>)=>({
+        next:next(state),
+        [UI]:<section><button onClick={next(state)}>Next</button>
+          <button onClick={save(state)}>Save</button><span>{state.count + 1}</span><span>{state.draft}</span></section>
+      }));
+    `,
+    );
+    const root =
+      result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
+    if (root.variant !== "Element") throw new Error("Expected section");
+    const [next, save] = root.children.flatMap((child) =>
+      child.variant === "Element" ? [...child.events.values()] : []
+    );
+    expect(next.prediction.variant).toBe("SessionLocal");
+    expect(next.target).toEqual({
+      variant: "Handler",
+      handler: handlerFor(result, "next").id,
+    });
+    const relation = result.lock.relations.active["entry#App/PerSession"];
+    const field = result.lock.fields[relation].active.draft;
+    for (const binding of [next, save]) {
+      expect(binding.sessionReads).toEqual(new Set([{ relation, field }]));
+    }
+    expect(save.target.variant).toBe("VerbRef");
+    expect(save.prediction).toEqual({
+      variant: "Predict",
+      holes: new Set([0]),
+    });
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
   it("verifies the public compiler’s plans and keyed JSX with the real Rust verifier", async () => {
     const result = compile();
     expect(encodeExecutablePlan(decodeExecutablePlan(result.planBytes)).bytes)
@@ -132,7 +239,12 @@ describe("lowerHandlers", () => {
     if (button.variant !== "Element" || list.variant !== "Element") {
       throw new Error("Expected controls and list");
     }
-    expect(button.events.get("click")?.target.variant).toBe("Handler");
+    const click = button.events.get("click")!;
+    expect(click.target.variant).toBe("VerbRef");
+    expect(click.prediction).toEqual({
+      variant: "Predict",
+      holes: new Set([0]),
+    });
     expect(list.children[0].variant).toBe("List");
     await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
   });

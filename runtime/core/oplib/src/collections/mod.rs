@@ -6,6 +6,8 @@ mod array;
 mod callback;
 mod json;
 mod keyed;
+mod prefix;
+pub use prefix::sorted_prefix;
 #[cfg(feature = "text")]
 mod normalization;
 mod record;

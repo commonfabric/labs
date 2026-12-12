@@ -280,11 +280,28 @@ impl Machine<'_, '_, '_> {
             RowResolve { relation, row } => {
                 let link = self.arg(frame, *row)?;
                 let key = Self::row_key(&link)?;
-                if key.relation != *relation {
-                    return Err(RunFault::InvalidValue.into());
+                if matches!(
+                    instruction.result.map(|id| &self.plan.types[id.0 as usize]),
+                    Some(TypeDef::Optional { .. })
+                ) {
+                    // A membership probe observes the requested collection even for
+                    // a reference owned by another relation of the same row type.
+                    if key.relation != *relation {
+                        let label = self.relation_existence(*relation)?;
+                        self.use_read_label(&label)?;
+                        Value::Undefined
+                    } else if self.exists(&link)? {
+                        Value::Some(link)
+                    } else {
+                        Value::Undefined
+                    }
+                } else {
+                    if key.relation != *relation {
+                        return Err(RunFault::InvalidValue.into());
+                    }
+                    self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
+                    Value::Reference(Reference::Row(key.clone()))
                 }
-                self.existence(key, &link)?.ok_or(RunFault::MissingRow)?;
-                Value::Reference(Reference::Row(key.clone()))
             }
             RowMoveAfter { row, previous } => {
                 let link = self.arg(frame, *row)?;
@@ -633,13 +650,13 @@ impl Machine<'_, '_, '_> {
                     .and_then(Clone::clone)
                     .ok_or(RunFault::InvalidPlan)?;
                 let datum = self.datum(&slot)?;
-                slot.datum = self.with_branch(datum)?;
+                slot.datum.label = self.with_branch(datum)?.label;
                 return Ok(Some(slot));
             }
             LocalSet { local, value } => {
                 let mut slot = frame.slot(*value)?;
                 let datum = self.datum(&slot)?;
-                slot.datum = self.with_branch(datum)?;
+                slot.datum.label = self.with_branch(datum)?.label;
                 let mut locals = frame.locals.borrow_mut();
                 *locals
                     .get_mut(local.0 as usize)
@@ -749,7 +766,7 @@ impl Machine<'_, '_, '_> {
                     &*copy.value,
                     Value::Array(_) | Value::Map(_) | Value::Set(_)
                 );
-                return Ok(Some(self.new_slot(copy, mutable)));
+                return self.new_slot(copy, mutable).map(Some);
             }
             Block { .. } | If { .. } | Switch { .. } | Loop { .. } | Call { .. } => {
                 return Err(RunFault::InvalidPlan.into());

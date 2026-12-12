@@ -12,7 +12,11 @@ use commonfabric_core_ir::{
     plan::*,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
-use commonfabric_core_oplib::{Fuel, collections::MAX_ELEMENTS, text::relative_index};
+use commonfabric_core_oplib::{
+    Fuel,
+    collections::{MAX_ELEMENTS, MAX_VALUE_BYTES},
+    text::relative_index,
+};
 
 use super::{
     EvalCounters, Evaluator,
@@ -81,6 +85,7 @@ pub(super) fn recompute(
         counts,
         fuel: Fuel::new(budget),
         queries: Vec::new(),
+        row_bytes: 0,
         unavailable: Vec::new(),
     };
     let result = read.query(query, arguments);
@@ -112,6 +117,7 @@ struct Read<'a, 'b> {
     observation: TimedLabel,
     fuel: Fuel,
     queries: Vec<QueryId>,
+    row_bytes: usize,
     unavailable: Vec<Unavailable>,
 }
 
@@ -125,6 +131,22 @@ struct Unavailable {
 impl Read<'_, '_> {
     fn charge(&mut self, amount: usize) -> Result<(), Refusal> {
         self.fuel.charge(amount as u64).map_err(|_| Refusal::Limit)
+    }
+
+    // Window inputs may exceed the array length limit. Bound intermediate
+    // storage as rows are produced, including fan-out from joins and flat maps.
+    fn push_row(&mut self, rows: &mut Rows, row: OutputRow) -> Result<(), Refusal> {
+        const ROW_BYTES: usize = 256;
+        const _: () = assert!(ROW_BYTES >= core::mem::size_of::<OutputRow>());
+        self.row_bytes = self
+            .row_bytes
+            .saturating_add(ROW_BYTES)
+            .saturating_add(row.record.value.allocation_bytes());
+        if self.row_bytes > MAX_VALUE_BYTES {
+            return Err(Refusal::Limit);
+        }
+        rows.push(row);
+        Ok(())
     }
 
     fn observe(&mut self, label: &TimedLabel) -> Result<(), Refusal> {
@@ -228,24 +250,56 @@ impl Read<'_, '_> {
         let end = query.output.node.0 as usize;
         self.charge(end + 1)?;
         let mut needed = vec![false; end + 1];
+        let mut uses = vec![0usize; end + 1];
+        let mut windowed = vec![true; end + 1];
+        windowed[end] = false;
         needed[end] = true;
         for index in (0..=end).rev() {
             if needed[index] {
                 for edge in inputs(&query.nodes[index].operator) {
-                    needed[edge.node.0 as usize] = true;
+                    let source = edge.node.0 as usize;
+                    needed[source] = true;
+                    uses[source] += 1;
+                    windowed[source] &= windowed[index]
+                        || matches!(query.nodes[index].operator, Operator::Window { .. });
                 }
             }
         }
         self.scope_legacy_guards(query, &needed)?;
         let mut results: Vec<Rows> = Vec::with_capacity(end + 1);
-        for (node, needed) in query.nodes.iter().zip(needed) {
-            let rows = if needed {
+        // Only a single consumer can take ownership of a sort's order.
+        let mut fused = vec![None; end + 1];
+        for (i, node) in query.nodes.iter().take(end + 1).enumerate() {
+            if let Operator::Window { from, spec } = &node.operator {
+                let source = from.node.0 as usize;
+                if needed[i]
+                    && uses[source] == 1
+                    && let Operator::Sort { from, compare } = &query.nodes[source].operator
+                    && let Some(key) = commonfabric_core_verify::numeric_window_sort(
+                        self.evaluator.plan(),
+                        *compare,
+                        spec,
+                    )
+                {
+                    needed[source] = false;
+                    fused[i] = Some((from.node.0 as usize, key));
+                }
+            }
+        }
+        for (i, (node, needed)) in query.nodes.iter().zip(needed).enumerate() {
+            let rows = if let Some((source, key)) = fused[i].take() {
+                let Operator::Window { spec, .. } = &node.operator else {
+                    unreachable!()
+                };
+                self.charge(2)?;
+                self.window(&results[source], spec, &params, Some(key))?
+            } else if needed {
                 self.charge(1)?;
                 self.node(id, query, node, &results, &params)?
             } else {
                 Vec::new()
             };
-            if rows.len() > MAX_ELEMENTS {
+            if !windowed[i] && rows.len() > MAX_ELEMENTS {
                 return Err(Refusal::Limit);
             }
             self.charge(rows.len())?;
@@ -362,10 +416,13 @@ impl Read<'_, '_> {
                     } else {
                         result
                     };
-                    output.push(OutputRow {
-                        record,
-                        ..row.clone()
-                    });
+                    self.push_row(
+                        &mut output,
+                        OutputRow {
+                            record,
+                            ..row.clone()
+                        },
+                    )?;
                     if *first {
                         break;
                     }
@@ -482,10 +539,13 @@ impl Read<'_, '_> {
                         .lookup(reference, None)?
                         .unwrap_or_else(|| self.no_match(source.id))
                         .record;
-                    output.push(OutputRow {
-                        record,
-                        ..source.clone()
-                    });
+                    self.push_row(
+                        &mut output,
+                        OutputRow {
+                            record,
+                            ..source.clone()
+                        },
+                    )?;
                 }
                 Ok(output)
             }
@@ -493,7 +553,7 @@ impl Read<'_, '_> {
                 let mut output = Vec::new();
                 for row in rows(from) {
                     if self.predicate(*predicate, row)? {
-                        output.push(row.clone());
+                        self.push_row(&mut output, row.clone())?;
                     }
                 }
                 Ok(output)
@@ -515,26 +575,29 @@ impl Read<'_, '_> {
                         for (index, item) in items.iter().enumerate() {
                             let value = self.function(key.key, vec![item.clone()])?;
                             let id = self.derive(key.site, &value, DerivedKey::SubKey(row.id))?;
-                            output.push(OutputRow {
-                                id,
-                                record: item.clone(),
-                                order: tuple(
-                                    vec![
-                                        row.order.clone(),
-                                        Rc::new(QueryOrder::Ordinal(index as u64)),
-                                    ],
-                                    Direction::Ascending,
-                                ),
-                            });
+                            self.push_row(
+                                &mut output,
+                                OutputRow {
+                                    id,
+                                    record: item.clone(),
+                                    order: tuple(
+                                        vec![
+                                            row.order.clone(),
+                                            Rc::new(QueryOrder::Ordinal(index as u64)),
+                                        ],
+                                        Direction::Ascending,
+                                    ),
+                                },
+                            )?;
                         }
                     } else {
-                        output.push(OutputRow {
-                            record,
-                            ..row.clone()
-                        });
-                    }
-                    if output.len() > MAX_ELEMENTS {
-                        return Err(Refusal::Limit);
+                        self.push_row(
+                            &mut output,
+                            OutputRow {
+                                record,
+                                ..row.clone()
+                            },
+                        )?;
                     }
                 }
                 Ok(output)
@@ -555,20 +618,23 @@ impl Read<'_, '_> {
             Operator::Distinct { from, key, site } => {
                 self.distinct(rows(from), *key, *site, node.row_type)
             }
-            Operator::Window { from, spec } => self.window(rows(from), spec, params),
+            Operator::Window { from, spec } => self.window(rows(from), spec, params, None),
             Operator::Union { sources } => {
                 let mut output = Vec::new();
                 for (index, from) in sources.iter().enumerate() {
                     let position = Rc::new(QueryOrder::Ordinal(index as u64));
                     self.charge(rows(from).len())?;
                     for row in rows(from) {
-                        output.push(OutputRow {
-                            order: tuple(
-                                vec![position.clone(), row.order.clone()],
-                                Direction::Ascending,
-                            ),
-                            ..row.clone()
-                        });
+                        self.push_row(
+                            &mut output,
+                            OutputRow {
+                                order: tuple(
+                                    vec![position.clone(), row.order.clone()],
+                                    Direction::Ascending,
+                                ),
+                                ..row.clone()
+                            },
+                        )?;
                     }
                 }
                 Ok(output)
@@ -699,6 +765,9 @@ impl Read<'_, '_> {
             .iter()
             .map(|source| {
                 let rows = &graph[source.node.0 as usize];
+                if rows.len() > MAX_ELEMENTS {
+                    return Err(Refusal::Limit);
+                }
                 self.charge(rows.len())?;
                 Ok(Datum::new(
                     Value::Array(rows.iter().map(|row| row.record.clone()).collect()),
@@ -787,7 +856,7 @@ impl Read<'_, '_> {
                         )
                         .map_err(|_| Refusal::Refused)? =>
                     {
-                        output.push(item)
+                        self.push_row(&mut output, item)?;
                     }
                     Ok(_) | Err(Refusal::Refused) => {
                         self.observation = before;
@@ -796,7 +865,8 @@ impl Read<'_, '_> {
                     Err(error) => return Err(error),
                 }
             } else {
-                output.push(self.scan_row(key, row, references)?);
+                let next = self.scan_row(key, row, references)?;
+                self.push_row(&mut output, next)?;
             }
         }
         sort_rows(&mut output, &mut self.fuel)?;
@@ -1178,6 +1248,7 @@ impl Read<'_, '_> {
         rows: &[OutputRow],
         spec: &Window,
         params: &Params<'_>,
+        sort: Option<(FieldId, Direction)>,
     ) -> Result<Rows, Refusal> {
         let (offset, count) = if spec.anchor == WindowAnchor::Slice {
             let length = rows.len();
@@ -1200,16 +1271,75 @@ impl Read<'_, '_> {
             };
             (offset, count)
         };
-        let mut sorted = Vec::with_capacity(rows.len());
-        for row in rows {
-            sorted.push(OutputRow {
-                order: self.window_order(spec, row.id, row.order.clone(), |field| {
-                    row.field(field).cloned()
-                })?,
-                ..row.clone()
-            });
+        let limit = offset.saturating_add(count).min(rows.len());
+        if let Some((field, direction)) = sort {
+            // Extract each key once, including keys outside the returned prefix:
+            // every candidate can affect order and therefore the result label.
+            self.charge(rows.len())?;
+            let ranked = commonfabric_core_oplib::collections::sorted_prefix(
+                self,
+                rows.len(),
+                limit,
+                |this, i| {
+                    // A singleton never invokes the authored comparator.
+                    if rows.len() == 1 {
+                        return Ok((0.0, i));
+                    }
+                    let row = &rows[i];
+                    this.observe(&row.record.label)?;
+                    let key = row.field(field)?;
+                    this.value(key)?;
+                    let number = crate::runtime::numeric::as_number(&key.value)
+                        .map_err(|_| Refusal::InvalidInput)?;
+                    Ok((number, i))
+                },
+                |this, (a, _), (b, _)| {
+                    this.charge(1)?;
+                    let order = a.partial_cmp(b).unwrap_or(Ordering::Equal);
+                    Ok(if direction == Direction::Descending {
+                        order.reverse()
+                    } else {
+                        order
+                    })
+                },
+            )?;
+            return ranked
+                .into_iter()
+                .enumerate()
+                .skip(offset)
+                .map(|(position, (_, i))| {
+                    let row = &rows[i];
+                    let input = Rc::new(QueryOrder::Ordinal(position as u64));
+                    let order =
+                        self.window_order(spec, row.id, input, |field| row.field(field).cloned())?;
+                    Ok(OutputRow {
+                        order,
+                        ..row.clone()
+                    })
+                })
+                .collect();
         }
-        sort_rows(&mut sorted, &mut self.fuel)?;
+        let prefix = if matches!(spec.anchor, WindowAnchor::Start | WindowAnchor::Slice) {
+            limit
+        } else {
+            rows.len()
+        };
+        self.charge(rows.len())?;
+        let mut sorted = commonfabric_core_oplib::collections::sorted_prefix(
+            self,
+            rows.len(),
+            prefix,
+            |this, i| {
+                let row = &rows[i];
+                Ok(OutputRow {
+                    order: this.window_order(spec, row.id, row.order.clone(), |field| {
+                        row.field(field).cloned()
+                    })?,
+                    ..row.clone()
+                })
+            },
+            |this, a, b| order::compare(&a.order, &b.order, &mut this.fuel),
+        )?;
         let start = match &spec.anchor {
             WindowAnchor::Start | WindowAnchor::Slice => 0,
             WindowAnchor::End => {
@@ -1343,14 +1473,13 @@ impl Read<'_, '_> {
                 if equal {
                     matched = true;
                     self.charge(1)?;
-                    if output.len() == MAX_ELEMENTS {
-                        return Err(Refusal::Limit);
-                    }
-                    output.push(self.join_row(l, Some(r), right_type, kind, site)?);
+                    let next = self.join_row(l, Some(r), right_type, kind, site)?;
+                    self.push_row(&mut output, next)?;
                 }
             }
             if !matched && matches!(kind, JoinKind::Left { .. }) {
-                output.push(self.join_row(l, None, right_type, kind, site)?);
+                let next = self.join_row(l, None, right_type, kind, site)?;
+                self.push_row(&mut output, next)?;
             }
         }
         Ok(output)
@@ -1533,9 +1662,10 @@ impl Evaluator<'_> {
             counts: counters,
             fuel: Fuel::new(fuel),
             queries: Vec::new(),
+            row_bytes: 0,
             unavailable: Vec::new(),
         };
-        let rows = read.window(&output.rows, window, &params)?;
+        let rows = read.window(&output.rows, window, &params, None)?;
         Ok(QueryOutput {
             rows,
             existence: read.observation,

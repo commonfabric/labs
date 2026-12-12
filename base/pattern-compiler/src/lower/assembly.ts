@@ -272,7 +272,7 @@ export function queryWork(definition: QueryDef): WorkCounts {
     referenceHops,
     changesSinceRead: false,
     otherSpaces: 0,
-    firstResultRoundTrips: 0,
+    firstResultRoundTrips: 1,
   };
 }
 
@@ -342,6 +342,6 @@ export function verbWork(plan: ExecutablePlan, entry: number): WorkCounts {
     referenceHops,
     changesSinceRead: false,
     otherSpaces: 0,
-    firstResultRoundTrips: 0,
+    firstResultRoundTrips: 1,
   };
 }

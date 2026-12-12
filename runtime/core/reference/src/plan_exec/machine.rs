@@ -11,6 +11,7 @@ use commonfabric_core_oplib::{
 
 use super::{Datum, Environment, FaultObservation, PolicyError, Run, RunFault, Staged, Value};
 
+use super::value::LocalCollection;
 mod collections;
 mod operations;
 mod query;
@@ -44,7 +45,7 @@ type Step<T> = Result<T, Failure>;
 #[derive(Clone)]
 struct Slot {
     datum: Datum,
-    mutable: Option<Rc<RefCell<Datum>>>,
+    mutable: Option<Rc<RefCell<LocalCollection>>>,
 }
 
 impl Slot {
@@ -57,7 +58,19 @@ impl Slot {
 
     fn selected(datum: Datum) -> Self {
         let mutable = datum.alias.as_ref().and_then(std::rc::Weak::upgrade);
-        Self { datum, mutable }
+        // A live alias owns its data in the cell. Keeping another strong
+        // reference here would force a full copy on the next mutation.
+        match mutable {
+            Some(cell) => Self::alias(datum, cell),
+            None => Self::immutable(datum),
+        }
+    }
+
+    fn alias(datum: Datum, cell: Rc<RefCell<LocalCollection>>) -> Self {
+        Self {
+            datum: Datum::new(Value::Undefined, datum.label),
+            mutable: Some(cell),
+        }
     }
 }
 
@@ -127,7 +140,7 @@ struct Machine<'p, 'e, 'k> {
     occurrence_ordinal: u64,
     handler: Option<HandlerId>,
     allocated: usize,
-    collections: Vec<Rc<RefCell<Datum>>>,
+    collections: Vec<Rc<RefCell<LocalCollection>>>,
     #[cfg(test)]
     ignore_branch: bool,
 }
@@ -277,8 +290,8 @@ impl<'p> Machine<'p, '_, '_> {
     fn datum(&mut self, slot: &Slot) -> Step<Datum> {
         let mut datum = slot.datum.clone();
         if let Some(cell) = &slot.mutable {
-            let current = cell.borrow();
-            datum.replace_data(&current);
+            let current = &cell.borrow().datum;
+            datum.replace_data(current);
             datum.alias = Some(Rc::downgrade(cell));
             datum.label = self.labels.join_ids(&datum.label, &current.label)?;
         }
@@ -308,7 +321,7 @@ impl<'p> Machine<'p, '_, '_> {
             .map(|id| {
                 let mut slot = frame.slot(*id)?;
                 let datum = self.datum(&slot)?;
-                slot.datum = self.with_branch(datum)?;
+                slot.datum.label = self.with_branch(datum)?.label;
                 Ok(slot)
             })
             .collect()
@@ -365,24 +378,22 @@ impl<'p> Machine<'p, '_, '_> {
     fn result(&mut self, value: Value, mutable: bool) -> Step<Slot> {
         self.allocate_value(&value)?;
         let label = self.operation_label()?;
-        Ok(self.new_slot(Datum::new(value, label), mutable))
+        self.new_slot(Datum::new(value, label), mutable)
     }
 
-    fn new_slot(&mut self, datum: Datum, mutable: bool) -> Slot {
+    fn new_slot(&mut self, datum: Datum, mutable: bool) -> Step<Slot> {
         if !mutable {
-            return Slot::immutable(datum);
+            return Ok(Slot::immutable(datum));
         }
-        let collection = Rc::new(RefCell::new(datum.clone()));
+        self.allocate(256)?;
+        let collection = Rc::new(RefCell::new(LocalCollection::new(datum.clone())));
         self.collections.push(collection.clone());
-        Slot {
-            datum,
-            mutable: Some(collection),
-        }
+        Ok(Slot::alias(datum, collection))
     }
 
     fn select(&mut self, value: Datum) -> Step<Option<Slot>> {
         let mut slot = Slot::selected(value);
-        slot.datum = self.datum(&slot)?;
+        self.datum(&slot)?;
         slot.datum.label = self.operation_label()?;
         Ok(Some(slot))
     }
@@ -652,7 +663,7 @@ impl<'p> Machine<'p, '_, '_> {
             .map(|id| {
                 let mut slot = frame.slot(id)?;
                 let datum = self.datum(&slot)?;
-                slot.datum = self.with_branch(datum)?;
+                slot.datum.label = self.with_branch(datum)?.label;
                 Ok(slot)
             })
             .transpose()

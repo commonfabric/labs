@@ -10,6 +10,7 @@ import {
 } from "../../check/symbols.ts";
 import type {
   FieldType,
+  FieldUse,
   HandlerDef,
   HandlerId,
   InputDef,
@@ -353,5 +354,104 @@ function lowerWithState(
       effects: lowered.value.effects,
     },
     diagnostics: lowered.diagnostics,
+  };
+}
+
+/** Classifies an event from its verified effects and the locked state bindings. */
+export function handlerRoute(
+  id: HandlerId,
+  handler: HandlerDef,
+  declarations: LoweredDeclarations,
+) {
+  const { effects, state } = handler;
+  const { reads } = effects;
+  const session = (relation: number) =>
+    declarations.relations.get(relation)?.scope.variant === "PerSession";
+  const writes = new Set([
+    ...effects.creates,
+    ...effects.removes,
+    ...[...effects.writes].map((f) => f.relation),
+  ]);
+  const writtenInputs = new Set<number>();
+  const sessionReads = new Map<string, FieldUse>();
+  const observe = (use: FieldUse) => {
+    if (session(use.relation)) {
+      sessionReads.set(`${use.relation}:${use.field}`, use);
+    }
+  };
+  for (const field of reads.fields) observe(field);
+  const { handlerStateByPath, fieldByPath, inputByPath } = declarations.symbols;
+  const paths = new Map(
+    [...handlerStateByPath].map(([path, input]) => [input, path]),
+  );
+  const capture = (parameter: number) => {
+    const input = state.get(parameter);
+    return input === undefined ? undefined : paths.get(input);
+  };
+  let unknownWrite = false;
+  let needsIntegrity = false;
+  let unknownRead = false;
+  for (const [parameter, fields] of reads.throughParameters) {
+    const path = capture(parameter);
+    const field = path && fieldByPath.get(path);
+    if (field && fields.size === 1 && fields.has(field.field)) observe(field);
+    else unknownRead = true;
+  }
+  for (const [parameter, fields] of effects.writesThroughParameters) {
+    const path = capture(parameter);
+    const field = path && fieldByPath.get(path);
+    if (!path || !field || fields.size !== 1 || !fields.has(field.field)) {
+      unknownWrite = true;
+      continue;
+    }
+    writes.add(field.relation);
+    const input = inputByPath.get(path);
+    if (input !== undefined) writtenInputs.add(input);
+    const destination = declarations.relations.get(field.relation)?.fields.get(
+      field.field,
+    );
+    needsIntegrity ||= destination?.ty.requiresIntegrity !== undefined ||
+      destination?.writeCeiling !== undefined;
+  }
+  const external = effects.sends.size || effects.effects.size ||
+    effects.createsInstances.size;
+  const local = !external && !unknownWrite && writes.size > 0 &&
+    [...writes].every(session);
+  const reason = () => {
+    if (external) {
+      return "the handler sends an event, schedules an effect, or creates an instance";
+    }
+    if (
+      [...effects.context].some(({ variant }) =>
+        variant === "Time" || variant === "Random"
+      )
+    ) {
+      return "the handler uses server time or randomness";
+    }
+    if (
+      unknownWrite || needsIntegrity ||
+      declarations.callerRequirements.has(id) ||
+      [...writes].some((relation) => {
+        const policies = declarations.relations.get(relation)!.policies;
+        return policies.authorizedWriters !== undefined ||
+          policies.writeCeiling !== undefined ||
+          policies.authorship !== undefined ||
+          policies.representedPrincipal !== undefined;
+      })
+    ) return "the handler needs server authority";
+    if (
+      unknownRead || [...reads.relations].some((r) => !session(r)) ||
+      [...reads.fields].some((f) => !session(f.relation)) ||
+      effects.removes.size ||
+      [...effects.writes].some((f) => !session(f.relation))
+    ) {
+      return "the handler needs rows beyond its bound inputs and support lookups";
+    }
+  };
+  return {
+    local,
+    sessionReads: new Set(sessionReads.values()),
+    writtenInputs,
+    confirmedReason: local ? undefined : reason(),
   };
 }

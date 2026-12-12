@@ -174,12 +174,56 @@ function rowId(id: string | number) {
 
 function survey() {
   const result = compilePatternSource(files, entry);
-  expect(result.diagnostics).toEqual([]);
+  expect(result.diagnostics.filter((d) => d.rule !== "CLIENT-50")).toEqual([]);
+  expect(result.diagnostics.some((d) => d.message.includes("server time")))
+    .toBe(true);
   if (!result.accepted) throw new Error("Expected an executable plan");
   return ballot(result);
 }
 
 describe("Lunch Poll", () => {
+  it("routes private voting to the server and keeps draft edits in the session", async () => {
+    const source = files[entry].replace("cast: castHere,", "");
+    const result = compilePatternSource({ [entry]: source }, entry);
+    if (!result.accepted) throw new Error(JSON.stringify(result.diagnostics));
+    const { plan, lock } = result;
+    const cast = lock.handlers.active["entry#cast"];
+    const draft = lock.handlers.active["entry#setOptionDraft"];
+    expect(plan.handlers.get(cast)!.exportedVerb).toBeUndefined();
+    expect(
+      [...plan.interface.verbs.values()].some((verb) => verb.handler === cast),
+    ).toBe(false);
+    let buttons = 0, drafts = 0;
+    function visit(node: TemplateNode) {
+      if ("children" in node) node.children.forEach(visit);
+      if (!("events" in node)) return;
+      for (const { target, prediction } of node.events.values()) {
+        if (target.variant === "Handler" && target.handler === draft) {
+          drafts++;
+          expect(prediction.variant).toBe("SessionLocal");
+        }
+        if (
+          target.variant === "VerbRef" && target.reference.variant === "Verb" &&
+          target.reference.handler === cast
+        ) {
+          buttons++;
+          expect(prediction.variant).toBe("ConfirmedOnly");
+          expect(target.reference.state).toEqual(
+            new Map(
+              [...plan.handlers.get(cast)!.state].map((
+                [parameter, input],
+              ) => [parameter, { variant: "Input", input }]),
+            ),
+          );
+        }
+      }
+    }
+    for (const template of plan.templates.values()) visit(template.root);
+    expect(buttons).toBe(colors.length);
+    expect(drafts).toBeGreaterThan(0);
+    await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
+  });
+
   it("verifies the complete survey and agrees with the authored ballot and view after every event", async () => {
     const {
       plan,

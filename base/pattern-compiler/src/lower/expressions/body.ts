@@ -40,6 +40,7 @@ import { type ExpressionLowerContext, fieldAt, refuse } from "./context.ts";
 import { library, profile, type Shape } from "./profile.ts";
 import {
   availabilityGuards,
+  identityTarget,
   initializer,
   isMember,
   type Member,
@@ -101,6 +102,12 @@ interface Control {
 export interface BodyScope {
   statements(nodes: readonly ts.Statement[]): void;
   expression(node: ts.Expression, expected?: TypeId): Value;
+  membership(
+    node: ts.CallExpression,
+    relation: RelationId,
+    target: ts.Expression,
+    includes: boolean,
+  ): Value;
   condition(node: ts.Expression): Value;
   emit(operation: Operation, type: TypeId): Value;
   literal(literal: Literal, type?: TypeId): Value;
@@ -260,6 +267,10 @@ class Builder implements BodyScope {
     ts.ParameterDeclaration
   >();
 
+  readonly #collectionAliases = new Map<
+    ts.ParameterDeclaration,
+    HandlerParameter
+  >();
   #loopDepth = 0;
   readonly #fields = new Map<string, FieldUse>();
   readonly #through = new Map<number, Set<number>>();
@@ -975,6 +986,24 @@ class Builder implements BodyScope {
     refuse(node, "This expression has no compiled-row operation.");
   }
 
+  /** Returns the live reference or absence, preserving the caller's missing-row branch. */
+  membership(
+    node: ts.CallExpression,
+    relation: RelationId,
+    target: ts.Expression,
+    includes: boolean,
+  ): Value {
+    const reference = this.expression(target);
+    this.#relations.add(relation);
+    this.#recordPoint(node, includes ? "includes" : "find");
+    const found = this.emit({
+      variant: "RowResolve",
+      relation,
+      row: this.slot(reference),
+    }, this.#optional(reference.type));
+    return includes ? this.#present(found) : found;
+  }
+
   #pointRead(reference: Value, row: TypeId, node: ts.Node): Value {
     const targets = this.#context.relationsForType?.(row) ?? [];
     if (targets.length !== 1) {
@@ -988,7 +1017,12 @@ class Builder implements BodyScope {
       refuse(node, "A scoped point read needs a declaration-supplied binding.");
     }
     this.#relations.add(relation);
-    const site = this.#context.resolveSiteId(node, "row-member");
+    this.#recordPoint(node, "row-member");
+    return this.#resolveRow(reference, relation);
+  }
+
+  #recordPoint(node: ts.Node, kind: string): void {
+    const site = this.#context.resolveSiteId(node, kind);
     this.#context.recordCollectionRead(site, { variant: "Point" });
     this.#context.recordWork(site, {
       rowsReturned: true,
@@ -996,9 +1030,8 @@ class Builder implements BodyScope {
       relationsScanned: new Set(),
       referenceHops: 1,
       otherSpaces: 0,
-      firstResultRoundTrips: 0,
+      firstResultRoundTrips: 1,
     });
-    return this.#resolveRow(reference, relation);
   }
 
   /** Checks live membership before using a reference from a computed value. */
@@ -1844,7 +1877,40 @@ class Builder implements BodyScope {
         refuse(node, "A helper needs one argument for each parameter.");
       }
       const aliases = args.map((argument) => this.#stateParameter(argument));
-      if (aliases.some(Boolean) || this.#capturesState(body.body)) {
+      const collections = args.map((argument, index) => {
+        const binding = this.#stateField(argument);
+        const parameter = body.parameters[index];
+        if (
+          binding?.collection === undefined ||
+          !ts.isIdentifier(parameter.name) ||
+          parameter.initializer || parameter.dotDotDotToken
+        ) return;
+        // Preserve evaluation of ordinary array arguments. Only a helper
+        // using this parameter exclusively for membership may defer it.
+        const symbol = symbolAt(this.#context.checker, parameter.name);
+        let probes = 0;
+        const otherUse = (part: ts.Node): boolean => {
+          if (
+            ts.isIdentifier(part) &&
+            symbolAt(this.#context.checker, part) === symbol
+          ) {
+            const member = part.parent;
+            if (
+              !isMember(member) || member.expression !== part ||
+              !ts.isCallExpression(member.parent) ||
+              !identityTarget(this.#context, member.parent, member)
+            ) return true;
+            probes++;
+          }
+          return !!ts.forEachChild(part, otherUse);
+        };
+        if (!symbol || otherUse(body.body) || !probes) return;
+        return binding;
+      });
+      if (
+        aliases.some(Boolean) || collections.some(Boolean) ||
+        this.#capturesState(body.body)
+      ) {
         if (this.#active.has(body)) {
           refuse(
             node,
@@ -1855,6 +1921,8 @@ class Builder implements BodyScope {
         body.parameters.forEach((parameter, index) => {
           const state = aliases[index];
           if (state) this.#stateAliases.set(parameter, state);
+          const collection = collections[index];
+          if (collection) this.#collectionAliases.set(parameter, collection);
         });
         try {
           const sig = this.#context.checker.getSignatureFromDeclaration(body)!;
@@ -1862,14 +1930,17 @@ class Builder implements BodyScope {
             this.#context.checker.getReturnTypeOfSignature(sig),
           );
           const values = args.map((argument, index) =>
-            aliases[index] ? undefined : this.expression(argument)
+            aliases[index] || collections[index]
+              ? undefined
+              : this.expression(argument)
           );
           return this.#inline(body, values, result);
         } finally {
           this.#active.delete(body);
-          body.parameters.forEach((parameter) =>
-            this.#stateAliases.delete(parameter)
-          );
+          body.parameters.forEach((parameter) => {
+            this.#stateAliases.delete(parameter);
+            this.#collectionAliases.delete(parameter);
+          });
         }
       }
       const types = signature(this.#context, body, {});
@@ -2053,6 +2124,21 @@ class Builder implements BodyScope {
     const args = node.arguments;
     const collection = this.#stateField(callee.expression)?.collection;
     if (collection !== undefined) {
+      const target = identityTarget(this.#context, node, callee);
+      if (target) {
+        const ref = this.#def(this.#authored(target));
+        if (
+          ref.variant === "Reference" && ref.kind.variant === "RowRef" &&
+          ref.kind.rowType === this.#context.relationDef?.(collection)?.rowType
+        ) {
+          return this.membership(
+            node,
+            collection,
+            target,
+            key === "Array.includes",
+          );
+        }
+      }
       if (key === "Array.push" || key === "Collection.push") {
         return this.#insertRows(node, collection);
       }
@@ -2622,6 +2708,7 @@ class Builder implements BodyScope {
 
   #bindParameters(body: Body, args: readonly (Value | undefined)[]): void {
     body.parameters.forEach((parameter, index) => {
+      if (this.#collectionAliases.has(parameter)) return;
       if (this.#stateAliases.has(parameter)) {
         this.#bindState(parameter);
         return;
@@ -2735,6 +2822,11 @@ class Builder implements BodyScope {
     const handler = this.#handler;
     if (!handler) return;
     const checker = this.#context.checker;
+    for (const [parameter, collection] of this.#collectionAliases) {
+      if (parameterPath(checker, node, parameter)?.length === 0) {
+        return collection;
+      }
+    }
     const path = parameterPath(checker, node, handler.state) ??
       [...this.#stateAliases.keys()].map((alias) =>
         parameterPath(checker, node, alias)
@@ -2758,7 +2850,7 @@ class Builder implements BodyScope {
         relationsScanned: new Set([relation]),
         referenceHops: 0,
         otherSpaces: 0,
-        firstResultRoundTrips: 0,
+        firstResultRoundTrips: 1,
       });
       return this.emit(
         { variant: "RowScan", relation },
