@@ -316,6 +316,81 @@ describe("pattern-lifecycle client", () => {
       }
     });
 
+    it("refuses a revision pin as `revision-unsupported`, sending nothing, on a connection whose server serves no lifecycle verb, though another connection said the deployment takes revisions", async () => {
+      // The connection the update goes out on advertises no lifecycle flag at
+      // all. It takes revisions no more than one that advertises the verbs
+      // without them, and the caller hears the same definite refusal.
+      const PRINCIPAL = "did:key:z6Mk-lifecycle-less-principal";
+      const server = new Server({
+        store: new URL(`memory://lifecycle-less-${crypto.randomUUID()}`),
+        subscriptionRefreshDelayMs: 0,
+        authorizeSessionOpen: () => PRINCIPAL,
+        sessionOpenAuth: { audience: "did:key:z6Mk-lifecycle-less" },
+      });
+      const calls: PatternLifecycleCall[] = [];
+      server.setPatternLifecycleHandler((call) => {
+        calls.push(call);
+        return Promise.resolve({
+          ok: {
+            pieceId: "p1",
+            pattern: { identity: "i", symbol: "s" },
+            revisionId: "a-revision-the-server-chose",
+            seq: 1,
+            detachedOrigin: null,
+          },
+        });
+      });
+      const older = {
+        connect: (
+          send: (message: ServerMessage, payload?: string) => void,
+          ...rest: unknown[]
+        ) =>
+          (server.connect as (...args: unknown[]) => {
+            receive(payload: string): Promise<void>;
+            close(): void;
+          })((message: ServerMessage, payload?: string) => {
+            if (message.type !== "hello.ok") return send(message, payload);
+            const flags = Object.fromEntries(
+              Object.entries(message.flags).filter(([flag]) =>
+                !flag.startsWith("patternLifecycle")
+              ),
+            );
+            send({ ...message, flags } as ServerMessage);
+          }, ...rest),
+      };
+      const auth: SessionOpenAuthFactory = (_space, _session, context) => ({
+        invocation: {
+          aud: context.audience,
+          challenge: context.challenge.value,
+        },
+        authorization: {},
+      });
+      const client = await connect({ transport: loopback(older) });
+      try {
+        const session = await client.mount(SPACE_DID, {}, auth);
+        const cfg: LifecycleClientConfig = {
+          session: (_space, verb, body, requires) =>
+            session.runPatternLifecycle(verb, body, { requires }),
+          takesRevisions: () => Promise.resolve(true),
+        };
+
+        const failure = await setPieceSourceOnServer(cfg, {
+          space: SPACE_DID,
+          piece: "p1",
+          program: PROGRAM,
+          expectedRevision: "cfs-r1",
+          revisionId: "cfs-r2",
+        }).then(() => undefined, (error) => error);
+
+        expect(failure).toBeInstanceOf(ServedLifecycleError);
+        expect(failure.code).toBe("revision-unsupported");
+        expect(calls).toEqual([]);
+      } finally {
+        await client.close();
+        await server.close();
+      }
+    });
+
     for (
       const [server, takes] of [
         ["an older server, which does not advertise them", false],
