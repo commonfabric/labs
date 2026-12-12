@@ -804,6 +804,7 @@ correspondence procedure, which is where its text and its proof belong.
 | `skip` on an aggregate | A schema permits `skip` for listings and for aggregates apart, and a `skip` aggregate is typed as possibly partial (LABEL-91). |
 | A member's fields read one member at a time | A collection of instances is a row-set read of its occurrences and one dereference per member, so one member the viewer may not read is shown as unavailable and does not refuse the list (DATA-70). |
 | Who may permit `skip` in a row-set read | Only the schema of the relation that owns the rows. A reader can be stricter and never looser (LABEL-40). |
+| Who may save a pattern to a space or upgrade a plan it holds | The space's owner. An upgrade is also to be allowed where a successor version is available, by a mechanism that is not yet specified (LIFE-59, LIFE-60). |
 
 ### Parked
 

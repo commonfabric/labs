@@ -117,6 +117,25 @@ source with the plan.
   (DATA-72). Such a plan has no source record, and a `source` request for
   it says so. Nothing else about the plan, its instances, or what it may
   do differs, in any space.
+- **LIFE-59.** A save, and any other event that upgrades the plan of a
+  lineage a space holds, is admitted when its acting principal is the
+  space's owner. From any other principal it is refused and changes
+  nothing, whatever that principal may write in the space. The core
+  decides this when the event runs, as it decides any write. The compile
+  that came before it is bounded per principal (SERVER-53). A plan that a
+  space installs because an instance is made from a pattern reference
+  (DATA-72) is not a save, and what admits it is the write that makes the
+  instance.
+- **LIFE-60.** An upgrade is also to be admitted from a principal who is
+  not the owner where a _successor version_ of the plan the space runs is
+  available: a later plan of the same lineage. How a successor version is
+  published, how a space learns that one is available, and what such an
+  upgrade has to show are not specified. Until they are, a server admits
+  an upgrade from the owner only. The decision of LIFE-59 is made in one
+  place, from the acting principal, the space, the lineage, and the plan
+  offered, so that the rule for successor versions is added there and
+  nowhere else, and no other requirement relies on the owner being the
+  only principal who upgrades a plan.
 
 ### Plan upgrades
 
@@ -445,6 +464,14 @@ and a case that shows it:
   pattern that shares no relation and no state with the first. The same
   plan installed in another space with no bundle gives the same outcome
   for every event of a generated sequence.
+- **T-LIFE-14. Who may save.** A save by the space's owner is admitted. A
+  save and an upgrade by a principal who may write every relation of the
+  pattern, and who is not the owner, are refused, and the space's plans,
+  bundles, and rows are unchanged. A principal who is not the owner makes
+  an instance from a pattern reference where the pattern's rules allow it,
+  and the space installs the plan. The check that decides who may upgrade
+  is called from one site, and a build that calls it from a second fails
+  the test.
 - **T-LIFE-12. One switch.** The transition is run while clients send
   events. Every event admitted before the stop is in the copies, and an
   event sent after the stop is refused with an outcome. When the owner says
@@ -492,6 +519,10 @@ are parked until the milestone on lifecycle.
   ruling and is not designed.
 - **Who writes the parity map,** and how an original test written against
   today's interfaces is shown to have a faithful counterpart.
+- **Successor versions.** The owner has ruled that an upgrade is also
+  allowed where a successor version is available (LIFE-60). How a
+  successor version is published and found, and who may apply it, are not
+  designed.
 - **The retention of the batch log** sets how far undo and recovery reach,
   and is a product decision.
 - **State of a removed site.** LIFE-11 keeps it for the retention period.
