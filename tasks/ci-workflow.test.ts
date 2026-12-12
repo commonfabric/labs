@@ -256,16 +256,33 @@ test("each credentialed workflow runs the library's action from its own checkout
   }
 });
 
-test("the test-selection publisher may run git and nothing else", async () => {
+test("the test-selection publisher may run git, the programs its caller names, and nothing else", async () => {
   // The build step's run asks git for the checked-out commit, which the
-  // manifest names. The credentialed job grants it that program alone, and
+  // manifest names, and lists the repository's tests, which may take programs
+  // of the repository's own. The credentialed job grants it those alone, and
   // the create step, which only uploads what the build wrote, none.
   const publisher = await parsedAction("test-selection-publish");
   const build = namedStep(publisher, "📊 Build the manifest").run ?? "";
   const create = namedStep(publisher, "📤 Create the manifest").run ?? "";
   const broad = /(^|\s)(-A|--allow-all)(\s|$)/;
 
-  assertEquals(build.match(/--allow-run\S*/g), ["--allow-run=git"]);
+  for (
+    const [programs, granted] of [
+      ["", "--allow-run=git"],
+      ["python3", "--allow-run=git,python3"],
+      ["python3 -A", "--allow-run=git,python3 -A"],
+    ]
+  ) {
+    const run = await runStep(build, {
+      DISPATCHER: "tasks/ci.ts",
+      TOPOLOGY_PROGRAMS: programs!,
+    }, { deno: 'printf "%s\\n" "$@"' });
+    assertStepCode(run, 0, `the build step refused "${programs}"`);
+    assertEquals(
+      run.stdout.split("\n").filter((arg) => /^(--allow-run|-A)/.test(arg)),
+      [granted],
+    );
+  }
   assertEquals(build.match(broad), null);
   assertStringIncludes(create, "--create selection");
   assertEquals(create.match(/--allow-run\S*/g), null);
@@ -315,6 +332,41 @@ test("the test-selection publisher reads its window of days as a decimal number"
     assertStepCode(run, 1, `a window of ${days} days is taken`);
     assertEquals(run.stdout, `::error::${why}\n`);
   }
+});
+
+test("the test-selection publisher's summary leaves out only the lines counting objects", async () => {
+  const summarize = namedStep(
+    await parsedAction("test-selection-publish"),
+    "📝 Summarize",
+  ).run!;
+  const counting = "test selection: folded 12 object(s) of 2026-12-11";
+  const kept = [
+    "test selection: folded 59 of 60 day(s) from their rollups",
+    "test selection: 4 tests withheld",
+  ];
+  const summaryOf = async (lines: string[]) => {
+    const run = await runStep(
+      `printf '%s\\n' "$LOG" > publish.log\n${summarize}`,
+      {
+        LOG: lines.join("\n"),
+        GITHUB_STEP_SUMMARY: "/dev/stdout",
+        STEP_SUMMARY: "step-summary.ts",
+        SUMMARY_BYTES: "1000",
+      },
+      { deno: "cat" },
+    );
+    assertStepCode(run, 0, "the summary failed");
+    return run.stdout;
+  };
+
+  assertEquals(
+    await summaryOf([counting, ...kept]),
+    ["## Test selection", "", "```", ...kept, "```", ""].join("\n"),
+  );
+  assertEquals(
+    await summaryOf([counting]),
+    ["## Test selection", "", "```", "```", ""].join("\n"),
+  );
 });
 
 test("the library's actions run deno over a frozen lock file, wherever they are vendored", async () => {
