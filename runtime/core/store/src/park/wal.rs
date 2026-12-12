@@ -16,7 +16,7 @@ const VERSION: u32 = 3_007_000;
 
 /// Verifies each complete frame in checksum order and returns bytes read.
 pub(crate) fn validate(path: &Path) -> Result<u64> {
-    let file = match OpenOptions::new()
+    let mut file = match OpenOptions::new()
         .read(true)
         .write(true)
         .open(sidecar(path, "-wal"))
@@ -32,7 +32,6 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
         }
         return Ok(0);
     }
-    let mut file = BufReader::new(file);
     let mut header = [0; HEADER];
     file.read_exact(&mut header)?;
     let error = |offset| Error::WalCorrupt { offset };
@@ -60,10 +59,13 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     if frames > WAL_PAGE_BOUND {
         return Err(error(HEADER as u64 + WAL_PAGE_BOUND * frame_size));
     }
+    // Limit read-ahead below the buffer so it stops at the last complete
+    // frame, including when the WAL holds only a header and a partial frame.
+    let mut reader = BufReader::new(file.by_ref().take(frames * frame_size));
     let mut committed_end = HEADER as u64;
     for item in 0..frames {
         let offset = HEADER as u64 + item * frame_size;
-        file.read_exact(&mut frame)?;
+        reader.read_exact(&mut frame)?;
         // The VFS removes old frames before publishing a new WAL header.
         // The frame checksum excludes its salts, so a mismatch is ambiguous
         // even when the checksum is valid.
@@ -81,9 +83,9 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     }
     // Remove the ignored bytes before a later crash can leave a new frame
     // header above an old payload at the same physical offset.
-    let bytes_read = file.get_mut().stream_position()?;
+    let bytes_read = file.stream_position()?;
     if committed_end < len {
-        file.get_ref().set_len(committed_end)?;
+        file.set_len(committed_end)?;
     }
     Ok(bytes_read)
 }
@@ -120,4 +122,118 @@ impl Checksum {
 
 fn be(bytes: &[u8]) -> u32 {
     u32::from_be_bytes(bytes.try_into().expect("WAL word"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs};
+
+    use commonfabric_core_ir::{
+        bundle::content_hash,
+        plan::{ExecutablePlan, Header, LineageId, ProfileHash},
+    };
+
+    use super::*;
+    use crate::{
+        binding::{SourceBundleRecord, SourcePlan, Work},
+        park::{ParkedSpace, SpaceLifecycle},
+    };
+
+    const MIB: usize = 1024 * 1024;
+
+    fn empty_plan() -> ExecutablePlan {
+        ExecutablePlan {
+            header: Header {
+                format_version: 1,
+                language_version: 1,
+                execution_profile: ProfileHash([0; 32]),
+                lineage: LineageId([1; 32]),
+            },
+            types: vec![],
+            relations: BTreeMap::new(),
+            inputs: BTreeMap::new(),
+            queries: BTreeMap::new(),
+            views: BTreeMap::new(),
+            constants: vec![],
+            functions: vec![],
+            handlers: BTreeMap::new(),
+            rules: BTreeMap::new(),
+            effects: BTreeMap::new(),
+            templates: BTreeMap::new(),
+            sub_plans: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            labels: BTreeMap::new(),
+            interface: Default::default(),
+        }
+    }
+
+    fn reopen(with_source: bool) -> Work {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space.sqlite");
+        let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
+        let open = space.open_writer(0, |_| Ok(())).unwrap();
+        let plan = empty_plan();
+        if with_source {
+            let bytes = vec![b'x'; MIB];
+            let bundle = SourceBundleRecord {
+                bundle_hash: content_hash(&bytes),
+                entry: "main.ts".into(),
+                compiler_version: "compiler".into(),
+                bytes,
+            };
+            let root = SourcePlan {
+                plan: &plan,
+                entry: &bundle.entry,
+                export: "default",
+                debug: None,
+            };
+            open.install_plans_with_source(&[root], &bundle, None)
+                .unwrap();
+        } else {
+            open.install_plan(&plan).unwrap();
+        }
+        drop(space);
+        let len = fs::metadata(sidecar(&path, "-wal")).unwrap().len();
+        let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
+        let work = space.open_space(0, |_| Ok(())).unwrap().take_work();
+        assert_eq!(work.wal_validation_bytes, len);
+        work
+    }
+
+    #[test]
+    fn unparked_source_reads_at_most_two_wal_passes_on_reopen() {
+        let plain = reopen(false);
+        let source = reopen(true);
+        let growth = source.wal_validation_bytes - plain.wal_validation_bytes;
+        let extra = source.bytes_read - plain.bytes_read;
+        eprintln!("Unparked wake without source {plain:?}, with 1 MiB {source:?}");
+        // Allow 64 KiB for page headers and the bundle's metadata and indexes.
+        assert!((MIB as u64..=MIB as u64 + 64 * 1024).contains(&growth));
+
+        // Each extra frame pays for strict validation and SQLite's index rebuild.
+        assert!(
+            extra <= 2 * growth,
+            "{extra} extra bytes for {growth} bytes of WAL"
+        );
+    }
+
+    #[test]
+    fn validation_discards_an_incomplete_frame_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("space.sqlite");
+        let mut space = SpaceLifecycle::new(ParkedSpace::new(&path));
+        space.open_writer(0, |_| Ok(())).unwrap();
+        drop(space);
+
+        let wal = OpenOptions::new()
+            .write(true)
+            .open(sidecar(&path, "-wal"))
+            .unwrap();
+        let len = wal.metadata().unwrap().len();
+        assert!(len > HEADER as u64);
+        wal.set_len(len + 511).unwrap();
+        let read = validate(&path).unwrap();
+        assert_eq!(wal.metadata().unwrap().len(), len);
+        assert_eq!(read, len);
+    }
 }
