@@ -38,7 +38,7 @@ macro_rules! record {
                 })
             }
 
-            fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+            fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
                 reader.nested(|reader| Ok(Self { $($field: read_field!(reader, $ty $(, $read)?)?),* }))
             }
         }
@@ -74,7 +74,7 @@ macro_rules! tagged {
                 })
             }
 
-            fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+            fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
                 reader.nested(|reader| {
                     let tag = reader.tag()?;
                     let _arity: u8 = match tag {
@@ -90,9 +90,9 @@ macro_rules! tagged {
                                 $($field: read_field!(reader, $ty $(, $read)?)?),*
                             })?
                         },)*
-                        tag => return Err(CodecError::UnknownTag(codec::detail(tag))),
+                        tag => return Err(reader.fail(CodecError::UnknownTag(codec::detail(tag)))),
                     };
-                    $(value.$validate()?;)?
+                    $(value.$validate().map_err(|e| reader.fail(e))?;)?
                     Ok(value)
                 })
             }
@@ -111,7 +111,8 @@ macro_rules! identifiers {
                 self.0.write(writer)
             }
 
-            fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+            #[cfg_attr(target_arch = "wasm32", inline(always))]
+            fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
                 Ok(Self(<$ty>::read(reader)?))
             }
         }
@@ -147,7 +148,7 @@ impl Wire for SiteId {
         self.0.write(writer)
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+    fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
         Ok(Self(Wire::read(reader)?))
     }
 }
@@ -540,7 +541,7 @@ impl Wire for InterfaceDef {
         Ok(())
     }
 
-    fn read(reader: &mut Reader<'_>) -> Result<Self, CodecError> {
+    fn read(reader: &mut Reader<'_>) -> codec::Read<Self> {
         let mut interface = reader.nested(|reader| {
             Ok(Self {
                 outputs: Wire::read(reader)?,
@@ -561,7 +562,7 @@ impl Wire for InterfaceDef {
             if interface.collection_read_sites.is_empty()
                 && interface.relation_work_sites.is_empty()
             {
-                return Err(CodecError::InvalidInteger);
+                return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
         Ok(interface)

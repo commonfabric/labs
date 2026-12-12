@@ -233,10 +233,35 @@ mod tests {
             labels: Default::default(),
             interface: Default::default(),
         };
+        encode_install(&plan)
+    }
+
+    fn encode_install(plan: &ir::ExecutablePlan) -> Vec<u8> {
         let mut frame = b"CRAB\x01".to_vec();
-        frame.extend(ir::executable_hash(&plan).unwrap().0);
-        frame.extend(ir::encode_executable(&plan).unwrap());
+        frame.extend(ir::executable_hash(plan).unwrap().0);
+        frame.extend(ir::encode_executable(plan).unwrap());
         frame
+    }
+
+    #[cfg(not(feature = "tooling"))]
+    #[test]
+    fn browser_install_preserves_verifier_limits_after_digest_validation() {
+        use commonfabric_core_verify::{BOOTSTRAP_EXECUTION_PROFILE, MAX_STRING_UNITS};
+
+        let bytes = install_frame(1, BOOTSTRAP_EXECUTION_PROFILE);
+        let mut plan = ir::decode_executable(&bytes[37..]).unwrap();
+        plan.types.push(ir::TypeDef::String);
+        plan.constants.push(ir::Constant::Value {
+            ty: ir::TypeId(0),
+            value: ir::Literal::String {
+                value: ir::Text::from_utf16(&vec![97; MAX_STRING_UNITS + 1]),
+            },
+        });
+        let mut frame = encode_install(&plan);
+        let mut core = Core::default();
+        assert_eq!(core.install(&frame), Error::Limit.reply());
+        frame[5] ^= 1;
+        assert_eq!(core.install(&frame), Error::Digest.reply());
     }
 
     #[cfg(feature = "tooling")]

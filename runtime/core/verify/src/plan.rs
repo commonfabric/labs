@@ -6,6 +6,19 @@ use commonfabric_core_ir::plan::*;
 
 commonfabric_core_oplib::select_build! {
     browser {
+        // Decoding and hash checks run outside section verification.
+        #[cfg(all(not(test), target_arch = "wasm32"))]
+        macro_rules! reason {
+            (HashMismatch) => {};
+            (Encoding, $args:tt) => {};
+            ($name:ident) => {
+                pub(super) const $name: Failure = Failure;
+            };
+            ($name:ident, ($($field:ty),+)) => {
+                pub(super) fn $name($(_: $field),+) -> Failure { Failure }
+            };
+        }
+
         fn stored_null(_: std::marker::PhantomData<TypeId>) -> PlanRejection {
             PlanRejection::StoredNull
         }
@@ -38,22 +51,53 @@ use derivations::VerifiedLabels;
 pub use profile::{BOOTSTRAP_EXECUTION_PROFILE, BootstrapLibraryOp};
 use schema::Schema;
 
-type Check<T = ()> = Result<T, PlanRejection>;
+type Check<T = ()> = Result<T, Failure>;
+type Admission<T> = Result<T, PlanRejection>;
 
 macro_rules! rejections {
     ($($variant:ident $(($($field:ty),+))?,)*) => {
         commonfabric_core_oplib::select_build! {
             browser {
-                /// The rejected rule. Browser replies omit diagnostic payloads.
+                /// The browser distinguishes limits and digest failures. Other
+                /// section failures share the invalid plan reply.
                 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
                 pub enum PlanRejection {
                     $($variant,)*
                 }
 
+                // The rule coverage tests and native callers observe each
+                // rejection. Browser admission only distinguishes resource
+                // limits and hash mismatches from an invalid plan. A unit
+                // failure keeps checked references in one Wasm register.
+                #[cfg(any(test, not(target_arch = "wasm32")))]
+                use self::{diagnostics as reasons, PlanRejection as Failure};
+
+                #[cfg(all(not(test), target_arch = "wasm32"))]
+                use compact::{Failure, self as reasons};
+
+                #[cfg(all(not(test), target_arch = "wasm32"))]
+                #[allow(non_snake_case, non_upper_case_globals)]
+                mod compact {
+                    use super::*;
+
+                    #[derive(Clone, Copy, Debug)]
+                    pub(super) struct Failure;
+
+                    impl From<Failure> for PlanRejection {
+                        fn from(_: Failure) -> Self {
+                            Self::Encoding
+                        }
+                    }
+
+                    $(reason!($variant $(, ($($field),+))?);)*
+                }
+
                 // Accept the same typed arguments as the full constructors so
                 // both builds check the same rules in the same order.
-                #[allow(non_snake_case)]
-                pub(crate) mod reasons {
+                // Only the public checks use these constructors when the
+                // internal verifier has a zero-sized failure.
+                #[allow(non_snake_case, dead_code)]
+                pub(crate) mod diagnostics {
                     use super::*;
                     pub(crate) use PlanRejection::*;
 
@@ -71,7 +115,8 @@ macro_rules! rejections {
                     $($variant $(($($field),+))?,)*
                 }
 
-                pub(crate) use PlanRejection as reasons;
+                pub(crate) use PlanRejection as diagnostics;
+                use self::{diagnostics as reasons, PlanRejection as Failure};
             }
         }
 
@@ -182,7 +227,7 @@ impl From<CodecError> for PlanRejection {
             CodecError::FunctionLocalType(ty) => stored_null(ty),
             CodecError::LimitExceeded => Self::SizeLimit,
             CodecError::InvalidFloat => Self::NonCanonicalFloat,
-            other => reasons::Encoding(other),
+            other => diagnostics::Encoding(other),
         }
     }
 }
@@ -334,7 +379,7 @@ pub struct InstalledPlan {
 
 impl InstalledPlan {
     /// Decodes the canonical executable frame, checks its hash, and verifies the plan.
-    pub fn install(bytes: &[u8], expected: PlanHash) -> Check<Self> {
+    pub fn install(bytes: &[u8], expected: PlanHash) -> Admission<Self> {
         Self::install_with_imports(bytes, expected, &[])
     }
 
@@ -343,13 +388,13 @@ impl InstalledPlan {
         bytes: &[u8],
         expected: PlanHash,
         imports: &[&InstalledPlan],
-    ) -> Check<Self> {
+    ) -> Admission<Self> {
         let (plan, hash) = decode_hashed_executable(bytes).map_err(|error| error.rule)?;
         Self::admit(plan, hash, expected, imports)
     }
 
     /// Admits an in-memory executable against its expected hash.
-    pub fn from_executable(plan: ExecutablePlan, expected: PlanHash) -> Check<Self> {
+    pub fn from_executable(plan: ExecutablePlan, expected: PlanHash) -> Admission<Self> {
         let hash = executable_hash(&plan)?;
         Self::admit(plan, hash, expected, &[])
     }
@@ -359,7 +404,7 @@ impl InstalledPlan {
         hash: PlanHash,
         expected: PlanHash,
         imports: &[&InstalledPlan],
-    ) -> Check<Self> {
+    ) -> Admission<Self> {
         if hash != expected {
             return Err(PlanRejection::HashMismatch);
         }
@@ -378,7 +423,7 @@ impl InstalledPlan {
 }
 
 /// Checks canonical bounds, types, references, and declared observations.
-pub fn verify_plan(plan: &ExecutablePlan) -> Check<VerifiedPlan<'_>> {
+pub fn verify_plan(plan: &ExecutablePlan) -> Admission<VerifiedPlan<'_>> {
     verify_plan_with_imports(plan, &[])
 }
 
@@ -386,18 +431,28 @@ pub fn verify_plan(plan: &ExecutablePlan) -> Check<VerifiedPlan<'_>> {
 pub fn verify_plan_with_imports<'a>(
     plan: &'a ExecutablePlan,
     imports: &[&InstalledPlan],
-) -> Check<VerifiedPlan<'a>> {
+) -> Admission<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
     let checks = Checks::Owned(check_plan(plan, imports)?);
     Ok(VerifiedPlan { plan, hash, checks })
 }
 
-fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Check<Artifacts> {
+fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Admission<Artifacts> {
+    let budget = schema::Budget::default();
+    check_sections(plan, imports, &budget).map_err(|failure| budget.rejection(failure))
+}
+
+/// Checks the schema and its dependent sections against one shared work budget.
+fn check_sections(
+    plan: &ExecutablePlan,
+    imports: &[&InstalledPlan],
+    budget: &schema::Budget,
+) -> Check<Artifacts> {
     require(
         plan.header.execution_profile == BOOTSTRAP_EXECUTION_PROFILE,
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
-    let mut schema = Schema::new(plan, imports)?;
+    let mut schema = Schema::new(plan, imports, budget)?;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;
@@ -534,11 +589,11 @@ fn check_cases<'a>(
     require(valid && (has_default || len == count), incomplete)
 }
 
-fn require(condition: bool, rejection: PlanRejection) -> Check {
+fn require<E>(condition: bool, rejection: E) -> Result<(), E> {
     if condition { Ok(()) } else { Err(rejection) }
 }
 
-fn lookup<K: Ord, V>(map: &PlanTable<K, V>, id: K, rejection: PlanRejection) -> Check<&V> {
+fn lookup<K: Ord, V>(map: &PlanTable<K, V>, id: K, rejection: Failure) -> Check<&V> {
     map.get(&id).ok_or(rejection)
 }
 

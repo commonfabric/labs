@@ -19,6 +19,51 @@ class LayoutTest(unittest.TestCase):
     def test_binaryen(self):
         self.check_references(["wasm-as", "--all-features", "-o", "-", "-"])
 
+    @unittest.skipUnless(shutil.which("wasm-tools") and shutil.which("node"),
+                         "needs wasm-tools and Node")
+    def test_outlining_preserves_stack_pointer_and_overlapping_copy(self):
+        # Include a multi-byte frame size, a nonzero local, and a live
+        # value below the operands of each copied instruction sequence.
+        step = """
+            global.get 0 i32.const 128 i32.sub local.tee 1 global.set 0
+            local.get 0 i32.const 0 i32.const 4 memory.copy
+            local.get 1 global.get 0 i32.add i32.add
+            local.get 1 i32.const 128 i32.add global.set 0
+        """
+        wat = f"""(module
+            (type (func (result i32)))
+            (type (func (param i32)))
+            (type (func (param i32 i32)))
+            (global (export "sp") (mut i32) (i32.const 1024))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "abcdefgh")
+            (func (export "run") (param i32) (result i32) (local i32)
+                i32.const 7 {step * 12})
+        )"""
+        source = subprocess.check_output(["wasm-tools", "parse", "-"], input=wat.encode())
+        result = layout.outline(source)
+        self.assertLess(len(result), len(source))
+        self.assertEqual(len(layout.unpack(result)[1]), 4)
+        check = """
+            const bytes = require("fs").readFileSync(0);
+            const {run, sp, memory} =
+                new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+            const value = run(1);
+            const copied = Buffer.from(memory.buffer, 0, 8).toString("hex");
+            console.log(value, sp.value, copied);
+            require("assert").throws(() => run(65535), WebAssembly.RuntimeError);
+            console.log(sp.value);
+        """
+
+        def run(module):
+            return subprocess.check_output(["node", "-e", check], input=module)
+
+        self.assertEqual(run(result), run(source))
+
+    def test_outlining_ignores_instruction_bytes_inside_a_float(self):
+        body = b"\x00\x44\x41\x10\xfc\x0a\x00\x00\x24\x00\x1a\x0b"
+        self.assertEqual(list(layout.stack_sequences(body)), [])
+
     def test_redirects_private_copies_and_their_callers(self):
         # The two exported functions and the table entry have identical code.
         # Each must retain its own identity. The last body has a different type.

@@ -23,7 +23,7 @@ pub fn verify_ref_writes(
     verified: &VerifiedPlan<'_>,
     targets: &BTreeMap<InputId, Target>,
 ) -> Result<(), PlanRejection> {
-    use crate::plan::reasons::*;
+    use crate::plan::diagnostics::*;
 
     let plan = verified.executable();
     let artifact = verified.hash().0;

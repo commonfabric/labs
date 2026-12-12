@@ -63,6 +63,7 @@ if command -v wasm-opt >/dev/null 2>&1; then
     --vacuum --remove-unused-module-elements --duplicate-function-elimination \
     --merge-similar-functions --duplicate-function-elimination \
     --dae-optimizing --remove-unused-module-elements \
+    --coalesce-locals --reorder-locals --optimize-stack-ir \
     "$input" -o "$scratch/dedup.wasm"
   select_smaller "$scratch/dedup.wasm" "wasm-opt dedup"
 fi

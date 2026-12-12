@@ -299,10 +299,8 @@ impl Schema<'_> {
             else {
                 continue;
             };
-            match self.import_type(*row_type, imported, remote) {
-                Ok(()) => return Ok(TypeId(index as u32)),
-                Err(InvalidBinding) => {}
-                Err(rejection) => return Err(rejection),
+            if self.matches_import(*row_type, imported, remote)? {
+                return Ok(TypeId(index as u32));
             }
         }
         Err(InvalidBinding)

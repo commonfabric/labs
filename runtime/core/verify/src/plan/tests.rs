@@ -3419,7 +3419,8 @@ fn collection_field_read_requires_both_relations() {
         field: field.clone(),
         target: RELATION,
     };
-    let schema = Schema::new(&plan, &[]).unwrap();
+    let budget = schema::Budget::default();
+    let schema = Schema::new(&plan, &[], &budget).unwrap();
     let mut query = plan.queries[&QUERY].clone();
     query.inputs.extend([source.clone(), target.clone()]);
     query.parameters.push(Parameter {

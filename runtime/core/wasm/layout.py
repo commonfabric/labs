@@ -1,4 +1,4 @@
-"""Places similar Rust specializations within gzip's 32 KiB history window."""
+"""Shares repeated code and places similar Rust bodies within gzip's 32 KiB window."""
 
 import sys
 from collections import Counter, defaultdict
@@ -64,14 +64,22 @@ class Reader:
 
     def calls(self):
         """Visits function indices at instruction boundaries in a Rust body."""
+        for _, _, reference in self.instructions():
+            if reference is not None:
+                yield reference
+
+    def instructions(self):
+        """Yields the bounds of each instruction and any function reference."""
         for _ in range(self.integer()):
             self.integer()
             if self.byte() not in (0x7F, 0x7E, 0x7D, 0x7C):
                 raise ValueError("Unsupported Wasm local type")
         while self.pos < len(self.data):
+            start = self.pos
+            reference = None
             op = self.byte()
             if op in (0x10, 0x12, 0xD2):  # call, return_call, ref.func
-                yield self.reference()
+                reference = self.reference()
             elif op in (0x02, 0x03, 0x04):
                 # A typed reference would also have a heap type immediate.
                 if self.integer() not in (0x40, 0x7F, 0x7E, 0x7D, 0x7C):
@@ -102,6 +110,8 @@ class Reader:
                     raise ValueError(f"Unsupported Wasm opcode 0xfc {sub}")
             elif op not in (0, 1, 5, 0x0B, 0x0F, 0x1A, 0x1B) and not 0x45 <= op <= 0xC4:
                 raise ValueError(f"Unsupported Wasm opcode {op:#x}")
+
+            yield start, self.pos, reference
 
     def offset(self):
         if self.byte() != 0x41:
@@ -188,6 +198,76 @@ def assemble(sections, types, bodies, refs, order, inverse):
             data = sections[section]
             sections[section] = rewrite(data, Reader(data).references(section), inverse)
     return HEADER + b"".join(bytes([k]) + frame(v) for k, v in sections.items())
+
+
+def stack_sequences(body):
+    """Finds whole instructions that adjust the Rust stack or copy a fixed size."""
+    ops = [(start, body[start:end]) for start, end, _ in Reader(body).instructions()]
+    for i, (start, op) in enumerate(ops):
+        if op == b"\x24\x00":  # global.set 0
+            # Allocate a frame. Leave the assignment to the caller's local
+            # in place. The helper returns the value it stored in global 0.
+            if (
+                i >= 4
+                and ops[i - 4][1] == b"\x23\x00"
+                and ops[i - 3][1][0] == 0x41
+                and ops[i - 2][1] == b"\x6b"
+                and ops[i - 1][1][0] == 0x22
+            ):
+                code = body[ops[i - 4][0]:ops[i - 1][0]] + op + b"\x23\x00"
+                local_set = b"\x21" + ops[i - 1][1][1:]
+                yield ops[i - 4][0], start + len(op), (0, 1, code), local_set
+            # Release a frame, consuming its base address.
+            elif i >= 2 and ops[i - 2][1][0] == 0x41 and ops[i - 1][1] == b"\x6a":
+                begin = ops[i - 2][0]
+                yield begin, start + len(op), (1, 0, body[begin:start + len(op)]), b""
+        elif op == b"\xfc\x0a\x00\x00" and i and ops[i - 1][1][0] == 0x41:
+            begin = ops[i - 1][0]
+            yield begin, start + len(op), (2, 0, body[begin:start + len(op)]), b""
+
+
+def outline(module):
+    """Shares repeated straight-line sequences using existing i32 signatures."""
+    sections, types, bodies, refs = unpack(module)
+    reader = Reader(sections[1])
+    signatures = {}
+    for i in range(reader.integer()):
+        if reader.byte() != 0x60:
+            raise ValueError("Expected Wasm function type")
+        signatures[reader.frame(), reader.frame()] = i
+    reader.finish()
+    sites = [list(stack_sequences(body)) for body in bodies]
+    counts = Counter(key for group in sites for _, _, key, _ in group)
+    targets = {}
+    for key, count in counts.items():
+        inputs, outputs, code = key
+        signature = (b"\x7f" * inputs, b"\x7f" * outputs)
+        # Amortize the extra body and type index even for two-byte calls.
+        if count < 10 or signature not in signatures:
+            continue
+        targets[key] = b"\x10" + leb(len(types))
+        types.append(signatures[signature])
+        params = b"".join(b"\x20" + leb(n) for n in range(inputs))
+        bodies.append(b"\x00" + params + code + b"\x0b")
+        refs.append([])
+
+    for i, group in enumerate(sites):
+        if not group:
+            continue
+        body = bodies[i]
+        out = bytearray()
+        pos = 0
+        for start, end, key, suffix in group:
+            if key in targets:
+                out.extend(body[pos:start])
+                out.extend(targets[key])
+                out.extend(suffix)
+                pos = end
+        out.extend(body[pos:])
+        bodies[i] = bytes(out)
+        refs[i] = list(Reader(out).calls())
+    indices = range(len(types))
+    return assemble(sections, types, bodies, refs, indices, indices)
 
 
 def deduplicate(module):
@@ -320,4 +400,4 @@ def layout(refs, bodies):
 
 if __name__ == "__main__":
     source = Path(sys.argv[1]).read_bytes()
-    Path(sys.argv[2]).write_bytes(reorder(deduplicate(source), layout))
+    Path(sys.argv[2]).write_bytes(reorder(deduplicate(outline(source)), layout))

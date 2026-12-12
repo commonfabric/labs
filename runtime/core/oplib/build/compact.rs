@@ -14,12 +14,26 @@ struct Mapping {
     bytes: Vec<u8>,
     previous: [i32; 18],
     key: u8,
+    single: Option<(u8, i32)>,
+    repeats: u8,
 }
 
 impl Mapping {
+    /// A zero-length row repeats the preceding single-scalar delta.
+    /// Its gap holds the repeat count, bounded by the page width.
+    fn flush(&mut self) {
+        if self.repeats != 0 {
+            self.bytes
+                .extend([0xe0 | (self.repeats & 31), self.repeats & 0xe0]);
+            self.repeats = 0;
+        }
+    }
+
     fn add(&mut self, c: char, replacement: impl Iterator<Item = char> + Clone) {
         let page = (c as u32 >> 8) as u16;
         if self.pages.last().is_none_or(|entry| entry.0 != page) {
+            self.flush();
+            self.single = None;
             self.pages
                 .push((page, self.bytes.len().try_into().unwrap()));
             self.previous.fill(0);
@@ -31,13 +45,25 @@ impl Mapping {
         // length and the key gap for sparse pages and long expansions.
         let len = replacement.clone().count();
         assert!((1..=self.previous.len()).contains(&len));
+        self.key = key;
+        if len == 1 && gap != 0 {
+            let scalar = replacement.clone().next().unwrap() as i32;
+            let delta = scalar - self.previous[0];
+            if self.single.replace((gap, delta)) == Some((gap, delta)) {
+                self.repeats += 1;
+                self.previous[0] = scalar;
+                return;
+            }
+        } else {
+            self.single = None;
+        }
+        self.flush();
         if gap < 32 && len <= 7 {
             self.bytes.push(gap | ((len as u8 - 1) << 5));
         } else {
             self.bytes.push(0xe0 | (gap & 31));
             self.bytes.push((gap & 0xe0) | len as u8);
         }
-        self.key = key;
         for (i, scalar) in replacement.enumerate() {
             let delta = scalar as i32 - self.previous[i];
             self.previous[i] = scalar as i32;
@@ -51,6 +77,7 @@ impl Mapping {
     }
 
     fn write(mut self, out: &mut String, name: &str) {
+        self.flush();
         self.pages
             .push((u16::MAX, self.bytes.len().try_into().unwrap()));
         writeln!(

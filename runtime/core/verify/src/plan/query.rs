@@ -1471,6 +1471,8 @@ impl VerifiedPlan<'_> {
         mirrors: &std::collections::BTreeSet<InputId>,
         bindings: &std::collections::BTreeMap<InputId, RelationId>,
     ) -> Result<(), PlanRejection> {
+        use super::diagnostics::{UndeclaredQueryInput, UnknownView};
+
         let view = self.plan.views.get(&id).ok_or(UnknownView(id))?;
         let check = |input| require(view.inputs.contains(&input), UndeclaredQueryInput);
         let mut relations = PlanSet::new();
