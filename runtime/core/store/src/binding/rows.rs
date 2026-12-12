@@ -770,7 +770,7 @@ fn column_slot(value: &[u8]) -> Result<Slot<'_>> {
 }
 
 #[derive(Default)]
-struct BlobCache {
+pub(crate) struct BlobCache {
     bytes: BTreeMap<[u8; 32], Vec<u8>>,
 }
 
@@ -789,7 +789,11 @@ impl BlobCache {
     }
 }
 
-fn load_column<'a>(db: &Database, blobs: &'a mut BlobCache, value: &'a [u8]) -> Result<&'a [u8]> {
+pub(crate) fn load_column<'a>(
+    db: &Database,
+    blobs: &'a mut BlobCache,
+    value: &'a [u8],
+) -> Result<&'a [u8]> {
     match column_slot(value)? {
         Slot::Inline(bytes) => Ok(bytes),
         Slot::External(hash) => {

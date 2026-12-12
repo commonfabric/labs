@@ -185,8 +185,18 @@ fn decode<T: DeserializeOwned + Serialize>(prefix: &[u8], bytes: &[u8]) -> Resul
     let mut reader = rmp_serde::Deserializer::new(Cursor::new(body));
     reader.set_max_depth(128);
     let value = T::deserialize(&mut reader).map_err(|error| {
+        let end = reader.position() as usize;
+        let offset = match &error {
+            rmp_serde::decode::Error::Syntax(message)
+                if message.starts_with("unknown variant ")
+                    || message.contains(", expected variant index ") =>
+            {
+                tag_start(body, end).unwrap_or(end)
+            }
+            _ => end,
+        };
         invalid(
-            prefix.len() + reader.position() as usize,
+            prefix.len() + offset,
             format!("record decoding failed: {error}"),
         )
     })?;
@@ -206,6 +216,33 @@ fn decode<T: DeserializeOwned + Serialize>(prefix: &[u8], bytes: &[u8]) -> Resul
         return Err(invalid(offset, "noncanonical record encoding"));
     }
     Ok(value)
+}
+
+/// Finds the scalar ending at the decoder's cursor, including its marker.
+fn tag_start(body: &[u8], end: usize) -> Option<usize> {
+    use rmp::Marker;
+
+    let mut cursor = Cursor::new(body.get(..end)?);
+    while (cursor.position() as usize) < end {
+        let start = cursor.position() as usize;
+        // Descend through container headers without requiring their remaining
+        // entries. The valid prefix ends immediately after the offending tag.
+        match Marker::from_u8(body[start]) {
+            Marker::FixArray(_) | Marker::Array16 | Marker::Array32 => {
+                rmp::decode::read_array_len(&mut cursor).ok()?;
+            }
+            Marker::FixMap(_) | Marker::Map16 | Marker::Map32 => {
+                rmp::decode::read_map_len(&mut cursor).ok()?;
+            }
+            _ => {
+                skip_values(&mut cursor, 1)?;
+                if cursor.position() as usize == end {
+                    return Some(start);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn invalid(offset: usize, check: impl Into<String>) -> CodecError {

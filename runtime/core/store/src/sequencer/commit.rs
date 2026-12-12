@@ -55,7 +55,7 @@ impl PreparedBatch {
                 None if self.plane_records.is_empty() => Ok(PlaneApplication::None),
                 None => Err(missing_writer),
             },
-            BatchMode::Replay(_) => {
+            BatchMode::Replay(..) => {
                 let records: Vec<_> = self
                     .plane_records
                     .iter()
@@ -206,22 +206,38 @@ impl PreparedBatch {
     }
 }
 
-/// Loads the canonical executable identified by a logged plan hash.
-pub(super) fn load_plan(db: &Database, hash: &[u8; 32]) -> Result<ExecutablePlan> {
-    let mut plans = db.query(
-        "SELECT executable FROM plans WHERE hash = ?",
-        [hash],
-        |row| row.get::<_, Vec<u8>>(0),
-    )?;
-    let bytes = plans.pop().ok_or(Error::Format(
-        "Logged plan is missing from the source store",
-    ))?;
-    if Sha256::digest(&bytes).as_slice() != hash {
-        return Err(Error::Format(
-            "Logged plan hash differs from its stored executable",
-        ));
+/// An executable and its original canonical bytes for replay and retention.
+pub(super) struct ReplayPlan {
+    pub(super) executable: ExecutablePlan,
+    bytes: Vec<u8>,
+}
+
+impl ReplayPlan {
+    pub(super) fn load(db: &Database, hash: &[u8; 32]) -> Result<Self> {
+        let mut plans = db.query(
+            "SELECT executable FROM plans WHERE hash = ?",
+            [hash],
+            |row| row.get::<_, Vec<u8>>(0),
+        )?;
+        let bytes = plans.pop().ok_or(Error::Format(
+            "Logged plan is missing from the source store",
+        ))?;
+        if Sha256::digest(&bytes).as_slice() != hash {
+            return Err(Error::Format(
+                "Logged plan hash differs from its stored executable",
+            ));
+        }
+        let executable = decode_executable(&bytes)?;
+        Ok(Self { executable, bytes })
     }
-    Ok(decode_executable(&bytes)?)
+
+    pub(super) fn persist(&self, db: &Database, hash: &[u8; 32]) -> Result<()> {
+        db.execute(
+            "INSERT OR IGNORE INTO plans (hash, executable) VALUES (?, ?)",
+            params![hash, self.bytes],
+        )?;
+        Ok(())
+    }
 }
 
 /// Claims an epoch atomically with the head it authorizes (STORE-27, STORE-49).

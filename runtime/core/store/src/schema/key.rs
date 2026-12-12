@@ -63,6 +63,36 @@ pub(crate) fn append_ordered(key: &mut Vec<u8>, bytes: Option<&[u8]>, descending
     }
 }
 
+/// Consumes one self-delimiting component and restores its ordered bytes.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) fn take_ordered(
+    key: &mut &[u8],
+    descending: bool,
+) -> Result<Option<Vec<u8>>, InvalidKey> {
+    let (presence, tail) = key.split_first().ok_or(InvalidKey)?;
+    *key = tail;
+    match presence {
+        1 => return Ok(None),
+        0 => {}
+        _ => return Err(InvalidKey),
+    }
+    let end = u8::from(descending);
+    let mut bytes = Vec::new();
+    loop {
+        match *key {
+            [marker, tail @ ..] if *marker == end => {
+                *key = tail;
+                return Ok(Some(bytes));
+            }
+            [marker, byte, tail @ ..] if *marker == 1 - end => {
+                bytes.push(if descending { !byte } else { *byte });
+                *key = tail;
+            }
+            _ => return Err(InvalidKey),
+        }
+    }
+}
+
 impl Kind {
     #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
     pub(crate) fn external_column(self) -> bool {

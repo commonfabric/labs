@@ -2,7 +2,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
 };
 
 use crate::{
@@ -65,33 +65,40 @@ impl BatchView<'_> {
 pub struct OverlayView<'a> {
     pub(super) base: BatchView<'a>,
     pub(super) positions: &'a SpacePositions,
+    pub(super) transient_deletes: &'a BTreeSet<RowKey>,
     pub(super) derive: Option<&'a mut dyn DeriveHook>,
     pub(super) derived: BTreeMap<RelationKey, BTreeMap<RowId, Option<Row>>>,
 }
 
 impl OverlayView<'_> {
-    /// Checks an observed version against durable state and preceding writes.
+    /// Checks a pre-batch observation and rejects preceding batch mutations.
     pub(super) fn matches_guard(
         &self,
         relation: RelationKey,
         id: &RowId,
         expected: Option<i64>,
     ) -> Result<bool> {
-        let pending = self
-            .derived
-            .get(&relation)
-            .and_then(|rows| rows.get(id))
-            .or_else(|| {
-                self.base
-                    .changes
-                    .get(&(relation, *id))
-                    .map(|change| &change.after)
-            });
-        if let Some(pending) = pending {
-            // A provisional version has never been visible to a client.
-            return Ok(pending.is_none() && expected.is_none());
+        let key = (relation, *id);
+        if self.base.changes.contains_key(&key)
+            || self.transient_deletes.contains(&key)
+            || self
+                .derived
+                .get(&relation)
+                .is_some_and(|rows| rows.contains_key(id))
+        {
+            return Ok(false);
         }
-        Ok(self.base.snapshot.get(relation, id)?.map(|row| row.version) == expected)
+        let durable = self.base.snapshot.get(relation, id)?;
+        Ok(match (durable, expected) {
+            (None, None) => true,
+            (Some(row), Some(version)) => {
+                row.version == version
+                    && u64::try_from(version).is_ok_and(|version| {
+                        version <= partition_position(self.positions, row.partition)
+                    })
+            }
+            _ => false,
+        })
     }
 
     /// Reads through any derived updates flushed for this event.
@@ -144,21 +151,26 @@ fn apply(rows: &mut BTreeMap<RowId, Row>, id: RowId, row: Option<&Row>) {
 
 /// Assigns the pending batch version, shared by all writes to one partition.
 pub(super) fn next_version(base: &SpacePositions, partition: u32) -> Result<i64> {
-    let position = if partition == 0 {
+    sql_position(partition_position(base, partition) + 1)
+}
+
+fn partition_position(base: &SpacePositions, partition: u32) -> u64 {
+    if partition == 0 {
         base.space_position
     } else {
         base.partition_positions
             .get(&partition)
             .copied()
             .unwrap_or(0)
-    };
-    sql_position(position + 1)
+    }
 }
 
 /// Holds coalesced writes and the first event principal to touch each partition.
 #[derive(Default)]
 pub(super) struct BatchRows {
     pub(super) changes: BTreeMap<RowKey, RowChange>,
+    /// Mutated rows that were absent at both ends of the batch diff.
+    pub(super) transient_deletes: BTreeSet<RowKey>,
     pub(super) touched: BTreeMap<u32, Option<[u8; 32]>>,
     pub(super) schemas: BTreeMap<RelationKey, Schema>,
 }
@@ -199,6 +211,9 @@ impl BatchRows {
             }
             if change.before.is_none() {
                 self.changes.remove(&key);
+                if prior.is_some() {
+                    self.transient_deletes.insert(key);
+                }
             }
         }
         Ok(())

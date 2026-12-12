@@ -17,8 +17,9 @@ use commonfabric_core_store::{
     },
     schema::{Index, RelationKey, Value},
     sequencer::{
-        BatchLimits, BatchOptions, BatchView, DeriveHook, DerivedBatch, DerivedRows, EventOverlay,
-        OutboxEntry, OverlayView, QueuedEvent, RowWrites, RuleFiring, Sequencer, SpacePositions,
+        BatchLimits, BatchOptions, BatchView, ChangeWindow, DeriveHook, DerivedBatch, DerivedRows,
+        EventOverlay, IndexedChange, OutboxEntry, OverlayView, QueuedEvent, RowWrites, RuleFiring,
+        Sequencer, SpacePositions, read_changes,
     },
 };
 use rusqlite::{Connection, params};
@@ -342,10 +343,7 @@ fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay
             );
             overlay.deletes.push((RELATION, id(1)));
         }
-        9 => {
-            overlay.version_guards.push((RELATION, id(1), None));
-            overlay.upserts.push((RELATION, row(1, 0, 999)));
-        }
+        9 => overlay.upserts.push((RELATION, row(1, 0, 999))),
         n => overlay
             .upserts
             .push((RELATION, row(n, if n % 2 == 0 { 0 } else { 7 }, n as i64))),
@@ -469,77 +467,99 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
 }
 
 #[test]
-fn version_guards_match_sequential_results_after_two_writes() {
+fn version_guards_require_an_unchanged_pre_batch_observation() {
     let dir = tempfile::tempdir().unwrap();
-    for (case, delete, expected) in [
-        (0, false, Some(1)),
-        (1, false, Some(2)),
-        (2, true, Some(1)),
-        (3, true, None),
-    ] {
-        let mut results = Vec::new();
-        for batched in [false, true] {
-            let mut store = installed(&dir.path().join(format!("guard-{case}-{batched}")));
-            let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
-            seq.submit(
-                vec![event(1)],
-                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(1, 0, 10))),
-                BatchOptions::default(),
-            )
-            .unwrap();
-            let mut handler = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
-                let mut overlay = match event.ingress {
-                    3 if delete => {
-                        let mut overlay = accepted();
-                        overlay.deletes.push((RELATION, id(1)));
+    let mut store = installed(&dir.path().join("guard"));
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    seq.submit(
+        (1..=3).map(event).collect(),
+        &mut |input: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(input.ingress, 7, 10))),
+        BatchOptions::default(),
+    )
+    .unwrap();
+    let report = seq
+        .submit(
+            (4..=13).map(event).collect(),
+            &mut |input: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = accepted();
+                match input.ingress {
+                    4 | 5 => overlay.upserts.push((RELATION, row(1, 7, 20))),
+                    6 => overlay.upserts.push((RELATION, row(4, 7, 40))),
+                    7 => overlay.deletes.extend([2, 4, 5].map(|n| (RELATION, id(n)))),
+                    ingress => {
+                        let (number, expected) = match ingress {
+                            8 => (1, Some(1)),
+                            9 => (1, Some(2)),
+                            10 => (2, None),
+                            11 => (4, None),
+                            12 => (3, Some(1)),
+                            13 => (5, None),
+                            _ => unreachable!(),
+                        };
                         overlay
+                            .version_guards
+                            .push((RELATION, id(number), expected));
+                        overlay.upserts.push((RELATION, row(number, 7, 100)));
                     }
-                    ingress => put(row(1, 0, ingress as i64 * 10)),
-                };
-                if event.ingress == 4 {
-                    overlay.version_guards.push((RELATION, id(1), expected));
                 }
                 Ok(overlay)
-            };
-            let batches = if batched {
-                vec![vec![2, 3, 4]]
-            } else {
-                vec![vec![2], vec![3], vec![4]]
-            };
-            let mut outcomes = Vec::new();
-            for batch in batches {
-                let report = seq
-                    .submit(
-                        batch.into_iter().map(event).collect(),
-                        &mut handler,
-                        BatchOptions::default(),
-                    )
-                    .unwrap();
-                if batched {
-                    assert_eq!(
-                        (report.handler_row_writes, report.physical_row_writes),
-                        (if expected.is_none() { 3 } else { 2 }, 1)
-                    );
-                }
-                outcomes.extend(report.outcomes);
-            }
-            let current = rows(seq.store());
-            let current = current[&RELATION].get(&id(1)).map(|row| {
-                assert_eq!(row.version as u64, seq.durable().space_position);
-                row.fields[&1].clone()
-            });
-            results.push((outcomes, current));
-        }
-        assert_eq!(results[0], results[1], "case {case}");
-        assert_eq!(
-            results[0].0[2].1,
-            if expected.is_none() {
-                EventOutcome::Accepted(vec![1])
-            } else {
-                EventOutcome::Refused(RefusalReason::VersionGuard)
-            }
-        );
-    }
+            },
+            BatchOptions::default(),
+        )
+        .unwrap();
+    let refused = EventOutcome::Refused(RefusalReason::VersionGuard);
+    assert_eq!(
+        report.outcomes[4..8],
+        [8, 9, 10, 11].map(|n| (n, refused.clone()))
+    );
+    assert_eq!(
+        report.outcomes[8..],
+        [12, 13].map(|n| (n, EventOutcome::Accepted(vec![1])))
+    );
+    assert_eq!(
+        (report.handler_row_writes, report.physical_row_writes),
+        (8, 4)
+    );
+    let current = rows(seq.store());
+    assert_eq!(current[&RELATION][&id(1)].fields[&1], Value::Int(20));
+    assert!(!current[&RELATION].contains_key(&id(2)));
+    assert!(!current[&RELATION].contains_key(&id(4)));
+}
+
+#[test]
+fn version_guard_refuses_a_version_ahead_of_its_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = installed(&dir.path().join("partition guard"));
+    let mut future = row(1, 7, 10);
+    future.version = 1;
+    store
+        .write(|writer| writer.upsert(RELATION, &future))
+        .unwrap();
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    seq.submit(
+        vec![event(1)],
+        &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(row(2, 0, 20))),
+        BatchOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(seq.durable().space_position, 1);
+    assert!(!seq.durable().partition_positions.contains_key(&7));
+    let report = seq
+        .submit(
+            vec![event(2)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = put(row(1, 7, 30));
+                overlay.version_guards.push((RELATION, id(1), Some(1)));
+                Ok(overlay)
+            },
+            BatchOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        report.outcomes,
+        [(2, EventOutcome::Refused(RefusalReason::VersionGuard))]
+    );
+    assert_eq!(rows(seq.store())[&RELATION][&id(1)], future);
 }
 
 #[test]
@@ -1035,7 +1055,7 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
         wrong_tag[tag] = b'Z';
         let error = BatchRecord::decode(&wrong_tag).unwrap_err();
         assert!(error.check.contains("unknown variant"), "{error}");
-        assert!(error.offset >= tag);
+        assert_eq!(error.offset, tag - 1);
 
         let event = &logged.events[0];
         let mut live_check = |_: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
@@ -1081,6 +1101,49 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     assert_eq!(consumed.get(), 2);
     assert_eq!(replay_plane_calls.get(), 1);
     assert_eq!(rows(&store), rows(replay.store()));
+
+    let replay_source = Store::open(&replay_path).unwrap();
+    let mut chained_store = installed(&dir.path().join("chained replay"));
+    let mut chained = Sequencer::open(&mut chained_store, BatchLimits::default()).unwrap();
+    for batch in 1..=2 {
+        replay_source
+            .reader()
+            .unwrap()
+            .read(|source| {
+                chained.replay_batch(
+                    source,
+                    0,
+                    batch,
+                    &mut |plan, input, _| Ok(execute(plan, input)),
+                    BatchOptions {
+                        write_plane: Some(Box::new(|_, records| {
+                            assert_eq!(records, std::slice::from_ref(&policy));
+                            Ok(())
+                        })),
+                        ..BatchOptions::default()
+                    },
+                )
+            })
+            .unwrap();
+        assert_eq!(record(chained.store(), 0, batch), record(&store, 0, batch));
+    }
+    assert_eq!(rows(chained.store()), rows(&store));
+
+    let mut verdict = EventOutcome::Refused(RefusalReason::OutOfFuel)
+        .encode()
+        .unwrap();
+    let tag = verdict
+        .windows(9)
+        .position(|window| window == b"OutOfFuel")
+        .unwrap();
+    verdict[tag] = b'Z';
+    let error = EventOutcome::decode(&verdict).unwrap_err();
+    assert!(error.check.contains("unknown variant"), "{error}");
+    assert_eq!(error.offset, tag - 1);
+    verdict[tag - 1..=tag].copy_from_slice(&[0xcc, 0xff]);
+    let error = EventOutcome::decode(&verdict).unwrap_err();
+    assert!(error.check.contains("expected variant index"), "{error}");
+    assert_eq!(error.offset, tag - 1);
 }
 
 #[test]
@@ -1604,7 +1667,7 @@ fn bounds_and_duplicate_ingress_reject_the_whole_submission_before_running() {
 }
 
 #[test]
-fn change_index_bounds_large_keys_when_a_small_field_changes() {
+fn change_index_seeks_shared_prefixes_with_bounded_small_field_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long keys");
     let db = Connection::open(&path).unwrap();
@@ -1628,33 +1691,39 @@ fn change_index_bounds_large_keys_when_a_small_field_changes() {
     );
     let mut store = Store::open(&path).unwrap();
     store.install_plan(&plan).unwrap();
-    let large_key = |size: usize| {
-        let mut key = vec![b'X'; size - 1];
-        key.push(b'Y');
+    let large_key = |number: u64| {
+        let size = match number {
+            2 => 16 * 1024,
+            5 => 64 * 1024,
+            _ => 1024,
+        };
+        let mut key = vec![b'X'; 512];
+        key.push(number as u8);
+        key.resize(size, b'Y');
         Value::Bytes(key)
     };
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let mut insert = |input: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let mut written = row(input.ingress, 0, 0);
+        written.fields.insert(2, large_key(input.ingress));
+        written.reference_labels.clear();
+        written.visibility.remove(&ORDERED);
+        written.visibility.remove(&INVERSE);
+        written.visibility.insert(Index::Declared(24), 3);
+        Ok(put(written))
+    };
     sequencer
         .submit(
-            vec![event(1), event(2)],
-            &mut |event: &QueuedEvent, _: &mut OverlayView<'_>| {
-                let mut written = row(event.ingress, 0, 0);
-                let size = if event.ingress == 1 { 16 } else { 64 } * 1024;
-                written.fields.insert(2, large_key(size));
-                written.reference_labels.clear();
-                written.visibility.remove(&ORDERED);
-                written.visibility.remove(&INVERSE);
-                written.visibility.insert(Index::Declared(24), 3);
-                Ok(put(written))
-            },
+            [2, 5].map(event).to_vec(),
+            &mut insert,
             BatchOptions::default(),
         )
         .unwrap();
-    for number in 1..=2 {
+    for number in [2, 5] {
         sequencer.store().take_work();
         let report = sequencer
             .submit(
-                vec![event(number + 2)],
+                vec![event(number + 6)],
                 &mut |_: &QueuedEvent, view: &mut OverlayView<'_>| {
                     let mut changed = view.get(RELATION, &id(number))?.unwrap();
                     changed.fields.insert(5, Value::Bytes(vec![1]));
@@ -1668,41 +1737,80 @@ fn change_index_bounds_large_keys_when_a_small_field_changes() {
         let work = sequencer.store().take_work();
         assert!(work.bytes_written < 12 * 1024, "row {number}: {work:?}");
     }
-    drop(store);
+    sequencer
+        .submit(
+            [1, 6].map(event).to_vec(),
+            &mut insert,
+            BatchOptions::default(),
+        )
+        .unwrap();
+    let seek = |store: &Store, after| {
+        let mut changes = store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                read_changes(
+                    snapshot,
+                    RELATION,
+                    ChangeWindow {
+                        index: Index::Declared(24),
+                        partition: 0,
+                        visibility: 3,
+                        lower: &[Some(large_key(5))],
+                        upper: &[Some(large_key(2))],
+                        after,
+                    },
+                )
+            })
+            .unwrap();
+        changes.sort_by_key(|change| change.position);
+        changes
+    };
+    assert_eq!(
+        seek(sequencer.store(), 1),
+        [
+            IndexedChange {
+                id: id(2),
+                position: 2,
+                present: true
+            },
+            IndexedChange {
+                id: id(5),
+                position: 3,
+                present: true
+            },
+        ]
+    );
 
     let db = Connection::open(&path).unwrap();
-    let table = relation_table(&db);
-    let actual: Vec<([u8; 32], u64, Vec<u8>)> = db
-        .prepare("SELECT id, position, key FROM change_index WHERE idx = 24 AND vis = 3 ORDER BY id, position")
-        .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
+    let max_key: usize = db
+        .query_row(
+            "SELECT max(length(key)) FROM change_index WHERE idx = 24",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
-    let expected: Vec<_> = [(1, 1), (1, 2), (2, 1), (2, 3)]
-        .into_iter()
-        .map(|(n, position)| {
-            let column_key: Vec<u8> = db
-                .query_row(
-                    &format!("SELECT f_2 FROM {table} WHERE id = ?"),
-                    [id(n)],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let key = commonfabric_core_store::schema::key::encode(
-                commonfabric_core_store::schema::key::Kind::Bytes,
-                Some(&Value::Bytes(column_key[1..].to_vec())),
-                true,
-            )
-            .unwrap();
-            (id(n), position, [LINEAGE.0.as_slice(), &key].concat())
-        })
-        .collect();
-    assert!(actual.iter().all(|(_, _, key)| key.len() < 1200));
-    assert_eq!(actual, expected);
-    assert_ne!(actual[0].2, actual[2].2);
-    let blob_refs: u64 = db
-        .query_row("SELECT sum(refs) FROM blobs", [], |row| row.get(0))
+    assert!(max_key < 1200);
+    assert_eq!(count(&db, "blobs"), 4);
+    assert_eq!(count(&db, "change_index_blobs"), 4);
+
+    sequencer
+        .submit(
+            vec![event(13)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = accepted();
+                overlay.deletes.push((RELATION, id(2)));
+                Ok(overlay)
+            },
+            BatchOptions::default(),
+        )
         .unwrap();
-    assert_eq!(blob_refs, 2);
+    assert_eq!(
+        seek(sequencer.store(), 4),
+        [IndexedChange {
+            id: id(2),
+            position: 5,
+            present: false
+        }]
+    );
 }

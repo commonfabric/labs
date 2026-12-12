@@ -22,10 +22,11 @@ use crate::{
 };
 
 use self::{
-    commit::{PreparedBatch, claim_epoch, verify_head},
+    commit::{PreparedBatch, ReplayPlan, claim_epoch, verify_head},
     overlay::{BatchRows, next_version},
 };
 
+pub use change_index::{ChangeWindow, IndexedChange, read_changes};
 pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 
 /// The runtime's fixed-width row identifier.
@@ -115,6 +116,8 @@ pub struct RuleFiring {
 pub struct EventOverlay {
     pub upserts: Vec<(RelationKey, Row)>,
     pub deletes: Vec<(RelationKey, RowId)>,
+    /// Asserts a client-observed pre-batch durable version or absence (`None`).
+    /// A preceding mutation of the row in this batch invalidates the guard.
     pub version_guards: Vec<(RelationKey, RowId, Option<i64>)>,
     pub outbox: Vec<OutboxEntry>,
     pub rule_firings: Vec<RuleFiring>,
@@ -280,7 +283,7 @@ pub struct BatchReport {
 #[derive(Clone, Copy)]
 enum BatchMode<'a> {
     Live,
-    Replay(&'a BatchRecord),
+    Replay(&'a BatchRecord, &'a BTreeMap<[u8; 32], ReplayPlan>),
 }
 
 /// Owns the writer epoch and both positions for a store's sequencing turns.
@@ -336,6 +339,7 @@ impl<'a> Sequencer<'a> {
     /// Replays a retained batch into a destination at the preceding state.
     /// The caller supplies the destination schema for the batch. The handler
     /// reruns accepted events with the persisted executable and evidence.
+    /// The destination retains each executable used by replay.
     /// Recorded refusals and plane changes are authoritative, and consumed
     /// claims are retained in the log without another application.
     pub fn replay_batch(
@@ -364,6 +368,13 @@ impl<'a> Sequencer<'a> {
         options.remote_basis.clone_from(&record.remote_basis);
         options.check = None;
         let mut plans = BTreeMap::new();
+        for event in &record.events {
+            if matches!(event.outcome, EventOutcome::Accepted(_))
+                && let Entry::Vacant(entry) = plans.entry(event.plan_hash)
+            {
+                entry.insert(ReplayPlan::load(source.db(), &event.plan_hash)?);
+            }
+        }
         let mut logged_events = record.events.iter();
         self.submit_batch(
             record.events.iter().map(QueuedEvent::from_logged).collect(),
@@ -374,16 +385,10 @@ impl<'a> Sequencer<'a> {
                 if matches!(logged.outcome, EventOutcome::Refused(_)) {
                     return Ok(EventOverlay::new(logged.outcome.clone()));
                 }
-                let plan = match plans.entry(event.plan_hash) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        entry.insert(commit::load_plan(source.db(), &event.plan_hash)?)
-                    }
-                };
-                handler(plan, event, view)
+                handler(&plans[&event.plan_hash].executable, event, view)
             },
             options,
-            BatchMode::Replay(&record),
+            BatchMode::Replay(&record, &plans),
         )
     }
 
@@ -409,7 +414,7 @@ impl<'a> Sequencer<'a> {
             verify_head(snapshot.db(), self.epoch, &self.durable)?;
             self.prepare(snapshot, events, handler, &mut options)
         })?;
-        if let BatchMode::Replay(record) = mode {
+        if let BatchMode::Replay(record, _) = mode {
             if !prepared
                 .events
                 .iter()
@@ -431,6 +436,14 @@ impl<'a> Sequencer<'a> {
         self.sequenced = prepared.positions.clone();
         let outcome = self.store.write(|writer| {
             verify_head(writer.db(), self.epoch, &self.durable)?;
+            if let BatchMode::Replay(_, plans) = mode {
+                writer.write_op(|db| {
+                    for (hash, plan) in plans {
+                        plan.persist(db, hash)?;
+                    }
+                    Ok(())
+                })?;
+            }
             prepared.commit(writer, self.epoch, plane)
         });
         match outcome {
@@ -501,6 +514,7 @@ impl<'a> Sequencer<'a> {
                     changes: &pending.rows.changes,
                 },
                 positions: &self.durable,
+                transient_deletes: &pending.rows.transient_deletes,
                 derive: options
                     .derive
                     .as_mut()
