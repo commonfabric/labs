@@ -6038,6 +6038,21 @@ export class PieceController<T = unknown> {
         if (
           pinned !== undefined || options?.expectedRevision !== undefined
         ) {
+          // The pattern the candidate is judged against has to be the one
+          // the pins held over, as `checkPattern` requires: a write landing
+          // between the load and this read, at the pinned revision, would
+          // otherwise have the candidate judged against a pattern the piece
+          // no longer runs.
+          if (
+            previousRef.identity !== expected.pattern.identity ||
+            previousRef.symbol !== expected.pattern.symbol
+          ) {
+            throw new PieceSourceChangedError(
+              `The piece moved to ${expected.pattern.identity}#` +
+                `${expected.pattern.symbol} while this write loaded ` +
+                `${previousRef.identity}#${previousRef.symbol}.`,
+            );
+          }
           proved = expected.pattern;
         }
         if (previous.pattern === undefined) {

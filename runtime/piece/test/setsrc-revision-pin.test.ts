@@ -224,6 +224,47 @@ describe("setsrc revision pin", () => {
     expect(refusal).toBeInstanceOf(PieceSourceChangedError);
   });
 
+  it("refuses as moved an update pinned on a revision only when another write moves the piece to that revision while the update loads the pattern it judges against", async () => {
+    // As for the check above: the update loads P, the other writer lands Q
+    // as the pinned revision, and the pin then holds over Q while the
+    // candidate would be judged against P.
+
+    const piece = await pieces.create(named("P"), { input: {} });
+    await state(piece);
+    const writer = await otherWriter(piece);
+    const loaded = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const load = runtime.patternManager.loadPatternByIdentity.bind(
+      runtime.patternManager,
+    );
+    using _held = stub(
+      runtime.patternManager,
+      "loadPatternByIdentity",
+      async (...args) => {
+        const pattern = await load(...args);
+        loaded.resolve();
+        await released.promise;
+        return pattern;
+      },
+    );
+    const updating = piece.setPattern(named("Q"), {
+      expectedRevision: "cfs-lands-during-the-write",
+    });
+    await loaded.promise;
+    const landed = await writer.setPattern(named("Q"), {
+      revisionId: "cfs-lands-during-the-write",
+    });
+    await state(piece);
+    await piece.getCell().pull();
+    released.resolve();
+
+    const refusal = await updating.then(() => undefined, (error) => error);
+    expect(refusal).toBeInstanceOf(PieceSourceChangedError);
+    expect((await state(piece)).revisionId).toBe("cfs-lands-during-the-write");
+    expect(getPieceSourceRevisions(piece.getCell()).at(-1)?.pattern)
+      .toEqual(landed.ref);
+  });
+
   it("refuses as held, writing nothing, an update whose id another writer lands between its read and its commit", async () => {
     const piece = await pieces.create(named("P"), { input: {} });
     const held = await otherWriter(piece);
