@@ -6,6 +6,7 @@ import { utf8Compare } from "@commonfabric/text/utf8";
 
 import {
   constInitializer,
+  resolveValue,
   symbolAt,
   type Symbols,
   unwrap,
@@ -23,6 +24,7 @@ import {
   brand,
   member,
   propertyNode,
+  type SourceType,
   typeArguments,
 } from "./source.ts";
 
@@ -38,6 +40,30 @@ export interface PolicySource {
   readonly role: PolicyRole;
   readonly values: readonly ts.Type[];
 }
+
+/** A policy diagnostic with an optional source location more precise than its field. */
+export class PolicyError extends Error {
+  readonly #node: ts.Node | undefined;
+
+  constructor(message: string, node?: ts.Node) {
+    super(message);
+    this.#node = node;
+  }
+
+  /** The authored atom or type query that caused the error. */
+  get node(): ts.Node | undefined {
+    return this.#node;
+  }
+}
+
+/** Portable atom IDs from the plan IR registry in runtime/core/ir/src/plan/policy.rs. */
+const atomKinds = {
+  User: 0,
+  Service: 1,
+  DisplayableToUser: 2,
+  Expires: 3,
+  TTL: 4,
+} as const;
 
 /** A structural key for interning plan records, whose maps and sets are unordered. */
 export function canonicalKey(value: unknown): string {
@@ -121,16 +147,15 @@ export function policySources(type: ts.Type, symbols: Symbols): PolicySource[] {
   );
 }
 
-/** Lowers one use of a policy. Named atoms keep their complete parameter record. */
+/** Lowers a declaration to the exact portable policy shape for its role. */
 export function lowerPolicy(
   source: PolicySource,
-  ownerType: ts.Type,
+  owner: SourceType,
   symbols: Symbols,
-  writerId: (type: ts.Type) => number | undefined,
 ): PolicyDef {
   const checker = symbols.checker;
   const fail = (type: ts.Type): never => {
-    throw new Error(
+    throw new PolicyError(
       `Unresolved policy constant or non-portable value \`${
         checker.typeToString(type)
       }\`.`,
@@ -153,95 +178,138 @@ export function lowerPolicy(
       ? typeArguments(type, checker)
       : fail(type);
 
-  const text = (value: string): AtomParameter => ({ variant: "Text", value });
-  const integer = (value: bigint, type: ts.Type): bigint =>
-    BigInt.asIntN(64, value) === value ? value : fail(type);
+  const makeAtom = (kind: number, parameter: AtomParameter): PolicyAtom => ({
+    kind,
+    parameters: [parameter],
+    guards: new Map(),
+    evidence: new Map(),
+  });
 
-  const parameter = (type: ts.Type): AtomParameter => {
-    if (type.isStringLiteral()) return text(type.value);
-    if (type.isNumberLiteral() && Number.isSafeInteger(type.value)) {
-      return { variant: "Int", value: BigInt(type.value) };
-    }
-    const bigint = bigintLiteral(type);
-    if (bigint !== undefined) {
-      const value = bigint;
-      return { variant: "Int", value: integer(value, type) };
-    }
-    if (type.flags & ts.TypeFlags.BooleanLiteral) {
-      return { variant: "Bool", value: checker.typeToString(type) === "true" };
+  const principal = (type: ts.Type): AtomParameter | undefined => {
+    if (type.isStringLiteral()) {
+      return { variant: "Principal", value: type.value };
     }
     if (symbols.isType(type, "CurrentPrincipal")) {
       return { variant: "Context", value: { variant: "Principal" } };
     }
-    if (checker.isTupleType(type)) {
-      return { variant: "Tuple", values: tuple(type).map(parameter) };
-    }
-    if (
-      type.flags & ts.TypeFlags.Object &&
-      !type.getCallSignatures().length &&
-      !checker.getIndexInfosOfType(type).length
-    ) {
-      return {
-        variant: "Tuple",
-        values: recordParameters(type),
-      };
-    }
-    return fail(type);
   };
 
-  const recordParameters = (type: ts.Type, omit?: string): AtomParameter[] =>
-    type.getProperties().filter((key) => key.name !== omit)
-      .sort((a, b) => utf8Compare(a.name, b.name))
-      .flatMap((key) => {
-        const value = checker.getTypeOfSymbol(key);
-        if (key.flags & ts.SymbolFlags.Optional) return fail(value);
-        return [{
-          variant: "Tuple",
-          values: [text(key.name), parameter(value)],
-        }];
-      });
+  const unsignedInteger = (type: ts.Type): bigint | undefined => {
+    const value = type.isNumberLiteral() && Number.isSafeInteger(type.value)
+      ? BigInt(type.value)
+      : bigintLiteral(type);
+    return value !== undefined && value >= 0n &&
+        BigInt.asIntN(64, value) === value
+      ? value
+      : undefined;
+  };
 
-  // These IDs match the IR's built-in atoms. The extension carries the atom
-  // name and all named parameters so another compiler stage can resolve it.
-  const namedAtomKind = 0xffff_ffff;
-  const makeAtom = (kind: number, parameters: AtomParameter[]): PolicyAtom => ({
-    kind,
-    parameters,
-    guards: new Map(),
-    evidence: new Map(),
-  });
-  const namedAtom = (name: string, parameters: AtomParameter[]) =>
-    makeAtom(namedAtomKind, [text(name), ...parameters]);
+  const parameter = (
+    name: string,
+    type: ts.Type,
+  ): AtomParameter | undefined => {
+    switch (name) {
+      case "User":
+        return principal(type);
+      case "Service":
+      case "DisplayableToUser":
+        return type.isStringLiteral() ? principal(type) : undefined;
+      case "Expires": {
+        const ticks = unsignedInteger(type);
+        return ticks === undefined ? undefined : { variant: "Time", ticks };
+      }
+      case "TTL": {
+        const value = unsignedInteger(type);
+        return value === undefined ? undefined : { variant: "Int", value };
+      }
+    }
+  };
+
+  // The constructor returns a widened parameter type. Read the checked
+  // argument of a constant constructor call to recover its exact value.
+  const constants = new Map<ts.Type, PolicyAtom>();
+  for (const query of policyQueries(owner.node, symbols, false)) {
+    const value = constInitializer(
+      symbolAt(checker, query.exprName)?.valueDeclaration,
+    );
+    const call = value && resolveValue(checker, value);
+    if (
+      !call || !ts.isCallExpression(call) ||
+      !ts.isPropertyAccessExpression(call.expression) ||
+      !symbols.isNamed(
+        symbolAt(checker, call.expression.expression),
+        "cfcAtom",
+      ) ||
+      call.arguments.length !== 1
+    ) continue;
+    const name = call.expression.name.text === "expires"
+      ? "Expires"
+      : call.expression.name.text === "user"
+      ? "User"
+      : undefined;
+    if (!name) continue;
+    const argument = checker.getTypeAtLocation(
+      resolveValue(checker, call.arguments[0]),
+    );
+    const exact = parameter(name, argument);
+    if (!exact) {
+      throw new PolicyError(
+        `Unresolved \`${name}\` policy atom parameter.`,
+        query,
+      );
+    }
+    const type = checker.getTypeFromTypeNode(query);
+    const atom = makeAtom(atomKinds[name], exact);
+    const previous = constants.get(type);
+    if (previous && canonicalKey(previous) !== canonicalKey(atom)) {
+      throw new PolicyError(
+        `Ambiguous widened \`${name}\` constants. Use literal atom types.`,
+        query,
+      );
+    }
+    constants.set(type, atom);
+  }
+
   const atom = (type: ts.Type): PolicyAtom => {
     const key = type.getProperty("type") ? "type" : "kind";
-    const name = member(type, key, checker);
-    if (!name?.isStringLiteral()) return fail(type);
+    const discriminator = type.getProperty(key);
+    const name = discriminator &&
+      !(discriminator.flags & ts.SymbolFlags.Optional) &&
+      checker.getTypeOfSymbol(discriminator);
+    if (!name || !name.isStringLiteral()) return fail(type);
     const prefix = "https://commonfabric.org/cfc/atom/";
-    const extras = type.getProperties().filter(({ name }) => name !== key);
-    if (
-      name.value === prefix + "User" && extras.length === 1 &&
-      extras[0].name === "subject"
-    ) {
-      const subject = checker.getTypeOfSymbol(extras[0]);
-      if (subject.isStringLiteral()) {
-        return makeAtom(0, [{ variant: "Principal", value: subject.value }]);
-      }
-      if (symbols.isType(subject, "CurrentPrincipal")) {
-        return makeAtom(0, [parameter(subject)]);
-      }
-      return fail(subject);
+    const kind = name.value.startsWith(prefix)
+      ? name.value.slice(prefix.length)
+      : undefined;
+    const location = type.getSymbol()?.declarations?.find(ts.isTypeLiteralNode);
+    if (!kind || !Object.hasOwn(atomKinds, kind)) {
+      throw new PolicyError(
+        `Policy atom \`${name.value}\` has no registered portable representation.`,
+        location,
+      );
     }
-    if (
-      name.value === prefix + "Expires" && extras.length === 1 &&
-      extras[0].name === "at"
-    ) {
-      const value = parameter(checker.getTypeOfSymbol(extras[0]));
-      if (value.variant === "Int" && value.value >= 0n) {
-        return makeAtom(3, [{ variant: "Time", ticks: value.value }]);
-      }
-      return fail(type);
+    const constant = constants.get(type);
+    if (constant?.kind === atomKinds[kind as keyof typeof atomKinds]) {
+      return constant;
     }
-    return namedAtom(name.value, recordParameters(type, key));
+    const field = kind === "Expires"
+      ? "timestamp"
+      : kind === "TTL"
+      ? "seconds"
+      : "subject";
+    const property = type.getProperty(field);
+    const exact = property && !(property.flags & ts.SymbolFlags.Optional) &&
+        type.getProperties().length === 2 &&
+        !checker.getIndexInfosOfType(type).length
+      ? parameter(kind, checker.getTypeOfSymbol(property))
+      : undefined;
+    if (!exact) {
+      throw new PolicyError(
+        `Policy atom \`${name.value}\` requires exactly one resolved \`${field}\` parameter.`,
+        location,
+      );
+    }
+    return makeAtom(atomKinds[kind as keyof typeof atomKinds], exact);
   };
 
   const unique = <T>(values: readonly T[]): T[] =>
@@ -283,26 +351,24 @@ export function lowerPolicy(
   };
   if (source.role === "authorship" || source.role === "representedPrincipal") {
     const [entry, ...rest] = source.values.flatMap(tuple);
-    if (!entry || rest.length) return fail(ownerType);
-    return { ...empty, [source.role]: atom(entry) };
+    if (!entry || rest.length || entry.getProperties().length !== 2) {
+      return fail(owner.type);
+    }
+    const subject = entry.getProperty("subject");
+    const parameter = subject && !(subject.flags & ts.SymbolFlags.Optional) &&
+      principal(checker.getTypeOfSymbol(subject));
+    if (!parameter) return fail(entry);
+    // The policy slot distinguishes what this user principal attests.
+    return { ...empty, [source.role]: makeAtom(atomKinds.User, parameter) };
   }
   if (source.role === "authorizedWriters") {
-    const writer = (type: ts.Type): PolicyAtom => {
-      const id = writerId(type);
-      return id === undefined ? atom(type) : namedAtom("WriteAuthorizedBy", [{
-        variant: "Int",
-        value: BigInt(id),
-      }]);
-    };
-    return {
-      ...empty,
-      authorizedWriters: clauses(
-        source.values.flatMap((value) =>
-          checker.isTupleType(value) ? tuple(value) : [value]
-        ),
-        writer,
-      ),
-    };
+    const query = policyQueries(owner.node, symbols, true)[0];
+    const target = query?.exprName.getText() ??
+      source.values.map((value) => checker.typeToString(value)).join(", ");
+    throw new PolicyError(
+      `Policy atom \`WriteAuthorizedBy\` has no registered portable representation for writer \`${target}\`.`,
+      query,
+    );
   }
   if (source.role === "requirement") {
     return {
@@ -335,20 +401,12 @@ export function lowerPolicy(
       }
     }
   };
-  alternatives(ownerType).forEach(visit);
+  alternatives(owner.type).forEach(visit);
   return {
     ...empty,
     confidentiality: clauses(confidentiality),
     integrity: combine("All", integrity),
   };
-}
-
-/** Resolves named writer bindings through author aliases and indexed fields. */
-export function writerSymbols(node: ts.Node, symbols: Symbols): ts.Symbol[] {
-  return policyQueries(node, symbols, true).flatMap((query) => {
-    const symbol = symbolAt(symbols.checker, query.exprName);
-    return symbol ? [symbol] : [];
-  });
 }
 
 /** Returns source type queries used within an authoring policy argument. */
@@ -517,7 +575,10 @@ export function validatePolicyConstants(node: ts.Node, symbols: Symbols): void {
     const type = checker.getTypeFromTypeNode(query);
     if (type.flags & ts.TypeFlags.EnumLiteral) continue;
     if (!constant(alias, new Set())) {
-      throw new Error(`Unresolved policy constant \`${name.getText()}\`.`);
+      throw new PolicyError(
+        `Unresolved policy constant \`${name.getText()}\`.`,
+        query,
+      );
     }
   }
 }
