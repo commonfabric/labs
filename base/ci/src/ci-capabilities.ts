@@ -215,9 +215,11 @@ export interface Capability {
 }
 
 /**
- * When a platform's suites run whole: on every push to the default branch,
- * or only in the nightly run, a push then running of them what a pull
- * request would.
+ * When a platform's suites run whole. Under `every-push`, every push to the
+ * default branch runs them whole. Under `nightly`, the nightly run does, and
+ * a push runs what a pull request of the same change would; a push whose base
+ * is not an ancestor of it, such as a first or forced push, has no change to
+ * go by and runs them whole.
  */
 export type FullRun = "every-push" | "nightly";
 

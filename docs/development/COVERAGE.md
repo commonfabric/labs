@@ -23,23 +23,23 @@ point. `members()` lists each `CoverageMember` a measured set may be declared
 over: a name, the identity scope its gate records under, and the files and
 directories holding its source. A file belongs to the member listing the
 longest path that holds it; scoring throws where two members list one path, or
-where a member lists a file `sources` does not count. `excluded` names the members that carry no measured set,
-each with why. `sources` is the repository's `CoverageSources`, which says
-which files the figures count (`tracks()` for one path, over the `roots` the
-library walks for a tree's list, entering no directory `skippedDirectories`
-names), which source group a file's figure rolls up into (`group()`, which may
-not name `workspace`, the group of the repository-wide figure, so reading a
-counted file given it throws), which `TN:` names of an LCOV report its own instrumentation
-writes (`instrumented()`, so a report naming any other fails loudly), and
-whether a counted file that a report holds no record of owes its lines
-(`owes()`). The lines of a counted file that count are the library's rule for
-JavaScript and TypeScript. This repository's value is `LABS` in
-`tasks/ci-repository.ts`, which takes its members from `coverageMembers()` and
-its exclusions from `EXCLUDED_FROM_COVERAGE_GATE`, both in
-`tasks/test-topology/unit.ts`. Its source rules are `LABS.coverage.sources`,
+where a member lists a file `sources` does not count. `excluded` names the
+members that carry no measured set, each with why. `sources` is the repository's
+`CoverageSources`, which says which files the figures count (`tracks()` for one
+path, over the `roots` the library walks for a tree's list, entering no
+directory `skippedDirectories` names), which source group a file's figure rolls
+up into (`group()`, which may not name `workspace`, the group of the
+repository-wide figure, so reading a counted file given it throws), which `TN:`
+names of an LCOV report its own instrumentation writes (`instrumented()`, so a
+report naming any other fails loudly), and whether a counted file that a report
+holds no record of owes its lines (`owes()`). The lines of a counted file that
+count are the library's rule for JavaScript and TypeScript. This repository's
+value is `LABS` in `tasks/ci-repository.ts`, which takes its members from
+`coverageMembers()` and its exclusions from `EXCLUDED_FROM_COVERAGE_GATE`, both
+in `tasks/test-topology/unit.ts`. Its source rules are `LABS.coverage.sources`,
 which states `owes()` itself and takes its path rules from
-`tasks/coverage-paths.ts`. The rules this document states about which files
-and lines count are those.
+`tasks/coverage-paths.ts`. The rules this document states about which files and
+lines count are those.
 
 ## Two kinds of code, two coverage mechanisms
 

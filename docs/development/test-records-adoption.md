@@ -137,21 +137,21 @@ and leans on everything shared.
    installs; with it empty, none), ship it at the end, and sweep the spool
    root for orphans. `./records-local` of `@commonfabric/ci` is that
    lifecycle, handed the repository's `RecordsRepository`, its
-   `topology()`, and the `KeyNames` its key broker names, with which shipping records the results files a spool
-   holds as a lane running each test file would. A TypeScript entry point
-   calls `startRunRecording()` and `finishRunRecording()`
-   around its run, as `tasks/run-recorded.ts` here does, and any other
-   wraps its command in the module's `main()`: the repository adds a
-   `records-local` tool to its own dispatcher that calls
+   `topology()`, and the `KeyNames` its key broker names. Shipping turns the
+   results files a spool holds into records, as a lane running each test file
+   would. A TypeScript entry point calls `startRunRecording()` and
+   `finishRunRecording()` around its run, as `tasks/run-recorded.ts` here does,
+   and any other wraps its command in the module's `main()`: the repository adds
+   a `records-local` tool to its own dispatcher that calls
    `main(args, { repository })` with its `LocalRepository`, as cfs does, and
    wraps a command as `<dispatcher> records-local -- <command...>`, which runs
    it in the dispatcher's working directory. Shipping comes before the process
-   exits, since nothing ships a spool whose owner exited first but a
-   later sweep. `./records-key` is the key tool, handed a `KeyBroker` naming labs'
-   minting workflow, the branch it runs from, and the command the
-   repository's people type to run the tool (`LABS_KEY_BROKER` in
-   `tasks/test-records-config.ts` here), so the key tool works from the
-   checkout of every reporting repository and mints the same key in each.
+   exits, since nothing ships a spool whose owner exited first but a later
+   sweep. `./records-key` is the key tool, handed a `KeyBroker` naming labs'
+   minting workflow, the branch it runs from, and the command the repository's
+   people type to run the tool (`LABS_KEY_BROKER` in
+   `tasks/test-records-config.ts` here), so the key tool works from the checkout
+   of every reporting repository and mints the same key in each.
 
 ## The rules that are not optional
 
