@@ -5,15 +5,25 @@
  * Pass `--cache-assets` to serve the browser build at immutable URLs.
  */
 
+// deno-lint-ignore no-external-import -- The shell handles the raw HTTP upgrade.
+import { createServer, type IncomingMessage } from "node:http";
+// deno-lint-ignore no-external-import -- HTTP upgrades expose the socket as a duplex.
+import type { Duplex } from "node:stream";
+
 import { parseArgs } from "@std/cli/parse-args";
 import { dirname, join } from "@std/path";
 
 import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
 import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
-import { encodeMessage, FrameWriter } from "../src/protocol/mod.ts";
+import {
+  encodeMessage,
+  FrameWriter,
+  MAX_FRAME_BYTES,
+} from "../src/protocol/mod.ts";
 import { developmentOrigins } from "./origins.ts";
 import { openSession } from "./session.ts";
+import { binarySocket, handshake } from "./ws-deflate.ts";
 
 // Deno supplies origin headers through its extended socket constructor.
 const LocalSocket = WebSocket as typeof WebSocket & {
@@ -25,14 +35,21 @@ const LocalSocket = WebSocket as typeof WebSocket & {
 
 /** Keeps each upstream in sequence until its one-use browser socket opens. */
 function relay(upstream: WebSocket, remove: () => void) {
-  const queued: ArrayBuffer[] = [];
+  const queued: Uint8Array[] = [];
+  let waiting = 0;
   const cookie = "row=" + crypto.randomUUID();
-  const expire = setTimeout(() => upstream.close(), 30000);
-  let peer: WebSocket | undefined;
+  const expire = setTimeout(() => {
+    remove();
+    upstream.close();
+  }, 30000);
+  let peer: ReturnType<typeof binarySocket> | undefined;
   upstream.onmessage = (event) => {
-    if (peer?.readyState === WebSocket.OPEN) peer.send(event.data);
-    else if (queued.length < 256) queued.push(event.data);
-    else upstream.close();
+    const bytes = new Uint8Array(event.data);
+    if (peer) peer.send(bytes);
+    else if (queued.length < 256 && waiting + bytes.length <= MAX_FRAME_BYTES) {
+      queued.push(bytes);
+      waiting += bytes.length;
+    } else upstream.close();
   };
   upstream.onclose = () => {
     clearTimeout(expire);
@@ -41,23 +58,43 @@ function relay(upstream: WebSocket, remove: () => void) {
   };
   return {
     cookie,
-    connect(request: Request) {
+    connect(request: Request, socket: Duplex) {
+      const headers = request.headers;
       if (
-        peer || !request.headers.get("cookie")?.split("; ").includes(cookie) ||
-        request.headers.get("upgrade")?.toLowerCase() !== "websocket"
+        peer || upstream.readyState !== WebSocket.OPEN ||
+        !headers.get("cookie")?.split(/;\s*/).includes(cookie)
       ) return new Response(null, { status: 403 });
-      const { socket, response } = Deno.upgradeWebSocket(request);
-      peer = socket;
-      socket.binaryType = "arraybuffer";
-      socket.onopen = () => {
-        clearTimeout(expire);
-        for (const bytes of queued.splice(0)) socket.send(bytes);
-      };
-      socket.onmessage = (event) => upstream.send(event.data);
-      socket.onclose = () => upstream.close();
-      return response;
+      const upgrade = handshake(headers);
+      if (!upgrade) return new Response(null, { status: 400 });
+      clearTimeout(expire);
+      remove();
+      socket.once("close", () => upstream.close());
+      socket.write(upgrade.response);
+      peer = binarySocket(socket, upgrade.compress, (bytes) => {
+        if (
+          upstream.readyState !== WebSocket.OPEN ||
+          upstream.bufferedAmount + bytes.length > MAX_FRAME_BYTES * 2
+        ) return false;
+        if (!(bytes.buffer instanceof ArrayBuffer)) return false;
+        upstream.send(
+          new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length),
+        );
+        return true;
+      });
+      for (const bytes of queued.splice(0)) peer.send(bytes);
     },
   };
+}
+
+/** Retains duplicate fields for exact authority and origin checks. */
+function shellRequest(input: IncomingMessage) {
+  if (input.method !== "GET" || !input.url?.startsWith("/")) return;
+  const headers = new Headers();
+  for (let i = 0; i < input.rawHeaders.length; i += 2) {
+    headers.append(input.rawHeaders[i], input.rawHeaders[i + 1]);
+  }
+  const base = "http://127.0.0.1:" + input.socket.localPort;
+  return new Request(base + input.url, { headers });
 }
 
 /** A development navigation selects a signer. Only its cookie can resume it. */
@@ -94,18 +131,19 @@ async function handler(
   }
   const bindings = columns.finish();
   const sessions = new Map<string, ReturnType<typeof relay>>();
-  return async (request: Request, port: number) => {
+  return async (input: IncomingMessage, browser?: Duplex) => {
+    const request = shellRequest(input);
+    if (!request) return new Response(null, { status: 403 });
+    const port = input.socket.localPort;
     const host = request.headers.get("host");
     const local = host === "127.0.0.1:" + port ||
       (port === 80 && host === "127.0.0.1");
-    if (
-      !host || (!local && !authorities.has(host)) || request.method !== "GET"
-    ) {
+    if (!host || (!local && !authorities.has(host))) {
       return new Response(null, { status: 403 });
     }
     const url = new URL(request.url);
     const asset = shell.assets.get(url.pathname);
-    if (asset) return asset(request);
+    if (asset && !browser) return asset(request);
     if (url.pathname !== "/") {
       // A proxy can preserve Host or rewrite it to the listener. Only the
       // listener itself has an implicit HTTP origin.
@@ -114,12 +152,13 @@ async function handler(
         (local
           ? origin === url.origin || origins.has(origin)
           : origins.get(origin) === host);
-      if (!allowed) return new Response(null, { status: 403 });
-      return sessions.get(url.pathname)?.connect(request) ??
-        new Response(null, { status: 404 });
+      if (!allowed || !browser) return new Response(null, { status: 403 });
+      const session = sessions.get(url.pathname);
+      if (!session) return new Response(null, { status: 404 });
+      return session.connect(request, browser);
     }
     if (
-      request.headers.get("sec-fetch-mode") !== "navigate" ||
+      browser || request.headers.get("sec-fetch-mode") !== "navigate" ||
       request.headers.get("sec-fetch-dest") !== "document" ||
       !["none", "same-origin"].includes(
         request.headers.get("sec-fetch-site") ?? "",
@@ -264,14 +303,46 @@ async function serve() {
       origins,
       args["cache-assets"],
     );
-    const server = Deno.serve({
-      hostname: "127.0.0.1",
-      port: Number(match[1]),
-      onListen: ({ port }) =>
-        console.error("Row shell listening on 127.0.0.1:" + port),
-    }, (request): Promise<Response> => handle(request, server.addr.port));
+    const server = createServer(async (input, output) => {
+      try {
+        const response = (await handle(input))!;
+        const body = await response.bytes();
+        output.writeHead(response.status, Object.fromEntries(response.headers));
+        output.end(body);
+      } catch (error) {
+        console.error(error);
+        output.writeHead(500).end();
+      }
+    });
+    server.on("upgrade", async (input, socket, head) => {
+      socket.on("error", () => socket.destroy());
+      try {
+        if (head.length) socket.unshift(head);
+        const denied = await handle(input, socket);
+        if (denied) {
+          socket.end(
+            "HTTP/1.1 " + denied.status + " Rejected\r\n" +
+              "Connection: close\r\nContent-Length: 0\r\n\r\n",
+          );
+        }
+      } catch (error) {
+        console.error(error);
+        socket.destroy();
+      }
+    });
+    server.on("error", (error) => {
+      console.error(error);
+      Deno.exitCode = 1;
+      stop();
+    });
+    server.listen(Number(match[1]), "127.0.0.1", () => {
+      const address = server.address();
+      if (address && typeof address === "object") {
+        console.error("Row shell listening on 127.0.0.1:" + address.port);
+      }
+    });
     await child.status;
-    await server.shutdown();
+    server.close();
   } finally {
     stop();
     await Promise.all([child.status, drain, Deno.remove(local)]);

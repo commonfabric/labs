@@ -70,6 +70,7 @@ const host = new RowClientHost({
     document.body.dataset.ready = "true";
     const live = socket = new WebSocket(
       new URL(config.live, location.href),
+      "cf-row-v1",
     );
     live.binaryType = "arraybuffer";
     live.onopen = () => {

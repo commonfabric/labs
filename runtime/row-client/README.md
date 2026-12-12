@@ -119,6 +119,10 @@ trailing slash), queries and fragments fail startup. A proxy can preserve the
 configured authority in `Host` or rewrite it to the loopback listener. The
 browser opens the relative live path using `ws` over HTTP or `wss` over HTTPS.
 Each socket requires the matching origin and the navigation's one-use cookie.
+The browser requests the `cf-row-v1` subprotocol. When the client offers
+`permessage-deflate`, the shell negotiates independent compression contexts for
+each message in both directions. It compresses outgoing binary messages of 128
+bytes or more. Clients without the extension use uncompressed frames.
 
 ## Compiler fixture
 

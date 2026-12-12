@@ -359,7 +359,9 @@ export async function childSlots() {
       if (new URL(req.url).pathname !== "/live") {
         return shellResponse(initial, config, new TextDecoder().decode(js));
       }
-      const { socket, response } = Deno.upgradeWebSocket(req);
+      const { socket, response } = Deno.upgradeWebSocket(req, {
+        protocol: "cf-row-v1",
+      });
       socket.onopen = () => connected.resolve(socket);
       return response;
     }, (origin) =>
