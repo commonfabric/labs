@@ -83,6 +83,17 @@ pub trait SpaceCore {
         Ok(())
     }
 
+    /// Prepares demanded storage before borrowing the writer for a read.
+    fn prepare_view(
+        &mut self,
+        _store: &mut Store,
+        _labels: &LabelStore,
+        _actor: ActingSession,
+        _request: &SubscribeMessage,
+    ) -> HostResult<()> {
+        Ok(())
+    }
+
     /// Supplies the argument preparation and fuel bound used at admission.
     fn event_preparer(&self) -> EventPreparer;
 
@@ -134,7 +145,7 @@ pub(super) fn run<C: SpaceCore>(
     queue: &Queue,
     ready: SyncSender<HostResult<PathBuf>>,
 ) -> HostResult<()> {
-    let mut running = match Running::open(&config, &mut core, queue) {
+    let mut running = match Running::open(&config, &mut core, queue, None) {
         Ok(running) => running,
         Err(error) => {
             ready
@@ -171,6 +182,7 @@ impl Running {
         config: &SpaceConfig,
         core: &mut C,
         queue: &Queue,
+        expected: Option<u64>,
     ) -> HostResult<Self> {
         if let Some(parent) = config
             .database
@@ -180,6 +192,14 @@ impl Running {
             fs::create_dir_all(parent)?;
         }
         let mut store = Store::open(&config.database)?;
+        if let Some(generation) = expected
+            && store
+                .reader()?
+                .read(|s| Ok(s.image_positions()?.generation))?
+                != generation
+        {
+            return Err("Space restore generation mismatch".into());
+        }
         core.open(&mut store)?;
         let labels = LabelStore::open(&store)?;
         let mut sequencing = SequencerState::open(
@@ -217,12 +237,16 @@ impl Running {
         &self.store
     }
 
-    /// Runs one bounded turn. A worker's temporary evaluation cache contains
-    /// thread-local references and is discarded before yielding the writer.
-    pub(crate) fn step(&mut self, queue: &Queue, core: &mut impl SpaceCore) -> HostResult<bool> {
+    /// Runs a bounded turn on the worker that owns this space's projections.
+    pub(crate) fn step(
+        &mut self,
+        queue: &Queue,
+        core: &mut impl SpaceCore,
+        worlds: &mut crate::exec_core::Worlds,
+    ) -> HostResult<bool> {
         let turn = queue.take(&mut queue.state.lock().unwrap());
         let Some(turn) = turn else { return Ok(false) };
-        if !self.process(queue, core, &mut Default::default(), turn)? {
+        if !self.process(queue, core, worlds, turn)? {
             return Err("Space stopped".into());
         }
         let state = queue.state.lock().unwrap();
@@ -259,6 +283,20 @@ impl Running {
                 .supply_ingress(block);
         }
 
+        if let Turn::View(request) = &turn
+            && let ClientMessage::Subscribe(message) = &request.message
+            && message.space == queue.id
+            && !request.session.closed.is_cancelled()
+            && let Err(error) = core.prepare_view(store, labels, request.session.acting, message)
+        {
+            eprintln!("View preparation refused: {error}");
+            request.session.send(refusal(
+                message.sub_id,
+                message.request_id,
+                Refusal::Refused,
+            ));
+            return Ok(true);
+        }
         let mut sequencer = Sequencer::resume(store, sequencing);
         let mut worker = Worker {
             core,

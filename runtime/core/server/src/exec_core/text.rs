@@ -11,10 +11,14 @@ use std::cell::RefCell;
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
-pub(super) fn install(store: &mut Store, assets: &PlanAssets) -> HostResult<Sites> {
-    let mut sites = Sites::new();
+pub(super) fn install(
+    store: &mut Store,
+    assets: &PlanAssets,
+    sites: &mut Sites,
+    demand: Option<(PlanHash, &BTreeSet<QueryId>)>,
+) -> HostResult<()> {
     let mut ordinal = 0_u32;
-    for (hash, asset) in &assets.entries {
+    for (hash, asset) in assets.roots() {
         let verified = asset.installed.verified();
         let plan = verified.executable();
         for (&id, query) in &plan.queries {
@@ -22,23 +26,55 @@ pub(super) fn install(store: &mut Store, assets: &PlanAssets) -> HostResult<Site
                 continue;
             };
             ordinal = ordinal.checked_add(1).ok_or("Too many search sites")?;
+            if sites
+                .get(&plan.header.lineage)
+                .is_some_and(|known| known.contains_key(&id))
+                || demand.is_some_and(|(h, queries)| *hash != h || !queries.contains(&id))
+            {
+                continue;
+            }
             let mut definition = hash.0.to_vec();
             definition.extend(id.0.to_le_bytes());
             definition.extend(commonfabric_core_store::search::sqlite_version().as_bytes());
             if store.write(|w| w.prepare_text_site(site.index, &definition))? {
-                let rows = store
-                    .reader()?
-                    .read(|s| s.scan_relation(key(plan, site.relation)))?;
-                for (i, chunk) in rows.chunks(8).enumerate() {
-                    if i % 8 == 7 {
+                if demand.is_none() {
+                    continue;
+                }
+                let relation = key(plan, site.relation);
+                let mut reader = store.reader()?;
+                for class in reader.read(|s| s.live_classes(relation, Index::Owner, i64::MIN))? {
+                    let mut cursor = None;
+                    loop {
+                        let rows = reader.read(|s| {
+                            s.ordered_page(
+                                relation,
+                                binding::Window {
+                                    index: Index::Owner,
+                                    class,
+                                    prefix: &[],
+                                    reverse: false,
+                                    limit: 64,
+                                },
+                                cursor.as_ref(),
+                            )
+                        })?;
+                        let Some((_, last, _)) = rows.last() else {
+                            break;
+                        };
+                        cursor = Some(last.clone());
+                        for chunk in rows.chunks(8) {
+                            store.write(|w| {
+                                for (_, _, row) in chunk {
+                                    change(w, &site, None, Some(row))?;
+                                }
+                                Ok(())
+                            })?;
+                        }
+                        if rows.len() < 64 {
+                            break;
+                        }
                         store.write(|w| w.merge_text_index(site.index))?;
                     }
-                    store.write(|w| {
-                        for row in chunk {
-                            change(w, &site, None, Some(row))?
-                        }
-                        Ok(())
-                    })?;
                 }
                 store.write(|w| w.publish_text_site(site.index, &definition))?;
             }
@@ -48,8 +84,10 @@ pub(super) fn install(store: &mut Store, assets: &PlanAssets) -> HostResult<Site
                 .insert(id, site);
         }
     }
-    store.write(|w| w.retire_text_sites(ordinal))?;
-    Ok(sites)
+    if demand.is_none() {
+        store.write(|w| w.retire_text_sites(ordinal))?;
+    }
+    Ok(())
 }
 
 fn change(
@@ -150,11 +188,6 @@ impl Batch {
         Ok(())
     }
 }
-
-#[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../../tests/browser/fixture.rs"]
-mod fixture;
 
 #[cfg(test)]
 mod tests {

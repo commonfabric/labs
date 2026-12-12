@@ -7,6 +7,8 @@ pub(super) struct Demand {
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
     pub mounted: BTreeSet<ViewId>,
+    pub children: BTreeSet<PlanHash>,
+    pub member_views: BTreeMap<InterfaceId, BTreeSet<ViewId>>,
     pub slots: BTreeSet<views::Slot>,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
@@ -18,16 +20,18 @@ pub(super) struct Demand {
 
 impl Demand {
     pub fn new(
+        assets: &PlanAssets,
         plan: &ExecutablePlan,
         subscription: BrowserSubscription,
         policy: &BrowserPolicy,
     ) -> HostResult<Self> {
         let view = plan.views.get(&subscription.view).ok_or("Unknown view")?;
         // Every bound singleton is needed to resolve the browser's input table.
-        let mut relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
+        let relations: BTreeSet<_> = policy.inputs.values().map(|f| f.relation).collect();
         let mut slots = BTreeSet::from([(subscription.view, 0)]);
         let mut mounted = BTreeSet::from([subscription.view]);
-        let mut inputs = BTreeSet::new();
+        let mut member_views = BTreeMap::<_, BTreeSet<_>>::new();
+        let mut children_plans = BTreeSet::new();
         let mut templates = view.template.into_iter().collect::<Vec<_>>();
         let mut visited = BTreeSet::new();
         while let Some(id) = templates.pop() {
@@ -51,69 +55,58 @@ impl Demand {
                         templates.extend(arms.values());
                         templates.extend(default);
                     }
-                    TemplateNode::Element {
-                        events, children, ..
-                    }
-                    | TemplateNode::Component {
-                        events, children, ..
-                    } => {
-                        nodes.extend(children);
-                        for event in events.values() {
-                            if event.prediction == Prediction::ConfirmedOnly {
-                                continue;
+                    TemplateNode::Element { children, .. }
+                    | TemplateNode::Component { children, .. } => nodes.extend(children),
+                    TemplateNode::Application { sub_plan, bindings } => {
+                        let sub = &plan.sub_plans[sub_plan];
+                        children_plans.insert(match sub.target {
+                            SubPlanTarget::Plan { hash } => hash,
+                            SubPlanTarget::Reference { interface } => {
+                                assets.provider(interface).ok_or("Unresolved application")?
                             }
-                            let EventBindingTarget::Handler { handler } = event.target else {
-                                continue;
-                            };
-                            let effects = &plan.handlers[&handler].effects;
-                            relations.extend(&effects.reads.relations);
-                            relations.extend(
-                                effects
-                                    .reads
-                                    .fields
-                                    .iter()
-                                    .chain(&effects.writes)
-                                    .map(|f| f.relation),
-                            );
-                            relations.extend(&effects.creates);
-                            relations.extend(&effects.removes);
-                            for q in effects
-                                .reads
-                                .queries
-                                .iter()
-                                .copied()
-                                .chain(event.lookups.iter().map(|l| l.query))
+                        });
+                        for binding in sub.bindings.values().chain(bindings.values()) {
+                            if let Binding::Output { view, .. } = binding
+                                && plan.views.contains_key(view)
                             {
-                                inputs.extend(plan.queries[&q].inputs.iter().cloned());
+                                mounted.insert(*view);
                             }
                         }
                     }
-                    TemplateNode::Application { .. } | TemplateNode::MemberView { .. } => {}
+                    TemplateNode::MemberView {
+                        interface, view, ..
+                    } => {
+                        member_views.entry(*interface).or_default().insert(*view);
+                    }
                     TemplateNode::Text { .. } | TemplateNode::Hole { .. } => {}
                 }
             }
         }
-        let mut views = BTreeSet::new();
-        while let Some(input) = inputs.pop_first() {
-            match input {
-                ViewInput::Relation { relation }
-                | ViewInput::BindingRelation { relation, .. }
-                | ViewInput::NextExpiry { relation } => {
-                    relations.insert(relation);
+        // A child has its own view and template IDs. Resolve its imports
+        // without adding its slots to the parent's view namespace.
+        let mut pending = children_plans.iter().copied().collect::<Vec<_>>();
+        while let Some(hash) = pending.pop() {
+            let child = assets
+                .entries
+                .get(&hash)
+                .ok_or("Missing child plan")?
+                .installed
+                .verified()
+                .executable();
+            for sub in child.sub_plans.values() {
+                let dependency = match sub.target {
+                    SubPlanTarget::Plan { hash } => Some(hash),
+                    SubPlanTarget::Reference { interface } => assets.provider(interface),
+                };
+                if let Some(dependency) = dependency
+                    && children_plans.insert(dependency)
+                {
+                    pending.push(dependency);
                 }
-                ViewInput::ThroughField { field, target } => {
-                    relations.extend([field.relation, target])
-                }
-                ViewInput::Override { field } => {
-                    relations.insert(field.relation);
-                }
-                ViewInput::View { view } if views.insert(view) => {
-                    inputs.extend(plan.views[&view].inputs.iter().cloned())
-                }
-
-                _ => {}
             }
         }
+        // The evaluator owns collection windows. A handler's effect set
+        // describes potential work, never a license to send a collection.
         let mut targets = relations.clone();
         include_targets(plan, &mut targets);
         targets.retain(|r| !relations.contains(r));
@@ -134,7 +127,11 @@ impl Demand {
                 }) || plan.queries[&view.query].nodes.iter().any(|n| {
                     matches!(
                         n.operator,
-                        Operator::TextSearch { .. }
+                        Operator::PerRow { .. }
+                            | Operator::PerRowRef { .. }
+                            | Operator::Members { .. }
+                            | Operator::Input { .. }
+                            | Operator::TextSearch { .. }
                             | Operator::IndexedSearch { .. }
                             | Operator::RecomputedSearch { .. }
                     )
@@ -143,6 +140,8 @@ impl Demand {
             .collect();
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
+            children: children_plans,
+            member_views,
             slots,
             mounted,
             targets,
@@ -227,11 +226,15 @@ impl Demand {
         }
         let mut seen = rows.iter().map(|row| row.row.id).collect::<BTreeSet<_>>();
         let mut result = Vec::new();
+        let mut remaining = 1024usize;
         while let Some(id) = pending.pop_first() {
             if !seen.insert(id) {
                 continue;
             }
             for &relation in &self.targets {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or("Support lookup limit exceeded")?;
                 let source = root
                     .relation(key(plan, relation))
                     .ok_or("Missing support relation")?;
@@ -248,4 +251,41 @@ impl Demand {
         }
         Ok(result)
     }
+}
+
+/// Resolves transitive query dependencies from verified input summaries.
+pub(super) fn collections(
+    plan: &ExecutablePlan,
+    inputs: impl IntoIterator<Item = ViewInput>,
+) -> BTreeSet<RelationId> {
+    let mut pending = inputs.into_iter().collect::<Vec<_>>();
+    let mut visited = BTreeSet::new();
+    let mut relations = BTreeSet::new();
+    while let Some(input) = pending.pop() {
+        if !visited.insert(input.clone()) {
+            continue;
+        }
+        match input {
+            ViewInput::Relation { relation }
+            | ViewInput::BindingRelation { relation, .. }
+            | ViewInput::NextExpiry { relation }
+            | ViewInput::Members {
+                collection: CollectionSource::Relation { relation },
+                ..
+            } => {
+                relations.insert(relation);
+            }
+            ViewInput::ThroughField { field, target } => relations.extend([field.relation, target]),
+            ViewInput::Override { field } => {
+                relations.insert(field.relation);
+            }
+            ViewInput::View { view } => pending.extend(plan.views[&view].inputs.iter().cloned()),
+            ViewInput::Members {
+                collection: CollectionSource::Query { query },
+                ..
+            } => pending.extend(plan.queries[&query].inputs.iter().cloned()),
+            _ => {}
+        }
+    }
+    relations
 }

@@ -1,9 +1,9 @@
 # Compiled-row server
 
-`commonfabric-row-server` serves one space. It delivers the configured browser
-assets and verified compiled plans over HTTP and carries CRAB v1 messages over
-an authenticated WebSocket. The [server host specification] describes the
-transport and scheduling contracts.
+`commonfabric-row-server` serves a single space or a pool of spaces. It delivers
+the configured browser assets and verified compiled plans over HTTP and carries
+CRAB v1 messages over an authenticated WebSocket. The
+[server host specification] describes the transport and scheduling contracts.
 
 Run from `runtime/core` with a JSON configuration file.
 
@@ -22,14 +22,57 @@ cargo run -p commonfabric-core-server -- path/to/server.json
 | `plans`      | Array of compiled plan paths. Include the named imports of each plan. Defaults to an empty array.                                                                               |
 | `limits`     | Optional overrides for [`Limits`](src/queue.rs).                                                                                                                                |
 
-The optional `bootstrap` object maps permanent plan input IDs to state columns.
-Each entry in `inputs` is an array of input, relation and field IDs. Each entry
-in `identities` binds a per-user `selection` pair of relation and field IDs to a
-profile `relation`, its `principal` field and an optional `display` field. For a
-record-valued selection, an `inline` entry specifies the `selection` pair, the
-record's `principal` and `display` field IDs, and an authorized `subject` DID.
-`names` maps authenticated DIDs to display strings. The writer seeds missing
-rows on open. Existing rows survive reopening.
+The optional `libraries` array lists paths to additional providers. The server
+verifies every executable by content hash. Imported plans and explicit libraries
+can share a lineage with the root. Only roots own installed state and appear as
+instances in the bootstrap response. A reference application requires a unique
+provider for the declared interface.
+
+## Initial state
+
+The optional `bootstrap` object supplies data for the installed plan. Each
+`inputs` entry gives an input, relation and field ID in that order. In `rows`,
+each entry selects one relation and supplies values keyed by numeric field ID.
+The verified plan defines the types and defaults. For example, a plan with an
+integer column 5 in relation 12 and a record in column 6 can use this setup.
+
+```json
+{
+  "bootstrap": {
+    "inputs": [[2, 12, 5]],
+    "rows": [
+      { "relation": 12, "fields": { "5": 3, "6": { "71": "Open" } } }
+    ]
+  }
+}
+```
+
+A value such as `{"row":12}` references another seed row. Per-user relations get
+one row per authorized principal. Set `each_principal` to true for the same
+behavior in a shared collection, or set `subject` to an authorized DID for a
+single shared row. Use `{"context":"principal"}` for a principal value and
+`{"context":"subject"}` for its DID as a string. The installer can attest that
+specified columns represent that principal by listing their IDs in `attest`. The
+writer inserts only missing rows. Session state uses plan defaults.
+
+A `members` entry keyed by input ID supplies a durable `collection` (an array of
+32 bytes) and an `order` column ID from the required interface. The evaluator
+reads occurrences and their projected fields at the parent query's snapshot.
+
+## Pooled spaces
+
+For pooled service, supply `plans_dir` and a `spaces` array in place of the
+single database, space and plan paths. Each registration gives a `space_id`,
+`sqlite_path`, root `plan_hash` and optional `libraries` array of provider
+hashes. Use lowercase hex and store each plan as `<hash>.plan`. The catalog
+follows hash imports recursively. A registration can also specify a `deadline`
+with `rule_id`, `installer` and `due_ms` for the initial scheduled wake.
+
+Keep the adjacent `.directory` and `.ingress` files with each database. The
+directory records the path, space ID, generation, open mark and current
+schedule. On restart the pool loads persisted deadlines and recovers marked
+spaces before serving requests. Parking publishes the next deadline and clears
+the mark in one atomic replacement.
 
 `GET /api/bootstrap` returns `spaceId`, installed `instances` with `instanceId`,
 `planHash` and `rootViewId`, and the development signer list `viewers`. The
@@ -73,8 +116,8 @@ verification.
 The binary runs `ExecSpaceCore` with browser bindings. It installs `PlanAssets`
 under the single writer, resolves handler state from the current overlay, and
 checks each recipient's image or delta before delivery. The browser binding
-selects one executable per lineage. The wire protocol identifies that executable
-by its canonical hash. The store persists a separate owner for the lineage, so a
+selects one root per lineage. The wire protocol identifies that executable by
+its canonical hash. The store persists a separate owner for the lineage, so a
 compatible executable upgrade reuses its singleton rows. Installation checks the
 stored relation layouts, scopes, and state bindings before writing any plan. A
 server embedding the crate can provide other `Bindings` for a verified plan with

@@ -42,8 +42,7 @@ impl Source {
     ) -> HostResult<FirstMessage> {
         let hash = PlanHash(request.instance.as_slice().try_into()?);
         let verified = assets
-            .entries
-            .get(&hash)
+            .root(hash)
             .ok_or("Unknown instance")?
             .installed
             .verified();
@@ -140,14 +139,7 @@ impl Source {
             &read.output,
             &mut dictionary,
         ))?;
-        let plans = if request.held_plan_hashes.contains(&hash.0) {
-            vec![]
-        } else {
-            vec![client::PlanBytes {
-                hash,
-                bytes: encode_executable(plan)?,
-            }]
-        };
+        let plans = assets.delivery([hash], &request.held_plan_hashes)?;
         let first = client::First {
             policy: policy.clone(),
             session: session.clone(),

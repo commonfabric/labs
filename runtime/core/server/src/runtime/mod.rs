@@ -151,7 +151,7 @@ pub struct SpaceRuntime<C: Backend> {
 impl<C: Backend> SpaceRuntime<C> {
     /// Starts a bounded pool and arms the first deadline in the directory.
     pub fn start(
-        directory: SpaceDirectory,
+        mut directory: SpaceDirectory,
         core: C,
         limits: Limits,
         workers: usize,
@@ -166,6 +166,30 @@ impl<C: Backend> SpaceRuntime<C> {
             || limits.max_batch_bytes.min(limits.max_sequencer_bytes) == 0
         {
             return Err("Invalid pool or queue limits".into());
+        }
+        for id in directory.restore()? {
+            let mut record = directory.record(id);
+            let mut live = Some(core.open(&record, &limits)?);
+            let root = core.process(
+                live.as_mut().unwrap(),
+                &mut backend::Work {
+                    id,
+                    turn: &mut Turn::Wake,
+                    root: None,
+                    limits: &limits,
+                    receipts: &mut Vec::new(),
+                    record: &mut record,
+                    worlds: &mut Default::default(),
+                    more: &mut false,
+                },
+            )?;
+            drop(root);
+            let mut schedule = directory.schedule(id).unwrap().clone();
+            schedule.next_due = record.next_due;
+            core.park(&mut live, &schedule)?;
+            record.open_mark = false;
+            record.save()?;
+            directory.publish(record);
         }
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -197,12 +221,12 @@ impl<C: Backend> SpaceRuntime<C> {
                     .spawn(move || pool.reader())?,
             );
         }
-        for _ in 0..workers {
+        for index in 0..workers {
             let pool = shared.clone();
             runtime.workers.push(
                 thread::Builder::new()
                     .name("row-worker".into())
-                    .spawn(move || pool.worker())?,
+                    .spawn(move || pool.worker(index, workers))?,
             );
         }
         runtime.timer = Some(
@@ -223,7 +247,13 @@ impl<C: Backend> SpaceRuntime<C> {
 
     /// Reports whether the space has published a root.
     pub fn is_open(&self, id: SpaceId) -> bool {
-        self.shared.state.lock().unwrap().directory.is_open(id)
+        self.shared
+            .state
+            .lock()
+            .unwrap()
+            .lanes
+            .get(&id)
+            .is_some_and(|l| l.root.is_some())
     }
 
     /// Installs current triggers for an idle space and rearms the timer.
@@ -256,11 +286,12 @@ impl<C: Backend> SpaceRuntime<C> {
     }
 
     /// Enqueues one bounded input. A full queue fails before admission.
-    pub fn submit(&self, id: SpaceId, event: Event) -> HostResult<Reply<Receipt>>
+    pub fn submit(&self, id: SpaceId, mut event: Event) -> HostResult<Reply<Receipt>>
     where
         C: Core,
     {
         backend::check(&self.shared.limits, &event)?;
+        event.stamp(self.shared.core.now())?;
         let mut state = self.shared.state.lock().unwrap();
         let lane = self.shared.lane(&mut state, id)?;
         if lane.pending.len() >= self.shared.limits.max_queued_requests
@@ -362,6 +393,7 @@ impl<C: Backend> Shared<C> {
         mut state: std::sync::MutexGuard<'_, State<C::Root, C::Writer>>,
     ) -> HostResult<()> {
         let schedule = state.directory.schedule(id).ok_or("Unknown space")?.clone();
+        let mut record = state.directory.record(id);
         let Some(lane) = state.lanes.get_mut(&id) else {
             return Ok(());
         };
@@ -372,7 +404,10 @@ impl<C: Backend> Shared<C> {
         lane.active = true;
         let mut root = lane.root.take();
         drop(state);
-        let result = self.core.park(&mut live, &schedule);
+        let result = self.core.park(&mut live, &schedule).and_then(|()| {
+            record.open_mark = false;
+            record.save()
+        });
         if live.is_none() {
             drop(root.take());
         }
@@ -381,8 +416,8 @@ impl<C: Backend> Shared<C> {
         if live.is_some() {
             lane.live = live;
             lane.root = root;
-        } else {
-            state.directory.mark_open(id, false);
+        } else if result.is_ok() {
+            state.directory.opened_flag(id, false);
         }
         self.finish(&mut state, id);
         result
@@ -416,7 +451,11 @@ impl<C: Backend> Shared<C> {
 
     fn enqueue(&self, state: &mut State<C::Root, C::Writer>, id: SpaceId) {
         state.ready.push_back(id);
-        self.work.notify_one();
+        if C::AFFINITY {
+            self.work.notify_all();
+        } else {
+            self.work.notify_one();
+        }
     }
 
     /// Releases exclusivity and requeues at the tail under the same lock
@@ -492,7 +531,7 @@ impl<C: Backend> Shared<C> {
                 }
                 continue;
             }
-            state.directory.reschedule(id, None).unwrap();
+            state.directory.dispatch();
             let lane = state.lanes.entry(id).or_default();
             let enqueue = !lane.active && !lane.has_work();
             lane.pending.push_back(Request::Due(at));
@@ -502,19 +541,29 @@ impl<C: Backend> Shared<C> {
         }
     }
 
-    fn worker(&self) {
+    fn worker(&self, index: usize, workers: usize) {
+        // Evaluated values contain Rc. Keep the cache on the worker, with
+        // deterministic routing and a hard cap on resident spaces.
+        let mut caches = BTreeMap::<SpaceId, crate::exec_core::Worlds>::new();
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hasher = BuildHasherDefault::<DefaultHasher>::default();
+        let assigned =
+            |id: &SpaceId| !C::AFFINITY || hasher.hash_one(id) as usize % workers == index;
         loop {
             let mut state = self.state.lock().unwrap();
-            while state.ready.is_empty() {
+            let id = loop {
+                if let Some(at) = state.ready.iter().position(assigned) {
+                    break state.ready.remove(at).unwrap();
+                }
                 if state.stopping {
                     return;
                 }
                 state = self.work.wait(state).unwrap();
-            }
-            let id = state.ready.pop_front().unwrap();
+            };
             let lane = state.lanes.get_mut(&id).unwrap();
             assert!(!lane.active);
             if std::mem::take(&mut lane.park) && !lane.has_work() {
+                caches.remove(&id);
                 if lane.readers == 0
                     && lane
                         .root
@@ -530,30 +579,37 @@ impl<C: Backend> Shared<C> {
             let mut turn = lane.take(&self.limits);
             let root = lane.root.clone();
             let mut live = lane.live.take();
-            let path = live
-                .is_none()
-                .then(|| state.directory.path(id).unwrap().to_owned());
+            let mut record = state.directory.record(id);
             drop(state);
-
+            if caches.len() >= 8 && !caches.contains_key(&id) {
+                caches.pop_first();
+            }
+            let worlds = caches.entry(id).or_default();
             let mut receipts = Vec::new();
-            let mut next = None;
             let mut more = false;
             let result = catch_unwind(AssertUnwindSafe(|| -> HostResult<_> {
-                if let Some(path) = path {
-                    live = Some(self.core.open(id, path, &self.limits)?);
+                if live.is_none() {
+                    record.open_mark = true;
+                    record.save()?;
+                    live = Some(self.core.open(&record, &self.limits)?);
                 }
+
                 let mut work = backend::Work {
                     id,
                     turn: &mut turn,
                     root: root.as_deref(),
                     limits: &self.limits,
                     receipts: &mut receipts,
-                    next: &mut next,
+                    record: &mut record,
+                    worlds,
                     more: &mut more,
                 };
-                self.core
-                    .process(live.as_mut().unwrap(), &mut work)
-                    .map(Arc::new)
+                let generation = work.record.generation;
+                let root = self.core.process(live.as_mut().unwrap(), &mut work)?;
+                if generation != record.generation {
+                    record.save()?;
+                }
+                Ok(Arc::new(root))
             }))
             .unwrap_or_else(|_| Err("Core fault".into()));
             drop(root);
@@ -563,6 +619,7 @@ impl<C: Backend> Shared<C> {
             let published = match result {
                 Ok(root) => Some((live, root)),
                 Err(error) => {
+                    caches.remove(&id);
                     drop(live);
                     if receipts.is_empty() {
                         self.fail(id, turn, error.to_string());
@@ -573,7 +630,9 @@ impl<C: Backend> Shared<C> {
                 }
             };
             let mut state = self.state.lock().unwrap();
-            state.directory.mark_open(id, published.is_some());
+            if matches!(turn, Turn::Wake) {
+                state.directory.opened(&record);
+            }
             let lane = state.lanes.get_mut(&id).unwrap();
             let old = lane.root.take();
             if let Some((live, root)) = published {
@@ -581,8 +640,8 @@ impl<C: Backend> Shared<C> {
                 lane.service |= more;
                 lane.root = Some(root);
             }
-            if next.is_some() {
-                state.directory.reschedule(id, next).unwrap();
+            if matches!(turn, Turn::Due(_)) {
+                state.directory.publish(record);
                 self.timer.notify_one();
             }
             self.finish(&mut state, id);
@@ -620,7 +679,7 @@ impl<C: Backend> Shared<C> {
             }
             Turn::Due(_) | Turn::Service => {}
         }
-        state.directory.mark_open(id, false);
+
         if retry {
             eprintln!("Scheduled activation failed for space {id:?}");
             state

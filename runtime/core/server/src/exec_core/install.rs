@@ -7,8 +7,10 @@ use serde::Serialize;
 struct Installation {
     owner: [u8; 32],
     bindings: BTreeSet<[u32; 3]>,
-    identities: Vec<IdentitySeed>,
-    inline: Vec<InlineIdentity>,
+    #[serde(default)]
+    rows: Vec<SeedRow>,
+    #[serde(default)]
+    members: BTreeMap<u32, MemberInput>,
     relations: BTreeMap<u32, (u8, Option<u32>, Option<u32>)>,
 }
 
@@ -16,12 +18,25 @@ impl BrowserBindings {
     pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
         let existing = store.reader()?.read(|s| Ok(s.relations()))?;
         let mut pending = BTreeMap::new();
-        for asset in self.assets.entries.values() {
+        for row in &self.seed.rows {
+            if !self.assets.roots().any(|(_, asset)| {
+                asset
+                    .installed
+                    .verified()
+                    .executable()
+                    .relations
+                    .contains_key(&RelationId(row.relation))
+            }) {
+                return Err("Unknown seed relation".into());
+            }
+        }
+        for (_, asset) in self.assets.roots() {
             let plan = asset.installed.verified().executable();
             let lineage = plan.header.lineage;
-            let previous = store
-                .installation(lineage)?
-                .map(|bytes| serde_json::from_slice::<Installation>(&bytes))
+            let descriptor = store.installation(lineage)?;
+            let previous = descriptor
+                .as_ref()
+                .map(|bytes| serde_json::from_slice::<Installation>(bytes))
                 .transpose()?;
             let mut owner = [0; 32];
             if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {
@@ -53,16 +68,42 @@ impl BrowserBindings {
                     .copied()
                     .filter(|[i, _, _]| plan.inputs.contains_key(&InputId(*i)))
                     .collect(),
-                identities: self
+                rows: self
                     .seed
-                    .identities
+                    .rows
                     .iter()
-                    .filter(|s| plan.relations.contains_key(&RelationId(s.selection[0])))
+                    .filter(|s| plan.relations.contains_key(&RelationId(s.relation)))
                     .cloned()
                     .collect(),
-                inline: self.seed.inline.clone(),
+                members: self
+                    .seed
+                    .members
+                    .iter()
+                    .filter(|(i, _)| plan.inputs.contains_key(&InputId(**i)))
+                    .map(|(&i, m)| (i, m.clone()))
+                    .collect(),
                 relations: shape(plan),
             };
+            for (&id, member) in &current.members {
+                let ty = plan.inputs[&InputId(id)].ty;
+                let TypeDef::Reference {
+                    kind: RefKind::Members { interface },
+                } = plan.types[ty.0 as usize]
+                else {
+                    return Err("Invalid member input".into());
+                };
+                if !plan
+                    .interface
+                    .requires
+                    .get(&interface)
+                    .or_else(|| plan.interface.provides.get(&interface))
+                    .ok_or("Unknown member interface")?
+                    .outputs
+                    .contains_key(&ExportFieldId(member.order))
+                {
+                    return Err("Invalid member order".into());
+                }
+            }
             for &[_, relation, field] in &current.bindings {
                 if !plan
                     .relations
@@ -76,7 +117,10 @@ impl BrowserBindings {
                 return Err("Incompatible installed state bindings".into());
             }
             if pending
-                .insert(lineage, (owner, serde_json::to_vec(&current)?))
+                .insert(
+                    lineage,
+                    (owner, descriptor.unwrap_or(serde_json::to_vec(&current)?)),
+                )
                 .is_some()
             {
                 return Err("Conflicting instance lineages".into());
