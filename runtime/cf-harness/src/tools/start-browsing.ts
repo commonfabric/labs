@@ -485,6 +485,7 @@ export const startBrowsingTool: HarnessToolDefinition<
                 taskLabel,
                 evidence: needDecided(at, intentId, digestOfValue(need)),
                 intentId,
+                ...(grant !== undefined ? { consentEnds: grant } : {}),
               }, context.signal)
               : undefined;
           } catch (error) {

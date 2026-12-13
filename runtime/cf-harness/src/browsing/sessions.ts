@@ -233,10 +233,18 @@ export interface BrowsingSessionsOptions {
 
   /**
    * Aborted when the standing grant in `consent` ends. From then on no check
-   * accepts it, and a request to the person that the run made while it held
-   * the grant is withdrawn if the person has not answered it.
+   * accepts it, and a request to the person that the run made under it is
+   * withdrawn if the person has not answered it.
    */
   standingGrantEnds?: AbortSignal;
+
+  /**
+   * Aborted when all of `consent` ends: for a reading run whose need rests on
+   * a standing grant, when that grant does. From then on the run holds no
+   * consent, and a request to the person it made is withdrawn if the person has
+   * not answered it.
+   */
+  consentEnds?: AbortSignal;
 
   /**
    * Aborted when the browsing scope ends. From then on the run lists, finds
@@ -388,14 +396,15 @@ export class BrowsingSessions {
   /**
    * The record of `scope`, a browsing scope minted for a reading run (CFC
    * BD36), whose every request reaches the host in that scope. It holds the
-   * consent this run holds now, ends with this run's standing grant and
-   * browsing scope, and records its receipts where this run does; it shares
-   * no session, reference or count with this run, and is kept for no later
-   * job.
+   * consent this run holds now, a standing grant only until it ends, and loses
+   * all of it when `consentEnds` is aborted, the end of the standing grant its
+   * need rests on, if it rests on one. It ends with this run's browsing scope,
+   * and records its receipts where this run does; it shares no session,
+   * reference or count with this run, and is kept for no later job.
    *
    * @throws Error when `scope` is not a scope the harness mints.
    */
-  readingScope(scope: string): BrowsingSessions {
+  readingScope(scope: string, consentEnds?: AbortSignal): BrowsingSessions {
     const {
       standingGrantEnds,
       scopeEnds,
@@ -406,6 +415,7 @@ export class BrowsingSessions {
       browsingScope: scope,
       consent: this.consent,
       ...(standingGrantEnds !== undefined ? { standingGrantEnds } : {}),
+      ...(consentEnds !== undefined ? { consentEnds } : {}),
       ...(scopeEnds !== undefined ? { scopeEnds } : {}),
       ...(onReceipt !== undefined ? { onReceipt } : {}),
     });
@@ -441,8 +451,11 @@ export class BrowsingSessions {
     return intents.length > 0 || standingGrants.length > 0;
   }
 
-  /** The person's consent, as it stands: without a standing grant that ended. */
+  /** The person's consent, as it stands: without what of it has ended. */
   get consent(): BrowsingConsent {
+    if (this.#options.consentEnds?.aborted) {
+      return { intents: [], standingGrants: [] };
+    }
     return {
       intents: [...this.#intents],
       standingGrants: this.#options.standingGrantEnds?.aborted
@@ -602,16 +615,16 @@ export class BrowsingSessions {
    * the person to act in the session, no other of the run reaches the host
    * there, and each comes back as `failed`. A run that no longer holds any of
    * the person's consent sends nothing. An operation that rests on a standing
-   * grant, because the run held it when the operation was sent or when its
-   * consent was judged (`judged`, the grant's {@link standingGrantEnds} then),
-   * is not sent once the grant has ended, and one that asks the person comes
-   * back as `failed` if the grant ends before they answer.
+   * grant, because the consent checker named it (`grant`, its
+   * {@link standingGrantEnds} then) or because the whole run does, is not sent
+   * once the grant has ended, and one that asks the person comes back as
+   * `failed` if the grant ends before they answer.
    */
   async perform<O extends BrowserHostOperation>(
     session: string | undefined,
     operation: O,
     signal?: AbortSignal,
-    judged?: AbortSignal,
+    grant?: AbortSignal,
   ): Promise<BrowserHostResult<O>> {
     signal?.throwIfAborted();
     const kind = operation.action === "session-open"
@@ -625,7 +638,7 @@ export class BrowsingSessions {
     if (!this.consented) {
       return { status: "failed", message: BROWSING_CONSENT_ENDED };
     }
-    const ends = judged ?? this.standingGrantEnds;
+    const ends = grant ?? this.#options.consentEnds;
     if (ends?.aborted === true) {
       return { status: "failed", message: BROWSING_GRANT_ENDED };
     }

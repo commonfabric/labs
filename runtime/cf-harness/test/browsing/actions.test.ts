@@ -1852,6 +1852,28 @@ describe("actions", () => {
       });
     });
 
+    it("keeps asking the person for what the consent checker found their own request covers, though the grant ends while they are asked", async () => {
+      const ends = await granted([{
+        authorizedBy: "intent-1",
+        prompt: "buy blue socks",
+      }]);
+      const person = host.keepPersonWaiting();
+      const waiting = performHandOff(deps(), {
+        session: shop,
+        reason: "choice",
+        purpose: "pay for the socks",
+      });
+      await person.asked;
+      ends.abort();
+      person.answer();
+
+      expect(await waiting).toMatchObject({
+        outcome: "performed",
+        handoff: "done",
+      });
+      expect(receipts.at(-1)).toMatchObject({ consent: "intent-1" });
+    });
+
     it("gives a run whose grant ended before it started none of it", async () => {
       const ends = new AbortController();
       ends.abort();

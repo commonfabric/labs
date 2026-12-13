@@ -7744,11 +7744,11 @@ export class CfHarnessPromptLoop {
    * with none, or failed where its session did not open or it ended in an
    * error, and the label of what it observed. It works in a browsing
    * scope minted for it, in the one locked-down session the harness opens at
-   * the need's site, under the consent `parent` holds; every session of that
-   * scope is closed when it ends, however it ends. Its main agent's context
-   * starts with the need's text, by reference where that holds what a page
-   * wrote, which it may not read. It is recorded by a `reading` receipt, and
-   * is not this run's browsing run.
+   * the need's site, under the consent `parent` holds, until the consent the
+   * need rests on ends; every session of that scope is closed when it ends,
+   * however it ends. Its main agent's context starts with the need's text, by
+   * reference where that holds what a page wrote, which it may not read. It is
+   * recorded by a `reading` receipt, and is not this run's browsing run.
    */
   async #runReadingRun(
     parent: BrowsingSessions,
@@ -7768,7 +7768,7 @@ export class CfHarnessPromptLoop {
     const { need } = spec;
     const site = need.at.site;
     const scope = `reading-${crypto.randomUUID()}`;
-    const sessions = parent.readingScope(scope);
+    const sessions = parent.readingScope(scope, spec.consentEnds);
     const { childRunId, sequence } = this.#reserveChildRun();
     const parentToolCallId = options.parentToolCallId ??
       `reading-${sequence}`;

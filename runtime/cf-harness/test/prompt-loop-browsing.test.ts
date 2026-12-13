@@ -644,11 +644,13 @@ describe("prompt-loop with browser sessions", () => {
         turns?: unknown[];
         signal?: AbortSignal;
         receipts?: BrowsingReceipt[];
+        consent?: MainBrowsingInputs;
       } = {},
     ) => {
       const requestBodies: unknown[] = [];
       const receipts = options.receipts ?? [];
       const browsing = mainAccess(host, {
+        ...options.consent,
         readingScopes: true,
         onReceipt: (receipt) => {
           receipts.push(receipt);
@@ -866,6 +868,36 @@ describe("prompt-loop with browser sessions", () => {
       expect(
         erring.requests.map((request) => request.operation.action),
       ).toEqual(["session-open", "session-close"]);
+    });
+
+    it("sends its site nothing more once the standing grant its need rests on has ended, though the person's request stands", async () => {
+      const ends = new AbortController();
+      const host = new FakeBrowserHost();
+
+      const { receipts } = await readingRun(host, {
+        consent: {
+          standingGrants: [{ want: "want-1", text: "find me blue socks" }],
+          standingGrantEnds: ends.signal,
+        },
+        turns: [
+          (body: unknown) => {
+            ends.abort();
+            return toolCallTurn("call-where", "browser_sessions", {
+              action: "locate",
+              session: /locked-down session (site-[0-9a-f-]+)/.exec(
+                textOf(body),
+              )?.[1],
+            });
+          },
+          toolCallTurn("call-give", "give_value", { found: false }),
+          finalTurn("Read."),
+        ],
+      });
+
+      expect(host.requests.map((request) => request.operation.action))
+        .toEqual(["session-open", "session-close"]);
+      expect(receipts.findLast((receipt) => receipt.type === "need"))
+        .toMatchObject({ outcome: "refused", reason: "consent-ended" });
     });
 
     it("labels its receipt with the need's text and all the run observed, though the run is stopped before it gives a value", async () => {

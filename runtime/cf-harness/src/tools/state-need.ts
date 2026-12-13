@@ -562,6 +562,7 @@ export const stateNeedTool: HarnessToolDefinition<
           taskLabel,
           evidence: needDecided(at, intentId, digestOfValue(need)),
           intentId,
+          ...(grant !== undefined ? { consentEnds: grant } : {}),
         }, context.signal);
         // A run that failed read nothing that answers the need, which then
         // has no outcome, as for a search that did not complete. One that did

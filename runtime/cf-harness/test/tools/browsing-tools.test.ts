@@ -2688,6 +2688,51 @@ describe("browsing tools", () => {
       );
     });
 
+    it("ends all the consent of a reading run whose need rests on a standing grant when the grant ends, the person's requests included, and only the grant in one whose need rests on a request", async () => {
+      const REQUEST = { authorizedBy: "intent-1", prompt: "find a dentist" };
+      const grantEnds = new AbortController();
+      sessions = scope({
+        consent: {
+          intents: [REQUEST],
+          standingGrants: [{ want: "w", text: "t" }],
+        },
+        standingGrantEnds: grantEnds.signal,
+      });
+      const onGrant = sessions.readingScope(
+        "reading-1",
+        sessions.standingGrantEnds,
+      );
+      const onRequest = sessions.readingScope("reading-2");
+      const ended = await open("locked-down", `${SHOP}/a`, onGrant);
+      const kept = await open("locked-down", `${SHOP}/b`, onRequest);
+      const person = host.keepPersonWaiting();
+      const asking = onGrant.perform(ended, {
+        action: "handoff",
+        reason: "choice",
+      });
+      await person.asked;
+      grantEnds.abort();
+      person.answer();
+      const look = { action: "get", kind: "title" } as const;
+
+      expect(await asking).toEqual({
+        status: "failed",
+        message: "the standing grant this rested on has ended",
+      });
+      expect(onGrant.consented).toBe(false);
+      expect(await onGrant.perform(ended, look)).toEqual({
+        status: "failed",
+        message: "the person's consent to this run has ended",
+      });
+      expect(onRequest.consent).toEqual({
+        intents: [REQUEST],
+        standingGrants: [],
+      });
+      expect(await onRequest.perform(kept, look)).toMatchObject({
+        status: "ok",
+      });
+    });
+
     it("closes every session of a reading run's scope once the consent it rested on has ended, and leaves the run's own open", async () => {
       const grantEnds = new AbortController();
       sessions = scope({

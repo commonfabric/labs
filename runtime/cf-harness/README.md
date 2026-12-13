@@ -4236,9 +4236,10 @@ applies them in this order:
    told nothing, or that stopped with an exception, gives it back. A refusal
    before the search tells only of the need and of what its agent had read, and
    nothing of the person's data. A need to a site takes no basis: R-declassify
-   decides it. Once a standing grant the run holds has ended, a need that has
-   been searched comes to no outcome, a value, `none` or `failed`, but to the
-   refusal `consent-ended`.
+   decides it. Once the standing grant a need rests on has ended, a need that
+   has been searched comes to no outcome, a value, `none` or `failed`, but to
+   the refusal `consent-ended`. One that the consent checker found a request of
+   the person's covers does not rest on the grant.
 3. **The search.** `loom search` runs with `what` as its query. A search that
    finds nothing answers `none`. A search that gave no answer is an error and
    not an outcome, as it is for `loom_search_released`: `failed` when the search
@@ -4338,8 +4339,8 @@ applies them in this order:
    context unchanged.
 
 A need whose search answered with the person's own data has one of two outcomes,
-`released` and `none`, and `none` does not say which step refused, unless a
-standing grant the run holds has ended: the need then comes to the refusal
+`released` and `none`, and `none` does not say which step refused, unless the
+standing grant the need rests on has ended: the need then comes to the refusal
 `consent-ended` instead, which keeps its count (step 2). Of a value released to
 the task, the main agent reads the closed forms (booleans, numbers, dates,
 enumeration members) and receives every other string as an opaque value
@@ -4375,13 +4376,16 @@ may scroll, and `give_value`, which names the answer that holds the value by the
 `outputId` that returned it, and a record's field. The harness takes the value
 from that answer, each passage's text in place of its reference, labeled by the
 answer and the passages less the need's text, and releases it as step 5 does;
-the stating agent holds every form of it by reference. A run whose session does
-not open at the site, or that ends in an error, fails: the need comes to the
-error `search-failed` and no outcome, as for a search that did not complete, is
-not counted, and holds nothing for a site. The run's sessions are closed however
-it ends, those whose opening it stopped waiting for included, and a `reading`
-receipt records it (`src/browsing/reading.ts`,
-`CfHarnessPromptLoop.#runReadingRun()`).
+the stating agent holds every form of it by reference. The run holds the consent
+of the run that stated the need. Where the need rests on the standing grant, all
+of the reading run's consent ends with the grant, so it does nothing more at the
+site; where the need rests on a request, the grant's end takes only the grant
+from it, and it goes on. A run whose session does not open at the site, or that
+ends in an error, fails: the need comes to the error `search-failed` and no
+outcome, as for a search that did not complete, is not counted, and holds
+nothing for a site. The run's sessions are closed however it ends, those whose
+opening it stopped waiting for included, and a `reading` receipt records it
+(`src/browsing/reading.ts`, `CfHarnessPromptLoop.#runReadingRun()`).
 
 A research, logged-in or reader agent may answer a `passage` leaf with at most
 500 characters of text a page of its session showed it (CFC BD34), which reaches

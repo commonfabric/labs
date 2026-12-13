@@ -294,9 +294,10 @@ gains a source that a declassifier reports as missing today.
      The harness takes only a name of a consent the run still holds, and the
      receipt, or the evidence of a need or a start, cites that consent. So an
      action, need or start that only the standing grant covers ends with the
-     grant, and one that a request covers does not. A need or start that no
-     consent checker judged cites the standing grant while the run holds one,
-     and otherwise an intent.
+     grant, its question to the person or its reading run included, and one
+     that a request covers does not. A need or start that no consent checker
+     judged cites the standing grant while the run holds one, and otherwise an
+     intent.
 
    A run with neither source does not browse ("Which runs browse",
    below). Nothing in this design shows the person an
@@ -1505,7 +1506,10 @@ main agent reads the value at `s`; code holds the rest:
 - **The run.** The harness mints a browsing scope, `reading-<uuid>`, and opens
   one locked-down session in it at `s` itself, which sends `s` nothing but its
   own address. The run's consent is the stating run's, and so are its standing
-  grant and scope ends. Its main agent's task text is fixed words that quote
+  grant and scope ends. Where the need rests on the standing grant, all the
+  run's consent ends with the grant, its requests included. Where the consent
+  checker found that a request covers the need, the grant's end takes only the
+  grant from the run. Its main agent's task text is fixed words that quote
   the need's `what` and schema and name `s` and the session, and its context
   starts with the label of the need's text. Where that text holds what a page
   wrote, which the main agent's observation policy refuses, the agent holds

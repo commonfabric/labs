@@ -1675,6 +1675,44 @@ describe("state_need", () => {
       expect(sessions.taskNeeds).toBe(0);
     });
 
+    it("releases what a reading run found for a need the consent checker found the person's request covers, though the grant ends while it reads, and ends with the grant only a run whose need rests on it", async () => {
+      const ended: Record<string, boolean | undefined> = {};
+      const statuses: Record<string, string> = {};
+      for (const naming of ["request 1", "standing grant 1"]) {
+        const grantEnds = new AbortController();
+        sessions = new BrowsingSessions(host, {
+          person: PERSON,
+          browsingScope: "scope-1",
+          consent: {
+            ...CONSENT,
+            standingGrants: [{ want: "w", text: "keep my teeth clean" }],
+          },
+          standingGrantEnds: grantEnds.signal,
+          readingScopes: true,
+        });
+        const { output, read } = await at(MEMBERSHIP, {
+          holding: [WORDS, ...READ_A_PAGE],
+          consents: true,
+          naming,
+          reading: () => {
+            grantEnds.abort();
+            return finding("M-123456")();
+          },
+        });
+        statuses[naming] = output.status;
+        ended[naming] = read[0].consentEnds?.aborted;
+      }
+
+      expect(statuses).toEqual({
+        "request 1": "released",
+        "standing grant 1": "error",
+      });
+      expect(ended).toEqual({
+        "request 1": undefined,
+        "standing grant 1": true,
+      });
+    });
+
     it("comes to the error consent-ended, and no outcome, when the grant ends while the reading run reads", async () => {
       const grantEnds = new AbortController();
       receipts = [];

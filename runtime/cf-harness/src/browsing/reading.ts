@@ -36,6 +36,12 @@ export interface ReadingRunSpec {
 
   /** The consent the need rests on, which a reference to its text names. */
   intentId: string;
+
+  /**
+   * Aborted when that consent ends while the run goes on, where it is a
+   * standing grant: the run then does nothing more.
+   */
+  consentEnds?: AbortSignal;
 }
 
 /** How a reading run ended. */

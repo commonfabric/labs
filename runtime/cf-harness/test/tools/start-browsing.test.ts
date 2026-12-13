@@ -1457,6 +1457,50 @@ describe("start-browsing", () => {
       expect(sessions.taskNeeds).toBe(1);
     });
 
+    it("ends with the standing grant a reading run whose start rests on it, and not one whose start the consent checker found the person's request covers", async () => {
+      const ended: Record<string, boolean | undefined> = {};
+      const outcomes: Record<string, string> = {};
+      for (const naming of ["request 1", "standing grant 1"]) {
+        const ends = new AbortController();
+        sessions = new BrowsingSessions(host, {
+          person: PERSON,
+          browsingScope: "want-1",
+          consent: {
+            intents: [{ authorizedBy: "intent-1", prompt: WORDS_TEXT }],
+            standingGrants: [{ want: "want-1", text: "keep my teeth clean" }],
+          },
+          standingGrantEnds: ends.signal,
+          readingScopes: true,
+        });
+        const { engine } = jobEngine({
+          holding: [OWNER, MAIL_RISK, MAIL_INFLUENCE],
+          assessor: "run-checker",
+          naming,
+          reading: (spec) => {
+            ends.abort();
+            ended[naming] = spec.consentEnds?.aborted;
+            return finding("M-123456")();
+          },
+        });
+        const output = await start(engine, {
+          request: true,
+          needs: [MEMBERSHIP],
+        });
+        outcomes[naming] = output.status;
+      }
+
+      expect(ended).toEqual({
+        "request 1": undefined,
+        "standing grant 1": true,
+      });
+      expect(outcomes).toEqual({
+        "request 1": "answered",
+        "standing grant 1": "error",
+      });
+      expect(started).toHaveLength(1);
+      expect(started[0].task).toMatch(/value-[0-9a-f-]+/);
+    });
+
     it("holds for the site a value read at another, and that none was found where none was, with what the reading run observed", async () => {
       const toClinic = { ...MEMBERSHIP, to: { site: CLINIC } };
 
