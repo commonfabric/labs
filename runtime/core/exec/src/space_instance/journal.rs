@@ -22,6 +22,7 @@ use commonfabric_core_store::{
 use super::{
     ChangeCause, Genesis, Issued, MembershipChange, PrincipalId, ReviewSurface, Role, SpaceVerbId,
     Subject, VerifiedReview,
+    invitations::{Pending, Resolution},
 };
 
 const INVALID: Error = Error::Format("Invalid space journal");
@@ -36,6 +37,8 @@ pub(super) struct Journal {
 pub(super) enum Record {
     Issue([u8; 32], Issued),
     Consume([u8; 32]),
+    Prepare(Pending),
+    Resolve(Resolution),
     Settlement {
         actor: PrincipalId,
         verb: SpaceVerbId,
@@ -166,6 +169,29 @@ impl Journal {
     pub(super) fn append(&mut self, record: &Record) -> Result<()> {
         let mut data = Vec::new();
         match record {
+            Record::Prepare(call) => {
+                data.push(4);
+                data.extend(call.actor.0);
+                data.push(call.verb as u8);
+                data.extend(call.id);
+                data.extend(call.event);
+                data.extend(call.generation.to_le_bytes());
+                write_proof(&mut data, call.proof);
+            }
+            Record::Resolve(resolution) => {
+                data.push(5);
+                match resolution {
+                    Resolution::Cancel => data.push(0),
+                    Resolution::Refused => data.push(1),
+                    Resolution::Repeat => data.push(2),
+                    Resolution::Applied => data.push(3),
+                    Resolution::Redemption(before, after) => {
+                        data.push(4);
+                        data.push(before.map_or(255, |r| r as u8));
+                        data.push(*after as u8);
+                    }
+                }
+            }
             Record::Issue(nonce, issued) => {
                 data.push(1);
                 data.extend(nonce);
@@ -188,12 +214,7 @@ impl Journal {
                 data.push(3);
                 data.extend(actor.0);
                 data.push(*verb as u8);
-                data.push(u8::from(proof.is_some()));
-                if let Some(proof) = proof {
-                    data.extend(proof.nonce);
-                    data.extend(proof.digest);
-                    data.push(proof.surface as u8);
-                }
+                write_proof(&mut data, *proof);
                 data.push(u8::from(change.is_some()));
                 if let Some(change) = change {
                     data.extend(change.at.to_le_bytes());
@@ -237,6 +258,25 @@ impl Journal {
             ),
             2 => Record::Consume(take(data)?),
             3 => return settlement(data).map(Some),
+            4 => Record::Prepare(Pending {
+                actor: PrincipalId(take(data)?),
+                verb: verb(data)?,
+                id: take(data)?,
+                event: take(data)?,
+                generation: u64::from_le_bytes(take(data)?),
+                proof: read_proof(data)?,
+            }),
+            5 => Record::Resolve(match byte(data)? {
+                0 => Resolution::Cancel,
+                1 => Resolution::Refused,
+                2 => Resolution::Repeat,
+                3 => Resolution::Applied,
+                4 => Resolution::Redemption(
+                    optional_role(data)?,
+                    optional_role(data)?.ok_or(INVALID)?,
+                ),
+                _ => return Err(INVALID),
+            }),
             _ => return Err(INVALID),
         };
         if !data.is_empty() {
@@ -246,9 +286,16 @@ impl Journal {
     }
 }
 
-fn settlement(data: &mut &[u8]) -> Result<Record> {
-    let actor = PrincipalId(take(data)?);
-    let verb = verb(data)?;
+fn write_proof(data: &mut Vec<u8>, proof: Option<VerifiedReview>) {
+    data.push(u8::from(proof.is_some()));
+    if let Some(proof) = proof {
+        data.extend(proof.nonce);
+        data.extend(proof.digest);
+        data.push(proof.surface as u8);
+    }
+}
+
+fn read_proof(data: &mut &[u8]) -> Result<Option<VerifiedReview>> {
     let proof = match byte(data)? {
         0 => None,
         1 => Some(VerifiedReview {
@@ -262,6 +309,13 @@ fn settlement(data: &mut &[u8]) -> Result<Record> {
         }),
         _ => return Err(INVALID),
     };
+    Ok(proof)
+}
+
+fn settlement(data: &mut &[u8]) -> Result<Record> {
+    let actor = PrincipalId(take(data)?);
+    let verb = verb(data)?;
+    let proof = read_proof(data)?;
     let change = match byte(data)? {
         0 => None,
         1 => Some(MembershipChange {
@@ -315,6 +369,8 @@ fn verb(data: &mut &[u8]) -> Result<SpaceVerbId> {
         4 => Ok(SpaceVerbId::Delete),
         5 => Ok(SpaceVerbId::Invite),
         6 => Ok(SpaceVerbId::Recover),
+        7 => Ok(SpaceVerbId::Withdraw),
+        8 => Ok(SpaceVerbId::Redeem),
         _ => Err(INVALID),
     }
 }

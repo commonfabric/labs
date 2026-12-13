@@ -1,4 +1,4 @@
-//! Admission and host-only projections for the four built-in views.
+//! Admission and host-only projections for the membership views.
 
 use commonfabric_core_ir::plan::LineageId;
 use commonfabric_core_store::schema::outcome::ReasonClass;
@@ -75,6 +75,7 @@ pub enum ChangeCause {
     Grant,
     Revoke,
     Leave,
+    Redemption(super::InvitationId),
 }
 
 /// One SPACE-20 transition at a monotone membership position.

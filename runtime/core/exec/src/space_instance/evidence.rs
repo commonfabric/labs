@@ -24,6 +24,8 @@ pub enum SpaceVerbId {
     Delete = 4,
     Invite = 5,
     Recover = 6,
+    Withdraw = 7,
+    Redeem = 8,
 }
 
 /// Surface on which the person reviewed the complete arguments.
@@ -140,7 +142,12 @@ impl SpaceInstance {
         if review.space_id != self.space_id() {
             return Err(field(1));
         }
-        if review.verb_id != verb || verb == SpaceVerbId::Leave {
+        if review.verb_id != verb
+            || matches!(
+                verb,
+                SpaceVerbId::Leave | SpaceVerbId::Withdraw | SpaceVerbId::Redeem
+            )
+        {
             return Err(field(2));
         }
         if review.args_digest != args_digest {
@@ -181,7 +188,12 @@ impl ReviewNonceStore<'_> {
         if space.space_id() != space_id || space.role(principal).is_none() {
             return Err(refuse(ReasonClass::NotFound));
         }
-        if acts_for || verb_id == SpaceVerbId::Leave {
+        if acts_for
+            || matches!(
+                verb_id,
+                SpaceVerbId::Leave | SpaceVerbId::Withdraw | SpaceVerbId::Redeem
+            )
+        {
             return Err(refuse(ReasonClass::Evidence));
         }
         let expires_at_ms = now_ms
