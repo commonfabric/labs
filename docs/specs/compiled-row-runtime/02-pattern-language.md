@@ -575,6 +575,55 @@ ends.
   that the pattern function returns is applied to fields, collections,
   and inputs of the pattern, and to nothing a view computes.
 
+- **LANG-113.** `Wish<T, From, Name>` on a field of a pattern's `Input`
+  declares a wish (DATA-91). `T` is any type an input has, `From` is
+  `"space"` or `"home"`, and `Name` is a string literal that names an
+  export. To the type checker the field has the type `T`. A wish from
+  `home` differs for each person, so it takes no scope type, and it is
+  evaluated as a field of the user scope is. A pattern applied with the
+  input bound uses the binding, which is how a test, and a pattern that
+  composes another, supply the value themselves.
+- **LANG-114.** A wished input is read as an input from another space is.
+  An expression that uses no guard waits or propagates, and a guard tells
+  apart a value that is pending, refused, or in error (LANG-92). An offer
+  that is empty reads as `undefined` where `T` includes it. That is not
+  the same as an offer that cannot be read, so a view offers to make a
+  profile only where the person's home says there is none.
+- **LANG-115.** The name in a wish is a name that root patterns export.
+  It has no meaning to the compiler, the core, or a host (SERVER-6), and
+  this specification fixes none. Which names the root pattern of a home
+  exports is a convention between patterns, and a wisher states the
+  shape it needs from the export and nothing about how the root keeps it
+  (LANG-61).
+
+An invented example: a tasting sheet in a shared space shows each taster
+their own name, and lets a person with no taster profile make one.
+
+```tsx
+// Shown for illustration only.
+interface Taster { principal: Principal; name: string }
+type Mine = RequiresIntegrity<
+  Taster,
+  readonly [{ kind: "represents-principal"; subject: CurrentPrincipal }]
+>;
+interface Chooser { label: string }
+
+interface Input {
+  taster?: Wish<Mine, "home", "taster">;
+  chooser: Wish<Chooser, "home", "tasterChooser">;
+}
+
+export default pattern((state: PatternState<Input>) => ({
+  [UI]: state.taster === undefined
+    ? <section>{state.chooser}</section>
+    : <p>Tasting as {state.taster.name}</p>,
+}));
+```
+
+The sheet names no home, no space, and no pattern. A person whose home
+offers another person's profile as `taster` sees the chooser, because the
+value does not carry the integrity the sheet requires (LANG-91).
+
 A pattern is also a value. A host that is handed a kind after it was
 compiled can store it, pass it on, and make instances of it:
 
@@ -1157,6 +1206,12 @@ implementation plan sets out.
   type, as part of an event's type, and called in a derived value each
   fail to compile, as does a returned handler applied to a value its view
   computes.
+- **T-LANG-23. Wishes.** The tasting sheet compiles, and its plan states
+  two wishes with their sources and names. These fail to compile: a wish
+  on a field of a row type, a wish whose name is not a string literal, a
+  wish from `home` with a scope type, and a view that reads a wished
+  collection as rows with no account of a refusal (XSPACE-39). Under
+  plain evaluation the harness supplies the wished inputs as bindings.
 
 ## Interfaces to other modules
 

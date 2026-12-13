@@ -170,6 +170,12 @@ open.
   diagnostics of the `saved` message at their locations. A `save` can be
   answered `busy`, as SERVER-53 states, and the client sends it again
   after the stated time.
+- **CLIENT-88.** A `subscribe` that names a space and no instance is a
+  subscription to the view of the space's root instance (DATA-89), and
+  it is refused as one to an unknown instance is where the space has no
+  root. The shell draws no profile, no chooser, and no list of what a
+  home offers. Each of those is a view of a pattern, shown where a
+  pattern's view places it.
 
 An event ends in one of five outcomes, and the client acts on each:
 
