@@ -4,6 +4,7 @@
 
 #[path = "../lunch_poll/tests/plan.rs"]
 mod plan;
+mod support;
 
 mod reference {
     use commonfabric_core_reference::plan_exec as engine;

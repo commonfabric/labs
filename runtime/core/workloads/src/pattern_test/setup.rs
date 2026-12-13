@@ -1,6 +1,7 @@
 //! Genesis, signed grants, and installation in a fresh test-owned store.
 
 use super::*;
+
 use commonfabric_core_identity::{SigningKey, derive_child_seed, verify_principal_signature};
 use commonfabric_core_kernel::trusted::{Evidence, SessionCrypto, Values};
 use commonfabric_core_store::{
@@ -13,6 +14,14 @@ use space::{
     CompiledSave, Genesis, Review, ReviewEvidence, ReviewSurface, SaveCondition, SaveRequest,
     SaveResult, SpaceInstance, SpaceVerb, Subject,
 };
+
+#[path = "memory.rs"]
+mod memory;
+
+enum Setup {
+    Disk(Box<SpaceInstance>),
+    Memory(Box<Store>),
+}
 
 pub(super) struct Actor {
     pub key: SigningKey,
@@ -35,24 +44,38 @@ impl Actor {
 
     fn grant(
         &self,
-        space: &mut SpaceInstance,
+        space: &mut Setup,
         target: space::PrincipalId,
         role: space::Role,
     ) -> Result<()> {
         let verb = SpaceVerb::Grant(Subject::Principal(target), role);
-        let space_id = space.space_id();
-        let nonce = space
-            .reviews()
-            .issue_nonce(
-                space_id,
-                verb.id(),
-                self.session.principal,
-                false,
-                START,
-                60000,
-            )
-            .map_err(debug)?
-            .nonce;
+        let (space_id, nonce) = match space {
+            Setup::Disk(space) => {
+                let id = space.space_id();
+                let nonce = space
+                    .reviews()
+                    .issue_nonce(id, verb.id(), self.session.principal, false, START, 60000)
+                    .map_err(debug)?
+                    .nonce;
+                (id, nonce)
+            }
+            Setup::Memory(store) => {
+                let genesis = store
+                    .space_genesis()
+                    .map_err(debug)?
+                    .ok_or("missing genesis")?;
+                if self.session.principal != genesis.first_owner
+                    || space::role(store.members(), self.session.principal, true)
+                        != Some(space::Role::Owner)
+                {
+                    return Err("only the founder can grant test roles".into());
+                }
+                (
+                    genesis.space_id,
+                    content_hash(&[genesis.space_id, target.0].concat()),
+                )
+            }
+        };
         let review = Review {
             space_id,
             verb_id: verb.id(),
@@ -67,6 +90,21 @@ impl Actor {
             .try_sign_deterministic(&bytes)
             .map_err(debug)?
             .to_vec();
+        let space = match space {
+            Setup::Disk(space) => space,
+            Setup::Memory(store) => {
+                if !self.verify_principal(&self.session.session_signing_key, &bytes, &signature) {
+                    return Err("invalid grant signature".into());
+                }
+                store
+                    .set_member(Subject::Principal(target), Some(role))
+                    .map_err(debug)?;
+                if space::role(store.members(), target, true) != Some(role) {
+                    return Err("grant failed".into());
+                }
+                return Ok(());
+            }
+        };
         let receipt = space
             .invoke(
                 self,
@@ -104,7 +142,7 @@ pub(super) fn open<'a>(
     plan: &'a TestPlan,
     test: &Test,
     seed: [u8; 32],
-    path: &Path,
+    path: Option<&Path>,
 ) -> Result<Runner<'a>> {
     let actors: Vec<_> = test
         .principals
@@ -128,7 +166,22 @@ pub(super) fn open<'a>(
         .map_err(debug)?
         .write(&mut store, |tx| tx.intern_class(Default::default()))
         .map_err(debug)?;
-    let mut space = SpaceInstance::create(store, genesis, true).map_err(debug)?;
+    let mut space = if path.is_some() {
+        Setup::Disk(Box::new(
+            SpaceInstance::create(store, genesis, true).map_err(debug)?,
+        ))
+    } else {
+        store
+            .initialize_space(commonfabric_core_store::space::Genesis {
+                space_id: genesis.space_id,
+                first_owner: genesis.first_owner,
+                root_lineage: None,
+                created_at_ms: START,
+            })
+            .map_err(debug)?;
+        store.prepare_instances().map_err(debug)?;
+        Setup::Memory(Box::new(store))
+    };
     for (i, (_, role)) in test.principals.iter().enumerate() {
         let role = match role {
             Role::Owner if i == owner => continue,
@@ -181,21 +234,36 @@ pub(super) fn open<'a>(
             );
         }
         let event = derive_child_seed(&seed, &format!("instance/{index}"));
-        let view = space
-            .instantiate_event(
-                founder.session,
-                lineage,
+        let position = index as u64 + 1;
+        let instance_id = match &mut space {
+            Setup::Memory(store) => memory::instantiate(
+                store,
+                founder.session.principal,
+                root,
                 &bindings,
-                false,
-                START,
-                Some((&event, index as u64 + 1)),
+                &event,
+                position,
             )
-            .map_err(|e| format!("instantiate: {e:?}"))?;
-        for (&id, binding) in &bindings {
-            space
-                .bind(founder.session, view.instance_id, id, binding, START)
-                .map_err(|e| format!("bind: {e:?}"))?;
-        }
+            .map_err(debug)?,
+            Setup::Disk(space) => {
+                let view = space
+                    .instantiate_event(
+                        founder.session,
+                        lineage,
+                        &bindings,
+                        false,
+                        START,
+                        Some((&event, position)),
+                    )
+                    .map_err(|e| format!("instantiate: {e:?}"))?;
+                for (&id, binding) in &bindings {
+                    space
+                        .bind(founder.session, view.instance_id, id, binding, START)
+                        .map_err(|e| format!("bind: {e:?}"))?;
+                }
+                view.instance_id
+            }
+        };
         let mut installed = vec![];
         for (plan, a) in programs.iter().zip(&source.plans) {
             let imports = installed.iter().collect::<Vec<_>>();
@@ -211,11 +279,14 @@ pub(super) fn open<'a>(
         instances.push(Instance {
             source,
             plan: installed.pop().unwrap(),
-            id: *view.instance_id.as_bytes(),
+            id: *instance_id.as_bytes(),
             sessions: Map::new(),
         });
     }
-    let store = space.into_store().map_err(debug)?;
+    let store = match space {
+        Setup::Disk(space) => space.into_store().map_err(debug)?,
+        Setup::Memory(store) => *store,
+    };
     Ok(Runner {
         actors,
         instances,
@@ -228,10 +299,20 @@ pub(super) fn open<'a>(
     })
 }
 
-fn seeded_store(path: &Path, seed: &[u8; 32]) -> Result<Store> {
+fn seeded_store(path: Option<&Path>, seed: &[u8; 32]) -> Result<Store> {
     // Set the test mint before genesis or any journal binds to the database.
-    let store = Store::open(path).map_err(debug)?;
-    let db = rusqlite::Connection::open(path).map_err(debug)?;
+    let store = match path {
+        Some(path) => Store::open(path),
+        None => Store::open_in_memory(),
+    }
+    .map_err(debug)?;
+    // Shared memory connections must use the same URI and VFS as the writer.
+    let db = rusqlite::Connection::open_with_flags_and_vfs(
+        store.path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        "cf_store_observed",
+    )
+    .map_err(debug)?;
     db.execute("UPDATE meta SET v=?1 WHERE k='store_instance_id'", [seed])
         .map_err(debug)?;
     drop(db);
@@ -239,7 +320,7 @@ fn seeded_store(path: &Path, seed: &[u8; 32]) -> Result<Store> {
 }
 
 fn save(
-    space: &mut SpaceInstance,
+    space: &mut Setup,
     session: space::Session,
     p: &Pattern,
     programs: &[ExecutablePlan],
@@ -280,6 +361,12 @@ fn save(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let space = match space {
+        Setup::Memory(store) => {
+            return memory::save(store, session.principal, &plans, &files).map_err(debug);
+        }
+        Setup::Disk(space) => space,
+    };
     let request = SaveRequest {
         client_event_id: &lineage.0,
         expected_plan_hash: None,

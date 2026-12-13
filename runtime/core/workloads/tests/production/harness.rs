@@ -1,42 +1,31 @@
+use crate::support::{LIMIT, SPACE, Server, Wire, installed};
 use commonfabric_core_abi::Core;
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::{identity::Id, plan::*};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
-    HostResult,
-    auth::{Auth, Challenge, PROTOCOL},
     exec_core::{Bootstrap, ExecSpaceCore},
-    http::{HttpConfig, PlanAssets, serve},
+    http::PlanAssets,
     protocol::*,
-    queue::{Limits, Space, SpaceConfig, SpaceCore},
+    queue::SpaceCore,
 };
 use commonfabric_core_store::{
-    binding::{Row, Store, Work},
+    binding::{Row, Store},
     schema::RelationKey,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{
     collections::BTreeMap,
     fs,
-    net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, mpsc},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::oneshot,
-    time::timeout,
-};
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
+use tokio::time::timeout;
+use tokio_tungstenite::tungstenite::Message;
 
-const LIMIT: Duration = Duration::from_secs(30);
-const SPACE: &[u8] = b"production";
 fn signer(i: u8) -> SigningKey {
     SigningKey::from_seed(&[i; 32])
 }
@@ -108,7 +97,8 @@ impl Module {
             serde_json::from_slice(&fs::read(lock_path).unwrap()).unwrap();
         let plan = decode_executable(&fs::read(path).unwrap()).unwrap();
         let hash = executable_hash(&plan).unwrap();
-        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        installed::create(dir.path(), SPACE, &signer(1), &plan);
+        let store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
         let instance = *store
             .configured_instance(plan.header.lineage)
             .unwrap()
@@ -189,7 +179,7 @@ impl Module {
         )
     }
     pub fn database(&self) -> PathBuf {
-        self.dir.path().join("space.sqlite")
+        installed::path(self.dir.path(), SPACE)
     }
     pub fn rows(&self, name: &str) -> Vec<Row> {
         let store = Store::open(self.database()).unwrap();
@@ -258,7 +248,7 @@ impl Module {
         Event {
             subscription: 1,
             id: id.to_le_bytes().to_vec(),
-            space: SPACE.to_vec(),
+            space: installed::id(SPACE).to_vec(),
             instance: self.instance.to_vec(),
             plan: self.hash,
             handler: self.plan.interface.verbs[&VerbId(
@@ -280,63 +270,20 @@ impl Module {
         }
     }
     pub async fn start(&self) -> Service {
-        self.start_at(self.database()).await
+        let assets = PlanAssets::load(&[self.dir.path().join("instance.plan")]).unwrap();
+        installed::seed(
+            self.dir.path(),
+            SPACE,
+            &self.plan,
+            assets,
+            &[1, 2, 3],
+            self.bootstrap(),
+        );
+        self.start_at(self.dir.path()).await
     }
-    pub async fn start_at(&self, database: PathBuf) -> Service {
-        let auth = Auth::new(
-            signer(255).did().clone(),
-            (1..=3).map(|i| signer(i).did().clone()),
-            0,
-            LIMIT,
-            32,
-        )
-        .unwrap();
-        let plans = Arc::new(PlanAssets::load(&[self.dir.path().join("instance.plan")]).unwrap());
-        let mut core = ExecSpaceCore::new(plans.clone(), auth.principals(), self.bootstrap());
-        let (commit, work) = mpsc::channel();
-        let (pause, gate) = mpsc::channel();
-        core.observe_commits(move |n, w| {
-            commit.send((n, w)).unwrap();
-            if let Ok(go) = gate.try_recv() {
-                let go: mpsc::Receiver<()> = go;
-                go.recv_timeout(LIMIT).unwrap();
-            }
-        });
-        let space = Space::start(
-            SpaceConfig {
-                id: SPACE.to_vec(),
-                database,
-                limits: Limits {
-                    events_per_principal_instance_per_second: 1000,
-                    ..Default::default()
-                },
-            },
-            core,
-        )
-        .unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (stop, rx) = oneshot::channel();
-        let static_dir = self.dir.path().join("public");
-        fs::create_dir_all(&static_dir).unwrap();
-        let task = tokio::spawn(serve(
-            listener,
-            HttpConfig {
-                static_dir,
-                plans,
-                auth,
-            },
-            space,
-            async {
-                let _ = rx.await;
-            },
-        ));
+    pub async fn start_at(&self, root: &Path) -> Service {
         Service {
-            address,
-            stop,
-            task,
-            work,
-            pause,
+            server: Server::start(root).await,
             instance: self.instance,
             view: self
                 .plan
@@ -349,53 +296,25 @@ impl Module {
     }
 }
 pub struct Service {
-    address: SocketAddr,
-    stop: oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<HostResult<()>>,
-    pub work: mpsc::Receiver<(usize, Work)>,
-    pause: mpsc::Sender<mpsc::Receiver<()>>,
+    server: Server,
     instance: [u8; 32],
     view: u32,
 }
 impl Service {
     pub async fn socket(&self, viewer: u8) -> Socket {
-        let mut request = format!("ws://{}/ws", self.address)
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-        let (mut socket, _) = connect_async(request).await.unwrap();
-        let Some(Ok(Message::Text(challenge))) = socket.next().await else {
-            panic!("challenge")
-        };
-        let challenge: Challenge = serde_json::from_str(&challenge).unwrap();
-        socket
-            .send(Message::Text(
-                challenge
-                    .proof(&signer(viewer), &subject(255))
-                    .unwrap()
-                    .into(),
-            ))
-            .await
-            .unwrap();
         Socket {
-            socket,
+            socket: self.server.connect(&signer(viewer)).await,
             frames: vec![],
             instance: self.instance,
             view: self.view,
         }
     }
-    pub async fn finish(self) -> HostResult<()> {
-        self.stop.send(()).unwrap();
-        self.task.await.unwrap()
-    }
     pub async fn stop(self) {
-        self.finish().await.unwrap();
+        self.server.stop().await;
     }
 }
 pub struct Socket {
-    pub socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pub socket: Wire,
     pub frames: Vec<Vec<u8>>,
     instance: [u8; 32],
     view: u32,
@@ -450,7 +369,7 @@ impl Socket {
         self.send(ClientMessage::Subscribe(SubscribeMessage {
             sub_id,
             request_id,
-            space: SPACE.to_vec(),
+            space: installed::id(SPACE).to_vec(),
             instance: self.instance.to_vec(),
             view,
             parameters: vec![],
@@ -468,45 +387,21 @@ impl Socket {
     }
 }
 
-impl Service {
-    /// Holds the worker at a durability notification while the socket queues
-    /// the next turn. A pong acknowledges admission of every preceding frame.
-    pub async fn batch(
-        &self,
-        socket: &mut Socket,
-        barrier: Event,
-        events: Vec<Event>,
-    ) -> (FrameMessage, Work) {
-        while self.work.try_recv().is_ok() {}
-        let (resume, wait) = mpsc::channel();
-        self.pause.send(wait).unwrap();
-        socket.submit(barrier).await;
-        let (n, _) = tokio::task::block_in_place(|| self.work.recv_timeout(LIMIT).unwrap());
-        assert_eq!(n, 1);
-        let expected = events.len();
+impl Socket {
+    /// Sends every event before consuming any reply, checking settlement order
+    /// independently of how the directory groups its deliveries.
+    pub async fn pipeline(&mut self, events: Vec<Event>) -> Vec<EventOutcome> {
+        let mut ids = Vec::new();
         for event in events {
-            socket.submit(event).await;
+            ids.push(event.id.clone());
+            self.submit(event).await;
         }
-        socket
-            .socket
-            .send(Message::Ping(vec![1].into()))
-            .await
-            .unwrap();
-        assert_eq!(
-            timeout(LIMIT, socket.socket.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap(),
-            Message::Pong(vec![1].into())
-        );
-        resume.send(()).unwrap();
-        assert_eq!(socket.frame().await.outcomes.len(), 1);
-        let frame = socket.frame().await;
-        let (n, work) = self.work.recv_timeout(LIMIT).unwrap();
-        assert_eq!(n, expected);
-        assert_eq!(frame.outcomes.len(), n);
-        (frame, work)
+        let mut outcomes = Vec::new();
+        while outcomes.len() < ids.len() {
+            outcomes.extend(self.frame().await.outcomes);
+        }
+        assert!(outcomes.iter().map(|o| &o.client_event_id).eq(&ids));
+        outcomes
     }
 }
 impl Module {

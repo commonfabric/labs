@@ -151,21 +151,21 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
             };
             let mut current = None;
             let mut execute = || -> Result<()> {
-                let temp = if let Some(dir) = dump_dir {
-                    std::fs::create_dir_all(dir).map_err(debug)?;
-                    tempfile::Builder::new()
-                        .prefix(&format!("test-{i}-"))
-                        .tempdir_in(dir)
-                        .map_err(debug)?
-                } else {
-                    tempfile::tempdir().map_err(debug)?
-                };
-                let path = temp.path().join("space.sqlite");
+                let temp = dump_dir
+                    .map(|dir| {
+                        std::fs::create_dir_all(dir)?;
+                        tempfile::Builder::new()
+                            .prefix(&format!("test-{i}-"))
+                            .tempdir_in(dir)
+                    })
+                    .transpose()
+                    .map_err(debug)?;
+                let path = temp.as_ref().map(|dir| dir.path().join("space.sqlite"));
                 let key = content_hash(&[seed.to_le_bytes(), (i as u64).to_le_bytes()].concat());
-                let mut runner = setup::open(plan, test, key, &path)?;
-                if dump_dir.is_some() {
-                    let _ = temp.keep();
-                    result.store = Some(path);
+                let mut runner = setup::open(plan, test, key, path.as_deref())?;
+                if let Some(dir) = temp {
+                    let _ = dir.keep();
+                    result.store = path;
                 }
                 let run = test.steps.iter().try_for_each(|step| {
                     current = Some(step);
