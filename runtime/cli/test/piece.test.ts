@@ -3820,6 +3820,26 @@ describe("cli piece parsing", () => {
       expect(result.thrown).toBeUndefined();
     });
 
+    it("prints `incompatible` on stdout for a candidate a serving deployment refuses over the piece's retained state, and exits 1", async () => {
+      const result = await applyFailing(
+        new ServedLifecycleError(
+          "incompatible",
+          "piece source is incompatible with retained input: input",
+        ),
+      );
+
+      expect(result.rendered.map((line) => JSON.parse(line))).toEqual([{
+        code: "incompatible",
+        message: "piece source is incompatible with retained input: input",
+      }]);
+      expect(result.exitCodes).toEqual([1]);
+      expect(result.errors).toEqual([
+        `${PIECE} was not set to /repo/pattern.tsx: ` +
+        "piece source is incompatible with retained input: input",
+      ]);
+      expect(result.thrown).toBeUndefined();
+    });
+
     it("prints `outcome-unknown` on stdout for any other failure, and lets the failure out", async () => {
       for (
         const failure of [
