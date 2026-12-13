@@ -41,6 +41,7 @@ import {
   type LoadedFuse,
   type MountHandle,
 } from "./platform.ts";
+import { rowHandlers, selectRowMount } from "./row-mount/mod.ts";
 import { FsTree } from "./tree.ts";
 
 const encoder = new TextEncoder();
@@ -329,6 +330,7 @@ export async function main(
       "api-url",
       "space",
       "identity",
+      "read-bound",
       "exec-cli",
       "log-file",
       "supervisor-status",
@@ -380,7 +382,7 @@ export async function main(
   const mountpoint = args._[0] as string;
   if (!mountpoint) {
     console.error(
-      "Usage: mod.ts <mountpoint> [--api-url URL] [--space NAME ...] [--identity PATH]",
+      "Usage: mod.ts <mountpoint> [--api-url URL] [--space NAME ...] [--identity PATH] [--read-bound public|DID,...]",
     );
     host.exit(1);
   }
@@ -538,7 +540,25 @@ export async function main(
   }
   const tree = new FsTree();
   const apiUrl = args["api-url"];
-  const bridge = apiUrl
+  const row = apiUrl && host === PROCESS_HOST
+    ? await selectRowMount(
+      apiUrl,
+      args.identity,
+      args.space as string[],
+      args["read-bound"],
+    )
+      .catch((error) => failStartup(describeFailure(error)))
+    : undefined;
+  if (!row && args["read-bound"] !== undefined) {
+    return await failStartup("A read bound requires a row server");
+  }
+  if (row) {
+    cleanup.defer(() => row.close());
+    if (args["allow-other"]) {
+      return await failStartup("A row mount belongs to one principal");
+    }
+  }
+  const bridge = apiUrl && !row
     ? host.createBridge(tree, args["exec-cli"] || "", {
       cfcAnnotations: cfcAnnotationsEnabled,
       statusProvider: () => {
@@ -603,7 +623,7 @@ export async function main(
         operations.reconcileCfcWritebacks();
         console.log(`Connected space: ${spaceName}`);
       }
-    } else {
+    } else if (!row) {
       tree.addFile(tree.rootIno, "hello.txt", "Hello from FUSE!\n", "string");
       console.log("Static mode: hello.txt");
     }
@@ -617,18 +637,20 @@ export async function main(
     provider: fuse.provider,
     allowOther: Boolean(args["allow-other"]),
     cfcWritebackXattrs,
-    ...cacheOptions,
+    ...(row ? { noattrcache: true } : cacheOptions),
   });
+  if (row && fuse.provider === "fuse-t") fuseArgs.push("-o", "namedattr");
   const { argsBuf, argv: _argv, encodedArgs: _ea } = platform.createFuseArgs(
     fuseArgs,
   );
 
   const mountpointBuf = encoder.encode(mountpoint + "\0");
 
+  const rowOperations = row && rowHandlers(row, platform, fuse.symbols);
   const registered = registerFuseOperations(
     platform,
-    operations.handlers,
-    cfcWritebackXattrs,
+    rowOperations ?? operations.handlers,
+    row ? true : cfcWritebackXattrs,
   );
 
   let handle: MountHandle;
@@ -727,6 +749,7 @@ export async function main(
   // relying on the signal handler, and no notify call runs against the session
   // after it is destroyed.
   await invalidation?.close();
+  await rowOperations?.shutdown();
 
   // Final cleanup
   fuse.cleanup(handle, mountpointBuf, unmounting);
