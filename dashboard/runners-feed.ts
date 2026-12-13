@@ -686,8 +686,9 @@ export class RunnersFeed {
    * what it remembers itself was found later. Whichever was found by the
    * read that started later stands, as one by another process sharing the
    * file can be, but nothing found in the future does, as when the clock was
-   * set back; a runner that read listed with no labels known keeps those
-   * this read found. The file is written unless what stands is unchanged,
+   * set back, and nor does this read when the clock was set back during it;
+   * a runner that read listed with no labels known keeps those this read
+   * found. The file is written unless what stands is unchanged,
    * so at nearly every read, since its time is what orders reads.
    */
   async #mark(listed: readonly ListedRunner[], at: number): Promise<Runner[]> {
@@ -697,7 +698,7 @@ export class RunnersFeed {
     // when the clock was set back, found before anything.
     const when = (held: RunnerLabels) => held.at <= Date.now() ? held.at : -Infinity;
     const update = (held: RunnerLabels): RunnerLabels => {
-      if (when(held) >= at) {
+      if (when(held) >= at || at > Date.now()) {
         const found = listed.filter((runner) =>
           held.labels.get(keyOf(runner))?.length === 0 && ownOf(runner).length > 0
         );

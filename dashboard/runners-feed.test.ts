@@ -984,11 +984,13 @@ describe("runners-feed", () => {
          * Has a feed read `earlier` as the runners, starting before another
          * feed sharing its file reads `later`, and finishing after it, and
          * returns what the file then holds and what the first feed shows.
+         * Calls `meanwhile` between the two reads' ends.
          */
         async function raced(
-          time: FakeTime,
+          time: { tick(ms: number): void },
           earlier: ListedRunner[],
           later: ListedRunner[],
+          meanwhile = () => time.tick(1_000),
         ): Promise<{ file: unknown; shown: readonly Runner[] }> {
           const directory = await Deno.makeTempDir();
           try {
@@ -1005,7 +1007,7 @@ describe("runners-feed", () => {
             fast.runnerList = later;
             await second.serve(new FakeSocket());
             slow.runnerList = earlier;
-            time.tick(1_000);
+            meanwhile();
             hold.resolve();
             await reading;
             return { file: JSON.parse(await Deno.readTextFile(file)), shown: page.runnerUpdates[0].runners };
@@ -1026,6 +1028,23 @@ describe("runners-feed", () => {
           expect(await raced(time, [mac()], [mac("cf-mac-new")])).toEqual({
             file: { at: NOW + 5_000, runners: [["example/ci-mac-02-1", ["cf-mac-new"]]], missed: [] },
             shown: [{ ...mac("cf-mac-new"), outOfService: true }],
+          });
+        });
+
+        it("keeps what its file holds when the clock is set back during the read", async () => {
+          // `FakeTime` cannot go backwards.
+          let now = NOW;
+          using _clock = stub(Date, "now", () => now);
+          const time = {
+            tick: (ms: number) => {
+              now += ms;
+            },
+          };
+          const setBack = () => time.tick(-3_600_000);
+          expect((await raced(time, [mac("cf-mac")], [mac("cf-mac-new")], setBack)).file).toEqual({
+            at: NOW + 1_000,
+            runners: [["example/ci-mac-02-1", ["cf-mac-new"]]],
+            missed: [],
           });
         });
 

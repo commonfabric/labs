@@ -948,11 +948,13 @@ its queue is on the left and its runners are on the right, in boxes:
   whose runners are all out of service has its box striped across. The server
   remembers the labels of its own each runner GitHub lists has, or last had, in
   `fabric-wall-runners-labels.json` in its cache directory, holding the file's
-  lock and starting from what is there, so a restart forgets none, and of two
-  reads of the runners, what the one that started later found stands. It
-  forgets a runner once two reads in turn have not listed it, as GitHub's list,
-  read a page at a time, can leave out a runner while others come and go. A
-  runner that never had labels of its own is pooled as any other is.
+  lock and starting from what is there, so a restart forgets none. When two
+  reads of the runners overlap, what the one that started later found stands,
+  except that a runner it listed and knew no labels for keeps any the earlier
+  one found. The server forgets a runner once two reads in turn have not listed
+  it, as GitHub's list, read a page at a time, can leave out a runner while
+  others come and go. A runner that never had labels of its own is pooled as
+  any other is.
 - Other self-hosted runners, such as virtual machines made for each job, are
   pooled by their labels. A job that asks for a runner group rather than labels
   is pooled by that group, queued or running.
