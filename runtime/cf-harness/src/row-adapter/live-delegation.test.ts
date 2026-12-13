@@ -4,6 +4,7 @@ import { expect } from "@std/expect";
 import { fromFileUrl } from "@std/path";
 
 import {
+  decodeRows,
   decodeSpaceMessage,
   encodeSpaceMessage,
   genesisSigningBytes,
@@ -25,11 +26,17 @@ import {
   parseDid,
   SigningKey,
 } from "../../../row-client/src/identity/mod.ts";
+import { startCommandHost } from "../../test/support/command-host.ts";
+import { directPromptSlotBindingFor } from "../../test/support/prompt-slot-binding.ts";
+import { ScriptedSandbox } from "../../test/support/tools-small-context.ts";
+import { COMMAND_RUN_ID_HEADER } from "../loom-commands.ts";
+import { CfHarnessPromptLoop } from "../prompt-loop.ts";
 import { verifyAgentSession } from "./delegation.ts";
 import {
   connectRowAdapter,
   deriveToolCallEventId,
   type RowObservation,
+  type RowTool,
 } from "./mod.ts";
 import { openSession } from "./session.ts";
 
@@ -131,35 +138,258 @@ async function create(url: string, identity: string, key: SigningKey) {
   }
 }
 
+/** Restricts an agent to the issuer's space and records every observed receipt. */
+function delegate(
+  issuer: SigningKey,
+  key: SigningKey,
+  target: Awaited<ReturnType<typeof create>>,
+) {
+  const start = BigInt(Date.now());
+  const link = issueDelegation(issuer, {
+    kind: "acts-for",
+    delegate: key.did,
+    scope: { ...fullScope, spaces: [target.space], further: false },
+    notBefore: start,
+    expires: start + 10000n,
+  });
+  const agent = {
+    key,
+    directory: target,
+    delegationChain: [link],
+    readBound: [issuer.did],
+  };
+  const ids: string[] = [];
+  const policy: RowObservation = {
+    ceiling: [issuer.did],
+    label(observation) {
+      if (observation.kind === "verb") {
+        ids.push(observation.outcome.clientEventId);
+      }
+      return { confidentiality: [issuer.did] };
+    },
+  };
+  return { agent, link, ids, policy };
+}
+
+type Adapter = Awaited<ReturnType<typeof connectRowAdapter>>;
+
+/** Maps the fixture's record inputs to the harness command catalog. */
+function command(tool: RowTool) {
+  if (tool.input.kind !== "record") throw new Error("Expected a record");
+  const fields = tool.input.fields;
+  return {
+    id: tool.name,
+    effect: tool.toolClass,
+    inputs: {
+      type: "object",
+      properties: Object.fromEntries(fields.map((field) => {
+        if (field.type.kind !== "scalar" || field.type.name !== "bytes") {
+          throw new Error("Expected bytes");
+        }
+        return [field.name, {
+          type: "array",
+          items: { type: "integer", minimum: 0, maximum: 255 },
+        }];
+      })),
+      required: fields.filter((f) => !f.optional).map((f) => f.name),
+      additionalProperties: false,
+    },
+  };
+}
+
+/** Runs one call per model response through the harness's host command tools. */
+async function job(client: Adapter) {
+  const runId = crypto.randomUUID();
+  let branch: number[] = [];
+  let responseId = "";
+  let catalog: RowTool[] = [];
+
+  await using host = startCommandHost({
+    list() {
+      const { tools } = client.discover();
+      expect(tools.some((t) => t.name === "delete")).toBe(false);
+      catalog = tools.filter((t) =>
+        t.toolClass === "read" || t.name === "branch"
+      );
+      return Response.json({ commands: catalog.map(command) });
+    },
+    async run(body, request) {
+      if (
+        request.headers.get(COMMAND_RUN_ID_HEADER) !== runId ||
+        !body || typeof body !== "object" || !("id" in body) ||
+        typeof body.id !== "string" || !("args" in body) ||
+        !("actor" in body) || body.actor !== client.principal
+      ) throw new Error("Missing command or wrong run");
+      const { id, args } = body;
+      const tool = catalog.find((t) => t.name === id);
+      if (!tool && id !== "delete") {
+        throw new Error("Unexpected command");
+      }
+      try {
+        const result = tool?.toolClass === "read"
+          ? await client.readTool(id, args)
+          : await client.callTool(id, args, responseId, 0);
+        if (!("label" in result)) throw new Error("Unexpected proposal");
+        return Response.json({
+          ok: true,
+          id,
+          data: result.value,
+          status: "status" in result ? result.status : "read",
+          reads: [{
+            ref: "row:" + id,
+            revision: null,
+            coverage: { kind: "body" },
+            ifc: result.label,
+          }],
+        });
+      } catch (error) {
+        if (
+          id !== "delete" || !(error instanceof Error) ||
+          error.message !== "Unknown row verb"
+        ) {
+          throw error;
+        }
+        return Response.json({ ok: false, id, code: "refused", reads: [] });
+      }
+    },
+  });
+  const calls = [
+    { name: "list_commands", input: { detail: ["branch"] } },
+    { name: "run_command", input: { command: "members", args: {} } },
+    { name: "run_command", input: { command: "branches", args: {} } },
+    {
+      name: "run_command",
+      input: { command: "branch", args: { position: [...new Uint8Array(8)] } },
+    },
+    { name: "run_command", input: { command: "delete", args: {} } },
+    { name: "run_command", input: { command: "branches", args: {} } },
+  ];
+  const loop = new CfHarnessPromptLoop({
+    model: "fixture",
+    runId,
+    sandboxRuntime: new ScriptedSandbox(),
+    gatewayAuthMode: "none",
+    cfcEnforcementModeOverride: "enforce-strict",
+    allowedToolIds: ["list_commands", "run_command"],
+    loomCommands: { url: host.url, actor: client.principal, runId },
+    modelClient: {
+      providerId: "fixture",
+      complete({ transcript, tools }) {
+        expect(tools.map((t) => t.toolId).sort()).toEqual([
+          "list_commands",
+          "run_command",
+        ]);
+        const results = transcript.filter((m) => m.role === "tool");
+        const turn = results.length;
+        const last = results.at(-1);
+        if (last) {
+          expect(last.toolCallId).toBe(responseId);
+          const result = JSON.parse(last.content);
+          switch (turn) {
+            case 1: {
+              const names = result.entries.map((e: { name: string }) => e.name);
+              expect(names).toEqual(catalog.map((t) => t.name));
+              expect(names).toContain("members");
+              expect(names).toContain("branches");
+              expect(result.entries).toContainEqual(expect.objectContaining({
+                name: "branch",
+                inputSchema: expect.objectContaining({
+                  required: ["position"],
+                }),
+              }));
+              break;
+            }
+            case 2:
+              expect(result.entry.value.data.edits).toContainEqual(
+                expect.objectContaining({
+                  kind: "update",
+                  fields: expect.objectContaining({
+                    subject: [...parseDid(client.issuer)!],
+                  }),
+                }),
+              );
+              break;
+            case 3:
+              expect(result.entry.value.data).toEqual({
+                edits: [],
+                hasMore: false,
+              });
+              break;
+            case 4:
+              expect(result.entry.value.status).toBe("committed");
+              branch = result.entry.value.data;
+              expect(branch).toHaveLength(8);
+              break;
+            case 5:
+              expect(result.outcome).toMatchObject({
+                id: "delete",
+                ok: false,
+                code: "not_granted",
+                hostCode: "refused",
+              });
+              break;
+            case 6:
+              expect(result.entry.value.data.edits).toContainEqual(
+                expect.objectContaining({
+                  kind: "update",
+                  fields: expect.objectContaining({ branch, base: "0" }),
+                }),
+              );
+              break;
+          }
+        }
+        const call = calls[turn];
+        if (!call) {
+          return Promise.resolve({
+            assistant: {
+              role: "assistant",
+              content: "Created one branch. Deletion was refused.",
+            },
+          });
+        }
+
+        return Promise.resolve({
+          assistant: {
+            role: "assistant",
+            content: "",
+            toolCalls: [{
+              id: "row-branch-" + turn,
+              type: "function",
+              function: {
+                name: call.name,
+                arguments: JSON.stringify(call.input),
+              },
+            }],
+          },
+        });
+      },
+    },
+  });
+  const result = await loop.runPrompt({
+    prompt:
+      "Inspect the membership, fork at batch zero, and check the surviving branches.",
+    promptSlotBinding: directPromptSlotBindingFor(runId),
+    onTranscriptEvent({ message }) {
+      if (message.role !== "assistant" || !message.toolCalls?.length) return;
+      expect(message.toolCalls).toHaveLength(1);
+      client.beginTurn();
+      responseId = message.toolCalls[0].id;
+    },
+  });
+  expect(result.modelTurns).toBe(7);
+  expect(result.finalAssistantText).toBe(
+    "Created one branch. Deletion was refused.",
+  );
+  expect(host.requests.map((r) => r.runId)).toEqual(calls.map(() => runId));
+  return Uint8Array.from(branch);
+}
+
 describe("live-delegation", () => {
   it("commits a bounded agent call once and refuses reviewed actions and reads beyond its ceiling", async () => {
     const issuer = new SigningKey(), key = new SigningKey();
     await withDirectory(issuer, async (url, identity) => {
       const target = await create(url, identity, issuer);
-      const start = BigInt(Date.now());
-      const link = issueDelegation(issuer, {
-        kind: "acts-for",
-        delegate: key.did,
-        scope: { ...fullScope, spaces: [target.space], further: false },
-        notBefore: start,
-        expires: start + 10000n,
-      });
-      const agent = {
-        key,
-        directory: target,
-        delegationChain: [link],
-        readBound: [issuer.did],
-      };
-      const ids: string[] = [];
-      const policy: RowObservation = {
-        ceiling: [issuer.did],
-        label(observation) {
-          if (observation.kind === "verb") {
-            ids.push(observation.outcome.clientEventId);
-          }
-          return { confidentiality: [issuer.did] };
-        },
-      };
+      const { agent, link, ids, policy } = delegate(issuer, key, target);
       const app = {
         ...agent,
         directory: { space: target.space, entity: "~root" as const },
@@ -257,6 +487,50 @@ describe("live-delegation", () => {
         await expect(read(members)).rejects.toThrow("Row subscription refused");
       } finally {
         await limited.close();
+      }
+    });
+  });
+
+  it("completes a delegated harness job and leaves one branch after a refused deletion", async () => {
+    const issuer = new SigningKey(), key = new SigningKey();
+    await withDirectory(issuer, async (url, identity) => {
+      const directory = await create(url, identity, issuer);
+      const { agent, ids, policy } = delegate(issuer, key, directory);
+      const client = await connectRowAdapter(url, agent, identity, policy);
+      let branch: Uint8Array;
+      try {
+        branch = await job(client);
+        expect(ids).toEqual([deriveToolCallEventId("row-branch-3", 0).toHex()]);
+      } finally {
+        await client.close();
+      }
+      const reader = await openSession(
+        url,
+        identity,
+        verifyAgentSession({ key: issuer, directory }, [issuer.did]),
+      );
+      try {
+        const view = reader.description.exports.find((e) =>
+          e.name === "branches"
+        )!;
+        const first = await reader.subscribe(view.id, new Uint8Array(), {
+          once: true,
+          window: { cursor: new Uint8Array(), count: 10 },
+        });
+        const rows = decodeRows(first, first.subId, reader.description);
+        const updates = rows.edits.filter((e) => e.kind === "update");
+        expect(updates).toHaveLength(1);
+        expect(rows.hasMore).toBe(false);
+        expect(updates[0].fields.get(1)?.value).toEqual({
+          kind: "bytes",
+          value: branch,
+        });
+        expect(updates[0].fields.get(2)?.value).toEqual({
+          kind: "int",
+          value: 0n,
+        });
+      } finally {
+        await reader.close();
       }
     });
   });

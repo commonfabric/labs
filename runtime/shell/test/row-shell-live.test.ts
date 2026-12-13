@@ -1,31 +1,17 @@
 /** Drives the shell's join and build replacement paths against a native directory. */
 
 import { expect } from "@std/expect";
-import { dirname, fromFileUrl } from "@std/path";
 
-import { sha256 } from "@commonfabric/content-hash";
 import { DeviceIdentity, RowSession } from "@commonfabric/lib-shell/row";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   type Bytes,
-  decodeControl,
-  decodeDescription,
   decodeResolution,
   decodeRows,
   decodeServerMessage,
-  decodeSpaceMessage,
-  encodeControl,
-  encodeDescription,
   encodeMessage,
   encodeResolution,
-  encodeSpaceMessage,
   type EventMessage,
-  genesisSigningBytes,
-  invitationKey,
-  inviteArguments,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
-  spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -34,221 +20,27 @@ import {
   committed,
   receive,
 } from "../../row-client/conformance/matrix.ts";
-import { withServer } from "../../row-client/integration/browser.ts";
-import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
 import {
-  assetPath,
   browserSupport,
-  buildManifest,
+  type buildManifest,
 } from "../../row-client/src/boot/manifest.ts";
 import {
-  authenticateSocket,
-  sessionSocket,
-} from "../../row-client/src/host/transport.ts";
-import {
   decodeDelegation,
-  parseDid,
   SigningKey,
 } from "../../row-client/src/identity/mod.ts";
 import { bootRowShell, type InvitationClient } from "../src/row/mod.ts";
 import { installGlobals } from "./browser-globals.ts";
-
-/** Publishes a minimal replacement inventory for native signing and client verification. */
-async function publish(dir: string) {
-  const text = new TextEncoder();
-  const files = {
-    "index.html": text.encode("<main></main>"),
-    "main.js": text.encode("export {}"),
-    "worker.js": text.encode("postMessage(1)"),
-    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
-  };
-  const manifest = buildManifest(files);
-  const write = async (path: string, bytes: Bytes) => {
-    await Deno.mkdir(dirname(dir + path), { recursive: true });
-    await Deno.writeFile(dir + path, bytes);
-  };
-  for (const file of manifest.files) await write(file.path, files[file.name]);
-  const bytes = text.encode(JSON.stringify(manifest));
-  await write(assetPath("build-manifest.json", sha256(bytes).toHex()), bytes);
-  await write("/build-manifest.json", bytes);
-  return manifest;
-}
-
-/** Installs the conformance root and enables the stock server's delegation provider. */
-async function withDirectory(
-  owner: SigningKey,
-  guest: string,
-  run: (
-    deployment: Deployment,
-    manifest: ReturnType<typeof buildManifest>,
-  ) => Promise<void>,
-) {
-  const dir = await Deno.makeTempDir();
-  try {
-    const { fixture, server } = await buildFixture(
-      dir,
-      fromFileUrl(
-        new URL("../../core/server/tests/driver.rs", import.meta.url),
-      ),
-    );
-    const installed = await new Deno.Command(fixture, { cwd: dir }).output();
-    expect(installed.success).toBe(true);
-    const seed = crypto.getRandomValues(new Uint8Array(32));
-    const identity = new SigningKey(seed).did;
-    const peer = new SigningKey().did;
-    const manifest = await publish(dir + "/public");
-    await Deno.writeFile(dir + "/seed", seed, { mode: 0o600 });
-    await Deno.writeFile(
-      dir + "/pair",
-      crypto.getRandomValues(new Uint8Array(32)),
-      { mode: 0o600 },
-    );
-    await Deno.writeTextFile(dir + "/revocations", "[]");
-    await Deno.writeTextFile(
-      dir + "/creation.json",
-      JSON.stringify({
-        creators: { [owner.did]: 1 },
-        plans: ["root.plan"],
-        invitation_lifetime_ms: 120000,
-        invitation_by_secret: true,
-      }),
-    );
-    await Deno.writeTextFile(
-      dir + "/server.json",
-      JSON.stringify({
-        listen: "127.0.0.1:0",
-        server: identity,
-        principals: [owner.did, guest],
-        static_dir: dir + "/public",
-        spaces: [],
-        plans_dir: dir,
-        known_peers: { [peer]: "127.0.0.1:0" },
-        peer_secrets: { [peer]: dir + "/pair" },
-        peer_homes: [{
-          issuer: guest,
-          peer,
-          generation: 0,
-          journal: dir + "/revocations",
-        }],
-      }),
-    );
-
-    await withServer(
-      server,
-      ["--compile-mode", "in-process", dir + "/server.json"],
-      (host) => run({ url: "http://" + host, identity }, manifest),
-      { CF_ROW_SIGNING_SEED_FILE: dir + "/seed" },
-    );
-  } finally {
-    await Deno.remove(dir, { recursive: true });
-  }
-}
-
-type Deployment = { url: string; identity: string };
-
-/** Keeps each WebSocket alive through its final delivery and close event. */
-async function connect({ url, identity }: Deployment) {
-  const socket = await sessionSocket(url, identity);
-  socket.binaryType = "arraybuffer";
-  const closed = Promise.withResolvers<void>();
-  socket.onclose = () => closed.resolve();
-  return {
-    socket,
-    async [Symbol.asyncDispose]() {
-      socket.close();
-      await closed.promise;
-    },
-  };
-}
-
-async function receipt(socket: WebSocket) {
-  const frame = decodeServerMessage(await receive(socket));
-  if (frame.kind !== "frame") {
-    throw new Error("Expected receipt, got " + frame.kind);
-  }
-  expect(frame.outcomes).toHaveLength(1);
-  return frame;
-}
-
-async function invite(deployment: Deployment, key: SigningKey) {
-  await using owner = await connect(deployment);
-  const { socket } = owner;
-  await authenticateSocket(socket, { key, identity: deployment.identity });
-  const signer = new SigningKey();
-  const space = parseDid(signer.did)!.toHex();
-  const genesis = {
-    space,
-    firstOwner: parseDid(key.did)!.toHex(),
-    root: "01".repeat(32),
-    createdAtMs: BigInt(Date.now()),
-  };
-  socket.send(encodeSpaceMessage({
-    kind: "create",
-    requestId: 1,
-    genesis: {
-      ...genesis,
-      signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
-    },
-  }));
-  const reply = decodeSpaceMessage(await receive(socket));
-  if (reply.kind !== "created" || reply.result.kind !== "created") {
-    throw new Error("Space creation refused");
-  }
-  const instance = reply.result.spaceInstance;
-  const verbId = spaceVerbs.invite;
-  socket.send(
-    encodeSpaceMessage({ kind: "review", space, verbId, requestId: 2 }),
-  );
-  const review = decodeSpaceMessage(await receive(socket));
-  if (review.kind !== "nonce") throw new Error("Missing review nonce");
-  const id = crypto.getRandomValues(new Uint8Array(16));
-  // A nonmember cannot resolve `~space`. The fixture prefixes the random
-  // secret with the instance ID so the link alone routes redemption.
-  const secret = Uint8Array.of(
-    ...Uint8Array.fromHex(instance),
-    ...crypto.getRandomValues(new Uint8Array(32)),
-  );
-  const args = inviteArguments({
-    id,
-    secret,
-    uses: 1,
-    role: 2,
-    note: "Join as writer",
-    expiresAtMs: BigInt(Date.now() + 60000),
-  });
-  const signed = spaceReviewSigningBytes({
-    space,
-    verbId,
-    arguments: args,
-    nonce: review.nonce,
-    gestureTimeMs: BigInt(Date.now()),
-    surface: "shell",
-  });
-  const clientEventId = crypto.getRandomValues(new Uint8Array(32)).toHex();
-  socket.send(encodeMessage({
-    kind: "event",
-    space,
-    instance,
-    handler: verbId,
-    clientEventId,
-    createdAtMs: Date.now(),
-    arguments: args,
-    evidence: spaceReviewEvidence(signed, key.sign(signed)),
-    sessionValues: new Uint8Array(),
-    dependencies: [],
-  }));
-  expect((await receipt(socket)).outcomes[0]).toMatchObject({
-    kind: "committed",
-    clientEventId,
-  });
-  const address = "cf://" + new URL(deployment.url).host + "/" + signer.did +
-    "/~space";
-  const url = new URL("/row/join", deployment.url);
-  url.searchParams.set("address", address);
-  url.searchParams.set("invite", id.toHex());
-  url.hash = secret.toBase64({ alphabet: "base64url", omitPadding: true });
-  return url;
-}
+import { invite, withDirectory } from "./row-shell-directory.ts";
+import {
+  connect,
+  type Deployment,
+  open,
+  receipt,
+  redeem,
+  resolveRoot,
+  type Root,
+  type Target,
+} from "./row-shell-wire.ts";
 
 /** Records every storage write, including transient ones. */
 function storage() {
@@ -300,23 +92,6 @@ async function link(disk: ReturnType<typeof storage>, seed: Bytes) {
   }
   seed.fill(0);
   return device;
-}
-
-async function open(
-  socket: WebSocket,
-  identity: string,
-  device: DeviceIdentity,
-  core = browserSupport,
-) {
-  const challenge = decodeControl(await receive(socket));
-  if (challenge.kind !== "challenge") throw new Error("Missing challenge");
-  const proof = device.open(new URL(socket.url), identity, challenge, core);
-  expect(proof.message.signingKey).not.toBe(device.principal);
-  expect(proof.message.chain).toHaveLength(1);
-  socket.send(encodeControl(proof.message));
-  const reply = decodeControl(await receive(socket));
-  if (reply.kind === "welcome") proof.accept(reply);
-  return reply;
 }
 
 /** The shell receives the same trusted click notification as a browser button. */
@@ -403,40 +178,6 @@ async function joinPage(
   expect(calls).toBe(1);
   expect(children.some((c) => c.textContent === "Joined")).toBe(true);
 }
-
-type Target = { space: string; instance: string; address: string };
-
-async function resolveRoot(socket: WebSocket, invitation: Target) {
-  socket.send(
-    encodeResolution({
-      kind: "resolve",
-      requestId: 1,
-      address: invitation.address.replace(/~space$/, "~root"),
-    }),
-  );
-  const resolved = decodeResolution(await receive(socket));
-  if (
-    resolved.kind !== "resolved" || resolved.result.kind !== "found" ||
-    resolved.result.target.kind !== "instance"
-  ) throw new Error("Root unavailable");
-  const { entity: instance, space, target } = resolved.result;
-  expect(instance).not.toBe(invitation.instance);
-  expect(space).toBe(invitation.space);
-  socket.send(
-    encodeDescription({ kind: "describe", requestId: 2, space, instance }),
-  );
-  const description = decodeDescription(await receive(socket));
-  if (description.kind !== "described") throw new Error("Missing description");
-  expect(description.planHash).toBe(target.plan);
-  const view = description.exports.find((e) => e.kind === "view");
-  const add = description.exports.find((e) =>
-    e.kind === "verb" && e.name === "add"
-  );
-  if (!view || !add) throw new Error("Missing root exports");
-  return { space, instance, description, view: view.id, handler: add.id };
-}
-
-type Root = Awaited<ReturnType<typeof resolveRoot>>;
 
 async function baseline(
   socket: WebSocket,
@@ -618,7 +359,7 @@ describe("row-shell-live", () => {
         const { space } = parseAddressStrict(request.address);
         if (!space) throw new Error("Missing invitation space");
         expect(request.verb).toBe("redeem");
-        const { invitationId, secret } = request.arguments;
+        const { secret } = request.arguments;
         consumed = secret;
         await using guest = await connect(deployment);
         const { socket } = guest;
@@ -638,28 +379,7 @@ describe("row-shell-live", () => {
           requestId: 9,
           result: { kind: "notFound" },
         });
-        target = {
-          space: parseDid(space)!.toHex(),
-          instance: secret.subarray(0, 32).toHex(),
-          address: request.address,
-        };
-        socket.send(
-          encodeMessage({
-            kind: "event",
-            space: target.space,
-            instance: target.instance,
-            handler: spaceVerbs.redeem,
-            clientEventId: request.clientEventId,
-            createdAtMs: Date.now(),
-            dependencies: [],
-            sessionValues: new Uint8Array(),
-            arguments: invitationKey(Uint8Array.fromHex(invitationId), secret),
-          }),
-        );
-        expect((await receipt(socket)).outcomes[0]).toMatchObject({
-          kind: "committed",
-          clientEventId: request.clientEventId,
-        });
+        target = await redeem(socket, space, request);
         const root = await resolveRoot(socket, target);
         expect((await baseline(socket, root, 1)).counts).toEqual([]);
       });
