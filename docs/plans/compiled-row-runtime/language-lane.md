@@ -292,25 +292,32 @@ and L.9 needs L.8. L.11 needs L.2 and the Cargo workspace of
 - **Files owned.** `runtime/core/compiler/`, apart from `src/lower/`,
   `src/flow/`, and `src/bundle/`, which [M7](m7-compiler.md) owns. Until
   M7.10, a bundle is read by a helper in this package's tests.
-- **Rules.** A third-party crate parses and resolves scopes and does
-  nothing else, and it is pinned to an exact version (PLAN-93). The
-  language's table is one table in this crate, and the crate's program
-  prints it (PLAN-5). The checker rejects what its rules cannot type and
-  never substitutes a wider type (LANG-99). Each `match` over syntax
-  kinds names every kind (PLAN-62). No input makes the crate panic or
-  overflow its stack (PLAN-94).
-- **Tests.** T-LANG-20 and T-LANG-21, written first. T-LANG-4, and the
+- **Rules.** A third-party crate parses and resolves scopes and does nothing
+  else, and it is pinned to an exact version (PLAN-93). The language's table is
+  one table in this crate, and the crate's program prints it (PLAN-5). The
+  crate's program also prints the type the checker gives each exported
+  declaration, each derived value, and each handler's event and state, as a
+  plan type. The checker rejects what its rules cannot type and never
+  substitutes a wider type (LANG-99). Each `match` over syntax kinds names
+  every kind (PLAN-62). No input makes the crate panic or overflow its stack
+  (PLAN-94).
+- **Tests.** T-LANG-20 and T-LANG-21, written first. T-LANG-20 compares
+  TypeScript's types with the types the program prints, because this
+  package emits no plan, and [M7.1](m7-compiler.md) repeats the
+  comparison against the types in each emitted plan. T-LANG-4, and the
   compile errors of T-LANG-17. The parts of T-PLAN-1 and T-PLAN-4 that
   need no lowering. T-PLAN-24's generator of arbitrary bytes and its lint.
 - **Out of scope.** Lowering, the flow check, bundles from files, and
   compiling in a server, which are M7's.
 - **Done when.** L.1's four patterns and L.10's sources pass with no
-  report, and T-LANG-20 holds over them and over every fixture.
+  report, and T-LANG-20 holds over them and over every fixture, on the
+  types the checker prints.
 
 ## Gate
 
 - The compiler's checker accepts the four workload patterns and the chat
-  extensions, and agrees with the TypeScript compiler on them (T-LANG-20).
+  extensions, and the types it prints agree with the TypeScript compiler
+  on them (T-LANG-20).
 - The static flow check passes T-PLAN-19's three acceptance cases,
   T-PLAN-20, and T-PLAN-22, and its records over the tree exist.
 - The four workload patterns and the chat extensions of L.10 are written
