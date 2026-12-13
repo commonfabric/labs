@@ -102,7 +102,7 @@ export async function withDirectory(
     );
     const config = {
       server: identity,
-      principals: [owner.did, guest],
+      principals: [...new Set([owner.did, guest])],
       static_dir: dir + "/public",
       known_peers: { [peer]: "127.0.0.1:0" },
       peer_secrets: { [peer]: dir + "/pair" },
@@ -190,12 +190,7 @@ export async function invite(deployment: Deployment, key: SigningKey) {
   const review = decodeSpaceMessage(await receive(socket));
   if (review.kind !== "nonce") throw new Error("Missing review nonce");
   const id = crypto.getRandomValues(new Uint8Array(16));
-  // A nonmember cannot resolve `~space`. The fixture prefixes the random
-  // secret with the instance ID so the link alone routes redemption.
-  const secret = Uint8Array.of(
-    ...Uint8Array.fromHex(instance),
-    ...crypto.getRandomValues(new Uint8Array(32)),
-  );
+  const secret = crypto.getRandomValues(new Uint8Array(32));
   const args = inviteArguments({
     id,
     secret,
@@ -234,6 +229,21 @@ export async function invite(deployment: Deployment, key: SigningKey) {
   const url = new URL("/row/join", deployment.url);
   url.searchParams.set("address", address);
   url.searchParams.set("invite", id.toHex());
+  url.searchParams.set("instance", instance);
   url.hash = secret.toBase64({ alphabet: "base64url", omitPadding: true });
   return url;
+}
+
+/** Decodes the compiler output through the pinned Rust IR crate. */
+export async function checkSender(dir: string) {
+  const { fixture } = await buildFixture(
+    dir,
+    fromFileUrl(new URL("./row-interface.rs", import.meta.url)),
+  );
+  const result = await new Deno.Command(fixture, {
+    args: [dir + "/root.plan"],
+    stderr: "inherit",
+  }).output();
+  expect(result.success).toBe(true);
+  return Number(new TextDecoder().decode(result.stdout));
 }

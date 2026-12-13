@@ -40,6 +40,7 @@ const SHELL_PORT = parseInt(
 const config: Config = {
   entries: [
     { in: "src/index.ts", out: "scripts/index" },
+    { in: "src/row/entry.ts", out: "scripts/row" },
     // KaTeX and its layout rules, which cf-code-editor imports as
     // `cf-katex-render` the first time an editor draws math. The name is left
     // external below and `public/index.html` maps it to this script, so the

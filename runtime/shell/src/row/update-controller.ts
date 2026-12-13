@@ -42,7 +42,7 @@ export function showUnconfirmed(
 }
 
 /** Shell services constructed only for ordinary, authenticated navigation. */
-interface Runtime {
+export interface Runtime {
   device: DeviceIdentity;
   deployment: Deployment;
   peer: Omit<RecoveryPeer, "warn">;
@@ -57,28 +57,16 @@ interface Runtime {
 export async function bootRowShell(
   invitations: InvitationClient,
   start: () => Promise<Runtime>,
+  initialUrl?: string,
 ) {
-  if (mountJoinPage(invitations)) return;
+  if (mountJoinPage(invitations, initialUrl)) return;
   const current = readLocation(new URL(location.href));
   const runtime = await start();
-  const { peer, deployment, device, host } = runtime;
-  const tab = history.state?.cfTab ?? crypto.randomUUID();
-  history.replaceState({ cfTab: tab }, "");
-  const session = new RowSession(deployment, device.principal, tab, {
-    connect: (principal) => peer.connect(principal),
-    subscribeFresh: (space) => peer.subscribeFresh(space),
-    send: (bytes) => peer.send(bytes),
-    discard: (space, reason) => peer.discard(space, reason),
-    replace: (build) => peer.replace(build),
-    warn: showUnconfirmed,
-  });
-  const stop = runtime.listen(session);
-  globalThis.addEventListener("pagehide", () => {
-    session.close();
-    stop();
-  }, { once: true });
-  await session.boot();
+  const session = await startSession(runtime);
   runtime.display(current);
+  const { host, device } = runtime;
+  const tab = history.state.cfTab;
+
   if (current.embed && host) {
     const detach = attachHost(host.origin, {
       ...host,
@@ -95,5 +83,27 @@ export async function bootRowShell(
     });
     globalThis.addEventListener("pagehide", detach, { once: true });
   }
+  return session;
+}
+
+/** Installs the update controller before a deployment can refuse the open. */
+export async function startSession(runtime: Runtime) {
+  const { peer, deployment, device } = runtime;
+  const tab = history.state?.cfTab ?? crypto.randomUUID();
+  history.replaceState({ cfTab: tab }, "");
+  const session = new RowSession(deployment, device.principal, tab, {
+    connect: (principal) => peer.connect(principal),
+    subscribeFresh: (space) => peer.subscribeFresh(space),
+    send: (bytes) => peer.send(bytes),
+    discard: (space, reason) => peer.discard(space, reason),
+    replace: (build) => peer.replace(build),
+    warn: showUnconfirmed,
+  });
+  const stop = runtime.listen(session);
+  globalThis.addEventListener("pagehide", () => {
+    session.close();
+    stop();
+  }, { once: true });
+  await session.boot();
   return session;
 }

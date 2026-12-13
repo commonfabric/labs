@@ -7,6 +7,7 @@ import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
 
 import { InboxNotice, NoteCard, SpaceDetails, TaskCard } from "./cards.tsx";
 import {
+  acceptOffer,
   addFavorite,
   addJournalEntry,
   addSpace,
@@ -15,6 +16,7 @@ import {
   chooseProfile,
   createPiece,
   createProfile,
+  dismissOffer,
   editProfileName,
   editQuery,
   editSpaceLabel,
@@ -25,11 +27,16 @@ import {
   filterKind,
   filterMembership,
   type HomeInput,
+  join,
+  leave,
   matches,
+  offer,
   openSpace,
   pin,
+  recordSpace,
   registerSharedSpace,
   removeFavorite,
+  removeMembership,
   removeSharedSpace,
   removeSpace,
   renameProfile,
@@ -87,7 +94,43 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const inactive: string =
     "display:block;padding:8px 12px;border-radius:8px;background-color:white;color:#475963;font-weight:500;cursor:pointer;border:1px solid transparent;transition:box-shadow 120ms;font-family:system-ui";
 
+  const activeOffers = state.offers.filter((row) =>
+    viewer === state.owner && !state.choices.some((c) => c.delivery === row)
+  );
   return {
+    spaces: state.spaces.filter((row) =>
+      viewer === state.owner && row.membershipId !== ""
+    ).map((row) => ({
+      did: row.did,
+      membershipId: row.membershipId,
+      name: row.name,
+      role: row.role,
+    })),
+    pendingRuns: state.protocolRuns.filter((row) =>
+      viewer === state.owner && !row.complete
+    ).map((row) => ({
+      run: row,
+      kind: row.kind,
+      did: row.did,
+      instance: row.instance,
+      invitationId: row.invitationId,
+      membershipId: row.membershipId,
+      needsSecret: row.needsSecret,
+    })),
+    activeOffers: activeOffers.map((row) => ({
+      delivery: row,
+      did: row.did,
+      instance: row.instance,
+      invitationId: row.invitationId,
+      note: row.note,
+    })),
+    acceptOffer: acceptOffer(state),
+    dismissOffer: dismissOffer(state),
+    join: join(state),
+    leave: leave(state),
+    offer: offer(state),
+    recordSpace: recordSpace(state),
+    removeMembership: removeMembership(state),
     registerSharedSpace: registerSharedSpace(state),
     changeSharedSpaceMembership: archive,
     retitleSharedSpace: retitleSharedSpace(state),
@@ -141,6 +184,11 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
               {state.tab === "spaces" && (
                 <section style="display:flex;flex-direction:column;gap:14px;padding:20px 24px">
                   <h2 style="margin:0;font-size:19px">My Spaces</h2>
+                  {activeOffers.map((item) => (
+                    <p>
+                      Invitation · {item.note} · {item.did}
+                    </p>
+                  ))}
                   {state.spaces.length === 0 && (
                     <p style="color:#536969;font-style:italic;text-align:center">
                       No spaces yet. Create one below.
@@ -174,14 +222,18 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                             {space.name === "" ? space.did : space.name}
                           </button>
                         )}
-                      <button
-                        type="button"
-                        style="cursor:pointer;font-family:inherit;background-color:white;border:0;color:#606068;padding:6px 10px"
-                        aria-label="Remove space"
-                        onClick={() => drop({ space })}
-                      >
-                        ✕
-                      </button>
+                      {space.membershipId !== ""
+                        ? <span>{space.role}</span>
+                        : (
+                          <button
+                            type="button"
+                            style="cursor:pointer;font-family:inherit;background-color:white;border:0;color:#606068;padding:6px 10px"
+                            aria-label="Remove space"
+                            onClick={() => drop({ space })}
+                          >
+                            ✕
+                          </button>
+                        )}
                     </div>
                   ))}
                   {state.selected !== "" && state.spaces.some((row) =>

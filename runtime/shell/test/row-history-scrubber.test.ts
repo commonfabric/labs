@@ -150,6 +150,18 @@ describe("HistoryScrubberController", () => {
     expect([...saved.keys()]).toEqual([13n]);
   });
 
+  it("keeps the selected branch editable after declining recovery", async () => {
+    const { controller, click, calls, views, saved } = fixture();
+    await controller.connect();
+    await controller.scrub(3n);
+    await controller.recover(() => false);
+    expect(views).toEqual([undefined, 11n]);
+    await click();
+    expect(calls).toEqual([11n]);
+    await controller.disconnect();
+    expect([...saved.keys()]).toEqual([11n]);
+  });
+
   it("keeps main active and hides controls on a refused history read", async () => {
     const { controller, client, views } = fixture();
     client.history = () => Promise.reject(new RowUnavailable("not-found"));
@@ -171,7 +183,7 @@ describe("HistoryScrubberController", () => {
       const secret = Uint8Array.fromBase64(invitation.hash.slice(1), {
         alphabet: "base64url",
       });
-      const instance = secret.slice(0, 32).toHex();
+      const instance = invitation.searchParams.get("instance")!;
       const driver = await RowDriver.connectDirectory(
         deployment.url,
         writer,

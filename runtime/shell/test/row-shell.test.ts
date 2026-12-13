@@ -5,7 +5,6 @@ import {
   hostChannel,
   hostProofBytes,
 } from "@commonfabric/lib-shell/row";
-import { deriveProtocolEventId } from "@commonfabric/pattern-language/home-steps";
 import {
   type Bytes,
   decodeSpaceMessage,
@@ -204,7 +203,7 @@ function invitations() {
       wire.push(structuredClone(request));
       return Promise.resolve(terms);
     },
-    redeem(request) {
+    join(request) {
       buffers.push(request.arguments.secret);
       wire.push(structuredClone(request));
       return Promise.resolve();
@@ -423,17 +422,8 @@ describe("Row shell browser", () => {
     expect(wire).toEqual([]);
     expect(page.requests).toEqual([]);
     await join.onclick!({ isTrusted: true });
-    const clientEventId = deriveProtocolEventId(
-      Uint8Array.fromHex(invitationId),
-      "redeem",
-    ).toHex();
-    expect(clientEventId).toBe(
-      "38ed2a1eafa289c2933e2938da4e1fcd1b2abf46e62f4101a4c2b8df7ea815ce",
-    );
     expect(wire).toEqual([{
-      verb: "redeem",
       address,
-      clientEventId,
       arguments: { invitationId, secret },
     }]);
     expect(buffers[0]).toEqual(new Uint8Array(secret.length));
@@ -447,7 +437,7 @@ describe("Row shell browser", () => {
     const { client, wire, buffers, terms } = invitations();
     const join = consumeRowJoin({
       ...client,
-      redeem: () => Promise.reject(new Error(fragment)),
+      join: () => Promise.reject(new Error(fragment)),
     })!;
     expect(page.location.hash).toBe("");
     expect(await join.preview()).toEqual(terms);

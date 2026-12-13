@@ -1,0 +1,186 @@
+/** Boots the production HTML in Chrome against a signed native directory. */
+
+import { expect } from "@std/expect";
+import { dirname } from "@std/path";
+
+import {
+  encodeControl,
+  type EndSession,
+} from "@commonfabric/row-client/protocol";
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { chrome, run } from "../../row-client/integration/browser.ts";
+import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { rowLocation } from "../src/row/location.ts";
+import { invite, publishFiles, withDirectory } from "./row-shell-directory.ts";
+
+const encode = (s: string) => new TextEncoder().encode(s);
+
+/** The replacement marker is served only as part of the verified build. */
+function replacement(dir: string) {
+  return publishFiles(dir, {
+    "index.html": encode("<main></main>"),
+    "main.js": encode('document.body.textContent = "Replacement running";'),
+    "worker.js": encode("postMessage(1)"),
+    "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
+  });
+}
+
+/** Serves the browser module and production bootstrap at the test routes. */
+async function install(dir: string, ...routes: URL[]) {
+  const source = await run(Deno.execPath(), [
+    "bundle",
+    "--platform",
+    "browser",
+    "runtime/shell/src/row/entry.ts",
+  ]);
+  const html = await Deno.readTextFile(
+    new URL("../public/index.html", import.meta.url),
+  );
+  await Deno.mkdir(dir + "/scripts");
+  await Deno.writeTextFile(dir + "/scripts/row.js", source);
+  await Deno.writeTextFile(dir + "/index.html", html);
+  for (const url of routes) {
+    const path = dir + decodeURIComponent(url.pathname);
+    await Deno.mkdir(dirname(path), { recursive: true });
+    await Deno.symlink(dir + "/index.html", path);
+  }
+}
+
+describe("Shipped row shell", () => {
+  it("opens the owner's member, source and history panels on a signed space", async () => {
+    const seed = crypto.getRandomValues(new Uint8Array(32));
+    const owner = new SigningKey(seed);
+    await withDirectory(owner, owner.did, async (server, _, dir) => {
+      const link = await invite(server, owner);
+      const address = link.searchParams.get("address")!.replace(
+        /~space$/,
+        "~root",
+      );
+      const route = rowLocation(link, {
+        address,
+        embed: false,
+        panel: "members",
+      });
+      await install(dir, route);
+      const path = dirname(dir) + "/identity.key";
+      await Deno.writeFile(path, seed, { mode: 0o600 });
+      await chrome(async (page) => {
+        await page.goto(route.href);
+        await page.getByLabel("Identity key file").setInputFiles(path);
+        await page.getByRole("button", { name: "Withdraw" }).waitFor();
+        expect(await page.locator("main").innerText()).toContain(
+          "Join as writer",
+        );
+        await page.getByRole("link", { name: "Inspector" }).click();
+        await page.getByRole("button", { name: "Show source history" })
+          .waitFor();
+        await page.getByRole("link", { name: "History" }).click();
+        await page.getByLabel("History position").waitFor();
+      });
+    });
+  });
+
+  for (
+    const end of [
+      { kind: "refused", reason: "update-required", features: [] },
+      { kind: "closing", reason: "features" },
+    ] satisfies EndSession[]
+  ) {
+    it(
+      "loads the verified build on " + end.kind + " " + end.reason,
+      async () => {
+        const owner = new SigningKey();
+        const seed = crypto.getRandomValues(new Uint8Array(32));
+        const guest = new SigningKey(seed);
+        await withDirectory(owner, guest.did, async (server, _, dir) => {
+          const invitation = await invite(server, owner);
+          await chrome(async (page) => {
+            page.setDefaultTimeout(10000);
+            const errors: string[] = [];
+            page.on("pageerror", (error) => errors.push(error.message));
+            const state = {
+              address: invitation.searchParams.get("address")!.replace(
+                /~space$/,
+                "~root",
+              ),
+              embed: false,
+            };
+            await install(dir, invitation, rowLocation(invitation, state));
+            // Preserve the real server's challenge, origin and subprotocol.
+            // Substitute a refusal at welcome or end the authenticated session.
+            await page.addInitScript(({ refuse, control }) => {
+              const Native = globalThis.WebSocket;
+              globalThis.WebSocket = class extends Native {
+                constructor(url: string | URL, protocols?: string | string[]) {
+                  super(url, protocols);
+                  const finish = () =>
+                    this.dispatchEvent(
+                      new MessageEvent("message", {
+                        data: Uint8Array.from(control).buffer,
+                      }),
+                    );
+                  if (refuse) {
+                    this.addEventListener("message", (event) => {
+                      if (new Uint8Array(event.data)[5] === 15) {
+                        event.stopImmediatePropagation();
+                        finish();
+                      }
+                    });
+                  } else {
+                    globalThis.addEventListener("end-session", finish, {
+                      once: true,
+                    });
+                  }
+                }
+              };
+            }, {
+              refuse: end.kind === "refused",
+              control: [...encodeControl(end)],
+            });
+            let sockets = 0;
+            page.on("websocket", () => sockets++);
+            await page.goto(invitation.href);
+            await page.getByText("Join a space").waitFor();
+            expect(page.url()).toBe(server.url + "/row/join");
+            expect(sockets).toBe(0);
+            const location = rowLocation(invitation, state).href;
+            if (end.kind === "closing") {
+              await page.getByRole("button", { name: "Preview invitation" })
+                .click();
+            } else {
+              await page.goto(location);
+            }
+            const path = dirname(dir) + "/identity.key";
+            await Deno.writeFile(path, seed, { mode: 0o600 });
+            await page.getByLabel("Identity key file").setInputFiles(path);
+            if (end.kind === "closing") {
+              await page.getByText(/Join as writer|Invitation unavailable/)
+                .waitFor();
+              expect(await page.locator("pre").innerText()).toContain(
+                "Role writer",
+              );
+              expect(await page.evaluate(() => JSON.stringify(localStorage)))
+                .not.toContain(invitation.hash.slice(1));
+              await page.goto(location);
+              await page.getByText("Address not found").waitFor();
+              expect(await page.getByRole("link", { name: "History" }).count())
+                .toBe(1);
+              await page.evaluate(() =>
+                dispatchEvent(new Event("end-session"))
+              );
+            }
+            await page.getByText("Replacement running").waitFor();
+            expect(
+              await page.evaluate(() => history.state.cfUpdate),
+            ).toBeUndefined();
+            expect(
+              await page.evaluate(() => typeof history.state.cfTab),
+            ).toBe("string");
+            expect(errors).toEqual([]);
+          });
+        }, replacement);
+      },
+    );
+  }
+});

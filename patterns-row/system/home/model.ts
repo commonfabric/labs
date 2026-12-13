@@ -1,10 +1,12 @@
 /** Owner-checked actions and the private rows shared across Home panels. */
 
 import {
+  type AdmitsSender,
   type Confidential,
   type CurrentPrincipal,
   type Default,
   handler,
+  type MaxConfidentiality,
   type PerSession,
   type PerSpace,
   type PerUser,
@@ -37,6 +39,8 @@ type Draft = PerSession<Private<Default<string, "">>>;
 type Edit = { detail: { value: string } };
 
 interface Space {
+  membershipId: string;
+  role: string;
   name: string;
   did: string;
 }
@@ -76,6 +80,9 @@ interface HomeInput {
   tag: Draft;
 
   owner: Principal;
+  protocolRuns: PerSpace<Private<Default<ProtocolRun[], []>>>;
+  choices: PerSpace<Private<Default<{ delivery: Offer }[], []>>>;
+  offers: MaxConfidentiality<Default<Offer[], []>, readonly []>;
   spaces: PerSpace<Private<Default<Space[], []>>>;
   defaultAppUrl: Preference;
   tab: PerSession<Private<Default<string, "spaces">>>;
@@ -92,6 +99,158 @@ function requireOwner(owner: Principal, issuer: Principal): void {
     throw new Error("Only the Home owner can make this change.");
   }
 }
+
+/** A durable intent. The row reference identifies every step of this run. */
+interface ProtocolRun {
+  kind: string;
+  did: string;
+  instance: string;
+  invitationId: string;
+  needsSecret: boolean;
+  membershipId: string;
+  complete: boolean;
+}
+
+/** Delivery from an authenticated sender, awaiting the owner's choice. */
+interface Offer {
+  fromPrincipal: Principal;
+  did: string;
+  instance: string;
+  invitationId: string;
+  note: string;
+}
+
+/** The membership seen at the beginning guards a delayed directory write. */
+type Directory = Pick<HomeInput, "owner" | "protocolRuns" | "spaces">;
+
+const join = handler<
+  { did: string; instance: string; invitationId: string; needsSecret: boolean },
+  Directory
+>(({ did, instance, invitationId, needsSecret }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const row = state.spaces.find((r) => r.did === did);
+  state.protocolRuns.push({
+    kind: "join",
+    did,
+    instance,
+    invitationId,
+    needsSecret,
+    membershipId: row === undefined ? "" : row.membershipId,
+    complete: false,
+  });
+});
+
+const leave = handler<
+  { did: string; instance: string; membershipId: string },
+  Directory
+>(({ did, instance, membershipId }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const row = state.spaces.find((r) => r.did === did);
+  if (
+    membershipId === "" || row === undefined ||
+    row.membershipId !== membershipId
+  ) {
+    throw new Error("Membership changed");
+  }
+  state.protocolRuns.push({
+    kind: "leave",
+    did,
+    instance,
+    membershipId,
+    invitationId: "",
+    needsSecret: false,
+    complete: false,
+  });
+});
+
+// A sender can append without learning whether any other offer exists.
+const offer = handler<
+  AdmitsSender<
+    { did: string; instance: string; invitationId: string; note: string }
+  >,
+  Pick<HomeInput, "offers">
+>(({ did, instance, invitationId, note }, state, { issuer }) => {
+  state.offers.push({
+    fromPrincipal: issuer,
+    did,
+    instance,
+    invitationId,
+    note,
+  });
+});
+
+const acceptOffer = handler<
+  { delivery: Offer },
+  Pick<HomeInput, "owner" | "choices" | "offers" | "spaces" | "protocolRuns">
+>(({ delivery }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const item = state.offers.find((r) => r === delivery);
+  if (
+    item === undefined || state.choices.some((c) => c.delivery === delivery)
+  ) return;
+  state.choices.push({ delivery });
+  const row = state.spaces.find((r) => r.did === item.did);
+  state.protocolRuns.push({
+    kind: "join",
+    did: item.did,
+    instance: item.instance,
+    invitationId: item.invitationId,
+    needsSecret: false,
+    membershipId: row === undefined ? "" : row.membershipId,
+    complete: false,
+  });
+});
+
+const dismissOffer = handler<
+  { delivery: Offer },
+  Pick<HomeInput, "owner" | "choices" | "offers">
+>(({ delivery }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const item = state.offers.find((r) => r === delivery);
+  if (
+    item !== undefined && !state.choices.some((c) => c.delivery === delivery)
+  ) state.choices.push({ delivery });
+});
+
+// Commit the directory change and completion together. The entry identifier
+// comes from the target's `me` view and survives role changes (SHARE-21).
+const recordSpace = handler<
+  { run: ProtocolRun; membershipId: string; role: string },
+  Directory
+>(({ run, membershipId, role }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const intent = state.protocolRuns.find((r) => r === run);
+  if (intent === undefined || intent.complete || intent.kind !== "join") return;
+  if (membershipId === "" || role === "") throw new Error("Missing membership");
+  const row = state.spaces.find((r) => r.did === intent.did);
+  if (row === undefined) {
+    state.spaces.push({ did: intent.did, name: "", membershipId, role });
+  } else if (
+    row.membershipId === intent.membershipId ||
+    row.membershipId === membershipId
+  ) {
+    row.membershipId = membershipId;
+    row.role = role;
+  }
+  intent.complete = true;
+});
+
+const removeMembership = handler<
+  { run: ProtocolRun; membershipId: string },
+  Directory
+>(({ run, membershipId }, state, { issuer }) => {
+  requireOwner(state.owner, issuer);
+  const intent = state.protocolRuns.find((r) => r === run);
+  if (
+    intent === undefined || intent.complete || intent.kind !== "leave" ||
+    intent.membershipId !== membershipId
+  ) return;
+  const row = state.spaces.find((r) => r.did === intent.did);
+  if (row !== undefined && row.membershipId === membershipId) {
+    state.spaces.remove(row);
+  }
+  intent.complete = true;
+});
 
 const selectTab = handler<{ tab: string }, Pick<HomeInput, "owner" | "tab">>(
   ({ tab }, state, { issuer }) => {
@@ -124,8 +283,9 @@ const addSpace = handler<
   const row = state.spaces.find((r) =>
     r.did === did && (did !== "" || r.name === label)
   );
-  if (row === undefined) state.spaces.push({ did, name: label });
-  else if (label !== "") row.name = label;
+  if (row === undefined) {
+    state.spaces.push({ did, name: label, membershipId: "", role: "" });
+  } else if (label !== "") row.name = label;
 });
 
 const renameSpace = handler<
@@ -144,7 +304,7 @@ const removeSpace = handler<
 >(({ space }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const row = state.spaces.find((r) => r === space);
-  if (row !== undefined) state.spaces.remove(row);
+  if (row !== undefined && row.membershipId === "") state.spaces.remove(row);
 });
 
 const adoptSpace = handler<
@@ -429,6 +589,7 @@ const editThought = handler<Edit, Pick<HomeInput, "owner" | "thought">>(
 
 export type { HomeInput };
 export {
+  acceptOffer,
   addFavorite,
   addJournalEntry,
   addSpace,
@@ -437,6 +598,7 @@ export {
   chooseProfile,
   createPiece,
   createProfile,
+  dismissOffer,
   editProfileName,
   editQuery,
   editSpaceLabel,
@@ -446,10 +608,15 @@ export {
   editTitle,
   filterKind,
   filterMembership,
+  join,
+  leave,
+  offer,
   openSpace,
   pin,
+  recordSpace,
   registerSharedSpace,
   removeFavorite,
+  removeMembership,
   removeSharedSpace,
   removeSpace,
   renameProfile,
