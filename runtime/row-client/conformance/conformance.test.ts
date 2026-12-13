@@ -14,6 +14,7 @@ import {
   read,
 } from "../../cli/lib/row/operations.ts";
 import { RowDriver } from "../src/driver/mod.ts";
+import { didFromDigest } from "../src/identity/mod.ts";
 import {
   decodeRows,
   encodeMessage,
@@ -76,10 +77,16 @@ export const surfaces: Surface[] = [
     name: "cf-harness",
     mode: "once",
     projection: [0],
-    async open(d, _instance, description) {
+    async open(d, instance, description) {
       const client = await connectRowAdapter(
         d.origin,
-        { key: d.key },
+        {
+          key: d.key,
+          directory: {
+            space: didFromDigest(Uint8Array.fromHex(d.space)),
+            entity: "cfrow1:" + instance,
+          },
+        },
         d.identity,
         { ceiling: [], label: () => ({}) },
       );

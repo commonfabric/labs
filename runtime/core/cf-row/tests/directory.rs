@@ -57,8 +57,6 @@ impl Server {
         let root = dir.path();
         fs::create_dir(root.join("public")).unwrap();
         fs::write(root.join("seed"), [9; 32]).unwrap();
-        fs::write(root.join("pair"), [7; 32]).unwrap();
-        fs::write(root.join("revocations"), "[]").unwrap();
         let creation = json!({
             "creators": { did(1): 4 },
             "sender_role": true, "invitation_lifetime_ms": 120000, "invitation_by_secret": true
@@ -66,13 +64,7 @@ impl Server {
         fs::write(root.join("creation.json"), creation.to_string()).unwrap();
         let config = json!({
             "listen": "127.0.0.1:0", "static_dir": root.join("public"),
-            "plans_dir": root, "spaces": [], "server": did(9), "principals": [did(1),did(2)],
-            "known_peers": { did(8): "127.0.0.1:0" },
-            "peer_secrets": { did(8): root.join("pair") },
-            "peer_homes": [{
-                "issuer": did(1), "peer": did(8),
-                "generation": 1, "journal": root.join("revocations")
-            }]
+            "data_dir": root, "server": did(9)
         });
         fs::write(root.join("config.json"), config.to_string()).unwrap();
         let mut process = Process(

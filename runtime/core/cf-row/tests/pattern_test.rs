@@ -21,6 +21,8 @@ fn fixture() -> TempDir {
 fn run(dir: &Path, args: &[&str], code: i32) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_cf-row"))
         .current_dir(dir)
+        // A regular file as the temp root makes even short-lived stores fail.
+        .env("TMPDIR", dir.join("main.tsx"))
         .env_remove("HOME")
         .env_remove("CF_ROW_JOURNAL")
         .env("CF_ROW_SERVER", "invalid")
@@ -33,7 +35,7 @@ fn run(dir: &Path, args: &[&str], code: i32) -> String {
 }
 
 #[test]
-fn prints_the_default_seed_and_removes_temporary_stores() {
+fn prints_the_default_seed_without_a_writable_temp_directory() {
     let dir = fixture();
     let output = run(dir.path(), &["main.test.ts"], 0);
     assert_eq!(output, "seed 0\nPASS a vote is counted once\n");

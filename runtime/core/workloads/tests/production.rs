@@ -3,6 +3,7 @@
 
 #[path = "production/harness.rs"]
 mod harness;
+mod support;
 use commonfabric_core_exec::client::AllocationCause;
 use commonfabric_core_ir::{
     identity::Id,
@@ -197,23 +198,30 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
         original[3][0].fields[&module.field("/PerSpace", "host")],
         Stored::Ref(_)
     ));
-    let serial_db = module.dir.path().join("serial.sqlite");
-    std::fs::copy(module.database(), &serial_db).unwrap();
+    let serial_dir = module.dir.path().join("serial");
+    let space = commonfabric_core_server::auth::hex(&support::installed::id(support::SPACE));
+    for file in [
+        format!("records/{space}"),
+        format!("data/{space}/space.sqlite"),
+        format!("data/{space}/space.sqlite.ingress"),
+        format!("data/{space}/space.sqlite.space"),
+    ] {
+        let copy = serial_dir.join("spaces").join(&file);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::copy(module.dir.path().join("spaces").join(file), copy).unwrap();
+    }
     let turns = || (0..100).map(|n| module.cast(100 + n, option, if n % 2 == 0 { 1 } else { 0 }));
     let service = module.start().await;
     let mut again = service.socket(1).await;
     again.subscribe(3).await;
     assert_eq!(again.commit(module.add(5, "Noodles")).await, receipt);
-    let (frame, work) = service
-        .batch(&mut again, module.event(13, "join", []), turns().collect())
-        .await;
+    again.commit(module.event(13, "join", [])).await;
+    let outcomes = again.pipeline(turns().collect()).await;
     assert!(
-        frame
-            .outcomes
+        outcomes
             .iter()
             .all(|o| matches!(o.kind, Outcome::Committed { .. }))
     );
-    assert_eq!((work.transactions, work.syncs), (1, 1));
 
     let last_before_restart = before.len() - 1;
     let mut deliveries = before;
@@ -223,10 +231,10 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     let after_batch = saved(&module);
     assert_eq!(after_batch[0], original[0]);
     assert_eq!(after_batch[1], original[1]);
-    let serial = module.start_at(serial_db).await;
+    let serial = module.start_at(&serial_dir).await;
     let mut actor = serial.socket(1).await;
     actor.commit(module.event(13, "join", [])).await;
-    for (event, expected) in turns().zip(&frame.outcomes) {
+    for (event, expected) in turns().zip(&outcomes) {
         assert_eq!(actor.commit(event).await, expected.kind);
     }
     let mut recomputed = serial.socket(1).await;
@@ -277,7 +285,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     let m = Module::compile("lunch-poll/main.tsx");
     let service = m.start().await;
     let mut actor = service.socket(1).await;
-    actor.subscribe(1).await;
+    actor.subscribe_view(1, 1, m.output("joined")).await;
     actor.commit(m.event(1, "join", [])).await;
     let Outcome::Committed { allocations } = actor.commit(m.add(2, "First")).await else {
         unreachable!()
@@ -306,22 +314,16 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     };
     let remove = || follow(m.event(6, "removeOption", [m.reference("options", provisional)]));
     let create = || m.add(4, "Transient");
-    let (frame, _) = service
-        .batch(
-            &mut actor,
-            m.event(3, "join", []),
-            vec![create(), edit(), remove()],
-        )
-        .await;
-    let live = &frame.outcomes[0].kind;
+    actor.commit(m.event(3, "join", [])).await;
+    let outcomes = actor.pipeline(vec![create(), edit(), remove()]).await;
+    let live = &outcomes[0].kind;
     created(live);
     assert!(
-        frame
-            .outcomes
+        outcomes
             .iter()
             .all(|o| matches!(o.kind, Outcome::Committed { .. })),
         "{:?}",
-        frame.outcomes
+        outcomes
     );
     assert_eq!(actor.commit(create()).await, *live);
     let mut dependent = m.add(8, "forbidden");
@@ -330,19 +332,16 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     transitive.dependencies.push(dependent.id.clone());
     let mut unknown = m.add(10, "forbidden");
     unknown.dependencies.push(vec![42]);
-    let (refusals, _) = service
-        .batch(
-            &mut actor,
-            m.event(11, "join", []),
-            vec![
-                m.event(7, "join", [text("spoof")]),
-                dependent,
-                transitive,
-                unknown,
-            ],
-        )
+    actor.commit(m.event(11, "join", [])).await;
+    let refusals = actor
+        .pipeline(vec![
+            m.event(7, "join", [text("spoof")]),
+            dependent,
+            transitive,
+            unknown,
+        ])
         .await;
-    for outcome in &refusals.outcomes[1..] {
+    for outcome in &refusals[1..] {
         let Outcome::Refused { reason } = &outcome.kind else {
             panic!("dependent ran")
         };
@@ -353,10 +352,10 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     assert_eq!(m.rows("options").len(), 1);
     let service = m.start().await;
     let mut actor = service.socket(1).await;
-    actor.subscribe(1).await;
+    actor.subscribe_view(1, 1, m.output("joined")).await;
     assert_eq!(actor.commit(create()).await, *live);
-    assert_eq!(actor.commit(edit()).await, frame.outcomes[1].kind);
-    assert_eq!(actor.commit(remove()).await, frame.outcomes[2].kind);
+    assert_eq!(actor.commit(edit()).await, outcomes[1].kind);
+    assert_eq!(actor.commit(remove()).await, outcomes[2].kind);
     let mut dependent = m.add(12, "forbidden");
     dependent.dependencies.push(7u64.to_le_bytes().to_vec());
     assert_eq!(
@@ -412,12 +411,21 @@ async fn a_failed_predecessor_read_aborts_without_poisoning_retry() {
     let closed = tokio::time::timeout(std::time::Duration::from_secs(10), actor.socket.next())
         .await
         .unwrap();
-    assert!(!matches!(
-        closed,
-        Some(Ok(tokio_tungstenite::tungstenite::Message::Binary(_)))
-    ));
+    use commonfabric_core_abi::session::{Closing, Control};
+    let message = closed.unwrap().unwrap().into_data();
+    assert!(
+        matches!(
+            Control::decode(&message),
+            Some(Control::Closing {
+                reason: Closing::Restart,
+                ..
+            })
+        ),
+        "{:?}",
+        ServerMessage::decode(&message)
+    );
     drop(actor);
-    assert!(s.finish().await.is_err());
+    s.stop().await;
     {
         let db = Connection::open(module.database()).unwrap();
         assert_eq!(

@@ -44,7 +44,7 @@ pub fn probe_handler(probe: Probe) -> HandlerId {
     )
 }
 
-fn required(ty: TypeId) -> FieldType {
+pub(super) fn required(ty: TypeId) -> FieldType {
     FieldType {
         ty,
         optional: false,
@@ -52,7 +52,7 @@ fn required(ty: TypeId) -> FieldType {
     }
 }
 
-fn row(fields: impl IntoIterator<Item = (FieldId, TypeId)>) -> TypeDef {
+pub(super) fn row(fields: impl IntoIterator<Item = (FieldId, TypeId)>) -> TypeDef {
     TypeDef::Row {
         fields: fields
             .into_iter()
@@ -67,14 +67,14 @@ fn reference(row_type: TypeId) -> TypeDef {
     }
 }
 
-struct Body {
+pub(super) struct Body {
     parameters: Vec<TypeId>,
     instructions: Vec<Instruction>,
     next: u32,
 }
 
 impl Body {
-    fn new(parameters: &[TypeId]) -> Self {
+    pub(super) fn new(parameters: &[TypeId]) -> Self {
         Self {
             parameters: parameters.to_vec(),
             instructions: vec![],
@@ -89,11 +89,11 @@ impl Body {
         id
     }
 
-    fn value(&mut self, ty: TypeId, operation: Operation) -> ValueId {
+    pub(super) fn value(&mut self, ty: TypeId, operation: Operation) -> ValueId {
         self.emit(operation, Some(ty))
     }
 
-    fn read(&mut self, ty: TypeId, row: u32, field: FieldId) -> ValueId {
+    pub(super) fn read(&mut self, ty: TypeId, row: u32, field: FieldId) -> ValueId {
         self.value(
             ty,
             Operation::RowGet {
@@ -118,7 +118,7 @@ impl Body {
         )
     }
 
-    fn finish(self, exit: Exit) -> Block {
+    pub(super) fn finish(self, exit: Exit) -> Block {
         Block {
             parameters: self.parameters,
             result: None,
@@ -143,7 +143,7 @@ fn yield_unit() -> Exit {
     Exit::Yield { value: None }
 }
 
-fn ret(value: ValueId) -> Exit {
+pub(super) fn ret(value: ValueId) -> Exit {
     Exit::Return { value: Some(value) }
 }
 
