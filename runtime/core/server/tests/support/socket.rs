@@ -200,9 +200,14 @@ pub(super) async fn subscription(
     assert!(!first.rows.is_empty());
     assert_eq!(first.changes.is_some(), paint);
     let ids = &first.dictionaries.identifiers;
-    let units = u32::from_le_bytes(ids[36..40].try_into().unwrap()) as usize;
-    let start = 40 + units * 2 + 40;
-    socket.instance = ids[start..start + 32].try_into().unwrap();
+    socket.instance = if ids.len() == 73 {
+        // C.6 plan-free Row delivery header: sub(4) | instance(32) | plan_hash(32) | export(4) | more(1).
+        ids[4..36].try_into().unwrap()
+    } else {
+        let units = u32::from_le_bytes(ids[36..40].try_into().unwrap()) as usize;
+        let start = 40 + units * 2 + 40;
+        ids[start..start + 32].try_into().unwrap()
+    };
     if let ClientMessage::Subscribe(request) = request
         && !request.instance.is_empty()
     {

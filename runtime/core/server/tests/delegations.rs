@@ -524,8 +524,11 @@ impl Server {
         let instance = hex::decode(body["instances"][0]["instanceId"].as_str().unwrap()).unwrap();
         let (s, mut first) =
             socket::subscription(s, vec![1; 32], instance, false, fixture::VIEW.0).await;
-        // The public session identifier is freshly random for every connection.
-        bind_first_session(&mut first.dictionaries.identifiers, &[0; 32]).unwrap();
+        // The public session identifier is freshly random for engine connections;
+        // C.6 plan-free Row deliveries use the deterministic 73-byte header.
+        if first.dictionaries.identifiers.len() != 73 {
+            bind_first_session(&mut first.dictionaries.identifiers, &[0; 32]).unwrap();
+        }
         (s, ServerMessage::First(first).encode().unwrap())
     }
 }
