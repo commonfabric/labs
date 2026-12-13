@@ -274,6 +274,7 @@ impl Shared {
             return Ok(());
         };
         let actor = peer.session.principal;
+        live.application.effects = self.effects.clone();
         let id = live.core.space_id();
         let path = self.data(id);
         let branch = extensions.branch;
@@ -321,7 +322,11 @@ impl Shared {
                     .encode()
                 }),
             Request::Describe(m) if m.instance == live.instance => {
-                views::describe(m.request_id, access, peer).encode()
+                let mut description = views::describe(m.request_id, access, peer);
+                if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
+                    merge.result = Some(super::admin::merge_result());
+                }
+                description.encode()
             }
             Request::Describe(m) => live
                 .instance_plan(peer, m.instance, branch)
@@ -358,6 +363,11 @@ impl Shared {
                     });
                     let bytes = with_generation(first.encode()?, live.generation)?;
                     if !options.once {
+                        let activation = demand
+                            .application
+                            .as_ref()
+                            .filter(|_| branch.is_none() && !self.effects.specs().is_empty())
+                            .and_then(|read| read.activation(live, peer, &demand.parameters));
                         peer.subs
                             .lock()
                             .expect("session subscriptions")
@@ -371,6 +381,12 @@ impl Shared {
                             })
                             .demands
                             .insert(m.sub_id, demand);
+                        if let Some(activation) = activation {
+                            peer.send(bytes);
+                            return slot.update(|live| {
+                                live.activate(peer, m.sub_id, activation, &self.policy)
+                            });
+                        }
                     }
                     Some(bytes)
                 } else {
@@ -488,6 +504,8 @@ impl Shared {
                             return Err("Missing instance for rebind".into());
                         };
                         Publication::Rebind(id.as_slice().try_into()?)
+                    } else if m.handler == SpaceVerbId::Merge as u32 && live.position > previous {
+                        Publication::Merge
                     } else if matches!(m.handler, 5 | 7) {
                         Publication::Private
                     } else {
@@ -569,6 +587,7 @@ impl Shared {
 }
 
 enum Publication {
+    Merge,
     Space,
     Private,
     Rebind(SpaceId),
@@ -653,6 +672,7 @@ impl Live {
                                 return true;
                             }
                         }
+                        (Some(_), Publication::Merge) => {}
                         (Some(read), _) => {
                             if read.current(self, &peer, demand.branch).is_some() {
                                 return true;

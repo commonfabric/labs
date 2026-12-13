@@ -494,7 +494,8 @@ async fn administration_branch_and_reviewed_recovery() {
         one(branch_id.to_le_bytes()),
         None,
     );
-    assert_eq!(result(&invoke(&mut owner, merge).await), &Value::Unit);
+    let merged = invoke(&mut owner, merge).await;
+    assert_merge(result(&merged), &[None, None]);
     let args = one(2u64.to_le_bytes());
     let challenge = nonce(&mut owner, target.0, SpaceVerbId::Recover).await;
     let invalid = one(u64::MAX.to_le_bytes());
@@ -893,6 +894,14 @@ impl Inbox {
         };
         let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
             .unwrap();
+        Self::bind(owner, target, &lock).await
+    }
+
+    async fn bind(
+        owner: &mut Socket,
+        target: Space,
+        lock: &commonfabric_core_compiler::PlanLock,
+    ) -> Self {
         let input = *lock
             .exports
             .active
@@ -902,7 +911,7 @@ impl Inbox {
             .1;
         let created = invoke(
             owner,
-            instantiate(target, &lock, [(input, principal(1))].into()),
+            instantiate(target, lock, [(input, principal(1))].into()),
         )
         .await;
         let Value::Bytes(id) = result(&created) else {
@@ -1044,7 +1053,7 @@ async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
 }
 
 #[tokio::test]
-async fn branch_application_subscribes_at_base_and_writes_only_the_overlay() {
+async fn branch_application_replays_in_order_against_the_current_owner() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -1137,13 +1146,238 @@ async fn branch_application_subscribes_at_base_and_writes_only_the_overlay() {
         one(branch_id.to_le_bytes()),
         None,
     );
+    let (last, _) =
+        FrameMessage::decode_batch(&exchange(&mut owner, scoped(inbox.call(9, "record"))).await)
+            .unwrap();
+    assert_eq!(result(&last), &Value::Unit);
+    let merged = invoke(&mut owner, merge.clone()).await;
+    assert_merge(
+        result(&merged),
+        &[Some(ReasonClass::Handler), None, Some(ReasonClass::Handler)],
+    );
+    assert_eq!(invoke(&mut owner, merge).await.replies, merged.replies);
     assert!(matches!(
-        invoke(&mut owner, merge).await.outcomes[0].kind,
+        read(&mut owner, inbox.app, view, vec![], branch).await,
+        ServerMessage::Refusal(_)
+    ));
+    inbox.assert_items(&mut owner, None, &[]).await;
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.rebind(target, 10, principal(1))).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded", "delivered"])
+        .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn shipped_home_releases_offline_offers_and_spaces_only_to_the_bound_owner() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    use commonfabric_core_store::binding::{SourceFiles, SourcePlan, Store};
+    let source = include_str!("../../../../patterns-row/system/home-protocols/main.tsx");
+    let lock = include_str!("../../../../patterns-row/system/home-protocols/root.lock");
+    let compiled = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: Some(commonfabric_core_compiler::PlanLock::parse(lock).unwrap()),
+        lock_mode: LockMode::Check,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (owner, target) = setup(&server).await;
+    drop(owner);
+    server.stop().await;
+    let data = dir
+        .path()
+        .join("directory/data")
+        .join(hex::encode(target.0));
+    let mut store = Store::open(data.join("space.sqlite")).unwrap();
+    let executable = commonfabric_core_ir::plan::decode_plan(&plan.with_debug())
+        .unwrap()
+        .executable;
+    // Provision the checked source and lock before the directory opens
+    // its writer. The signed owner instantiates Home and binds its input.
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
+        lock: lock.as_bytes().to_vec(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &executable,
+                entry: &files.entry,
+                export: "Home",
+                debug: Some(&plan.debug_frame),
+            }],
+            &files.record("test").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    store.park().unwrap();
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let home = Inbox::bind(&mut owner, target, &plan.updated_lock).await;
+    assert_eq!(home.description.plan_hash.0, plan.plan_hash);
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Owner),
+    )
+    .await;
+    drop(owner);
+
+    let text = |s: &str| Value::text(&s.into());
+    // Handler arguments have zero-based field IDs in lexical name order.
+    let call = |n, name, fields: &[&str]| {
+        let mut message = home.call(n, name);
+        message.arguments = arguments(
+            &fields
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i as u32, text(v)))
+                .collect(),
+        )
+        .unwrap();
+        message
+    };
+    let record = |n| {
+        call(
+            n,
+            "recordSpace",
+            &["writer", "cf://example/root", "garden", "Garden"],
+        )
+    };
+    let mut sender = server.connect(2).await;
+    let offer = call(5, "deliverOffer", &["invite-1", "Join me", "garden"]);
+    assert_eq!(result(&invoke(&mut sender, offer).await), &Value::Unit);
+    assert!(matches!(
+        invoke(&mut sender, record(6)).await.outcomes[0].kind,
         Outcome::Refused { .. }
     ));
-    inbox
-        .assert_items(&mut owner, branch, &["delivered", "recorded", "delivered"])
-        .await;
-    inbox.assert_items(&mut owner, None, &[]).await;
+
+    let mut owner = server.connect(1).await;
+    let summary = home.export("inboxSummary");
+    let offers = home.export("activeOffers");
+    let spaces = home.export("spaces");
+    assert_value(
+        &rows(&mut owner, home.app, summary, None).await,
+        Value::Number(1f64.to_bits()),
+    );
+    let pending = rows(&mut owner, home.app, offers, None).await;
+    assert_eq!(result(&invoke(&mut owner, record(7)).await), &Value::Unit);
+    let recorded = rows(&mut owner, home.app, spaces, None).await;
+
+    let mut next = server.connect(3).await;
+    assert!(matches!(
+        invoke(&mut next, record(8)).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(
+        result(&invoke(&mut owner, home.rebind(target, 9, principal(3))).await),
+        &Value::Unit
+    );
+    assert_value(
+        &rows(&mut owner, home.app, summary, None).await,
+        Value::Number(0),
+    );
+    assert_eq!(rows(&mut next, home.app, offers, None).await, pending);
     server.stop().await;
+
+    // Both collection exports carry row references. Match each released
+    // identity to its persisted record, including the authenticated issuer.
+    let store = Store::open(data.join("space.sqlite")).unwrap();
+    let check = |name: &str, released: &[u8], expected: &[(&str, Value)]| {
+        let number = plan.updated_lock.relations.active[name];
+        let key = commonfabric_core_store::schema::RelationKey {
+            lineage: executable.header.lineage,
+            relation: commonfabric_core_ir::plan::RelationId(number),
+        };
+        let rows = store
+            .reader()
+            .unwrap()
+            .read(|s| s.scan_relation(key))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(released.windows(32).any(|id| id == rows[0].id));
+        for (name, value) in expected {
+            let field = plan.updated_lock.fields[&number].active[*name];
+            assert_eq!(&rows[0].fields[&field], value);
+        }
+    };
+    check(
+        "entry#Home.offers",
+        &pending,
+        &[
+            ("fromPrincipal", Value::Opaque(did(&id(2)).into_bytes())),
+            ("invitationId", text("invite-1")),
+            ("note", text("Join me")),
+            ("status", text("pending")),
+            ("targetSpace", text("garden")),
+        ],
+    );
+    check(
+        "entry#Home.spaces",
+        &recorded,
+        &[
+            ("title", text("Garden")),
+            ("spaceId", text("garden")),
+            ("role", text("writer")),
+        ],
+    );
+    store.park().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let mut next = server.connect(3).await;
+    assert!(matches!(
+        invoke(&mut owner, record(10)).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(rows(&mut next, home.app, offers, None).await, pending);
+    assert_eq!(rows(&mut next, home.app, spaces, None).await, recorded);
+    assert_eq!(result(&invoke(&mut next, record(11)).await), &Value::Unit);
+    server.stop().await;
+}
+
+fn assert_merge(value: &Value, reasons: &[Option<ReasonClass>]) {
+    let Value::Array(outcomes) = value else {
+        panic!("{value:?}")
+    };
+    assert_eq!(outcomes.len(), reasons.len());
+    for (entry, reason) in outcomes.iter().zip(reasons) {
+        let Some(Value::Record(fields)) = entry else {
+            panic!("{entry:?}")
+        };
+        assert!(matches!(&fields[&1], Value::Bytes(v) if v.len() == 8));
+        let status = if reason.is_some() {
+            "refused"
+        } else {
+            "committed"
+        };
+        assert_eq!(fields[&2], Value::text(&status.into()), "{value:?}");
+        assert_eq!(
+            fields.get(&3).cloned(),
+            reason.map(|r| Value::Enum(r as u32))
+        );
+    }
 }

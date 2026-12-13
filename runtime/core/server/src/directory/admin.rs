@@ -15,7 +15,7 @@ use commonfabric_core_ir::{
 };
 use commonfabric_core_store::{
     instances::{Binding, Labeled, Source},
-    log::{EventOutcome, LoggedArgument},
+    log::{EventOutcome, LoggedArgument, RefusalReason},
     schema::Value,
     sequencer::{EventOverlay, QueuedEvent},
 };
@@ -181,38 +181,66 @@ impl Live {
             (14, 1) => {
                 let id = n()?;
                 let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
-                // Merge consumes the branch even on a replay refusal. Keep
-                // it intact while replay only supports saves and removals.
-                if super::branch::Image::load(self, view)?.has_application_events {
-                    return Err(ReasonClass::Policy.into());
-                }
+                super::branch::Image::load(self, view)?;
+                let mut live = self
+                    .core
+                    .instances(actor)?
+                    .into_iter()
+                    .map(|v| v.instance_id)
+                    .collect::<std::collections::BTreeSet<_>>();
                 let mut removals = vec![];
                 let mut previous = self.previous_locks(actor)?;
-                let result = self
-                    .core
-                    .merge_branch(session, id, time, |input| match input {
-                        Replay::Save(save) => {
-                            super::source::replay(save, pool, peer, &mut previous)
-                        }
-                        Replay::Event(_, e)
-                            if e.target == b"cf-space/remove" && e.principal == actor.0 =>
+                let mut result =
+                    self.core
+                        .merge_branch(session, id, time, |input| match input {
+                            Replay::Save(save) => {
+                                super::source::replay(save, pool, peer, &mut previous)
+                            }
+                            Replay::Event(_, e)
+                                if e.target == b"cf-space/remove" && e.principal == actor.0 =>
+                            {
+                                let [arg] = e.arguments.as_slice() else {
+                                    return Err(invalid());
+                                };
+                                let instance = Id::from_bytes(
+                                    arg.value.as_slice().try_into().map_err(|_| invalid())?,
+                                );
+                                if !live.remove(&instance) {
+                                    return Err(ReasonClass::NotFound.into());
+                                }
+                                removals.push((e.ingress, instance));
+                                Ok(EventOutcome::Accepted(vec![]))
+                            }
+                            Replay::Event(store, e) => {
+                                if !e
+                                    .target
+                                    .first_chunk::<32>()
+                                    .is_some_and(|v| live.contains(&Id::from_bytes(*v)))
+                                {
+                                    return Err(ReasonClass::NotFound.into());
+                                }
+                                self.application.replay(store, peer, e, id, self.generation)
+                            }
+                        })?;
+                for (ingress, instance) in removals {
+                    if let Err(error) = self.core.remove(session, instance, time) {
+                        let AdminError::Refused(class) = error else {
+                            return Err(error);
+                        };
+                        if let Some((_, outcome)) =
+                            result.outcomes.iter_mut().find(|(n, _)| *n == ingress)
                         {
-                            let [arg] = e.arguments.as_slice() else {
-                                return Err(invalid());
-                            };
-                            removals.push(Id::from_bytes(
-                                arg.value.as_slice().try_into().map_err(|_| invalid())?,
-                            ));
-                            Ok(EventOutcome::Accepted(vec![]))
+                            *outcome = EventOutcome::Refused(RefusalReason::class(class));
                         }
-                        _ => Err(ReasonClass::Policy.into()),
-                    })?;
-                for id in removals {
-                    self.core.remove(session, id, time)?;
+                    }
                 }
-                if result.outcomes.iter().any(|(_, o)| !o.applied()) {
-                    return Err(ReasonClass::Guard.into());
-                }
+                return Ok(Value::Array(
+                    result
+                        .outcomes
+                        .into_iter()
+                        .map(|(ingress, outcome)| Some(merge_outcome(ingress, outcome)))
+                        .collect(),
+                ));
             }
             (15, 1) => self.core.discard_branch(session, n()?)?,
             (16, 1 | 2) => {
@@ -230,4 +258,50 @@ impl Live {
         }
         Ok(Value::Unit)
     }
+}
+
+/// Releases the ordered verdict and public reason without exposing a
+/// handler result or the private commit bit of an undisclosed invocation.
+fn merge_outcome(ingress: u64, outcome: EventOutcome) -> Value {
+    use crate::protocol::Disposition;
+    let disposition = match outcome {
+        EventOutcome::Accepted(_) => None,
+        EventOutcome::Refused(reason) => Some(reason.disposition()),
+        EventOutcome::Invocation { receipt, .. } => Some(receipt.disposition),
+    };
+    let (status, reason) = match disposition {
+        None | Some(Disposition::Committed { .. }) => ("committed", None),
+        Some(Disposition::Refused { reason }) => ("refused", Some(reason.class())),
+        Some(Disposition::Fault) => ("refused", Some(ReasonClass::Handler)),
+        Some(Disposition::PlanChanged) => ("refused", Some(ReasonClass::Guard)),
+        Some(Disposition::Undisclosed) => ("undisclosed", None),
+    };
+    let mut fields = BTreeMap::from([
+        (1, Value::Bytes(ingress.to_le_bytes().to_vec())),
+        (2, Value::text(&status.into())),
+    ]);
+    if let Some(class) = reason {
+        fields.insert(3, Value::Enum(class as u32));
+    }
+    Value::Record(fields)
+}
+
+/// Describes the ordered outcomes returned by the reserved merge verb.
+pub(super) fn merge_result() -> commonfabric_core_abi::describe::Type {
+    use commonfabric_core_abi::describe::{Field, Type};
+    let fields = [
+        (1, "ingress", "bytes"),
+        (2, "status", "text"),
+        (3, "reason", "enum"),
+    ]
+    .into_iter()
+    .map(|(id, name, ty)| Field {
+        id,
+        name: name.into(),
+        optional: id == 3,
+        label: "public".into(),
+        ty: Type::Scalar(ty.into()),
+    })
+    .collect();
+    Type::Array(Box::new(Type::Record(fields)))
 }
