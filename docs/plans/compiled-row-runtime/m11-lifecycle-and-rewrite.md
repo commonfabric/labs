@@ -289,10 +289,10 @@ M11.1's parity harness and M11.6's skill exist.
   hash hold for another plan are LABEL-97. Their sites are marked
   `RULING-PENDING(LABEL-97)` and stay behind `successor_trust` until
   that row is ruled. With the setting off, a follow still installs
-  releases, and a replacement map still passes sink bindings and the
-  verbs in a delegation's scope. No occasion compiles,
-  fetches, verifies, or migrates on the path that opens a space
-  (FOLLOW-18). The event holds the statements and the material it
+  releases, and a replacement map still passes the binding of each
+  paired sink and lets a delegation's scope admit each paired verb,
+  and no sink or verb without a pair. No occasion compiles, fetches,
+  verifies, or migrates on the path that opens a space (FOLLOW-18). The event holds the statements and the material it
   installs, so a replay of the log sends no message (FOLLOW-21). The
   server signs the upgrade record with its own key and holds no key of
   the issuer (FOLLOW-29). A `save` and a recompilation of a followed
