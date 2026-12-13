@@ -479,10 +479,7 @@ impl<'a> Checker<'a, '_> {
             Identifier(id) => c.identifier(id)?,
             TemplateLiteral(l) => {
                 for x in &l.expressions {
-                    if !matches!(
-                        c.expr(x, None)?.wide(),
-                        T::Bool | T::Number | T::Int | T::String
-                    ) {
+                    if !c.expr(x, None)?.printable() {
                         return Err(c.error(x.span(), "expected printable scalar"));
                     }
                 }
@@ -496,7 +493,7 @@ impl<'a> Checker<'a, '_> {
             }
             ChainExpression(x) => {
                 if let ChainElement::CallExpression(call) = &x.expression {
-                    c.call(call, expected)?
+                    c.call(call, expected, false)?
                 } else {
                     c.read(
                         x.expression
@@ -601,7 +598,7 @@ impl<'a> Checker<'a, '_> {
                 c.write();
                 t
             }
-            CallExpression(call) => c.call(call, expected)?,
+            CallExpression(call) => c.call(call, expected, false)?,
             NewExpression(n) => c.construct(n, expected)?,
             TSAsExpression(a) if is_const(&a.type_annotation) => {
                 if matches!(a.expression, CallExpression(_)) {

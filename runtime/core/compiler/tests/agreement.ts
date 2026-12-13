@@ -76,19 +76,28 @@ function planKind(c: ts.TypeChecker, t: ts.Type): string {
   }
   return "Record";
 }
+// Scope, default, and policy markers describe storage, including on
+// individual members of a distributed union. Compare the underlying values.
+function valueType(t: ts.Type): ts.Type {
+  if (!t.isIntersection()) return t;
+  const values = t.types.filter((member) =>
+    !member.getProperties().some((p) =>
+      p.name === "__ct_cfc__" || p.name.startsWith("__@scope@") ||
+      p.name.startsWith("__@defaultValue@")
+    )
+  );
+  return values.length === 1 ? values[0] : t;
+}
+
 function shape(
   c: ts.TypeChecker,
   t: ts.Type,
   seen = new Set<ts.Type>(),
   tagged = false,
 ): string {
+  t = valueType(t);
   const kind = planKind(c, t);
   if (seen.has(t)) return kind;
-  // Policy metadata travels separately from the value's storage type.
-  if (t.isIntersection() && t.getProperty("__ct_cfc__")) {
-    const value = t.types.find((x) => !x.getProperty("__ct_cfc__"));
-    if (value) return shape(c, value, seen);
-  }
   const part = (child: ts.Type) => shape(c, child, new Set(seen).add(t));
   if (c.isTupleType(t)) {
     const fields = c.getTypeArguments(t as ts.TypeReference).map((item, i) =>
@@ -115,12 +124,22 @@ function shape(
     return kind + "<" + part(c.getNonNullableType(t)) + ">";
   }
   if (t.isUnion() && (kind === "Union" || kind === "Enum")) {
-    const members = t.types.map((x) =>
-      x.isStringLiteral()
-        ? JSON.stringify(x.value)
-        : shape(c, x, new Set(seen).add(t), true)
-    ).sort();
-    return kind + "<" + members.join(",") + ">";
+    const types = t.types.map(valueType);
+    if (types.every((x) => x.isStringLiteral())) {
+      return "Enum<" + types.map((x) =>
+        JSON.stringify(x.value)
+      ).sort().join(",") + ">";
+    }
+    // TypeScript expands boolean into true and false inside a union.
+    const members = new Set(
+      types.map((x) =>
+        x.isStringLiteral()
+          ? JSON.stringify(x.value)
+          : shape(c, x, new Set(seen).add(t), true)
+      ),
+    );
+    if (members.size === 1 && members.has("Bool")) return "Bool";
+    return kind + "<" + [...members].sort().join(",") + ">";
   }
   if (["FieldRef", "Set", "Map"].includes(kind)) {
     return kind + "<" +
@@ -194,8 +213,6 @@ const typeErrors = new Set([
   "stdlib-number bitwise operator",
   "stdlib-parseInt without radix",
   "stdlib-JSON replacer",
-  "stdlib-stored Map",
-  "stdlib-stored Set",
 ]);
 let compared = 0;
 let accepted = 0, strict = 0, bad = 0;

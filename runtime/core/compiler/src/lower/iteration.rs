@@ -589,16 +589,31 @@ impl<'a> Lower<'a, '_> {
             self.plan.types[element.0 as usize],
             TypeDef::Number | TypeDef::String | TypeDef::Bool | TypeDef::Int | TypeDef::Unit
         );
-        if name == "join" || (scalar && matches!(name.as_str(), "at" | "includes")) {
+        let library = match name.as_str() {
+            "join" => Some((Op::ArrayJoin, TypeDef::String)),
+            "at" if scalar => Some((Op::ArrayAt, TypeDef::Optional { value: element })),
+            "includes" if scalar => Some((Op::ArrayIncludes, TypeDef::Bool)),
+            "indexOf" if scalar => Some((Op::ArrayIndexOf, TypeDef::Number)),
+            "lastIndexOf" if scalar => Some((Op::ArrayLastIndexOf, TypeDef::Number)),
+            "keys" if scalar => Some((
+                Op::ArrayKeys,
+                TypeDef::Array {
+                    element: self.ty(TypeDef::Number),
+                },
+            )),
+            "concat" if scalar => Some((Op::ArrayConcat, TypeDef::Array { element })),
+            "with" if scalar => Some((Op::ArrayWith, TypeDef::Array { element })),
+            "toSpliced" if scalar => Some((Op::ArrayToSpliced, TypeDef::Array { element })),
+            "toSorted" if scalar && args.is_empty() => {
+                Some((Op::ArrayToSorted, TypeDef::Array { element }))
+            }
+            _ => None,
+        };
+        if let Some((op, result)) = library {
             let mut values = vec![array];
             for e in args {
                 values.push(self.expr(f, e)?)
             }
-            let (op, result) = match name.as_str() {
-                "at" => (Op::ArrayAt, TypeDef::Optional { value: element }),
-                "includes" => (Op::ArrayIncludes, TypeDef::Bool),
-                _ => (Op::ArrayJoin, TypeDef::String),
-            };
             return Ok(self.library(f, op, result, values));
         }
         if name == "at" {
@@ -650,7 +665,10 @@ impl<'a> Lower<'a, '_> {
                 array.trace,
             ));
         }
-        if matches!(name.as_str(), "slice" | "toSorted" | "findLast") {
+        if matches!(
+            name.as_str(),
+            "slice" | "values" | "toSorted" | "toReversed" | "findLast"
+        ) {
             let mut bounds = vec![];
             if name == "slice" {
                 for e in &args {
@@ -672,7 +690,7 @@ impl<'a> Lower<'a, '_> {
                 },
                 array.trace,
             );
-            if name == "slice" {
+            if matches!(name.as_str(), "slice" | "values") {
                 return Ok(array);
             }
             if name == "toSorted" {
@@ -722,6 +740,9 @@ impl<'a> Lower<'a, '_> {
                 Operation::ArrayReverse { array: array.id },
                 array.trace,
             );
+            if name == "toReversed" {
+                return Ok(array);
+            }
         }
         let arg = args.first().ok_or_else(|| f.fail("missing callback"))?;
         let probe = if name == "includes" {

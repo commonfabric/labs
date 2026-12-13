@@ -634,6 +634,22 @@ impl Lower<'_, '_> {
                         .collect(),
                 }
             }
+            Ty::Union(items) if t.printable() => {
+                // Literal alternatives of the same primitive share a payload type.
+                let mut types = Vec::new();
+                for item in items.iter() {
+                    let ty = self.scalar(item)?;
+                    if !types.contains(&ty) {
+                        types.push(ty);
+                    }
+                }
+                if types.len() == 1 {
+                    return Ok(types[0]);
+                }
+                TypeDef::Union {
+                    cases: (0..).zip(types).collect(),
+                }
+            }
             Ty::Union(items) if items.iter().all(|t| matches!(t, Ty::Record(_))) => {
                 let mut cases = Map::new();
                 for (i, item) in items.iter().enumerate() {

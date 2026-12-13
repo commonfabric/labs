@@ -36,6 +36,13 @@ impl<'a> Checker<'a, '_> {
         }
         let args = self.args(&n.arguments)?;
         let types = self.arguments(n.type_arguments.as_deref())?;
+        // Map entries are pairs, even when both positions are printable scalars.
+        let entries = match (id.name.as_str(), types.as_slice()) {
+            ("Map", [key, value]) => {
+                Some(T::Tuple(vec![key.clone(), value.clone()].into()).array())
+            }
+            _ => None,
+        };
         let item = match args.as_slice() {
             [] => None,
             [a] if id.name == "Error" => {
@@ -43,7 +50,7 @@ impl<'a> Checker<'a, '_> {
                 return Ok(T::record([("message", T::String)]));
             }
             [a] => Some(
-                self.expr(a, None)?
+                self.expr(a, entries.as_ref())?
                     .item()
                     .ok_or_else(|| self.error(s, "expected iterable"))?,
             ),
@@ -68,6 +75,7 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         call: &'a CallExpression<'a>,
         expected: Option<&Ty>,
+        event_binding: bool,
     ) -> Result<Ty> {
         let s = call.span;
         let args = self.args(&call.arguments)?;
@@ -155,7 +163,6 @@ impl<'a> Checker<'a, '_> {
                 Ok((*r).clone())
             }
             (T::Verb(t), _) => {
-                self.facts.writes.insert((self.file.clone(), s.start));
                 match args {
                     [] if matches!(*t, T::Void | T::Undefined) => {}
                     [x] => {
@@ -163,6 +170,10 @@ impl<'a> Checker<'a, '_> {
                     }
                     _ => return Err(self.error(s, "expected one event")),
                 }
+                if event_binding {
+                    return Ok(T::Verb(t));
+                }
+                self.facts.writes.insert((self.file.clone(), s.start));
                 self.write();
                 Ok(T::Void)
             }

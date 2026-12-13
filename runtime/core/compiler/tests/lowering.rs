@@ -2004,3 +2004,36 @@ fn writer_tuples_resolve_to_one_clause_of_locked_handler_alternatives() {
         );
     }
 }
+
+#[test]
+fn reverse_stages_compile_in_lists_outputs_and_value_expressions() {
+    for output in [
+        "[UI]:<div>{s.items.toReversed().map(item=><span>{item.n}</span>)}</div>",
+        "values:s.items.toReversed().map(item=>item.n)",
+        "last:s.items.toReversed().at(0)",
+        "copy:[1,2,1].toReversed()",
+    ] {
+        accepted(&request(&format!(
+            r#"
+        import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+        interface Item {{ n:number }}
+        export const List=pattern((s:PatternState<{{items:Item[]}}>)=>({{{output}}}));
+        "#
+        )));
+    }
+}
+
+#[test]
+fn templates_accept_inferred_and_annotated_printable_alternatives() {
+    accepted(&request(
+        r#"
+        import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+        export const Counter=pattern((s:PatternState<{n:number}>)=>{
+            const n=s.n;
+            const suffix=n===1?"st":n===2?"nd":n===3?"rd":"th";
+            const mixed:string|number=n>0?"positive":n;
+            return {label:`${n}${suffix}`,[UI]:<span>{`${mixed}${suffix}`}</span>};
+        });
+    "#,
+    ));
+}

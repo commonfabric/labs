@@ -147,6 +147,15 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    pub(crate) fn printable(&self) -> bool {
+        match self {
+            Self::Union(items) => items.iter().all(Self::printable),
+            _ => matches!(
+                self.wide(),
+                Self::String | Self::Number | Self::Int | Self::Bool
+            ),
+        }
+    }
     fn wide(&self) -> Self {
         match self {
             Self::Literal(_) => Self::String,
@@ -634,6 +643,11 @@ impl<'a> Checker<'a, '_> {
                             return Ok(false);
                         }
                     }
+                    true
+                }
+                (T::Bool, T::Union(xs))
+                    if xs.contains(&T::Boolean(true)) && xs.contains(&T::Boolean(false)) =>
+                {
                     true
                 }
                 (_, T::Union(xs)) => {

@@ -79,6 +79,19 @@ impl<'a> Lower<'a, '_> {
         if ty == v.ty {
             return Ok(v);
         }
+        if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize]
+            && !self.variants.contains_key(&ty)
+        {
+            if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
+                return Ok(f.push(ty, Operation::UnionNew { tag, value: v.id }, v.trace));
+            }
+            if matches!(
+                self.plan.types[v.ty.0 as usize],
+                TypeDef::Union { .. } | TypeDef::Enum { .. }
+            ) {
+                return self.convert_scalar_cases(f, v, ty);
+            }
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {
