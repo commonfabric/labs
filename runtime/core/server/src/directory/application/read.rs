@@ -1,0 +1,203 @@
+//! Materializes a checked window for one authenticated recipient.
+
+use super::{Live, Peer, Projection};
+use crate::{
+    auth::did,
+    describe::Delivery,
+    directory::views::{Demand, InstancePlan},
+    protocol::{Dictionaries, Positions, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow},
+};
+use commonfabric_core_exec::{
+    client::{
+        self, BrowserSession,
+        release::{CheckedFrame, Recipient, Release},
+        views,
+    },
+    eval::{Evaluator, constant_datum},
+};
+use commonfabric_core_ir::{identity::Id, plan::ViewId};
+use std::collections::BTreeMap;
+
+pub(crate) struct Read {
+    delivery: Delivery,
+    recipient: Recipient,
+    pub positions: Positions,
+}
+
+impl Read {
+    pub fn new(
+        peer: &Peer,
+        plan: &InstancePlan,
+        request: &mut SubscribeMessage,
+        options: &ReadOptions,
+    ) -> Option<Self> {
+        let delivery = Delivery::new(plan.hash, &plan.plan, request, options)?;
+        Some(Self {
+            delivery,
+            recipient: Recipient::new(BrowserSession {
+                principal: did(&peer.session.principal.0),
+                id: peer.id.to_vec(),
+            }),
+            positions: Positions::default(),
+        })
+    }
+
+    pub fn instance(&self) -> [u8; 32] {
+        self.delivery.instance
+    }
+
+    pub fn current(&self, live: &Live, peer: &Peer) -> Option<InstancePlan> {
+        if !peer.access(live)?.can_read() {
+            return None;
+        }
+        live.instance_plan(peer, self.delivery.instance, None)
+            .filter(|p| p.hash == self.delivery.hash)
+    }
+
+    pub fn release(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        tables: &mut Dictionaries,
+        delta: bool,
+    ) -> Option<Vec<u8>> {
+        let installed = self.current(live, peer)?;
+        let verified = commonfabric_core_verify::verify_plan(&installed.plan).ok()?;
+        let Projection {
+            policy,
+            session,
+            world,
+            mut labels,
+            mut positions,
+            ..
+        } = live.projection(peer, self.delivery.instance, &installed.plan)?;
+        let (caller, display) = policy.session(&session, 0, &labels).ok()?;
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(
+            &verified,
+            &world,
+            &caller,
+            &live.application.identity,
+            &bindings,
+            &authority,
+        );
+        let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
+        let args = params
+            .iter()
+            .map(|v| constant_datum(v, &labels.public()))
+            .collect::<Vec<_>>();
+        let view = ViewId(self.delivery.slot);
+        let mut output = eval
+            .read_view(
+                view,
+                &args,
+                None,
+                &mut labels,
+                16_777_216,
+                &mut Default::default(),
+            )
+            .ok()?;
+        let ViewWindow { cursor, count } = &demand.window;
+        if *count > 65536 {
+            return None;
+        }
+        let mut window = commonfabric_core_exec::subs::ViewWindow {
+            after: None,
+            count: Some(*count),
+        };
+        if !cursor.is_empty() {
+            let after = Id::from_bytes(cursor.as_slice().try_into().ok()?);
+            let at = output.rows.iter().position(|row| row.id == after)?;
+            output.rows.drain(..=at);
+            window.after = Some(after);
+        }
+        output.rows.truncate(*count as usize);
+        let packed = views::pack(&eval, &display, view, &output, &mut labels).ok()?;
+        if !peer.verified.admits_label(&packed.existence)
+            || packed.rows.iter().chain(packed.support.values()).any(|r| {
+                !peer.verified.admits_label(&r.label)
+                    || r.fields
+                        .values()
+                        .flat_map(|f| &f.labels)
+                        .any(|l| !peer.verified.admits_label(l))
+            })
+        {
+            return None;
+        }
+        let image = views::Image::from([((view, 0), packed)]);
+        let release = Release {
+            plan: &verified,
+            session: &session,
+            policy: &policy,
+        };
+        let (mut bytes, next) = if delta {
+            self.delivery.count = *count;
+            let edits = views::diff(self.recipient.views(sub)?, &image);
+            let frame = client::Frame {
+                sequence: 1,
+                plans: vec![],
+                settlements: vec![],
+                deltas: vec![client::ConfirmedDelta {
+                    subscription: sub,
+                    request_id: Some(demand.request),
+                    window: Some(window),
+                    policy: Some(policy.clone()),
+                    space_position: positions.space,
+                    user_position: positions.user,
+                    edits: vec![],
+                }],
+            };
+            let checked = CheckedFrame::check_views(
+                &frame,
+                &[],
+                &self.recipient,
+                &[(sub, release)].into(),
+                [(sub, edits)].into(),
+            )
+            .ok()?;
+            let ServerMessage::Frame(mut f) =
+                ServerMessage::decode(&commonfabric_core_abi::encode_frame(&checked)?).ok()?
+            else {
+                return None;
+            };
+            (f.deltas.pop()?.delta, checked.into_recipient())
+        } else {
+            let first = client::First {
+                sequence: 1,
+                request_id: demand.request,
+                policy: policy.clone(),
+                session: session.clone(),
+                subscription: client::BrowserSubscription {
+                    id: sub,
+                    space: live.core.space_id().to_vec(),
+                    instance: self.delivery.instance.to_vec(),
+                    plan: installed.hash,
+                    view,
+                    params,
+                    window,
+                },
+                space_position: positions.space,
+                user_position: positions.user,
+                rows: vec![],
+                plans: vec![],
+            };
+            let checked = release.first_views(&first, &[], &[], false, image).ok()?;
+            let ServerMessage::First(f) =
+                ServerMessage::decode(&commonfabric_core_abi::encode_first(&checked)?).ok()?
+            else {
+                return None;
+            };
+            let mut next = Recipient::new(session.clone());
+            next.admit(&checked).ok()?;
+            (f.rows, next)
+        };
+        self.delivery
+            .release(sub, &mut positions, &mut bytes, delta, tables)?;
+        self.positions = positions;
+        self.recipient = next;
+        Some(bytes)
+    }
+}

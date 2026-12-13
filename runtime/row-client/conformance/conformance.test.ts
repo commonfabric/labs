@@ -222,8 +222,18 @@ describe("conformance", () => {
       "surface/RowDriver",
       "surface/cf-harness",
       "surface/cf",
+      "create",
+      "invite-and-redeem",
+      "delegation",
     ]);
-    expect(rows.filter((r) => r.status === "pending").map((r) => r.row))
-      .toEqual(["create", "invite-and-redeem", "delegation"]);
+    const contracts = rows.filter((r) => !r.row.startsWith("surface/"));
+    const count = (status: string) =>
+      contracts.filter((r) => r.status === status).length;
+    expect({
+      passed: count("pass"),
+      failed: count("fail"),
+      pending: count("pending"),
+    })
+      .toEqual({ passed: 12, failed: 0, pending: 0 });
   });
 });

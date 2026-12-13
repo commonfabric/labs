@@ -72,6 +72,10 @@ impl Peer {
         )
     }
 
+    pub(super) fn active(&self) -> bool {
+        self.registry.principal(&self.token).is_some()
+    }
+
     pub(super) fn access(&self, live: &Live) -> Option<Role> {
         self.registry.principal(&self.token)?;
         if !self.verified.covers(&live.core.space_id()) {
@@ -203,8 +207,8 @@ impl Directory {
         };
         let branch = extensions.branch;
         let membership = peer.access(live);
-        let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.view==5 && o.once)
-            || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.handler==SpaceVerbId::Redeem as u32);
+        let invitation = matches!(&request,Request::View(ClientMessage::Subscribe(m),o) if m.instance == live.instance && m.view==5 && o.once)
+            || matches!(&request,Request::View(ClientMessage::Event(m),_) if m.instance == live.instance && m.handler==SpaceVerbId::Redeem as u32);
         if peer.registry.principal(&peer.token).is_none()
             || !peer.verified.covers(&id)
             || membership.is_none() && !invitation
@@ -232,7 +236,7 @@ impl Directory {
                     peer.refuse(&request);
                 }
                 if changed {
-                    live.publish(peer, None, true, branch, true)?;
+                    live.publish(peer, None, true, branch, Publication::Private)?;
                 }
                 return Ok(());
             }
@@ -249,21 +253,19 @@ impl Directory {
             Request::Describe(m) if m.instance == live.instance => {
                 views::describe(m.request_id, access, peer).encode()
             }
-            Request::Describe(m) if access.can_read() => live
+            Request::Describe(m) => live
                 .instance_plan(peer, m.instance, branch)
-                .and_then(|p| {
-                    crate::describe::describe_plan(m, access, p.hash, &p.plan, p.lock.as_deref())
-                })
+                .and_then(|p| p.describe(m, access, peer))
                 .and_then(|d| d.encode()),
             Request::View(ClientMessage::Subscribe(m), options)
-                if m.instance == live.instance && (access.can_read() || options.once) =>
+                if access.can_read() || options.once =>
             {
                 let mut subs = peer.subs.lock().expect("session subscriptions");
                 if subs.contains_key(&m.sub_id)
                     || subs.len() >= Limits::default().max_subscriptions_per_session
                 {
                     None
-                } else if let Some(mut demand) = Demand::new(m, options, branch) {
+                } else if let Some(mut demand) = Demand::new(live, peer, m, options, branch) {
                     let mut dictionaries = frame().dictionaries;
                     let Some(rows) = demand.release(live, peer, m.sub_id, &mut dictionaries, false)
                     else {
@@ -274,7 +276,7 @@ impl Directory {
                         seq: 1,
                         sub_id: m.sub_id,
                         request_id: m.request_id,
-                        positions: live.positions_for(peer, branch),
+                        positions: demand.positions(live.positions_for(peer, branch)),
                         dictionaries,
                         rows,
                         support_rows: vec![],
@@ -311,14 +313,14 @@ impl Directory {
                     if bytes.is_none() {
                         d.window = old;
                     }
-                    bytes
+                    bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
                 live.subscribers.insert(peer.id, subscriber);
-                if let Some(delta) = delta {
+                if let Some((delta, positions)) = delta {
                     batch.deltas.push(SubscriptionDelta {
                         sub_id: m.sub_id,
                         request_id: Some(m.request_id),
-                        positions: live.positions_for(peer, branch),
+                        positions,
                         delta,
                     });
                     Some(batch.encode_batch(live.generation, &[])?)
@@ -367,7 +369,7 @@ impl Directory {
                             }),
                             false,
                             branch,
-                            false,
+                            Publication::Space,
                         )?;
                     }
                     return Ok(());
@@ -401,11 +403,49 @@ impl Directory {
                     Some(event),
                     changed || live.core.deleted(),
                     branch,
-                    matches!(m.handler, 5 | 7),
+                    if matches!(m.handler, 5 | 7) {
+                        Publication::Private
+                    } else {
+                        Publication::Space
+                    },
                 )?;
                 if live.core.deleted() {
                     self.delete(id)?;
                 }
+                return Ok(());
+            }
+            Request::View(ClientMessage::Event(m), _) if branch.is_none() => {
+                let Ok(instance) = m.instance.as_slice().try_into() else {
+                    peer.refuse(&request);
+                    return Ok(());
+                };
+                self.fenced = true;
+                let live = self.live.remove(&id).expect("live directory entry");
+                let (mut live, kind, changed) = live.application_event(peer, m, &self.policy)?;
+                if let crate::protocol::Outcome::Receipt(r) = &kind
+                    && let crate::protocol::Disposition::Committed { positions, .. } =
+                        &r.disposition
+                    && let Some(key) = Retry::from_message(actor, m)
+                {
+                    super::receipts::provenance(
+                        peer,
+                        &path.join(super::receipts::name(key)),
+                        positions.space,
+                    )?;
+                }
+                let event = EventOutcome {
+                    client_event_id: m.client_event_id.clone(),
+                    kind,
+                };
+                live.publish(
+                    peer,
+                    Some(event),
+                    changed,
+                    None,
+                    Publication::Application(instance),
+                )?;
+                self.live.insert(id, live);
+                self.fenced = false;
                 return Ok(());
             }
             Request::Outcome(m) if !peer.verified.bounded() && !peer.session.acts_for => {
@@ -414,7 +454,13 @@ impl Directory {
                     target: m.target,
                     event: m.client_event_id,
                 };
-                let state = live.lookup(&path, key)?;
+                let mut state = live.lookup(&path, key)?;
+                if matches!(state, crate::protocol::SettledState::NotRecorded { .. })
+                    && let found @ crate::protocol::SettledState::Found(_) =
+                        live.application.receipts.query(key)?
+                {
+                    state = found;
+                }
                 Settled {
                     seq: 1,
                     request_id: m.request_id,
@@ -431,6 +477,12 @@ impl Directory {
         }
         Ok(())
     }
+}
+
+enum Publication {
+    Space,
+    Private,
+    Application(SpaceId),
 }
 
 impl Live {
@@ -459,7 +511,7 @@ impl Live {
         mut reply: Option<EventOutcome>,
         changed: bool,
         branch: Option<u64>,
-        private: bool,
+        publication: Publication,
     ) -> HostResult<()> {
         if changed {
             let mut subscribers = std::mem::take(&mut self.subscribers);
@@ -467,18 +519,39 @@ impl Live {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
                 };
-                if private
-                    && !(peer.access(self) == Some(Role::Owner) && peer.verified.owner_metadata())
-                {
-                    return true;
-                }
+
                 let mut batch = frame();
                 let mut ended = Vec::new();
                 let mut subs = peer.subs.lock().expect("session subscriptions");
                 subscriber.demands.retain(|&sub, demand| {
-                    if (private && demand.view < 6) || (branch.is_some() && branch != demand.branch)
-                    {
+                    if branch.is_some() && branch != demand.branch {
                         return true;
+                    }
+                    // A membership or plan change can end an application read
+                    // without changing any of its rows.
+                    match (&demand.application, &publication) {
+                        (Some(read), Publication::Application(instance)) => {
+                            if read.instance() != *instance {
+                                return true;
+                            }
+                        }
+                        (Some(read), _) => {
+                            if read.current(self, &peer).is_some() {
+                                return true;
+                            }
+                            ended.push((sub, demand.request));
+                            subs.remove(&sub);
+                            return false;
+                        }
+                        (None, Publication::Application(_)) => return true,
+                        (None, Publication::Private)
+                            if demand.view < 6
+                                || peer.access(self) != Some(Role::Owner)
+                                || !peer.verified.owner_metadata() =>
+                        {
+                            return true;
+                        }
+                        _ => {}
                     }
                     if let Some(delta) =
                         demand.release(self, &peer, sub, &mut batch.dictionaries, true)
@@ -486,7 +559,7 @@ impl Live {
                         batch.deltas.push(SubscriptionDelta {
                             sub_id: sub,
                             request_id: None,
-                            positions: self.positions_for(&peer, demand.branch),
+                            positions: demand.positions(self.positions_for(&peer, demand.branch)),
                             delta,
                         });
                         true

@@ -131,6 +131,55 @@ export async function withDeployment<T>(
           }
           process = await start(server, file, config);
         },
+        async withDirectory(check) {
+          const path = join(dir, "directory.json");
+          await Deno.writeTextFile(
+            path,
+            JSON.stringify({
+              ...options,
+              spaces: [],
+              plans_dir: dir,
+            }),
+          );
+          await Deno.writeTextFile(
+            join(dir, "creation.json"),
+            JSON.stringify({
+              creators: { [key.did]: 2 },
+              plans: ["root.plan"],
+              invitation_lifetime_ms: 120_000,
+            }),
+          );
+          const directory = await start(server, file, path);
+          try {
+            await check(directory.origin);
+          } finally {
+            await directory.stop();
+          }
+        },
+        async delegation() {
+          // The native adapter supplies the operator's revocation provider.
+          const name = "authority_is_rechecked_for_every_directory_request";
+          const result = await new Deno.Command("cargo", {
+            cwd: new URL("../../core/", import.meta.url),
+            args: [
+              "test",
+              "--locked",
+              "-p",
+              "commonfabric-core-server",
+              "--test",
+              "space_admin_wire",
+              "--",
+              "--exact",
+              name,
+              "--color",
+              "never",
+            ],
+          }).output();
+          const output = new TextDecoder().decode(result.stdout);
+          if (!result.success || !output.includes("test " + name + " ... ok")) {
+            throw new Error(output + new TextDecoder().decode(result.stderr));
+          }
+        },
         async withPrivateTarget(check) {
           // Both signers are writers in the shared fixture. A personal space
           // gives the same two authenticated sessions different access.

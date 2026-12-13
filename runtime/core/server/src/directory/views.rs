@@ -250,6 +250,29 @@ pub(super) struct InstancePlan {
     pub lock: Option<Vec<u8>>,
 }
 
+impl InstancePlan {
+    pub fn describe(
+        &self,
+        m: &crate::protocol::Describe,
+        access: Role,
+        peer: &super::Peer,
+    ) -> Option<Described> {
+        let mut description =
+            crate::describe::describe_plan(m, access, self.hash, &self.plan, self.lock.as_deref())?;
+        for export in &mut description.exports {
+            if export.callable.is_some()
+                && (peer.verified.bounded()
+                    || !peer
+                        .verified
+                        .permits(self.plan.header.lineage.0, &export.name))
+            {
+                export.callable = Some(Callable::DoesNotMeet);
+            }
+        }
+        Some(description)
+    }
+}
+
 impl Live {
     pub(super) fn instance_plan(
         &self,
@@ -258,12 +281,32 @@ impl Live {
         branch: Option<u64>,
     ) -> Option<InstancePlan> {
         let id = Id::from_bytes(id);
-        if !self.core.live_instance(id) || !peer.access(self)?.can_read() || peer.verified.bounded()
-        {
+        peer.access(self)?;
+        if !self.core.live_instance(id) {
             return None;
         }
         let mut reader = self.reader.borrow_mut();
         let row = reader.read(|s| s.instance(id)).ok()??;
+        if let Some(class) = reader.read(|s| s.instance_label(id)).ok()? {
+            let labels = reader
+                .read(|s| Ok(commonfabric_core_store::labels::LabelStore::load(s)))
+                .ok()?
+                .ok()?;
+            let l = labels.dictionary().resolve(labels.label(class)?).ok()?;
+            if !crate::describe::clearance(peer.session.principal, &labels).allows(l)
+                || !l.exchange_units().is_empty()
+                || !peer
+                    .verified
+                    .admits_label(&commonfabric_core_kernel::Label {
+                        confidentiality: l.confidentiality().to_vec(),
+                        integrity: l.integrity().to_vec(),
+                    })
+            {
+                return None;
+            }
+        } else if !peer.verified.admits_label(&Default::default()) {
+            return None;
+        }
         let mut hash = row.plan;
         let mut lock = None;
         let mut bytes = None;
@@ -287,7 +330,9 @@ impl Live {
         }
         let bytes = bytes.or_else(|| reader.read(|s| s.plan_bytes(hash)).ok().flatten())?;
         let plan = commonfabric_core_ir::plan::decode_executable(&bytes).ok()?;
-        if commonfabric_core_ir::plan::executable_hash(&plan).ok()? != hash {
+        if plan.header.lineage != row.lineage
+            || commonfabric_core_ir::plan::executable_hash(&plan).ok()? != hash
+        {
             return None;
         }
         if branch.is_none() {
@@ -323,7 +368,25 @@ impl Live {
                     _ => return None,
                 };
                 let p = self.instance_plan(peer, entity, branch)?;
-                crate::resolve::instance_kind(&p.plan, p.hash, address.tokens())?.0
+                let kind = crate::resolve::instance_kind(&p.plan, p.hash, address.tokens())?.0;
+                if let Kind::Export { export, what } = kind
+                    && !role.can_read()
+                {
+                    let m = crate::protocol::Describe {
+                        request_id: 1,
+                        space: self.core.space_id(),
+                        instance: entity,
+                    };
+                    if !p
+                        .describe(&m, role, peer)?
+                        .exports
+                        .iter()
+                        .any(|e| e.id == export && e.kind == what)
+                    {
+                        return None;
+                    }
+                }
+                kind
             }
             Some(Entity::SpaceInstance | Entity::Row(_)) => {
                 if matches!(address.entity(), Some(Entity::Row(id)) if *id != entity) {
@@ -405,11 +468,36 @@ pub(super) struct Demand {
     projection: Option<Vec<u32>>,
     image: Image,
     pub branch: Option<u64>,
-    parameters: Vec<u8>,
+    pub(super) parameters: Vec<u8>,
+    pub(super) application: Option<super::application::Read>,
 }
 
 impl Demand {
-    pub fn new(m: &SubscribeMessage, options: &ReadOptions, branch: Option<u64>) -> Option<Self> {
+    pub fn new(
+        live: &Live,
+        peer: &super::Peer,
+        m: &SubscribeMessage,
+        options: &ReadOptions,
+        branch: Option<u64>,
+    ) -> Option<Self> {
+        if m.instance != live.instance {
+            if branch.is_some() || !peer.access(live)?.can_read() {
+                return None;
+            }
+            let plan = live.instance_plan(peer, m.instance.as_slice().try_into().ok()?, None)?;
+            let mut request = m.clone();
+            let read = super::application::Read::new(peer, &plan, &mut request, options)?;
+            return Some(Self {
+                request: m.request_id,
+                parameters: m.parameters.clone(),
+                branch,
+                view: m.view,
+                window: request.window,
+                projection: None,
+                image: Image::new(),
+                application: Some(read),
+            });
+        }
         let width = columns(m.view)?.len() as u32;
         if (m.view != 5 && !matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0]))
             || (m.view == 5 && !options.once)
@@ -427,8 +515,15 @@ impl Demand {
             view: m.view,
             window: m.window.clone(),
             projection: options.projection.clone(),
+            application: None,
             image: Image::new(),
         })
+    }
+
+    pub fn positions(&self, fallback: Positions) -> Positions {
+        self.application
+            .as_ref()
+            .map_or(fallback, |read| read.positions)
     }
 
     /// Checks the live relation before computing even an empty delta.
@@ -440,6 +535,11 @@ impl Demand {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
+        if let Some(mut read) = self.application.take() {
+            let result = read.release(live, peer, self, sub, tables, delta);
+            self.application = Some(read);
+            return result;
+        }
         let actor = peer.session.principal;
         let access = peer.access(live);
         if self.view != 5

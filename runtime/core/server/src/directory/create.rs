@@ -54,6 +54,7 @@ enum Registration {
 
 pub(super) struct Live {
     pub core: SpaceInstance,
+    pub application: super::application::Worker,
     pub journal: PathBuf,
     pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
@@ -63,7 +64,7 @@ pub(super) struct Live {
 }
 
 impl CreationPolicy {
-    fn configure(&self, core: &mut SpaceInstance) {
+    pub(super) fn configure(&self, core: &mut SpaceInstance) {
         core.set_invitation_settings(space_instance::InvitationSettings {
             invitation_by_secret: self.invitation_by_secret,
             max_lifetime_ms: self.invitation_lifetime_ms,
@@ -74,6 +75,7 @@ impl CreationPolicy {
 impl Live {
     fn new(
         core: SpaceInstance,
+        application: super::application::Worker,
         journal: PathBuf,
         reader: commonfabric_core_store::binding::Reader,
         instance: SpaceId,
@@ -81,6 +83,7 @@ impl Live {
     ) -> Self {
         Self {
             core,
+            application,
             journal,
             reader: std::cell::RefCell::new(reader),
             instance,
@@ -95,7 +98,7 @@ impl Live {
 /// The durable records contain no absolute path or server identity.
 pub struct Directory {
     root: PathBuf,
-    policy: CreationPolicy,
+    pub(super) policy: CreationPolicy,
     plans: PlanAssets,
     records: BTreeMap<SpaceId, Registration>,
     pub(super) live: BTreeMap<SpaceId, Live>,
@@ -170,7 +173,7 @@ impl Directory {
                 if !path.symlink_metadata()?.is_dir() || !file.symlink_metadata()?.is_file() {
                     return Err("Missing published space".into());
                 }
-                let store = Store::open(file)?;
+                let mut store = Store::open(file)?;
                 if space_instance(&store)?.as_bytes() != &instance
                     || store
                         .reader()?
@@ -181,6 +184,7 @@ impl Directory {
                 }
                 let journal = space_instance::journal_path(&store);
                 let reader = store.reader()?;
+                let application = super::application::Worker::new(&mut store)?;
                 let mut core = SpaceInstance::open(store, directory.policy.sender_role)?;
                 directory.policy.configure(&mut core);
                 if core.space_id() != id {
@@ -191,7 +195,7 @@ impl Directory {
                     directory.delete(id)?;
                     continue;
                 }
-                let mut live = Live::new(core, journal, reader, instance, generation);
+                let mut live = Live::new(core, application, journal, reader, instance, generation);
                 live.recover(&path)?;
                 directory.live.insert(id, live);
             }
@@ -325,6 +329,7 @@ impl Directory {
         };
         let journal = space_instance::journal_path(&store);
         let reader = store.reader()?;
+        let application = super::application::Worker::new(&mut store)?;
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {
@@ -352,8 +357,10 @@ impl Directory {
                 rooted: root.is_some(),
             },
         )?;
-        self.live
-            .insert(id, Live::new(core, journal, reader, instance, generation));
+        self.live.insert(
+            id,
+            Live::new(core, application, journal, reader, instance, generation),
+        );
         Ok(Created {
             space_id: id,
             generation,

@@ -762,7 +762,7 @@ async fn t_space_1_a_root_requires_a_matching_installed_plan() {
     let lineage = plan.header.lineage;
     let mut g = genesis(10, 1, 7);
     let mut root_id = None;
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let server = Server::start(dir.path(), 99).await;
         let mut s = server.connect(1).await;
         g.genesis.root = Some(LineageId([77; 32]));
@@ -792,7 +792,8 @@ async fn t_space_1_a_root_requires_a_matching_installed_plan() {
             entity,
             kind:
                 commonfabric_core_abi::resolve::Kind::Instance {
-                    lineage: installed, ..
+                    lineage: installed,
+                    plan: hash,
                 },
             ..
         } = ResolvedMessage::decode(&bytes).unwrap().result
@@ -802,6 +803,97 @@ async fn t_space_1_a_root_requires_a_matching_installed_plan() {
         assert_eq!(installed, lineage);
         assert_ne!(entity, instance);
         assert_eq!(*root_id.get_or_insert(entity), entity);
+        let space = id(10);
+        let desc = Describe {
+            space,
+            instance: entity,
+            request_id: 7,
+        };
+        let d = Described::decode(&exchange(&mut s, desc.encode().unwrap()).await).unwrap();
+        let verb = d.exports.iter().find(|x| x.name == "add").unwrap();
+        assert!(d.exports.iter().any(|x| x.rows.is_some()));
+        let first = subscribe(&mut s, (space, entity), fixture::VIEW.0).await;
+        let value = 42i64.to_le_bytes();
+        let args = [
+            1u32.to_le_bytes().as_slice(),
+            &0u32.to_le_bytes(),
+            &[2],
+            &value,
+        ]
+        .concat();
+        let mut m = event((space, entity), 27, SpaceVerbId::Leave, args, None);
+        m.handler = verb.id;
+        m.plan = Some(hash.0);
+        if attempt == 0 {
+            let frame = invoke(&mut s, m).await;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+            assert_eq!(frame.deltas.len(), 1);
+            let delta = &frame.deltas[0];
+            assert_eq!(delta.sub_id, fixture::VIEW.0);
+            assert!(delta.delta.windows(8).any(|w| w == value));
+            let window = ClientMessage::Window(WindowMessage {
+                sub_id: fixture::VIEW.0,
+                request_id: 8,
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 1,
+                },
+            });
+            let bytes = exchange(&mut s, window.encode().unwrap()).await;
+            assert_eq!(
+                FrameMessage::decode_batch(&bytes).unwrap().0.deltas[0].request_id,
+                Some(8)
+            );
+            let end = ClientMessage::Unsubscribe(UnsubscribeMessage {
+                sub_id: fixture::VIEW.0,
+            });
+            s.send(Message::Binary(end.encode().unwrap().into()))
+                .await
+                .unwrap();
+            assert!(
+                subscribe(&mut s, (space, entity), fixture::VIEW.0)
+                    .await
+                    .rows
+                    .windows(8)
+                    .any(|w| w == value)
+            );
+            commit(
+                &mut s,
+                (space, instance),
+                28,
+                SpaceVerb::Grant(person(2), Role::Reader),
+            )
+            .await;
+            let mut reader = server.connect(2).await;
+            subscribe(&mut reader, (space, instance), 2).await;
+            subscribe(&mut reader, (space, entity), fixture::VIEW.0).await;
+            commit(&mut s, (space, instance), 29, SpaceVerb::Revoke(person(2))).await;
+            let (batch, ended) = FrameMessage::decode_batch(&receive(&mut reader).await).unwrap();
+            assert!(batch.deltas.is_empty());
+            assert_eq!(
+                ended.iter().map(|e| e.sub_id).collect::<Vec<_>>(),
+                [fixture::VIEW.0, 2]
+            );
+        } else {
+            assert!(first.rows.windows(8).any(|w| w == value));
+            let query = OutcomeQuery {
+                request_id: 9,
+                space_id: space,
+                target: m.outcome_target().unwrap(),
+                client_event_id: [27; 32],
+            };
+            let found = exchange(&mut s, query.encode().unwrap()).await;
+            let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
+                panic!("Missing durable receipt")
+            };
+            assert!(matches!(receipt.disposition, Disposition::Committed { .. }));
+            let retry = invoke(&mut s, m).await;
+            assert!(retry.deltas.is_empty());
+            assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));
+        }
         server.stop().await;
     }
 }

@@ -1,7 +1,8 @@
-//! The public interface is a projection of the installed declarations. Building
-//! it takes no execution world, query evaluator, or event admission handle.
+//! The public interface is a projection of the installed declarations.
 
 mod delivery;
+mod roles;
+pub(crate) use roles::verb_roles;
 mod space;
 use crate::resolve::SessionIds;
 use commonfabric_core_abi::describe::{
@@ -11,8 +12,8 @@ use commonfabric_core_exec::roles::{Role, role};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::events::PrincipalId;
 pub(crate) use delivery::Delivery;
-pub(crate) use space::visible;
 pub use space::{ROW, ReferencedRow};
+pub(crate) use space::{clearance, visible};
 
 fn name(text: &Text) -> Option<String> {
     String::from_utf16(&text.to_utf16()).ok()
@@ -329,12 +330,14 @@ pub(crate) fn describe_plan(
             });
         }
     }
+    let roles = verb_roles(plan)?;
     for (&id, v) in &interface.verbs {
         let handler = plan.handlers.get(&v.handler)?;
         if handler.exported_verb != Some(id) {
             continue;
         }
-        let mut requirements = vec!["writer".into()];
+        let required = roles.get(&id).copied().unwrap_or(Role::Writer);
+        let mut requirements = vec![roles::role_name(required).into()];
         if let Some(policy) = v.caller_requirements {
             requirements.push(format!("policy({})", policy.0));
         }
@@ -346,7 +349,7 @@ pub(crate) fn describe_plan(
             }
         }
         // SHARE-14 defaults every verb without an explicit role to writer.
-        let callable = if !access.can_write() {
+        let callable = if access < required {
             Callable::DoesNotMeet
         } else if requirements.len() > 1 {
             Callable::AtCommit

@@ -38,5 +38,5 @@ if (import.meta.main) {
     if (deployment.status === "fail") rows.push(deployment);
   }
   console.log(report(rows, Deno.args.includes("--json")));
-  if (rows.some((r) => r.status === "fail")) Deno.exitCode = 1;
+  if (rows.some((r) => r.status !== "pass")) Deno.exitCode = 1;
 }
