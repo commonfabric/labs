@@ -222,7 +222,7 @@ impl LabelStore {
                 "label snapshot belongs to a different database",
             ));
         }
-        labels.path = Some(store.path().canonicalize().map_err(binding::Error::from)?);
+        labels.path = Some(store.path().to_owned());
         Ok(labels)
     }
 
@@ -463,7 +463,7 @@ impl LabelStore {
         store: &mut Store,
         write: impl FnOnce(&mut LabelWriteTx<'_, '_>) -> Result<T>,
     ) -> Result<T> {
-        let path = store.path().canonicalize().map_err(binding::Error::from)?;
+        let path = store.path().to_owned();
         if self.path.as_ref() != Some(&path) {
             return Err(Error::Write(
                 "label state belongs to a different store or read snapshot",

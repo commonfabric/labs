@@ -53,6 +53,7 @@ pub struct Work {
 
 pub(crate) struct Database {
     pub(super) db: Connection,
+    pub(super) memory: bool,
     work: Cell<Work>,
     authorizing_read: Arc<AtomicBool>,
 }
@@ -67,6 +68,18 @@ pub(crate) struct DatabaseIdentity {
 }
 
 impl Database {
+    pub(super) fn memory(path: &Path) -> Result<Self> {
+        let db = Self::open(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_MEMORY
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        db.batch("PRAGMA temp_store = MEMORY; PRAGMA journal_mode = MEMORY;")?;
+        Ok(db)
+    }
+
     pub(super) fn open(path: &Path, flags: OpenFlags) -> Result<Self> {
         let db = Self::connect(path, flags)?;
         db.configure()?;
@@ -120,6 +133,7 @@ impl Database {
         }));
         Ok(Self {
             db,
+            memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
             work: Cell::new(Work {
                 pages_read,
                 bytes_read,

@@ -5,6 +5,7 @@ pub(crate) mod io;
 mod maintenance;
 mod resources;
 mod source;
+mod space;
 mod wal;
 
 use std::{

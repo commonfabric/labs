@@ -5,14 +5,14 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod journal;
-mod records;
+pub(crate) mod records;
 
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, digest::CtOutput};
 
 use crate::{
-    binding::{Error, Result, Store},
+    binding::{Error, Result, Store, Writer},
     events::PrincipalId,
     members::{Role, Subject},
     two_commit::SpaceId,
@@ -163,7 +163,7 @@ pub enum RedeemFailure {
     UniformNotFound,
 }
 
-fn digest(space: SpaceId, id: InvitationId, secret: &[u8]) -> [u8; 32] {
+pub fn digest(space: SpaceId, id: InvitationId, secret: &[u8]) -> [u8; 32] {
     Sha256::new()
         .chain_update(b"commonfabric/invitation/secret\0")
         .chain_update(space)
@@ -197,7 +197,31 @@ pub fn issue_invitation(
     settings: Settings,
     now_ms: i64,
 ) -> Result<()> {
-    owner(store, params.issuer)?;
+    let presented = match secret {
+        Some(bytes)
+            if bytes.len() >= 16
+                && !params
+                    .note
+                    .as_bytes()
+                    .windows(bytes.len())
+                    .any(|part| part == bytes) =>
+        {
+            Some(digest(space_id, params.id, bytes))
+        }
+        Some(_) => return Err(Error::Format("Invalid invitation secret or note")),
+        None => None,
+    };
+    store.write(|w| issue(w, space_id, params, presented, settings, now_ms))
+}
+
+pub(crate) fn issue(
+    writer: &Writer<'_>,
+    space_id: SpaceId,
+    params: Issue,
+    secret: Option<[u8; 32]>,
+    settings: Settings,
+    now_ms: i64,
+) -> Result<()> {
     // RULING-PENDING(SHARE-3)
     let role = InvitationRole::try_from(params.role)?;
     let reviewed = Review {
@@ -219,18 +243,7 @@ pub fn issue_invitation(
     // RULING-PENDING(SHARE-4)
     let secret_digest = match (params.addressee, secret) {
         (Some(_), None) if params.max_uses == 1 => None,
-        (None, Some(bytes)) if settings.invitation_by_secret && bytes.len() >= 16 => {
-            // Notes are public to every holder of the invitation.
-            if params
-                .note
-                .as_bytes()
-                .windows(bytes.len())
-                .any(|part| part == bytes)
-            {
-                return Err(Error::Format("Invalid invitation note"));
-            }
-            Some(digest(space_id, params.id, bytes))
-        }
+        (None, Some(bytes)) if settings.invitation_by_secret => Some(bytes),
         _ => return Err(Error::Format("Invalid invitation terms")),
     };
     let event = Event::Issue {
@@ -244,10 +257,9 @@ pub fn issue_invitation(
         note: params.note,
         issuer: params.issuer.0,
     };
-    journal::prepare_issue(store)?;
-    store.commit_invitation(|db| {
-        if !records::exists(&db.read_only(), "invitations")? {
-            records::prepare(db)?;
+    writer.write_op(|db| {
+        if records::own_role(db, params.issuer)? != Some(Role::Owner) {
+            return Err(Error::Format("Owner required"));
         }
         if !db
             .query(
@@ -260,20 +272,42 @@ pub fn issue_invitation(
         {
             return Err(Error::Format("Duplicate invitation or wrong space"));
         }
-        Ok(((), Some(event)))
+        writer.apply_authority(db, crate::members::next_position(db)?, None, Some(event))
     })
 }
 
 /// Withdraws an invitation on any current owner's request.
 pub fn withdraw_invitation(store: &mut Store, actor: PrincipalId, id: InvitationId) -> Result<()> {
-    owner(store, actor)?;
-    store.commit_invitation(|db| {
-        let invitation = Invitation::load(&db.read_only(), id)?;
-        Ok((
-            (),
-            (!invitation.withdrawn()).then_some(Event::Withdraw { id }),
-        ))
+    store.write(|w| withdraw(w, actor, id))
+}
+
+pub(crate) fn withdraw(writer: &Writer<'_>, actor: PrincipalId, id: InvitationId) -> Result<()> {
+    writer.write_op(|db| {
+        if records::own_role(db, actor)? != Some(Role::Owner) {
+            return Err(Error::Format("Owner required"));
+        }
+        if !Invitation::load(&db.read_only(), id)?.withdrawn() {
+            writer.apply_authority(
+                db,
+                crate::members::next_position(db)?,
+                None,
+                Some(Event::Withdraw { id }),
+            )?;
+        }
+        Ok(())
     })
+}
+
+/// The digest of a secret presented at ingress. A digest supplied by a
+/// client in the secret field is itself hashed (SHARE-6).
+#[derive(Clone, Copy)]
+pub struct PresentedDigest([u8; 32]);
+
+impl PresentedDigest {
+    /// Binds a presented secret to the space and invitation before admission.
+    pub fn new(space: SpaceId, id: InvitationId, secret: &[u8]) -> Option<Self> {
+        (secret.len() >= 16).then(|| Self(digest(space, id, secret)))
+    }
 }
 
 /// Reads a live invitation without consuming a use or recording a receipt.
@@ -291,7 +325,10 @@ pub fn preview_invitation(
         return None;
     }
     let invitation = Invitation::load(&store.db(), id).ok()?;
-    if !invitation.admits(space_id, actor.principal, secret)
+    let presented = secret
+        .and_then(|s| PresentedDigest::new(space_id, id, s))
+        .map(|d| d.0);
+    if !invitation.admits(space_id, actor.principal, presented)
         || invitation.state(now_ms) != State::Active
     {
         return None;
@@ -320,33 +357,53 @@ pub fn redeem_invitation(
     if acts_for || store.members().entries(actor).ok().flatten().is_none() {
         return Err(RedeemFailure::UniformNotFound);
     }
+    let presented = secret.and_then(|s| PresentedDigest::new(space_id, id, s));
     store
-        .commit_invitation(|db| {
-            let prior = records::outcome(db, id, actor)?;
-            let invitation = Invitation::load(&db.read_only(), id)?;
-            if !invitation.admits(space_id, actor, secret) {
-                return Err(Error::Format("Invitation refused"));
-            }
-            if let Some(outcome) = prior {
-                return Ok((outcome, None));
-            }
-            if invitation.state(now_ms) != State::Active {
-                return Err(Error::Format("Invitation refused"));
-            }
-            let before = records::own_role(db, actor)?;
-            let role = before.unwrap_or(invitation.role).max(invitation.role);
-            let root = records::root(db)?;
-            let event = Event::Redeem {
-                id,
-                principal: actor.0,
-                before: before.map(|r| r as u8),
-                role: role as u8,
-                root,
-                now_ms,
-            };
-            Ok((Redeemed { role, root }, Some(event)))
-        })
+        .write(|w| redeem(w, space_id, actor, id, presented, now_ms))
         .map_err(|_| RedeemFailure::UniformNotFound)
+}
+
+pub(crate) fn redeem(
+    writer: &Writer<'_>,
+    space_id: SpaceId,
+    actor: PrincipalId,
+    id: InvitationId,
+    presented: Option<PresentedDigest>,
+    now_ms: i64,
+) -> Result<Redeemed> {
+    writer.write_op(|db| {
+        let prior = records::outcome(db, id, actor)?;
+        let invitation = Invitation::load(&db.read_only(), id)?;
+        if !invitation.admits(space_id, actor, presented.map(|d| d.0)) {
+            return Err(Error::Format("Invitation refused"));
+        }
+        if let Some(outcome) = prior {
+            return Ok(outcome);
+        }
+        if invitation.state(now_ms) != State::Active {
+            return Err(Error::Format("Invitation refused"));
+        }
+        let before = records::own_role(db, actor)?;
+        let role = before.unwrap_or(invitation.role).max(invitation.role);
+        let root = records::root(db)?;
+        let event = Event::Redeem {
+            id,
+            principal: actor.0,
+            before: before.map(|r| r as u8),
+            role: role as u8,
+            root,
+            now_ms,
+        };
+        writer.change_member(
+            Some(actor),
+            Subject::Principal(actor),
+            Some(role),
+            crate::members::Cause::Redemption(id),
+            None,
+            Some(event),
+        )?;
+        Ok(Redeemed { role, root })
+    })
 }
 
 /// Lists invitations in issuance order for a current owner.

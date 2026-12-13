@@ -1,5 +1,5 @@
 //! Exercises the invitation plane across transaction, restart and restore
-//! boundaries with the real space and sidecar files.
+//! boundaries with a real SQLite file and directory restore records.
 
 #![cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #![forbid(unsafe_code)]
@@ -279,35 +279,33 @@ fn one_commit_grants_the_greater_personal_role_and_records_the_change() {
 }
 
 #[test]
-fn interrupted_redemption_rolls_back_or_repairs_each_missing_sync() {
-    // T-SHARE-2. Fail the last main write, then each sidecar in sync order.
-    for (file, table) in [
-        ("space", "invitation_log"),
-        ("space.invitations", "changes"),
-        ("space.members", "changes"),
+fn interrupted_redemption_rolls_back_every_write() {
+    // T-SHARE-2. Abort at each boundary of the joint grant.
+    for table in [
+        "authority_log",
+        "member_changes",
+        "members",
+        "invitation_log",
+        "redemptions",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut store = setup(dir.path());
         issue(&mut store, addressed());
-        let db = Connection::open(dir.path().join(file)).unwrap();
+        let db = Connection::open(dir.path().join("space")).unwrap();
         db.execute_batch(&format!(
             "CREATE TRIGGER stop BEFORE INSERT ON {table}
             BEGIN SELECT RAISE(ABORT,'interrupted'); END;"
         ))
         .unwrap();
         assert_eq!(redeem(&mut store, A, ID, 2), REFUSED);
-        assert!(store.members().entries(A).is_err());
+        assert!(store.members().get(Subject::Principal(A)).is_none());
         db.execute_batch("DROP TRIGGER stop").unwrap();
         drop(db);
         drop(store);
         let mut store = Store::open(dir.path().join("space")).unwrap();
-        if file == "space" {
-            assert!(redemptions(&store, OWNER).unwrap().is_empty());
-            assert!(store.members().get(Subject::Principal(A)).is_none());
-            assert_eq!(invitations(&store, OWNER, 2).unwrap()[0].remaining_uses, 1);
-        } else {
-            assert_grant(&store, None, Role::Writer);
-        }
+        assert!(redemptions(&store, OWNER).unwrap().is_empty());
+        assert!(store.members().get(Subject::Principal(A)).is_none());
+        assert_eq!(invitations(&store, OWNER, 2).unwrap()[0].remaining_uses, 1);
         redeem(&mut store, A, ID, 2).unwrap();
         assert_grant(&store, None, Role::Writer);
     }
@@ -515,9 +513,11 @@ fn owner_loss_withdraws_only_that_issuers_invitations_at_the_member_position() {
             );
         }
         grant(&mut store, OWNER, Some(Role::Owner));
+        let records = store.authority_records().unwrap();
         drop(store);
         fs::write(&path, backup).unwrap();
         let mut store = Store::open(&path).unwrap();
+        store.restore_authority(&records).unwrap();
         let list = invitations(&store, OWNER, 2).unwrap();
         for old in &list[..2] {
             assert_eq!(
@@ -585,6 +585,7 @@ fn recovery_and_restore_preserve_receipts_uses_grants_and_withdrawals() {
     withdraw_invitation(&mut store, OWNER, ID).unwrap();
     let receipts = redemptions(&store, OWNER).unwrap();
     assert_eq!(recover(&mut store, 0, input(2)).unwrap().batch, 2);
+    let records = store.authority_records().unwrap();
     for pass in 0..3 {
         if pass > 0 {
             drop(store);
@@ -592,6 +593,7 @@ fn recovery_and_restore_preserve_receipts_uses_grants_and_withdrawals() {
                 fs::write(&path, &backup).unwrap();
             }
             store = Store::open(&path).unwrap();
+            store.restore_authority(&records).unwrap();
         }
         assert_eq!(redeem(&mut store, A, OPEN, 12), Ok(outcome));
         assert_eq!(redemptions(&store, OWNER).unwrap(), receipts);
@@ -601,9 +603,11 @@ fn recovery_and_restore_preserve_receipts_uses_grants_and_withdrawals() {
         assert_eq!(list[1].state, State::Withdrawn);
     }
     grant(&mut store, A, None);
+    let records = store.authority_records().unwrap();
     drop(store);
     fs::write(&path, backup).unwrap();
     let mut store = Store::open(&path).unwrap();
+    store.restore_authority(&records).unwrap();
     assert_eq!(redeem(&mut store, A, OPEN, 12), Ok(outcome));
     assert!(store.members().get(Subject::Principal(A)).is_none());
 }
@@ -661,74 +665,55 @@ fn retry_returns_the_original_root_after_revocation_and_redesignation() {
 }
 
 #[test]
-fn a_restore_between_journal_syncs_repairs_the_joint_grant() {
-    // T-SHARE-2 and T-SHARE-8. The main file is lost before the last sync.
+fn a_parked_database_alone_carries_the_grant_and_receipt() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("space");
     let mut store = setup(dir.path());
     issue(&mut store, addressed());
-    drop(store);
-    let backup = fs::read(&path).unwrap();
-    let mut store = Store::open(&path).unwrap();
-    let db = Connection::open(dir.path().join("space.members")).unwrap();
-    db.execute_batch(
-        "CREATE TRIGGER stop BEFORE INSERT ON changes
-        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
-    )
-    .unwrap();
-    assert_eq!(redeem(&mut store, A, ID, 2), REFUSED);
-    db.execute_batch("DROP TRIGGER stop").unwrap();
-    drop(db);
-    drop(store);
-    for _ in 0..2 {
-        fs::write(&path, &backup).unwrap();
-        let store = Store::open(&path).unwrap();
-        assert_grant(&store, None, Role::Writer);
-    }
+    redeem(&mut store, A, ID, 2).unwrap();
+    store.park().unwrap();
+    let copy = dir.path().join("backup");
+    fs::copy(dir.path().join("space"), &copy).unwrap();
+    let store = Store::open(copy).unwrap();
+    assert_grant(&store, None, Role::Writer);
 }
 
 #[test]
-fn missing_inconsistent_or_foreign_journals_keep_the_store_closed() {
+fn foreign_or_incomplete_directory_records_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("space");
-    let journal = dir.path().join("space.invitations");
     let mut store = setup(dir.path());
     issue(&mut store, addressed());
-    drop(store);
     let mut other = setup_other(dir.path());
     issue(&mut other, addressed());
-    drop(other);
-    let original = fs::read(&journal).unwrap();
-    fs::remove_file(&journal).unwrap();
-    assert!(Store::open(&path).is_err());
-    fs::copy(dir.path().join("other.invitations"), &journal).unwrap();
-    assert!(Store::open(&path).is_err());
-    fs::write(&journal, original).unwrap();
-    Connection::open(&journal)
-        .unwrap()
-        .execute("UPDATE changes SET event=x'00'", [])
-        .unwrap();
-    assert!(Store::open(&path).is_err());
+    let records = store.authority_records().unwrap();
+    assert!(other.restore_authority(&records).is_err());
+    assert!(store.restore_authority(&records[..1]).is_err());
+    assert!(redemptions(&store, OWNER).unwrap().is_empty());
 }
 
 #[test]
-fn a_member_journal_cannot_restore_a_grant_without_its_receipt() {
+fn directory_replay_rolls_back_a_grant_when_its_redemption_fails() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("space");
     let mut store = setup(dir.path());
     issue(&mut store, addressed());
-    drop(store);
+    store.park().unwrap();
     let backup = fs::read(&path).unwrap();
     let mut store = Store::open(&path).unwrap();
     redeem(&mut store, A, ID, 2).unwrap();
-    drop(store);
+    let records = store.authority_records().unwrap();
+    store.park().unwrap();
     fs::write(&path, backup).unwrap();
-    Connection::open(dir.path().join("space.invitations"))
-        .unwrap()
-        .execute(
-            "DELETE FROM changes WHERE position=(SELECT max(position) FROM changes)",
-            [],
-        )
-        .unwrap();
-    assert!(Store::open(&path).is_err());
+    let mut store = Store::open(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop BEFORE INSERT ON redemptions
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    assert!(store.restore_authority(&records).is_err());
+    assert!(store.members().get(Subject::Principal(A)).is_none());
+    assert!(redemptions(&store, OWNER).unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER stop").unwrap();
+    store.restore_authority(&records).unwrap();
+    assert_grant(&store, None, Role::Writer);
 }

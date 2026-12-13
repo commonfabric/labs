@@ -12,7 +12,7 @@ const RETRY_LOOKUP: &str = "SELECT ingress, batch, outcome FROM events INDEXED B
      WHERE principal = ?1 AND target = ?2 AND retry_key = ?3";
 
 /// Looks up one exact retry scope using the partial unique index.
-pub(super) fn find_retry(
+pub(crate) fn find_retry(
     db: ReadOnlyDb<'_>,
     principal: PrincipalId,
     target: EventTarget,

@@ -82,11 +82,8 @@ impl Branch {
     pub fn fork(store: &mut Store, actor: PrincipalId, id: u64, base_batch: u64) -> Result<Self> {
         authorize(store, actor, Role::Writer)?;
         let mut branch = Self::base(store, id, base_batch)?;
-        let entry = Entry::Base {
-            generation: branch.generation(),
-            batch: base_batch,
-        };
-        branch.append(store, |_| Ok(entry))?;
+        store.write(|writer| writer.fork_branch(id, base_batch))?;
+        branch.next = 1;
         Ok(branch)
     }
 
@@ -142,6 +139,14 @@ impl Branch {
 
     fn current(&self, store: &Store) -> Result<()> {
         if store.db().identity()? != self.identity
+            || store
+                .db()
+                .query(
+                    "SELECT 1 FROM meta WHERE k=?",
+                    [key(self.id, 0)],
+                    |_| Ok(()),
+                )?
+                .is_empty()
             || !store
                 .db()
                 .query(
@@ -180,7 +185,6 @@ impl Branch {
 
     fn apply(&mut self, store: &Store, entry: Entry) -> Result<()> {
         match entry {
-            Entry::Base { .. } if self.next == 0 => (),
             Entry::Base { .. } => return Err(Error::InvalidBranch),
             Entry::Policy(bytes) => {
                 let (key, def) = labels::decode_policy(&bytes)?;
@@ -453,4 +457,108 @@ pub fn merge_branch(
         report.outcomes.push((event.ingress, outcome));
     }
     Ok(report)
+}
+
+impl binding::Writer<'_> {
+    /// Writes a branch base inside the creating event's transaction. The
+    /// host pins the base and opens the branch after commit.
+    pub fn fork_branch(&self, id: u64, base_batch: u64) -> binding::Result<()> {
+        self.write_op(|db| {
+            if !(log::meta(db, "history_floor")?..=log::head_batch(db)?).contains(&base_batch) {
+                return Err(binding::Error::Format(
+                    "Branch base outside retained history",
+                ));
+            }
+            if !db
+                .query(
+                    "SELECT 1 FROM meta WHERE k=?",
+                    [format!("discarded/{id:016x}")],
+                    |_| Ok(()),
+                )?
+                .is_empty()
+            {
+                return Err(binding::Error::Format("Retired branch identifier"));
+            }
+            let base = Entry::Base {
+                generation: db.identity()?.generation,
+                batch: base_batch,
+            };
+            let bytes = rmp_serde::to_vec(&base)
+                .map_err(|_| binding::Error::Format("Cannot encode branch base"))?;
+            db.execute("INSERT INTO meta VALUES(?,?)", params![key(id, 0), bytes])?;
+            Ok(())
+        })
+    }
+
+    /// Persists a replay decision with the main batch that applied the step.
+    /// A duplicate step aborts that batch.
+    pub fn record_merge_replay(
+        &self,
+        id: u64,
+        step: u64,
+        outcome: &EventOutcome,
+    ) -> binding::Result<()> {
+        self.write_op(|db| {
+            if db.execute(
+                "INSERT INTO merge_replay SELECT ?,?,? FROM meta WHERE k=?",
+                params![id as i64, step, outcome.encode()?, key(id, 0)],
+            )? != 1
+            {
+                return Err(binding::Error::Format("Missing branch"));
+            }
+            Ok(())
+        })
+    }
+
+    /// Closes the branch in a discard or final merge transaction. Retires
+    /// the branch's private blob references while keeping replay receipts.
+    pub fn discard_branch(&self, id: u64) -> binding::Result<()> {
+        self.write_op(|db| {
+            // A stale handle or replay receipt must never refer to a new fork.
+            db.execute(
+                "INSERT INTO meta VALUES(?,x'')",
+                [format!("discarded/{id:016x}")],
+            )?;
+            let range = [key(id, 0), key(id, u64::MAX)];
+            db.scan(
+                "SELECT v FROM meta WHERE k BETWEEN ? AND ?",
+                range.each_ref(),
+                |r| {
+                    let entry: Entry = rmp_serde::from_slice(&r.get::<_, Vec<u8>>(0)?)
+                        .map_err(|_| binding::Error::Format("Invalid branch entry"))?;
+                    if let Entry::Event { changes, .. } = entry {
+                        for change in changes {
+                            if let log::PriorRowState::Existed(prior) = change.prior {
+                                for field in prior.changed_fields.into_values() {
+                                    if let log::PriorFieldValue::BlobHash { hash, .. } = field {
+                                        binding::retire_blob(db, &hash)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(true)
+                },
+            )?;
+            if db.execute("DELETE FROM meta WHERE k BETWEEN ? AND ?", range)? == 0 {
+                return Err(binding::Error::Format("Missing branch"));
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Store {
+    /// Looks up the exact decision before re-executing a merge step.
+    pub fn merge_replay(&self, id: u64, step: u64) -> binding::Result<Option<EventOutcome>> {
+        self.db()
+            .query(
+                "SELECT outcome FROM merge_replay WHERE branch=? AND step=?",
+                params![id as i64, step],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .pop()
+            .map(|bytes| Ok(EventOutcome::decode(&bytes)?))
+            .transpose()
+    }
 }
