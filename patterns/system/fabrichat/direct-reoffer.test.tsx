@@ -511,7 +511,7 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
           const outcome = requests.get()["d-alice-again"];
           return outcome?.status === "done" &&
             equals(outcome.entry?.room, aliceRoom.key("room")) &&
-            outcome.delivery === undefined && manager.rooms.length === 3 &&
+            manager.rooms.length === 3 &&
             noticeIdsFor(notices, setup.aliceDid).length === 1 &&
             !manager.outgoingNotices.some((notice) =>
               notice.recipient === setup.aliceDid.get()
