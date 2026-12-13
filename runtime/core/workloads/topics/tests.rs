@@ -411,6 +411,12 @@ fn window_counts(board: &mut Fixture, view: ViewId) -> (u64, u64, u64) {
     (work.rows_read, work.pages_read, work.bytes_read)
 }
 
+fn seek_page_budget(topics: usize) -> u64 {
+    // SQLite reads seven schema pages and six data pages at 100 topics.
+    // Each end of the visibility range can add one level per decade.
+    7 + 6 + 2 * u64::from(topics.ilog10() - 2)
+}
+
 fn scaling_counts() -> Vec<(usize, usize, (u64, u64, u64))> {
     let dir = tempfile::tempdir().unwrap();
     let mut result = vec![];
@@ -464,6 +470,11 @@ fn scaling_counts() -> Vec<(usize, usize, (u64, u64, u64))> {
             // range. Measure the rest of the payload separately from that cost.
             let cost = (first.rows_read, first.pages_read, first.bytes_read);
             assert_eq!(*first_cost.get_or_insert(cost), cost);
+            assert!(first.pages_read <= seek_page_budget(topics), "{first:?}");
+            assert!(
+                first.bytes_read <= seek_page_budget(topics) * 4096 + 100,
+                "{first:?}"
+            );
             assert_eq!(counts.0, first.rows_read + 49);
             assert!(counts.1 <= first.pages_read + 2, "{first:?} {counts:?}");
             assert!(
@@ -501,9 +512,7 @@ fn t_view_74_activity_window_counts_are_independent_of_unrelated_history() {
 fn t_view_74_activity_window_physical_io_is_flat_across_topic_counts() {
     let results = scaling_counts();
     for &(topics, _, (rows, pages, bytes)) in &results {
-        // Each end of the class range can add one level per decade.
-        let levels = topics.ilog10() - 2;
-        let bound = 14 + 2 * u64::from(levels);
+        let bound = seek_page_budget(topics) + 2;
         assert_eq!(rows, 62);
         assert!(pages <= bound, "{results:?}");
         assert!(bytes <= bound * 4096 + 100, "{results:?}");

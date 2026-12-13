@@ -104,6 +104,7 @@ async fn exercise() {
         connect(addr, 2, hash, 2, true)
     );
     assert_eq!(first.positions.space, other.positions.space);
+    assert_ne!(a.instance, b.instance);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     assert_eq!(open_files(&root), ["1.sqlite", "2.sqlite"]);
     let (status, body) = get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[1; 32]))).await;
@@ -256,9 +257,25 @@ async fn exercise_bindings() {
     )
     .unwrap();
     let principal = key(1).did().to_string();
+    let mut source_id = None;
     for n in [2, 3] {
         let mut store = Store::open(root.join(format!("{n}.sqlite"))).unwrap();
         store.install_plan(&plan).unwrap();
+        if n == 2 {
+            let id = store.configured_instance(plan.header.lineage).unwrap();
+            store.prepare_instances().unwrap();
+            store
+                .write(|w| {
+                    w.install_root_candidate(commonfabric_core_store::instances::Instance {
+                        id,
+                        plan: hash,
+                        lineage: plan.header.lineage,
+                        owner: None,
+                    })
+                })
+                .unwrap();
+            source_id = Some(id);
+        }
         LabelStore::open(&store)
             .unwrap()
             .write(&mut store, |w| {
@@ -334,7 +351,7 @@ async fn exercise_bindings() {
                 space: vec![2; 32],
                 sub_id: 2,
                 request_id: 43,
-                instance: hash.0.to_vec(),
+                instance: source_id.unwrap().as_bytes().to_vec(),
                 view: fixture::VIEW.0,
                 window: ViewWindow {
                     count: 10,
@@ -367,12 +384,24 @@ async fn exercise_bindings() {
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         let store = Store::open(root.join("3.sqlite")).unwrap();
-        let (batch, rows) = store
+        let scheduled = store.configured_instance(plan.header.lineage).unwrap();
+        let rows = store
             .reader()
             .unwrap()
-            .read(|s| Ok((s.image_positions()?.batch, s.scan_relation(relation)?)))
+            .read(|s| {
+                let head = s.image_positions()?;
+                assert_eq!(head.batch, 1);
+                let batch =
+                    commonfabric_core_store::log::read_batch(s, head.generation, head.batch)?
+                        .unwrap();
+                let [event] = batch.events.as_slice() else {
+                    panic!("Expected one scheduled event")
+                };
+                assert_eq!(event.plan_hash, hash.0);
+                assert_eq!(&event.target[..32], scheduled.as_bytes());
+                s.scan_relation(relation)
+            })
             .unwrap();
-        assert_eq!(batch, 1);
         assert_eq!(rows.len(), 2);
         store.park().unwrap();
     }
@@ -557,6 +586,12 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         .unwrap();
     }
     let db = root.join("data.sqlite");
+    let child_id = {
+        let store = Store::open(&db).unwrap();
+        let id = store.configured_instance(child.header.lineage).unwrap();
+        store.park().unwrap();
+        *id.as_bytes()
+    };
     let mut receipt = None;
     for _ in 0..2 {
         let config = serde_json::from_value(json!({
@@ -582,6 +617,8 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         }));
         let (mut owner, _) = connect(addr, 1, parent_hash, 1, false).await;
         let (mut other, _) = connect(addr, 1, parent_hash, 2, false).await;
+        owner.instance = child_id;
+        other.instance = child_id;
         assert!(matches!(
             submit(&mut other, 1, child_hash).await,
             Outcome::Refused { .. }

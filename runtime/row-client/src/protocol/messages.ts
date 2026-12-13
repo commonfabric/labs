@@ -52,6 +52,10 @@ export interface EventMessage {
   readonly clientEventId: string;
   readonly space: string;
   readonly instance: string;
+
+  /** Executable that supplied the gesture binding. */
+  readonly planHash?: string;
+
   readonly handler: number;
   /** Core-assigned creation time retained unchanged across retries. */
   readonly createdAtMs: number;

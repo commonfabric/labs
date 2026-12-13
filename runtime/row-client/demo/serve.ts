@@ -198,16 +198,17 @@ async function handler(
     const route = installed.get(url.pathname);
     if (!route) return new Response(null, { status: 404 });
     const { native, root, plans } = route;
-    const hash = url.searchParams.has("instance")
-      ? plans[Number(url.searchParams.get("instance"))]?.hash
-      : root;
-    const { frame, sub, socket, viewers } = await openLocalSession(
-      Array.isArray(native) ? native[viewer] : native,
+    const index = Number(url.searchParams.get("instance"));
+    if (!Number.isSafeInteger(index) || index < 0) {
+      return new Response(null, { status: 400 });
+    }
+    const origin = Array.isArray(native) ? native[viewer] : native;
+    const { frame, planHash, sub, socket, viewers } = await openLocalSession(
+      origin,
       viewer,
       {
-        hash,
-        rootViewId: plans.find((plan: { hash: string }) => plan.hash === hash)
-          ?.rootViewId,
+        index,
+        root: plans.find((plan: { hash: string }) => plan.hash === root),
       },
       signers,
     );
@@ -228,7 +229,7 @@ async function handler(
         live,
         viewer,
         viewers,
-        localEditors: hash === root ? plans[0].localEditors : undefined,
+        localEditors: planHash === root ? plans[0].localEditors : undefined,
       });
       response.headers.set(
         "set-cookie",

@@ -327,7 +327,7 @@ mod tests {
             let event = Event::new(
                 PrincipalId([1; 32]),
                 EventTarget {
-                    instance: [1; 32],
+                    instance: [2; 32],
                     handler: 1,
                     owning_row: None,
                 },

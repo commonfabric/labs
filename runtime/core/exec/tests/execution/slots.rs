@@ -675,6 +675,10 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
         bindings: Default::default(),
     };
     let mut first = baseline(&parent);
+    first
+        .policy
+        .targets
+        .insert(hash, Id::from_bytes([0x57; 32]));
     first.plans.push(PlanBytes {
         hash,
         bytes: encode_executable(&child).unwrap(),
@@ -695,7 +699,8 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
     let event = submission.event.unwrap();
     assert_eq!(event.subscription, 1);
     assert_eq!(event.space, vec![1]);
-    assert_eq!(event.instance, hash.0);
+    assert_eq!(event.instance, [0x57; 32]);
+    assert_eq!(event.plan, hash);
     assert_eq!(event.handler, HANDLER);
     assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
     assert!(event.target.is_none());

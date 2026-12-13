@@ -210,7 +210,7 @@ pub(super) fn prepare(
         Ok(())
     })?;
     for hash in candidates {
-        if let Some(asset) = assets.instance(hash)
+        if let Some(asset) = assets.installed_plan(hash)
             && let Ok(handler) = reader.member_verb(interface, verb, &asset.installed.verified())
         {
             pending.push((hash, handler));
@@ -272,7 +272,7 @@ impl Transaction<'_, '_> {
                 .ok_or("Unknown member")?;
             let provider = host
                 .assets
-                .instance(plan)
+                .installed_plan(plan)
                 .ok_or("Uninstalled provider")?
                 .installed
                 .verified();

@@ -130,7 +130,9 @@ function dictionaries(read: FrameReader) {
   return { plans: read.blob(), identifiers: read.blob(), labels: read.blob() };
 }
 
-/** Encodes a session message with an empty list of tagged fields. */
+const eventPlanTag = 1;
+
+/** Encodes a session message with its tagged fields. */
 export function encodeMessage(message: RowMessage): Bytes {
   const writer = new FrameWriter();
   switch (message.kind) {
@@ -263,6 +265,15 @@ export function encodeMessage(message: RowMessage): Bytes {
     default:
       throw new TypeError("Invalid message tag");
   }
+  if (message.kind === "event" && message.planHash !== undefined) {
+    if (!/^[0-9a-f]{64}$/.test(message.planHash)) {
+      throw new TypeError("Invalid event plan hash");
+    }
+    return writer.finishMessage([[
+      eventPlanTag,
+      Uint8Array.fromHex(message.planHash),
+    ]]);
+  }
   return writer.finishMessage();
 }
 
@@ -271,7 +282,17 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
   const { kind, body } = readEnvelope(bytes);
   const reader = new FrameReader(body, "payload");
   const message = readMessage(reader, kind);
-  if (message.kind !== "unknown") reader.endMessage();
+  if (message.kind === "event") {
+    let planHash: string | undefined;
+    reader.endMessage((tag, value) => {
+      if (tag !== eventPlanTag) return;
+      if (planHash !== undefined || value.length !== 32) {
+        throw new TypeError("Invalid event plan hash");
+      }
+      planHash = value.toHex();
+    });
+    if (planHash !== undefined) return { ...message, planHash };
+  } else if (message.kind !== "unknown") reader.endMessage();
   return message;
 }
 

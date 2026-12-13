@@ -73,7 +73,8 @@ pub fn created(outcome: &Outcome) -> [u8; 32] {
 pub struct Module {
     pub dir: tempfile::TempDir,
     pub plan: ExecutablePlan,
-    pub hash: PlanHash,
+    hash: PlanHash,
+    instance: [u8; 32],
     lock: serde_json::Value,
     prefix: String,
     source: PathBuf,
@@ -107,6 +108,12 @@ impl Module {
             serde_json::from_slice(&fs::read(lock_path).unwrap()).unwrap();
         let plan = decode_executable(&fs::read(path).unwrap()).unwrap();
         let hash = executable_hash(&plan).unwrap();
+        let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let instance = *store
+            .configured_instance(plan.header.lineage)
+            .unwrap()
+            .as_bytes();
+        store.park().unwrap();
         let prefix = lock["relations"]["active"]
             .as_object()
             .unwrap()
@@ -118,6 +125,7 @@ impl Module {
             dir,
             plan,
             hash,
+            instance,
             lock,
             prefix,
             source,
@@ -175,7 +183,7 @@ impl Module {
         let partition =
             u32::from_le_bytes(signer(viewer).did().digest()[..4].try_into().unwrap()).max(1);
         commonfabric_core_exec::client::session_key(
-            &self.plan,
+            self.instance,
             RelationId(self.relation("/PerSession")),
             partition,
         )
@@ -251,7 +259,8 @@ impl Module {
             subscription: 1,
             id: id.to_le_bytes().to_vec(),
             space: SPACE.to_vec(),
-            instance: self.hash.0.to_vec(),
+            instance: self.instance.to_vec(),
+            plan: self.hash,
             handler: self.plan.interface.verbs[&VerbId(
                 self.lock["exports"]["active"][format!("verb:{}.{name}", self.prefix)]
                     .as_u64()
@@ -328,7 +337,7 @@ impl Module {
             task,
             work,
             pause,
-            hash: self.hash,
+            instance: self.instance,
             view: self
                 .plan
                 .views
@@ -345,7 +354,7 @@ pub struct Service {
     task: tokio::task::JoinHandle<HostResult<()>>,
     pub work: mpsc::Receiver<(usize, Work)>,
     pause: mpsc::Sender<mpsc::Receiver<()>>,
-    hash: PlanHash,
+    instance: [u8; 32],
     view: u32,
 }
 impl Service {
@@ -373,7 +382,7 @@ impl Service {
         Socket {
             socket,
             frames: vec![],
-            hash: self.hash,
+            instance: self.instance,
             view: self.view,
         }
     }
@@ -388,7 +397,7 @@ impl Service {
 pub struct Socket {
     pub socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pub frames: Vec<Vec<u8>>,
-    hash: PlanHash,
+    instance: [u8; 32],
     view: u32,
 }
 impl Socket {
@@ -442,7 +451,7 @@ impl Socket {
             sub_id,
             request_id,
             space: SPACE.to_vec(),
-            instance: self.hash.0.to_vec(),
+            instance: self.instance.to_vec(),
             view,
             parameters: vec![],
             window: ViewWindow {

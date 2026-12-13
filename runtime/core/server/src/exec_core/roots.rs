@@ -85,7 +85,7 @@ impl BrowserBindings {
     pub(super) fn install_roots(&mut self, store: &mut Store) -> HostResult<()> {
         store.prepare_instances()?;
         let mut instances = Vec::new();
-        for (&hash, asset) in self.assets.roots() {
+        for (&hash, asset) in self.assets.installed_plans() {
             let lineage = asset.installed.verified().header.lineage;
             instances.push(Instance {
                 id: Id::from_bytes(self.installations[&lineage].owner),
@@ -108,6 +108,10 @@ impl BrowserBindings {
         } else {
             None
         };
+        let roots = instances
+            .iter()
+            .filter(|row| self.assets.root(row.plan).is_some())
+            .collect::<Vec<_>>();
         store.write(|w| {
             let new = w.initialize_root(owner)?;
             for instance in &instances {
@@ -115,7 +119,7 @@ impl BrowserBindings {
             }
             if new
                 && owner.is_some()
-                && let [root] = instances.as_slice()
+                && let [root] = roots.as_slice()
             {
                 w.set_root(Some(root.id))?
             }
@@ -124,25 +128,27 @@ impl BrowserBindings {
         Ok(())
     }
 
-    pub(super) fn root_hash(
-        &self,
-        store: &Store,
-        request: &SubscribeMessage,
-    ) -> HostResult<PlanHash> {
-        if request.instance.is_empty() {
-            Ok(store
-                .reader()?
-                .read(|s| s.root_instance())?
-                .ok_or("Unknown instance")?
-                .plan)
+    pub(super) fn resolve_root(&self, store: &Store, bytes: &[u8]) -> HostResult<Instance> {
+        let row = if bytes.is_empty() {
+            store.reader()?.read(|s| s.root_instance())?
         } else {
-            Ok(PlanHash(request.instance.as_slice().try_into()?))
-        }
+            let id = Id::from_bytes(bytes.try_into()?);
+            store.reader()?.read(|s| s.instance(id))?
+        };
+        row.filter(|row| {
+            row.owner.is_none()
+                && self.assets.root(row.plan).is_some()
+                && self
+                    .installations
+                    .get(&row.lineage)
+                    .is_some_and(|state| &state.owner == row.id.as_bytes())
+        })
+        .ok_or_else(|| "Unknown instance".into())
     }
 
     pub(super) fn root_required(&self) -> bool {
         self.roots.homes.contains_key(&self.roots.space)
-            || self.assets.instances().any(|(_, asset)| {
+            || self.assets.installed_plans().any(|(_, asset)| {
                 asset.installed.verified().inputs.values().any(|i| {
                     i.wish
                         .as_ref()

@@ -82,10 +82,13 @@ impl Collection {
         }
         db.reopen();
         let mut plans = plans::open(db.store(), count).unwrap();
-        for start in (1..=size).step_by(500) {
+        // Distinct lineages can dirty a separate index page per member.
+        // Keep seed transactions within the store's 512-frame WAL budget.
+        const SEED_BATCH: usize = 128;
+        for start in (1..=size).step_by(SEED_BATCH) {
             let changes = db.write(|l, w| {
                 let mut changes = vec![];
-                for i in start..=(start + 499).min(size) {
+                for i in start..=(start + SEED_BATCH - 1).min(size) {
                     let n = i as i64;
                     let hash = hashes[i % count];
                     w.create_instance(

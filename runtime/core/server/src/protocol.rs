@@ -68,7 +68,11 @@ impl Writer {
     }
 
     fn finish_message(mut self) -> Result<Vec<u8>> {
-        self.u32(0)?; // Empty list of tagged fields.
+        self.u32(0)?;
+        self.finish_fields()
+    }
+
+    fn finish_fields(self) -> Result<Vec<u8>> {
         let mut bytes = self.finish();
         let length = (bytes.len() - BODY_START) as u32;
         bytes[BODY_START - 4..BODY_START].copy_from_slice(&length.to_le_bytes());
@@ -92,11 +96,13 @@ fn decode<T>(
         return Err(DecodeError::Unknown { kind });
     }
     let message = read(&mut r, kind)?;
-    r.list(|r| {
-        let _tag = r.u8()?;
-        r.blob()?;
-        Ok(())
-    })?;
+    if kind != 3 {
+        r.list(|r| {
+            let _tag = r.u8()?;
+            r.blob()?;
+            Ok(())
+        })?;
+    }
     r.end()?;
     Ok(message)
 }
@@ -150,6 +156,8 @@ pub struct EventMessage {
     pub client_event_id: Identifier,
     pub space: Identifier,
     pub instance: Identifier,
+    /// The executable version that supplied the binding, when sent by the client.
+    pub plan: Option<[u8; 32]>,
     pub handler: u32,
     pub created_at_ms: f64,
     pub owning_row: Option<Vec<u8>>,
@@ -158,6 +166,8 @@ pub struct EventMessage {
     pub dependencies: Vec<Identifier>,
     pub evidence: Option<Vec<u8>>,
 }
+
+const EVENT_PLAN: u8 = 1;
 
 /// The result of an event, identified by the client retry key.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -330,6 +340,12 @@ impl ClientMessage {
                 distinct(m.dependencies.iter())?;
                 w.list(&m.dependencies, |w, id| w.identifier(id))?;
                 w.optional(m.evidence.as_deref(), Writer::blob)?;
+                if let Some(plan) = m.plan {
+                    w.u32(1)?;
+                    w.u8(EVENT_PLAN)?;
+                    w.blob(&plan)?;
+                    return w.finish_fields();
+                }
             }
         }
         w.finish_message()
@@ -456,7 +472,8 @@ fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
         }),
         2 => ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: r.u32()? }),
         3 => {
-            let event = EventMessage {
+            let mut event = EventMessage {
+                plan: None,
                 client_event_id: r.identifier()?,
                 space: r.identifier()?,
                 instance: r.identifier()?,
@@ -469,6 +486,18 @@ fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
                 evidence: r.optional(Reader::blob)?,
             };
             distinct(event.dependencies.iter())?;
+            for (tag, bytes) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
+                if tag == EVENT_PLAN {
+                    if event.plan.is_some() {
+                        return Err(CodecError("Duplicate event plan"));
+                    }
+                    event.plan = Some(
+                        bytes
+                            .try_into()
+                            .map_err(|_| CodecError("Invalid event plan"))?,
+                    );
+                }
+            }
             ClientMessage::Event(event)
         }
         4..=7 | 10..=11 => return Err(CodecError("Expected a client message")),

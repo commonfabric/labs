@@ -214,6 +214,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
           clientEventId,
           handler,
           instance: metadata.instances[0].instanceId,
+          planHash: metadata.instances[0].planHash,
           space: metadata.spaceId,
           createdAtMs: Date.now(),
           arguments: argument(batch, relation),

@@ -26,7 +26,38 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub(super) struct Socket {
+    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pub instance: [u8; 32],
+}
+
+impl std::ops::Deref for Socket {
+    type Target = WebSocketStream<MaybeTlsStream<TcpStream>>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl std::ops::DerefMut for Socket {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
+pub(super) async fn bootstrap(addr: SocketAddr, prefix: &str, plan: Option<PlanHash>) -> [u8; 32] {
+    let (status, body) = get(addr, &format!("{prefix}/api/bootstrap")).await;
+    assert_eq!(status, 200);
+    let metadata: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let items = metadata["instances"].as_array().unwrap();
+    let row = items
+        .iter()
+        .find(|row| plan.is_none_or(|p| row["planHash"] == hex(&p.0)))
+        .unwrap_or_else(|| panic!("Missing root {metadata:?}"));
+    let id = row["instanceId"].as_str().unwrap();
+    let id: commonfabric_core_ir::identity::Id = format!("cfrow1:{id}").parse().unwrap();
+    assert_ne!(hex(id.as_bytes()), row["planHash"]);
+    *id.as_bytes()
+}
 pub(super) const LIMIT: Duration = Duration::from_secs(30);
 
 pub(super) fn hex(id: &[u8]) -> String {
@@ -89,7 +120,10 @@ pub(super) async fn authenticate_url(url: String, signer: u8) -> Socket {
         .proof(&key(signer), key(99).did().as_str())
         .unwrap();
     socket.send(Message::Text(proof.into())).await.unwrap();
-    socket
+    Socket {
+        inner: socket,
+        instance: [0; 32],
+    }
 }
 
 pub(super) async fn connect(
@@ -110,7 +144,9 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    subscribe(authenticate(addr, n, signer).await, n, hash, paint, view).await
+    let socket = authenticate(addr, n, signer).await;
+    let instance = bootstrap(addr, &format!("/spaces/{}", hex(&[n; 32])), Some(hash)).await;
+    subscription(socket, vec![n; 32], instance.to_vec(), paint, view).await
 }
 
 #[allow(dead_code)]
@@ -119,24 +155,14 @@ pub(super) async fn connect_root(
     hash: PlanHash,
     signer: u8,
 ) -> (Socket, FirstMessage) {
-    subscribe(
+    subscription(
         authenticate_url(format!("ws://{addr}/ws"), signer).await,
-        1,
-        hash,
+        vec![1; 32],
+        bootstrap(addr, "", Some(hash)).await.to_vec(),
         false,
         fixture::VIEW.0,
     )
     .await
-}
-
-async fn subscribe(
-    socket: Socket,
-    n: u8,
-    hash: PlanHash,
-    paint: bool,
-    view: u32,
-) -> (Socket, FirstMessage) {
-    subscription(socket, vec![n; 32], hash.0.to_vec(), paint, view).await
 }
 
 pub(super) async fn subscription(
@@ -173,15 +199,25 @@ pub(super) async fn subscription(
     assert!(!first.dictionaries.plans.is_empty());
     assert!(!first.rows.is_empty());
     assert_eq!(first.changes.is_some(), paint);
+    let ids = &first.dictionaries.identifiers;
+    let units = u32::from_le_bytes(ids[36..40].try_into().unwrap()) as usize;
+    let start = 40 + units * 2 + 40;
+    socket.instance = ids[start..start + 32].try_into().unwrap();
+    if let ClientMessage::Subscribe(request) = request
+        && !request.instance.is_empty()
+    {
+        assert_eq!(socket.instance.as_slice(), request.instance);
+    }
     (socket, first)
 }
 
-pub(super) async fn send_event(socket: &mut Socket, space: u8, hash: PlanHash, id: &[u8]) {
-    let event = Event {
+pub(super) fn browser_event(socket: &Socket, space: u8, hash: PlanHash, id: &[u8]) -> Event {
+    Event {
         subscription: 1,
         id: id.to_vec(),
         space: vec![space; 32],
-        instance: hash.0.to_vec(),
+        instance: socket.instance.to_vec(),
+        plan: hash,
         handler: HandlerId(0),
         target: None,
         causes: Default::default(),
@@ -197,7 +233,11 @@ pub(super) async fn send_event(socket: &mut Socket, space: u8, hash: PlanHash, i
         )]
         .into(),
         dependencies: vec![],
-    };
+    }
+}
+
+pub(super) async fn send_event(socket: &mut Socket, space: u8, hash: PlanHash, id: &[u8]) {
+    let event = browser_event(socket, space, hash, id);
     socket
         .send(Message::Binary(Core::encode_event(&event).unwrap().into()))
         .await

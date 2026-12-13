@@ -89,9 +89,13 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    fn resolve(&self, id: SpaceId, assets: &PlanAssets) -> HostResult<Rule> {
+    fn resolve(&self, id: SpaceId, assets: &Arc<PlanAssets>, store: &Store) -> HostResult<Rule> {
+        let assets = assets.current(store)?;
         let (&hash, asset) = assets.roots().next().ok_or("Missing plan")?;
         let plan = asset.installed.verified().executable();
+        let row = crate::exec_core::install::configured(store, plan.header.lineage)?
+            .filter(|row| row.owner.is_none() && row.plan == hash)
+            .ok_or("Missing scheduled instance")?;
         let rule = plan.rules.get(&self.rule).ok_or("Missing scheduled rule")?;
         let RuleTrigger::Schedule { schedule } = &rule.trigger else {
             return Err("Expected a clock rule".into());
@@ -113,7 +117,7 @@ impl Deadline {
             installer: self.installer.0,
             plan: hash.0,
             target: EventTarget {
-                instance: hash.0,
+                instance: *row.id.as_bytes(),
                 handler: self.rule.0,
                 owning_row: None,
             },
@@ -304,7 +308,11 @@ impl Backend for Browser {
                     .deadlines
                     .get(&work.id)
                     .ok_or("Missing scheduled rule")?
-                    .resolve(work.id, &live.endpoint.plans)?;
+                    .resolve(
+                        work.id,
+                        &live.endpoint.plans,
+                        live.running.as_ref().unwrap().store(),
+                    )?;
                 if role(PrincipalId(rule.installer), &live.endpoint.roles)
                     .is_some_and(Role::can_write)
                     && !live.endpoint.queue.schedule(&rule)?

@@ -782,19 +782,19 @@ export const Sheet=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.choice)
     let owner = app.open_home(2, &home).await;
     assert_eq!(app.view(0).one("p").text, "Pear");
     assert!(matches!(
-        app.designate(owner, 1, None).await,
+        app.designate_current(owner, 1, false).await,
         Outcome::Committed { .. }
     ));
     app.receive_change(0).await;
     assert_eq!(app.view(0).one("p").text, "missing");
     assert!(matches!(
-        app.designate(owner, 2, Some(&home)).await,
+        app.designate_current(owner, 2, true).await,
         Outcome::Committed { .. }
     ));
     app.receive_change(0).await;
     assert_eq!(app.view(0).one("p").text, "Pear");
     assert!(matches!(
-        app.designate(owner, 1, None).await,
+        app.designate_current(owner, 1, false).await,
         Outcome::Committed { .. }
     ));
     app.reload(0).await;

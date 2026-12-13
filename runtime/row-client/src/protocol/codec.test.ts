@@ -95,6 +95,23 @@ describe("codec", () => {
       expect(seen).toEqual(new Set(Object.keys(kinds)));
     });
 
+    it("keeps the event plan separate from the instance and rejects ambiguous versions", () => {
+      const frame = vectors().find((bytes) => bytes[5] === 3)!;
+      const event = decodeClientMessage(frame);
+      if (event.kind !== "event") throw new Error("Expected event");
+      const versioned = { ...event, planHash: "ab".repeat(32) };
+      const field = [1, 32, 0, 0, 0, ...new Array(32).fill(171)];
+      expect(encodeMessage(versioned)).toEqual(withFields(frame, 1, field));
+      expect(
+        decodeClientMessage(withFields(frame, 2, [87, 0, 0, 0, 0, ...field])),
+      ).toEqual(versioned);
+      expect(() =>
+        decodeClientMessage(withFields(frame, 2, [...field, ...field]))
+      ).toThrow();
+      expect(() => decodeClientMessage(withFields(frame, 1, [1, 0, 0, 0, 0])))
+        .toThrow();
+    });
+
     it("skips one opaque frame without interpreting its body", () => {
       const writer = new FrameWriter();
       writer.u8(254);

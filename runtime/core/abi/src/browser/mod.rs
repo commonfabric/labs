@@ -182,7 +182,12 @@ impl Core {
                 if !extension.is_empty() {
                     let mut extra = Reader::payload(extension);
                     read_slots(&mut extra, &mut policy)?;
-                    extra.finish()?;
+                    let remaining = extra.rest();
+                    if !remaining.is_empty() {
+                        let mut targets = Reader::payload(remaining);
+                        read_targets(&mut targets, &mut policy)?;
+                        targets.finish()?;
+                    }
                 }
                 let after = after.as_ref().map(id_from_bytes);
                 let first = First {
@@ -243,7 +248,17 @@ impl Core {
                         for (_, policy) in &mut entries {
                             read_slots(&mut extra, policy.as_mut().ok_or(Error::Encoding)?)?;
                         }
-                        extra.finish()?;
+                        let remaining = extra.rest();
+                        if !remaining.is_empty() {
+                            let mut targets = Reader::payload(remaining);
+                            for (_, policy) in &mut entries {
+                                read_targets(
+                                    &mut targets,
+                                    policy.as_mut().ok_or(Error::Encoding)?,
+                                )?;
+                            }
+                            targets.finish()?;
+                        }
                     }
                     unique(entries)?
                 };
@@ -570,6 +585,13 @@ fn read_slots(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {
     Ok(())
 }
 
+fn read_targets(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {
+    policy.targets = table(extra, 64, |r| {
+        Ok((PlanHash(r.fixed()?), id_from_bytes(&r.fixed()?)))
+    })?;
+    Ok(())
+}
+
 fn policy_inputs(read: &mut Reader) -> Result<PlanTable<InputId, FieldUse>> {
     table(read, 12, |r| {
         Ok((
@@ -858,7 +880,15 @@ fn event_message(event: &Event) -> Result<Vec<u8>> {
         blob_out(&mut output, dependency)?;
     }
     output.byte(0)?; // Evidence.
-    output.finish_message()
+    // Tag 1 carries the executable the client used to bind this gesture.
+    output.u32(1)?;
+    output.byte(1)?;
+    blob_out(&mut output, &event.plan.0)?;
+    let mut bytes = output.finish();
+    let body = wire::HEADER.len() + 1 + 4;
+    let length = (bytes.len() - body) as u32;
+    bytes[body - 4..body].copy_from_slice(&length.to_le_bytes());
+    Ok(bytes)
 }
 
 fn output_record(
@@ -1253,6 +1283,7 @@ mod tests {
             id: vec![0xaa],
             space: vec![0xbb],
             instance: vec![0xcc],
+            plan: PlanHash([0x12; 32]),
             handler: HandlerId(9),
             target: None,
             causes: Default::default(),
@@ -1263,11 +1294,12 @@ mod tests {
             dependencies: vec![vec![0xdd]],
         })
         .unwrap();
-        let expected = [
-            0x43, 0x52, 0x41, 0x42, 1, 3, 54, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0,
+        let mut expected = vec![
+            0x43, 0x52, 0x41, 0x42, 1, 3, 91, 0, 0, 0, 1, 0, 0, 0, 0xaa, 1, 0, 0, 0, 0xbb, 1, 0, 0,
             0, 0xcc, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0xe0, 0x5e, 0x40, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xdd, 0, 1, 0, 0, 0, 1, 32, 0, 0, 0,
         ];
+        expected.extend([0x12; 32]);
         assert_eq!(bytes, expected);
     }
 
@@ -1296,6 +1328,7 @@ mod tests {
             id: vec![0x33],
             space: vec![1],
             instance: vec![2],
+            plan: PlanHash([0x12; 32]),
             handler: HandlerId(3),
             target: None,
             causes: [(id, cause)].into(),

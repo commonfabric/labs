@@ -143,7 +143,11 @@ impl Read<'_> {
         }
         let result = (|| {
             for (field, (_, packed)) in &demand.controls {
-                let key = client::session_key(plan, field.relation, self.policy.partition);
+                let key = client::session_key(
+                    self.policy.instance,
+                    field.relation,
+                    self.policy.partition,
+                );
                 let ty = &plan.relations[&field.relation].fields[&field.field].ty;
                 let value = packed.restore(plan, ty, dictionary).map_err(|e| {
                     Failure::new("restore_control", e).at("editor", demand.subscription.view)
@@ -363,7 +367,11 @@ impl Read<'_> {
                     let Some((_, control)) = demand.controls.get(field) else {
                         continue;
                     };
-                    let key = client::session_key(plan, field.relation, self.policy.partition);
+                    let key = client::session_key(
+                        self.policy.instance,
+                        field.relation,
+                        self.policy.partition,
+                    );
                     let Some(default) = saved[&key].fields.get(&field.field) else {
                         continue;
                     };

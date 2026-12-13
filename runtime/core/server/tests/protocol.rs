@@ -51,6 +51,7 @@ fn vectors() -> Vec<RowMessage> {
         })),
         RowMessage::Client(Unsubscribe(UnsubscribeMessage { sub_id: 1 })),
         RowMessage::Client(Event(EventMessage {
+            plan: None,
             client_event_id: hex("00d8"),
             space: hex("0100"),
             instance: hex("0080"),
@@ -240,6 +241,32 @@ fn with_fields(mut frame: Vec<u8>, count: u32, fields: &[u8]) -> Vec<u8> {
     let length = (frame.len() - 10) as u32;
     frame[6..10].copy_from_slice(&length.to_le_bytes());
     frame
+}
+
+#[test]
+fn event_plan_tag_is_optional_unique_and_exactly_one_hash_long() {
+    let RowMessage::Client(ClientMessage::Event(event)) = vectors().remove(3) else {
+        panic!("Expected the event vector")
+    };
+    let plain = ClientMessage::Event(event.clone()).encode().unwrap();
+    let expected = RowMessage::Client(ClientMessage::Event(EventMessage {
+        plan: Some([0xab; 32]),
+        ..event
+    }));
+    let mut field = vec![1, 32, 0, 0, 0];
+    field.extend([0xab; 32]);
+    assert_eq!(
+        expected.encode().unwrap(),
+        with_fields(plain.clone(), 1, &field)
+    );
+    let mut extended = vec![87, 0, 0, 0, 0];
+    extended.extend(&field);
+    assert_eq!(
+        RowMessage::decode(&with_fields(plain.clone(), 2, &extended)).unwrap(),
+        Some(expected)
+    );
+    assert!(RowMessage::decode(&with_fields(plain.clone(), 2, &field.repeat(2))).is_err());
+    assert!(RowMessage::decode(&with_fields(plain, 1, &[1, 0, 0, 0, 0])).is_err());
 }
 
 #[test]
