@@ -112,8 +112,8 @@ impl Evaluator<'_> {
         let sources = &self.world.wishes;
         let def = self.plan.inputs.get(&id).ok_or(Unavailable::Shape)?;
         let spec = def.wish.as_ref().ok_or(Unavailable::Shape)?;
-        // RULING-PENDING(LABEL-98). Use the reader's session and clearance
-        // through the entire source query, including reads by a rule.
+        // LABEL-98: Use the reader's session and clearance through the entire
+        // source query, including reads by a rule.
         let space = match spec.source {
             WishSource::Space => sources.local.ok_or(Unavailable::Space)?,
             WishSource::Home => self.session.home_space(),
@@ -208,8 +208,8 @@ impl Evaluator<'_> {
             }
             _ => return Err(Unavailable::Shape),
         };
-        // RULING-PENDING(LABEL-98). The root supplies the evidence. The
-        // reader cannot release confidentiality or assert integrity here.
+        // LABEL-98: The root supplies the evidence. The reader cannot release
+        // confidentiality or assert integrity here.
         if output.existence != labels.public() {
             value.label = cfc::join(labels, &output.existence, &value.label)
                 .map_err(|_| Unavailable::Refused)?;

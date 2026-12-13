@@ -20,6 +20,7 @@ import {
   type RequiresIntegrity,
   type Statement,
   UI,
+  type Verb,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 
@@ -56,9 +57,12 @@ interface Option {
 }
 
 interface Vote {
-  voter: Profile;
-  option: Option;
-  mark: AuthoredByCurrentUser<{ color: Color; at: number; day: number }>;
+  voter: WriteAuthorizedBy<Profile, typeof cast>;
+  option: WriteAuthorizedBy<Option, typeof cast>;
+  mark: WriteAuthorizedBy<
+    AuthoredByCurrentUser<{ color: Color; at: number; day: number }>,
+    typeof cast
+  >;
 }
 
 interface Visit {
@@ -70,9 +74,9 @@ interface Visit {
 
 interface Poll {
   question: Default<string, "Where should we eat?">;
-  profile?: SelectedProfile;
+  profile?: PerUser<SelectedProfile>;
   host?: PerSpace<Profile>;
-  people: PerSpace<Default<Participant[], []>>;
+  people: PerSpace<WriteAuthorizedBy<Default<Participant[], []>, typeof join>>;
   options: PerSpace<Default<Option[], []>>;
   votes: PerSpace<Default<Vote[], []>>;
   visits: PerSpace<Default<Visit[], []>>;
@@ -102,17 +106,20 @@ function requireHost(state: Administration, issuer: Principal): void {
   }
 }
 
-const join = handler<void, Pick<Poll, "host" | "profile" | "people">>(
-  (_, state, { issuer }) => {
-    const profile = selectedProfile(state.profile, issuer);
-    if (profile === undefined) throw new Error("Your profile is unavailable.");
-    const name = (profile.name ?? "").trim();
-    if (name === "") throw new Error("Set a display name to join.");
-    if (state.people.some((person) => person.profile === profile)) return;
-    if (state.people.length === 0) state.host = profile;
-    state.people.push({ profile, joinedName: name });
-  },
-);
+const join: (state: Pick<Poll, "host" | "profile" | "people">) => Verb<void> =
+  handler<void, Pick<Poll, "host" | "profile" | "people">>(
+    (_, state, { issuer }) => {
+      const profile = selectedProfile(state.profile, issuer);
+      if (profile === undefined) {
+        throw new Error("Your profile is unavailable.");
+      }
+      const name = (profile.name ?? "").trim();
+      if (name === "") throw new Error("Set a display name to join.");
+      if (state.people.some((person) => person.profile === profile)) return;
+      if (state.people.length === 0) state.host = profile;
+      state.people.push({ profile, joinedName: name });
+    },
+  );
 
 const claimHost = handler<void, Pick<Poll, "host" | "profile" | "people">>(
   (_, state, { issuer }) => {
@@ -125,7 +132,10 @@ const claimHost = handler<void, Pick<Poll, "host" | "profile" | "people">>(
   },
 );
 
-const cast = handler<{ option: Option; color: Color }, Ballot>(
+const cast: (state: Ballot) => Verb<{ option: Option; color: Color }> = handler<
+  { option: Option; color: Color },
+  Ballot
+>(
   ({ option, color }, state, { issuer, time, utcDay }) => {
     const profile = selectedProfile(state.profile, issuer);
     if (
@@ -289,21 +299,9 @@ const confirmReset = handler<void, Pick<Poll, "confirmReset">>((_, state) => {
   state.confirmReset = !state.confirmReset;
 });
 
-interface PollInput extends Poll {
-  people: WriteAuthorizedBy<Poll["people"], typeof join>;
-  votes: PerSpace<Default<RecordedVote[], []>>;
-  profile?: PerUser<SelectedProfile>;
-}
-
-interface RecordedVote extends Vote {
-  mark: WriteAuthorizedBy<Vote["mark"], typeof cast>;
-  voter: WriteAuthorizedBy<Profile, typeof cast>;
-  option: WriteAuthorizedBy<Option, typeof cast>;
-}
-
 /** Renders member controls in option order and a separate shared ranking. */
 export const LunchPoll = pattern(
-  (state: PatternState<PollInput>, { viewer, utcDay }) => {
+  (state: PatternState<Poll>, { viewer, utcDay }) => {
     const { question, people, options, votes, host, profile, visits } = state;
     const own = selectedProfile(profile, viewer);
     const joined = own !== undefined &&

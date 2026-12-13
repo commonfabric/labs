@@ -83,9 +83,9 @@ interface Mention {
 }
 
 interface Filing {
-  topics: PerSpace<Default<TopicRow[], []>>;
-  lastNumber: PerSpace<Default<number, 0>>;
-  filedCount: PerSpace<Default<number, 0>>;
+  topics: PerSpace<WriteAuthorizedBy<Default<TopicRow[], []>, typeof file>>;
+  lastNumber: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
+  filedCount: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
   profile?: RequiresIntegrity<
     Profile,
     readonly [{
@@ -144,9 +144,6 @@ const file: (
 );
 
 interface TopicsInput extends Filing {
-  topics: WriteAuthorizedBy<Filing["topics"], typeof file>;
-  lastNumber: WriteAuthorizedBy<Filing["lastNumber"], typeof file>;
-  filedCount: WriteAuthorizedBy<Filing["filedCount"], typeof file>;
   comments: PerSpace<Default<Comment[], []>>;
   links: PerSpace<Default<LinkItem[], []>>;
   mentions: PerSpace<Default<Mention[], []>>;
