@@ -1,17 +1,21 @@
 /** Drives a signed row socket with a scoped Open and structural descriptions. */
 
+import { formatAddress } from "@commonfabric/row-client/address";
 import {
   type Bytes,
   decodeControl,
   decodeDescription,
+  decodeResolution,
   decodeRows,
   decodeServerMessage,
   type Described,
   encodeControl,
   encodeDescription,
   encodeMessage,
+  encodeResolution,
   type EventMessage,
   type KnownServerMessage,
+  type ResolvedMessage,
   type SubscribeMessage,
   type Welcome,
 } from "@commonfabric/row-client/protocol";
@@ -35,8 +39,8 @@ interface Root {
   rootViewId: number;
 }
 
-/** Two codecs share the same ordered delivery sequence. */
-type Reply = KnownServerMessage | Described;
+/** Resolution, description and row deliveries share one sequence. */
+type Reply = KnownServerMessage | Described | ResolvedMessage;
 
 /** Encodes the three CRAB session proof domains. */
 function proof(
@@ -173,11 +177,13 @@ export async function openSession(
       if (state === "challenge" || state === "welcome") {
         throw new Error("Missing welcome");
       }
-      const m = bytes[5] === 23
+      const m = bytes[5] === 21
+        ? decodeResolution(bytes)
+        : bytes[5] === 23
         ? decodeDescription(bytes)
         : decodeServerMessage(bytes);
       if (m.kind === "unknown") return;
-      if (m.kind === "describe" || m.seq !== ++seq) {
+      if (m.kind === "describe" || m.kind === "resolve" || m.seq !== ++seq) {
         throw new Error("Unexpected row sequence");
       }
       for (const receive of pending.keys()) receive(m);
@@ -211,8 +217,48 @@ export async function openSession(
     return closed.promise;
   }
 
-  try {
-    const welcome = await ready.promise;
+  /** Directory sessions resolve the designation on their scoped socket. */
+  async function select(welcome: Welcome) {
+    if (agent.directory) {
+      const { space, entity } = agent.directory;
+      if (
+        (entity !== "~root" && entity !== "~space") ||
+        (agent.scope.spaces !== "all" && !agent.scope.spaces.includes(space))
+      ) {
+        throw new Error("Row directory target unavailable");
+      }
+      const { hostname, port } = new URL(base);
+      const address = formatAddress({
+        authority: { host: hostname, port: port ? Number(port) : null },
+        space,
+        entity: { kind: entity === "~root" ? "root" : "spaceInstance" },
+        tokens: [],
+      });
+      const requestId = ++request;
+      const reply = await exchange(
+        encodeResolution({ kind: "resolve", address, requestId }),
+        (m) =>
+          (m.kind === "resolved" || m.kind === "refusal") &&
+            m.requestId === requestId
+            ? m
+            : undefined,
+      );
+      if (
+        reply.kind !== "resolved" || reply.result.kind !== "found" ||
+        reply.result.target.kind !== "instance" ||
+        didFromDigest(Uint8Array.fromHex(reply.result.space)) !== space ||
+        (planHash !== undefined && planHash !== reply.result.target.plan)
+      ) throw new Error("Row directory target unavailable");
+      return {
+        space: reply.result.space,
+        root: {
+          instanceId: reply.result.entity,
+          planHash: reply.result.target.plan,
+          rootViewId: undefined,
+        },
+      };
+    }
+
     const response = await fetch(base + "/api/bootstrap", {
       headers: { Authorization: "Bearer " + welcome.token.toHex() },
       redirect: "error",
@@ -230,13 +276,20 @@ export async function openSession(
       planHash === undefined || item.planHash === planHash
     );
     if (
-      !root || ![space, root.planHash, root.instanceId].every((id) =>
+      !root ||
+      ![space, root.planHash, root.instanceId].every((id) =>
         typeof id === "string" && /^[a-f0-9]{64}$/.test(id)
       ) ||
       !Number.isInteger(root.rootViewId)
     ) {
       throw new Error("Invalid row bootstrap");
     }
+    return { space, root };
+  }
+
+  try {
+    const welcome = await ready.promise;
+    const { space, root } = await select(welcome);
     const spaceDid = didFromDigest(Uint8Array.fromHex(space));
     if (
       agent.scope.spaces !== "all" && !agent.scope.spaces.includes(spaceDid)
@@ -245,7 +298,7 @@ export async function openSession(
     }
     const target = { space, instance: root.instanceId };
 
-    /** Requests one baseline, retaining demand only to authorize describe. */
+    /** Requests one baseline, retaining demand for HTTP bootstrap targets. */
     const subscribe = async function (
       view: number,
       parameters: Bytes,
@@ -276,10 +329,12 @@ export async function openSession(
       return reply;
     };
 
-    const first = await subscribe(root.rootViewId, new Uint8Array(), {
-      window: { cursor: new Uint8Array(), count: 1 },
-      projection: [],
-    });
+    const first = root.rootViewId === undefined
+      ? undefined
+      : await subscribe(root.rootViewId, new Uint8Array(), {
+        window: { cursor: new Uint8Array(), count: 1 },
+        projection: [],
+      });
     const requestId = ++request;
     const description = await exchange(
       encodeDescription({ kind: "describe", requestId, ...target }),
@@ -289,17 +344,22 @@ export async function openSession(
           ? m
           : undefined,
     );
-    socket.send(encodeMessage({ kind: "unsubscribe", subId: first.subId }));
+    if (first) {
+      socket.send(encodeMessage({ kind: "unsubscribe", subId: first.subId }));
+    }
     if (
       description.kind !== "described" || description.planHash !== root.planHash
     ) {
       throw new Error("Missing or stale row description");
     }
-    const baseline = decodeRows(first, first.subId, description);
-    if (
-      baseline.instance !== target.instance || baseline.view !== root.rootViewId
-    ) {
-      throw new Error("Unexpected row instance");
+    if (first) {
+      const baseline = decodeRows(first, first.subId, description);
+      if (
+        baseline.instance !== target.instance ||
+        baseline.view !== root.rootViewId
+      ) {
+        throw new Error("Unexpected row instance");
+      }
     }
     live();
     return {
@@ -318,9 +378,7 @@ export async function openSession(
           encodeMessage(event),
           (m) =>
             m.kind === "frame"
-              ? m.outcomes.find((o) =>
-                o.clientEventId === event.clientEventId
-              )
+              ? m.outcomes.find((o) => o.clientEventId === event.clientEventId)
               : undefined,
         );
       },
