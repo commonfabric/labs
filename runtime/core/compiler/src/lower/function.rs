@@ -203,7 +203,8 @@ impl<'a> Lower<'a, '_> {
             result,
         });
         let (effects, calls) = flow::derive(&self.plan, &frame.block)?;
-        let writes = !effects.writes.is_empty()
+        let writes = !effects.effects.is_empty()
+            || !effects.writes.is_empty()
             || !effects.removes.is_empty()
             || !effects.writes_through_parameters.is_empty()
             || !effects.creates.is_empty()

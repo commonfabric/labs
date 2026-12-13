@@ -1,5 +1,8 @@
 //! Checks effect overlays and turns sink outcomes into labeled internal events.
 
+pub mod derived;
+pub use derived::{DerivedRequestKey, DerivedRequests, DerivedState, PayerConfig};
+
 use std::{cell::RefCell, collections::BTreeMap};
 
 use commonfabric_core_ir::identity::{Cause, SiteId, SpaceIdentity, mint};

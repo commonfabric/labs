@@ -332,11 +332,22 @@ pub(super) fn declarations<'a>(
             .collect::<Set<_>>();
         let mut handlers = vec![];
         let mut sites = Map::new();
+        let mut requests = 0;
         for ((module, start, _), (call, op, _)) in graph
             .facts
             .calls
             .range((body_file.clone(), span.start, 0)..(body_file.clone(), span.end, 0))
         {
+            if matches!(op, Ty::Author(name) if name == "embed") {
+                let path = format!("{root}/request/{requests}");
+                requests += 1;
+                decl.derived_sites.push(path.clone());
+                decl.relations.push((path.clone(), vec![]));
+                decl.handlers
+                    .extend([path.clone(), format!("{path}/receive")]);
+                decl.views.push(path.clone());
+                sites.insert((module.clone(), *start), path);
+            }
             // Signed slices reserve a site so later allocations keep stable paths.
             if matches!(op,Ty::Method(_,name) if name=="slice")
                 && call.arguments.iter().any(
