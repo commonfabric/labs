@@ -1062,13 +1062,14 @@ brought up by `ensureDefaultPattern()` and a profile created through Home's
 `createProfile` under its reviewed action. That profile is the root of a space
 of its own and carries the `represents-principal` label, as one created in the
 browser does. The starter creates the room from their manager's `createGroup`,
-which admits the starter alone, then grants every other member OWNER of its
-space, as offering them the space does, and the members write in it with
-trusted `ChatSend` events. Writing is what joins a member to the room's roster.
-In a room of fewer messages than members, a member left with nothing to write
-joins through their manager's `joinRoom`, as a visit in the shell tells the
-manager of a room (`joinVisitedRoomOf()`), so every room has all of its members
-on the roster whatever its size.
+which admits the starter alone, and the fixture then has the starter grant
+every other member OWNER of its space, as offering them the space does. Every
+other member joins the room as the shell joins them when they open its page, by
+a visit (`joinVisitedSpaceOf()`), which lists the room in their Home and puts
+them on its roster, and then writes in it with trusted `ChatSend` events; a
+member left with nothing to write, in a room of fewer messages than members,
+only visits. So every room has all of its members on the roster whatever its
+size.
 
 The profiles are the reason the fixture goes through Home rather than a
 stand-in. Every member chip and every author badge reads a profile in

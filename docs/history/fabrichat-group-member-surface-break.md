@@ -10,8 +10,10 @@ reason: "Record of the deliberate contract break taken when FabriChat's manager 
 FabriChat's manager (`patterns/system/fabrichat/manager.tsx`) created a group
 with members of its own. `createGroup` took the other members' principals in
 `members` and their profiles in `profiles`; `createRoom` granted each of them
-OWNER on the new room's space, offered the room through each profile's share
-inbox, and queued a notice for each member named by principal alone. The
+OWNER on the new room's space, added each member named by profile to its
+roster and offered them the room through each share inbox their profiles
+pointed at (a member whose profiles pointed at none was sent nothing and got no
+notice), and queued a notice for each member named by principal alone. The
 manager's group form held a field of chat addresses and a picker of the people
 the user's rooms list (`people`, `askedPeople`, which `askForPeople` asked
 for). `offerRoom`, which refused every request since the room's own add went
