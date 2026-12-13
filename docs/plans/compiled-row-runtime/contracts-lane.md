@@ -165,7 +165,8 @@ different files run at the same time.
 
 - [ ] **Goal.** `create` from a signed genesis, the member relation in
       the monotone plane, roles checked at each use, the space instance
-      with its views and verbs, and deletion (SPACE-1 to SPACE-24).
+      with its views and verbs, evidence for its reviewed verbs, and
+      deletion (SPACE-1 to SPACE-25).
 - **Read first.** Spaces and membership. Labels and policy: "Grants and
   revocation". Server host: "The directory".
 - **Files owned.** `runtime/core/store/src/members/`,
