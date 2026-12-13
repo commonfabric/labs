@@ -165,3 +165,6 @@ extern crate self as commonfabric_core_exec;
 #[cfg(test)]
 #[path = "../../tests/recompute/mod.rs"]
 mod recompute;
+
+pub mod mirror;
+pub mod remote;
