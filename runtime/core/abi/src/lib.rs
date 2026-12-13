@@ -22,6 +22,8 @@ mod operations;
 #[cfg(feature = "tooling")]
 mod plan;
 #[cfg(feature = "tooling")]
+pub mod resolve;
+#[cfg(feature = "tooling")]
 pub mod session;
 mod wire;
 

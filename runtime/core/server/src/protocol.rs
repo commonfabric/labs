@@ -2,6 +2,9 @@
 
 mod wire;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use commonfabric_core_abi::resolve::{Resolve, Resolved, ResolvedMessage};
+
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
 #[cfg(not(target_arch = "wasm32"))]

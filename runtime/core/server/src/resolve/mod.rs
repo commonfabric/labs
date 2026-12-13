@@ -1,0 +1,348 @@
+//! Authenticated resolution over a space's current store and membership.
+
+mod lock;
+mod session;
+pub use session::SessionIds;
+
+use crate::{
+    HostResult,
+    auth::{did, parse_did},
+};
+use commonfabric_core_abi::resolve::{ExportKind, Kind, Resolved};
+use commonfabric_core_address::{Address, Authority, Entity, parse_strict};
+use commonfabric_core_exec::roles::{Role, SpaceRoles, role};
+use commonfabric_core_ir::{
+    identity::{Cause, Id, Partition, SpaceIdentity, mint},
+    plan::*,
+};
+use commonfabric_core_kernel::{Atom, Clearance, make_principal};
+use commonfabric_core_store::{
+    binding::{Row, Store},
+    events::PrincipalId,
+    instances::{Instance, mint_instance},
+    labels::{LabelPosition, LabelStore},
+    names::Change,
+    schema::RelationKey,
+};
+use lock::Declarations;
+use sha2::{Digest, Sha256};
+
+pub type Identifier = [u8; 32];
+
+/// The location and space ID are supplied by the deployment's routing table.
+pub struct Resolver<'a> {
+    pub authority: &'a Authority,
+    pub space: Identifier,
+    pub actor: PrincipalId,
+    pub roles: &'a SpaceRoles,
+}
+
+enum Target {
+    Instance(Instance),
+    Row(RelationKey, Box<Row>, PlanHash),
+    Space(Id),
+}
+
+impl Target {
+    fn id(&self) -> Id {
+        match self {
+            Self::Row(_, r, _) => Id::from_bytes(r.id),
+            Self::Instance(i) => i.id,
+            Self::Space(id) => *id,
+        }
+    }
+}
+
+impl Resolver<'_> {
+    fn access(&self, store: &Store) -> Option<Role> {
+        role(
+            self.actor,
+            &self.roles.clone().with_members(store.members()),
+        )
+        .filter(|r| r.can_read())
+    }
+
+    /// RULING-PENDING(ADDR-15) All absent and unreadable designations have
+    /// one wire result. Storage failure asks the caller to retry.
+    pub fn resolve(&self, store: &Store, text: &str) -> Resolved {
+        let Ok(address) = parse_strict(text) else {
+            return Resolved::NotFound;
+        };
+        match self.lookup(store, &address) {
+            Ok(Some(result)) => result,
+            Ok(None) => Resolved::NotFound,
+            Err(_) => Resolved::Unavailable {
+                retry_after_ms: 1000,
+            },
+        }
+    }
+
+    fn lookup(&self, store: &Store, address: &Address) -> HostResult<Option<Resolved>> {
+        if address.authority() != self.authority
+            || address.space().and_then(parse_did).map(|id| id.digest()) != Some(self.space)
+        {
+            return Ok(None);
+        }
+        let Some(access) = self.access(store) else {
+            return Ok(None);
+        };
+        let space_id = space_instance(store)?;
+        let Some(entity) = address.entity() else {
+            return Ok(Some(Resolved::Found {
+                kind: Kind::Space,
+                space: self.space,
+                entity: *space_id.as_bytes(),
+                canonical: address.to_string(),
+            }));
+        };
+        let id = match entity {
+            Entity::Row(bytes) => Some(Id::from_bytes(*bytes)),
+            Entity::Root => store.reader()?.read(|s| s.root_instance())?.map(|i| i.id),
+            Entity::SpaceInstance => Some(space_id),
+            Entity::Name(name) => store.reader()?.read(|s| s.resolve_name(access, name))?,
+        };
+        let Some(id) = id else { return Ok(None) };
+        let Some(target) = self.target(store, id)? else {
+            return Ok(None);
+        };
+        let tokens = address.tokens();
+        let (kind, names) = match (&target, tokens) {
+            (Target::Space(_), []) => (
+                Kind::Instance {
+                    lineage: SPACE_LINEAGE,
+                    plan: space_plan(),
+                },
+                vec![],
+            ),
+            (Target::Space(_), [name]) => {
+                let (export, what) = match name.as_str() {
+                    "names" => (NAMES, ExportKind::View),
+                    "name" => (NAME, ExportKind::Verb),
+                    "unname" => (UNNAME, ExportKind::Verb),
+                    _ => return Ok(None),
+                };
+                (Kind::Export { export, what }, tokens.to_vec())
+            }
+            (Target::Instance(i), []) => (
+                Kind::Instance {
+                    lineage: i.lineage,
+                    plan: i.plan,
+                },
+                vec![],
+            ),
+            (Target::Instance(i), [name]) => {
+                let Some((kind, current)) = Declarations::load(store, i.plan)?.export(name) else {
+                    return Ok(None);
+                };
+                (kind, vec![current])
+            }
+            (Target::Row(..), []) => (Kind::Row, vec![]),
+            (Target::Row(key, row, hash), _) => {
+                let Some((path, names)) =
+                    Declarations::load(store, *hash)?.fields(key.relation, row, tokens)
+                else {
+                    return Ok(None);
+                };
+                for field in &path {
+                    let position = if row.field_labels.contains_key(&field.0) {
+                        LabelPosition::Field(field.0)
+                    } else {
+                        LabelPosition::RowDerived
+                    };
+                    if !self.readable(store, *key, row, position)? {
+                        return Ok(None);
+                    }
+                }
+                (Kind::Field { path }, names)
+            }
+            _ => return Ok(None),
+        };
+        let entity = *target.id().as_bytes();
+        let Ok(canonical) = Address::new(
+            self.authority.clone(),
+            Some(did(&self.space)),
+            Some(Entity::Row(*id.as_bytes())),
+            names,
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Resolved::Found {
+            kind,
+            space: self.space,
+            entity,
+            canonical: canonical.to_string(),
+        }))
+    }
+
+    fn clearance(&self, labels: &LabelStore) -> Clearance {
+        let facts = [Atom::User(did(&self.actor.0))];
+        Clearance::new(
+            &make_principal(crate::lifecycle::now() / 1000, &facts),
+            &[],
+            labels.position(),
+        )
+    }
+
+    fn readable(
+        &self,
+        store: &Store,
+        key: RelationKey,
+        row: &Row,
+        position: LabelPosition,
+    ) -> HostResult<bool> {
+        let mut labels = LabelStore::open(store)?;
+        let timed = store
+            .reader()?
+            .read(|s| Ok(labels.row_label(s, key, row, position)))??;
+        Ok(self
+            .clearance(&labels)
+            .allows(labels.dictionary().resolve(&timed)?))
+    }
+
+    fn target(&self, store: &Store, id: Id) -> HostResult<Option<Target>> {
+        if id == space_instance(store)? {
+            return Ok(Some(Target::Space(id)));
+        }
+        let mut reader = store.reader()?;
+        if let Some(instance) = reader.read(|s| s.instance(id))? {
+            if let Some(class) = reader.read(|s| s.instance_label(id))? {
+                let labels = LabelStore::open(store)?;
+                let Some(label) = labels.label(class) else {
+                    return Ok(None);
+                };
+                if !self
+                    .clearance(&labels)
+                    .allows(labels.dictionary().resolve(label)?)
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(Target::Instance(instance)));
+        }
+        let identity = store.space_identity()?;
+        let user: Vec<_> = did(&self.actor.0).encode_utf16().collect();
+        let row = reader.read(|s| {
+            for key in s.relations() {
+                let mut row = s.get(key, id.as_bytes())?;
+                if row.is_none() {
+                    let owner = mint_instance(&identity, 0, SiteId(key.lineage.0), 0);
+                    if id == state(&identity, owner, key, Partition::Space) {
+                        let scoped = state(&identity, owner, key, Partition::User(&user));
+                        row = s.get(key, scoped.as_bytes())?;
+                    }
+                }
+                if let Some(row) = row
+                    && let Some(hash) = s.instance_plan(key.lineage)?
+                {
+                    return Ok(Some((key, row, hash)));
+                }
+            }
+            Ok(None)
+        })?;
+        let Some((key, row, hash)) = row else {
+            return Ok(None);
+        };
+        let Some(bytes) = reader.read(|s| s.plan_bytes(hash))? else {
+            return Ok(None);
+        };
+        let plan = decode_executable(&bytes)?;
+        let Some(relation) = plan.relations.get(&key.relation) else {
+            return Ok(None);
+        };
+        let visible = match relation.scope {
+            Scope::PerSpace => row.partition == 0 && row.id == *id.as_bytes(),
+            Scope::PerUser => {
+                row.owner == self.actor.0
+                    && row.partition == u32::from_le_bytes(self.actor.0[..4].try_into()?).max(1)
+            }
+            Scope::PerSession => false,
+        };
+        if !visible
+            || row
+                .expiry
+                .is_some_and(|t| t <= (crate::lifecycle::now() / 1000) as i64)
+            || !self.readable(store, key, &row, LabelPosition::RowExistence)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Target::Row(key, Box::new(row), hash)))
+    }
+
+    /// Checks the target on the same exclusive writer turn as the insert.
+    pub fn bind_name(&self, store: &mut Store, name: &str, id: Identifier) -> HostResult<Change> {
+        let Some(access) = self.access(store).filter(|r| r.can_write()) else {
+            return Ok(Change::Denied);
+        };
+        if Address::new(
+            self.authority.clone(),
+            Some(did(&self.space)),
+            Some(Entity::Name(name.into())),
+            vec![],
+        )
+        .is_err()
+        {
+            return Ok(Change::Guard);
+        }
+        let target = self.target(store, Id::from_bytes(id))?.map(|t| t.id());
+        Ok(store.write(|w| w.bind_name(self.actor, access, name, target))?)
+    }
+
+    pub fn release_name(&self, store: &mut Store, name: &str) -> HostResult<Change> {
+        let Some(access) = self.access(store) else {
+            return Ok(Change::Denied);
+        };
+        Ok(store.write(|w| w.release_name(self.actor, access, name))?)
+    }
+}
+
+/// A configured state field has a partition-independent address. The
+/// physical row uses the same state site with the authenticated user's DID.
+fn state(identity: &SpaceIdentity, owner: Id, key: RelationKey, partition: Partition<'_>) -> Id {
+    let mut site = key.lineage.0;
+    site[..4].copy_from_slice(&key.relation.0.to_le_bytes());
+    mint(
+        identity,
+        &Cause::State {
+            owner,
+            site: SiteId(site),
+            partition,
+        },
+    )
+}
+
+pub const NAME: u32 = 1;
+pub const UNNAME: u32 = 2;
+pub const NAMES: u32 = 3;
+const SPACE_LINEAGE: LineageId = LineageId(*b"commonfabric-space-instance-v001");
+
+fn space_plan() -> PlanHash {
+    PlanHash(Sha256::digest(b"commonfabric-space:1=name,2=unname,3=names").into())
+}
+
+/// A genesis application site reserved for the fixed space interface.
+pub fn space_instance(store: &Store) -> HostResult<Id> {
+    Ok(mint_instance(
+        &store.space_identity()?,
+        0,
+        SiteId(SPACE_LINEAGE.0),
+        1,
+    ))
+}
+
+pub(crate) fn instance_kind(
+    plan: &ExecutablePlan,
+    hash: PlanHash,
+    tokens: &[String],
+) -> Option<(Kind, Vec<String>)> {
+    match tokens {
+        [] => Some((
+            Kind::Instance {
+                lineage: plan.header.lineage,
+                plan: hash,
+            },
+            vec![],
+        )),
+        [name] => lock::export(plan, &[], name).map(|(kind, current)| (kind, vec![current])),
+        _ => None,
+    }
+}

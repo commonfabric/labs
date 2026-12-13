@@ -1,6 +1,7 @@
 //! One deployment socket multiplexes space workers in a single delivery order.
 
 use super::*;
+use crate::resolve::SessionIds;
 use crate::{
     lifecycle::{Lease, refuse},
     protocol::{
@@ -8,7 +9,9 @@ use crate::{
         with_generation,
     },
 };
+use commonfabric_core_abi::resolve::{RESOLVE, RESOLVED, Resolve, Resolved, ResolvedMessage};
 use commonfabric_core_abi::session::{Closing, Control, Refused};
+use commonfabric_core_address::{Address, Entity, parse_strict};
 use std::{future::poll_fn, task::Poll};
 
 pub(super) fn token(headers: &HeaderMap) -> Option<[u8; 32]> {
@@ -116,7 +119,7 @@ async fn handshake(
                 if let Some(Control::Open(open)) = Control::decode(&bytes) {
                     break open;
                 }
-                if matches!(ClientMessage::decode(&bytes), Err(DecodeError::Unknown { kind }) if kind > 19)
+                if matches!(ClientMessage::decode(&bytes), Err(DecodeError::Unknown { kind }) if kind > RESOLVED)
                 {
                     continue;
                 }
@@ -140,6 +143,7 @@ async fn handshake(
 
 struct Lane {
     connection: Connection,
+    assets: Arc<PlanAssets>,
     output: mpsc::Receiver<Outbound>,
     generation: u64,
     resync: bool,
@@ -162,9 +166,9 @@ impl Lane {
                 target: None,
                 source_token: Some(token),
             };
-            Some((connection, output))
+            Some((connection, output, endpoint.plans.clone()))
         };
-        let (connection, output) = match &state.routes {
+        let (connection, output, plans) = match &state.routes {
             Routes::Single(e) if e.queue.id == id => connect(e)?,
             Routes::Multi { pool, .. } => {
                 let space = id.try_into().ok()?;
@@ -206,6 +210,7 @@ impl Lane {
                 }
             }),
             connection,
+            assets: plans,
             output,
             generation,
             resync: false,
@@ -239,6 +244,7 @@ impl Lane {
 }
 
 enum Request {
+    Resolve(Resolve, Option<Address>),
     View(ClientMessage, Option<u64>),
     Source(SourceMessage),
 }
@@ -246,6 +252,9 @@ enum Request {
 impl Request {
     fn space(&self, subs: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<u8>> {
         Some(match self {
+            Self::Resolve(_, address) => crate::auth::parse_did(address.as_ref()?.space()?)?
+                .digest()
+                .to_vec(),
             Self::View(view, _) => match view {
                 ClientMessage::Subscribe(m) => m.space.clone(),
                 ClientMessage::Event(m) => m.space.clone(),
@@ -262,6 +271,7 @@ impl Request {
 
     fn refused(&self) -> Option<Vec<u8>> {
         let view = match self {
+            Self::Resolve(m, _) => return resolved(m.request_id, Resolved::NotFound),
             Self::View(view, _) => view,
             Self::Source(SourceMessage::FetchSource {
                 request_id,
@@ -321,10 +331,91 @@ impl Request {
 
 #[derive(Default)]
 struct Routing {
+    ids: SessionIds,
+    targets: BTreeMap<u32, (u32, SpaceId)>,
     lanes: Vec<Lane>,
     subs: BTreeMap<u32, Vec<u8>>,
     saves: JoinSet<()>,
     next: usize,
+}
+
+fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
+    ResolvedMessage {
+        seq: 1,
+        request_id,
+        result,
+    }
+    .encode()
+}
+
+impl Lane {
+    /// Fetch the configured instances from the writer, including any plan
+    /// change since this lane attached.
+    async fn resolve(&self, address: &Address) -> Resolved {
+        let unavailable = Resolved::Unavailable {
+            retry_after_ms: 1000,
+        };
+        let c = &self.connection;
+        let Some(space) = address.space().and_then(crate::auth::parse_did) else {
+            return Resolved::NotFound;
+        };
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        if c.queue
+            .pattern(
+                PatternCommand::Instances {
+                    assets: self.assets.clone(),
+                    reply,
+                },
+                0,
+            )
+            .is_err()
+        {
+            return unavailable;
+        }
+        c.notify();
+        let Ok(Ok(rows)) = receive.await else {
+            return unavailable;
+        };
+        if !role(c.session.acting.principal, &c.roles).is_some_and(Role::can_read) {
+            return Resolved::NotFound;
+        }
+        let Some(Entity::Row(entity)) = address.entity() else {
+            return Resolved::NotFound;
+        };
+        let Some(row) = rows.iter().find(|row| row["instanceId"] == hex(entity)) else {
+            return Resolved::NotFound;
+        };
+        let Some(plan) = row["planHash"]
+            .as_str()
+            .and_then(crate::auth::decode_hex)
+            .map(PlanHash)
+        else {
+            return unavailable;
+        };
+        let Some(asset) = self.assets.root(plan) else {
+            return unavailable;
+        };
+        let verified = asset.installed.verified();
+        let Some((kind, tokens)) =
+            crate::resolve::instance_kind(verified.executable(), plan, address.tokens())
+        else {
+            return Resolved::NotFound;
+        };
+        let Ok(canonical) = Address::new(
+            address.authority().clone(),
+            Some(space.to_string()),
+            Some(Entity::Row(*entity)),
+            tokens,
+        ) else {
+            return Resolved::NotFound;
+        };
+        Resolved::Found {
+            kind,
+            space: space.digest(),
+            entity: *entity,
+            canonical: canonical.to_string(),
+        }
+    }
 }
 
 impl Routing {
@@ -360,6 +451,13 @@ impl Routing {
             return Ok(request.refused());
         };
         match &mut request {
+            Request::Resolve(m, Some(address)) => {
+                let result = lane.resolve(address).await;
+                lease.live()?;
+                self.ids.resolved(&result);
+                return Ok(resolved(m.request_id, result));
+            }
+            Request::Resolve(_, None) => return Ok(request.refused()),
             Request::Source(_) => {
                 let Request::Source(source) = request else {
                     unreachable!()
@@ -381,6 +479,12 @@ impl Routing {
                         if *generation != Some(lane.generation) {
                             m.positions = None;
                         }
+                        if self.targets.contains_key(&m.sub_id) {
+                            return Ok(request.refused());
+                        }
+                        if let Ok(target) = SpaceId::try_from(m.instance.as_slice()) {
+                            self.targets.insert(m.sub_id, (m.request_id, target));
+                        }
                         self.subs.insert(m.sub_id, id);
                     }
                     ClientMessage::Window(m) if m.window.count > 65536 => {
@@ -388,6 +492,19 @@ impl Routing {
                     }
                     ClientMessage::Unsubscribe(m) => {
                         self.subs.remove(&m.sub_id);
+                        self.targets.remove(&m.sub_id);
+                    }
+                    ClientMessage::Event(m) if !self.ids.permits(m) => {
+                        return Ok(ServerMessage::Frame(FrameMessage {
+                            seq: 1,
+                            outcomes: vec![EventOutcome {
+                                client_event_id: m.client_event_id.clone(),
+                                kind: crate::queue::rejected(ReasonClass::NotFound),
+                            }],
+                            ..Default::default()
+                        })
+                        .encode()
+                        .ok());
                     }
                     ClientMessage::Event(m)
                         if !crate::exec_core::is_refresh(m) && !access.can_write() =>
@@ -440,11 +557,26 @@ impl Routing {
             let lane = &mut self.lanes[index];
             if let Some(bytes) = lane.drain(wake) {
                 return if matches!(bytes[5], 4 | 5) {
+                    let mut view = ServerMessage::decode(&bytes).map_err(|_| Closing::Restart)?;
+                    if let Ok(space) = SpaceId::try_from(lane.connection.queue.id.as_slice()) {
+                        self.ids.delivery(space, &view);
+                        if let ServerMessage::Frame(frame) = &view {
+                            for delta in &frame.deltas {
+                                if let Some(&(request, target)) = self.targets.get(&delta.sub_id)
+                                    && delta.request_id == Some(request)
+                                    && self.subs.get(&delta.sub_id).is_some_and(|id| id == &space)
+                                {
+                                    self.targets.remove(&delta.sub_id);
+                                    self.ids.sent(space, target);
+                                }
+                            }
+                        } else if let ServerMessage::First(first) = &view {
+                            self.targets.remove(&first.sub_id);
+                        }
+                    }
                     let bytes = if bytes[5] == 5 && lease.engine {
                         bytes
                     } else {
-                        let mut view =
-                            ServerMessage::decode(&bytes).map_err(|_| Closing::Restart)?;
                         let tables = match &mut view {
                             ServerMessage::First(first) => {
                                 commonfabric_core_abi::session::bind_first_session(
@@ -466,9 +598,17 @@ impl Routing {
                 } else {
                     if bytes[5] == 6
                         && let Ok(ServerMessage::Refusal(m)) = ServerMessage::decode(&bytes)
-                        && matches!(m.reason, Refusal::Refused)
                     {
-                        self.subs.remove(&m.sub_id);
+                        if self
+                            .targets
+                            .get(&m.sub_id)
+                            .is_some_and(|(id, _)| *id == m.request_id)
+                        {
+                            self.targets.remove(&m.sub_id);
+                        }
+                        if matches!(m.reason, Refusal::Refused) {
+                            self.subs.remove(&m.sub_id);
+                        }
                     }
                     Ok(bytes)
                 };
@@ -516,7 +656,20 @@ async fn exchange(
             }
             let request = match ClientMessage::decode_positioned(&bytes) {
                 Ok((m, generation)) => Request::View(m, generation),
-                Err(DecodeError::Unknown { kind }) if kind > 19 => return Ok(true),
+                Err(DecodeError::Unknown { kind: RESOLVE }) => {
+                    let m = Resolve::decode(&bytes).ok_or(Closing::Authority)?;
+                    let config = &state.auth.deployment.as_ref().unwrap().config;
+                    let expected = config
+                        .authority
+                        .clone()
+                        .unwrap_or_else(|| state.address.to_string());
+                    let address = parse_strict(&m.address)
+                        .ok()
+                        .filter(|a| a.authority().to_string() == expected);
+                    Request::Resolve(m, address)
+                }
+                Err(DecodeError::Unknown { kind: RESOLVED }) => return Err(Closing::Authority),
+                Err(DecodeError::Unknown { kind }) if kind > RESOLVED => return Ok(true),
                 Err(_) => Request::Source(SourceMessage::decode(&bytes).ok_or(Closing::Authority)?),
             };
             let Some(reply) = routing.dispatch(state, lease, request, bytes.len()).await? else {

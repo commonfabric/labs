@@ -60,3 +60,10 @@ export {
   type Open,
   type Welcome,
 } from "./session.ts";
+export {
+  decodeResolution,
+  type Designation,
+  encodeResolution,
+  type Resolve,
+  type ResolvedMessage,
+} from "./resolve.ts";
