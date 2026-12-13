@@ -6,6 +6,8 @@ to 24 and the administration section of module 13. It separates four
 things that are easy to run together: what the owner has ruled and these
 modules rely on, what these modules propose, what is left for the owner to
 decide, and what the Contextual Flow Control specification has to rule.
+It also lists each primitive these modules add, with the use that needs
+it.
 
 The register states no requirement. Each row points to the requirement or
 the open question that holds the text. The table of decisions in
@@ -50,6 +52,40 @@ alternative is what was considered and not taken.
 | D28 | Sharing is built from a role, a grant, a delegation, an invitation, and the `sender` role, and products hold the rest | Offers, inboxes, and room allocation as services of the server | Each of those is state with an owner and a label, which is what a space is for. The engine then names no product | SHARE-1 to SHARE-19 |
 | D29 | A save's condition on the lineage's revision, separate from the claim about the plan's hash | One check, on the hash of the plan the space runs | Two editors who change only comments produce equal plans, so a hash does not see the second one overwrite the first | LIFE-63 to LIFE-66 |
 | D30 | Principals keep their identifiers, and a profile keeps its identifier through the control statement already issued for it | New identifiers for profiles, mapped by the transition tool | A profile's key was discarded, so no new statement can be signed for it. The existing statement says exactly what a control statement says | IDENT-11, T-IDENT-11 |
+
+## New primitives
+
+Each row is something these modules add to the engine, the use that
+needs it, and why what modules 00 to 16 define does not serve that use.
+Anything a pattern's rows can hold is not in this table, because it is
+not added to the engine
+([Product protocols](23-sharing-and-invitations.md#product-protocols)).
+
+| Primitive | Use that needs it | Why what exists is not enough | Specified in |
+| --- | --- | --- | --- |
+| The server description and features | A tool built last month connects to a server deployed this week and has to learn which of the two must update | SERVER-44 versions the database file only, and the message table has no opening message | CONN-3 to CONN-7 |
+| `challenge`, `open`, `welcome`, `refused`, `closing` | A client proves its principal, learns the server's identity and its limits, and is told why a session ended | SERVER-13 states that a session is authenticated by a signature and defines no messages | CONN-8 to CONN-17 |
+| A row client | The command line calls a verb without loading a core and every plan | Every client of module 09 predicts, so it is sent plans and templates | CONN-1, READ-12 |
+| The address form | A person pastes into a terminal what another person copied from a browser on another deployment | CLIENT-18 names a row only by an identifier the server sent in this session, and LIFE-52 gives no grammar | ADDR-1 to ADDR-13 |
+| `resolve` | A tool holds an address and no session history | A `subscribe` needs an instance the session already holds | ADDR-14 to ADDR-16 |
+| The `names` relation | A script calls "the orders instance" of a space and keeps working after the instance is replaced | An identifier designates one row for good, and a pattern's own rows cannot be read before the pattern's instance is found | ADDR-7, ADDR-17 |
+| `describe` | The agent harness builds a tool per verb, with types and the author's description | The interface is in the plan (PLAN-51), and a row client is sent no plan | READ-4 to READ-9 |
+| The `once` flag and a projection | The command line prints three fields of one view and exits | A `subscribe` holds a consumer until it is closed and sends whole rows | READ-10, READ-11 |
+| A result, created rows, and a reason class in an outcome | A script creates an order and needs its identifier, or has to tell a refusal by policy from a failed precondition | The outcome of module 09 says committed or refused and lists positions | CALL-11 to CALL-14 |
+| `Undisclosed` and `Withheld` | A caller's event committed and its result is confidential to someone else | LABEL-33 gives one uniform refusal, which a caller cannot tell from a refused event, so it sends the event again | CALL-15 to CALL-17 |
+| `outcome` | A process sent an event, lost its connection, and restarted | A redelivery finds the outcome only by sending the whole event again, and runs it if it was never admitted | CALL-18 to CALL-22 |
+| `create` and the genesis | A product makes a room for a meeting while the meeting starts | The directory of module 11 is the operator's, and nothing creates a space at run time | SPACE-1 to SPACE-8 |
+| The member relation and roles | An owner adds a second administrator, and removes a member | The specification used "the space's owner" and "a member" and defined neither | SPACE-9 to SPACE-15 |
+| The space instance | The command line lists members, and an event that changes them has an outcome and a retry key | A server route would have its own authentication, no outcome, and no retry | SPACE-16 to SPACE-21 |
+| Evidence for a verb with no template | An owner grants a role from a terminal | CLIENT-65 signs a template and an action node, and the space instance has neither | SPACE-25 |
+| A delegation and its chain | A person's phone acts as the person without holding the person's root key, and an agent acts for a person within a stated bound | SERVER-15 refers to a delegation form without parts, scope, expiry, or revocation | IDENT-5 to IDENT-21 |
+| The control statement | A profile whose own key was discarded opens a session | No key exists that could sign a delegation for it | IDENT-11 |
+| A scope a session states for itself | A mount for an agent's sandbox is sent nothing above a ceiling | Labels decide what a principal may read, and a session of that principal may read all of it | IDENT-17 |
+| An invitation | An owner shares a link before knowing which principal will open it | A grant names a principal | SHARE-3 to SHARE-13 |
+| The `sender` role | A person offers a space to someone whose home space they cannot read | The lowest role admits reading, so a write into a space needs read access to it | SHARE-14 to SHARE-17 |
+| The revision and a save's condition | Two editors save the same pattern, and the second has to be told | The claim of LIFE-54 compares plan hashes, which are equal when only comments differ | LIFE-63 to LIFE-65 |
+| A save's retry key and `check` | An editor's save is cut off, or the editor wants to know whether stored data fits before installing | A `save` had no identifier to find it by, and every save installed | LIFE-66, LIFE-67 |
+| Views and verbs for lineages, instances, and branches | A developer rehearses an upgrade on a branch and discards it | LIFE-18 to LIFE-25 define the behaviors and no message reaches them | LIFE-68 to LIFE-70 |
 
 ## Open owner questions
 
