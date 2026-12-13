@@ -63,15 +63,21 @@ async function forkEngine(
   const target = join(temp, folder);
   await Deno.mkdir(target, { recursive: true });
   await Deno.mkdir(join(temp, "spaces", "records"));
+  for (const file of ["creation.json", join("spaces", "records", space)]) {
+    await Deno.copyFile(join(data, file), join(temp, file));
+  }
+  // Legacy sidecars only exist on pre-SPACE-20 spaces; ignore when absent.
   for (
     const file of [
-      "creation.json",
-      join("spaces", "records", space),
       join(folder, "space.sqlite.space"),
       join(folder, "space.sqlite.ingress"),
     ]
   ) {
-    await Deno.copyFile(join(data, file), join(temp, file));
+    try {
+      await Deno.copyFile(join(data, file), join(temp, file));
+    } catch (error) {
+      if (!(error instanceof Deno.errors.NotFound)) throw error;
+    }
   }
   // SQLite's online backup includes committed WAL pages under a read snapshot.
   const backup = await new Deno.Command("sqlite3", {
