@@ -5,13 +5,81 @@ use super::*;
 use crate::connectors::{OutboxDispatcher, Registry};
 use commonfabric_core_exec::{
     Datum,
-    outbox::{OutboxCheck, OutboxRequest, OutboxResponse},
+    outbox::{
+        DerivedRequestKey, OutboxCheck, OutboxRequest, OutboxResponse,
+        derived::{Site, request_digest},
+        idempotency_key,
+    },
     runtime::{Destination, WritePolicy},
 };
 use commonfabric_core_store::{
     events::{EventTarget as Target, pending_internal},
     outbox::ResponseEvent,
 };
+
+fn payload_bytes(value: &Value) -> HostResult<Vec<u8>> {
+    match value {
+        Value::Bytes(bytes) => Ok(bytes.0.clone()),
+        Value::Text(text) => Ok(text.index_key().to_vec()),
+        _ => Err("Invalid connector payload".into()),
+    }
+}
+
+/// The compiler links one demand handler, effect and response relation.
+/// Keep its keyed row in the same checked overlay as the request.
+fn stage_derived(
+    verified: &VerifiedPlan,
+    context: &RowContext,
+    event: &QueuedEvent,
+    (site, digest): (Site, [u8; 32]),
+    request: &mut OutboxRequest,
+    result: &mut EventOverlay,
+) -> HostResult<()> {
+    let identity = context.host.identity.as_ref().ok_or("Missing mint")?;
+    let time = event.admitted_at_ms;
+    let key = DerivedRequestKey {
+        instance: site.instance,
+        call_site: site.call_site,
+        digest,
+        label_class: request.request_label,
+        freshness_bucket: site
+            .freshness_interval_ms
+            .map_or(0, |v| time as u64 / v.get()),
+    };
+    let id = key.row_id(identity);
+    if context.overlay.get(site.relation, &id)?.is_some()
+        || verified.executable().relations[&site.relation.relation].scope != Scope::PerSpace
+    {
+        return Err("Invalid derived request row".into());
+    }
+    let request_id = idempotency_key(identity, event.ingress, request.site, request.ordinal);
+    let mut row = empty(id, site.instance, 0, &context.host.indexes[&site.relation]);
+    row.fields = [
+        (0, Stored::Bytes(site.instance.to_vec())),
+        (1, Stored::Bytes(site.call_site.0.to_vec())),
+        (2, Stored::Bytes(key.digest.to_vec())),
+        (3, Stored::Int(key.label_class.into())),
+        (4, Stored::Int(key.freshness_bucket as i64)),
+        (5, Stored::Bytes(request_id.to_vec())),
+        (6, Stored::Int(time)),
+        (7, Stored::Bytes(event.principal.to_vec())),
+        (8, Stored::Int(0)),
+    ]
+    .into();
+    label_row(&mut row, key.label_class);
+    result.upserts.push((site.relation, row));
+    request.response_target.owning_row = Some(id);
+    Ok(())
+}
+
+fn label_row(row: &mut Row, class: u32) {
+    row.labels.existence = class;
+    row.labels.derived = class;
+    row.labels.integrity = class;
+    for visibility in row.visibility.values_mut() {
+        *visibility = class;
+    }
+}
 
 impl Edits {
     /// Resolves both labels in the same dictionary used by the VM. The
@@ -22,7 +90,8 @@ impl Edits {
         verified: &VerifiedPlan,
         context: &RowContext,
         projection: &world::Projection,
-        time: i64,
+        event: &QueuedEvent,
+        result: &mut EventOverlay,
     ) -> HostResult<Vec<OutboxRequest>> {
         let plan = verified.executable();
         let class = |label: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
@@ -44,12 +113,31 @@ impl Edits {
                     .binding(verified.hash(), id, &effect.sink)
                     .ok_or("Unbound effect")?;
                 let ordinal = ordinals.entry(id).or_default();
-                let bytes = match &*payload.value {
-                    Value::Bytes(bytes) => bytes.0.clone(),
-                    Value::Text(text) => text.index_key().to_vec(),
-                    _ => return Err("Invalid connector payload".into()),
+                let instance = context.host.installations[&plan.header.lineage].owner;
+                let (bytes, derived) = if let Value::Record(fields) = &*payload.value {
+                    let site = Site::from_plan(verified, instance, RuleId(id.0), &binding.name)?;
+                    let field = |n| fields.get(&n).ok_or("Missing derived request field");
+                    let bytes = payload_bytes(&field(0)?.value)?;
+                    let digest = request_digest(sink.sink_id, &[], &bytes);
+                    let interval = site.freshness_interval_ms.map_or(0, NonZeroU64::get);
+                    if fields.len() != 3
+                        || !matches!(&*field(1)?.value, Value::Bytes(v) if v.0 == digest)
+                        || !matches!(*field(2)?.value, Value::Int(v) if v >= 0 && v as u64 == interval)
+                        || site.target().encode() != event.target
+                        || binding.site != site.call_site
+                        || binding.demand_installer != Some(context.actor.principal)
+                        || !sink.repeatable
+                        || fields.values().any(|v| v.label != projection.dictionary.public())
+                        || payload.label != projection.dictionary.public()
+                        || entry.label != projection.dictionary.public()
+                    {
+                        return Err("Invalid derived request".into());
+                    }
+                    (bytes, Some((site, digest)))
+                } else {
+                    (payload_bytes(&payload.value)?, None)
                 };
-                let request = OutboxRequest {
+                let mut request = OutboxRequest {
                     sink_id: sink.sink_id,
                     site: binding.site,
                     ordinal: *ordinal,
@@ -57,15 +145,18 @@ impl Edits {
                     request_label: class(&payload.label)?,
                     branch_label: class(&entry.label)?,
                     grant: binding.grant,
-                    expires_at_ms: time
+                    expires_at_ms: event.admitted_at_ms
                         .checked_add(binding.lifetime.as_millis().try_into()?)
                         .ok_or("Invalid request expiry")?,
                     response_target: Target {
-                        instance: context.host.installations[&plan.header.lineage].owner,
+                        instance,
                         handler: effect.receiver.0,
                         owning_row: None,
                     },
                 };
+                if let Some(derived) = derived {
+                    stage_derived(verified, context, event, derived, &mut request, result)?;
+                }
                 *ordinal += 1;
                 Ok(request)
             })
@@ -102,8 +193,103 @@ fn response_input(
 
 enum Input<'a> {
     Client(&'a AdmittedRequest),
-    Response(&'a ResponseEvent),
-    Demand(RuleId),
+    Response(&'a ResponseEvent, EffectId),
+    Demand(&'a Activation),
+}
+
+/// One admitted subscription provides caller arguments and the viewer.
+/// The installer remains the principal of the durable rule event.
+pub(crate) struct Activation {
+    hash: PlanHash,
+    id: RuleId,
+    pub installer: PrincipalId,
+    pub target: Target,
+    actor: ActingSession,
+    sub: u32,
+}
+
+/// Every destination must authorize demand under the same installer.
+fn sponsor(verified: &VerifiedPlan, rule: &RuleDef, registry: &Registry) -> Option<PrincipalId> {
+    let plan = verified.executable();
+    let mut installer = None;
+    for &effect in &plan.handlers[&rule.handler].effects.effects {
+        let def = &plan.effects[&effect];
+        let (sink, binding) = registry.binding(verified.hash(), effect, &def.sink)?;
+        let principal = binding.demand_installer?;
+        if !def.repeatable || !sink.repeatable || installer.is_some_and(|old| old != principal) {
+            return None;
+        }
+        installer = Some(principal);
+    }
+    installer
+}
+
+impl Activation {
+    fn argument(
+        &self,
+        verified: &VerifiedPlan,
+        context: &RowContext,
+        projection: &mut world::Projection,
+        time: i64,
+        fuel: &mut u64,
+    ) -> HostResult<Datum> {
+        let plan = verified.executable();
+        let host = context.host;
+        let rule = &plan.rules[&self.id];
+        let peer = host.peers.get(&self.actor.id).ok_or("Missing viewer")?;
+        let demand = peer.demand.get(&self.sub).ok_or("Missing demand")?;
+        let policy = host.policy(plan, context.labels, self.actor, time)?;
+        let mut worlds = Worlds::default();
+        let source = worlds.project(
+            verified,
+            self.actor.principal,
+            &policy,
+            context.labels,
+            host.root.as_ref().ok_or("Missing image")?,
+            Some(context.overlay),
+        )?;
+        host.roots.attach(self.actor, &mut source.world);
+        let dictionary = &mut source.dictionary;
+        let (session, _) = checked(policy.session(&peer.session, 0, dictionary))?;
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            verified,
+            &source.world,
+            &session,
+            host.identity.as_ref().ok_or("Missing mint")?,
+            &bindings,
+            &authority,
+        );
+        let params = demand
+            .subscription
+            .params
+            .iter()
+            .take(
+                plan.queries[&rule.query]
+                    .parameters
+                    .iter()
+                    .filter(|p| p.source == ParameterSource::Caller)
+                    .count(),
+            )
+            .map(|v| commonfabric_core_exec::eval::constant_datum(v, &dictionary.public()))
+            .collect::<Vec<_>>();
+        let mut counters = Default::default();
+        let output =
+            checked(evaluator.query(rule.query, &params, dictionary, *fuel, &mut counters))?;
+        *fuel = fuel.saturating_sub(counters.fuel_used);
+        let [row] = output.rows.as_slice() else {
+            return Err("Expected one demand row".into());
+        };
+        if output.existence != dictionary.public() || row.record.label != dictionary.public() {
+            return Err("Withheld demand".into());
+        }
+        checked(transfer(
+            &row.record,
+            dictionary,
+            &mut projection.dictionary,
+        ))
+    }
 }
 
 struct Invocation<'a> {
@@ -139,6 +325,42 @@ impl Invocation<'_> {
         if !role(self.actor.principal, &host.roots.roles).is_some_and(Role::can_write) {
             return Ok((decision(refused(ReasonClass::Policy), false), vec![]));
         }
+        if let (Input::Response(response, effect), Some(id)) = (&self.input, self.target.owning_row)
+        {
+            let (_, binding) = self
+                .registry
+                .binding(verified.hash(), *effect, &plan.effects[effect].sink)
+                .ok_or("Missing derived binding")?;
+            let site = Site::from_plan(
+                verified,
+                self.target.instance,
+                RuleId(effect.0),
+                &binding.name,
+            )?;
+            let relation = site.relation;
+            let mut row = overlay
+                .get(relation, &id)?
+                .ok_or("Missing pending request")?;
+            if site.call_site != binding.site
+                || row.owner != self.target.instance
+                || row.fields.get(&5) != Some(&Stored::Bytes(response.request_id.to_vec()))
+                || row.fields.get(&8) != Some(&Stored::Int(0))
+            {
+                return Err("Mismatched derived response".into());
+            }
+            label_row(&mut row, response.label);
+            let state = if let OutboxResponse::Ok(bytes) = &response.response {
+                row.fields.insert(10, Stored::Bytes(bytes.clone()));
+                1
+            } else {
+                2
+            };
+            row.fields.insert(8, Stored::Int(state));
+            row.fields.insert(9, Stored::Int(event.admitted_at_ms));
+            let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            result.upserts.push((relation, row));
+            return Ok((result, vec![]));
+        }
         let policy = host.policy(plan, labels, self.actor, event.admitted_at_ms)?;
         let mut worlds = Worlds::default();
         let projection = worlds.project(
@@ -149,8 +371,27 @@ impl Invocation<'_> {
             root,
             Some(overlay),
         )?;
-        let response = match self.input {
-            Input::Response(response) => Some(response_input(response, projection, labels)?),
+        let context = RowContext {
+            host,
+            actor: self.actor,
+            labels,
+            overlay,
+        };
+        let mut fuel = self.fuel;
+        let internal = match self.input {
+            Input::Demand(demand) => {
+                let Ok(argument) = demand.argument(
+                    verified,
+                    &context,
+                    projection,
+                    event.admitted_at_ms,
+                    &mut fuel,
+                ) else {
+                    return Ok((decision(refused(ReasonClass::Invalid), false), vec![]));
+                };
+                Some(argument)
+            }
+            Input::Response(response, _) => Some(response_input(response, projection, labels)?),
             _ => None,
         };
         let dictionary = &mut projection.dictionary;
@@ -186,7 +427,6 @@ impl Invocation<'_> {
             &authority,
         );
         let handler = HandlerId(self.target.handler);
-        let mut fuel = self.fuel;
         let argument = match self.input {
             Input::Client(request) => {
                 let message = &request.message;
@@ -201,21 +441,7 @@ impl Invocation<'_> {
                 commonfabric_core_abi::event_arguments(&message.arguments, &dictionary.public())
                     .ok_or("Invalid event argument")?
             }
-            Input::Response(_) => response.unwrap(),
-            Input::Demand(id) => {
-                let rule = &plan.rules[&id];
-                let mut counters = Default::default();
-                let output =
-                    checked(evaluator.query(rule.query, &[], dictionary, fuel, &mut counters))?;
-                fuel = fuel.saturating_sub(counters.fuel_used);
-                if output.rows.len() != 1
-                    || output.existence != dictionary.public()
-                    || output.rows[0].record.label != dictionary.public()
-                {
-                    return Ok((decision(refused(ReasonClass::Invalid), false), vec![]));
-                }
-                output.rows.into_iter().next().unwrap().record
-            }
+            Input::Response(..) | Input::Demand(_) => internal.unwrap(),
         };
         let mut args = vec![argument];
         for &input in plan.handlers[&handler].state.values() {
@@ -235,27 +461,22 @@ impl Invocation<'_> {
         }
         let mut edits = Edits::default();
         edits.apply(world, policy.partition, &run, None)?;
-        let context = RowContext {
-            host,
-            actor: self.actor,
-            labels,
-            overlay,
-        };
+        let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let Ok(requests) = edits.requests(
             self.registry,
             verified,
             &context,
             projection,
-            event.admitted_at_ms,
+            event,
+            &mut result,
         ) else {
             return Ok((decision(refused(ReasonClass::Policy), false), vec![]));
         };
-        if let Input::Demand(id) = self.input
-            && requests.len() > plan.rules[&id].budget.effects as usize
+        if let Input::Demand(demand) = self.input
+            && requests.len() > plan.rules[&demand.id].budget.effects as usize
         {
             return Ok((decision(refused(ReasonClass::Budget), false), vec![]));
         }
-        let mut result = EventOverlay::new(EventOutcome::Accepted(vec![]));
         edits.persist_rows(&context, plan, projection, &mut result)?;
         if let Disposition::Committed { positions, .. } = &mut disposition {
             let mut touched = result
@@ -335,8 +556,8 @@ impl ExecSpaceCore {
                 .map(|v| v.relation),
         );
         let mut queries = summary.reads.queries.clone();
-        if let Input::Demand(id) = call.input {
-            queries.insert(plan.rules[&id].query);
+        if let Input::Demand(demand) = call.input {
+            queries.insert(plan.rules[&demand.id].query);
         }
         for query in queries {
             required.extend(demand::collections(
@@ -430,89 +651,114 @@ impl ExecSpaceCore {
         )
     }
 
-    /// Selects sponsored rules only from views whose first release succeeded.
-    pub(crate) fn demanded_effects(&self, registry: &Registry) -> BTreeSet<(PlanHash, RuleId)> {
-        let mut result = BTreeSet::new();
-        for demand in self
-            .bindings
-            .peers
-            .values()
-            .flat_map(|peer| peer.demand.values())
-        {
-            let hash = demand.subscription.plan;
-            let verified = self.assets.entries[&hash].installed.verified();
-            let plan = verified.executable();
-            for (&id, rule) in &plan.rules {
-                let RuleTrigger::Demand { view } = rule.trigger else {
-                    continue;
-                };
-                if !demand.mounted.contains(&view)
-                    || !plan.queries[&rule.query].parameters.is_empty()
-                    || !matches!(rule.principal, RulePrincipal::InstalledBy)
-                {
-                    continue;
-                }
-                let effects = &plan.handlers[&rule.handler].effects.effects;
-                if !effects.is_empty()
-                    && effects.iter().all(|&id| {
-                        let effect = &plan.effects[&id];
-                        effect.repeatable
-                            && registry
-                                .binding(hash, id, &effect.sink)
-                                .is_some_and(|(s, b)| s.repeatable && b.demand_installer.is_some())
-                    })
-                {
-                    result.insert((hash, id));
+    /// Retains a fixed-size identity for the exact ABI arguments that passed release.
+    pub(crate) fn subscribe_effects(
+        &mut self,
+        read: CoreRead,
+        actor: ActingSession,
+        request: SubscribeMessage,
+    ) -> HostResult<ViewReply<FirstMessage>> {
+        let sub = request.sub_id;
+        let digest = commonfabric_core_ir::bundle::content_hash(&request.parameters);
+        let reply = self.subscribe(read, actor, request)?;
+        if matches!(reply, ViewReply::Delivery(_)) {
+            self.bindings
+                .peers
+                .get_mut(&actor.id)
+                .and_then(|p| p.demand.get_mut(&sub))
+                .ok_or("Missing released subscription")?
+                .caller_digest = Some(digest);
+        }
+        Ok(reply)
+    }
+
+    /// Coalesces identical live demands. Parameterless rules retain their
+    /// original retry key across upgrades and process restarts.
+    pub(crate) fn demanded_effects(
+        &self,
+        registry: &Registry,
+        now: i64,
+    ) -> BTreeMap<Vec<u8>, Activation> {
+        let mut result = BTreeMap::new();
+        for peer in self.bindings.peers.values() {
+            for (&sub, demand) in &peer.demand {
+                let hash = demand.subscription.plan;
+                let verified = self.assets.entries[&hash].installed.verified();
+                let plan = verified.executable();
+                for (&id, rule) in &plan.rules {
+                    let RuleTrigger::Demand { view } = rule.trigger else {
+                        continue;
+                    };
+                    let query = &plan.queries[&rule.query];
+                    let callers = query
+                        .parameters
+                        .iter()
+                        .filter(|p| p.source == ParameterSource::Caller)
+                        .count();
+                    if !demand.mounted.contains(&view)
+                        || (callers != 0 && callers != demand.subscription.params.len())
+                        || !matches!(rule.principal, RulePrincipal::InstalledBy)
+                    {
+                        continue;
+                    }
+                    let Some(installer) = sponsor(&verified, rule, registry) else {
+                        continue;
+                    };
+                    let instance = self.bindings.installations[&plan.header.lineage].owner;
+                    let mut key = b"rule\0demand".to_vec();
+                    key.extend(hash.0);
+                    key.extend(id.0.to_be_bytes());
+                    if callers > 0 {
+                        let Some(digest) = demand.caller_digest else {
+                            continue;
+                        };
+                        key.extend(digest);
+                    }
+                    if query.viewer_dependent
+                        || query
+                            .parameters
+                            .iter()
+                            .any(|p| p.source != ParameterSource::Caller)
+                    {
+                        key.extend(peer.actor.principal.0);
+                    }
+                    if let Some(binding) = plan
+                        .effects
+                        .get(&EffectId(id.0))
+                        .and_then(|e| registry.binding(hash, EffectId(id.0), &e.sink))
+                        && let Ok(site) = Site::from_plan(&verified, instance, id, &binding.1.name)
+                        && let Some(interval) = site.freshness_interval_ms
+                    {
+                        key.extend((now as u64 / interval.get()).to_be_bytes());
+                    }
+                    result.entry(key).or_insert(Activation {
+                        hash,
+                        id,
+                        actor: peer.actor,
+                        sub,
+                        installer,
+                        target: Target {
+                            instance,
+                            handler: rule.handler.0,
+                            owning_row: None,
+                        },
+                    });
                 }
             }
         }
         result
     }
 
-    /// Selects the single installer paying for every destination of the rule.
-    pub(crate) fn demand_target(
-        &self,
-        registry: &Registry,
-        hash: PlanHash,
-        id: RuleId,
-    ) -> HostResult<(PrincipalId, Target)> {
-        let verified = self.assets.entries[&hash].installed.verified();
-        let plan = verified.executable();
-        let rule = &plan.rules[&id];
-        let mut installer = None;
-        for &effect in &plan.handlers[&rule.handler].effects.effects {
-            let (_, binding) = registry
-                .binding(hash, effect, &plan.effects[&effect].sink)
-                .ok_or("Unbound demand")?;
-            let sponsor = binding.demand_installer.ok_or("Missing demand installer")?;
-            if installer
-                .replace(sponsor)
-                .is_some_and(|prior| prior != sponsor)
-            {
-                return Err("Ambiguous demand installer".into());
-            }
-        }
-        Ok((
-            installer.ok_or("Missing demand installer")?,
-            Target {
-                instance: self.bindings.installations[&plan.header.lineage].owner,
-                handler: rule.handler.0,
-                owning_row: None,
-            },
-        ))
-    }
-
     pub(crate) fn activate_demand(
         &mut self,
         resources: SpaceResources,
         registry: &Registry,
-        hash: PlanHash,
-        id: RuleId,
+        demand: &Activation,
         entry: commonfabric_core_store::events::AdmittedEvent,
         now: i64,
     ) -> HostResult<BatchDelivery> {
-        let verified = self.assets.entries[&hash].installed.verified();
-        let rule = &verified.executable().rules[&id];
+        let verified = self.assets.entries[&demand.hash].installed.verified();
+        let rule = &verified.executable().rules[&demand.id];
         let fuel = rule.budget.fuel;
         let target = entry.target();
         let actor = ActingSession {
@@ -523,11 +769,11 @@ impl ExecSpaceCore {
         getrandom::fill(&mut seed)?;
         self.commit_effect(
             resources,
-            entry.queue(hash.0, vec![], None, now, seed),
+            entry.queue(demand.hash.0, vec![], None, now, seed),
             Invocation {
                 actor,
                 target,
-                input: Input::Demand(id),
+                input: Input::Demand(demand),
                 registry,
                 fuel,
             },
@@ -579,24 +825,23 @@ impl ExecSpaceCore {
             if !source.outcome.applied() || source.principal != request.principal.0 {
                 return Err("Invalid originating event".into());
             }
-            let (hash, _) = self
+            let hash = PlanHash(source.plan_hash);
+            let verified = self
                 .assets
-                .installed_plans()
-                .find(|(hash, asset)| {
-                    let verified = asset.installed.verified();
-                    let plan = verified.executable();
-                    hash.0 == source.plan_hash
-                        && self.bindings.installations[&plan.header.lineage].owner
-                            == target.instance
-                        && plan.effects.iter().any(|(&id, e)| {
-                            e.receiver.0 == target.handler
-                                && registry
-                                    .binding(**hash, id, &e.sink)
-                                    .is_some_and(|(sink, b)| {
-                                        sink.sink_id == request.sink_id
-                                            && b.grant == request.binding.grant
-                                    })
-                        })
+                .installed_plan(hash)
+                .ok_or("Missing originating plan")?
+                .installed
+                .verified();
+            let plan = verified.executable();
+            let effect = plan
+                .effects
+                .iter()
+                .find_map(|(&id, e)| {
+                    let (sink, binding) = registry.binding(hash, id, &e.sink)?;
+                    (e.receiver.0 == target.handler
+                        && sink.sink_id == request.sink_id
+                        && binding.grant == request.binding.grant)
+                        .then_some(id)
                 })
                 .ok_or("Missing bound receiver")?;
             let mut seed = [0; 32];
@@ -630,7 +875,7 @@ impl ExecSpaceCore {
                 Invocation {
                     actor,
                     target,
-                    input: Input::Response(&response),
+                    input: Input::Response(&response, effect),
                     registry,
                     fuel: 1_000_000,
                 },
@@ -692,7 +937,7 @@ impl SpaceCore for BoundCore {
         actor: ActingSession,
         request: SubscribeMessage,
     ) -> HostResult<ViewReply<FirstMessage>> {
-        self.core.subscribe(read, actor, request)
+        self.core.subscribe_effects(read, actor, request)
     }
     fn window(
         &mut self,

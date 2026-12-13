@@ -6,6 +6,10 @@
 fn main() {}
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "queue/connectors.rs"]
+mod connectors;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::{env, fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
@@ -22,7 +26,7 @@ mod native {
     use serde::Deserialize;
     use tokio::{net::TcpListener, signal};
 
-    const USAGE: &str = "Usage: commonfabric-row-server [--compile-mode isolated|in-process] [--dev-principals COUNT] [--dev-origin ORIGIN]... [--peer-listen ADDR] [--peer DID=ADDR]... CONFIG.json";
+    const USAGE: &str = "Usage: commonfabric-row-server [--effects EFFECTS.json] [--compile-mode isolated|in-process] [--dev-principals COUNT] [--dev-origin ORIGIN]... [--peer-listen ADDR] [--peer DID=ADDR]... CONFIG.json";
 
     #[derive(Deserialize)]
     struct Config {
@@ -36,6 +40,8 @@ mod native {
         dev_origins: Vec<String>,
         #[serde(default)]
         compile: CompileConfig,
+        #[serde(default)]
+        effects: Vec<super::connectors::Sink>,
         #[serde(default)]
         pattern_owners: std::collections::BTreeMap<String, String>,
         #[serde(flatten)]
@@ -75,6 +81,7 @@ mod native {
         let mut config = None;
         let mut dev = None;
         let mut compile_mode = None;
+        let mut effects = None;
         let mut dev_origins = Vec::new();
         let mut peer_listen = None;
         let mut peers = Vec::new();
@@ -83,6 +90,9 @@ mod native {
                 Some("--help" | "-h") => {
                     println!("{USAGE}");
                     return Ok(());
+                }
+                Some("--effects") if effects.is_none() => {
+                    effects = Some(PathBuf::from(args.next().ok_or(USAGE)?));
                 }
                 Some("--compile-mode") if compile_mode.is_none() => {
                     compile_mode = Some(match args.next().as_deref().and_then(|v| v.to_str()) {
@@ -128,10 +138,34 @@ mod native {
                 _ => return Err(USAGE.into()),
             }
         }
-        let mut config: Config = serde_json::from_slice(&fs::read(config.ok_or(USAGE)?)?)?;
+        let path = config.ok_or(USAGE)?;
+        let mut config: Config = serde_json::from_slice(&fs::read(&path)?)?;
         if let Some(mode) = compile_mode {
             config.compile.mode = mode;
         }
+        if let Some(path) = &effects {
+            if !config.effects.is_empty() {
+                return Err("Supply effects in either the configuration or `--effects`".into());
+            }
+            config.effects = serde_json::from_slice(&fs::read(path)?)?;
+        }
+        if !config.effects.is_empty() && matches!(config.mode, Mode::Multi(_)) {
+            return Err("Effect bindings require a single-space configuration".into());
+        }
+        let static_dir = config.static_dir.canonicalize()?;
+        if config
+            .effects
+            .iter()
+            .any(super::connectors::Sink::has_headers)
+            && effects
+                .as_ref()
+                .unwrap_or(&path)
+                .canonicalize()?
+                .starts_with(&static_dir)
+        {
+            return Err("Keep connector headers outside the public asset directory".into());
+        }
+        let registry = super::connectors::registry(config.effects)?;
         let compile = config.compile;
         config.dev_origins.extend(dev_origins);
         let dev = dev.unwrap_or_default();
@@ -155,7 +189,6 @@ mod native {
             .map_err(std::io::Error::other)?
             .with_dev_origins(config.dev_origins)?
             .with_pattern_owners(config.pattern_owners)?;
-        let static_dir = config.static_dir.canonicalize()?;
         let listener = TcpListener::bind(config.listen).await?;
         if let Some(address) = peer_listen {
             config.peers.peer_listen = Some(address);
@@ -205,14 +238,16 @@ mod native {
                 &config.plans,
                 &config.libraries,
             )?);
-            let space = Space::start(
-                SpaceConfig {
-                    id: space_id,
-                    database: config.database,
-                    limits: config.limits,
-                },
-                ExecSpaceCore::new(plans.clone(), auth.principals(), config.bootstrap),
-            )?;
+            let space = SpaceConfig {
+                id: space_id,
+                database: config.database,
+                limits: config.limits,
+            };
+            let core = ExecSpaceCore::new(plans.clone(), auth.principals(), config.bootstrap);
+            let space = match registry {
+                Some(registry) => core.start_effect_admission(space, registry).await?,
+                None => Space::start(space, core)?,
+            };
             eprintln!(
                 "Compiled-row server listening on {}",
                 listener.local_addr()?

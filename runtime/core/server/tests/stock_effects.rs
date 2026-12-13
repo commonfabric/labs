@@ -16,7 +16,7 @@ use std::{
     fs,
     net::SocketAddr,
     path::Path,
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -36,7 +36,7 @@ use commonfabric_core_server::{
     },
     exec_core::{Bootstrap, ExecSpaceCore},
     http::{PlanAssets, serve, serve_multi},
-    protocol::{Outcome, ReasonClass, ServerMessage},
+    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
     queue::SpaceConfig,
 };
 use commonfabric_core_store::{
@@ -48,7 +48,7 @@ use commonfabric_core_store::{
     outbox::OutboxResponse,
     schema::{RelationKey, Value as Stored},
 };
-use futures_util::SinkExt;
+use futures_util::{FutureExt, SinkExt};
 use serde_json::json;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -226,12 +226,15 @@ fn application(demand: bool) -> ExecutablePlan {
 }
 
 fn provision(root: &Path, demand: bool, grant: bool) -> PlanHash {
-    let p = application(demand);
-    let hash = executable_hash(&p).unwrap();
+    provision_plan(root, &application(demand), grant)
+}
+
+fn provision_plan(root: &Path, p: &ExecutablePlan, grant: bool) -> PlanHash {
+    let hash = executable_hash(p).unwrap();
     fs::create_dir(root.join("public")).unwrap();
     fs::write(
         root.join(format!("{}.plan", hex(&hash.0))),
-        encode_executable(&p).unwrap(),
+        encode_executable(p).unwrap(),
     )
     .unwrap();
     let mut store = Store::open(root.join("space.sqlite")).unwrap();
@@ -288,6 +291,10 @@ impl Sink {
     }
 
     async fn accept(&mut self) -> TcpStream {
+        self.accept_body(b"one").await
+    }
+
+    async fn accept_body(&mut self, expected: &[u8]) -> TcpStream {
         let (stream, _) = self.listener.accept().await.unwrap();
         let mut reader = BufReader::new(stream);
         let mut head = String::new();
@@ -295,9 +302,9 @@ impl Sink {
             assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
         }
         assert!(head.starts_with("POST /write HTTP/1.1\r\n"));
-        let mut body = [0; 3];
+        let mut body = vec![0; expected.len()];
         reader.read_exact(&mut body).await.unwrap();
-        assert_eq!(&body, b"one");
+        assert_eq!(body, expected);
         let key = head
             .lines()
             .find_map(|line| line.strip_prefix("idempotency-key: "))
@@ -674,53 +681,309 @@ impl Drop for ServerProcess {
     }
 }
 
+fn configure(root: &Path, addr: SocketAddr, hash: PlanHash, derived: Option<(EffectId, SiteId)>) {
+    let (effect, site) = derived.unwrap_or((EffectId(1), SITE));
+    let mut config = json!({
+        "listen":"127.0.0.1:0", "static_dir":root.join("public"),
+        "server":key(99).did().as_str(), "principals":[key(1).did().as_str()],
+        "database":root.join("space.sqlite"), "space":hex(&SPACE),
+        "plans":[root.join(format!("{}.plan", hex(&hash.0)))],
+    });
+    let connector = if derived.is_some() {
+        json!({"post":{"path":"/write"}})
+    } else {
+        json!({"http":{"methods":["POST"]}})
+    };
+    let effects = json!([{
+        "url":format!("http://{addr}/"), "sink_id":hex(&SINK),
+        "connector":connector, "timeout_ms":30_000, "max_response_bytes":4096,
+        "idempotent":true, "repeatable":true,
+        "bindings":[{
+            "plan_hash":hex(&hash.0), "effect":effect.0, "name":"delivery",
+            "site":hex(&site.0), "grant":hex(&GRANT), "lifetime_ms":60_000,
+            "demand_installer":derived.map(|_| key(1).did().to_string())
+        }]
+    }]);
+    if derived.is_some() {
+        config["principals"] = json!([key(1).did().as_str(), key(2).did().as_str()]);
+        Store::open(root.join("space.sqlite"))
+            .unwrap()
+            .set_member(
+                Subject::Principal(PrincipalId(key(2).did().to_bytes())),
+                Some(Role::Reader),
+            )
+            .unwrap();
+        fs::write(root.join("effects.json"), effects.to_string()).unwrap();
+    } else {
+        config["effects"] = effects;
+    }
+    fs::write(root.join("server.json"), config.to_string()).unwrap();
+}
+
+async fn binary(root: &Path) -> (ServerProcess, SocketAddr) {
+    use std::io::{BufRead, BufReader};
+    let mut command = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
+    if root.join("effects.json").exists() {
+        command.arg("--effects").arg(root.join("effects.json"));
+    }
+    let mut child = ServerProcess(
+        command
+            .arg(root.join("server.json"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = child.0.stderr.take().unwrap();
+    let (ready, address) = oneshot::channel();
+    std::thread::spawn(move || {
+        let mut lines = BufReader::new(stderr).lines().map_while(Result::ok);
+        if let Some(line) = lines.next() {
+            let _ = ready.send(line);
+        }
+        for line in lines {
+            eprintln!("{line}");
+        }
+    });
+    let line = address.await.expect("server startup");
+    let addr = line
+        .strip_prefix("Compiled-row server listening on ")
+        .unwrap_or_else(|| panic!("{line}"))
+        .parse()
+        .unwrap();
+    (child, addr)
+}
+
 #[tokio::test]
 async fn reopens_a_reserved_attempt_with_one_logical_delivery() {
-    const ROOT: &str = "CF_STOCK_EFFECTS_CHILD_ROOT";
-    const ADDR: &str = "CF_STOCK_EFFECTS_CHILD_SINK";
-    if let Some(root) = std::env::var_os(ROOT) {
-        let hash = executable_hash(&application(false)).unwrap();
-        let addr = std::env::var(ADDR).unwrap().parse().unwrap();
-        let stock = start(Path::new(&root), hash, addr, false).await;
-        let (mut socket, _) = connect_root(stock.url, hash, 1).await;
-        submit(&mut socket, hash, true).await;
-        settled(&mut socket).await;
-        panic!("The sink held the response");
-    }
-
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let hash = provision(root, false, true);
         let mut sink = Sink::new().await;
-        let addr = sink.listener.local_addr().unwrap();
-        let child = ServerProcess(
-            Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "reopens_a_reserved_attempt_with_one_logical_delivery",
-                ])
-                .env(ROOT, root)
-                .env(ADDR, addr.to_string())
-                .spawn()
-                .unwrap(),
-        );
+        configure(root, sink.listener.local_addr().unwrap(), hash, None);
+        let (child, addr) = binary(root).await;
+        let (mut socket, _) = connect_root(addr, hash, 1).await;
+        submit(&mut socket, hash, true).await;
         let held = sink.accept().await;
         drop(child);
-        drop(held);
-        let stock = start(root, hash, addr, false).await;
+        drop((socket, held));
+        let (child, addr) = binary(root).await;
         let retry = sink.accept().await;
         assert_eq!(sink.attempts.len(), 2);
         assert_eq!(sink.attempts[0], sink.attempts[1]);
         assert_eq!(sink.keys.len(), 1);
-        let (mut socket, _) = connect_root(stock.url, hash, 1).await;
+        let (mut socket, _) = connect_root(addr, hash, 1).await;
         Sink::reply(retry).await;
         let delta = settled(&mut socket).await;
-        drop(socket);
-        stock.stop().await;
+        drop((socket, child));
         let id = verify(root, &sink, 0);
         assert!(delta.windows(32).any(|v| v == id));
         reconnect(root, hash, id).await;
+    })
+    .await
+    .unwrap();
+}
+
+fn compiled_demand() -> ExecutablePlan {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+    let source = r#"import { embed, pattern, type PerSpace } from "@commonfabric/pattern-language";
+interface Input { query: PerSpace<string> }
+export const Search = pattern<Input, { waiting: boolean }>(s => {
+    const answer = embed({ sink: "delivery", text: s.query });
+    return { waiting: answer.pending };
+});"#;
+    let result = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(p),
+        ..
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    decode_plan(&p.with_debug()).unwrap().executable
+}
+
+async fn subscribe_demand(socket: &mut Socket, view: ViewId, instance: &[u8], text: &str) -> u64 {
+    let digest =
+        commonfabric_core_exec::outbox::derived::request_digest(SINK, &[], text.as_bytes());
+    let mut parameters = 2u32.to_le_bytes().to_vec();
+    parameters.push(4);
+    parameters.extend((text.encode_utf16().count() as u32).to_le_bytes());
+    parameters.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    parameters.push(5);
+    parameters.extend(32u32.to_le_bytes());
+    parameters.extend(digest);
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: SPACE.to_vec(),
+        instance: instance.to_vec(),
+        view: view.0,
+        parameters,
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    });
+    socket
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let reply = receive(socket).await;
+    let ServerMessage::First(first) = reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(first.request_id, 42);
+    first.positions.space
+}
+
+fn configure_demand(
+    root: &Path,
+    sink: &Sink,
+) -> (ViewId, commonfabric_core_exec::outbox::derived::Site) {
+    let plan = compiled_demand();
+    let hash = provision_plan(root, &plan, true);
+    let (&rule, def) = plan.rules.iter().next().unwrap();
+    let RuleTrigger::Demand { view } = def.trigger else {
+        panic!()
+    };
+    let instance = Store::open(root.join("space.sqlite"))
+        .unwrap()
+        .configured_instance(plan.header.lineage)
+        .unwrap();
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let site = commonfabric_core_exec::outbox::derived::Site::from_plan(
+        &verified,
+        *instance.as_bytes(),
+        rule,
+        "delivery",
+    )
+    .unwrap();
+
+    configure(
+        root,
+        sink.listener.local_addr().unwrap(),
+        hash,
+        Some((EffectId(rule.0), site.call_site)),
+    );
+
+    (view, site)
+}
+
+#[tokio::test]
+async fn equal_parameters_share_one_attempt_and_distinct_parameters_dispatch_separately() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sink = Sink::new().await;
+        let (view, site) = configure_demand(dir.path(), &sink);
+        let (_child, addr) = binary(dir.path()).await;
+        let url = format!("ws://{addr}/ws");
+        let mut reader = authenticate_url(url.clone(), 2).await;
+        assert_eq!(
+            subscribe_demand(&mut reader, view, &site.instance, "one").await,
+            0
+        );
+        let _first = sink.accept().await;
+        let mut owner = authenticate_url(url.clone(), 1).await;
+        assert_eq!(
+            subscribe_demand(&mut owner, view, &site.instance, "one").await,
+            1
+        );
+        let mut other = authenticate_url(url, 2).await;
+        assert_eq!(
+            subscribe_demand(&mut other, view, &site.instance, "two").await,
+            1
+        );
+        let _second = sink.accept_body(b"two").await;
+        assert_eq!(sink.keys.len(), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn compiled_demand_waits_for_subscription_and_recovers_without_a_viewer() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let (view, site) = configure_demand(root, &sink);
+        let (child, addr) = binary(root).await;
+        let mut socket = authenticate_url(format!("ws://{addr}/ws"), 2).await;
+        assert_eq!(get(addr, "/api/bootstrap").await.0, 200);
+        assert!(sink.listener.accept().now_or_never().is_none());
+        assert_eq!(
+            subscribe_demand(&mut socket, view, &site.instance, "one").await,
+            0
+        );
+        let held = sink.accept().await;
+        drop(child);
+        drop((socket, held));
+        let (child, addr) = binary(root).await;
+        let retry = sink.accept().await;
+        assert_eq!(sink.attempts.len(), 2);
+        assert_eq!(sink.keys.len(), 1);
+        Sink::reply(retry).await;
+        loop {
+            let mut socket = authenticate_url(format!("ws://{addr}/ws"), 2).await;
+            let position = subscribe_demand(&mut socket, view, &site.instance, "one").await;
+            if position == 2 {
+                break;
+            }
+            assert_eq!(position, 1);
+        }
+        drop(child);
+        let store = Store::open(root.join("space.sqlite")).unwrap();
+        let (origin, received, row) = store
+            .reader()
+            .unwrap()
+            .read(|s| {
+                let head = s.image_positions()?;
+                assert_eq!(head.batch, 2);
+                let first = read_batch(s, head.generation, 1)?.unwrap();
+                let second = read_batch(s, head.generation, 2)?.unwrap();
+                assert_eq!((first.events.len(), second.events.len()), (1, 1));
+                assert!(first.events[0].outcome.applied() && second.events[0].outcome.applied());
+                assert!(pending_internal(s)?.is_empty());
+                let rows = s.scan_relation(site.relation)?;
+                assert_eq!(rows.len(), 1);
+                Ok((
+                    first.events[0].ingress,
+                    second.events[0].ingress,
+                    rows.into_iter().next().unwrap(),
+                ))
+            })
+            .unwrap();
+        let key = idempotency_key(&store.space_identity().unwrap(), origin, site.call_site, 0);
+        assert_eq!(sink.keys, BTreeSet::from([hex(&key)]));
+        let dispatcher = OutboxDispatcher::open(store, [(SINK, spec())].into()).unwrap();
+        let outbox = dispatcher.outbox();
+        let request = outbox.request(key).unwrap().unwrap();
+        assert_eq!(request.state, State::Completed);
+        assert_eq!(request.payload_bytes, b"one");
+        assert_eq!(request.principal, principal());
+        assert_eq!(request.binding.owning_row, Some(row.id));
+        assert_eq!(row.fields[&5], Stored::Bytes(key.to_vec()));
+        assert_eq!(row.fields[&8], Stored::Int(1));
+        let response = outbox.response(key).unwrap().unwrap();
+        assert_eq!(response.ingress, received);
+        let OutboxResponse::Ok(bytes) = response.response else {
+            panic!()
+        };
+        assert_eq!(HttpResponse::decode(&bytes).unwrap().1, b"done");
+        assert_eq!(row.fields[&10], Stored::Bytes(bytes));
+        assert!(outbox.ready().unwrap().is_empty());
     })
     .await
     .unwrap();

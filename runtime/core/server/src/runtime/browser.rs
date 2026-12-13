@@ -581,7 +581,7 @@ impl EffectWriter {
         let mut labels = LabelStore::open(store)?;
         self.core.prepare_view(store, &labels, actor, &request)?;
         let seq = Sequencer::resume(store, &mut self.sequencing);
-        let reply = self.core.subscribe(
+        let reply = self.core.subscribe_effects(
             CoreRead {
                 sequencer: &seq,
                 labels: &mut labels,
@@ -696,7 +696,7 @@ impl Effects {
         Ok(decision)
     }
 
-    /// Activates each subscribed, sponsored rule once per installed plan.
+    /// Activates each distinct sponsored demand under its durable retry key.
     pub(crate) fn activate(
         &mut self,
         core: &mut ExecSpaceCore,
@@ -705,17 +705,15 @@ impl Effects {
     ) -> HostResult<Vec<BatchDelivery>> {
         let mut deliveries = vec![];
         self.deferred_demand = false;
-        for (hash, id) in core.demanded_effects(registry) {
+        let now = self.now(sequencing)?;
+        for (key, demand) in core.demanded_effects(registry, now) {
             if self.admission.needs_ingress() && !self.can_reserve(registry)? {
                 self.deferred_demand = true;
                 break;
             }
-            let (installer, target) = core.demand_target(registry, hash, id)?;
-            let mut key = b"rule\0demand".to_vec();
-            key.extend(hash.0);
-            key.extend(id.0.to_be_bytes());
-            let now = self.now(sequencing)?;
-            let Admission::New(entry) = self.admit(installer, target, key, now, now)? else {
+            let Admission::New(entry) =
+                self.admit(demand.installer, demand.target, key, now, now)?
+            else {
                 continue;
             };
             let store = self.dispatcher()?.store_mut();
@@ -727,7 +725,7 @@ impl Effects {
                 worlds: &mut Default::default(),
                 admission_work: Default::default(),
             };
-            let delivery = core.activate_demand(resources, registry, hash, id, entry, now)?;
+            let delivery = core.activate_demand(resources, registry, &demand, entry, now)?;
             deliveries.push(delivery);
         }
         Ok(deliveries)
