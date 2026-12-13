@@ -3,6 +3,7 @@
 pub(crate) mod across;
 mod demand;
 pub(crate) mod diagnostics;
+mod dispatch;
 use diagnostics::{Failure, report};
 #[cfg(test)]
 #[allow(dead_code)]
@@ -122,6 +123,7 @@ pub struct BrowserBindings {
     assets: Arc<PlanAssets>,
     principals: Vec<PrincipalId>,
     seed: Bootstrap,
+    routes: dispatch::Routes,
     indexes: BTreeMap<RelationKey, Vec<Index>>,
     peers: BTreeMap<SessionId, Peer>,
     revisions: BTreeMap<RelationKey, u64>,
@@ -293,6 +295,7 @@ impl BrowserBindings {
             assets,
             principals,
             seed,
+            routes: Default::default(),
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
             revisions: BTreeMap::new(),
@@ -748,7 +751,8 @@ impl BrowserBindings {
         }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
-        let evaluator = Evaluator::new(
+        let allocations = Default::default();
+        let mut evaluator = Evaluator::new(
             &verified,
             world,
             &session,
@@ -756,6 +760,7 @@ impl BrowserBindings {
             &bindings,
             &authority,
         );
+        evaluator.allocations = Some(&allocations);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
@@ -856,122 +861,84 @@ impl BrowserBindings {
             | Change::MoveAfter(k, _) => plan.relations[&k.relation].scope != Scope::PerSession,
             _ => true,
         });
-        let mut allocations = Vec::new();
-        let mut edited = BTreeSet::new();
-
-        let mut reordered = BTreeSet::new();
-        for entry in &run.changes {
-            match &entry.change {
-                Change::Create(row, _) => {
-                    reordered.insert(row.relation);
-                    let &(site, ordinal) = run
-                        .observations
-                        .allocations
-                        .get(&row.id)
-                        .ok_or("Missing creation cause")?;
-                    allocations.extend_from_slice(&site.0);
-                    allocations.extend_from_slice(&ordinal.to_le_bytes());
-                    allocations.extend_from_slice(row.id.as_bytes());
-                    edited.insert(row.clone());
-                }
-                Change::Remove(row) | Change::Set(row, ..) => {
-                    edited.insert(row.clone());
-                }
-                Change::MoveAfter(row, _) => {
-                    reordered.insert(row.relation);
-                }
-                _ => return Err("Unsupported effect destination".into()),
-            }
-        }
-        let mut payload = u32::try_from(allocations.len() / 72)?
-            .to_le_bytes()
-            .to_vec();
-        payload.extend(allocations);
-        let mut result = EventOverlay::new(EventOutcome::Accepted(payload));
-        let bounds = |relation| {
-            let key = |byte| commonfabric_core_exec::RowKey {
-                relation,
-                id: Id::from_bytes([byte; 32]),
-            };
-            key(0)..=key(255)
+        let tx = dispatch::Transaction {
+            host: self,
+            request,
+            labels,
+            overlay,
+            allocations: &allocations,
         };
-        let positions = reordered
+        let mut payload = Vec::new();
+        let mut edits = dispatch::Edits::default();
+        let sends = run
+            .changes
             .iter()
-            .flat_map(|&r| world.row_order.range(bounds(r)))
-            .map(|(k, (pos, _))| (k.clone(), *pos))
-            .collect::<BTreeMap<_, _>>();
-        apply_rows(world, &run.changes, &policy.partition.to_le_bytes());
-        for relation in reordered {
-            for (k, (position, _)) in world.row_order.range(bounds(relation)) {
-                if positions.get(k) != Some(position) {
-                    edited.insert(k.clone());
+            .any(|e| matches!(e.change, Change::SendMember(..)));
+        edits.apply(world, policy.partition, &run, Some(&mut payload))?;
+        let mut response = u32::try_from(payload.len() / 72)?.to_le_bytes().to_vec();
+        response.extend(payload);
+        let mut result = EventOverlay::new(EventOutcome::Accepted(response));
+        if sends {
+            // An uncommitted provider write must never survive a refusal in the
+            // writer's projection cache. Isolate every participant until commit.
+            let parent = std::mem::take(projection);
+            if let Err(error) = tx.deliver(
+                worlds,
+                verified.hash(),
+                dispatch::Participant {
+                    projection: parent,
+                    edits,
+                },
+                run,
+                fuel,
+                &mut result,
+            ) {
+                if error.is::<binding::Error>() {
+                    return Err(error);
                 }
+                self.report_event(verified.hash(), request, &*error);
+                return Ok(EventOverlay::new(EventOutcome::Refused(
+                    RefusalReason::Refused("Member call refused".into()),
+                )));
             }
-        }
-        for row_key in edited {
-            let r = row_key.relation;
-            let k = key(plan, r);
-            let scope = &plan.relations[&r].scope;
-            if *scope == Scope::PerSession {
-                continue;
-            }
-            let id = *row_key.id.as_bytes();
-            let before = overlay.get(k, &id)?;
-            let Some(data) = world.rows.get(&row_key) else {
-                if before.is_some() {
-                    result.deletes.push((k, id));
-                }
-                continue;
-            };
-            let mut row = before.unwrap_or_else(|| {
-                empty(
-                    id,
-                    actor.principal.0,
-                    if *scope == Scope::PerSpace {
-                        0
-                    } else {
-                        policy.partition
-                    },
-                    &self.indexes[&k],
-                )
-            });
-            if row.issuer.is_none() && matches!(plan.relations[&r].kind, RowKind::Statement { .. })
-            {
-                row.issuer = Some(actor.principal.0);
-            }
-            let resolve = |l: &commonfabric_core_kernel::TimedLabel| -> HostResult<u32> {
-                labels
-                    .find_class(dictionary.resolve(l)?)
-                    .ok_or_else(|| "Uninstalled write class".into())
-            };
-            row.labels.existence = resolve(&data.existence)?;
-            row.occurrence = world
-                .row_order
-                .get(&row_key)
-                .map(|(n, _)| n.to_be_bytes().to_vec());
-            row.fields.clear();
-            for (field, value) in &data.fields {
-                row.field_labels.insert(field.0, resolve(&value.label)?);
-                if !matches!(*value.value, Value::Undefined) {
-                    row.fields.insert(
-                        field.0,
-                        checked(client::encode_field(
-                            plan,
-                            plan.relations[&r].fields[field].ty.ty,
-                            value,
-                        ))?,
-                    );
-                }
-            }
-            for (index, class) in &mut row.visibility {
-                *class = match index {
-                    Index::Inverse(f) => *row.field_labels.get(f).unwrap_or(&row.labels.existence),
-                    _ => row.labels.existence,
-                };
-            }
-            result.upserts.push((k, row));
+        } else {
+            edits.persist(&tx, plan, projection, &mut result)?;
         }
         Ok(result)
+    }
+
+    fn bind_slots(
+        &self,
+        policy: &mut BrowserPolicy,
+        demand: &Demand,
+        members: &BTreeMap<Id, PlanHash>,
+    ) -> HostResult<()> {
+        policy.members.clone_from(members);
+        let children = self
+            .assets
+            .delivery_hashes(demand.children.iter().chain(members.values()).copied())?;
+        for hash in children {
+            let child = self.assets.entries[&hash].installed.verified().executable();
+            let mut inputs = BTreeMap::new();
+            for &[i, r, f] in &self.seed.inputs {
+                let input = InputId(i);
+                let binding = FieldUse {
+                    relation: RelationId(r),
+                    field: FieldId(f),
+                };
+                if child.inputs.contains_key(&input)
+                    && child
+                        .relations
+                        .get(&binding.relation)
+                        .is_some_and(|relation| relation.fields.contains_key(&binding.field))
+                    && inputs.insert(input, binding).is_some()
+                {
+                    return Err("Ambiguous child state binding".into());
+                }
+            }
+            policy.children.insert(hash, inputs);
+        }
+        Ok(())
     }
 
     fn first(
@@ -989,7 +956,7 @@ impl BrowserBindings {
             .installed
             .verified();
         let plan = verified.executable();
-        let policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
+        let mut policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
         let subscription = subscription(request, hash)?;
         let mut demand = Demand::new(&self.assets, plan, subscription.clone(), &policy)?;
         if let Some(peer) = self.peers.get(&actor.id) {
@@ -1063,6 +1030,7 @@ impl BrowserBindings {
             actor.principal,
             demand.relations.iter().copied(),
         )?;
+        self.bind_slots(&mut policy, &demand, &applied)?;
         let support = demand.support(image.sequenced(), plan, actor.principal, &rows)?;
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
@@ -1075,7 +1043,13 @@ impl BrowserBindings {
         });
         demand.applied = applied;
         let plans = self.assets.delivery(
-            std::iter::once(hash).chain(demand.children.union(&demand.applied).copied()),
+            std::iter::once(hash).chain(
+                demand
+                    .children
+                    .iter()
+                    .chain(demand.applied.values())
+                    .copied(),
+            ),
             &request.held_plan_hashes,
         )?;
         let pos = read.sequencer.durable();
@@ -1212,7 +1186,7 @@ impl BrowserBindings {
                         }
                     }
                 }
-                let policy = self.policy(plan, labels, peer.actor, policy_time(seq)?)?;
+                let mut policy = self.policy(plan, labels, peer.actor, policy_time(seq)?)?;
                 if let Some(w) = request {
                     demand.subscription.window = window(&w.window)?;
                     demand.cache.park();
@@ -1232,12 +1206,16 @@ impl BrowserBindings {
                         store: seq.store(),
                     }
                     .project(&verified, demand, worlds)?;
+                    let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
                     new_children.extend(
                         applied
-                            .difference(&demand.applied)
-                            .filter(|hash| !demand.children.contains(hash))
+                            .values()
+                            .filter(|hash| {
+                                !previous.contains(hash) && !demand.children.contains(hash)
+                            })
                             .copied(),
                     );
+                    self.bind_slots(&mut policy, demand, &applied)?;
                     applied_updates.push((sub, applied));
                     let changes = views::diff(
                         peer.recipient.views(sub).ok_or("Missing previous output")?,
@@ -1246,8 +1224,14 @@ impl BrowserBindings {
                     if !changes.is_empty() {
                         projections.insert(sub, changes);
                     }
+                } else {
+                    self.bind_slots(&mut policy, demand, &demand.applied)?;
                 }
-                if request.is_none() && edits.is_empty() && !projections.contains_key(&sub) {
+                if request.is_none()
+                    && edits.is_empty()
+                    && !projections.contains_key(&sub)
+                    && demand.applied == policy.members
+                {
                     continue;
                 }
                 let updates = edits
@@ -1349,7 +1333,8 @@ impl Bindings for BrowserBindings {
             return false;
         };
         let roots = peer.demand.values().flat_map(|d| {
-            std::iter::once(d.subscription.plan).chain(d.children.union(&d.applied).copied())
+            std::iter::once(d.subscription.plan)
+                .chain(d.children.iter().chain(d.applied.values()).copied())
         });
         self.assets
             .delivery_hashes(roots)
@@ -1401,31 +1386,45 @@ impl Bindings for BrowserBindings {
         store: &Store,
         events: &[AdmittedRequest],
     ) -> HostResult<()> {
+        self.routes.clear();
+        let mut pending = Vec::new();
+        let mut visited = BTreeSet::new();
         for event in events {
+            let hash = PlanHash(event.target.instance);
             let plan = self
                 .assets
-                .instance(PlanHash(event.target.instance))
+                .instance(hash)
                 .ok_or("Unknown instance")?
                 .installed
                 .verified()
                 .executable();
-            let mut required = self.installations[&plan.header.lineage]
-                .inputs
-                .values()
-                .map(|binding| binding.relation)
-                .collect::<BTreeSet<_>>();
             let handler = if let Some(rule) = event.rule {
                 let rule = &plan.rules[&rule];
-                required.extend(demand::collections(
+                world::promote(
+                    image,
+                    store,
                     plan,
-                    plan.queries[&rule.query].inputs.iter().cloned(),
-                ));
+                    demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
+                )?;
                 rule.handler
             } else if VerbId(event.target.verb) == views::REFRESH {
                 continue;
             } else {
                 plan.interface.verbs[&VerbId(event.target.verb)].handler
             };
+            pending.push((hash, handler));
+        }
+        while let Some((hash, handler)) = pending.pop() {
+            if !visited.insert((hash, handler)) {
+                continue;
+            }
+            let verified = self.assets.entries[&hash].installed.verified();
+            let plan = verified.executable();
+            let mut required = self.installations[&plan.header.lineage]
+                .inputs
+                .values()
+                .map(|binding| binding.relation)
+                .collect::<BTreeSet<_>>();
             let effects = &plan.handlers[&handler].effects;
             required.extend(&effects.reads.relations);
             required.extend(
@@ -1443,6 +1442,17 @@ impl Bindings for BrowserBindings {
                     plan,
                     plan.queries[q].inputs.iter().cloned(),
                 ));
+            }
+            for target in &effects.sends {
+                dispatch::prepare(
+                    store,
+                    &self.seed,
+                    &self.assets,
+                    &verified,
+                    target,
+                    &mut self.routes,
+                    &mut pending,
+                )?;
             }
             world::promote(image, store, plan, required)?;
         }

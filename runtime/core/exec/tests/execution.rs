@@ -4891,3 +4891,53 @@ mod lookup;
 
 #[path = "execution/authorship.rs"]
 mod authorship;
+
+#[test]
+fn dynamic_style_checks_the_whole_declaration_list() {
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let world = world(&labels);
+    let mut allowed = |css: &str| {
+        let value = Datum::new(Value::Text(css.into()), labels.public());
+        commonfabric_core_exec::cfc::sink_allowed(
+            &SinkClass::Style,
+            true,
+            &value,
+            &world,
+            viewer.clearance(),
+            &mut labels,
+        )
+        .unwrap()
+    };
+    for css in [
+        "cursor: pointer; border: 1px solid var(--accent)",
+        "--accent: #bce; box-shadow: 0 2px 14px rgba(38,36,31,0.10); color:var(--accent)",
+        "font-family:'Iowan Old Style', Helvetica Neue, sans-serif; text-overflow:ellipsis; white-space:nowrap; flex-wrap:wrap",
+        "transition: opacity .2s ease-in, width 150ms linear",
+        "width: calc(100% - var(--space) * 2 / 3 + 1px); height:calc((100dvh - 4px) / 2)",
+        "grid-template-columns:repeat(2, minmax(0, 1fr)); grid-column:1 / -1",
+    ] {
+        assert!(allowed(css), "{css}");
+    }
+    for css in [
+        "color:red;cursor:url(https://evil),auto",
+        "width:expression(1)",
+        "@import 'x'",
+        "behavior:url(x)",
+        "-moz-binding:x",
+        "color:e/**/xpression(x)",
+        r"color:u\72l(x)",
+        "--x:url(x);color:var(--x)",
+        "color: var(x)",
+        "border:var(--x,url(x))",
+        "width:calc(100% - url(x))",
+        "width:calc(1px + )",
+        "font-family:'open",
+        "transition: all 1s",
+        "position:fixed",
+        "z-index:1001",
+        "opacity:1.1",
+    ] {
+        assert!(!allowed(css), "{css}");
+    }
+}

@@ -19,23 +19,11 @@ import { prerenderWindow } from "../../ui/src/v2/test-utils/prerender.ts";
 import { buildFixture } from "../scripts/native-fixture.ts";
 import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
-import {
-  encodeMessage,
-  FrameWriter,
-  MAX_FRAME_BYTES,
-} from "../src/protocol/mod.ts";
+import { encodeMessage, MAX_FRAME_BYTES } from "../src/protocol/mod.ts";
 import { developmentOrigins } from "./origins.ts";
-import { openSession, type SessionSigners } from "./session.ts";
+import { openLocalSession, type SessionSigners } from "./session.ts";
 import { spaceIndex, spaceRoutes } from "./space.ts";
 import { binarySocket, handshake } from "./ws-deflate.ts";
-
-// Deno supplies origin headers through its extended socket constructor.
-const LocalSocket = WebSocket as typeof WebSocket & {
-  new (
-    url: URL,
-    options: { headers: HeadersInit; protocols: string[] },
-  ): WebSocket;
-};
 
 /** Keeps each upstream in sequence until its one-use browser socket opens. */
 function relay(upstream: WebSocket, remove: () => void) {
@@ -130,18 +118,7 @@ async function installation(dir: string, native: string) {
   const { root, plans } = JSON.parse(
     await Deno.readTextFile(join(dir, "manifest.json")),
   );
-  // Instance columns belong to the compiler lock and are common to all sessions.
-  const libraries: { hash: string; inputs: number[][] }[] = plans.slice(1);
-  const columns = new FrameWriter("payload");
-  if (libraries.length) {
-    columns.list(libraries, ({ hash, inputs }) => {
-      columns.bytes(Uint8Array.fromHex(hash));
-      columns.list(inputs, (entry) => entry.forEach((n) => columns.u32(n)));
-    });
-    columns.u32(0);
-  }
-  const bindings = columns.finish();
-  return { native, root, plans, bindings };
+  return { native, root, plans };
 }
 
 /** A development navigation selects a signer. Only its cookie can resume it. */
@@ -211,12 +188,11 @@ async function handler(
     }
     const route = installed.get(url.pathname);
     if (!route) return new Response(null, { status: 404 });
-    const { native, root, plans, bindings } = route;
+    const { native, root, plans } = route;
     const hash = url.searchParams.has("instance")
       ? plans[Number(url.searchParams.get("instance"))]?.hash
       : root;
-    const headers = { Origin: native };
-    const { frame, sub, socket, viewers } = await openSession(
+    const { frame, sub, socket, viewers } = await openLocalSession(
       native,
       viewer,
       {
@@ -224,8 +200,6 @@ async function handler(
         rootViewId: plans.find((plan: { hash: string }) => plan.hash === hash)
           ?.rootViewId,
       },
-      (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
-      headers,
       signers,
     );
     const generation = crypto.randomUUID();
@@ -238,7 +212,7 @@ async function handler(
         window.document as unknown as Document,
         generation,
         encodeMessage({ ...sub, includeChanges: true }),
-        await resolveFirst(frame, module, bindings),
+        await resolveFirst(frame, module),
       );
       const response = shell.response(screen, {
         generation,

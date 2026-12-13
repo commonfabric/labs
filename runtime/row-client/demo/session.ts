@@ -9,6 +9,14 @@ import {
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
 
+// Deno supplies origin headers through its extended socket constructor.
+const LocalSocket = WebSocket as typeof WebSocket & {
+  new (
+    url: URL,
+    options: { headers: HeadersInit; protocols: string[] },
+  ): WebSocket;
+};
+
 /** Provisioned viewers whose identities are known before server startup. */
 export interface SessionSigners {
   /** Signer DIDs in viewer order. */
@@ -111,4 +119,22 @@ export async function openSession(
     socket.close();
     throw error;
   }
+}
+
+/** Opens a loopback session with the origin required by development signers. */
+export function openLocalSession(
+  origin: string,
+  viewer: number,
+  target: { hash: string; rootViewId?: number },
+  signers?: SessionSigners,
+) {
+  const headers = { Origin: origin };
+  return openSession(
+    origin,
+    viewer,
+    target,
+    (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
+    headers,
+    signers,
+  );
 }

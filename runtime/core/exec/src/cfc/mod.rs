@@ -492,12 +492,24 @@ pub(crate) fn resolve(
         }
     }
     world.destinations.extend(memberships);
+    // A dynamic call cannot assume a private channel to its eventual provider.
+    // The provider checks its own caller requirements on the labeled argument.
+    for handler in plan.handlers.values() {
+        for target in &handler.effects.sends {
+            if let ir::EventTarget::Member { interface, verb } = *target {
+                world
+                    .destinations
+                    .insert(Destination::Member(interface, verb), write(None)?);
+            }
+        }
+    }
     Ok(())
 }
 
 mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};
 
+mod css;
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;

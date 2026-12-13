@@ -18,7 +18,7 @@ pub(super) struct Provider<'a> {
     public: TimedLabel,
     inputs: BTreeMap<InputId, QueryOutput>,
     members: BTreeMap<(InterfaceId, Id, Id), Datum>,
-    mounted: BTreeMap<Id, PlanHash>,
+    mounted: BTreeMap<Id, (Id, PlanHash)>,
 }
 
 impl<'a> Provider<'a> {
@@ -100,11 +100,17 @@ impl<'a> Provider<'a> {
                         {
                             return Err("Incompatible member interface".into());
                         }
-                        let child = asset.installed.verified().executable();
-                        if demand.member_views.get(&interface).is_some_and(|views| {
-                            views.iter().any(|id| child.views.contains_key(id))
-                        }) {
-                            provider.mounted.insert(id, hash);
+                        // View IDs are local. The compositor resolves the export
+                        // by name and uses the minimum when the view is absent.
+                        if demand.member_interfaces.contains(&interface) {
+                            let binding = (Id::from_bytes(row.instance), hash);
+                            if provider
+                                .mounted
+                                .insert(id, binding)
+                                .is_some_and(|old| old != binding)
+                            {
+                                return Err("Conflicting member occurrence".into());
+                            }
                         }
                     }
                     let instance = Id::from_bytes(row.instance);
@@ -181,12 +187,20 @@ impl<'a> Provider<'a> {
         Ok(provider)
     }
 
-    pub fn dependencies(&self, image: &views::Image) -> BTreeSet<PlanHash> {
-        image
-            .values()
-            .flat_map(|output| &output.rows)
-            .filter_map(|row| self.mounted.get(&row.id).copied())
-            .collect()
+    // Only released occurrences can introduce provider identities. Repeated
+    // occurrences share one binding even when their row IDs differ.
+    pub fn dependencies(&self, image: &views::Image) -> Result<BTreeMap<Id, PlanHash>, Refusal> {
+        let mut bindings = BTreeMap::new();
+        for row in image.values().flat_map(|output| &output.rows) {
+            if let Some(&(instance, hash)) = self.mounted.get(&row.id)
+                && bindings
+                    .insert(instance, hash)
+                    .is_some_and(|old| old != hash)
+            {
+                return Err(Refusal::Refused);
+            }
+        }
+        Ok(bindings)
     }
 
     fn target(&self, id: SubPlanUseId) -> Result<PlanHash, Refusal> {
