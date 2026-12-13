@@ -1,4 +1,4 @@
-//! The space ACL and its append-only restore journal (SPACE-9, LABEL-51).
+//! The space ACL and its monotone SQLite log (SPACE-9, LABEL-51).
 //! Membership positions advance independently of reversible row history.
 
 use std::{
@@ -6,17 +6,18 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    binding::{Database, Error, Result, Store},
+    binding::{Database, Error, Result, Store, Writer},
     events::PrincipalId,
-    invitations::journal::{self, Mutation},
-    park::lock::sidecar,
+    invitations::journal::Event,
+    space::Surface,
 };
 
 /// The empty key names everyone. Every principal key has exactly 32 bytes.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum Subject {
     Principal(PrincipalId),
     Everyone,
@@ -42,7 +43,7 @@ impl Subject {
 }
 
 /// Durable codes in increasing order of authority (SPACE-10).
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Role {
     /// RULING-PENDING(SPACE-10). Admission as a sender requires `sender_role`.
@@ -94,7 +95,7 @@ pub struct Members(Arc<RwLock<Relation>>);
 
 #[derive(Default)]
 struct Relation {
-    entries: HashMap<Subject, Member>,
+    entries: HashMap<Subject, MemberEntry>,
     fenced: bool,
 }
 
@@ -105,7 +106,7 @@ impl Members {
         if state.fenced {
             return None;
         }
-        state.entries.get(&subject).copied()
+        state.entries.get(&subject).map(|entry| entry.member)
     }
 
     /// Returns the two applicable entries, or `None` for an unpopulated space.
@@ -115,7 +116,7 @@ impl Members {
             return Err(Error::Format("Member relation unavailable"));
         }
         let entries = &state.entries;
-        let lookup = |key| entries.get(&key).map(|m| m.role);
+        let lookup = |key| entries.get(&key).map(|m| m.member.role);
         Ok((!entries.is_empty()).then(|| {
             (
                 lookup(Subject::Principal(principal)),
@@ -129,49 +130,322 @@ impl Members {
     }
 }
 
-#[derive(Debug, PartialEq)]
-pub(crate) struct Change {
-    pub(crate) position: u64,
-    pub(crate) subject: Subject,
-    pub(crate) role: Option<Role>,
+/// A member's identity survives changes of role within one continuous grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MemberEntry {
+    pub id: [u8; 16],
+    pub member: Member,
 }
 
-impl Change {
-    pub(crate) fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
-        Ok(Self {
-            position: row.get(0)?,
-            subject: Subject::decode(&row.get::<_, Vec<u8>>(1)?)?,
-            role: row.get::<_, Option<u8>>(2)?.map(Role::decode).transpose()?,
+/// The caller's effective role and personal entry, including for a sender.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Me {
+    pub role: Role,
+    pub personal: Option<MemberEntry>,
+    pub from_own_entry: bool,
+}
+
+impl Members {
+    /// Reads an entry including its stable identifier.
+    pub fn entry(&self, subject: Subject) -> Option<MemberEntry> {
+        let state = self.0.read().expect("member relation");
+        if state.fenced {
+            return None;
+        }
+        state.entries.get(&subject).copied()
+    }
+
+    /// Resolves both grants under the same read lock.
+    pub fn me(&self, actor: PrincipalId) -> Option<Me> {
+        let state = self.0.read().expect("member relation");
+        if state.fenced {
+            return None;
+        }
+        let personal = state.entries.get(&Subject::Principal(actor)).copied();
+        let role = personal
+            .map(|e| e.member.role)
+            .max(state.entries.get(&Subject::Everyone).map(|e| e.member.role))?;
+        Some(Me {
+            role,
+            personal,
+            from_own_entry: personal.is_some_and(|entry| entry.member.role == role),
         })
     }
 
-    pub(crate) fn apply(&self, db: &Database) -> Result<()> {
-        let key = self.subject.key();
-        db.execute(
-            "INSERT INTO member_changes VALUES (?,?,?)",
-            params![self.position, key, self.role.map(|r| r as u8)],
-        )?;
-        if let Some(role) = self.role {
-            db.execute(
-                "INSERT INTO members VALUES (?,?,?) ON CONFLICT(subject)
-                DO UPDATE SET role=excluded.role,changed_at=excluded.changed_at",
-                params![key, role as u8, self.position],
-            )?;
-        } else {
-            db.execute("DELETE FROM members WHERE subject=?", [key])?;
+    pub(crate) fn stage(&self, changes: Vec<Change>) -> Result<Publication<'_>> {
+        let state = self.0.write().expect("member relation");
+        if state.fenced {
+            return Err(Error::CommitOutcomeIndeterminate);
         }
-        Ok(())
+        Ok(Publication { state, changes })
+    }
+}
+
+/// Blocks live authorization across the SQLite commit boundary.
+pub(crate) struct Publication<'a> {
+    state: std::sync::RwLockWriteGuard<'a, Relation>,
+    changes: Vec<Change>,
+}
+
+impl Publication<'_> {
+    pub(crate) fn finish<T>(mut self, result: &Result<T>) {
+        match result {
+            Ok(_) => {
+                for change in self.changes {
+                    if let Some(role) = change.after {
+                        let member = Member {
+                            subject: change.subject,
+                            role,
+                            changed_at: change.position,
+                        };
+                        self.state.entries.insert(
+                            change.subject,
+                            MemberEntry {
+                                id: change.entry_id,
+                                member,
+                            },
+                        );
+                    } else {
+                        self.state.entries.remove(&change.subject);
+                    }
+                }
+            }
+            Err(Error::CommitOutcomeIndeterminate) => self.state.fenced = true,
+            Err(_) => {}
+        }
+    }
+}
+
+/// Origin of a membership transition. A projection has no authenticated actor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Cause {
+    Projection,
+    Grant,
+    Revoke,
+    Leave,
+    Redemption([u8; 16]),
+    Genesis,
+}
+
+/// Evidence retained for a reviewed action after signature verification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Evidence {
+    pub digest: [u8; 32],
+    pub surface: Surface,
+}
+
+/// One immutable SPACE-20 transition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub position: u64,
+    pub entry_id: [u8; 16],
+    pub actor: Option<PrincipalId>,
+    pub subject: Subject,
+    pub before: Option<Role>,
+    pub after: Option<Role>,
+    pub cause: Cause,
+    pub evidence: Option<Evidence>,
+}
+
+/// Complete entry for the directory's restore journal (SERVER-48).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuthorityRecord {
+    origin: [u8; 32],
+    pub position: u64,
+    change: Option<Change>,
+    invitation: Option<Vec<u8>>,
+}
+
+fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid membership record"))
+}
+
+fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
+    rmp_serde::to_vec(value).map_err(|_| Error::Format("Cannot encode membership record"))
+}
+
+pub(crate) fn next_position(db: &Database) -> Result<u64> {
+    Ok(db.query(
+        "SELECT coalesce(max(position),0)+1 FROM authority_log",
+        [],
+        |r| r.get(0),
+    )?[0])
+}
+
+fn current(db: &Database, subject: Subject) -> Result<Option<(Role, [u8; 16])>> {
+    db.query(
+        "SELECT role,entry_id FROM members
+         JOIN authority_log ON changed_at=position WHERE subject=?",
+        [subject.key()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?
+    .pop()
+    .map(|(role, id)| Ok((Role::decode(role)?, id)))
+    .transpose()
+}
+
+pub(crate) fn prepare(db: &Database) -> Result<()> {
+    crate::invitations::records::prepare(db)?;
+    if !db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE name='authority_log'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    db.batch(
+        "CREATE TABLE authority_log(position INTEGER PRIMARY KEY,
+        entry_id BLOB CHECK(length(entry_id)=16), detail BLOB, added INTEGER NOT NULL);
+        CREATE UNIQUE INDEX member_birth ON authority_log(entry_id) WHERE added=1;",
+    )?;
+    // Reconstruct continuous grants in position order for databases with
+    // three-column membership history. The migration commits with the schema.
+    let mut entries = HashMap::new();
+    db.scan(
+        "SELECT position,subject,member_changes.role,invitation_id FROM member_changes
+             FULL JOIN invitation_log USING(position) LEFT JOIN redemptions USING(position)
+             ORDER BY position",
+        [],
+        |r| {
+            let position = r.get(0)?;
+            let change = if let Some(key) = r.get::<_, Option<Vec<u8>>>(1)? {
+                let subject = Subject::decode(&key)?;
+                let after = r.get::<_, Option<u8>>(2)?.map(Role::decode).transpose()?;
+                let prior: Option<(Role, [u8; 16])> = entries.remove(&subject);
+                let entry_id = match prior {
+                    Some((_, id)) => id,
+                    None => mint(db)?,
+                };
+                if let Some(role) = after {
+                    entries.insert(subject, (role, entry_id));
+                }
+                let invitation = r.get::<_, Option<[u8; 16]>>(3)?;
+                Some(Change {
+                    position,
+                    entry_id,
+                    subject,
+                    before: prior.map(|p| p.0),
+                    after,
+                    actor: if invitation.is_some() {
+                        Some(PrincipalId(r.get(1)?))
+                    } else {
+                        None
+                    },
+                    cause: invitation.map_or(Cause::Projection, Cause::Redemption),
+                    evidence: None,
+                })
+            } else {
+                None
+            };
+            log(db, position, change)?;
+            Ok(true)
+        },
+    )
+}
+
+fn mint(db: &Database) -> Result<[u8; 16]> {
+    Ok(db.query("SELECT randomblob(16)", [], |r| r.get(0))?[0])
+}
+
+fn log(db: &Database, position: u64, change: Option<Change>) -> Result<()> {
+    db.execute(
+        "INSERT INTO authority_log VALUES(?,?,?,?)",
+        params![
+            position,
+            change.map(|c| c.entry_id),
+            change.as_ref().map(encode).transpose()?,
+            change.is_some_and(|c| c.before.is_none())
+        ],
+    )?;
+    Ok(())
+}
+
+impl Writer<'_> {
+    pub(crate) fn change_member(
+        &self,
+        actor: Option<PrincipalId>,
+        subject: Subject,
+        after: Option<Role>,
+        cause: Cause,
+        evidence: Option<Evidence>,
+        event: Option<Event>,
+    ) -> Result<()> {
+        self.write_op(|db| {
+            let prior = current(db, subject)?;
+            let before = prior.map(|p| p.0);
+            if before == after && event.is_none() {
+                return Ok(());
+            }
+            if after != Some(Role::Owner)
+                && db
+                    .query(
+                        "SELECT 1 FROM members WHERE subject<>? AND role=3 LIMIT 1",
+                        [subject.key()],
+                        |_| Ok(()),
+                    )?
+                    .is_empty()
+            {
+                return Err(Error::Format("A space must retain an owner"));
+            }
+            let position = next_position(db)?;
+            let event = if before == Some(Role::Owner) && after != before {
+                Event::owner_loss(db, subject, after)?
+            } else {
+                event
+            };
+            let entry_id = match prior {
+                Some((_, id)) => id,
+                None => mint(db)?,
+            };
+            let change = Change {
+                position,
+                entry_id,
+                actor,
+                subject,
+                before,
+                after,
+                cause,
+                evidence,
+            };
+            self.apply_authority(db, position, Some(change), event)
+        })
     }
 
-    pub(crate) fn append(&self, journal: &Connection) -> Result<()> {
-        journal.execute(
-            "INSERT INTO changes VALUES (?,?,?)",
-            params![
-                self.position,
-                self.subject.key(),
-                self.role.map(|r| r as u8)
-            ],
-        )?;
+    pub(crate) fn apply_authority(
+        &self,
+        db: &Database,
+        position: u64,
+        change: Option<Change>,
+        event: Option<Event>,
+    ) -> Result<()> {
+        log(db, position, change)?;
+        if let Some(c) = change {
+            let key = c.subject.key();
+            db.execute(
+                "INSERT INTO member_changes VALUES (?,?,?)",
+                params![position, key, c.after.map(|r| r as u8)],
+            )?;
+            if let Some(role) = c.after {
+                db.execute(
+                    "INSERT INTO members VALUES (?,?,?) ON CONFLICT(subject)
+                    DO UPDATE SET role=excluded.role,changed_at=excluded.changed_at",
+                    params![key, role as u8, position],
+                )?;
+            } else {
+                db.execute("DELETE FROM members WHERE subject=?", [key])?;
+            }
+            self.membership.borrow_mut().push(c);
+        }
+        if let Some(event) = event {
+            db.execute(
+                "INSERT INTO invitation_log VALUES (?,?)",
+                params![position, encode(&event)?],
+            )?;
+            event.apply(db, position)?;
+        }
         Ok(())
     }
 }
@@ -182,139 +456,113 @@ impl Store {
         &self.members
     }
 
-    /// Changes one subject at the next monotone position. A removal has no role.
+    /// Projects a trusted grant or genesis entry without a client event.
     pub fn set_member(&mut self, subject: Subject, role: Option<Role>) -> Result<()> {
-        if subject == Subject::Everyone && role == Some(Role::Owner) {
-            return Err(Error::Format("Everyone cannot own a space"));
-        }
-        let members = self.members.clone();
-        let state = members.0.read().expect("member relation");
-        if state.fenced {
-            return Err(Error::CommitOutcomeIndeterminate);
-        }
-        let entries = &state.entries;
-        if entries.get(&subject).map(|m| m.role) == role {
-            return Ok(());
-        }
-        if role != Some(Role::Owner)
-            && !entries
-                .values()
-                .any(|m| m.subject != subject && m.role == Role::Owner)
-        {
-            return Err(Error::Format("A space must retain an owner"));
-        }
-        let loss = entries.get(&subject).is_some_and(|m| m.role.is_owner());
-        drop(state);
-        self.commit_membership(|db| Ok(((), Some(Mutation::membership(db, subject, role, loss)?))))
+        self.write(|w| w.change_member(None, subject, role, Cause::Projection, None, None))
     }
 
-    /// Holds live readers until the space and all affected journals sync.
-    pub(crate) fn commit_membership<T>(
-        &mut self,
-        decide: impl FnOnce(&Database) -> Result<(T, Option<Mutation>)>,
-    ) -> Result<T> {
-        let members = self.members.clone();
-        let mut state = members.0.write().expect("member relation");
-        if state.fenced {
-            return Err(Error::CommitOutcomeIndeterminate);
+    /// Reads the ordered owner view, before host authorization.
+    pub fn member_changes(&self) -> Result<Vec<Change>> {
+        self.db()
+            .query(
+                "SELECT detail FROM authority_log WHERE detail IS NOT NULL ORDER BY position",
+                [],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .iter()
+            .map(|bytes| decode(bytes))
+            .collect()
+    }
+
+    /// Exports membership and invitation changes for the directory after sync.
+    pub fn authority_records(&self) -> Result<Vec<AuthorityRecord>> {
+        let origin = self.db().identity()?.instance_id;
+        let mut records = Vec::new();
+        self.db().scan(
+            "SELECT position,detail,event FROM authority_log
+             LEFT JOIN invitation_log USING(position) ORDER BY position",
+            [],
+            |r| {
+                records.push(AuthorityRecord {
+                    origin,
+                    position: r.get(0)?,
+                    change: r
+                        .get::<_, Option<Vec<u8>>>(1)?
+                        .as_deref()
+                        .map(decode)
+                        .transpose()?,
+                    invitation: r.get(2)?,
+                });
+                Ok(true)
+            },
+        )?;
+        Ok(records)
+    }
+
+    /// Applies a trusted directory log to a restored file of this space.
+    pub fn restore_authority(&mut self, records: &[AuthorityRecord]) -> Result<()> {
+        let current = self.authority_records()?;
+        if !records.starts_with(&current) {
+            return Err(Error::Format("Conflicting authority history"));
         }
-        let (value, change) = journal::commit(self, &mut state.fenced, decide)?;
-        let Some(Change {
-            position,
-            subject,
-            role,
-        }) = change
-        else {
-            return Ok(value);
-        };
-        let entries = &mut state.entries;
-        match role {
-            Some(role) => {
-                entries.insert(
+        let origin = self.db().identity()?.instance_id;
+        self.write(|w| {
+            w.write_op(|db| {
+                for record in &records[current.len()..] {
+                    let position = next_position(db)?;
+                    let event: Option<Event> =
+                        record.invitation.as_deref().map(decode).transpose()?;
+                    if record.origin != origin
+                        || record.position != position
+                        || record.change.is_some_and(|c| c.position != position)
+                        || event.as_ref().map(Event::member).transpose()?.flatten()
+                            != record
+                                .change
+                                .filter(|_| event.is_some())
+                                .map(|c| (c.subject, c.after))
+                        || (event.is_none()
+                            && record
+                                .change
+                                .is_none_or(|c| matches!(c.cause, Cause::Redemption(_))))
+                    {
+                        return Err(Error::Format("Invalid authority history"));
+                    }
+                    w.apply_authority(db, position, record.change, event)?;
+                }
+                Ok(())
+            })
+        })
+    }
+
+    pub(crate) fn open_members(&mut self) -> Result<()> {
+        let mut state = self.members.0.write().expect("member relation");
+        self.db().scan(
+            "SELECT subject,role,changed_at,entry_id FROM members
+             LEFT JOIN authority_log ON changed_at=position",
+            [],
+            |r| {
+                let subject = Subject::decode(&r.get::<_, Vec<u8>>(0)?)?;
+                let member = Member {
                     subject,
-                    Member {
-                        subject,
-                        role,
-                        changed_at: position,
+                    role: Role::decode(r.get(1)?)?,
+                    changed_at: r.get(2)?,
+                };
+                state.entries.insert(
+                    subject,
+                    MemberEntry {
+                        id: r.get(3)?,
+                        member,
                     },
                 );
-            }
-            None => {
-                entries.remove(&subject);
-            }
-        }
-        Ok(value)
-    }
-
-    pub(crate) fn member_head(&self) -> Result<u64> {
-        Ok(self.db().query(
-            "SELECT coalesce(max(position),0) FROM member_changes",
-            [],
-            |row| row.get(0),
-        )?[0])
-    }
-
-    pub(crate) fn member_journal(&self, create: bool) -> Result<Connection> {
-        let path = sidecar(self.path(), ".members");
-        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        if create {
-            flags |= OpenFlags::SQLITE_OPEN_CREATE;
-        }
-        let journal = Connection::open_with_flags(path, flags)?;
-        journal.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
-        let id = self.db().identity()?.instance_id;
-        if create {
-            journal.execute_batch(
-                "CREATE TABLE IF NOT EXISTS origin(
-                    singleton INTEGER PRIMARY KEY CHECK(singleton=1), id BLOB NOT NULL);
-                 CREATE TABLE IF NOT EXISTS changes(
-                    position INTEGER PRIMARY KEY, subject BLOB NOT NULL, role INTEGER);",
-            )?;
-            journal.execute("INSERT OR IGNORE INTO origin VALUES(1,?)", [id])?;
-        }
-        let origin = journal.query_row("SELECT id FROM origin WHERE singleton=1", [], |r| {
-            r.get::<_, [u8; 32]>(0)
-        })?;
-        if origin != id {
-            return Err(Error::Format("Member journal belongs to another space"));
-        }
-        Ok(journal)
-    }
-
-    /// The two logs share a prefix. Only the final space write can be
-    /// missing from the journal after an interrupted second sync.
-    pub(crate) fn open_members(&mut self) -> Result<()> {
-        let head = self.member_head()?;
-        if head == 0 && !sidecar(self.path(), ".members").try_exists()? {
-            if sidecar(self.path(), ".invitations").try_exists()? {
-                return Err(Error::Format("Missing member journal"));
-            }
-            return Ok(());
-        }
-        let journal = self.member_journal(head == 0)?;
-        let next = journal::recover(self, &journal, head)?;
-        let mut state = self.members.0.write().expect("member relation");
-        for (key, code, changed_at) in
-            self.db()
-                .query("SELECT subject,role,changed_at FROM members", [], |r| {
-                    Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get(2)?))
-                })?
-        {
-            let subject = Subject::decode(&key)?;
-            state.entries.insert(
-                subject,
-                Member {
-                    subject,
-                    role: Role::decode(code)?,
-                    changed_at,
-                },
-            );
-        }
-        if next > 1
-            && !state
-                .entries
-                .values()
-                .any(|m| m.role.is_owner() && matches!(m.subject, Subject::Principal(_)))
+                Ok(true)
+            },
+        )?;
+        if !state.entries.values().any(|e| e.member.role.is_owner())
+            && (!state.entries.is_empty()
+                || !self
+                    .db()
+                    .query("SELECT 1 FROM member_changes LIMIT 1", [], |_| Ok(()))?
+                    .is_empty())
         {
             return Err(Error::Format("Missing space owner"));
         }
@@ -323,116 +571,4 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn invalid_changes_preserve_the_owner_and_position() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::open(dir.path().join("space")).unwrap();
-        let founder = Subject::Principal(PrincipalId([0; 32]));
-        store.set_member(founder, Some(Role::Owner)).unwrap();
-        assert!(
-            store
-                .set_member(Subject::Everyone, Some(Role::Owner))
-                .is_err()
-        );
-        assert!(store.set_member(founder, Some(Role::Writer)).is_err());
-        assert!(store.set_member(founder, None).is_err());
-        assert_eq!(store.members().get(Subject::Everyone), None);
-        assert_eq!(store.members().get(founder).unwrap().role, Role::Owner);
-        assert_eq!(store.member_head().unwrap(), 1);
-        let db = Connection::open(store.path()).unwrap();
-        assert!(
-            db.execute("INSERT INTO members VALUES(x'',3,2)", [])
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn opening_repairs_a_crash_between_the_space_and_journal_syncs() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("space");
-        let mut store = Store::open(&path).unwrap();
-        let founder = Subject::Principal(PrincipalId([1; 32]));
-        store.set_member(founder, Some(Role::Owner)).unwrap();
-        let pending = Change {
-            position: 2,
-            subject: Subject::Everyone,
-            role: Some(Role::Reader),
-        };
-        store.write(|w| w.write_op(|db| pending.apply(db))).unwrap();
-        drop(store);
-        let store = Store::open(&path).unwrap();
-        assert_eq!(
-            store.members().get(Subject::Everyone).unwrap().role,
-            Role::Reader
-        );
-        let journal = store.member_journal(false).unwrap();
-        assert_eq!(
-            journal
-                .query_row("SELECT count(*) FROM changes", [], |r| r.get::<_, u64>(0))
-                .unwrap(),
-            2
-        );
-    }
-
-    #[test]
-    fn failed_journal_sync_fences_access_and_retries_until_recovery() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("space");
-        let mut store = Store::open(&path).unwrap();
-        let principal = PrincipalId([1; 32]);
-        store
-            .set_member(Subject::Principal(principal), Some(Role::Owner))
-            .unwrap();
-        let journal = store.member_journal(false).unwrap();
-        journal
-            .execute_batch(
-                "CREATE TRIGGER fail BEFORE INSERT ON changes
-            BEGIN SELECT RAISE(ABORT,'sync failed'); END;",
-            )
-            .unwrap();
-        assert!(
-            store
-                .set_member(Subject::Everyone, Some(Role::Reader))
-                .is_err()
-        );
-        assert!(store.members().entries(principal).is_err());
-        assert!(
-            store
-                .set_member(Subject::Everyone, Some(Role::Reader))
-                .is_err()
-        );
-        journal.execute_batch("DROP TRIGGER fail").unwrap();
-        drop(journal);
-        drop(store);
-        let store = Store::open(path).unwrap();
-        assert_eq!(
-            store.members().get(Subject::Everyone).unwrap().changed_at,
-            2
-        );
-    }
-
-    #[test]
-    fn inconsistent_or_missing_journals_keep_a_populated_space_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("space");
-        let mut store = Store::open(&path).unwrap();
-        store
-            .set_member(Subject::Principal(PrincipalId([1; 32])), Some(Role::Owner))
-            .unwrap();
-        store
-            .set_member(Subject::Everyone, Some(Role::Reader))
-            .unwrap();
-        let journal = store.member_journal(false).unwrap();
-        store.park().unwrap();
-        journal
-            .execute("UPDATE changes SET role=2 WHERE position=1", [])
-            .unwrap();
-        assert!(Store::open(&path).is_err());
-        drop(journal);
-        std::fs::remove_file(sidecar(&path, ".members")).unwrap();
-        assert!(Store::open(&path).is_err());
-    }
-}
+mod tests;

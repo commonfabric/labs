@@ -20,8 +20,9 @@ use crate::{
 };
 
 pub use self::ingress::{IngressBlock, IngressReservations};
+pub(crate) use self::rows::find_retry;
+use self::rows::record_committed;
 pub use self::rows::{complete_internal, enqueue_internal, pending_internal};
-use self::rows::{find_retry, record_committed};
 
 /// A space-local event identifier, in admission order.
 pub type IngressId = u64;
@@ -30,7 +31,7 @@ pub type IngressId = u64;
 pub type BatchId = u64;
 
 /// The acting principal assigned by the server from the client's session.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PrincipalId(pub [u8; 32]);
 
 /// The invocation site, including the owner of a sub-pattern's state.
@@ -66,7 +67,7 @@ pub struct AdmittedEvent {
     ingress: IngressId,
     principal: PrincipalId,
     target: EventTarget,
-    retry_key: Option<Vec<u8>>,
+    pub(crate) retry_key: Option<Vec<u8>>,
 }
 
 impl AdmittedEvent {

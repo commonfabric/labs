@@ -7,11 +7,11 @@ use crate::binding::{Database, ReadOnlyDb};
 
 use super::{
     ChangeCause, Error, Event, InvitationId, InvitationRole, InvitationSummary, MembershipChange,
-    PrincipalId, Redeemed, Redemption, Result, Role, SpaceId, State, Store, digest, matches_digest,
+    PrincipalId, Redeemed, Redemption, Result, Role, SpaceId, State, Store, matches_digest,
 };
 
-/// Installs the projection lazily, including when restoring a pre-issue backup.
-pub(super) fn prepare(db: &Database) -> Result<()> {
+/// Installs the invitation and redemption tables in the space schema.
+pub(crate) fn prepare(db: &Database) -> Result<()> {
     db.batch(
         "CREATE TABLE IF NOT EXISTS invitation_log(
             position INTEGER PRIMARY KEY, event BLOB NOT NULL);
@@ -64,7 +64,7 @@ pub(super) fn root(db: &Database) -> Result<Option<[u8; 32]>> {
         .flatten())
 }
 
-pub(super) fn own_role(db: &Database, principal: PrincipalId) -> Result<Option<Role>> {
+pub(crate) fn own_role(db: &Database, principal: PrincipalId) -> Result<Option<Role>> {
     db.query(
         "SELECT role FROM members WHERE subject=?",
         [principal.0],
@@ -138,13 +138,16 @@ impl Invitation {
         }
     }
 
-    pub(super) fn admits(&self, space: SpaceId, actor: PrincipalId, secret: Option<&[u8]>) -> bool {
+    pub(super) fn admits(
+        &self,
+        space: SpaceId,
+        actor: PrincipalId,
+        secret: Option<[u8; 32]>,
+    ) -> bool {
         self.space == space
             && match (self.addressee, self.secret_digest, secret) {
                 (Some(principal), None, _) => principal == actor,
-                (None, Some(expected), Some(bytes)) if bytes.len() >= 16 => {
-                    matches_digest(&expected, digest(space, self.id, bytes))
-                }
+                (None, Some(expected), Some(presented)) => matches_digest(&expected, presented),
                 _ => false,
             }
     }
@@ -244,7 +247,7 @@ pub(super) fn change(store: &Store, position: u64) -> Result<Option<MembershipCh
 
 impl Event {
     /// Applies the same projection at commit and during restore.
-    pub(super) fn apply(&self, db: &Database, position: u64) -> Result<()> {
+    pub(crate) fn apply(&self, db: &Database, position: u64) -> Result<()> {
         let changed = match self {
             Self::Issue {
                 space,

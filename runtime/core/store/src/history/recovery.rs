@@ -34,11 +34,44 @@ pub struct RecoveryReport {
 
 /// Checks the whole candidate set before opening a writer epoch.
 pub fn recover(store: &mut Store, target: u64, input: Input) -> Result<RecoveryReport> {
+    let (mut overlay, policy, report) = prepare(store, target, input)?;
+    overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
+    commit(store, input, b"history/recover", target, overlay, policy)?;
+    Ok(report)
+}
+
+/// Commits the history operation and its released result as one client event.
+pub fn recover_event(
+    store: &mut Store,
+    target: u64,
+    event: &crate::space::SpaceEvent<'_>,
+    release: impl FnOnce(&RecoveryReport) -> crate::space::SpaceResult,
+) -> Result<RecoveryReport> {
+    if event.review.is_none() {
+        return Err(crate::binding::Error::Format("Recovery requires review").into());
+    }
+    let input = Input {
+        actor: event.admission.principal(),
+        ingress: event.admission.ingress(),
+        now_ms: event.now_ms,
+        plan_hash: [0; 32],
+        author: None,
+    };
+    let (overlay, policy, report) = prepare(store, target, input)?;
+    super::commit_event(store, event, overlay, policy, release(&report))?;
+    Ok(report)
+}
+
+fn prepare(
+    store: &Store,
+    target: u64,
+    input: Input,
+) -> Result<(EventOverlay, Policy, RecoveryReport)> {
     // LIFE-24. The exclusive store borrow holds admission through commit.
     // RULING-PENDING(LIFE-24)
     authorize(store, input.actor, Role::Owner)?;
     let mut policy = Policy::load(store, &Default::default())?;
-    let (mut overlay, report) = at_batch(store, target, |snapshot, generation, head| {
+    let (overlay, report) = at_batch(store, target, |snapshot, generation, head| {
         let state = log::rebuild_at_batch(snapshot, generation, target, &snapshot.relations())?;
         let mut report = RecoveryReport {
             batch: head + 1,
@@ -83,7 +116,5 @@ pub fn recover(store: &mut Store, target: u64, input: Input) -> Result<RecoveryR
             failures: policy.failures,
         }));
     }
-    overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
-    commit(store, input, b"history/recover", target, overlay, policy)?;
-    Ok(report)
+    Ok((overlay, policy, report))
 }

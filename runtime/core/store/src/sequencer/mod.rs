@@ -415,7 +415,7 @@ impl<'a> Sequencer<'a> {
         handler: &mut (impl BatchHandler + ?Sized),
         options: BatchOptions<'_>,
     ) -> Result<BatchReport> {
-        self.submit_batch(events, handler, options, BatchMode::Live, None)
+        self.submit_batch(events, handler, options, BatchMode::Live, None, None)
     }
 
     pub fn submit_with_image(
@@ -425,7 +425,7 @@ impl<'a> Sequencer<'a> {
         options: BatchOptions<'_>,
         image: &mut MemoryImage,
     ) -> Result<BatchReport> {
-        self.submit_batch(events, handler, options, BatchMode::Live, Some(image))
+        self.submit_batch(events, handler, options, BatchMode::Live, Some(image), None)
     }
 
     /// Replays a retained batch into a destination at the preceding state.
@@ -482,6 +482,27 @@ impl<'a> Sequencer<'a> {
             options,
             BatchMode::Replay(&record, &plans),
             None,
+            None,
+        )
+    }
+
+    pub(crate) fn submit_one(
+        &mut self,
+        event: QueuedEvent,
+        overlay: EventOverlay,
+        options: BatchOptions<'_>,
+        settle: crate::space::Settlement<'_>,
+    ) -> Result<BatchReport> {
+        let mut overlay = Some(overlay);
+        self.submit_batch(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                overlay.take().ok_or(Error::Format("Space event ran twice"))
+            },
+            options,
+            BatchMode::Live,
+            None,
+            Some(settle),
         )
     }
 
@@ -492,6 +513,7 @@ impl<'a> Sequencer<'a> {
         mut options: BatchOptions<'_>,
         mode: BatchMode<'_>,
         mut image: Option<&mut MemoryImage>,
+        settlement: Option<crate::space::Settlement<'_>>,
     ) -> Result<BatchReport> {
         if self.state.needs_reopen {
             return Err(Error::Format("Reopen the store after a failed batch write"));
@@ -525,6 +547,9 @@ impl<'a> Sequencer<'a> {
                 ));
             }
             prepared.plane_records.clone_from(&record.plane_records);
+        }
+        if settlement.is_some() && prepared.events[0].0.outcome.applied() {
+            prepared.positions.space_position = next_version(&self.state.durable, 0)? as u64;
         }
         let plane = prepared.plane_application(mode, options.write_plane)?;
         if let Some(image) = image.as_deref_mut() {
@@ -578,6 +603,9 @@ impl<'a> Sequencer<'a> {
             }
             if let Some(through) = through {
                 crate::events::record_limit(writer, prepared.positions.batch, through)?;
+            }
+            if let Some(settle) = settlement {
+                settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
             }
             prepared.commit(writer, self.state.epoch, plane)
         });

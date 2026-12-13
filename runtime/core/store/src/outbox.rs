@@ -1,7 +1,7 @@
 //! Durable effect attempts, create-only egress, and response inputs (EFFECT-11).
 
 use commonfabric_core_kernel::Label;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -11,7 +11,6 @@ use crate::{
     events::{EventAdmission, EventTarget, PrincipalId, enqueue_internal},
     labels::{GrantId, LabelStore},
     log::LoggedArgument,
-    park::lock::sidecar,
     schema::install_outbox,
 };
 
@@ -218,120 +217,30 @@ impl ResponseEvent {
     }
 }
 
-/// Owns the space writer during dispatch and its independent restore journal.
+/// Reservation and optional egress for the directory's restore journal.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub number: u32,
+    pub reservation: Reservation,
+    pub egress: Option<Egress>,
+}
+
+/// Owns the space writer during dispatch.
 pub struct Outbox {
     admission: EventAdmission<'static>,
-    journal: Connection,
     needs_reopen: bool,
 }
 
 impl Outbox {
-    /// Opens the journal under the same exclusive writer lock as the space.
+    /// Installs the dispatch tables under the space writer lock.
     pub fn open(mut admission: EventAdmission<'static>) -> Result<Self> {
-        let store = admission.store_mut();
-        store.write(|w| w.write_op(install_outbox))?;
-        let path = sidecar(store.path(), ".outbox");
-        let identity = store.db().identity()?;
-        let origin: [u8; 32] = Sha256::new()
-            .chain_update(b"outbox journal origin")
-            .chain_update(identity.instance_id)
-            .finalize()
-            .into();
-        let initialized = !store
-            .db()
-            .query(
-                "SELECT 1 FROM meta WHERE k='outbox_journal'",
-                [],
-                |_| Ok(()),
-            )?
-            .is_empty();
-        let create = !initialized && identity.generation == 0;
-        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        if create {
-            flags |= OpenFlags::SQLITE_OPEN_CREATE;
-        }
-        let journal = Connection::open_with_flags(path, flags)?;
-        journal.execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON;")?;
-        if create {
-            journal.execute_batch(
-                "CREATE TABLE IF NOT EXISTS origin (singleton INTEGER PRIMARY KEY, id BLOB NOT NULL);
-                 CREATE TABLE IF NOT EXISTS attempts (
-                    request_id BLOB NOT NULL, attempt INTEGER NOT NULL, reservation BLOB NOT NULL,
-                    PRIMARY KEY(request_id,attempt)) WITHOUT ROWID;
-                 CREATE TABLE IF NOT EXISTS egress (
-                    request_id BLOB NOT NULL, attempt INTEGER NOT NULL, outcome BLOB NOT NULL,
-                    PRIMARY KEY(request_id,attempt)) WITHOUT ROWID;",
-            )?;
-            journal.execute("INSERT OR IGNORE INTO origin VALUES(1,?)", [origin])?;
-        }
-        if journal.query_row("SELECT id FROM origin WHERE singleton=1", [], |r| {
-            r.get::<_, [u8; 32]>(0)
-        })? != origin
-        {
-            return Err(Error::Format("Outbox journal belongs to another space"));
-        }
-        if !initialized {
-            store.write(|w| {
-                w.write_op(|db| {
-                    db.execute("INSERT INTO meta VALUES('outbox_journal',?)", [origin])?;
-                    Ok(())
-                })
-            })?;
-        }
-        let outbox = Self {
+        admission
+            .store_mut()
+            .write(|w| w.write_op(install_outbox))?;
+        Ok(Self {
             admission,
-            journal,
             needs_reopen: false,
-        };
-        outbox.repair_journal()?;
-        Ok(outbox)
-    }
-
-    /// A writer stops on any unconfirmed sync. Only the last attempt or
-    /// egress can be missing after a crash between the two syncs (SERVER-48).
-    fn repair_journal(&self) -> Result<()> {
-        let Some(head) = self
-            .store()
-            .db()
-            .query("SELECT v FROM meta WHERE k='outbox_head'", [], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })?
-            .pop()
-        else {
-            return Ok(());
-        };
-        let (id, number, egress): (RequestId, u32, bool) = decode(&head)?;
-        let (source, target, insert) = if egress {
-            (
-                "SELECT outcome FROM outbox_egress WHERE request_id=? AND attempt=?",
-                "SELECT outcome FROM egress WHERE request_id=? AND attempt=?",
-                "INSERT INTO egress VALUES(?,?,?)",
-            )
-        } else {
-            (
-                "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
-                "SELECT reservation FROM attempts WHERE request_id=? AND attempt=?",
-                "INSERT INTO attempts VALUES(?,?,?)",
-            )
-        };
-        let bytes = self
-            .store()
-            .db()
-            .query(source, params![id, number], |r| r.get::<_, Vec<u8>>(0))?
-            .pop()
-            .ok_or(Error::Format("Missing outbox journal head"))?;
-        match self
-            .journal
-            .query_row(target, params![id, number], |r| r.get::<_, Vec<u8>>(0))
-            .optional()?
-        {
-            Some(entry) if entry != bytes => Err(Error::Format("Conflicting outbox journal head")),
-            Some(_) => Ok(()),
-            None => {
-                self.journal.execute(insert, params![id, number, bytes])?;
-                Ok(())
-            }
-        }
+        })
     }
 
     pub fn store(&self) -> &Store {
@@ -458,8 +367,7 @@ impl Outbox {
             .transpose()
     }
 
-    /// Commits the reservation in the space, then syncs its journal entry
-    /// before releasing the request to the connector.
+    /// Commits the reservation with the state transition to reserved.
     pub fn reserve(&mut self, request: &Request, now: i64) -> Result<()> {
         let bytes = encode(&request.reservation(now))?;
         let attempt = request
@@ -471,10 +379,6 @@ impl Outbox {
         }
         self.needs_reopen = true;
         self.apply_reservation(request, attempt, &bytes)?;
-        self.journal.execute(
-            "INSERT INTO attempts VALUES(?,?,?)",
-            params![request.request_id, attempt, bytes],
-        )?;
         self.needs_reopen = false;
         Ok(())
     }
@@ -490,8 +394,6 @@ impl Outbox {
                 }
                 db.execute("INSERT INTO outbox_attempts VALUES(?,?,?)",
                     params![request.request_id,attempt,bytes])?;
-                db.execute("INSERT OR REPLACE INTO meta VALUES('outbox_head',?)",
-                    [encode(&(request.request_id,attempt,false))?])?;
                 Ok(())
             })
         })
@@ -505,10 +407,6 @@ impl Outbox {
         }
         self.needs_reopen = true;
         self.apply_egress(request, &bytes, outcome.retry)?;
-        self.journal.execute(
-            "INSERT INTO egress VALUES(?,?,?)",
-            params![request.request_id, request.attempt, bytes],
-        )?;
         self.needs_reopen = false;
         Ok(())
     }
@@ -531,57 +429,81 @@ impl Outbox {
                     "INSERT INTO outbox_egress VALUES(?,?,?)",
                     params![request.request_id, request.attempt, bytes],
                 )?;
-                db.execute(
-                    "INSERT OR REPLACE INTO meta VALUES('outbox_head',?)",
-                    [encode(&(request.request_id, request.attempt, true))?],
-                )?;
                 Ok(())
             })
         })
     }
 
-    /// Replays the missing suffix for a restored or newly replayed request.
+    /// Reads the synced attempt and any outcome for directory replication.
+    pub fn attempt(&self, id: RequestId, number: u32) -> Result<Option<Attempt>> {
+        let bytes = self
+            .store()
+            .db()
+            .query(
+                "SELECT reservation FROM outbox_attempts WHERE request_id=? AND attempt=?",
+                params![id, number],
+                |r| r.get::<_, Vec<u8>>(0),
+            )?
+            .pop();
+        bytes
+            .map(|bytes| {
+                Ok(Attempt {
+                    number,
+                    reservation: decode(&bytes)?,
+                    egress: self.egress(id, number)?,
+                })
+            })
+            .transpose()
+    }
+
+    /// Reconciles one trusted directory record, in attempt order, before
+    /// dispatch resumes. A stop between writes leaves a reserved request.
+    pub fn restore_attempt(&mut self, record: &Attempt) -> Result<()> {
+        let id = record.reservation.idempotency_key;
+        let request = self.recover(id)?;
+        if request.reservation(record.reservation.reserved_at_ms) != record.reservation {
+            return Err(Error::Format("Outbox reservation mismatch"));
+        }
+        if let Some(existing) = self.attempt(id, record.number)? {
+            if existing.reservation != record.reservation
+                || (existing.egress.is_some()
+                    && record.egress.is_some()
+                    && existing.egress != record.egress)
+            {
+                return Err(Error::Format("Conflicting outbox history"));
+            }
+            if existing.egress.is_some() {
+                return Ok(());
+            }
+        } else {
+            if request.attempt.checked_add(1) != Some(record.number) {
+                return Err(Error::Format("Gap in outbox attempts"));
+            }
+            self.reserve(&request, record.reservation.reserved_at_ms)?;
+        }
+        if let Some(egress) = &record.egress {
+            let request = self.recover(id)?;
+            if request.attempt != record.number {
+                return Err(Error::Format("Stale outbox attempt"));
+            }
+            self.record(&request, egress.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Checks that the latest reservation belongs to this request before dispatch.
     pub fn recover(&mut self, id: RequestId) -> Result<Request> {
         if self.needs_reopen {
             return Err(Error::CommitOutcomeIndeterminate);
         }
-        let mut request = self.request(id)?.ok_or(Error::Format("Missing request"))?;
-        while matches!(request.state, State::Pending | State::Reserved) {
-            let pending = request.state == State::Pending;
-            let number = request
-                .attempt
-                .checked_add(u32::from(pending))
-                .ok_or(Error::Format("Attempt limit reached"))?;
-            let row = self
-                .journal
-                .query_row(
-                    "SELECT reservation,outcome FROM attempts LEFT JOIN egress USING(request_id,attempt)
-                     WHERE request_id=? AND attempt=?",
-                    params![id, number],
-                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Option<Vec<u8>>>(1)?)),
-                )
-                .optional()?;
-            let Some((reservation, outcome)) = row else {
-                if pending {
-                    break;
-                }
-                return Err(Error::Format("Missing journal reservation"));
-            };
-            let prior: Reservation = decode(&reservation)?;
-            if request.reservation(prior.reserved_at_ms) != prior {
+        let request = self.request(id)?.ok_or(Error::Format("Missing request"))?;
+        if request.attempt > 0 {
+            let attempt = self
+                .attempt(id, request.attempt)?
+                .ok_or(Error::Format("Missing reservation"))?;
+            if request.reservation(attempt.reservation.reserved_at_ms) != attempt.reservation {
                 return Err(Error::Format("Outbox reservation mismatch"));
             }
-            if pending {
-                self.apply_reservation(&request, number, &reservation)?;
-                request.state = State::Reserved;
-                request.attempt = number;
-            }
-            let Some(bytes) = outcome else {
-                break;
-            };
-            let retry = decode::<Egress>(&bytes)?.retry;
-            self.apply_egress(&request, &bytes, retry)?;
-            request.state = if retry { State::Pending } else { State::Sent };
         }
         Ok(request)
     }

@@ -2174,10 +2174,12 @@ fn membership_survives_rewind_restore_and_plan_upgrade() {
         .unwrap();
     assert!(old[&RELATION].is_empty());
     check(&store);
+    let records = store.authority_records().unwrap();
     store.park().unwrap();
 
     std::fs::copy(backup, &path).unwrap();
     let mut store = Store::open(&path).unwrap();
+    store.restore_authority(&records).unwrap();
     assert!(rows(&store)[&RELATION].is_empty());
     check(&store);
     let mut upgrade = plan();

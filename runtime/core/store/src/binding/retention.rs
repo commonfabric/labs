@@ -87,7 +87,7 @@ impl Store {
             })?;
         }
         let free_pages = self.free_pages()?;
-        self.checkpointer()?.truncate()?;
+        self.truncate_wal()?;
         Ok(RetentionProgress {
             history_floor,
             retry_pending,
@@ -106,7 +106,7 @@ impl Store {
     // guard as a batch, with a synchronous checkpoint at the final barrier.
     fn maintenance<T>(&self, f: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
         if self.wal_at_high_water()? {
-            self.checkpointer()?.truncate()?;
+            self.truncate_wal()?;
         }
         transaction(&self.db, self.page_size, f)
     }

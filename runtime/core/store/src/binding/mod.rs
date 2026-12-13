@@ -328,7 +328,7 @@ pub struct Store {
     page_size: u64,
     readers: Arc<ReadGate>,
     pub(crate) retry_limits: crate::events::RetryLimits,
-    _lock: lock::SpaceLock,
+    lock: Option<lock::SpaceLock>,
 }
 
 fn installation_key(lineage: LineageId) -> String {
@@ -351,6 +351,33 @@ impl Store {
     /// Opens a file-backed space and initializes the format if it is new.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let store = Self::open_locked(path.as_ref(), None, false)?;
+        store.take_work();
+        Ok(store)
+    }
+
+    /// Opens a private deployment database shared only with its snapshot
+    /// readers. SQLite keeps both the rollback journal and temp tables in RAM.
+    pub fn open_in_memory() -> Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = PathBuf::from(format!("file:cf-space-{name}?mode=memory&cache=shared"));
+        let db = Database::memory(&path)?;
+        retention::prepare(&db, None)?;
+        let page_size = page_size(&db)?;
+        Self::initialize(&db, page_size, crate::sequencer::check_positions)?;
+        let catalog = Catalog::load(&db)?;
+        let store = Self {
+            members: Default::default(),
+            db,
+            catalog,
+            path,
+            page_size,
+            checkpointer: None,
+            readers: Arc::default(),
+            retry_limits: Default::default(),
+            lock: None,
+        };
         store.take_work();
         Ok(store)
     }
@@ -454,7 +481,7 @@ impl Store {
             page_size,
             readers: Arc::default(),
             retry_limits: Default::default(),
-            _lock: lock,
+            lock: Some(lock),
         };
         store.open_members()?;
         Ok((store, head))
@@ -476,8 +503,18 @@ impl Store {
         if wal_bytes_read >= wal_high_water_bytes(page_size) {
             checkpointer.truncate()?;
         }
+        Self::initialize(db, page_size, validate)
+    }
+
+    fn initialize(
+        db: &Database,
+        page_size: u64,
+        validate: impl FnOnce(&Database) -> Result<SpacePositions>,
+    ) -> Result<SpacePositions> {
         transaction(db, page_size, |db| {
             db.batch(METADATA)?;
+            crate::members::prepare(db)?;
+            db.batch(crate::space::SCHEMA)?;
             db.execute(
                 "INSERT OR IGNORE INTO meta (k, v) VALUES ('format', ?)",
                 [FORMAT],
@@ -531,7 +568,7 @@ impl Store {
     }
 
     fn ensure_writable_connection(&mut self) -> Result<()> {
-        if self.checkpointer.is_none() {
+        if self.lock.is_some() && self.checkpointer.is_none() {
             // SQLite shares the WAL index by inode. Release the lease before
             // the first pragma on the replacement attaches a writable index.
             let db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -685,11 +722,14 @@ impl Store {
 
     /// Commits a batch of relation writes atomically.
     pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
+        let members = self.members.clone();
+        let mut publication = None;
         let result = self.transact(|db, catalog| {
             let writer = Writer {
                 db,
                 catalog,
                 installed: OnceCell::new(),
+                membership: RefCell::default(),
                 failed: Cell::new(false),
                 enqueued_internal: RefCell::new(BTreeSet::new()),
             };
@@ -697,8 +737,15 @@ impl Store {
             if writer.failed.get() {
                 return Err(Error::WritePoisoned);
             }
+            let changes = writer.membership.into_inner();
+            if !changes.is_empty() {
+                publication = Some(members.stage(changes)?);
+            }
             Ok((value, writer.installed.into_inner()))
         });
+        if let Some(publication) = publication {
+            publication.finish(&result);
+        }
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
         }
@@ -711,7 +758,7 @@ impl Store {
 
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
-        Reader::open(&self.path, self.readers.clone())
+        Reader::open(&self.path, self.readers.clone(), self.lock.is_none())
     }
 
     /// Opens a read-only connection for a bulk load at a durable position.
@@ -738,6 +785,9 @@ impl Store {
 
     /// Returns the current allocated WAL file length.
     pub fn wal_bytes(&self) -> Result<u64> {
+        if self.lock.is_none() {
+            return Ok(0);
+        }
         match std::fs::metadata(lock::sidecar(&self.path, "-wal")) {
             Ok(metadata) => Ok(metadata.len()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
@@ -753,8 +803,14 @@ impl Store {
     /// Parks the space after checkpointing its WAL. All readers must be dropped first.
     pub fn park(self) -> Result<()> {
         self.require_closed_readers()?;
-        self.checkpointer()?.truncate()?;
-        Ok(())
+        self.truncate_wal()
+    }
+
+    fn truncate_wal(&self) -> Result<()> {
+        if self.lock.is_none() {
+            return Ok(());
+        }
+        self.checkpointer()?.truncate()
     }
 
     fn checkpointer(&self) -> Result<&Checkpointer> {
@@ -917,7 +973,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='member_changes' AND type='table')",
+         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')",
         [],
         |row| row.get::<_, Vec<u8>>(0),
     )?;
@@ -951,6 +1007,7 @@ pub struct Writer<'a> {
     catalog: &'a Catalog,
     // A schema change becomes visible only after its transaction commits.
     installed: OnceCell<Catalog>,
+    pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
 
     /// Internal events inserted by this transaction and eligible in a later batch.
@@ -1018,7 +1075,9 @@ impl Writer<'_> {
             return Err(Error::WritePoisoned);
         }
         let result = f();
-        self.failed.set(result.is_err());
+        if result.is_err() {
+            self.failed.set(true);
+        }
         result
     }
 }
@@ -1031,9 +1090,15 @@ pub struct Reader {
 }
 
 impl Reader {
-    fn open(path: &Path, gate: Arc<ReadGate>) -> Result<Self> {
+    fn open(path: &Path, gate: Arc<ReadGate>, memory: bool) -> Result<Self> {
         Ok(Self {
-            db: Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            db: if memory {
+                let db = Database::memory(path)?;
+                db.batch("PRAGMA query_only = ON")?;
+                db
+            } else {
+                Database::open(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+            },
             catalog: None,
             gate,
         })
@@ -1110,11 +1175,11 @@ fn transaction<T>(
             TransactionBehavior::Immediate,
         )?)
     })?;
-    let budget = probe::WalBudget::start(
-        &db.db,
-        i32::try_from(page_size).map_err(|_| Error::Format("Invalid SQLite page size"))?,
-        WAL_BATCH_FRAMES,
-    )?;
+    let page_size =
+        i32::try_from(page_size).map_err(|_| Error::Format("Invalid SQLite page size"))?;
+    let budget = (!db.memory)
+        .then(|| probe::WalBudget::start(&db.db, page_size, WAL_BATCH_FRAMES))
+        .transpose()?;
     let result = match f(db) {
         Ok(output) => {
             #[cfg(all(test, unix))]
@@ -1130,7 +1195,7 @@ fn transaction<T>(
             Err(error)
         }
     };
-    match budget.finish() {
+    match budget.map_or(probe::WalStatus::Ok, probe::WalBudget::finish) {
         probe::WalStatus::AbortUnconfirmed => {
             return Err(Error::CommitOutcomeIndeterminate);
         }
@@ -1366,6 +1431,45 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn memory_uses_the_deployment_schema_with_an_in_memory_pager() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Store::open(dir.path().join("space.sqlite")).unwrap();
+        let memory = Store::open_in_memory().unwrap();
+        let schema = |store: &Store| {
+            store
+                .db
+                .query(
+                    "SELECT name,sql FROM sqlite_schema ORDER BY name",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(schema(&memory), schema(&disk));
+        assert_eq!(
+            memory
+                .db
+                .query("PRAGMA database_list", [], |row| row.get::<_, String>(2))
+                .unwrap(),
+            [""]
+        );
+        assert_eq!(
+            memory
+                .db
+                .query("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            ["memory"]
+        );
+        assert_eq!(
+            memory
+                .db
+                .query("PRAGMA temp_store", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            [2]
+        );
+    }
 
     #[test]
     fn t_store_7_configures_every_connection_after_reopen() {

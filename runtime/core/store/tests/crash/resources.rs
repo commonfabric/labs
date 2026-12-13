@@ -5,7 +5,7 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    fs::{self, OpenOptions},
+    fs,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, UNIX_EPOCH},
@@ -267,18 +267,11 @@ fn lock_child() {
     let Some(directory) = child_directory() else {
         return;
     };
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(sidecar(&directory.join("space.sqlite"), "-lock"))
-        .unwrap();
+    let lock = crate::park::lock::acquire(&directory.join("space.sqlite"));
     let state = std::env::var("CF_EXPECT_SPACE_LOCK").unwrap();
     match state.as_str() {
-        "free" => lock.try_lock().unwrap(),
-        "held" => assert!(matches!(
-            lock.try_lock(),
-            Err(std::fs::TryLockError::WouldBlock)
-        )),
+        "free" => assert!(lock.is_ok()),
+        "held" => assert!(matches!(lock, Err(Error::SpaceLocked))),
         _ => panic!("{state}"),
     }
 }
@@ -288,7 +281,6 @@ fn space_fds(path: &Path) -> usize {
         path.to_owned(),
         sidecar(path, "-wal"),
         sidecar(path, "-shm"),
-        sidecar(path, "-lock"),
     ];
     #[cfg(target_os = "macos")]
     let fd_dir = "/dev/fd";

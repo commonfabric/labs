@@ -8,7 +8,9 @@ publish = false
 default = ["server"]
 server = [
     "dep:arc-swap",
+    "dep:commonfabric-core-identity",
     "commonfabric-core-oplib/server",
+    "dep:libc",
     "dep:libsqlite3-sys",
     "dep:rmp-serde",
     "dep:rusqlite",
@@ -28,6 +30,8 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_bytes = { version = "0.11", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+commonfabric-core-identity = { path = "../identity", optional = true }
+libc = { version = "0.2", optional = true }
 libsqlite3-sys = { version = "0.30.1", features = ["bundled"], optional = true }
 rmp-serde = { version = "1.3", optional = true }
 rusqlite = { version = "0.32.1", features = ["blob", "bundled", "hooks"], optional = true }
@@ -43,7 +47,6 @@ serde_bytes = "0.11"
 cc = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-commonfabric-core-identity = { path = "../identity" }
 libc = "0.2"
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 tempfile = "3"

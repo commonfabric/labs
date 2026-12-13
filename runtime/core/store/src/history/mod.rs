@@ -30,8 +30,8 @@ pub use branch::{
     Branch, BranchEvent, BranchPolicyOverrides, MergeReport, RecordedBranchEffect, merge_branch,
 };
 pub use policy::FloorFailure;
-pub use recovery::{RecoveryRefusalReport, RecoveryReport, recover};
-pub use undo::{SkipReason, UndoReport, undo};
+pub use recovery::{RecoveryRefusalReport, RecoveryReport, recover, recover_event};
+pub use undo::{SkipReason, UndoReport, undo, undo_event};
 
 /// A whole row (field absent) or one permanent field slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -188,4 +188,26 @@ fn commit(
         options,
     )?;
     Ok(report.durable.batch)
+}
+
+/// Includes the policy dictionary in the same writer turn as the released report.
+fn commit_event(
+    store: &mut Store,
+    event: &crate::space::SpaceEvent<'_>,
+    mut overlay: EventOverlay,
+    policy: policy::Policy,
+    result: crate::space::SpaceResult,
+) -> Result<()> {
+    overlay.plane_records = policy.records()?;
+    let mut seq = Sequencer::open(store, BatchLimits::default())?;
+    seq.submit_space(
+        event,
+        overlay,
+        BatchOptions {
+            write_plane: Some(Box::new(move |writer, _| policy.persist(writer))),
+            ..Default::default()
+        },
+        |_| Ok(result),
+    )?;
+    Ok(())
 }

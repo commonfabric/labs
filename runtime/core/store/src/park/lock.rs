@@ -1,7 +1,7 @@
 //! Holds the writer lock across validation, SQLite recovery, and close.
 
 use std::{
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
 };
@@ -20,7 +20,7 @@ pub(crate) struct SpaceLock(File);
 impl Drop for SpaceLock {
     fn drop(&mut self) {
         // A fork can briefly hold a duplicate descriptor until exec closes it.
-        let _ = self.0.unlock();
+        let _ = advisory(&self.0, false);
     }
 }
 
@@ -48,11 +48,46 @@ pub(crate) fn acquire(path: &Path) -> Result<(PathBuf, SpaceLock)> {
         .write(true)
         .create(true)
         .truncate(false)
-        .open(sidecar(&path, "-lock"))?;
-    lock.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => Error::SpaceLocked,
-        TryLockError::Error(error) => error.into(),
-    })?;
-    // A stable lock inode allows the next process to acquire the same lock.
+        .open(&path)?;
+    advisory(&lock, true)?;
     Ok((path, SpaceLock(lock)))
+}
+
+// SQLite uses byte ranges starting at 1 GiB. An open-file-description lock
+// on byte zero survives closes of independent SQLite connections.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unsafe_code)]
+fn advisory(file: &File, acquire: bool) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let range = libc::flock {
+        l_type: if acquire {
+            libc::F_WRLCK
+        } else {
+            libc::F_UNLCK
+        } as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 1,
+        l_pid: 0,
+    };
+    // The descriptor and initialized range remain live for this call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &range) } == -1 {
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EACCES)) {
+            return Err(Error::SpaceLocked);
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn advisory(file: &File, acquire: bool) -> Result<()> {
+    if !acquire {
+        return Ok(file.unlock()?);
+    }
+    file.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => Error::SpaceLocked,
+        std::fs::TryLockError::Error(error) => error.into(),
+    })
 }

@@ -37,9 +37,35 @@ pub struct UndoReport {
 /// Submits a new event even when every change conflicts. The resulting
 /// record can itself be undone with another admitted input.
 pub fn undo(store: &mut Store, target: u64, input: Input) -> Result<UndoReport> {
+    let (mut overlay, policy, report) = prepare(store, target, input)?;
+    overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
+    commit(store, input, b"history/undo", target, overlay, policy)?;
+    Ok(report)
+}
+
+/// Commits the history operation and its released result as one client event.
+pub fn undo_event(
+    store: &mut Store,
+    target: u64,
+    event: &crate::space::SpaceEvent<'_>,
+    release: impl FnOnce(&UndoReport) -> crate::space::SpaceResult,
+) -> Result<UndoReport> {
+    let input = Input {
+        actor: event.admission.principal(),
+        ingress: event.admission.ingress(),
+        now_ms: event.now_ms,
+        plan_hash: [0; 32],
+        author: None,
+    };
+    let (overlay, policy, report) = prepare(store, target, input)?;
+    super::commit_event(store, event, overlay, policy, release(&report))?;
+    Ok(report)
+}
+
+fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Policy, UndoReport)> {
     authorize(store, input.actor, Role::Writer)?;
     let mut policy = Policy::load(store, &Default::default())?;
-    let (mut overlay, report) = at_batch(store, target, |snapshot, generation, head| {
+    let (overlay, report) = at_batch(store, target, |snapshot, generation, head| {
         if target == 0 {
             return Err(Error::NoEventAtGenesis);
         }
@@ -177,9 +203,7 @@ pub fn undo(store: &mut Store, target: u64, input: Input) -> Result<UndoReport> 
     if !policy.failures.is_empty() {
         return Err(Error::Floors(policy.failures));
     }
-    overlay.commit_decision = EventOutcome::Accepted(encode(&report)?);
-    commit(store, input, b"history/undo", target, overlay, policy)?;
-    Ok(report)
+    Ok((overlay, policy, report))
 }
 
 /// The inverse log starts at the live row. Independently check its version
