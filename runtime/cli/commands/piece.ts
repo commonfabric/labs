@@ -6265,10 +6265,13 @@ export function setsrcFailureJson(
 
 /**
  * The refusal a failed `setsrc` ends with, with its code and exit status;
- * `undefined` for a failure that leaves the outcome unknown. A pinned served
- * update's `source-moved` and `revision-exists` arrive here already as the
- * in-process errors (`updateOnServer`), so an unpinned `source-moved`, a
- * lost race, stays a failure.
+ * `undefined` for a failure that leaves the outcome unknown, and for
+ * arguments refused before anything was sent. A pinned served update's
+ * `source-moved` and `revision-exists` arrive here already as the in-process
+ * errors (`updateOnServer`), so an unpinned `source-moved`, a lost race,
+ * stays a failure. A served failure is decided by its code alone, and only
+ * a failure raised in this process is read for a compatibility refusal
+ * ({@link isPieceSourceCompatibilityRefusal}).
  */
 function setsrcRefusal(error: unknown):
   | {
@@ -6291,33 +6294,37 @@ function setsrcRefusal(error: unknown):
       exitCode: PIN_REFUSED_EXIT_CODE,
     };
   }
-  if (
-    error instanceof ServedLifecycleError &&
-    error.code === "revision-unsupported"
-  ) {
-    return {
-      code: "revision-unsupported",
-      message: error.message,
-      exitCode: REVISION_UNSUPPORTED_EXIT_CODE,
-    };
+  // A serving deployment's code is its answer, whatever the message says.
+  if (error instanceof ServedLifecycleError) {
+    if (error.code === "revision-unsupported") {
+      return {
+        code: "revision-unsupported",
+        message: error.message,
+        exitCode: REVISION_UNSUPPORTED_EXIT_CODE,
+      };
+    }
+    // What the in-process refusal below is answered with.
+    if (error.code === "incompatible") {
+      return incompatibleRefusal(error.message);
+    }
+    return undefined;
   }
-  // A serving deployment answers the in-process refusal below with this code.
-  if (
-    error instanceof Error && (
-      (error instanceof ServedLifecycleError &&
-        error.code === "incompatible") ||
-      isPieceSourceCompatibilityRefusal(error)
-    )
-  ) {
-    return {
-      code: "incompatible",
-      message: error.message,
-      // Exit status 1, as `--check` and `follow` end an incompatible
-      // candidate.
-      exitCode: 1,
-    };
+  // Arguments refused before anything was sent, whatever they quote.
+  if (error instanceof ValidationError) return undefined;
+  if (error instanceof Error && isPieceSourceCompatibilityRefusal(error)) {
+    return incompatibleRefusal(error.message);
   }
   return undefined;
+}
+
+/**
+ * Helper for {@link setsrcRefusal}: the `incompatible` refusal, with exit
+ * status 1, as `--check` and `follow` end an incompatible candidate.
+ */
+function incompatibleRefusal(
+  message: string,
+): { code: "incompatible"; message: string; exitCode: number } {
+  return { code: "incompatible", message, exitCode: 1 };
 }
 
 /** Injectable effects for {@link followPieceSourceAction}. */

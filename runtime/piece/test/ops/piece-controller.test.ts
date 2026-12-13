@@ -41,6 +41,7 @@ import {
   currentValuePathContracts,
   durableSourceContract,
   isGatedReleaseStep,
+  isPieceSourceCompatibilityRefusal,
   localizeWritableDestinationContracts,
   materializedValueAtPath,
   omitMissingProjectionAliases,
@@ -449,6 +450,38 @@ describe("piece-controller", () => {
       // into a refusal and hide it.
       const error = new Error("the runtime would not shut down");
       expect(pinnedSourceMoved(error, pinned)).toBe(error);
+    });
+  });
+
+  describe("isPieceSourceCompatibilityRefusal()", () => {
+    it("returns `true` for each compatibility check's own refusal", () => {
+      for (
+        const message of [
+          "Pattern schemas are not backward compatible:\n- argument",
+          "updated arguments do not match the candidate schema: title",
+          "piece source is incompatible with retained input: input",
+        ]
+      ) {
+        expect(isPieceSourceCompatibilityRefusal(new Error(message))).toBe(
+          true,
+        );
+      }
+    });
+
+    it("returns `false` for a failure whose message only quotes one", () => {
+      // A diagnostic or an echoed value can carry the text; what decides is
+      // which check threw, and each opens its message with its prefix.
+      for (
+        const message of [
+          "lost the storage connection after setup reported " +
+          "updated arguments do not match the candidate schema: title",
+          "Type error: piece source is incompatible with retained input: x",
+        ]
+      ) {
+        expect(isPieceSourceCompatibilityRefusal(new Error(message))).toBe(
+          false,
+        );
+      }
     });
   });
 

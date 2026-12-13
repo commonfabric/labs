@@ -457,6 +457,32 @@ describe("piece-command-actions", () => {
       expect(head(card)).toBe(before);
     });
 
+    it("ends with exit status 1 and `incompatible` a write the stored argument refuses under `dangerouslyAllowIncompatibleSchema`, writing nothing", async () => {
+      // The flag waives the schema comparison; setup still validates the
+      // stored title, a string, against the candidate's number.
+      const card = await create(CARD, { title: "Kept" });
+      const before = head(card);
+      const numbered = program(
+        CARD.files[0].contents.replace(
+          'title: Default<string, "Untitled">',
+          "title: Default<number, 0>",
+        ).replace("[NAME]: title,", '[NAME]: "Card",'),
+      );
+
+      const refused = await setsrc(card.id, numbered, {
+        dangerouslyAllowIncompatibleSchema: true,
+      });
+
+      expect(refused.codes).toEqual([1]);
+      expect(refused.out.map((line) => JSON.parse(line))).toEqual([{
+        code: "incompatible",
+        message: expect.stringMatching(
+          /^updated arguments do not match the candidate schema: /,
+        ),
+      }]);
+      expect(head(card)).toBe(before);
+    });
+
     it("throws a `ValidationError` for a revision id out of form, before updating", async () => {
       const card = await create(CARD, { title: "Malformed" });
       const before = head(card);
@@ -490,6 +516,12 @@ describe("piece-command-actions", () => {
             { indexVersion: false, versionEntry: "sample" },
             { indexVersion: false, revisionId: "has space" },
             { indexVersion: false, expect: "no-symbol" },
+            // Quoting a compatibility refusal does not make it one.
+            {
+              indexVersion: false,
+              revisionId:
+                "updated arguments do not match the candidate schema: x",
+            },
           ]
         ) {
           const out: string[] = [];

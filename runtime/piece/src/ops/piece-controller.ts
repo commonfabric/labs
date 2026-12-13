@@ -80,7 +80,10 @@ import {
   setPieceReconciliation,
   speculationSettledFor,
 } from "@commonfabric/runner";
-import { storedArgumentRefusalDetail } from "@commonfabric/runner/shared";
+import {
+  isStoredArgumentSchemaRefusal,
+  storedArgumentRefusalDetail,
+} from "@commonfabric/runner/shared";
 import {
   cfcSchemaResolvedRoot,
   loadStoredCfcEnvelope,
@@ -6911,11 +6914,17 @@ function pieceSourceCompatibilityMessage(
  * schema retains, the stored argument, or the stored CFC envelope the
  * candidate's schema cannot migrate — rather than for a reason of setup's
  * own.
+ *
+ * Each check opens its refusal with a code-controlled prefix, and the update
+ * passes the refusal on as raised, so the prefix is matched at the start of
+ * the message only. A failure of another kind whose message quotes one of
+ * them, a diagnostic or a value echoed back, is not a refusal.
  */
 export function isPieceSourceCompatibilityRefusal(error: unknown): boolean {
   return error instanceof Error && (
     error.message.startsWith(PATTERN_SCHEMAS_INCOMPATIBLE) ||
-    isOverridableArgumentCompatibilityError(error) ||
+    isStoredArgumentSchemaRefusal(error) ||
+    error.message.startsWith(RETAINED_INPUT_COMPATIBILITY_PREFIX) ||
     isCfcMigrationRejection(error)
   );
 }
