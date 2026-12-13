@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     LabelClassId,
     binding::{ReferenceLabels, Row, RowLabels},
-    schema::{Index, RelationKey, Value, key::Kind},
+    schema::{
+        Index, RelationKey, Value,
+        key::Kind,
+        outcome::{Disposition, Outcome, Reason, ReasonClass},
+    },
 };
 
 pub use codec::CodecError;
@@ -50,11 +54,24 @@ pub struct LoggedArgument {
 /// The recorded reason an event's overlay was discarded.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RefusalReason {
-    VersionGuard,
-    CommitCheck(String),
-    Refused(String),
-    Fault(String),
-    OutOfFuel,
+    Denied(Reason),
+    Fault,
+    Undisclosed,
+}
+
+impl RefusalReason {
+    pub fn class(class: ReasonClass) -> Self {
+        Self::Denied(Reason::new(class))
+    }
+
+    /// Preserves the observations released by the original decision on retry.
+    pub fn disposition(self) -> Disposition {
+        match self {
+            Self::Denied(reason) => Disposition::Refused { reason },
+            Self::Fault => Disposition::Fault,
+            Self::Undisclosed => Disposition::Undisclosed,
+        }
+    }
 }
 
 /// The durable result returned for an event, including a redelivery.
@@ -62,6 +79,36 @@ pub enum RefusalReason {
 pub enum EventOutcome {
     Accepted(#[serde(with = "serde_bytes")] Vec<u8>),
     Refused(RefusalReason),
+    /// The decision to apply writes is private when the disposition is undisclosed.
+    Invocation {
+        receipt: Box<Outcome>,
+        applied: bool,
+    },
+}
+
+impl EventOutcome {
+    pub fn applied(&self) -> bool {
+        match self {
+            Self::Accepted(_) => true,
+            Self::Refused(_) => false,
+            Self::Invocation { receipt, applied } => match receipt.disposition {
+                Disposition::Committed { .. } => true,
+                Disposition::Undisclosed => *applied,
+                _ => false,
+            },
+        }
+    }
+
+    pub(crate) fn refuse(&mut self, reason: RefusalReason) {
+        if let Self::Invocation { receipt, applied } = self {
+            *applied = false;
+            if !matches!(receipt.disposition, Disposition::Undisclosed) {
+                receipt.disposition = reason.disposition();
+            }
+        } else {
+            *self = Self::Refused(reason);
+        }
+    }
 }
 
 /// Inputs to the original execution, with its durable verdict.

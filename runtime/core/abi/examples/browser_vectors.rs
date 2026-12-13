@@ -225,7 +225,23 @@ fn source() {
     .into_iter()
     .enumerate()
     {
+        use commonfabric_core_abi::outcome as call;
         send(SavePatternResult {
+            outcome: (index == 0).then(|| {
+                Box::new(call::Outcome {
+                    event: None,
+                    request: Some(2),
+                    generation: 1,
+                    disposition: call::Disposition::Committed {
+                        positions: call::Positions {
+                            space: 7,
+                            user: None,
+                        },
+                        result: call::Shown::Value(call::Value::Bytes(vec![0, 255])),
+                        minted: vec![],
+                    },
+                })
+            }),
             seq: index as u64 + 1,
             request_id: 2,
             result,

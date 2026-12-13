@@ -13,12 +13,14 @@ import {
 import type {
   ClientMessage,
   EventOutcome,
+  FrameMessage,
   Positions,
   RowMessage,
   ServerMessage,
   UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
+import { readResponse, writeResponse } from "./outcome.ts";
 import {
   lockModes,
   readBundle,
@@ -76,47 +78,12 @@ function positive<T extends number | bigint>(value: T): T {
 }
 
 function readOutcome(read: FrameReader): EventOutcome {
-  const clientEventId = read.identifier();
-  switch (read.u8()) {
-    case 0:
-      return { clientEventId, kind: "committed", allocations: read.blob() };
-    case 1:
-      return { clientEventId, kind: "refused", reason: read.text() };
-    case 2:
-      return { clientEventId, kind: "fault" };
-    case 3:
-      return { clientEventId, kind: "busy", retryAfterMs: read.u32() };
-    case 4:
-      return { clientEventId, kind: "plan-changed" };
-    default:
-      throw new TypeError("Invalid event outcome tag");
-  }
+  return { clientEventId: read.identifier(), ...readResponse(read) };
 }
 
 function writeOutcome(writer: FrameWriter, outcome: EventOutcome): void {
   writer.identifier(outcome.clientEventId);
-  switch (outcome.kind) {
-    case "committed":
-      writer.u8(0);
-      writer.blob(outcome.allocations);
-      break;
-    case "refused":
-      writer.u8(1);
-      writer.text(outcome.reason);
-      break;
-    case "fault":
-      writer.u8(2);
-      break;
-    case "busy":
-      writer.u8(3);
-      writer.u32(outcome.retryAfterMs);
-      break;
-    case "plan-changed":
-      writer.u8(4);
-      break;
-    default:
-      throw new TypeError("Invalid event outcome tag");
-  }
+  writeResponse(writer, outcome);
 }
 
 function eventTime(nowMs: number): number {
@@ -210,8 +177,9 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.messageKind(message.kind === "saved" ? 10 : 11);
       writer.u64(positive(message.seq));
       writer.u32(positive(message.requestId));
-      if (message.kind === "saved") writeSaveResult(writer, message.result);
-      else writeSourceResult(writer, message.result);
+      if (message.kind === "saved") {
+        writeSaveResult(writer, message.result, message.requestId);
+      } else writeSourceResult(writer, message.result);
       break;
     case "first":
       writer.messageKind(4);
@@ -305,13 +273,41 @@ export function decodeClientMessage(
   return message;
 }
 
+// Snapshot importers consume a binary view of the minted names. Derive it
+// lazily so it is never part of a stored receipt or a forwarded frame.
+function forImporter(outcome: EventOutcome) {
+  if (outcome.kind !== "committed") return outcome;
+  const item = {
+    ...outcome,
+    get allocations(): Bytes {
+      const writer = new FrameWriter("payload");
+      writer.list(outcome.minted, ({ site, ordinal, id }) => {
+        writer.bytes(Uint8Array.fromHex(site));
+        writer.u64(ordinal);
+        writer.bytes(Uint8Array.fromHex(id));
+      });
+      return writer.finish();
+    },
+  };
+  return Object.defineProperty(item, "allocations", { enumerable: false });
+}
+
+type DecodedServerMessage =
+  | Exclude<ServerMessage, FrameMessage>
+  | (Omit<FrameMessage, "outcomes"> & {
+    readonly outcomes: readonly ReturnType<typeof forImporter>[];
+  });
+
 /** Decodes a message from the server direction. */
 export function decodeServerMessage(
   bytes: Bytes,
-): ServerMessage {
+): DecodedServerMessage {
   const message = decodeMessage(bytes);
   if (message.kind !== "unknown" && !("seq" in message)) {
     throw new TypeError("Expected a server message");
+  }
+  if (message.kind === "frame") {
+    return { ...message, outcomes: message.outcomes.map(forImporter) };
   }
   return message;
 }
@@ -476,13 +472,16 @@ function readMessage(
         space: read.identifier(),
         planHash: read.bytes(32).toHex(),
       };
-    case 10:
+    case 10: {
+      const seq = positive(read.u64());
+      const requestId = positive(read.u32());
       return {
         kind: "saved",
-        seq: positive(read.u64()),
-        requestId: positive(read.u32()),
-        result: readSaveResult(read),
+        seq,
+        requestId,
+        result: readSaveResult(read, requestId),
       };
+    }
     case 11:
       return {
         kind: "bundle",

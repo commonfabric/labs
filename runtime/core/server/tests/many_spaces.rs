@@ -33,6 +33,7 @@ use commonfabric_core_server::{
     queue::{EventInput, Limits},
     runtime::{Core, Event, Receipt, Reply, SpaceRuntime},
 };
+use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
     binding::{self, Row, RowLabels, Store},
     events::{EventTarget, PrincipalId},
@@ -270,7 +271,8 @@ impl Core for Fixture {
                 assert!(
                     matches!(observation.result,Err(f) if matches!(f.value,RunFault::FuelExhausted))
                 );
-                overlay.commit_decision = EventOutcome::Refused(RefusalReason::OutOfFuel);
+                overlay.commit_decision =
+                    EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
             }
             SEED => overlay.upserts.push((SUMMARY, summary(space))),
             PANIC => panic!("injected handler failure"),
@@ -711,7 +713,7 @@ fn bounded_workers_and_faults_leave_all_neighbors_serving() {
     let fault = receive(panic);
     assert!(matches!(
         fault.outcome,
-        EventOutcome::Refused(RefusalReason::Fault(_))
+        EventOutcome::Refused(RefusalReason::Fault)
     ));
     for (n, reply) in others.into_iter().enumerate() {
         assert_eq!(accepted(receive(reply), NORMAL), 1);
@@ -788,7 +790,7 @@ fn noisy_rounds(runtime: &SpaceRuntime<Fixture>, samples: &mut [Vec<Duration>], 
                 let receipt = receive(reply);
                 assert_eq!(
                     receipt.outcome,
-                    EventOutcome::Refused(RefusalReason::OutOfFuel)
+                    EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
                 );
                 if matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)) {
                     flood.push_back(submit());

@@ -13,7 +13,9 @@ use commonfabric_core_store::{
 
 use crate::{
     HostResult,
-    protocol::{EventMessage, EventOutcome, FrameMessage, Identifier, Outcome, ServerMessage},
+    protocol::{
+        EventMessage, EventOutcome, FrameMessage, Identifier, Outcome, ReasonClass, ServerMessage,
+    },
     session::{ActingSession, Session},
 };
 
@@ -27,7 +29,8 @@ pub struct EventInput {
 }
 
 /// Prepares the inputs from state shared with admission and the execution core.
-pub type EventPreparer = Box<dyn Fn(ActingSession, &EventMessage) -> Option<EventInput> + Send>;
+pub type EventPreparer =
+    Box<dyn Fn(ActingSession, &EventMessage) -> Result<EventInput, ReasonClass> + Send>;
 
 /// A fresh event with the session identity and sequencer-assigned inputs.
 pub struct AdmittedRequest {

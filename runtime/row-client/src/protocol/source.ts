@@ -11,6 +11,7 @@ import type {
   SourceDiagnostic,
   SourceResult,
 } from "./messages.ts";
+import { readResponse, writeResponse } from "./outcome.ts";
 
 /** Byte tags in compiler policy order. */
 export const lockModes: readonly LockMode[] = ["check", "init", "update"];
@@ -193,7 +194,14 @@ function checked(result: SaveResult): SaveResult {
 }
 
 /** Writes the install outcome and locations returned to the editor. */
-export function writeSaveResult(w: FrameWriter, result: SaveResult): void {
+export function writeSaveResult(
+  w: FrameWriter,
+  result: SaveResult,
+  requestId: number,
+): void {
+  if (result.kind === "accepted" && result.outcome.requestId !== requestId) {
+    throw new TypeError("Mismatched installation request");
+  }
   checked(result);
   switch (result.kind) {
     case "accepted":
@@ -212,6 +220,7 @@ export function writeSaveResult(w: FrameWriter, result: SaveResult): void {
         w.u8(["error", "notice"].indexOf(d.severity));
         w.text(text(d.message));
       });
+      if (result.kind === "accepted") writeResponse(w, result.outcome);
       break;
     case "busy":
       w.u8(2);
@@ -234,8 +243,20 @@ export function writeSaveResult(w: FrameWriter, result: SaveResult): void {
   }
 }
 
+/** Requires a settled installation after a successful compile. */
+function readInstall(r: FrameReader, requestId: number) {
+  const outcome = readResponse(r);
+  if (outcome.kind === "busy" || outcome.kind === "rejected") {
+    throw new TypeError("Missing installation receipt");
+  }
+  if (outcome.requestId !== requestId) {
+    throw new TypeError("Mismatched installation request");
+  }
+  return { ...outcome, requestId };
+}
+
 /** Reads a compile or admission result, including a server retry interval. */
-export function readSaveResult(r: FrameReader): SaveResult {
+export function readSaveResult(r: FrameReader, requestId: number): SaveResult {
   const diagnostics = () =>
     r.list<SourceDiagnostic>(() => ({
       file: text(r.text()),
@@ -253,6 +274,7 @@ export function readSaveResult(r: FrameReader): SaveResult {
         subPlanHashes: r.list(() => r.bytes(32).toHex()),
         lock: r.blob(),
         diagnostics: diagnostics(),
+        outcome: readInstall(r, requestId),
       });
     case 1:
       return checked({ kind: "rejected", diagnostics: diagnostics() });

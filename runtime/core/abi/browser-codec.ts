@@ -256,7 +256,7 @@ function change(read: FrameReader): Change {
       return {
         kind: "Refused",
         event: optional(read, () => read.identifier()),
-        reason: "refused",
+        reason: { class: "policy" },
       };
     case 9:
       return {

@@ -11,6 +11,7 @@ use std::{
     sync::Arc,
 };
 
+use commonfabric_core_abi::outcome::{Disposition, Outcome, Positions, Shown, Value};
 use commonfabric_core_compiler::{
     Analysis, CompileRequest, CompileResponse, CompiledPlan, Diagnostic, LockMode, PlanLock,
     SourceBundle, lock::Namespace,
@@ -48,7 +49,8 @@ pub trait PlanEmitter: Send + Sync + 'static {
 /// Result of installing a verified offer. A recompilation identifies the
 /// predecessor and keeps its bundle hash (LIFE-61).
 #[derive(Debug)]
-pub struct Saved {
+pub struct Saved<T = Outcome> {
+    pub outcome: T,
     pub source: PlanSource,
     pub sub_plan_hashes: Vec<PlanHash>,
     pub recompiled_from: Option<PlanHash>,
@@ -87,6 +89,7 @@ pub struct PatternService<'a> {
     pool: &'a CompilePool,
     notify: Option<&'a (dyn Fn() + Sync)>,
     expected: Option<PlanHash>,
+    pub(crate) receipt: Option<&'a std::sync::OnceLock<Outcome>>,
     emitter: Arc<dyn PlanEmitter>,
 }
 
@@ -122,6 +125,7 @@ impl<'a> PatternService<'a> {
             queue,
             notify: None,
             expected: None,
+            receipt: None,
             pool,
             emitter,
         }
@@ -212,7 +216,11 @@ impl<'a> PatternService<'a> {
         if let Some(notify) = self.notify {
             notify();
         }
-        saved.await.map_err(|_| SaveError::Busy)?
+        let saved = saved.await.map_err(|_| SaveError::Busy)??;
+        if let Some(receipt) = self.receipt {
+            let _ = receipt.set(saved.outcome.clone());
+        }
+        Ok(saved)
     }
 }
 
@@ -337,9 +345,34 @@ impl PatternCommand {
                     }
                 };
                 match sequencer.save_source(install, core.pattern_image()) {
-                    Ok(_) => {
+                    Ok(report) => {
                         core.pattern_committed();
-                        let _ = reply.send(Ok(offer.saved));
+                        let [(_, commonfabric_core_store::log::EventOutcome::Accepted(digest))] =
+                            report.outcomes.as_slice()
+                        else {
+                            return Err("Missing source installation receipt".into());
+                        };
+                        let outcome = Outcome {
+                            event: None,
+                            request: None,
+                            generation: report.durable.generation,
+                            disposition: Disposition::Committed {
+                                positions: Positions {
+                                    space: report.durable.space_position,
+                                    user: None,
+                                },
+                                result: Shown::Value(Value::Bytes(digest.clone())),
+                                minted: Vec::new(),
+                            },
+                        };
+                        let saved = offer.saved;
+                        let _ = reply.send(Ok(Saved {
+                            outcome,
+                            source: saved.source,
+                            sub_plan_hashes: saved.sub_plan_hashes,
+                            recompiled_from: saved.recompiled_from,
+                            lock: saved.lock,
+                        }));
                     }
                     Err(error) => {
                         // The sequencer fences further submissions after a failed write.
@@ -392,7 +425,7 @@ pub(crate) struct Offer {
     plans: Vec<Declaration>,
     source: SourceBundleRecord,
     files: SourceFiles,
-    saved: Saved,
+    saved: Saved<()>,
     size: usize,
 }
 
@@ -524,6 +557,7 @@ impl Offer {
         // Recompilation reads an immutable input with LockMode::Check. Its
         // original store manifest may use a different codec from the compiler.
         let saved = Saved {
+            outcome: (),
             source: PlanSource::new(&verified, previous.map_or(bundle_hash, |(_, hash)| hash)),
             sub_plan_hashes: links
                 .iter()

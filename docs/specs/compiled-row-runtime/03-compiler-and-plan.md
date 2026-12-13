@@ -482,12 +482,15 @@ The instructions, by group:
 | Pattern references | `pattern.ref(use)` gives a reference to a plan the plan names. `pattern.bind(ref, bindings)` gives one with more inputs bound, and faults on an input already bound. `instance.create_ref(site, ref, bindings)` makes an instance of the plan a reference names (PLAN-88). `label.meets(value, requirement)` tests the integrity a value carries (LANG-91). `reason.of(input)` gives a guarded input's reason (VIEW-81). |
 | Events and effects | `send(handler, event)`, `enqueue(effect, request)`, and `send.member(instance, verb, event)`, which sends an event to a verb of an interface for an instance held by reference, checked against the verb's event type (LANG-85), and `send.verb(ref, event)`, which sends one through a verb reference (DATA-79). `verb.bind(handler, bindings)` gives a verb reference to a handler of the plan, and `verb.member(instance, verb)` gives one to a verb of an interface for an instance held by reference (PLAN-98). |
 | Context | `ctx.principal`, `ctx.time`, `ctx.random`, `ctx.owner`, in a handler only |
-| Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `local.get`, `local.set`, `call(function, args)` |
+| Control | `block`, `if`, `switch`, `loop`, `br`, `br_if`, `return`, `fault(reason)`, `invalid_value`, `local.get`, `local.set`, `call(function, args)` |
 
 - **PLAN-39.** `fault(reason)` ends the run with the fault "failed
   assertion", which is one of the fixed faults that
   [Core execution](04-core-execution.md) lists. It is what `throw` lowers
   to. The reason is a string value and is an observation with a label.
+  A compiler check for an absent required value or a field missing from
+  the selected union variant ends the run with `invalid_value`. This exit
+  has no operand. Only an explicit `throw` supplies handler text.
 - **PLAN-40.** No construct ends a branch's contribution to the branch
   label. The representation has no field that says so, and the rule of the
   reference interpreter, that the branch label never shrinks (D12), is the

@@ -1,9 +1,12 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use commonfabric_core_server::protocol::{
     ClientMessage, DecodeError, Dictionaries, EventMessage, EventOutcome, FirstMessage,
     FrameMessage, MAX_FRAME_BYTES, Outcome, Positions, Refusal, RefusalMessage, RowMessage,
     ServerMessage, StreamMessage, SubscribeMessage, SubscriptionDelta, UnsubscribeMessage,
     ViewWindow, WindowMessage,
 };
+use commonfabric_core_server::protocol::{Disposition, Shown, call};
 
 fn hex(bytes: &str) -> Vec<u8> {
     bytes
@@ -31,6 +34,41 @@ fn vectors() -> Vec<RowMessage> {
     };
     use ClientMessage::{Event, Subscribe, Unsubscribe, Window};
     use ServerMessage::{First, Frame, Refusal as Denial, Stream};
+    let replies: Vec<_> = [
+        Some(Disposition::Committed {
+            positions: call::Positions {
+                space: positions.space,
+                user: positions.user,
+            },
+            result: Shown::Value(call::Value::Bytes(bytes.clone())),
+            minted: vec![],
+        }),
+        Some(Disposition::Refused {
+            reason: call::Reason::detailed(call::Detail::Handler(text.clone())),
+        }),
+        Some(Disposition::Fault),
+        None,
+        Some(Disposition::PlanChanged),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, kind)| EventOutcome {
+        client_event_id: vec![b'a' + index as u8],
+        kind: kind.map_or(
+            Outcome::Busy {
+                retry_after_ms: 120,
+            },
+            |disposition| {
+                Outcome::Receipt(Box::new(call::Outcome {
+                    event: Some(vec![b'a' + index as u8]),
+                    request: None,
+                    generation: 1,
+                    disposition,
+                }))
+            },
+        ),
+    })
+    .collect();
     vec![
         RowMessage::Client(Subscribe(SubscribeMessage {
             sub_id: 1,
@@ -82,26 +120,8 @@ fn vectors() -> Vec<RowMessage> {
                 positions,
                 delta: bytes.clone(),
             }],
-            outcomes: [
-                Outcome::Committed {
-                    allocations: bytes.clone(),
-                },
-                Outcome::Refused {
-                    reason: text.clone(),
-                },
-                Outcome::Fault,
-                Outcome::Busy {
-                    retry_after_ms: 120,
-                },
-                Outcome::PlanChanged,
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, kind)| EventOutcome {
-                client_event_id: vec![b'a' + index as u8],
-                kind,
-            })
-            .collect(),
+            outcomes: replies.iter().map(EventOutcome::summary).collect(),
+            replies,
         })),
         RowMessage::Server(Denial(RefusalMessage {
             seq: 3,

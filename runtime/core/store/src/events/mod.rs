@@ -543,3 +543,5 @@ impl RetryCache {
             .retain(|_, state| matches!(state, RetryState::InFlight(_)));
     }
 }
+
+pub use crate::schema::outcome::Outcome;

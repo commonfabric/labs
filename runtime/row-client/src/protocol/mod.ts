@@ -41,3 +41,12 @@ export type {
   ViewWindow,
   WindowMessage,
 } from "./messages.ts";
+export type {
+  Disposition,
+  Minted,
+  Outcome,
+  Reason,
+  ReasonClass,
+  ResultValue,
+  Shown,
+} from "./outcome.ts";

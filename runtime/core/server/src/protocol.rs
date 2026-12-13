@@ -4,6 +4,10 @@ mod wire;
 
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use commonfabric_core_abi::outcome::{
+    self as call, Disposition, Minted, Reason, ReasonClass, Shown,
+};
 use wire::{Reader, Result, Writer};
 
 pub(crate) const MAX_IDENTIFIER_BYTES: usize = 65_536;
@@ -179,10 +183,25 @@ pub struct EventOutcome {
 /// The event outcome variants carried by a frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
-    Committed { allocations: Vec<u8> },
-    Refused { reason: Text },
+    #[cfg(not(target_arch = "wasm32"))]
+    Receipt(Box<call::Outcome>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Rejected {
+        reason: Reason,
+    },
+    #[cfg(target_arch = "wasm32")]
+    Payload(Vec<u8>),
+    Committed {
+        allocations: Vec<u8>,
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Refused {
+        reason: Reason,
+    },
     Fault,
-    Busy { retry_after_ms: u32 },
+    Busy {
+        retry_after_ms: u32,
+    },
     PlanChanged,
 }
 
@@ -222,7 +241,10 @@ pub struct FrameMessage {
     pub seq: u64,
     pub dictionaries: Dictionaries,
     pub deltas: Vec<SubscriptionDelta>,
+    /// Native prediction summaries used by callers that only track settlements.
     pub outcomes: Vec<EventOutcome>,
+    /// Complete event replies, including results, positions and static reasons.
+    pub replies: Vec<EventOutcome>,
 }
 
 /// A refusal correlated to a particular subscription request.
@@ -384,8 +406,13 @@ impl ServerMessage {
                     write_positions(w, delta.positions)?;
                     w.blob(&delta.delta)
                 })?;
-                distinct(m.outcomes.iter().map(|outcome| &outcome.client_event_id))?;
-                w.list(&m.outcomes, write_outcome)?;
+                let replies = if m.replies.is_empty() {
+                    &m.outcomes
+                } else {
+                    &m.replies
+                };
+                distinct(replies.iter().map(|outcome| &outcome.client_event_id))?;
+                w.list(replies, write_outcome)?;
             }
             Self::Refusal(m) => {
                 w.kind(6)?;
@@ -518,7 +545,7 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
             changes: r.optional(Reader::blob)?,
         }),
         5 => {
-            let frame = FrameMessage {
+            let mut frame = FrameMessage {
                 seq: positive(r.u64()?)?,
                 dictionaries: read_dictionaries(r)?,
                 deltas: r.list(|r| {
@@ -531,8 +558,10 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                         delta: r.blob()?,
                     })
                 })?,
-                outcomes: r.list(read_outcome)?,
+                outcomes: Vec::new(),
+                replies: r.list(read_outcome)?,
             };
+            frame.outcomes = frame.replies.iter().map(EventOutcome::summary).collect();
             distinct(frame.deltas.iter().map(|delta| delta.sub_id))?;
             distinct(
                 frame
@@ -612,19 +641,63 @@ fn write_dictionaries(w: &mut Writer, tables: &Dictionaries) -> Result<()> {
     w.blob(&tables.labels)
 }
 
+impl EventOutcome {
+    /// Projects the native prediction status. Encoding a decoded frame always
+    /// uses its complete replies.
+    pub fn summary(&self) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        return self.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let denied = |reason: &Reason| Outcome::Refused {
+                reason: reason.clone(),
+            };
+            let kind = match &self.kind {
+                Outcome::Receipt(receipt) => match &receipt.disposition {
+                    Disposition::Committed { minted, result, .. } => {
+                        let mut allocations = Vec::new();
+                        if let Shown::Value(call::Value::Bytes(bytes)) = result
+                            && minted.is_empty()
+                        {
+                            allocations.clone_from(bytes);
+                        } else {
+                            allocations.extend((minted.len() as u32).to_le_bytes());
+                            for row in minted {
+                                allocations.extend(row.site);
+                                allocations.extend(row.ordinal.to_le_bytes());
+                                allocations.extend(row.id);
+                            }
+                        }
+                        Outcome::Committed { allocations }
+                    }
+                    Disposition::Refused { reason } => denied(reason),
+                    Disposition::Fault => Outcome::Fault,
+                    Disposition::PlanChanged => Outcome::PlanChanged,
+                    Disposition::Undisclosed => self.kind.clone(),
+                },
+                Outcome::Rejected { reason } => denied(reason),
+                _ => self.kind.clone(),
+            };
+            Self {
+                client_event_id: self.client_event_id.clone(),
+                kind,
+            }
+        }
+    }
+}
+
 fn read_outcome(r: &mut Reader<'_>) -> Result<EventOutcome> {
     let client_event_id = r.identifier()?;
-    let kind = match r.u8()? {
-        0 => Outcome::Committed {
-            allocations: r.blob()?,
-        },
-        1 => Outcome::Refused { reason: r.text()? },
-        2 => Outcome::Fault,
-        3 => Outcome::Busy {
-            retry_after_ms: r.u32()?,
-        },
-        4 => Outcome::PlanChanged,
-        _ => return Err(CodecError("Invalid event outcome tag")),
+    let bytes = r.blob()?;
+    #[cfg(target_arch = "wasm32")]
+    let kind = Outcome::Payload(bytes);
+    #[cfg(not(target_arch = "wasm32"))]
+    let kind = match call::Response::decode(Some(client_event_id.clone()), &bytes)
+        .ok_or(CodecError("Invalid event outcome"))?
+    {
+        call::Response::Settled(receipt) => Outcome::Receipt(Box::new(receipt)),
+        call::Response::Rejected { reason } => Outcome::Rejected { reason },
+        call::Response::Busy { retry_after_ms } => Outcome::Busy { retry_after_ms },
     };
     Ok(EventOutcome {
         client_event_id,
@@ -632,24 +705,50 @@ fn read_outcome(r: &mut Reader<'_>) -> Result<EventOutcome> {
     })
 }
 
+#[cfg(target_arch = "wasm32")]
 fn write_outcome(w: &mut Writer, outcome: &EventOutcome) -> Result<()> {
     w.identifier(&outcome.client_event_id)?;
-    match &outcome.kind {
-        Outcome::Committed { allocations } => {
-            w.u8(0)?;
-            w.blob(allocations)
-        }
-        Outcome::Refused { reason } => {
-            w.u8(1)?;
-            w.text(reason)
-        }
-        Outcome::Fault => w.u8(2),
-        Outcome::Busy { retry_after_ms } => {
-            w.u8(3)?;
-            w.u32(*retry_after_ms)
-        }
-        Outcome::PlanChanged => w.u8(4),
-    }
+    let Outcome::Payload(bytes) = &outcome.kind else {
+        return Err(CodecError("Expected an ABI reply"));
+    };
+    w.blob(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_outcome(w: &mut Writer, outcome: &EventOutcome) -> Result<()> {
+    w.identifier(&outcome.client_event_id)?;
+    let settled = |disposition| {
+        call::Response::Settled(call::Outcome {
+            event: Some(outcome.client_event_id.clone()),
+            request: None,
+            generation: 0,
+            disposition,
+        })
+    };
+    let response = match &outcome.kind {
+        Outcome::Receipt(receipt) => call::Response::Settled(*receipt.clone()),
+        Outcome::Rejected { reason } => call::Response::Rejected {
+            reason: reason.clone(),
+        },
+        Outcome::Committed { allocations } => settled(Disposition::Committed {
+            positions: call::Positions::default(),
+            result: Shown::Value(call::Value::Bytes(allocations.clone())),
+            minted: vec![],
+        }),
+        Outcome::Refused { reason } => settled(Disposition::Refused {
+            reason: reason.clone(),
+        }),
+        Outcome::Fault => settled(Disposition::Fault),
+        Outcome::Busy { retry_after_ms } => call::Response::Busy {
+            retry_after_ms: *retry_after_ms,
+        },
+        Outcome::PlanChanged => settled(Disposition::PlanChanged),
+    };
+    w.blob(
+        &response
+            .encode()
+            .ok_or(CodecError("Invalid event outcome"))?,
+    )
 }
 
 fn distinct<T: Eq + Hash>(values: impl IntoIterator<Item = T>) -> Result<()> {

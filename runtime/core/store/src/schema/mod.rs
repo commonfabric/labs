@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod key;
+pub mod outcome;
 pub mod packed;
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]

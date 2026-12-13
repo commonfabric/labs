@@ -91,7 +91,9 @@ export class PendingEvents {
         }
       } else {
         removed.add(outcome.clientEventId);
-        if (outcome.kind !== "committed") failed.add(outcome.clientEventId);
+        if (outcome.kind !== "committed" && outcome.kind !== "undisclosed") {
+          failed.add(outcome.clientEventId);
+        }
         if (outcome.kind === "plan-changed") {
           let subs = reload.get(pending.space);
           if (!subs) reload.set(pending.space, subs = new Set());

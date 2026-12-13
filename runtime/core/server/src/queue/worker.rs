@@ -12,7 +12,7 @@ use commonfabric_core_store::{
     binding::{self, Store, Work},
     events::{AdmissionConfig, IngressReservations, ReadAdmission},
     labels::LabelStore,
-    log::{self, RefusalReason},
+    log,
     sequencer::{BatchLimits, Sequencer, SequencerState},
 };
 
@@ -20,15 +20,15 @@ use crate::{
     HostResult,
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
-        Outcome, Refusal, RefusalMessage, ServerMessage, StreamMessage, SubscribeMessage,
-        SubscriptionDelta, WindowMessage,
+        Outcome, ReasonClass, Refusal, RefusalMessage, ServerMessage, StreamMessage,
+        SubscribeMessage, SubscriptionDelta, WindowMessage, call,
     },
     session::{ActingSession, Session, SessionId},
 };
 
 use super::{
     AdmittedRequest, EventPreparer, Queue, Request, SpaceConfig, Turn, admission::AdmissionState,
-    refused,
+    rejected,
 };
 
 /// Read and label state available to a view operation.
@@ -163,13 +163,18 @@ pub trait SpaceCore {
     /// Translates a durable retry outcome for an authenticated session.
     fn redeliver(
         _session: ActingSession,
-        _event: &EventMessage,
+        event: &EventMessage,
         outcome: &[u8],
     ) -> HostResult<Outcome> {
         Ok(match log::EventOutcome::decode(outcome)? {
+            log::EventOutcome::Invocation { receipt, .. } => Outcome::Receipt(receipt),
             log::EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
-            log::EventOutcome::Refused(RefusalReason::Fault(_)) => Outcome::Fault,
-            log::EventOutcome::Refused(_) => refused(),
+            log::EventOutcome::Refused(reason) => Outcome::Receipt(Box::new(call::Outcome {
+                event: Some(event.client_event_id.clone()),
+                request: None,
+                generation: 0,
+                disposition: reason.disposition(),
+            })),
         })
     }
 }
@@ -409,7 +414,7 @@ impl Running {
                             allocations: vec![],
                         }
                     } else {
-                        refused()
+                        rejected(ReasonClass::NotFound)
                     },
                 );
                 if committed {
@@ -717,8 +722,13 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             },
             &admitted,
         )?;
-        if prior.checked_add(1) != Some(self.sequencer.durable().batch) {
-            return Err("The core must commit one sequencer batch per turn".into());
+        // Rejected requests never enter the sequencer or consume a retry key.
+        let settled = delivery
+            .outcomes
+            .iter()
+            .any(|outcome| !matches!(outcome, Outcome::Rejected { .. }));
+        if prior.checked_add(u64::from(settled)) != Some(self.sequencer.durable().batch) {
+            return Err("Expected one batch for settled events and none for rejections".into());
         }
         if admitted.len() != delivery.outcomes.len()
             || delivery

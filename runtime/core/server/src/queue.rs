@@ -18,7 +18,7 @@ use std::{
 
 use commonfabric_core_store::{
     binding::Work,
-    events::{Admission, AdmittedEvent, EventTarget, IngressId, PrincipalId},
+    events::{Admission, AdmissionRefusal, AdmittedEvent, EventTarget, IngressId, PrincipalId},
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc};
@@ -27,7 +27,7 @@ use crate::{
     HostResult,
     protocol::{
         ClientMessage, EventMessage, Identifier, MAX_FRAME_BYTES, MAX_IDENTIFIER_BYTES, Outcome,
-        Refusal, RefusalMessage, ServerMessage,
+        Reason, ReasonClass, Refusal, RefusalMessage, ServerMessage,
     },
     session::{ActingSession, Outbound, Session, SessionId},
     source::{PatternCommand, SaveError},
@@ -455,10 +455,13 @@ impl Queue {
         wire_size: usize,
     ) -> HostResult<Option<Outcome>> {
         if event.client_event_id.starts_with(b"rule\0") && self.pooled {
-            return Ok(Some(refused()));
+            return Ok(Some(rejected(ReasonClass::Invalid)));
         }
-        let Some(target) = event_target(&event).filter(|_| event.space == self.id) else {
-            return Ok(Some(refused()));
+        if event.space != self.id {
+            return Ok(Some(rejected(ReasonClass::NotFound)));
+        }
+        let Some(target) = event_target(&event) else {
+            return Ok(Some(rejected(ReasonClass::Invalid)));
         };
         let admission = state.admission.as_mut().expect("active admission");
         let (decision, admitted_at_ms) = admission.admit(session.acting, &event, target)?;
@@ -493,11 +496,16 @@ impl Queue {
                 state.queued_bytes += wire_size;
                 Ok(None)
             }
-            Some(Admission::Refused(_)) => Ok(Some(refused())),
+            Some(Admission::Refused(AdmissionRefusal::OutsideRetryWindow)) => {
+                Ok(Some(rejected(ReasonClass::Expired)))
+            }
             Some(Admission::New(entry)) => {
-                let Some(input) = (admission.prepare)(session.acting, &event) else {
-                    admission.events.release(&entry);
-                    return Ok(Some(refused()));
+                let input = match (admission.prepare)(session.acting, &event) {
+                    Ok(input) => input,
+                    Err(class) => {
+                        admission.events.release(&entry);
+                        return Ok(Some(rejected(class)));
+                    }
                 };
                 let request =
                     AdmittedRequest::new(session.acting, event, entry, admitted_at_ms, input)?;
@@ -539,7 +547,7 @@ impl Queue {
         if request.byte_len() > self.limits.batch_bytes()
             || request.fuel() > self.limits.max_batch_fuel
         {
-            return Some(refused());
+            return Some(rejected(ReasonClass::Budget));
         }
         let retry_after_ms =
             if session.depends_on_busy(&request.message.dependencies) || self.full(state, size) {
@@ -791,8 +799,8 @@ impl Queue {
     }
 }
 
-fn refused() -> Outcome {
-    Outcome::Refused {
-        reason: "Refused".encode_utf16().collect(),
+pub(crate) fn rejected(class: ReasonClass) -> Outcome {
+    Outcome::Rejected {
+        reason: Reason::new(class),
     }
 }

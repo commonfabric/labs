@@ -14,6 +14,7 @@ use std::{
 use commonfabric_core_ir::plan::ExecutablePlan;
 
 use crate::binding::Row;
+use crate::schema::outcome::ReasonClass;
 use crate::{
     LabelClassId,
     binding::{Error, Result, Snapshot, Store, Writer},
@@ -460,7 +461,7 @@ impl<'a> Sequencer<'a> {
         options.check = None;
         let mut plans = BTreeMap::new();
         for event in &record.events {
-            if matches!(event.outcome, EventOutcome::Accepted(_))
+            if event.outcome.applied()
                 && let Entry::Vacant(entry) = plans.entry(event.plan_hash)
             {
                 entry.insert(ReplayPlan::load(source.db(), &event.plan_hash)?);
@@ -473,7 +474,7 @@ impl<'a> Sequencer<'a> {
                 let logged = logged_events
                     .next()
                     .expect("one log entry per replay event");
-                if matches!(logged.outcome, EventOutcome::Refused(_)) {
+                if !logged.outcome.applied() {
                     return Ok(EventOverlay::new(logged.outcome.clone()));
                 }
                 handler(&plans[&event.plan_hash].executable, event, view)
@@ -675,8 +676,8 @@ impl<'a> Sequencer<'a> {
             let mut overlay = handler.run(&event, &mut view)?;
             let verdict = decide(&event, &view, &overlay, &mut options.check)?;
             if let Some(reason) = verdict {
-                overlay.commit_decision = EventOutcome::Refused(reason);
-            } else if matches!(overlay.commit_decision, EventOutcome::Accepted(_)) {
+                overlay.commit_decision.refuse(reason);
+            } else if overlay.commit_decision.applied() {
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(
                     snapshot,
@@ -727,7 +728,7 @@ impl<'a> Sequencer<'a> {
                     .binary_search_by_key(&firing.source_ingress, |(event, _)| event.ingress)
                     .ok()
                     .map(|index| &pending.events[index].0);
-                if !source.is_some_and(|event| matches!(event.outcome, EventOutcome::Accepted(_))) {
+                if !source.is_some_and(|event| event.outcome.applied()) {
                     return Err(Error::Format(
                         "Latest-state firing must name an accepted source event",
                     ));
@@ -781,12 +782,12 @@ fn decide(
     overlay: &EventOverlay,
     checker: &mut Option<&mut dyn CommitChecker>,
 ) -> Result<Option<RefusalReason>> {
-    if matches!(overlay.commit_decision, EventOutcome::Refused(_)) {
+    if !overlay.commit_decision.applied() {
         return Ok(None);
     }
     for &(relation, id, expected) in &overlay.version_guards {
         if !view.matches_guard(relation, &id, expected)? {
-            return Ok(Some(RefusalReason::VersionGuard));
+            return Ok(Some(RefusalReason::class(ReasonClass::Guard)));
         }
     }
     Ok(checker

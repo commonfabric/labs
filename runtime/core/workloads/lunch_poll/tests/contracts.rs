@@ -81,7 +81,7 @@ impl LunchPollSubject for MutantSubject {
         {
             return Ok(Commit {
                 receipts: vec![Receipt {
-                    outcome: Outcome::Refused(Refusal::Withheld),
+                    outcome: Outcome::Undisclosed,
                     visible_fuel: None,
                     reported_timing: None,
                 }],
@@ -270,7 +270,7 @@ fn every_check_rejects_an_empty_subject_for_its_stated_reason() {
         verify(
             paired_worlds(&mut EmptyStubSubject, &mut EmptyStubSubject, probe),
             PAIRED_WORLDS,
-            "expected [Refused(Withheld)], got [Accepted]",
+            "expected [Undisclosed], got [Accepted]",
         );
     }
     verify(
@@ -288,15 +288,22 @@ fn every_check_rejects_an_empty_subject_for_its_stated_reason() {
         RESTART,
         "expected 1, got 0",
     );
+    let guest_failure = format!("expected {:?}, got Accepted",
+        Outcome::Refused(commonfabric_core_abi::outcome::Reason::detailed(
+            commonfabric_core_abi::outcome::Detail::Handler(
+                "Join the poll before voting.".encode_utf16().collect()
+            )
+        ))
+    );
     verify(
         authorization(&mut EmptyStubSubject),
         AUTHORIZATION,
-        "expected Refused(JoinBeforeVoting), got Accepted",
+        &guest_failure,
     );
     verify(
         acting_principal(&mut EmptyStubSubject),
         ACTING_PRINCIPAL,
-        "expected Refused(JoinBeforeVoting), got Accepted",
+        &guest_failure,
     );
     verify(
         convergence(&mut EmptyStubSubject),

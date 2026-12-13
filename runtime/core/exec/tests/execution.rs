@@ -5023,3 +5023,134 @@ fn t_data_24_home_depends_only_on_the_reader() {
 
 #[path = "execution/wishes.rs"]
 mod wishes;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn t_call_8_missing_removed_and_unreadable_references_have_one_reason() {
+    use commonfabric_core_store::schema::outcome::{Disposition, Reason, ReasonClass};
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let mut world = world(&labels);
+    let row = key(&identity, 1);
+    let reference = Datum::new(
+        Value::Reference(commonfabric_core_exec::Reference::Row(row.clone())),
+        labels.public(),
+    );
+    let event = Datum::new(
+        Value::Record([(0, reference.clone())].into()),
+        labels.public(),
+    );
+    let check = |world: &World, labels: &mut LabelDictionary, visible: bool| {
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let evaluator = Evaluator::new(&verified, world, &viewer, &identity, &bindings, &authority);
+        assert_eq!(evaluator.may_name(&reference, labels), visible);
+        if !visible {
+            let refusal = evaluator
+                .invoke(
+                    HANDLER,
+                    vec![event.clone()],
+                    1,
+                    labels,
+                    65536,
+                    viewer.clearance(),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(
+                refusal,
+                Disposition::Refused {
+                    reason: Reason::new(ReasonClass::NotFound)
+                }
+            );
+        }
+    };
+    check(&world, &mut labels, false);
+    world.rows.insert(
+        row.clone(),
+        Row {
+            existence: labels.public(),
+            fields: Default::default(),
+        },
+    );
+    check(&world, &mut labels, true);
+    world.rows.get_mut(&row).unwrap().existence = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    check(&world, &mut labels, false);
+    world.rows.remove(&row);
+    check(&world, &mut labels, false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
+    use commonfabric_core_store::schema::{
+        Value as Stored,
+        outcome::{Disposition, Reason, ReasonClass, Shown},
+    };
+    let mut plan = fixture();
+    let mut function = plan.functions[0].clone();
+    function.kind = FunctionKind::Handler;
+    let handler = plan.handlers.get_mut(&HANDLER).unwrap();
+    handler.result = INT;
+    handler.effects = function.effects.clone();
+    let verb = plan.interface.verbs.get_mut(&VerbId(0)).unwrap();
+    verb.result = INT;
+    verb.effects = function.effects.clone();
+    plan.functions[1] = function;
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let author = session(&labels, "author", 0);
+    let hidden = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("author".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let identity = SpaceIdentity::new(&[7; 32]);
+    let world = world(&labels);
+    let bindings = BTreeMap::new();
+    let authority = BTreeMap::new();
+    let evaluator = Evaluator::new(&verified, &world, &author, &identity, &bindings, &authority);
+    let event = Datum::new(
+        Value::Record([(KEY.0, Datum::new(Value::Int(17), hidden))].into()),
+        labels.public(),
+    );
+    for (recipient, shown) in [
+        (&author, Shown::Value(Stored::Int(17))),
+        (&viewer, Shown::Withheld),
+    ] {
+        let (_, decision) = evaluator
+            .invoke(
+                HANDLER,
+                vec![event.clone()],
+                1,
+                &mut labels,
+                256,
+                recipient.clearance(),
+            )
+            .unwrap();
+        let Disposition::Committed { result, .. } = decision else {
+            panic!("Expected a public disposition")
+        };
+        assert_eq!(result, shown);
+    }
+    let exhausted = evaluator
+        .invoke(HANDLER, vec![event], 1, &mut labels, 0, author.clearance())
+        .err()
+        .unwrap();
+    assert_eq!(
+        exhausted,
+        Disposition::Refused {
+            reason: Reason::new(ReasonClass::Budget)
+        }
+    );
+}

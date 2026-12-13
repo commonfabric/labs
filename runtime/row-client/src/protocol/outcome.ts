@@ -1,0 +1,401 @@
+/** Encodes CALL-11 through CALL-17 using the ABI's stored value tags. */
+
+import { type Bytes, FrameReader, FrameWriter } from "./binary.ts";
+import type { Positions } from "./messages.ts";
+
+/** Typed return values. Numeric field IDs retain the plan's record layout. */
+export type ResultValue =
+  | { readonly kind: "unit" }
+  | { readonly kind: "bool"; readonly value: boolean }
+  | { readonly kind: "int"; readonly value: bigint }
+  | { readonly kind: "number"; readonly value: number }
+  | { readonly kind: "text" | "ref"; readonly value: string }
+  | { readonly kind: "bytes" | "opaque"; readonly value: Bytes }
+  | { readonly kind: "enum"; readonly value: number }
+  | {
+    readonly kind: "decimal";
+    readonly coefficient: bigint;
+    readonly scale: number;
+  }
+  | {
+    readonly kind: "record";
+    readonly fields: ReadonlyMap<number, ResultValue>;
+  }
+  | {
+    readonly kind: "array";
+    readonly items: readonly (ResultValue | undefined)[];
+  }
+  | {
+    readonly kind: "union";
+    readonly tag: number;
+    readonly value?: ResultValue;
+  }
+  | { readonly kind: "vector"; readonly bits: readonly number[] };
+
+/** Result visibility is independent of a successful commit. */
+export type Shown<T> = { readonly kind: "value"; readonly value: T } | {
+  readonly kind: "withheld";
+};
+
+/** Allocation site and server identity in lowercase hex. */
+export interface Minted {
+  /** Permanent site ID. */
+  readonly site: string;
+
+  /** Allocation index at this site. */
+  readonly ordinal: bigint;
+
+  /** Confirmed row ID. */
+  readonly id: string;
+}
+
+/** Closed reason classes in wire order. */
+const classes = [
+  "invalid",
+  "not-found",
+  "expired",
+  "dependency",
+  "handler",
+  "policy",
+  "guard",
+  "evidence",
+  "budget",
+  "unavailable",
+] as const;
+
+/** Static identifier for a rejection or refusal. */
+export type ReasonClass = typeof classes[number];
+
+/** Only the handler's own throw can carry text. */
+export type Reason =
+  | { readonly class: "invalid" | "evidence"; readonly detail?: number }
+  | { readonly class: "expired"; readonly detail?: bigint }
+  | {
+    readonly class: "dependency" | "guard" | "handler";
+    readonly detail?: string;
+  }
+  | {
+    readonly class: "policy";
+    readonly detail?: {
+      readonly function: number;
+      readonly instruction: number;
+      readonly source: number;
+      readonly destination: number;
+    };
+  }
+  | {
+    readonly class: "not-found" | "budget" | "unavailable";
+    readonly detail?: never;
+  };
+
+/** Caller-visible part of a settled receipt. */
+export type Disposition =
+  | {
+    readonly kind: "committed";
+    readonly positions: Positions;
+    readonly result: Shown<ResultValue>;
+    readonly minted: readonly Minted[];
+  }
+  | { readonly kind: "refused"; readonly reason: Reason }
+  | { readonly kind: "fault" | "plan-changed" | "undisclosed" };
+
+/** A receipt released in a frame or a successful installation response. */
+export type Outcome = Disposition & {
+  readonly generation: bigint;
+  readonly requestId?: number;
+};
+
+/** Admission responses can be retried without consuming the event ID. */
+export type Response = Outcome | {
+  readonly kind: "busy";
+  readonly retryAfterMs: number;
+} | { readonly kind: "rejected"; readonly reason: Reason };
+
+/** Requires a canonical 32-byte identifier. */
+function fixed(w: FrameWriter, id: string): void {
+  if (!/^[a-f0-9]{64}$/.test(id)) throw new TypeError("Invalid row or site ID");
+  w.bytes(Uint8Array.fromHex(id));
+}
+
+/** Decodes the same depth-bounded stored value as the Rust ABI. */
+function readValue(r: FrameReader, depth = 0): ResultValue {
+  if (depth >= 32) throw new RangeError("Nested result exceeds depth limit");
+  const child = () => readValue(r, depth + 1);
+  switch (r.u8()) {
+    case 0:
+      return { kind: "unit" };
+    case 1:
+      return { kind: "bool", value: r.bool() };
+    case 2:
+      return { kind: "int", value: BigInt.asIntN(64, r.u64()) };
+    case 3:
+      return { kind: "number", value: r.f64() };
+    case 4:
+      return { kind: "text", value: r.text() };
+    case 5:
+      return { kind: "bytes", value: r.blob() };
+    case 6:
+      return { kind: "ref", value: r.bytes(32).toHex() };
+    case 7:
+      return { kind: "enum", value: r.u32() };
+    case 8:
+      return {
+        kind: "decimal",
+        coefficient: BigInt.asIntN(64, r.u64()),
+        scale: r.u32(),
+      };
+    case 9: {
+      const entries = r.list(() => [r.u32(), child()] as const);
+      const fields = new Map(entries);
+      if (fields.size !== entries.length) {
+        throw new TypeError("Duplicate result field");
+      }
+      return { kind: "record", fields };
+    }
+    case 10:
+      return {
+        kind: "array",
+        items: r.list(() => r.bool() ? child() : undefined),
+      };
+    case 11: {
+      const tag = r.u32();
+      return r.bool()
+        ? { kind: "union", tag, value: child() }
+        : { kind: "union", tag };
+    }
+    case 12:
+      return { kind: "vector", bits: r.list(() => r.u32()) };
+    case 13:
+      return { kind: "opaque", value: r.blob() };
+    default:
+      throw new TypeError("Invalid result value");
+  }
+}
+
+/** Writes a signed ABI integer without wrapping oversized inputs. */
+function signed(w: FrameWriter, n: bigint): void {
+  if (BigInt.asIntN(64, n) !== n) {
+    throw new RangeError("Invalid signed integer");
+  }
+  w.u64(BigInt.asUintN(64, n));
+}
+
+/** Encodes the result when a host splits a frame by space. */
+function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
+  if (depth >= 32) throw new RangeError("Nested result exceeds depth limit");
+  const optional = (value?: ResultValue) => {
+    w.bool(value !== undefined);
+    if (value !== undefined) writeValue(w, value, depth + 1);
+  };
+  switch (v.kind) {
+    case "unit":
+      return w.u8(0);
+    case "bool":
+      w.u8(1);
+      return w.bool(v.value);
+    case "int":
+      w.u8(2);
+      return signed(w, v.value);
+    case "number":
+      w.u8(3);
+      return w.f64(v.value);
+    case "text":
+      w.u8(4);
+      return w.text(v.value);
+    case "bytes":
+      w.u8(5);
+      return w.blob(v.value);
+    case "ref":
+      w.u8(6);
+      return fixed(w, v.value);
+    case "enum":
+      w.u8(7);
+      return w.u32(v.value);
+    case "decimal":
+      w.u8(8);
+      signed(w, v.coefficient);
+      return w.u32(v.scale);
+    case "record":
+      w.u8(9);
+      return w.list([...v.fields].sort(([a], [b]) => a - b), ([key, item]) => {
+        w.u32(key);
+        writeValue(w, item, depth + 1);
+      });
+    case "array":
+      w.u8(10);
+      return w.list(v.items, optional);
+    case "union":
+      w.u8(11);
+      w.u32(v.tag);
+      return optional(v.value);
+    case "vector":
+      w.u8(12);
+      return w.list(v.bits, (n) => w.u32(n));
+    case "opaque":
+      w.u8(13);
+      return w.blob(v.value);
+    default:
+      throw new TypeError("Invalid result value");
+  }
+}
+
+/** Skips a future class's entire detail before returning a generic refusal. */
+function readReason(r: FrameReader): Reason {
+  const code = classes[r.u8()];
+  const bytes = r.blob();
+  if (code === undefined) return { class: "unavailable" };
+  if (!bytes.length) return { class: code };
+  const d = new FrameReader(bytes, "payload");
+  let reason: Reason;
+  switch (code) {
+    case "handler":
+      reason = { class: code, detail: d.text() };
+      break;
+    case "invalid":
+    case "evidence":
+      reason = { class: code, detail: d.u32() };
+      break;
+    case "expired":
+      reason = { class: code, detail: d.u64() };
+      break;
+    case "dependency":
+      reason = { class: code, detail: d.identifier() };
+      break;
+    case "guard":
+      reason = { class: code, detail: d.bytes(32).toHex() };
+      break;
+    case "policy":
+      reason = {
+        class: code,
+        detail: {
+          function: d.u32(),
+          instruction: d.u32(),
+          source: d.u32(),
+          destination: d.u32(),
+        },
+      };
+      break;
+    default:
+      throw new TypeError("Unexpected refusal detail");
+  }
+  d.end();
+  return reason;
+}
+
+/** Bounds every detail separately so readers can skip unknown classes. */
+function writeReason(w: FrameWriter, reason: Reason): void {
+  w.u8(classes.indexOf(reason.class));
+  const d = new FrameWriter("payload");
+  if (reason.detail !== undefined) {
+    switch (reason.class) {
+      case "handler":
+        d.text(reason.detail);
+        break;
+      case "invalid":
+      case "evidence":
+        d.u32(reason.detail);
+        break;
+      case "expired":
+        d.u64(reason.detail);
+        break;
+      case "dependency":
+        d.identifier(reason.detail);
+        break;
+      case "guard":
+        fixed(d, reason.detail);
+        break;
+      case "policy":
+        d.u32(reason.detail.function);
+        d.u32(reason.detail.instruction);
+        d.u32(reason.detail.source);
+        d.u32(reason.detail.destination);
+        break;
+      default:
+        throw new TypeError("Unexpected refusal detail");
+    }
+  }
+  w.blob(d.finish());
+}
+
+/** Reads one complete reply including any tagged extensions. */
+export function readResponse(frame: FrameReader): Response {
+  const r = new FrameReader(frame.blob(), "payload");
+  const tag = r.u8();
+  let reply: Response;
+  if (tag === 3) reply = { kind: "busy", retryAfterMs: r.u32() };
+  else if (tag === 6) reply = { kind: "rejected", reason: readReason(r) };
+  else {
+    const generation = r.u64();
+    const meta = r.bool() ? { generation, requestId: r.u32() } : { generation };
+    switch (tag) {
+      case 0: {
+        const space = r.u64();
+        const positions = r.bool() ? { space, user: r.u64() } : { space };
+        const result: Shown<ResultValue> = r.bool()
+          ? { kind: "value", value: readValue(r) }
+          : { kind: "withheld" };
+        const minted = r.list(() => ({
+          site: r.bytes(32).toHex(),
+          ordinal: r.u64(),
+          id: r.bytes(32).toHex(),
+        }));
+        reply = { ...meta, kind: "committed", positions, result, minted };
+        break;
+      }
+      case 1:
+        reply = { ...meta, kind: "refused", reason: readReason(r) };
+        break;
+      case 2:
+        reply = { ...meta, kind: "fault" };
+        break;
+      case 4:
+        reply = { ...meta, kind: "plan-changed" };
+        break;
+      case 5:
+        reply = { ...meta, kind: "undisclosed" };
+        break;
+      default:
+        throw new TypeError("Invalid event outcome tag");
+    }
+  }
+  r.endMessage();
+  return reply;
+}
+
+/** Writes a length-delimited reply with room for tagged extensions. */
+export function writeResponse(frame: FrameWriter, reply: Response): void {
+  const w = new FrameWriter("payload");
+  w.u8(
+    [
+      "committed",
+      "refused",
+      "fault",
+      "busy",
+      "plan-changed",
+      "undisclosed",
+      "rejected",
+    ].indexOf(reply.kind),
+  );
+  if (reply.kind === "busy") w.u32(reply.retryAfterMs);
+  else if (reply.kind === "rejected") writeReason(w, reply.reason);
+  else {
+    w.u64(reply.generation);
+    w.bool(reply.requestId !== undefined);
+    if (reply.requestId !== undefined) w.u32(reply.requestId);
+    if (reply.kind === "refused") writeReason(w, reply.reason);
+    if (reply.kind === "committed") {
+      w.u64(reply.positions.space);
+      w.bool(reply.positions.user !== undefined);
+      if (reply.positions.user !== undefined) w.u64(reply.positions.user);
+      w.bool(reply.result.kind === "value");
+      if (reply.result.kind === "value") writeValue(w, reply.result.value);
+      w.list(reply.minted, ({ site, ordinal, id }) => {
+        fixed(w, site);
+        w.u64(ordinal);
+        fixed(w, id);
+      });
+    }
+  }
+  w.u32(0);
+  frame.blob(w.finish());
+}

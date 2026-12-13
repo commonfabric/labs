@@ -755,6 +755,39 @@ fn conditional_children_select_templates_on_the_same_view() {
 }
 
 #[test]
+fn only_an_explicit_throw_supplies_the_handler_message() {
+    use commonfabric_core_ir::plan::Exit;
+    let (_, plan) = accepted(&request(
+        r#"
+        import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+        type State = { draft?: string; title: string };
+        const save = handler<void, State>((_, s) => {
+            const draft = s.draft;
+            if (draft === undefined) throw new Error("Draft required");
+            s.title = draft;
+        });
+        export const App = pattern((s: PatternState<State>) => ({save: save(s)}));
+    "#,
+    ));
+    let mut exits = vec![];
+    for function in &plan.functions {
+        for instruction in &function.body.instructions {
+            if let Operation::If { yes, no, .. } = &instruction.operation {
+                exits.extend([&yes.body.exit, &no.body.exit]);
+            }
+        }
+    }
+    assert_eq!(
+        exits
+            .iter()
+            .filter(|exit| matches!(exit, Exit::Fault { .. }))
+            .count(),
+        1
+    );
+    assert!(exits.contains(&&Exit::InvalidValue));
+}
+
+#[test]
 fn text_validation_faults_before_the_write() {
     use commonfabric_core_ir::plan::Exit;
     let src = r#"

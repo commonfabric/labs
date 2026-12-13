@@ -4,6 +4,7 @@
  */
 
 import type { Bytes } from "./binary.ts";
+import type { Outcome, Response } from "./outcome.ts";
 
 /** Confirmed positions in the space and the viewer's optional user partition. */
 export interface Positions {
@@ -67,15 +68,7 @@ export interface EventMessage {
 }
 
 /** One event's outcome, carried in the same frame as its confirmed effects. */
-export type EventOutcome =
-  & { readonly clientEventId: string }
-  & (
-    | { readonly kind: "committed"; readonly allocations: Bytes }
-    | { readonly kind: "refused"; readonly reason: string }
-    | { readonly kind: "fault" }
-    | { readonly kind: "busy"; readonly retryAfterMs: number }
-    | { readonly kind: "plan-changed" }
-  );
+export type EventOutcome = { readonly clientEventId: string } & Response;
 
 /** A subscription delta, or a position advance with an empty delta. */
 export interface SubscriptionDelta {
@@ -176,6 +169,7 @@ export interface SourceDiagnostic {
 export type SaveResult =
   | {
     readonly kind: "accepted";
+    readonly outcome: Outcome & { readonly requestId: number };
     readonly planHash: string;
     readonly subPlanHashes: readonly string[];
     readonly lock: Bytes;

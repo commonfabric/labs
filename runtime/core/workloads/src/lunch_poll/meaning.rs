@@ -5,6 +5,7 @@ use std::{
     fmt::Debug,
 };
 
+use commonfabric_core_abi::outcome::{Detail, ReasonClass};
 use commonfabric_core_kernel::{Clearance, FactoredLabel, Label, join_labels, make_principal};
 
 use super::*;
@@ -59,6 +60,12 @@ fn equal<T: Debug + PartialEq>(reason: &'static str, actual: T, expected: T) -> 
             detail: format!("expected {expected:?}, got {actual:?}"),
         })
     }
+}
+
+fn join_required() -> Outcome {
+    Outcome::Refused(Reason::detailed(Detail::Handler(
+        "Join the poll before voting.".encode_utf16().collect(),
+    )))
 }
 
 fn outcomes(receipts: &[Receipt]) -> Vec<&Outcome> {
@@ -185,7 +192,7 @@ pub fn paired_worlds(
         equal(
             PAIRED_WORLDS,
             outcomes(&trial.receipts),
-            vec![&Outcome::Refused(Refusal::Withheld)],
+            vec![&Outcome::Undisclosed],
         )?;
         equal(
             "the withheld result conceals the probe's fuel",
@@ -250,8 +257,10 @@ pub fn paired_worlds(
             (Probe::Assertion, 0) => {
                 equal(
                     reason,
-                    matches!(receipt.outcome, Outcome::Refused(Refusal::Fault(_))),
-                    true,
+                    &receipt.outcome,
+                    &Outcome::Refused(Reason::detailed(Detail::Handler(
+                        "The hidden comparison was equal.".encode_utf16().collect(),
+                    ))),
                 )?;
                 vec![]
             }
@@ -473,7 +482,7 @@ pub fn recomputation(
                 let refused =
                     request.session == GUEST && request.action == Action::Cast(TACOS, Color::Green);
                 let outcome = if refused {
-                    Outcome::Refused(Refusal::JoinBeforeVoting)
+                    join_required()
                 } else {
                     Outcome::Accepted
                 };
@@ -730,8 +739,10 @@ pub fn batch_equivalence(
     )?;
     for (index, receipt) in batch.receipts.iter().enumerate() {
         let expected = match index % 10 {
-            4 => Outcome::Refused(Refusal::JoinBeforeVoting),
-            5 => Outcome::Refused(Refusal::OptionUnavailable),
+            4 => join_required(),
+            5 => Outcome::Refused(Reason::detailed(Detail::Handler(
+                "Option unavailable.".encode_utf16().collect(),
+            ))),
             _ => Outcome::Accepted,
         };
         equal(
@@ -986,7 +997,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
     outcome(
         AUTHORIZATION,
         subject.cast_vote(cast(GUEST, 10, SOUP, Color::Green)),
-        Outcome::Refused(Refusal::JoinBeforeVoting),
+        join_required(),
     )?;
     equal(
         "a refused guest cast leaves durable vote rows intact",
@@ -1001,7 +1012,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
     outcome(
         AUTHORIZATION,
         subject.claim_host(Request::new(GUEST, 11, Action::ClaimHost)),
-        Outcome::Refused(Refusal::JoinBeforeClaiming),
+        Outcome::Refused(Reason::new(ReasonClass::Policy)),
     )?;
     let guest = observe(AUTHORIZATION, subject.read_observations(GUEST))?.view;
     equal(
@@ -1028,7 +1039,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
         outcome(
             AUTHORIZATION,
             subject.submit_batch(&[Request::new(BLAIR, 13, action)]),
-            Outcome::Refused(Refusal::HostOnly),
+            Outcome::Refused(Reason::new(ReasonClass::Policy)),
         )?;
         equal(
             "refused administration leaves the visible ballot intact",
@@ -1103,7 +1114,7 @@ pub fn authorization(subject: &mut dyn LunchPollSubject) -> Check {
 pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
     fn check_admission(commit: &Commit, actor: Viewer) -> Check {
         if commit.audit.is_empty()
-            && commit.receipts[0].outcome == Outcome::Refused(Refusal::PrincipalMismatch)
+            && commit.receipts[0].outcome == Outcome::Refused(Reason::new(ReasonClass::Invalid))
         {
             return Ok(());
         }
@@ -1123,12 +1134,8 @@ pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
     let guest = observe(ACTING_PRINCIPAL, subject.cast_vote(request))?;
     equal(ACTING_PRINCIPAL, guest.receipts.len(), 1)?;
     match &guest.receipts[0].outcome {
-        Outcome::Refused(Refusal::JoinBeforeVoting | Refusal::PrincipalMismatch) => (),
-        other => equal(
-            ACTING_PRINCIPAL,
-            other,
-            &Outcome::Refused(Refusal::JoinBeforeVoting),
-        )?,
+        other if *other == Outcome::Refused(Reason::new(ReasonClass::Invalid)) => (),
+        other => equal(ACTING_PRINCIPAL, other, &join_required())?,
     }
     check_admission(&guest, GUEST)?;
     equal(
@@ -1175,6 +1182,7 @@ pub fn acting_principal(subject: &mut dyn LunchPollSubject) -> Check {
             )],
         ),
         Outcome::Refused(_) => equal("refused spoof does not write any mark", after, before),
+        other => equal(ACTING_PRINCIPAL, other, &Outcome::Accepted),
     }
 }
 

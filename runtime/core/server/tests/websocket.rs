@@ -18,8 +18,8 @@ use commonfabric_core_server::{
     http::{HttpConfig, PlanAssets, serve},
     protocol::{
         ClientMessage, Dictionaries, EventMessage, FirstMessage, FrameMessage, Outcome, Positions,
-        ServerMessage, SubscribeMessage, SubscriptionDelta, UnsubscribeMessage, ViewWindow,
-        WindowMessage,
+        Reason, ReasonClass, ServerMessage, SubscribeMessage, SubscriptionDelta,
+        UnsubscribeMessage, ViewWindow, WindowMessage,
     },
     queue::{
         AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery, Limits,
@@ -101,7 +101,7 @@ impl SpaceCore for StoreBackedTestCore {
     fn event_preparer(&self) -> EventPreparer {
         let plan_hash = self.plan_hash;
         Box::new(move |_, event| {
-            Some(EventInput {
+            Ok(EventInput {
                 plan_hash,
                 arguments: vec![LoggedArgument {
                     value: event.arguments.clone(),
@@ -635,6 +635,46 @@ async fn closes_an_expired_authentication_exchange() {
         other => panic!("expected the authentication exchange to close, got {other:?}"),
     }
     assert!(server.observed.try_recv().is_err());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_call_8_queue_rejects_without_consuming_the_retry_key() {
+    let limits = Limits {
+        max_batch_fuel: 9,
+        ..Limits::default()
+    };
+    let mut server = TestServer::start(limits, None, Duration::from_secs(30), 0).await;
+    let mut socket = server.connect(0).await;
+    for class in [
+        ReasonClass::Expired,
+        ReasonClass::Budget,
+        ReasonClass::Invalid,
+        ReasonClass::NotFound,
+    ] {
+        let mut request = event(1);
+        match class {
+            ReasonClass::Expired => request.created_at_ms = 0.0,
+            ReasonClass::Budget => request.handler = 10,
+            ReasonClass::Invalid => request.instance.truncate(31),
+            ReasonClass::NotFound => request.space = vec![99],
+            _ => unreachable!(),
+        }
+        send(&mut socket, ClientMessage::Event(request)).await;
+        let reply = frame(&mut socket).await;
+        assert_eq!(
+            reply.replies[0].kind,
+            Outcome::Rejected {
+                reason: Reason::new(class)
+            }
+        );
+        assert!(server.observed.try_recv().is_err());
+    }
+    send(&mut socket, ClientMessage::Event(event(1))).await;
+    assert!(matches!(
+        frame(&mut socket).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
     server.stop().await;
 }
 

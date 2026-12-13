@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 
+use super::outcome::{Outcome, Response};
 use super::{blob, blob_out, count, identifier, list, optional, optional_blob, server};
 use crate::{
     Error, Result,
@@ -142,6 +143,7 @@ pub enum SourceMessage {
         seq: u64,
         request_id: u32,
         result: SaveResult,
+        outcome: Option<Box<Outcome>>,
     },
     SourceReply {
         seq: u64,
@@ -205,6 +207,7 @@ impl SourceMessage {
                 w.bytes(plan_hash)?;
             }
             Self::SavePatternResult {
+                outcome,
                 seq,
                 request_id,
                 result,
@@ -212,6 +215,20 @@ impl SourceMessage {
                 w.u64(positive(*seq)?)?;
                 w.u32(positive(*request_id)?)?;
                 result.write(w)?;
+                match (result, outcome) {
+                    (SaveResult::Accepted { .. }, Some(receipt))
+                        if receipt.event.is_none() && receipt.request == Some(*request_id) =>
+                    {
+                        blob_out(
+                            w,
+                            &Response::Settled(*receipt.clone())
+                                .encode()
+                                .ok_or(Error::Encoding)?,
+                        )?;
+                    }
+                    (SaveResult::Accepted { .. }, _) | (_, Some(_)) => return Err(Error::Encoding),
+                    (_, None) => {}
+                }
             }
             Self::SourceReply {
                 seq,
@@ -290,11 +307,28 @@ impl SourceMessage {
                 space: identifier(r)?.to_vec(),
                 plan_hash: r.fixed()?,
             },
-            10 => Self::SavePatternResult {
-                seq: positive(r.u64()?)?,
-                request_id: positive(r.u32()?)?,
-                result: SaveResult::read(r)?,
-            },
+            10 => {
+                let seq = positive(r.u64()?)?;
+                let request_id = positive(r.u32()?)?;
+                let result = SaveResult::read(r)?;
+                let outcome = if matches!(result, SaveResult::Accepted { .. }) {
+                    let Some(Response::Settled(receipt)) = Response::decode(None, blob(r)?) else {
+                        return Err(Error::Encoding);
+                    };
+                    if receipt.request != Some(request_id) {
+                        return Err(Error::Encoding);
+                    }
+                    Some(Box::new(receipt))
+                } else {
+                    None
+                };
+                Self::SavePatternResult {
+                    seq,
+                    request_id,
+                    result,
+                    outcome,
+                }
+            }
             11 => Self::SourceReply {
                 seq: positive(r.u64()?)?,
                 request_id: positive(r.u32()?)?,

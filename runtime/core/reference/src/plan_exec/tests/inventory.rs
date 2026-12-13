@@ -1082,6 +1082,15 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
         EffectSummary::default(),
         BTreeSet::new(),
     );
+    typed_function(
+        &mut plan,
+        Body::new(&[]).finish(Exit::InvalidValue),
+        UNIT,
+        &[],
+        FunctionKind::Pure,
+        EffectSummary::default(),
+        BTreeSet::new(),
+    );
 
     let mut body = Body::new(&[
         ROW, BOOL, OTHER, WRITABLE, COLLECTION, QUERY_REF, OUTPUT, INSTANCE, VERB, AVAILABLE,

@@ -14,6 +14,7 @@ use commonfabric_core_exec::{
 };
 use commonfabric_core_kernel::{Atom, IntegrityAtom, IntegrityPattern, Label, LabelDictionary};
 use commonfabric_core_oplib::Fuel;
+use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::EventTarget,
@@ -700,7 +701,7 @@ impl Host for TestHost {
             self.runs.borrow_mut().push((h.rule, n, h.depth));
             if self.fault.get() {
                 return Ok(EventOverlay::new(EventOutcome::Refused(
-                    RefusalReason::Fault("fault".into()),
+                    RefusalReason::Fault,
                 )));
             }
             if let Some(before) = view.get(REL, &id(n))?
@@ -754,7 +755,7 @@ impl Host for TestHost {
         _: &EventOverlay,
     ) -> Result<(), RefusalReason> {
         if self.reject.get() {
-            Err(RefusalReason::CommitCheck("denied".into()))
+            Err(RefusalReason::class(ReasonClass::Policy))
         } else {
             Ok(())
         }
@@ -859,7 +860,7 @@ fn latest_folds_pending_canceled_changes_and_carries_the_secret() {
     assert_eq!(h.label.confidentiality(), &[vec![Atom::User("ada".into())]]);
     assert!(matches!(
         drain(&mut e, &host, 3).as_slice(),
-        [EventOutcome::Refused(RefusalReason::CommitCheck(_))]
+        [EventOutcome::Refused(reason)] if *reason == RefusalReason::class(ReasonClass::Policy)
     ));
     assert!(direct(e.space(B)).is_empty());
 }
@@ -906,7 +907,7 @@ fn fifty_firings_charge_faults_and_refusals_hold_until_next_interval() {
     host.reject.set(true);
     assert!(matches!(
         drain(&mut e, &host, 1000).as_slice(),
-        [EventOutcome::Refused(RefusalReason::CommitCheck(_))]
+        [EventOutcome::Refused(reason)] if *reason == RefusalReason::class(ReasonClass::Policy)
     ));
     assert_eq!(host.runs.borrow().len(), 2);
     host.reject.set(false);

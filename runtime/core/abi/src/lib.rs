@@ -23,6 +23,7 @@ mod operations;
 mod plan;
 mod wire;
 
+pub use browser::outcome;
 pub use browser::server::{encode_first, encode_frame};
 #[cfg(feature = "tooling")]
 pub use browser::source;

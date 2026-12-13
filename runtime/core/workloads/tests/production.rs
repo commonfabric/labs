@@ -129,15 +129,23 @@ async fn compiled_ballot_converges_recomputes_and_upgrades() {
     guest.commit(module.event(2, "join", [])).await;
     host.frame().await;
     viewer.frame().await;
-    assert!(matches!(
+    assert_eq!(
         guest.outcome(module.add(3, "forbidden")).await,
-        Outcome::Refused { .. }
-    ));
+        Outcome::Refused {
+            reason: Reason::detailed(call::Detail::Handler(
+                "Only the host can change the poll."
+                    .encode_utf16()
+                    .collect()
+            ))
+        }
+    );
     let spoof = module.event(4, "join", [text(&subject(1))]);
-    assert!(matches!(
+    assert_eq!(
         guest.outcome(spoof).await,
-        Outcome::Refused { .. }
-    ));
+        Outcome::Refused {
+            reason: Reason::new(ReasonClass::Invalid)
+        }
+    );
     let receipt = host.commit(module.add(5, "Noodles")).await;
     let option = created(&receipt);
     guest.frame().await;
@@ -338,7 +346,7 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
         let Outcome::Refused { reason } = &outcome.kind else {
             panic!("dependent ran")
         };
-        assert!(String::from_utf16(reason).unwrap().contains("dependency"));
+        assert_eq!(*reason, Reason::new(ReasonClass::Dependency));
     }
     drop(actor);
     service.stop().await;
@@ -351,10 +359,12 @@ async fn dependent_edits_resolve_creations_and_retries_keep_retired_allocations(
     assert_eq!(actor.commit(remove()).await, frame.outcomes[2].kind);
     let mut dependent = m.add(12, "forbidden");
     dependent.dependencies.push(7u64.to_le_bytes().to_vec());
-    assert!(matches!(
+    assert_eq!(
         actor.outcome(dependent).await,
-        Outcome::Refused { .. }
-    ));
+        Outcome::Refused {
+            reason: Reason::new(ReasonClass::Dependency)
+        }
+    );
     let mut update = edit();
     update.id = 13u64.to_le_bytes().to_vec();
     update.dependencies[0] = 2u64.to_le_bytes().to_vec();
@@ -463,14 +473,18 @@ async fn mixed_scope_uses_only_the_authenticated_sessions_supplied_field() {
     wrong
         .session_values
         .insert((m.session_row(2), draft), text("foreign"));
-    assert!(matches!(
+    assert_eq!(
         actor.outcome(wrong).await,
-        Outcome::Refused { .. }
-    ));
-    assert!(matches!(
+        Outcome::Refused {
+            reason: Reason::new(ReasonClass::Invalid)
+        }
+    );
+    assert_eq!(
         actor.outcome(m.add(4, "ignored")).await,
-        Outcome::Refused { .. }
-    ));
+        Outcome::Refused {
+            reason: Reason::new(ReasonClass::Invalid)
+        }
+    );
     drop(actor);
     s.stop().await;
     let options = m.rows("options");

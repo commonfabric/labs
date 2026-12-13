@@ -1,3 +1,4 @@
+import type { Reason } from "../protocol/outcome.ts";
 import type { HoleId, TemplateKey } from "./ir.ts";
 
 /** The ID assigned by the core to an explicit mount. */
@@ -86,7 +87,7 @@ export type Change =
   | {
     readonly kind: "Refused";
     readonly event: unknown;
-    readonly reason: unknown;
+    readonly reason: Reason;
   };
 
 /** The declared handles and scalar payload produced by one DOM event. */

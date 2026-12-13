@@ -8,6 +8,7 @@ use std::{
     num::NonZeroU64,
 };
 
+use commonfabric_core_abi::outcome::{Detail, Disposition, Reason, ReasonClass};
 use commonfabric_core_ir::{
     identity::{Cause, Id, SpaceIdentity, mint},
     plan::{
@@ -283,7 +284,7 @@ impl ReferenceSubject {
         let snapshot = self.snapshot()?;
         if snapshot.host() != request.session {
             return Ok(Commit {
-                receipts: vec![receipt(Outcome::Refused(Refusal::HostOnly), None)],
+                receipts: vec![receipt(Outcome::Refused(Reason::new(ReasonClass::Policy)), None)],
                 ..Default::default()
             });
         }
@@ -838,15 +839,16 @@ impl<'a> Interpreter<'a> {
     fn receipt(visible: &VisibleRun) -> Receipt {
         let outcome = match &visible.outcome {
             Visible::Readable(Ok(_)) => Outcome::Accepted,
-            Visible::Readable(Err(RunFault::FailedAssertion(reason))) => {
-                Outcome::Refused(match text(reason).as_str() {
-                    "Join the poll before voting." => Refusal::JoinBeforeVoting,
-                    "Option unavailable." => Refusal::OptionUnavailable,
-                    _ => Refusal::Fault(text(reason)),
-                })
-            }
-            Visible::Readable(Err(other)) => Outcome::Refused(Refusal::Fault(format!("{other:?}"))),
-            Visible::Refused => Outcome::Refused(Refusal::Withheld),
+            Visible::Readable(Err(fault)) => match fault {
+                RunFault::FailedAssertion(message) => Outcome::Refused(
+                    Reason::detailed(Detail::Handler(message.to_utf16())),
+                ),
+                RunFault::MissingRow | RunFault::ReadRefused => Outcome::Refused(Reason::new(ReasonClass::NotFound)),
+                RunFault::FuelExhausted | RunFault::ResourceLimit | RunFault::CallDepth => Outcome::Refused(Reason::new(ReasonClass::Budget)),
+                RunFault::WriteRefused(_) | RunFault::PolicyUnavailable => Outcome::Refused(Reason::new(ReasonClass::Policy)),
+                _ => Outcome::Fault,
+            },
+            Visible::Refused => Outcome::Undisclosed,
         };
         let fuel = match visible.fuel {
             Visible::Readable(fuel) => Some(fuel),
@@ -886,9 +888,9 @@ fn execute(
     let joined = profile.is_some_and(|row| boolean(row, JOINED));
     let mut control = snapshot.control().clone();
     let mut edits = RowWrites::default();
-    let refusal = |reason| {
+    let refusal = |outcome| {
         Ok((
-            receipt(Outcome::Refused(reason), None),
+            receipt(outcome, None),
             RowWrites::default(),
         ))
     };
@@ -899,13 +901,13 @@ fn execute(
     if matches!(request.action, AddOption { .. } | RemoveOption(_) | Reset)
         && snapshot.host() != actor
     {
-        return refusal(Refusal::HostOnly);
+        return refusal(Outcome::Refused(Reason::new(ReasonClass::Policy)));
     }
     let mut reply = receipt(Outcome::Accepted, None);
     match request.action {
         Join | Leave => {
             let Some(profile) = profile else {
-                return refusal(Refusal::ProfileUnavailable);
+                return refusal(Outcome::Refused(Reason::new(ReasonClass::NotFound)));
             };
             let mut profile = profile.clone();
             let joining = request.action == Join;
@@ -917,7 +919,7 @@ fn execute(
         }
         ClaimHost => {
             if !joined {
-                return refusal(Refusal::JoinBeforeClaiming);
+                return refusal(Outcome::Refused(Reason::new(ReasonClass::Policy)));
             }
             control.fields.insert(HOST.0, Stored::Int(actor.0.into()));
         }
@@ -957,13 +959,13 @@ fn execute(
         }
         Clear(option) => {
             if profile.is_none() {
-                return refusal(Refusal::ProfileUnavailable);
+                return refusal(Outcome::Refused(Reason::new(ReasonClass::NotFound)));
             }
             if let Some(prior) = prior_vote(snapshot, actor, option) {
                 let mut machine =
                     Interpreter::new(plan, labels, snapshot.clearance(labels, actor, request.at));
                 if !machine.can_read(prior.labels.existence) {
-                    return refusal(Refusal::Withheld);
+                    return refusal(Outcome::Undisclosed);
                 }
                 machine.world.context.insert(
                     ContextValue::Principal,
@@ -1311,22 +1313,14 @@ fn receipt(outcome: Outcome, fuel: Option<u64>) -> Receipt {
 }
 
 fn encode_receipt(receipt: &Receipt) -> EventOutcome {
-    let fuel = receipt
-        .visible_fuel
-        .map(|fuel| fuel.to_le_bytes().to_vec())
-        .unwrap_or_default();
     match &receipt.outcome {
-        Outcome::Accepted => EventOutcome::Accepted(fuel),
-        Outcome::Refused(reason) => {
-            let reason = match reason {
-                Refusal::Fault(fault) => format!("Fault:{fault}"),
-                other => format!("{other:?}:"),
-            };
-            let fuel = receipt
-                .visible_fuel
-                .map(|fuel| fuel.to_string())
-                .unwrap_or_default();
-            EventOutcome::Refused(RefusalReason::Refused(format!("{fuel}:{reason}")))
+        Outcome::Accepted => EventOutcome::Accepted(receipt.visible_fuel
+            .map(|fuel| fuel.to_le_bytes().to_vec()).unwrap_or_default()),
+        Outcome::Refused(reason) => EventOutcome::Refused(RefusalReason::Denied(reason.clone())),
+        Outcome::Fault => EventOutcome::Refused(RefusalReason::Fault),
+        Outcome::Undisclosed => {
+            assert_eq!(receipt.visible_fuel, None);
+            EventOutcome::Refused(RefusalReason::Undisclosed)
         }
     }
 }
@@ -1337,24 +1331,19 @@ fn decode_receipt(stored: &EventOutcome) -> Receipt {
             let fuel = bytes.as_slice().try_into().ok().map(u64::from_le_bytes);
             receipt(Outcome::Accepted, fuel)
         }
-        EventOutcome::Refused(RefusalReason::Refused(encoded)) => {
-            let mut parts = encoded.splitn(3, ':');
-            let fuel = parts.next().unwrap().parse().ok();
-            let reason = match parts.next().unwrap() {
-                "JoinBeforeVoting" => Refusal::JoinBeforeVoting,
-                "JoinBeforeClaiming" => Refusal::JoinBeforeClaiming,
-                "ProfileUnavailable" => Refusal::ProfileUnavailable,
-                "HostOnly" => Refusal::HostOnly,
-                "OptionUnavailable" => Refusal::OptionUnavailable,
-                "PrincipalMismatch" => Refusal::PrincipalMismatch,
-                "Withheld" => Refusal::Withheld,
-                "Fault" => Refusal::Fault(parts.next().unwrap().to_owned()),
-                _ => unreachable!("encoded by fixture"),
-            };
-            receipt(Outcome::Refused(reason), fuel)
-        }
-        other => receipt(Outcome::Refused(Refusal::Fault(format!("{other:?}"))), None),
+        EventOutcome::Refused(reason) => declined(reason.clone().disposition()),
+        EventOutcome::Invocation { .. } => panic!("Unexpected browser receipt"),
     }
+}
+
+fn declined(disposition: Disposition) -> Receipt {
+    let outcome = match disposition {
+        Disposition::Refused { reason } => Outcome::Refused(reason),
+        Disposition::Fault => Outcome::Fault,
+        Disposition::Undisclosed => Outcome::Undisclosed,
+        other => panic!("unexpected disposition {other:?}"),
+    };
+    receipt(outcome, None)
 }
 
 fn snapshot(

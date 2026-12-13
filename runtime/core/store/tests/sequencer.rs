@@ -9,6 +9,7 @@ use commonfabric_core_ir::plan::{
     OrderColumn, OrderKey, ProfileHash, RefKind, RelationDef, RelationId, RelationSource, RowKind,
     Scope, SearchIndexId, StorageClass, TypeDef, TypeId, executable_hash,
 };
+use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
     binding::{Error, ReferenceLabels, Result, Row, RowLabels, Store},
     log::{
@@ -308,6 +309,91 @@ fn dirty_refusal(ingress: u64, outcome: EventOutcome) -> EventOverlay {
     overlay
 }
 
+#[test]
+fn t_call_8_durable_not_found_rejects_row_detail() {
+    use commonfabric_core_store::schema::outcome::{Detail, Reason};
+    let reason = Reason::new(ReasonClass::NotFound);
+    let encoded = rmp_serde::to_vec(&reason).unwrap();
+    assert_eq!(rmp_serde::from_slice::<Reason>(&encoded).unwrap(), reason);
+    let malformed =
+        rmp_serde::to_vec(&(ReasonClass::NotFound, Some(Detail::Row([7; 32])))).unwrap();
+    assert!(rmp_serde::from_slice::<Reason>(&malformed).is_err());
+}
+
+#[test]
+fn t_call_23_replay_skips_refused_invocations_and_retains_their_receipts() {
+    use commonfabric_core_store::schema::outcome::{Detail, Disposition, Outcome, Reason, Shown};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let mut store = installed(&path);
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let invocation = |disposition, applied| EventOutcome::Invocation {
+        receipt: Box::new(Outcome {
+            event: Some(vec![1]),
+            request: Some(7),
+            generation: 0,
+            disposition,
+        }),
+        applied,
+    };
+    let thrown = Reason::detailed(Detail::Handler(vec![0xd800, 58, 0]));
+    let refused = |reason| invocation(Disposition::Refused { reason }, false);
+    let mut run = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let mut overlay = dirty_refusal(event.ingress, refused(thrown.clone()));
+        if event.ingress >= 2 {
+            let disposition = if event.ingress == 2 {
+                Disposition::Committed {
+                    positions: Default::default(),
+                    result: Shown::Value(Value::Unit),
+                    minted: vec![],
+                }
+            } else {
+                Disposition::Undisclosed
+            };
+            overlay.commit_decision = invocation(disposition, true);
+            overlay.version_guards.push((RELATION, id(1), Some(1)));
+        }
+        Ok(overlay)
+    };
+    let report = seq
+        .submit(
+            vec![event(1), event(2), event(3)],
+            &mut run,
+            BatchOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        (report.accepted, report.refused, report.handler_row_writes),
+        (0, 3, 0)
+    );
+    assert_eq!(
+        report.outcomes,
+        [
+            (1, refused(thrown)),
+            (2, refused(Reason::new(ReasonClass::Guard))),
+            (3, invocation(Disposition::Undisclosed, false)),
+        ]
+    );
+    assert_eq!(stored_outcomes(&path), report.outcomes);
+    let mut dest = installed(&dir.path().join("replay"));
+    let mut replay = Sequencer::open(&mut dest, BatchLimits::default()).unwrap();
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let replayed = replay.replay_batch(
+                snapshot,
+                0,
+                1,
+                &mut |_, _, _| panic!("Refused handler ran"),
+                BatchOptions::default(),
+            )?;
+            assert_eq!(replayed.outcomes, report.outcomes);
+            Ok(())
+        })
+        .unwrap();
+}
+
 fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay> {
     let mut overlay = accepted();
     match event.ingress {
@@ -329,13 +415,13 @@ fn mixed(event: &QueuedEvent, view: &mut OverlayView<'_>) -> Result<EventOverlay
             overlay.version_guards.push((RELATION, id(2), Some(999)));
         }
         5 => overlay = dirty_refusal(5, EventOutcome::Accepted(vec![])),
-        6 => {
+        6 => overlay = dirty_refusal(6, EventOutcome::Refused(RefusalReason::Fault)),
+        7 => {
             overlay = dirty_refusal(
-                6,
-                EventOutcome::Refused(RefusalReason::Fault("trap".into())),
+                7,
+                EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget)),
             )
         }
-        7 => overlay = dirty_refusal(7, EventOutcome::Refused(RefusalReason::OutOfFuel)),
         8 => {
             assert_eq!(
                 view.get(RELATION, &id(1))?.unwrap().fields[&1],
@@ -360,7 +446,7 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
     let mut sequential_store = installed(&sequential_path);
     let mut check = |event: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
         if event.ingress == 5 {
-            Err(RefusalReason::CommitCheck("policy".into()))
+            Err(RefusalReason::class(ReasonClass::Policy))
         } else {
             Ok(())
         }
@@ -394,16 +480,19 @@ fn batch_matches_sequential_effects_with_versions_assigned_per_partition_batch()
     assert_eq!(
         &report.outcomes[2..6],
         &[
-            (4, EventOutcome::Refused(RefusalReason::VersionGuard)),
+            (
+                4,
+                EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
+            ),
             (
                 5,
-                EventOutcome::Refused(RefusalReason::CommitCheck("policy".into()))
+                EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
             ),
+            (6, EventOutcome::Refused(RefusalReason::Fault)),
             (
-                6,
-                EventOutcome::Refused(RefusalReason::Fault("trap".into()))
+                7,
+                EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
             ),
-            (7, EventOutcome::Refused(RefusalReason::OutOfFuel)),
         ]
     );
     assert!(report.outbox.is_empty());
@@ -507,7 +596,7 @@ fn version_guards_require_an_unchanged_pre_batch_observation() {
             BatchOptions::default(),
         )
         .unwrap();
-    let refused = EventOutcome::Refused(RefusalReason::VersionGuard);
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard));
     assert_eq!(
         report.outcomes[4..8],
         [8, 9, 10, 11].map(|n| (n, refused.clone()))
@@ -557,7 +646,10 @@ fn version_guard_refuses_a_version_ahead_of_its_partition() {
         .unwrap();
     assert_eq!(
         report.outcomes,
-        [(2, EventOutcome::Refused(RefusalReason::VersionGuard))]
+        [(
+            2,
+            EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
+        )]
     );
     assert_eq!(rows(seq.store())[&RELATION][&id(1)], future);
 }
@@ -615,7 +707,7 @@ fn one_hundred_events_commit_with_one_sync_before_and_after_park() {
     }
 
     let mut sequencer = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
-    let refused = EventOutcome::Refused(RefusalReason::OutOfFuel);
+    let refused = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
     let report = sequencer
         .submit(
             vec![event(201)],
@@ -967,7 +1059,7 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
         }
         let mut check = |event: &QueuedEvent, _: &OverlayView<'_>, _: &EventOverlay| {
             if event.ingress == 3 {
-                Err(RefusalReason::CommitCheck("approval refused".into()))
+                Err(RefusalReason::class(ReasonClass::Policy))
             } else {
                 Ok(())
             }
@@ -1130,12 +1222,12 @@ fn logged_evidence_replays_across_plan_hashes_with_canonical_errors() {
     }
     assert_eq!(rows(chained.store()), rows(&store));
 
-    let mut verdict = EventOutcome::Refused(RefusalReason::OutOfFuel)
+    let mut verdict = EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget))
         .encode()
         .unwrap();
     let tag = verdict
-        .windows(9)
-        .position(|window| window == b"OutOfFuel")
+        .windows(6)
+        .position(|window| window == b"Budget")
         .unwrap();
     verdict[tag] = b'Z';
     let error = EventOutcome::decode(&verdict).unwrap_err();
@@ -1565,7 +1657,8 @@ fn derived_reads_flush_predecessors_and_only_final_derivation_is_durable() {
                         .extend([firing(1, 20, 102), firing(1, 10, 101)]);
                 }
                 if event.ingress == 3 {
-                    overlay.commit_decision = EventOutcome::Refused(RefusalReason::OutOfFuel);
+                    overlay.commit_decision =
+                        EventOutcome::Refused(RefusalReason::class(ReasonClass::Budget));
                 }
                 Ok(overlay)
             },

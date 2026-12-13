@@ -598,6 +598,7 @@ impl<'p> Machine<'p, '_, '_> {
                         .ok_or(RunFault::InvalidPlan)?;
                     (value, index, false)
                 }
+                Exit::InvalidValue => return Err(RunFault::InvalidValue.into()),
                 Exit::Fault { reason } => {
                     let reason = self.arg(frame, *reason)?;
                     self.branch_on()?;

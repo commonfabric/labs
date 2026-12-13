@@ -443,7 +443,11 @@ describe("events", () => {
         { kind: "Text" },
       ]),
     );
-    const refused = { kind: "Refused", event: 42, reason: "denied" } as const;
+    const refused = {
+      kind: "Refused",
+      event: 42,
+      reason: { class: "policy" },
+    } as const;
     expect(
       renderer.apply([
         setHole(1, 0, "unmounted"),
