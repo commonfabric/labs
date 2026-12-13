@@ -11,6 +11,7 @@
 
 mod delegation;
 mod did;
+pub mod releases;
 pub use delegation::*;
 
 use fips204::{
@@ -60,6 +61,10 @@ pub enum IdentityError {
     /// Noncanonical, unauthorized, expired, or revoked statement.
     #[error("invalid delegation or revocation")]
     InvalidDelegation,
+
+    /// Malformed or discontinuous publication or upgrade record.
+    #[error("invalid release statement")]
+    InvalidStatement,
 
     /// The identifier failed canonical peer method 3 parsing.
     #[error("invalid ML-DSA-65 DID")]

@@ -1,7 +1,7 @@
 //! Signed authority follows a chain from the source of access to the signer.
 //! All times are Unix milliseconds. Expiry is exclusive.
 
-mod wire;
+pub(crate) mod wire;
 
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-js"))]
 use crate::SigningKey;

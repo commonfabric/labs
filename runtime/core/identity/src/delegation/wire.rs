@@ -8,8 +8,8 @@ use crate::{DID_LEN, PRINCIPAL_SIGNATURE_LEN};
 const DELEGATION: &[u8] = b"cf-row/delegation\0";
 const REVOCATION: &[u8] = b"cf-row/revocation\0";
 const SCOPE: &[u8] = b"cf-row/scope\0";
-const MAX_ITEMS: usize = 65_536;
-const MAX_BYTES: usize = 16 * 1024 * 1024 + 64;
+pub(crate) const MAX_ITEMS: usize = 65_536;
+pub(crate) const MAX_BYTES: usize = 16 * 1024 * 1024 + 64;
 
 fn sorted<T: Ord>(items: &[T]) -> bool {
     items.len() <= MAX_ITEMS && items.windows(2).all(|pair| pair[0] < pair[1])
@@ -98,7 +98,7 @@ impl Scope {
     }
 }
 
-fn signed(mut bytes: Vec<u8>, proof: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn signed(mut bytes: Vec<u8>, proof: &[u8]) -> Result<Vec<u8>> {
     if proof.len() != PRINCIPAL_SIGNATURE_LEN || bytes.len() + proof.len() > MAX_BYTES {
         return Err(Invalid);
     }
@@ -230,31 +230,31 @@ impl Revocation {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(crate) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8], domain: &[u8]) -> Result<Self> {
+    pub(crate) fn new(bytes: &'a [u8], domain: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(Invalid);
         }
         Ok(Self(bytes.strip_prefix(domain).ok_or(Invalid)?))
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         let (value, rest) = self.0.split_at_checked(n).ok_or(Invalid)?;
         self.0 = rest;
         Ok(value)
     }
 
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub(crate) fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| Invalid)
     }
 
-    fn byte(&mut self) -> Result<u8> {
+    pub(crate) fn byte(&mut self) -> Result<u8> {
         Ok(self.fixed::<1>()?[0])
     }
 
-    fn flag(&mut self) -> Result<bool> {
+    pub(crate) fn flag(&mut self) -> Result<bool> {
         match self.byte()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -262,20 +262,23 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn did(&mut self) -> Result<MlDsa65Did> {
+    pub(crate) fn did(&mut self) -> Result<MlDsa65Did> {
         str::from_utf8(self.take(DID_LEN)?)
             .map_err(|_| Invalid)?
             .parse()
     }
 
-    fn count(&mut self) -> Result<usize> {
+    pub(crate) fn count(&mut self) -> Result<usize> {
         let n = u32::from_le_bytes(self.fixed()?) as usize;
         (n <= MAX_ITEMS && n <= self.0.len())
             .then_some(n)
             .ok_or(Invalid)
     }
 
-    fn list<T>(&mut self, item: impl Fn(&mut Self) -> Result<T>) -> Result<Option<Vec<T>>> {
+    pub(crate) fn list<T>(
+        &mut self,
+        item: impl Fn(&mut Self) -> Result<T>,
+    ) -> Result<Option<Vec<T>>> {
         if !self.flag()? {
             return Ok(None);
         }
@@ -285,7 +288,7 @@ impl<'a> Reader<'a> {
             .map(Some)
     }
 
-    fn proof(self) -> Result<Vec<u8>> {
+    pub(crate) fn proof(self) -> Result<Vec<u8>> {
         if self.0.len() != PRINCIPAL_SIGNATURE_LEN {
             return Err(Invalid);
         }

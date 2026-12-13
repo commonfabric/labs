@@ -420,6 +420,7 @@ fn memory_readers_share_a_private_deployment_database_without_files() {
             Ok(())
         })
         .unwrap();
+    follow::memory_round_trip();
     assert!(files(Path::new(".")).is_empty());
     store.park().unwrap();
     other.park().unwrap();
@@ -874,3 +875,6 @@ fn ordinary_batches_keep_provenance_on_the_delegated_event_only() {
     }
     assert_eq!(store.event_provenance(ids[1].1).unwrap(), Some(proof));
 }
+
+#[path = "space_transactions/follow.rs"]
+mod follow;

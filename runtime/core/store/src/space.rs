@@ -1,6 +1,7 @@
 //! Persists space-instance calls and their authority in the batch transaction.
 
 mod delegation;
+pub mod follow;
 mod genesis;
 
 pub use genesis::Genesis;
@@ -112,6 +113,7 @@ pub struct SpaceTransaction<'a, 'db> {
     pub writer: &'a Writer<'db>,
     pub positions: &'a SpacePositions,
     event: &'a SpaceEvent<'a>,
+    batch_time_ms: i64,
 }
 
 pub(crate) type Settlement<'a> =
@@ -155,6 +157,7 @@ impl Sequencer<'_> {
             .coarse_time_ms
             .max(self.coarse_time_ms())
             .max(event.now_ms);
+        let batch_time_ms = options.coarse_time_ms;
         let plane = options.write_plane.take();
         let provenance = event.provenance.cloned();
         let ingress = admission.ingress();
@@ -181,6 +184,7 @@ impl Sequencer<'_> {
                         writer,
                         positions,
                         event,
+                        batch_time_ms,
                     };
                     if let Some(review) = event.review {
                         tx.consume(review)?;
