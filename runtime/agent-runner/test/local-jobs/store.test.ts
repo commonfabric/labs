@@ -1210,7 +1210,7 @@ describe("local-jobs/store", () => {
           ok: false,
           child: { childRunId: shaped },
           code: shaped,
-          outputs: { note: [`card ${CARD}`] },
+          outputs: { note: [`card ${CARD}`], cards: { [CARD]: "spare" } },
           error: `refused ${CARD}`,
         });
         store.report(job.id, "receipt", {
@@ -1253,6 +1253,7 @@ describe("local-jobs/store", () => {
             `pay with ${DESCRIBED}`,
             `the card ${DESCRIBED}`,
             `result names ${DESCRIBED}`,
+            `"cards\\":{\\"${DESCRIBED}\\":\\"spare`,
           ]
         ) {
           expect([text, stored.includes(text)]).toEqual([text, true]);

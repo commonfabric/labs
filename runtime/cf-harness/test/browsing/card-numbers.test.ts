@@ -2,9 +2,12 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
 import {
-  cardNumbersDescribedJson,
   cardNumbersIn,
   describeCardNumbers,
+  describedAsStored,
+  holdsIdentifier,
+  type KeptFields,
+  NO_KEPT_FIELDS,
   replaceCardNumbers,
 } from "../../src/browsing/card-numbers.ts";
 
@@ -125,25 +128,88 @@ describe("card-numbers", () => {
     });
   });
 
-  describe("cardNumbersDescribedJson()", () => {
-    it("returns indented JSON with each card number described in every string at any depth, and keys, other values and other numbers as they are", () => {
+  describe("describedAsStored()", () => {
+    const DESCRIBED = "[the payment card number the person wrote, ending 1111]";
+
+    it("returns the value with each card number described in every string and field name at any depth, and other strings, names and values as they are", () => {
       const value = {
         "4111111111111111": [{ text: "pay with 4111 1111 1111 1111" }],
         turn: 4111111111111111,
         order: "order 1234 5678",
+        at: new Date(0),
+        absent: undefined,
+        none: null,
       };
 
-      expect(JSON.parse(cardNumbersDescribedJson(value))).toEqual({
-        "4111111111111111": [{
-          text:
-            "pay with [the payment card number the person wrote, ending 1111]",
-        }],
+      expect(describedAsStored(value)).toEqual({
+        [DESCRIBED]: [{ text: `pay with ${DESCRIBED}` }],
         turn: 4111111111111111,
         order: "order 1234 5678",
+        at: "1970-01-01T00:00:00.000Z",
+        absent: undefined,
+        none: null,
       });
-      expect(cardNumbersDescribedJson({ order: "a" })).toBe(
-        '{\n  "order": "a"\n}',
-      );
+      expect(value).toHaveProperty("4111111111111111");
+    });
+
+    it("keeps every field of a record whose names are described by the same words, or are already those words", () => {
+      // Two card numbers that end in the same four digits.
+      const held = describedAsStored({
+        "4111 1111 1111 1111": "first",
+        "4242 4242 0004 1111": "second",
+        [DESCRIBED]: "third",
+      });
+
+      expect(held).toEqual({
+        [`${DESCRIBED} (2)`]: "first",
+        [`${DESCRIBED} (3)`]: "second",
+        [DESCRIBED]: "third",
+      });
+      expect(describedAsStored(held)).toEqual(held);
+    });
+
+    it("keeps as written the fields a rule keeps, the names within them included, and describes what else the same names hold", () => {
+      const kept: KeptFields = (field) =>
+        field === "id" ? true : field === "list" ? kept : NO_KEPT_FIELDS;
+      const id = "4111111111111111";
+
+      expect(
+        describedAsStored({
+          id: { [id]: id },
+          list: [{ id, text: id }],
+          other: { id },
+        }, kept),
+      ).toEqual({
+        id: { [id]: id },
+        list: [{ id, text: DESCRIBED }],
+        other: { id: DESCRIBED },
+      });
+    });
+  });
+
+  describe("holdsIdentifier()", () => {
+    it("returns `true` for a field that names an id, a reference, a key, a digest or a path, and `false` for one that names words", () => {
+      for (
+        const field of [
+          "id",
+          "runId",
+          "toolCallIds",
+          "call_id",
+          "runRef",
+          "proposalDigest",
+          "ownerKey",
+          "artifactPath",
+          "artifactRoot",
+          "currentDir",
+        ]
+      ) {
+        expect(holdsIdentifier(field)).toBe(true);
+      }
+      for (
+        const field of ["text", "content", "task", "valid", "paid", "monkey"]
+      ) {
+        expect(holdsIdentifier(field)).toBe(false);
+      }
     });
   });
 

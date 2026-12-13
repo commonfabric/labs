@@ -12,8 +12,8 @@
  * follow-up when it ends with a recorded run. Pending messages receive their
  * outcome before the terminal event, which is always the job's last event.
  *
- * The database holds no payment card number: each string the store writes has
- * each number in it replaced, as it is written, by words that show only its
+ * The database holds no payment card number: each string and field name the
+ * store writes has each number in it replaced, as it is written, by words that show only its
  * last four digits, but for the fields that hold ids, tokens, digests, codes
  * and labels ({@link KEPT_AS_WRITTEN}), and the store so describes, the first
  * time it opens a database, which it records in `passes`, each number that a
@@ -56,6 +56,10 @@ import { sha256 as sha256Hash } from "@noble/hashes/sha2.js";
 import {
   cardNumbersIn,
   describeCardNumbers,
+  describedAsStored,
+  describedRecordOf,
+  holdsIdentifier,
+  type KeptFields,
 } from "@commonfabric/cf-harness/browsing/card-numbers";
 import { declaresBrowsingSessions } from "@commonfabric/cf-harness/browsing/host-sessions";
 
@@ -2077,19 +2081,24 @@ export class LocalJobStore {
 }
 
 /**
- * A tree of the fields whose strings the store writes as they are: `true` for
- * a field kept whole, and a tree for a record some of whose fields are. What a
- * tree names applies to every element of an array.
+ * A tree of fields the store writes as they are: `true` for a field kept
+ * whole, and a tree for a record some of whose fields are.
  */
-interface KeptFields {
-  readonly [field: string]: true | KeptFields;
+interface KeptTree {
+  readonly [field: string]: true | KeptTree;
 }
+
+/** The rule that keeps the fields `tree` names. */
+const keptBy = (tree: KeptTree): KeptFields => (field) => {
+  const within = tree[field];
+  return within === true || keptBy(within ?? {});
+};
 
 /**
  * The fields of what the store writes as JSON that hold ids, tokens, digests,
  * codes or labels, whose strings it writes as they are. Every other string
- * of that JSON, at any depth, and the words of a message and of a want's
- * grant, have each payment card number described as they are written
+ * and field name of that JSON, at any depth, and the words of a message and of
+ * a want's grant, have each payment card number described as they are written
  * ({@link describeCardNumbers}): a request's task, instructions and screen,
  * its `context` but for the command host's ids, a message's words and
  * attachments, every event's text, outputs, errors and evidence, a job's
@@ -2099,13 +2108,13 @@ interface KeptFields {
  * they are too.
  */
 // SPEC-PENDING https://github.com/commonfabric/specs/pull/126
-const KEPT_AS_WRITTEN: { request: KeptFields; record: KeptFields } = {
+const KEPT_AS_WRITTEN = {
   /**
    * Of a job's request, or a message's attachments: the addresses of the
    * pieces it holds, the spaces' routes, the mounts, image bytes, and the
    * command host's ids for the job's scope, wants and person.
    */
-  request: {
+  request: keptBy({
     inputs: true,
     foreignSpaces: true,
     hostMounts: true,
@@ -2117,37 +2126,34 @@ const KEPT_AS_WRITTEN: { request: KeptFields; record: KeptFields } = {
       directCommand: true,
       standingGrants: { want: true },
     },
-  },
+  }),
 
   /**
-   * Of an event's body, or a job's report: the ids of runs, subagents,
-   * sessions, commands, messages, jobs, passages and scopes, a site, the
-   * consent an action rested on, the codes of an error, labels and digests,
-   * and where a run's artifacts are.
+   * Of an event's body, or a job's report: its own fields that
+   * {@link holdsIdentifier} names, as a run's files keep them, and the ids of
+   * runs, subagents, sessions, commands, messages and scopes, a site, the
+   * consent an action rested on, the codes of an error, and labels.
    */
-  record: {
-    id: true,
-    run: true,
-    subagent: true,
-    child: true,
-    session: true,
-    command: true,
-    key: true,
-    jobId: true,
-    ref: true,
-    scope: true,
-    site: true,
-    consent: true,
-    code: true,
-    hostCode: true,
-    errorCode: true,
-    label: true,
-    resultLabel: true,
-    proposalDigest: true,
-    actionDigest: true,
-    runRef: true,
-  },
-};
+  record: (field) => holdsIdentifier(field) || RECORD_FIELDS(field),
+} satisfies Record<string, KeptFields>;
+
+/** The rest of {@link KEPT_AS_WRITTEN}'s fields of an event or a report. */
+const RECORD_FIELDS = keptBy({
+  run: true,
+  subagent: true,
+  child: true,
+  session: true,
+  command: true,
+  key: true,
+  scope: true,
+  site: true,
+  consent: true,
+  code: true,
+  hostCode: true,
+  errorCode: true,
+  label: true,
+  resultLabel: true,
+});
 
 /**
  * The digest of an intent minted over `text`: the SHA-256, in hex, of the
@@ -2157,35 +2163,6 @@ const KEPT_AS_WRITTEN: { request: KeptFields; record: KeptFields } = {
  */
 const promptDigestOf = (text: string): string =>
   encodeHex(sha256(new TextEncoder().encode(describeCardNumbers(text))));
-
-/**
- * `value` as the store writes it: each payment card number described in every
- * string it holds, at any depth, but in the fields `kept` names.
- */
-// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
-const describedAsStored = (value: unknown, kept: KeptFields = {}): unknown =>
-  typeof value === "string"
-    ? describeCardNumbers(value)
-    : Array.isArray(value)
-    ? value.map((held) => describedAsStored(held, kept))
-    : isObjectNotArray(value)
-    ? describedRecordOf(value, kept)
-    : value;
-
-/** Like {@link describedAsStored}, for a record. */
-const describedRecordOf = (
-  record: Readonly<Record<string, unknown>>,
-  kept: KeptFields,
-): Record<string, unknown> =>
-  Object.fromEntries(
-    Object.entries(record).map(([field, held]) => {
-      const within = kept[field];
-      return [
-        field,
-        within === true ? held : describedAsStored(held, within ?? {}),
-      ];
-    }),
-  );
 
 /**
  * The person's words in a request that the store keeps as written while its

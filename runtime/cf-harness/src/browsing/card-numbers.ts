@@ -4,6 +4,8 @@
  * a locked-down session's site enters it.
  */
 
+import { isObjectNotArray } from "@commonfabric/js-values/types";
+
 /** A digit, written in ASCII or in fullwidth form. */
 const DIGIT = "[0-9\\uff10-\\uff19]";
 
@@ -142,17 +144,76 @@ export const describeCardNumbers = (text: string): string =>
   replaceCardNumbers(text, (digits) => `[${describeCardNumber(digits)}]`);
 
 /**
- * `value` as indented JSON, with each payment card number described in every
- * string it holds ({@link describeCardNumbers}), for a file that may outlive
- * the run: the run's models read the words as given, and its files hold no
- * number.
+ * Which fields of a record are stored as they are: `true` for one kept whole,
+ * the names of any fields within it included, and for any other the rule for
+ * the fields of what it holds. Each element of an array is stored by the
+ * array's rule.
  */
-export const cardNumbersDescribedJson = (value: unknown): string =>
-  JSON.stringify(
-    value,
-    (_key, held) => typeof held === "string" ? describeCardNumbers(held) : held,
-    2,
+export type KeptFields = (field: string) => true | KeptFields;
+
+/** The rule that keeps no field. */
+export const NO_KEPT_FIELDS: KeptFields = () => NO_KEPT_FIELDS;
+
+/** The names of fields that hold an identifier, of which some share an end. */
+const IDENTIFIER_FIELD =
+  /^(?:id|ref|token|path|cwd|browsingScope|browsingRun|harnessHomeIdentity)$|(?:_id|Id|Ids|Ref|Key|Digest|Path|Dir|Root)$/;
+
+/**
+ * Whether the records this repository writes name with `field` only an
+ * identifier that code chose or a host gave: an id, a reference, a token, a
+ * digest, a key or a path, whose reader needs it exactly as it was. One may
+ * be shaped like a payment card number, such as a run's id in digits alone.
+ */
+export const holdsIdentifier = (field: string): boolean =>
+  IDENTIFIER_FIELD.test(field);
+
+/**
+ * `value` as it is stored as JSON: each payment card number described, in
+ * every string it holds and every name of a field, at any depth, but in the
+ * fields `kept` keeps. An object that says with `toJSON()` what JSON holds of
+ * it is described as that.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/126
+export const describedAsStored = (
+  value: unknown,
+  kept: KeptFields = NO_KEPT_FIELDS,
+): unknown =>
+  typeof value === "string"
+    ? describeCardNumbers(value)
+    : Array.isArray(value)
+    ? value.map((held) => describedAsStored(held, kept))
+    : !isObjectNotArray(value)
+    ? value
+    : typeof value.toJSON === "function"
+    ? describedAsStored(value.toJSON(), kept)
+    : describedRecordOf(value, kept);
+
+/**
+ * Like {@link describedAsStored}, for a record. Two names that are described
+ * by the same words are told apart by a number after the second.
+ */
+export const describedRecordOf = (
+  record: Readonly<Record<string, unknown>>,
+  kept: KeptFields,
+): Record<string, unknown> => {
+  const names = new Set(
+    Object.keys(record).filter((field) => cardNumbersIn(field).length === 0),
   );
+  return Object.fromEntries(
+    Object.entries(record).map(([field, held]) => {
+      const described = describeCardNumbers(field);
+      let name = described;
+      if (described !== field) {
+        for (let copy = 2; names.has(name); copy++) {
+          name = `${described} (${copy})`;
+        }
+        names.add(name);
+      }
+      const within = kept(field);
+      return [name, within === true ? held : describedAsStored(held, within)];
+    }),
+  );
+};
 
 /**
  * `text` with each payment card number in it replaced by what `replace`

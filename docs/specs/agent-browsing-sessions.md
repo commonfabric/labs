@@ -580,54 +580,61 @@ gains a source that a declassifier reports as missing today.
       ends: the standing grant's end, or the run's.
     - Every copy of the person's words that the harness or the runner stores
       holds the reference, or words that show only the last four digits. The
-      files a run writes under its run root, its transcript and run state among
-      them, and a task given to the model by file hold what its models were
-      given with each other number so described, though a model of a job that
-      does not browse reads the words as written; a run continued or resumed
-      from those files reads the descriptions. A job's structured result is its
-      model's own output, which reaches the job's caller as the model gave it:
-      the harness writes it to a file in the conversation's workspace, and the
-      runner removes that file as the job's run ends, once it has read it, so no
-      later job's model reads it. The runner describes each number so in every
-      string it writes to its database, as it writes it: a job's request, its
-      `context` included, each message and its attachments, each want's grant
-      words, the text, outputs, errors and receipts of every event, their
-      evidence included, and a job's result and report. It writes as they are
-      only the fields that hold ids, tokens, digests, codes or labels, which one
-      list in its store names: a request's inputs, the routes of its spaces, its
-      mounts, its image bytes and the command host's ids in its `context`; and
-      of an event or a report, the ids of runs, subagents, sessions, commands,
-      messages, jobs, passages and scopes, a site, the consent an action rested
-      on, error codes, labels, digests, and where a run's artifacts are. The
-      first time it opens a database, which it records there, it so describes
-      each number that a row an older runner wrote holds, and retakes the digest
-      of each intent that runner minted over the words as they then hold them.
-      So a number that a page showed back is described in a receipt or a passage
-      too. The runner keeps as written, only in its process's memory, the
-      person's words that a consent can hold, a job's task and standing grant's
-      words and a message's words, and the instructions given with a job or a
-      message, which no consent covers, from when it accepts them until the job
-      that holds them ends, however it ends, since the harness is given the
-      number through them. It keeps no screen, attachment, model output or
-      result so. Of a want's latest grant words it keeps, while the want is
-      live, only an HMAC under a key it generates when it starts and holds only
-      in memory. A follow-up is given the earlier job's request as the database
-      holds it, whenever it opens, since no consent of the follow-up covers
-      those words. A job that outlives the process, queued or running across a
-      restart, runs with no number to enter, so its card entry fails closed. An
-      intent's digest is of the words with each number so described. A request
-      or message sent again is compared as written where the runner holds both
-      sides so, since two numbers can end in the same digits, and as described
-      where it holds one only so, as after a restart; a job's standing grant is
-      compared with the want's latest grant by their HMAC while the runner holds
-      both so, and as described otherwise. A listing of jobs by a value of their
-      `context` matches the value as given or as described, so two values shaped
-      like card numbers that end in the same four digits match the same jobs:
-      the runner describes a `context`, which models are shown as the person's
-      screen, but for the command host's ids. The job API hands out jobs,
-      messages and events as the database holds them, so it hands out no number.
-      The browser host's stream alone carries a number the person wrote, into
-      the field it is entered in.
+      files a run writes of itself under its run root, its transcript and run
+      state among them, and a task given to the model by file hold what its
+      models were given with each other number so described, though a model of a
+      job that does not browse reads the words as written; a run continued or
+      resumed from those files reads the descriptions. Those files keep as they
+      are the fields that name an identifier, such as a run's id, a tool call's
+      id, a digest or a path (`holdsIdentifier()` in `card-numbers.ts`), at any
+      depth, or, in a tool's output, among its own fields alone. A job's
+      structured result is its model's own output, which reaches the job's
+      caller as the model gave it: the harness writes it to a file in the
+      conversation's workspace, and the runner removes that file as the job's
+      run ends, once it has read it, so no later job's model reads it. The
+      runner describes each number so in every string it writes to its database,
+      as it writes it: a job's request, its `context` included, each message and
+      its attachments, each want's grant words, the text, outputs, errors and
+      receipts of every event, their evidence included, and a job's result and
+      report. It writes as they are only the fields that hold ids, tokens,
+      digests, codes or labels, which its store names in one place, with the
+      same `holdsIdentifier()` for the fields of an event or a report: a
+      request's inputs, the routes of its spaces, its mounts, its image bytes
+      and the command host's ids in its `context`; and of an event or a report,
+      the ids of runs, subagents, sessions, commands, messages, jobs, passages
+      and scopes, a site, the consent an action rested on, error codes, labels,
+      digests, and where a run's artifacts are. A number in a field's name is
+      described as one in a string is, with a number after it where the record
+      already has a field of that name. The first time it opens a database,
+      which it records there, it so describes each number that a row an older
+      runner wrote holds, and retakes the digest of each intent that runner
+      minted over the words as they then hold them. So a number that a page
+      showed back is described in a receipt or a passage too. The runner keeps
+      as written, only in its process's memory, the person's words that a
+      consent can hold, a job's task and standing grant's words and a message's
+      words, and the instructions given with a job or a message, which no
+      consent covers, from when it accepts them until the job that holds them
+      ends, however it ends, since the harness is given the number through them.
+      It keeps no screen, attachment, model output or result so. Of a want's
+      latest grant words it keeps, while the want is live, only an HMAC under a
+      key it generates when it starts and holds only in memory. A follow-up is
+      given the earlier job's request as the database holds it, whenever it
+      opens, since no consent of the follow-up covers those words. A job that
+      outlives the process, queued or running across a restart, runs with no
+      number to enter, so its card entry fails closed. An intent's digest is of
+      the words with each number so described. A request or message sent again
+      is compared as written where the runner holds both sides so, since two
+      numbers can end in the same digits, and as described where it holds one
+      only so, as after a restart; a job's standing grant is compared with the
+      want's latest grant by their HMAC while the runner holds both so, and as
+      described otherwise. A listing of jobs by a value of their `context`
+      matches the value as given or as described, so two values shaped like card
+      numbers that end in the same four digits match the same jobs: the runner
+      describes a `context`, which models are shown as the person's screen, but
+      for the command host's ids. The job API hands out jobs, messages and
+      events as the database holds them, so it hands out no number. The browser
+      host's stream alone carries a number the person wrote, into the field it
+      is entered in.
     - A continued run holds none of an earlier run's references, so the person
       writes the number again.
 

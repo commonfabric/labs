@@ -7,7 +7,12 @@ import {
   relative,
   resolve,
 } from "@std/path";
-import { cardNumbersDescribedJson } from "./browsing/card-numbers.ts";
+import {
+  describedAsStored,
+  holdsIdentifier,
+  type KeptFields,
+  NO_KEPT_FIELDS,
+} from "./browsing/card-numbers.ts";
 import type { HarnessRunState } from "./run-state.ts";
 import type { HarnessCellLabels } from "./contracts/cell-labels.ts";
 import type { HarnessCfcPolicySnapshot } from "./contracts/cfc-policy-snapshot.ts";
@@ -89,15 +94,50 @@ const resolveTranscriptPathWithinRunRoot = (
     : fallbackPath;
 };
 
+/**
+ * The fields of a run's records that hold what a caller or a model wrote, in
+ * which a name that means an identifier elsewhere may name anything.
+ */
+const WRITTEN_FIELDS: ReadonlySet<string> = new Set([
+  "extra",
+  "schema",
+  "toolInputSummary",
+]);
+
+/**
+ * What a run's records keep as it is: the identifiers, at any depth, that join
+ * one record to another and that a resumed or continued run reads back, and
+ * the image frames, which are paths and digests under the ids of tool outputs.
+ */
+const KEPT_IN_RECORDS: KeptFields = (field) =>
+  WRITTEN_FIELDS.has(field)
+    ? NO_KEPT_FIELDS
+    : holdsIdentifier(field) || field === "observedImageFrames" ||
+      KEPT_IN_RECORDS;
+
+/**
+ * What the file of a tool's output keeps as it is: the identifiers among the
+ * output's own fields. What those hold, a page or a person may have written.
+ */
+const KEPT_IN_TOOL_OUTPUT: KeptFields = (field) =>
+  holdsIdentifier(field) || NO_KEPT_FIELDS;
+
 // Artifacts such as run-state.json are the canonical audit and resume record and
 // are rewritten on every tool call. A crash partway through a plain truncating
 // write would leave a half-written file that breaks resume and corrupts the CFC
 // audit trail. Write to a sibling temp file and rename, which is atomic on the
 // same filesystem, so readers only ever observe a complete prior or new version.
-// Every string is written with each payment card number in it described, so a
-// run continued or resumed from these records reads the descriptions.
-const writeJsonFile = async (path: string, value: unknown): Promise<void> => {
-  const contents = `${cardNumbersDescribedJson(value)}\n`;
+// Every string but those `kept` keeps is written with each payment card number
+// in it described, so a run continued or resumed from these records reads the
+// descriptions.
+const writeJsonFile = async (
+  path: string,
+  value: unknown,
+  kept: KeptFields = KEPT_IN_RECORDS,
+): Promise<void> => {
+  const contents = `${
+    JSON.stringify(describedAsStored(value, kept), null, 2)
+  }\n`;
   const tempPath = `${path}.${crypto.randomUUID()}.tmp`;
   try {
     await Deno.writeTextFile(tempPath, contents);
@@ -420,7 +460,7 @@ export class FileSystemHarnessArtifactStore implements HarnessArtifactStore {
       directory,
       `${sanitizeArtifactName(`${String(outputId)}-${toolId}`)}.json`,
     );
-    await writeJsonFile(path, output);
+    await writeJsonFile(path, output, KEPT_IN_TOOL_OUTPUT);
     return path;
   }
 }

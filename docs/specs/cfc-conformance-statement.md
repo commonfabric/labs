@@ -1354,22 +1354,23 @@ Where the implementation departs from that text:
   model reads, where R-prompt and BD28 (§13.13.19.10) let those words reach
   every site a session contacts, and §13.13.19.7 and §13.13.19.11 let a research
   agent enter card details the person wrote anywhere. The runner writes no
-  number to its database: every string it writes there, but ids, tokens,
-  digests, codes and labels, holds each number only as its last four digits,
-  describing so, the first time it opens a database, each number that a row an
-  older runner wrote holds and retaking the digest of each intent that runner
-  minted over the words so described, and its job API hands out what the
+  number to its database: every string and field name it writes there, but ids,
+  tokens, digests, codes and labels, holds each number only as its last four
+  digits, describing so, the first time it opens a database, each number that a
+  row an older runner wrote holds and retaking the digest of each intent that
+  runner minted over the words so described, and its job API hands out what the
   database holds. It keeps the person's words as written only in its process's
   memory, for the job's run, and no screen, attachment, model output or result
-  so. The harness writes none to the files under a run's root or a task given by
-  file, describing each number there so, though a model of a job that does not
-  browse reads the words as given. A job's structured result reaches its caller
-  as the model gave it, and the runner removes the file the harness wrote it to
-  as the job's run ends. Only an elevated `fill` or `type` into a card-number
-  field (`cc-number`) of a locked-down session, on a page that loaded over
-  verified TLS, whose consent checker named a consent whose words hold the
-  number, enters it, under the label `anyOf(User(p), card-number)`, as BD37 of
-  commonfabric/specs#126 rules. This admits less than the specification.
+  so. The harness writes none to the files it keeps of a run or a task given by
+  file, describing each number there so but in ids, digests and paths, though a
+  model of a job that does not browse reads the words as given. A job's
+  structured result reaches its caller as the model gave it, and the runner
+  removes the file the harness wrote it to as the job's run ends. Only an
+  elevated `fill` or `type` into a card-number field (`cc-number`) of a
+  locked-down session, on a page that loaded over verified TLS, whose consent
+  checker named a consent whose words hold the number, enters it, under the
+  label `anyOf(User(p), card-number)`, as BD37 of commonfabric/specs#126 rules.
+  This admits less than the specification.
 - `state_need` and `start_browsing` release what a task needs of the person's
   data by §13.13.19.13 of
   [specs#125](https://github.com/commonfabric/specs/pull/125), which merged
