@@ -38,6 +38,7 @@ export async function openSession(
   headers: Record<string, string> = {},
   signers?: SessionSigners,
 ) {
+  const authority = new URL(origin).origin;
   const metadata = await (await fetch(origin + "/api/bootstrap")).json();
   const viewers = signers?.viewers ?? metadata.viewers;
   const instance = "hash" in target
@@ -63,7 +64,7 @@ export async function openSession(
     heldPlanHashes: [],
     includeChanges: false,
   };
-  const socket = connect(new URL("/ws", origin.replace(/^http/, "ws")));
+  const socket = connect(new URL(origin.replace(/^http/, "ws") + "/ws"));
   socket.binaryType = "arraybuffer";
   const next = () =>
     new Promise<MessageEvent>((resolve, reject) => {
@@ -76,7 +77,7 @@ export async function openSession(
     if (signers) {
       socket.send(await signers.proof(viewer, challenge.data));
     } else {
-      const auth = await fetch(origin + "/auth/dev/" + viewer, {
+      const auth = await fetch(authority + "/auth/dev/" + viewer, {
         method: "POST",
         headers: { ...headers, "content-type": "application/json" },
         body: challenge.data,
@@ -128,7 +129,7 @@ export function openLocalSession(
   target: { hash: string; rootViewId?: number },
   signers?: SessionSigners,
 ) {
-  const headers = { Origin: origin };
+  const headers = { Origin: new URL(origin).origin };
   return openSession(
     origin,
     viewer,

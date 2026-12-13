@@ -11,8 +11,9 @@ use commonfabric_core_server::auth::random_key;
 use commonfabric_core_server::{
     HostResult,
     auth::Auth,
+    config::{MultiConfig, Registration},
     exec_core::{Bootstrap, ExecSpaceCore},
-    http::{HttpConfig, PlanAssets, serve},
+    http::{HttpConfig, PlanAssets, serve, serve_multi},
     queue::{Space, SpaceConfig},
 };
 use commonfabric_core_store::{
@@ -156,32 +157,21 @@ fn install(
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> HostResult<()> {
-    let mut config: Json = serde_json::from_slice(&std::fs::read(
-        std::env::args().next_back().ok_or("Missing config")?,
-    )?)?;
-    let auth = Auth::new(
-        random_key().map_err(std::io::Error::other)?.verifying_key(),
-        [],
-        2,
-        Duration::from_secs(30),
-        1024,
-    )
-    .map_err(std::io::Error::other)?;
-    let paths: Vec<PathBuf> = serde_json::from_value(config["plans"].take())?;
-    let libraries: Vec<PathBuf> = serde_json::from_value(config["libraries"].take())?;
-    let plans = Arc::new(PlanAssets::with_libraries(&paths, &libraries)?);
-    let database = PathBuf::from(config["database"].as_str().ok_or("Missing database")?);
+/// Resolves the configured subjects against this launch's signers.
+fn bootstrap(
+    config: &mut Json,
+    auth: &Auth,
+    database: &std::path::Path,
+    source: &std::path::Path,
+) -> HostResult<Bootstrap> {
     let mut rows = Vec::new();
     let mut extended = Vec::new();
-    for mut row in config["bootstrap"]["rows"]
-        .take()
-        .as_array()
-        .ok_or("Missing rows")?
-        .iter()
-        .cloned()
-    {
+    let entries = config["bootstrap"].get_mut("rows").map(Json::take);
+    let entries: Vec<Json> = entries
+        .map(serde_json::from_value)
+        .transpose()?
+        .unwrap_or_default();
+    for mut row in entries {
         if let Some(i) = row["subject"].as_u64() {
             row["subject"] = Json::String(
                 auth.viewers()
@@ -199,8 +189,106 @@ async fn main() -> HostResult<()> {
     config["bootstrap"]["rows"] = Json::Array(rows);
     let seed: Bootstrap = serde_json::from_value(config["bootstrap"].take())?;
     if !extended.is_empty() {
-        install(&database, &paths[0], &extended, &auth.viewers()[0])?;
+        install(database, source, &extended, &auth.viewers()[0])?;
     }
+    Ok(seed)
+}
+
+async fn shutdown() {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .unwrap()
+        .recv()
+        .await;
+}
+
+/// All routes use one signer set and one live root directory.
+async fn linked(mut config: Json, auth: Auth) -> HostResult<()> {
+    let public = serde_json::from_value(config["static_dir"].take())?;
+    let installations = config["installations"].take();
+    let mut multi: MultiConfig = serde_json::from_value(serde_json::json!({
+        "spaces": [],
+        "plans_dir": config["plans_dir"],
+        "home_plan_hash": config["home_plan_hash"],
+        "home_bootstrap": config["home_bootstrap"],
+    }))?;
+    for mut entry in installations
+        .as_array()
+        .ok_or("Missing installations")?
+        .iter()
+        .cloned()
+    {
+        let settings = &mut entry["settings"];
+        let sqlite_path: PathBuf = serde_json::from_value(settings["database"].take())?;
+        let source: PathBuf = serde_json::from_value(settings["plans"][0].take())?;
+        let seed = bootstrap(settings, &auth, &sqlite_path, &source)?;
+        // The native directory shares one bootstrap across registrations.
+        // Input IDs are plan-specific, but row seeds must agree on every route.
+        if multi.spaces.is_empty() {
+            multi.bootstrap = seed;
+        } else {
+            if seed.rows != multi.bootstrap.rows || seed.root_owner != multi.bootstrap.root_owner {
+                return Err("Linked routes require the same bootstrap rows and root owner".into());
+            }
+            multi.bootstrap.inputs.extend(seed.inputs);
+            for (id, binding) in seed.members {
+                if multi
+                    .bootstrap
+                    .members
+                    .get(&id)
+                    .is_some_and(|prior| prior != &binding)
+                {
+                    return Err("Conflicting member bindings".into());
+                }
+                multi.bootstrap.members.insert(id, binding);
+            }
+        }
+        multi.spaces.push(Registration {
+            space_id: serde_json::from_value(settings["space"].take())?,
+            plan_hash: serde_json::from_value(entry["root"].take())?,
+            libraries: serde_json::from_value(entry["libraries"].take())?,
+            sqlite_path,
+            deadline: None,
+            read_only_export: None,
+        });
+    }
+    let addresses: Vec<_> = auth
+        .viewers()
+        .into_iter()
+        .map(commonfabric_core_ir::identity::home_space)
+        .collect();
+    std::fs::write(
+        multi.plans_dir.join("addresses.json"),
+        serde_json::to_vec(&addresses)?,
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    eprintln!(
+        "Compiled-row server listening on {}",
+        listener.local_addr()?
+    );
+    serve_multi(listener, public, auth, multi, shutdown()).await
+}
+
+#[tokio::main]
+async fn main() -> HostResult<()> {
+    let mut config: Json = serde_json::from_slice(&std::fs::read(
+        std::env::args().next_back().ok_or("Missing config")?,
+    )?)?;
+    let auth = Auth::new(
+        random_key().map_err(std::io::Error::other)?.verifying_key(),
+        [],
+        2,
+        Duration::from_secs(30),
+        1024,
+    )
+    .map_err(std::io::Error::other)?;
+    if config.get("installations").is_some() {
+        return linked(config, auth).await;
+    }
+    let paths: Vec<PathBuf> = serde_json::from_value(config["plans"].take())?;
+    let libraries: Vec<PathBuf> = serde_json::from_value(config["libraries"].take())?;
+    let plans = Arc::new(PlanAssets::with_libraries(&paths, &libraries)?);
+    let database = PathBuf::from(config["database"].as_str().ok_or("Missing database")?);
+    let seed = bootstrap(&mut config, &auth, &database, &paths[0])?;
     let id = config["space"]
         .as_str()
         .ok_or("Missing space")?
@@ -229,12 +317,7 @@ async fn main() -> HostResult<()> {
             static_dir: serde_json::from_value(config["static_dir"].take())?,
         },
         space,
-        async {
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .unwrap()
-                .recv()
-                .await;
-        },
+        shutdown(),
     )
     .await
 }

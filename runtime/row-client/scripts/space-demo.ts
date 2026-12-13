@@ -6,9 +6,9 @@ import { resolve } from "@std/path";
 import { serve } from "../demo/serve.ts";
 
 const usage =
-  "Usage: space-demo.ts --space NAME [--port PORT] [--cache-assets] [--dev-origin ORIGIN] [--fixture SLUG]... SLUG=DIR ...";
+  "Usage: space-demo.ts --space NAME [--port PORT] [--home-root DIR] [--cache-assets] [--dev-origin ORIGIN] [--fixture SLUG]... SLUG=DIR ...";
 const args = parseArgs(Deno.args, {
-  string: ["_", "space", "port", "dev-origin", "fixture"],
+  string: ["_", "space", "port", "home-root", "dev-origin", "fixture"],
   collect: ["dev-origin", "fixture"],
   boolean: ["cache-assets"],
   default: { port: "8090" },
@@ -17,7 +17,9 @@ const args = parseArgs(Deno.args, {
     return true;
   },
 });
-if (!args.space || !args._.length) throw new Error(usage);
+if (args["home-root"] === "" || !args.space || !args._.length) {
+  throw new Error(usage);
+}
 const fixtures = new Set(args.fixture);
 const instances = args._.map((arg) => {
   if (typeof arg !== "string") throw new Error(usage);
@@ -39,6 +41,7 @@ try {
       listen: "127.0.0.1:" + args.port,
       dev_origins: args["dev-origin"],
       space: args.space,
+      home_root: args["home-root"] && resolve(args["home-root"]),
       instances,
     }),
   );

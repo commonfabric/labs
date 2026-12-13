@@ -50,8 +50,8 @@ export const LunchPoll = pattern(
     } = state;
     const own = selectedProfile(profile, viewer);
     const joined = own !== undefined &&
-      people.some((person) => person.profile === own);
-    const isHost = own !== undefined && host === own;
+      people.some((person) => person.principal === viewer);
+    const isHost = own !== undefined && host?.principal === viewer;
     const today = votes.filter((vote) => vote.mark.day === utcDay);
     const tallies = options.map((option) => {
       const marks = today.filter((vote) => vote.option === option);
@@ -116,8 +116,8 @@ export const LunchPoll = pattern(
     const resetHere = reset(state);
     const deleteHere = removeVisit(state);
     const clearHistoryHere = clearVisits(state);
-    const myName = displayName(own === undefined ? "" : own.name ?? "");
-    const hostName = displayName(host === undefined ? "" : host.name ?? "");
+    const myName = displayName(own === undefined ? "" : own.name);
+    const hostName = displayName(host === undefined ? "" : host.joinedName);
 
     return {
       people,
@@ -188,8 +188,8 @@ export const LunchPoll = pattern(
               <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:12px">
                 {people.map((person) => (
                   <IdentityCard
-                    name={person.profile.name ?? person.joinedName}
-                    self={person.profile === own}
+                    name={person.joinedName}
+                    self={person.principal === viewer}
                   />
                 ))}
               </div>
@@ -209,7 +209,7 @@ export const LunchPoll = pattern(
                 {myName.trim() === ""
                   ? (
                     <span>
-                      Join needs a resolved profile — create or pick one first.
+                      Set a display name in your home profile to join the poll.
                     </span>
                   )
                   : (
@@ -286,12 +286,12 @@ export const LunchPoll = pattern(
                           {green > 0 && (
                             <span
                               style="padding:4px 8px;border-radius:9999px;background-color:#e4f4eb;color:#1c6647"
-                              title={love.map((v) => v.voter.name ?? "").join(
+                              title={love.map((v) => v.voter.joinedName).join(
                                 ", ",
                               )}
                             >
                               Love · {love.map((v) =>
-                                initials(v.voter.name ?? "")
+                                initials(v.voter.joinedName)
                               )
                                 .join(" · ")} · {green}{" "}
                               ({percent(green, total)}%)
@@ -300,12 +300,12 @@ export const LunchPoll = pattern(
                           {yellow > 0 && (
                             <span
                               style="padding:4px 8px;border-radius:9999px;background-color:#fff2cd;color:#785509"
-                              title={okay.map((v) => v.voter.name ?? "").join(
+                              title={okay.map((v) => v.voter.joinedName).join(
                                 ", ",
                               )}
                             >
                               Okay ·{" "}
-                              {okay.map((v) => initials(v.voter.name ?? ""))
+                              {okay.map((v) => initials(v.voter.joinedName))
                                 .join(" · ")} · {yellow}{" "}
                               ({percent(yellow, total)}%)
                             </span>
@@ -313,12 +313,12 @@ export const LunchPoll = pattern(
                           {red > 0 && (
                             <span
                               style="padding:4px 8px;border-radius:9999px;background-color:#fce7e4;color:#932f2a"
-                              title={veto.map((v) => v.voter.name ?? "").join(
+                              title={veto.map((v) => v.voter.joinedName).join(
                                 ", ",
                               )}
                             >
                               Veto · {veto.map((v) =>
-                                initials(v.voter.name ?? "")
+                                initials(v.voter.joinedName)
                               )
                                 .join(" · ")} · {red} ({percent(red, total)}%)
                             </span>
@@ -370,7 +370,7 @@ export const LunchPoll = pattern(
                   (t.green > green ||
                     (t.green === green && t.option.position < option.position)))
               ).length;
-              const mine = marks.find((v) => v.voter === own);
+              const mine = marks.find((v) => v.voter.principal === viewer);
               const greenSelected = mine !== undefined &&
                 mine.mark.color === "green";
               const yellowSelected = mine !== undefined &&

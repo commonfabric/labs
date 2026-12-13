@@ -14,9 +14,11 @@ import {
 
 import type { Attachment } from "./pieces.tsx";
 import {
+  bubble,
   type Card,
   type Change,
   type Chat,
+  displayName,
   type Member,
   type Message,
   MessageRow,
@@ -53,14 +55,15 @@ const invite = handler<
 );
 
 const accept = handler<
-  { offer: Offer; name: string },
-  Pick<Chat, "current" | "members" | "offers">
+  { offer: Offer },
+  Pick<Chat, "current" | "members" | "offers" | "profile">
 >(
-  ({ offer, name }, s, { issuer }) => {
+  ({ offer }, s, { issuer }) => {
+    const name = displayName(s.profile, issuer);
     const key = s.current;
     if (
       !s.offers.includes(offer) || offer.recipient !== issuer ||
-      offer.room !== key || name.trim() === ""
+      offer.room !== key || name === ""
     ) throw new Error("Offer unavailable.");
     if (!s.members.some((p) => p.room === key && p.actor === issuer)) {
       s.members.push({ room: key, actor: issuer, name });
@@ -75,13 +78,14 @@ const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   },
 );
 
-// A room button binds its row key. Resetting session drafts must also work
-// when the browser has only the projected labels for the other rooms.
+// The server checks the catalog. The browser can replay the draft reset
+// from the selected key even when it holds only projected room labels.
 const switchRoom = handler<
   { key: string },
   Pick<
     Chat,
     | "current"
+    | "rooms"
     | "count"
     | "pending"
     | "thread"
@@ -92,6 +96,9 @@ const switchRoom = handler<
     | "replyDraft"
   >
 >(({ key }, s) => {
+  if (s.rooms.length > 0 && !s.rooms.some((room) => room.key === key)) {
+    throw new Error("Room unavailable.");
+  }
   s.current = key;
   s.pending = undefined;
   s.count = 30;
@@ -200,14 +207,15 @@ const choose = handler<
 });
 
 const react = handler<
-  { message: Message; emoji: string; name: string },
-  Pick<Chat, "current" | "messages" | "reactions" | "members">
+  { message: Message; emoji: string },
+  Pick<Chat, "current" | "messages" | "reactions" | "members" | "profile">
 >(
-  ({ message, emoji, name }, s, { issuer }) => {
+  ({ message, emoji }, s, { issuer }) => {
+    const name = displayName(s.profile, issuer);
     const m = message;
     if (
       !s.messages.includes(m) || m.status !== "live" || m.room !== s.current ||
-      name.trim() === ""
+      name === ""
     ) throw new Error("Reaction unavailable.");
     if (emoji !== "👍" && emoji !== "❤️") {
       throw new Error("Choose a quick reaction.");
@@ -238,15 +246,13 @@ const clear = handler<void, Pick<Chat, "draft">>((_, s) => {
   s.draft = "";
 });
 
-const identify = handler<Change, Pick<Chat, "profile">>(({ detail }, s) => {
-  s.profile = detail.value.trim();
-});
-
 /** Combines three room placements in one development space. */
 export const FabriChat = pattern(
   (s: PatternState<Conversation>, { viewer }) => {
-    const name = s.profile;
+    const name = displayName(s.profile, viewer);
     const unavailable = name === "";
+    const removing = s.pending !== undefined;
+    const editing = s.editing !== undefined;
     const current = s.current;
     const rooms = s.rooms.filter((r) => r.key === current);
     const all = s.messages.filter((m) => m.room === current);
@@ -285,6 +291,8 @@ export const FabriChat = pattern(
     const unselected: string =
       "cursor:pointer;font-family:system-ui;border:1px solid transparent;border-radius:12px;padding:5px 9px;transition:box-shadow 120ms;background-color:#f1f5fa;color:#38527a";
 
+    const actionStyle: string =
+      "padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px";
     const post = submit(s);
     const remove = obliterate(s);
     const offerRoom = invite(s);
@@ -335,7 +343,7 @@ export const FabriChat = pattern(
                 <button
                   type="button"
                   disabled={unavailable}
-                  onClick={() => join({ offer, name })}
+                  onClick={() => join({ offer })}
                 >
                   Accept invitation
                 </button>
@@ -348,15 +356,11 @@ export const FabriChat = pattern(
               </div>
             ))}
             <h4>Your profile</h4>
-            <cf-input
-              value={name}
-              placeholder="Display name"
-              aria-label="Display name"
-              oncf-input={identify(s)}
-            />
-            {unavailable && (
-              <p>Profile unavailable. Set a name to participate.</p>
-            )}
+            <p>
+              {unavailable
+                ? "Set a display name in your home profile to send messages."
+                : name}
+            </p>
           </nav>
           <section style="display:flex;flex-direction:column;min-width:0;flex-grow:1;padding:0 18px;gap:8px">
             {rooms.map((room) => (
@@ -372,7 +376,7 @@ export const FabriChat = pattern(
               {main.length > visible.length && s.count < 100 && (
                 <button
                   type="button"
-                  style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                  style={actionStyle}
                   onClick={() => more({ count: s.count })}
                 >
                   Show earlier messages
@@ -380,19 +384,7 @@ export const FabriChat = pattern(
               )}
               {visible.map((m) => (
                 <div>
-                  <MessageRow
-                    name={m.body?.name ?? ""}
-                    stamp={m.stamp}
-                    own={m.body?.author === viewer}
-                    edited={m.edited}
-                    live={m.status === "live"}
-                    text={m.body?.text ?? ""}
-                    quoted={m.quote === undefined
-                      ? ""
-                      : m.quote.status === "live"
-                      ? m.quote.body?.text ?? ""
-                      : "Message deleted"}
-                  />
+                  <MessageRow content={bubble(m, viewer)} />
                   {m.status === "live" && m.card !== undefined && (
                     <div style="margin-left:48px;margin-top:8px">
                       {m.card.item !== undefined && (
@@ -417,8 +409,7 @@ export const FabriChat = pattern(
                           type="button"
                           style={mine.get(m) ? selected : unselected}
                           disabled={unavailable}
-                          onClick={() =>
-                            toggle({ name, message: m, emoji: "👍" })}
+                          onClick={() => toggle({ message: m, emoji: "👍" })}
                         >
                           👍 {likes.get(m) ?? 0}
                           {mine.get(m) ? " ✓" : ""}
@@ -427,15 +418,14 @@ export const FabriChat = pattern(
                           type="button"
                           style={loved.get(m) ? selected : unselected}
                           disabled={unavailable}
-                          onClick={() =>
-                            toggle({ name, message: m, emoji: "❤️" })}
+                          onClick={() => toggle({ message: m, emoji: "❤️" })}
                         >
                           ❤️ {hearts.get(m) ?? 0}
                           {loved.get(m) ? " ✓" : ""}
                         </button>
                         <button
                           type="button"
-                          style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                          style={actionStyle}
                           onClick={() => act({ mode: "quote", target: m })}
                         >
                           Quote
@@ -444,7 +434,7 @@ export const FabriChat = pattern(
                           <span>
                             <button
                               type="button"
-                              style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                              style={actionStyle}
                               onClick={() => act({ mode: "edit", target: m })}
                             >
                               Edit
@@ -452,7 +442,7 @@ export const FabriChat = pattern(
 
                             <button
                               type="button"
-                              style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                              style={actionStyle}
                               disabled={unavailable}
                               onClick={() => act({ target: m, mode: "delete" })}
                             >
@@ -466,7 +456,7 @@ export const FabriChat = pattern(
                       (direct ? m.body?.author === viewer : owner) && (
                       <button
                         type="button"
-                        style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                        style={actionStyle}
                         onClick={() => act({ target: m, mode: "strip" })}
                       >
                         Obliterate
@@ -484,7 +474,7 @@ export const FabriChat = pattern(
               ))}
             </div>
             <footer style="box-shadow:0 3px 14px #dae1f0;background-color:#f5f7fc;border-radius:13px;padding:12px">
-              {s.pending !== undefined && (
+              {removing && (
                 <div>
                   {s.strip ? "Remove message and byline?" : "Delete message?"}
                   {s.strip
@@ -501,8 +491,8 @@ export const FabriChat = pattern(
                         type="button"
                         onClick={() =>
                           post({
-                            erase: true,
                             name,
+                            erase: true,
                             text: "",
                             inThread: false,
                           })}
@@ -517,13 +507,10 @@ export const FabriChat = pattern(
               )}
               {quote !== undefined && (
                 <div>
-                  Replying to{" "}
-                  {quote.body === undefined
-                    ? "Message deleted"
-                    : quote.body.text}{" "}
+                  Replying to {quote.body?.text ?? "Message deleted"}{" "}
                   <button
                     type="button"
-                    style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                    style={actionStyle}
                     onClick={cancel(s)}
                   >
                     Cancel quote
@@ -531,19 +518,15 @@ export const FabriChat = pattern(
                 </div>
               )}
               {s.editing !== undefined && (
-                <button
-                  type="button"
-                  style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
-                  onClick={cancel(s)}
-                >
-                  Cancel edit
-                </button>
-              )}
-              {s.editing !== undefined && (
                 <div>
-                  Editing “{s.editing.body === undefined
-                    ? ""
-                    : s.editing.body.text}”
+                  <button
+                    type="button"
+                    style={actionStyle}
+                    onClick={cancel(s)}
+                  >
+                    Cancel edit
+                  </button>
+                  Editing “{s.editing.body?.text ?? ""}”
                 </div>
               )}
               <cf-textarea
@@ -551,6 +534,8 @@ export const FabriChat = pattern(
                 placeholder="Write a message…"
                 value={s.draft}
                 oncf-input={input(s)}
+                oncf-submit={() =>
+                  post({ name, erase: false, text: s.draft, inThread: false })}
               />
               <div style="display:flex;gap:6px;align-items:center">
                 {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
@@ -560,8 +545,8 @@ export const FabriChat = pattern(
                     (card) => (
                       <button
                         type="button"
-                        style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
-                        disabled={s.editing !== undefined ||
+                        style={actionStyle}
+                        disabled={editing ||
                           card.room !== current}
                         onClick={() => pick({ card })}
                       >
@@ -573,7 +558,7 @@ export const FabriChat = pattern(
                 {picked !== undefined && (
                   <button
                     type="button"
-                    style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                    style={actionStyle}
                     onClick={detach(s)}
                   >
                     {picked.title} ×
@@ -589,16 +574,16 @@ export const FabriChat = pattern(
                 <button
                   type="button"
                   style="padding:9px 18px;background-color:var(--accent);cursor:pointer;color:white;border-radius:18px;border-width:0"
-                  disabled={unavailable || s.pending !== undefined}
+                  disabled={unavailable || removing}
                   onClick={() =>
                     post({
-                      erase: false,
                       name,
+                      erase: false,
                       text: s.draft,
                       inThread: false,
                     })}
                 >
-                  {s.editing === undefined ? "Send" : "Save"}
+                  {editing ? "Save" : "Send"}
                 </button>
               </div>
             </footer>
@@ -614,19 +599,7 @@ export const FabriChat = pattern(
               <h3>Thread</h3>
               {all.filter((m) => m === root || m.root === root).map((m) => (
                 <div>
-                  <MessageRow
-                    name={m.body?.name ?? ""}
-                    stamp={m.stamp}
-                    own={m.body?.author === viewer}
-                    edited={m.edited}
-                    live={m.status === "live"}
-                    text={m.body?.text ?? ""}
-                    quoted={m.quote === undefined
-                      ? ""
-                      : m.quote.status === "live"
-                      ? m.quote.body?.text ?? ""
-                      : "Message deleted"}
-                  />
+                  <MessageRow content={bubble(m, viewer)} />
                   {m.status === "live" && m.card !== undefined && (
                     <div style="margin-left:48px;margin-top:8px">
                       {m.card.item !== undefined && <span>{m.card.item}</span>}
@@ -639,15 +612,22 @@ export const FabriChat = pattern(
                 aria-label="Thread reply"
                 value={s.replyDraft}
                 oncf-input={keepReply(s)}
+                oncf-submit={() =>
+                  post({
+                    name,
+                    erase: false,
+                    text: s.replyDraft,
+                    inThread: true,
+                  })}
               />
               <button
                 type="button"
-                disabled={unavailable || s.editing !== undefined ||
-                  s.pending !== undefined}
+                disabled={unavailable || editing ||
+                  removing}
                 onClick={() =>
                   post({
-                    erase: false,
                     name,
+                    erase: false,
                     text: s.replyDraft,
                     inThread: true,
                   })}

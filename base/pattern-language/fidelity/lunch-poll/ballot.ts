@@ -10,11 +10,9 @@ import {
   type PatternState,
   type PerSession,
   type PerSpace,
-  type PerUser,
   type Principal,
   type RepresentsCurrentUser,
-  type RequiresIntegrity,
-  type Statement,
+  type Wish,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 
@@ -32,31 +30,22 @@ type Private<T> = Confidential<
   }]
 >;
 
-/** A profile binding attested for the current principal. */
-type SelectedProfile = RequiresIntegrity<
-  Profile,
-  readonly [{
-    kind: "represents-principal";
-    subject: CurrentPrincipal;
-  }]
->;
-
-/** Profile supplied by the host. */
-interface Profile {
+/** Public identity from the actor's home or an explicit binding. */
+interface SelectedProfile {
   /** Principal represented by the binding. */
   principal: Principal;
 
   /** Current display name. */
-  name?: string;
+  name: string;
 }
 
-/** A signed roster entry tied to the selected profile. */
-interface Participant extends Statement {
-  /** Identity used for reference equality. */
-  profile: RepresentsCurrentUser<Profile>;
+/** Stable local identity for ballots, independent of display name edits. */
+interface Participant {
+  /** Identity checked against the authenticated principal. */
+  principal: RepresentsCurrentUser<Principal>;
 
   /** Snapshot taken on joining. */
-  joinedName: string;
+  joinedName: AuthoredByCurrentUser<string>;
 }
 
 /** A shared suggestion in insertion order. */
@@ -79,8 +68,8 @@ interface Option {
 
 /** The pair of row references identifies a ballot slot. */
 interface Vote {
-  /** Profile that cast this vote. */
-  voter: Profile;
+  /** Roster entry that cast this vote. */
+  voter: Participant;
 
   /** Restaurant receiving the vote. */
   option: Option;
@@ -104,7 +93,7 @@ interface Visit {
   date: string;
 
   /** Frozen voter names, references, places, and colors. */
-  votes: { voter: Profile; name: string; option: string; color: Color }[];
+  votes: { voter: Participant; name: string; option: string; color: Color }[];
 }
 
 /** State visible to handlers before writer restrictions. */
@@ -112,11 +101,11 @@ interface Poll {
   /** Heading shown to every visitor. */
   question: Default<string, "Where should we eat?">;
 
-  /** Identity used for reference equality. */
+  /** Identity checked against the authenticated principal. */
   profile?: SelectedProfile;
 
-  /** Profile authorized to manage options and history. */
-  host?: PerSpace<Profile>;
+  /** Participant authorized to manage options and history. */
+  host?: PerSpace<Participant>;
 
   /** Roster of signed joins. */
   people: PerSpace<Default<Participant[], []>>;
@@ -144,26 +133,27 @@ interface Poll {
 type Ballot = Pick<Poll, "profile" | "people" | "options" | "votes">;
 
 /** Bindings required to authorize host actions. */
-type Administration = Pick<Poll, "profile" | "host">;
+type Administration = Pick<Poll, "host">;
 
 /** Resolves the bound profile for this principal. */
 export function selectedProfile(
-  /** Identity used for reference equality. */
+  /** Identity checked against the authenticated principal. */
   profile: Poll["profile"],
   /** Principal represented by the binding. */
   principal: Principal,
-): Profile | undefined {
+): SelectedProfile | undefined {
   return profile !== undefined && profile.principal === principal
     ? profile
     : undefined;
 }
 
-/** Requires the actor's selected profile to be the current host. */
-function requireHost(state: Administration, issuer: Principal): void {
-  const profile = selectedProfile(state.profile, issuer);
-  if (profile === undefined || state.host !== profile) {
+/** Checks the authenticated actor against the host's roster entry. */
+function requireHost(state: Administration, issuer: Principal): Participant {
+  const host = state.host;
+  if (host === undefined || host.principal !== issuer) {
     throw new Error("Only the host can change the poll.");
   }
+  return host;
 }
 
 /** Adds the verified profile once and assigns the first host. */
@@ -171,11 +161,11 @@ export const join = handler<void, Pick<Poll, "host" | "profile" | "people">>(
   (_, state, { issuer }) => {
     const profile = selectedProfile(state.profile, issuer);
     if (profile === undefined) throw new Error("Your profile is unavailable.");
-    const name = (profile.name ?? "").trim();
+    const name = profile.name.trim();
     if (name === "") throw new Error("Set a display name to join.");
-    if (state.people.some((person) => person.profile === profile)) return;
-    if (state.people.length === 0) state.host = profile;
-    state.people.push({ profile, joinedName: name });
+    if (state.people.some((person) => person.principal === issuer)) return;
+    state.people.push({ principal: issuer, joinedName: name });
+    if (state.people.length === 1) state.host = state.people.at(0);
   },
 );
 
@@ -186,11 +176,11 @@ export const claimHost = handler<
 >(
   (_, state, { issuer }) => {
     const profile = selectedProfile(state.profile, issuer);
-    if (
-      profile === undefined ||
-      !state.people.some((person) => person.profile === profile)
-    ) throw new Error("Join the poll to claim host.");
-    state.host = profile;
+    const person = state.people.find((p) => p.principal === issuer);
+    if (profile === undefined || person === undefined) {
+      throw new Error("Join the poll to claim host.");
+    }
+    state.host = person;
   },
 );
 
@@ -198,19 +188,19 @@ export const claimHost = handler<
 export const cast = handler<{ option: Option; color: Color }, Ballot>(
   ({ option, color }, state, { issuer, time, utcDay }) => {
     const profile = selectedProfile(state.profile, issuer);
-    if (
-      profile === undefined ||
-      !state.people.some((person) => person.profile === profile)
-    ) throw new Error("Join the poll before voting.");
+    const person = state.people.find((p) => p.principal === issuer);
+    if (profile === undefined || person === undefined) {
+      throw new Error("Join the poll before voting.");
+    }
     if (!state.options.includes(option)) throw new Error("Option unavailable.");
 
     const previous = state.votes.find((vote) =>
-      vote.option === option && vote.voter === profile
+      vote.option === option && vote.voter === person
     );
     if (previous === undefined) {
       state.votes.push({
         option,
-        voter: profile,
+        voter: person,
         mark: { color, at: time, day: utcDay },
       });
     } else if (previous.mark.color === color && previous.mark.day === utcDay) {
@@ -230,7 +220,7 @@ export const clear = handler<
     const own = selectedProfile(profile, issuer);
     if (own === undefined) throw new Error("Your profile is unavailable.");
     const vote = votes.find((row) =>
-      row.option === option && row.voter === own
+      row.option === option && row.voter.principal === issuer
     );
     if (vote !== undefined) votes.remove(vote);
   },
@@ -242,14 +232,14 @@ export const addOption = handler<
   Administration & Pick<Poll, "options" | "optionDraft">
 >(
   ({ detail: { value } }, state, { issuer }) => {
-    requireHost(state, issuer);
+    const host = requireHost(state, issuer);
     const name = value.trim();
     if (name === "") return;
     const last = state.options.at(state.options.length - 1);
     state.options.push({
       title: name,
       addedBy: issuer,
-      addedByName: state.profile === undefined ? "" : state.profile.name ?? "",
+      addedByName: host.joinedName,
       position: last === undefined ? 1 : last.position + 1,
     });
     state.optionDraft = "";
@@ -339,10 +329,9 @@ export const logVisit = handler<
   const votes = state.votes.filter((vote) =>
     vote.mark.day === utcDay && state.options.includes(vote.option)
   ).map((vote) => {
-    const participant = state.people.find((row) => row.profile === vote.voter);
     return {
       voter: vote.voter,
-      name: participant === undefined ? "" : participant.joinedName,
+      name: vote.voter.joinedName,
       option: vote.option.title,
       color: vote.mark.color,
     };
@@ -389,7 +378,7 @@ export const clearVisits = handler<
   },
 );
 
-/** Shared poll with user scoped profile and restricted writers. */
+/** Shared poll with a home profile and restricted writers. */
 export interface PollInput extends Poll {
   /** Roster of signed joins. */
   people: WriteAuthorizedBy<Poll["people"], typeof join>;
@@ -397,8 +386,8 @@ export interface PollInput extends Poll {
   /** Vote records for this collection. */
   votes: PerSpace<Default<RecordedVote[], []>>;
 
-  /** Identity used for reference equality. */
-  profile?: PerUser<SelectedProfile>;
+  /** Identity checked against the authenticated principal. */
+  profile?: Wish<SelectedProfile, "home", "profile">;
 }
 
 /** Only the voting handler creates marks and their references. */
@@ -406,8 +395,8 @@ interface RecordedVote extends Vote {
   /** Authored choice with event seconds and UTC day. */
   mark: WriteAuthorizedBy<Vote["mark"], typeof cast>;
 
-  /** Profile that cast this vote. */
-  voter: WriteAuthorizedBy<Profile, typeof cast>;
+  /** Roster entry that cast this vote. */
+  voter: WriteAuthorizedBy<Participant, typeof cast>;
 
   /** Restaurant receiving the vote. */
   option: WriteAuthorizedBy<Option, typeof cast>;

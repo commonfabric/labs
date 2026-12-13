@@ -16,6 +16,7 @@ import {
   type Principal,
   UI,
   type Verb,
+  type Wish,
   type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
 
@@ -88,6 +89,25 @@ export interface Offer {
   sender: AuthoredByCurrentUser<Principal>;
 }
 
+/** Public identity resolved in the viewer's home. */
+interface SelectedProfile {
+  /** Owner of the name. */
+  principal: Principal;
+
+  /** Display name shown on new messages. */
+  name: string;
+}
+
+/** Returns a name only for the authenticated actor. */
+export function displayName(
+  profile: SelectedProfile | undefined,
+  actor: Principal,
+) {
+  return profile !== undefined && profile.principal === actor
+    ? profile.name.trim()
+    : "";
+}
+
 /** Shared rows, personal selections and session editors. */
 export interface Chat {
   offers: Default<Offer[], []>;
@@ -97,7 +117,7 @@ export interface Chat {
   cards: Default<Card[], []>;
   reactions: Default<Reaction[], []>;
   members: Default<Member[], []>;
-  profile: PerSession<Default<string, "">>;
+  profile?: Wish<SelectedProfile, "home", "profile">;
   current: PerUser<Default<string, "studio">>;
   count: PerSession<Default<number, 30>>;
   thread?: PerUser<Message>;
@@ -154,7 +174,7 @@ export const Preview = pattern((s: PatternState<{ card: Card }>) => {
   };
 });
 
-interface Bubble {
+type Bubble = {
   name: string;
   own: boolean;
   stamp: string;
@@ -162,10 +182,29 @@ interface Bubble {
   text: string;
   live: boolean;
   quoted: string;
+};
+
+/** Projects a message and its quote independently of the visible window. */
+export function bubble(m: Message, viewer: Principal): Bubble {
+  return {
+    name: m.body?.name ?? "",
+    stamp: m.stamp,
+    own: m.body?.author === viewer,
+    edited: m.edited,
+    live: m.status === "live",
+    text: m.body?.text ?? "",
+    quoted: m.quote === undefined
+      ? ""
+      : m.quote.status === "live"
+      ? m.quote.body?.text ?? ""
+      : "Message deleted",
+  };
 }
 
 /** Shows the same message in the timeline and drawer. */
-export const MessageRow = pattern((m: PatternState<Bubble>) => ({
+export const MessageRow = pattern((
+  { content: m }: PatternState<{ content: Bubble }>,
+) => ({
   [UI]: (
     <article style="display:flex;gap:10px;margin-top:12px">
       <strong style="border-radius:22px;background-color:#dde5fa;color:#364c89;padding:9px;height:20px;width:20px;text-align:center">
@@ -199,6 +238,7 @@ interface Write {
   erase: boolean;
   text: string;
   inThread: boolean;
+  /** Display snapshot from the wish. Authorship always comes from the issuer. */
   name: string;
 }
 
@@ -207,7 +247,8 @@ export const submit: (state: Chat) => Verb<Write> = handler<
   Write,
   Pick<
     Chat,
-    | "rooms"
+    | "draft"
+    | "replyDraft"
     | "messages"
     | "current"
     | "pending"
@@ -222,9 +263,11 @@ export const submit: (state: Chat) => Verb<Write> = handler<
   >
 >(
   ({ erase, text, inThread, name }, s, { issuer, time }) => {
+    if (!erase && s.pending !== undefined) {
+      throw new Error("Finish removal first.");
+    }
     const key = s.current;
-    const room = s.rooms.find((r) => r.key === key);
-    if (room === undefined || name.trim() === "") {
+    if (name.trim() === "") {
       throw new Error("Set a profile first.");
     }
     const edit = erase ? s.pending : s.editing;
@@ -234,7 +277,7 @@ export const submit: (state: Chat) => Verb<Write> = handler<
       if (body === undefined) throw new Error("No author.");
       if (inThread) throw new Error("Finish editing before replying.");
       if (
-        !s.messages.includes(edit) || edit.room !== room.key ||
+        !s.messages.includes(edit) || edit.room !== key ||
         body.author !== issuer || edit.status !== "live"
       ) throw new Error("Only the author can edit.");
       if (erase) {
@@ -264,20 +307,20 @@ export const submit: (state: Chat) => Verb<Write> = handler<
       }
       if (
         card !== undefined &&
-        (!s.cards.includes(card) || card.room !== room.key)
+        (!s.cards.includes(card) || card.room !== key)
       ) throw new Error("Attachment unavailable.");
       if (
         inThread &&
         (root === undefined || !s.messages.includes(root) ||
-          root.room !== room.key || root.root !== undefined)
+          root.room !== key || root.root !== undefined)
       ) throw new Error("Unknown thread.");
       if (
         quote !== undefined &&
-        (!s.messages.includes(quote) || quote.room !== room.key ||
+        (!s.messages.includes(quote) || quote.room !== key ||
           quote.status !== "live" || (quote !== root && quote.root !== root))
       ) throw new Error("Invalid quote.");
       if (!s.members.some((p) => p.room === key && p.actor === issuer)) {
-        s.members.push({ room: room.key, actor: issuer, name });
+        s.members.push({ room: key, actor: issuer, name });
       }
       if (root !== undefined) root.replies = root.replies + 1;
       // Read the occurrence created in this transaction to link the timeline row.
@@ -286,7 +329,7 @@ export const submit: (state: Chat) => Verb<Write> = handler<
       if (body === undefined) throw new Error("No body.");
       s.messages.push({
         replies: 0,
-        room: room.key,
+        room: key,
         body,
         sent: time,
         stamp: "Just now",
@@ -297,6 +340,8 @@ export const submit: (state: Chat) => Verb<Write> = handler<
         card,
       });
     }
+    if (inThread) s.replyDraft = "";
+    else s.draft = "";
     s.picked = undefined;
     s.quote = undefined;
   },
