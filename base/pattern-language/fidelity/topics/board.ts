@@ -134,7 +134,7 @@ interface Filing {
   /** Sequence allocator. */
   lastNumber: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
 
-  /** Published count independent of the window. Advances once per successful filing. */
+  /** Published count independent of the window. Advances by the number of topics filed. */
   topicCount: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
 }
 

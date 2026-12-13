@@ -185,6 +185,9 @@ impl MultiConfig {
                 if entry.deadline.is_some() {
                     return Err("A snapshot source cannot schedule a write".into());
                 }
+                if entry.bootstrap.is_some() {
+                    return Err("A snapshot source cannot install a bootstrap".into());
+                }
                 exports.insert(id, crate::exec_core::across::Source::new(export)?);
             }
             let mut schedule = commonfabric_core_store::park::ParkSchedule::default();
