@@ -1,7 +1,7 @@
 //! Connection identity, sequence numbering, and bounded outbound delivery.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -9,10 +9,12 @@ use commonfabric_core_abi::source::SourceMessage;
 use commonfabric_core_exec::label_test::Authenticate;
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_store::events::PrincipalId;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::protocol::{Identifier, ServerMessage};
+use crate::protocol::{
+    FrameMessage, Identifier, Positions, ServerMessage, SubscribeMessage, WindowMessage,
+};
 
 /// A connection identifier unique within the space worker.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -36,16 +38,106 @@ pub(crate) struct Session {
     _slot: OwnedSemaphorePermit,
 }
 
+struct Subscription {
+    request: SubscribeMessage,
+    needs_resync: bool,
+    sent: Option<Positions>,
+}
+
 struct Output {
     seq: u64,
     messages: mpsc::Sender<Outbound>,
-    bytes: Arc<Semaphore>,
+    handoff: Option<mpsc::OwnedPermit<Outbound>>,
+    pending: VecDeque<Packet>,
+    bytes: usize,
+    max_bytes: usize,
+    max_messages: usize,
+    replies_due: usize,
+    subscriptions: BTreeMap<u32, Subscription>,
 }
 
-pub(crate) struct Outbound {
-    pub bytes: Vec<u8>,
-    _budget: OwnedSemaphorePermit,
+impl Output {
+    fn fits(&self, size: usize) -> bool {
+        self.pending.len() < self.max_messages && size <= self.max_bytes - self.bytes
+    }
+
+    /// Keeps request replies and schedules replacements for discarded deltas.
+    fn invalidate(&mut self) {
+        self.pending.retain_mut(|packet| {
+            if packet.replaceable {
+                return false;
+            }
+            // A settlement can follow an earlier, discarded delta. Advancing
+            // its cursor would skip that hole when computing the catch-up.
+            if !packet.positions.is_empty()
+                && let Ok(ServerMessage::Frame(frame)) = ServerMessage::decode(&packet.bytes)
+                && !frame.outcomes.is_empty()
+            {
+                packet.bytes = outcomes_only(frame).encode().expect("Valid outcomes");
+                packet.positions.clear();
+            }
+            true
+        });
+        self.bytes = self.pending.iter().map(|p| p.bytes.len()).sum();
+        for sub in self.subscriptions.values_mut() {
+            sub.needs_resync = true;
+        }
+        self.notify();
+    }
+
+    fn push(&mut self, bytes: Vec<u8>, replaceable: bool, positions: Vec<(u32, Positions)>) {
+        self.bytes += bytes.len();
+        self.pending.push_back(Packet {
+            bytes,
+            replaceable,
+            positions,
+        });
+        self.notify();
+    }
+
+    fn hand_off(&mut self, bytes: Vec<u8>, positions: Vec<(u32, Positions)>) {
+        let writer = self.handoff.take().expect("Waiting socket writer");
+        writer.send(Outbound(Some(Packet {
+            bytes,
+            positions,
+            replaceable: false,
+        })));
+    }
+
+    fn notify(&self) {
+        // A single wake covers all queued writes and any pending resync.
+        let _ = self.messages.try_send(Outbound(None));
+    }
 }
+
+struct Packet {
+    bytes: Vec<u8>,
+    replaceable: bool,
+    positions: Vec<(u32, Positions)>,
+}
+
+fn positions(message: &ServerMessage) -> Vec<(u32, Positions)> {
+    match message {
+        ServerMessage::First(first) => vec![(first.sub_id, first.positions)],
+        ServerMessage::Frame(frame) => frame
+            .deltas
+            .iter()
+            .map(|d| (d.sub_id, d.positions))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+fn outcomes_only(frame: FrameMessage) -> ServerMessage {
+    ServerMessage::Frame(FrameMessage {
+        seq: 1,
+        outcomes: frame.outcomes,
+        ..Default::default()
+    })
+}
+
+/// A queue wake or a replacement handed directly to the waiting socket.
+pub(crate) struct Outbound(Option<Packet>);
 
 /// CLIENT-65. A representative signs the review as its own key. The
 /// installation payload still names the acting principal.
@@ -73,7 +165,7 @@ impl Session {
         max_bytes: usize,
         slot: OwnedSemaphorePermit,
     ) -> (Arc<Self>, mpsc::Receiver<Outbound>) {
-        let (messages, receiver) = mpsc::channel(max_messages);
+        let (messages, receiver) = mpsc::channel(1);
         let session = Arc::new(Self {
             acting,
             signing_key,
@@ -83,7 +175,13 @@ impl Session {
             output: Mutex::new(Output {
                 seq: 0,
                 messages,
-                bytes: Arc::new(Semaphore::new(max_bytes)),
+                bytes: 0,
+                max_bytes,
+                max_messages,
+                handoff: None,
+                pending: VecDeque::new(),
+                replies_due: 0,
+                subscriptions: BTreeMap::new(),
             }),
             _slot: slot,
         });
@@ -109,35 +207,193 @@ impl Session {
         false
     }
 
+    /// Leaves room for the outcomes of requests already sent to the worker.
+    /// Only this connection's read loop waits for outbound capacity.
+    pub fn has_reply_capacity(&self) -> bool {
+        let output = self.output.lock().expect("session output lock");
+        output.handoff.is_none()
+            && output.replies_due < output.max_messages
+            && (output.replies_due == 0 || output.max_bytes >= crate::protocol::MAX_FRAME_BYTES)
+            && output.pending.is_empty()
+            && !output.subscriptions.values().any(|s| s.needs_resync)
+    }
+
+    pub fn expect_reply(&self) {
+        self.output.lock().expect("session output lock").replies_due += 1;
+    }
+
+    pub fn subscribed(&self, mut request: SubscribeMessage) {
+        request.positions = None;
+        self.output
+            .lock()
+            .expect("session output lock")
+            .subscriptions
+            .insert(
+                request.sub_id,
+                Subscription {
+                    request,
+                    needs_resync: false,
+                    sent: None,
+                },
+            );
+    }
+
+    pub fn window(&self, message: WindowMessage) {
+        let mut output = self.output.lock().expect("session output lock");
+        if let Some(sub) = output.subscriptions.get_mut(&message.sub_id) {
+            sub.request.window = message.window;
+            sub.request.request_id = sub.request.request_id.max(message.request_id);
+        }
+    }
+
+    pub fn unsubscribed(&self, id: u32) {
+        self.output
+            .lock()
+            .expect("session output lock")
+            .subscriptions
+            .remove(&id);
+    }
+
+    /// Takes one replacement at a time so a one-message queue can recover
+    /// any number of subscriptions. Only the space worker calls this.
+    pub fn resync_request(&self) -> Option<SubscribeMessage> {
+        let mut output = self.output.lock().expect("session output lock");
+        if output.handoff.is_none() || output.replies_due != 0 || self.closed.is_cancelled() {
+            return None;
+        }
+        let Some(sub) = output.subscriptions.values_mut().find(|s| s.needs_resync) else {
+            // An unsubscribe already in the worker queue won the race.
+            output.handoff.take()?.send(Outbound(None));
+            return None;
+        };
+        sub.needs_resync = false;
+        let mut request = sub.request.clone();
+        request.positions = sub.sent;
+        request.request_id = request.request_id.saturating_add(1);
+        output.replies_due += 1;
+        Some(request)
+    }
+
+    /// Reserve the idle writer for one response. A full window can exceed
+    /// the queue byte budget, so it goes straight to the socket as the
+    /// single in-flight write, still subject to the protocol frame limit.
+    pub fn begin_resync(&self) -> bool {
+        let mut output = self.output.lock().expect("session output lock");
+        if !output.pending.is_empty()
+            || output.replies_due != 0
+            || !output.subscriptions.values().any(|s| s.needs_resync)
+        {
+            return false;
+        }
+        let Ok(writer) = output.messages.clone().try_reserve_owned() else {
+            // Another wake is already pending. Recheck after consuming it.
+            return false;
+        };
+        output.handoff = Some(writer);
+        true
+    }
+
+    /// Sends a checked catch-up to live hosts that correlate every `First`
+    /// to a pending subscribe. The replacement follows on the next drain.
+    pub fn catch_up(&self, frame: FrameMessage) -> bool {
+        let sub = frame.deltas[0].sub_id;
+        let message = ServerMessage::Frame(frame);
+        let Ok(bytes) = message.encode() else {
+            return false;
+        };
+        let mut output = self.output.lock().expect("session output lock");
+        output.replies_due -= 1;
+        output.subscriptions.get_mut(&sub).unwrap().needs_resync = true;
+        output.hand_off(bytes, positions(&message));
+        true
+    }
+
     pub fn send(&self, mut message: ServerMessage) {
-        self.deliver(|seq| {
-            message.set_sequence(seq);
-            message.encode().ok()
-        });
+        let mut output = self.output.lock().expect("session output lock");
+        let replies = match &message {
+            ServerMessage::Frame(frame) => {
+                frame.outcomes.len()
+                    + frame
+                        .deltas
+                        .iter()
+                        .filter(|delta| delta.request_id.is_some())
+                        .count()
+            }
+            ServerMessage::Stream(_) => 0,
+            ServerMessage::First(first) => {
+                if let Some(sub) = output.subscriptions.get_mut(&first.sub_id) {
+                    sub.request.request_id = first.request_id;
+                }
+                1
+            }
+            ServerMessage::Refusal(_) => 1,
+        };
+        output.replies_due = output.replies_due.saturating_sub(replies);
+        message.set_sequence(1);
+        if let ServerMessage::Frame(frame) = &message
+            && !frame.deltas.is_empty()
+            && frame.deltas.iter().all(|delta| delta.request_id.is_none())
+        {
+            if !frame.deltas.iter().any(|delta| {
+                output
+                    .subscriptions
+                    .get(&delta.sub_id)
+                    .is_some_and(|sub| sub.needs_resync)
+            }) {
+                if let Ok(bytes) = message.encode()
+                    && output.fits(bytes.len())
+                {
+                    output.push(bytes, replies == 0, positions(&message));
+                    return;
+                }
+                output.invalidate();
+            }
+            // A frame can advance several subscriptions atomically. If one
+            // needs a replacement, all of its sibling deltas need one too.
+            for delta in &frame.deltas {
+                if let Some(sub) = output.subscriptions.get_mut(&delta.sub_id) {
+                    sub.needs_resync = true;
+                }
+            }
+            if frame.outcomes.is_empty() {
+                return;
+            }
+            let ServerMessage::Frame(frame) = message else {
+                unreachable!()
+            };
+            message = outcomes_only(frame);
+        }
+        self.deliver(
+            &mut output,
+            message.encode().ok(),
+            replies == 0,
+            positions(&message),
+        );
     }
 
     /// Source replies share the transport sequence and outbound limits with views.
     pub fn send_source(&self, mut message: SourceMessage) {
-        self.deliver(|seq| {
-            match &mut message {
-                SourceMessage::SourceReply { seq: n, .. }
-                | SourceMessage::SavePatternResult { seq: n, .. } => *n = seq,
-                _ => return None,
-            }
-            message.encode()
-        });
+        match &mut message {
+            SourceMessage::SourceReply { seq: n, .. }
+            | SourceMessage::SavePatternResult { seq: n, .. } => *n = 1,
+            _ => return,
+        }
+        let mut output = self.output.lock().expect("session output lock");
+        output.replies_due = output.replies_due.saturating_sub(1);
+        self.deliver(&mut output, message.encode(), false, vec![]);
     }
 
-    fn deliver(&self, encode: impl FnOnce(u64) -> Option<Vec<u8>>) {
-        let mut output = self.output.lock().expect("session output lock");
+    fn deliver(
+        &self,
+        output: &mut Output,
+        bytes: Option<Vec<u8>>,
+        replaceable: bool,
+        positions: Vec<(u32, Positions)>,
+    ) {
         if self.closed.is_cancelled() {
             return;
         }
-        let Some(seq) = output.seq.checked_add(1) else {
-            self.closed.cancel();
-            return;
-        };
-        let Some(bytes) = encode(seq) else {
+        let Some(bytes) = bytes else {
             eprintln!(
                 "Invalid delivery from the space core for session {}",
                 self.acting.id.0
@@ -145,24 +401,47 @@ impl Session {
             self.closed.cancel();
             return;
         };
-        let Ok(budget) = output
-            .bytes
-            .clone()
-            .try_acquire_many_owned(bytes.len() as u32)
-        else {
-            self.closed.cancel();
+        if output.handoff.is_some() && !replaceable {
+            output.hand_off(bytes, positions);
             return;
-        };
-        let outbound = Outbound {
-            bytes,
-            _budget: budget,
-        };
-        if output.messages.try_send(outbound).is_ok() {
-            output.seq = seq;
-        } else {
-            // Reconnect resumes from the client's last confirmed positions.
-            self.closed.cancel();
         }
+        if !output.fits(bytes.len()) {
+            output.invalidate();
+            if replaceable {
+                return;
+            }
+            if !output.fits(bytes.len()) {
+                self.closed.cancel();
+                return;
+            }
+        }
+        output.push(bytes, replaceable, positions);
+    }
+
+    /// Assigns the ordinal only when the socket owns the packet. A dropped
+    /// delta therefore consumes no ordinal, even before a queued source reply.
+    pub fn next_write(&self, wake: Option<Outbound>) -> Option<Vec<u8>> {
+        let mut output = self.output.lock().expect("session output lock");
+        let mut packet = if let Some(Outbound(Some(packet))) = wake {
+            packet
+        } else {
+            let packet = output.pending.pop_front()?;
+            output.bytes -= packet.bytes.len();
+            packet
+        };
+        for (id, position) in packet.positions {
+            if let Some(sub) = output.subscriptions.get_mut(&id) {
+                sub.sent = Some(position);
+            }
+        }
+        if !output.pending.is_empty() {
+            output.notify();
+        }
+        output.seq = output.seq.checked_add(1)?;
+        // All outbound CRAB envelopes start their body with the sequence.
+        const START: usize = b"CRAB\x01".len() + 1 + 4;
+        packet.bytes[START..START + 8].copy_from_slice(&output.seq.to_le_bytes());
+        Some(packet.bytes)
     }
 }
 
@@ -170,6 +449,7 @@ impl Session {
 mod tests {
     use super::*;
     use commonfabric_core_identity::SigningKey;
+    use tokio::sync::Semaphore;
 
     #[test]
     fn ident_4_client_65_only_the_authenticated_device_signs_a_represented_gesture() {
