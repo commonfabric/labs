@@ -12,9 +12,17 @@ const builtins = new Map([
 ]);
 
 const usage =
-  "Usage: space-demo.ts --space NAME [--port PORT] [--home-root DIR] [--cache-assets] [--dev-origin ORIGIN] [--fixture lunch|note|SLUG]... [SLUG=DIR]...";
+  "Usage: space-demo.ts --space NAME [--port PORT] [--data-dir DIR] [--home-root DIR] [--cache-assets] [--dev-origin ORIGIN] [--fixture lunch|note|SLUG]... [SLUG=DIR]...";
 const args = parseArgs(Deno.args, {
-  string: ["_", "space", "port", "home-root", "dev-origin", "fixture"],
+  string: [
+    "_",
+    "space",
+    "port",
+    "data-dir",
+    "home-root",
+    "dev-origin",
+    "fixture",
+  ],
   collect: ["dev-origin", "fixture"],
   boolean: ["cache-assets"],
   default: { port: "8090" },
@@ -24,7 +32,7 @@ const args = parseArgs(Deno.args, {
   },
 });
 if (
-  args["home-root"] === "" || !args.space ||
+  args["data-dir"] === "" || args["home-root"] === "" || !args.space ||
   (!args._.length && !args.fixture.length)
 ) {
   throw new Error(usage);
@@ -66,6 +74,7 @@ try {
       listen: "127.0.0.1:" + args.port,
       dev_origins: args["dev-origin"],
       space: args.space,
+      data_dir: args["data-dir"] && resolve(args["data-dir"]),
       home_root: args["home-root"] && resolve(args["home-root"]),
       instances,
     }),

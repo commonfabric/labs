@@ -661,7 +661,7 @@ export async function serve(argv = Deno.args) {
         ? [0, 1].map((owner) => ({ ...route, owner }))
         : [route]
     ),
-    multi ? undefined : config.data_dir,
+    config.data_dir,
   );
   const running = routes.map((route, i) => {
     const personal = home !== undefined && route.path === "/home";

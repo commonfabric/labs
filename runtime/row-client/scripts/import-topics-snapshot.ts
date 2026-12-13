@@ -153,7 +153,8 @@ function receive(socket: WebSocket) {
 }
 
 /** Submits ordered batches and uses only committed row IDs for later edges. */
-async function seed(
+/** Replays a snapshot through the board's four public filing verbs. */
+export async function seed(
   origin: string,
   dir: string,
   topics: SnapshotTopic[],
