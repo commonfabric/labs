@@ -13,9 +13,8 @@ deno test -A --frozen runtime/row-client/conformance/conformance.test.ts
 
 The default run includes the offline checks. JSON on stdout contains `rows` with
 a name in `row`, a `status` of `pass`, `fail` or `pending`, and optional `count`
-and `detail`. A failure sets exit status 1. Space creation, invitation and
-redemption, and live delegation remain pending until the test server exposes
-those operations. Pending rows do not count as passes.
+and `detail`. Any failed or pending row sets exit status 1. The live matrix has
+12 contracts. The three surface adapter results also appear individually.
 
 [The vector checks](vectors.ts) import the original
 [messages](../../core/abi/vectors/messages.json),
@@ -40,9 +39,16 @@ and removes the data on exit.
   After a disconnect, a separate follower witnesses the commit before a fresh
   session queries the outcome. The other writer sees `not-recorded`.
 - One restart preserves the store. A second simulates a restore by raising the
-  stopped fixture's generation in SQLite. The kit discards the old subscription
-  and checks a new baseline on a fresh ID. The report flags a refusal if the
-  driver retries on the occupied ID.
+  stopped fixture's generation in SQLite. The driver must receive a fresh
+  baseline and be able to release and reuse the same subscription ID.
+- A signed genesis creates a directory space. The owner resolves, describes and
+  opens its root. A second space tests refusal before an invitation and
+  membership after a reviewed invitation and named redemption.
+- The native
+  [directory socket test](../../core/server/tests/space_admin_wire.rs) supplies
+  the operator revocation provider. It exercises represents and acts-for reads,
+  refusal of reviewed actions and session closure on revocation. The adapter
+  checks that the named test actually ran.
 
 ## Use another client
 
@@ -59,11 +65,12 @@ import { adapter } from "./my-client.ts";
 
 const rows = await withDeployment((d) => runMatrix(d, [adapter]));
 console.log(JSON.stringify({ rows }));
-if (rows.some((row) => row.status === "fail")) Deno.exitCode = 1;
+if (rows.some((row) => row.status !== "pass")) Deno.exitCode = 1;
 ```
 
 For a separate test deployment, pass a `Deployment` directly to `runMatrix`. It
-must provide the same fresh fixture, two writers, a private target and restart
-controls. The suite writes rows and restarts the server. Use disposable data.
-The optional third argument replaces the driver for subscriptions, calls and
-recovery. The raw protocol probes use the kit's signed transport.
+must provide the same fresh fixture, two writers, a private target, restart
+controls, a creation directory and a delegation adapter. The suite writes rows
+and restarts the server. Use disposable data. The optional third argument
+replaces the driver for subscriptions, calls and recovery. The raw protocol
+probes use the kit's signed transport.

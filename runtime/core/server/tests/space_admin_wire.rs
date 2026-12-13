@@ -624,3 +624,125 @@ async fn authority_is_rechecked_for_every_directory_request() {
     ));
     server.stop().await;
 }
+
+#[tokio::test]
+async fn installed_verbs_use_their_declared_roles() {
+    const DECLARED: &str = r#"
+import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>};
+const add = handler<{},State>((_,s)=>{s.items.push({title:"sent"});});
+const edit = handler<{},State>((_,s)=>{s.items.push({title:"edited"});});
+export const List = pattern((s:PatternState<State>)=>({
+  edit:edit(s),add:add(s),count:s.items.length,verbRoles:{edit:"writer",add:"sender"}
+}));
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        DECLARED,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lineage = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+        .unwrap()
+        .lineage;
+    let create = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(lineage).unwrap())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        &mut owner,
+        event(target, 2, SpaceVerbId::Instantiate, create, None),
+    )
+    .await;
+    let Value::Bytes(id) = result(&created) else {
+        panic!()
+    };
+    let app = (target.0, id.as_slice().try_into().unwrap());
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let d = Described::decode(&exchange(&mut owner, describe.clone()).await).unwrap();
+    let export = |name: &str| d.exports.iter().find(|v| v.name == name).unwrap();
+    assert_eq!(export("edit").requirements, ["writer"]);
+    assert_eq!(export("add").requirements, ["sender"]);
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let mut sender = server.connect(2).await;
+    let visible = Described::decode(&exchange(&mut sender, describe.clone()).await).unwrap();
+    assert_eq!(visible.exports, [export("add").clone()]);
+    assert!(matches!(
+        read(&mut sender, app, export("count").id, vec![], None).await,
+        ServerMessage::Refusal(_)
+    ));
+    let call = |n, name| {
+        let mut m = event(app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.plan = Some(plan_hash);
+        m.handler = export(name).id;
+        m
+    };
+    let scope = Scope {
+        role: Ceiling::Reader,
+        reads: Some(vec![]),
+        ..Scope::ALL
+    };
+    let (mut limited, control) = server
+        .scoped(1, vec![], Some(scope.encode().unwrap()))
+        .await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    let limited_desc = Described::decode(&exchange(&mut limited, describe).await).unwrap();
+    assert!(
+        limited_desc
+            .exports
+            .iter()
+            .filter_map(|e| e.callable.as_ref())
+            .all(|c| *c == commonfabric_core_abi::describe::Callable::DoesNotMeet)
+    );
+    assert!(matches!(
+        read(&mut limited, app, export("count").id, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    assert!(matches!(
+        invoke(&mut limited, call(6, "edit")).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    let refused = invoke(&mut sender, call(4, "edit")).await;
+    assert!(!matches!(
+        refused.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let accepted = invoke(&mut sender, call(5, "add")).await;
+    assert!(
+        matches!(accepted.outcomes[0].kind, Outcome::Committed { .. }),
+        "{accepted:?}"
+    );
+    assert!(matches!(
+        read(&mut owner, app, export("count").id, vec![], None).await,
+        ServerMessage::First(_)
+    ));
+    server.stop().await;
+}

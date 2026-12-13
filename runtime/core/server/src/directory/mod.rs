@@ -277,6 +277,7 @@ fn compact(schedule: &mut ParkSchedule) {
     schedule.watched_spaces.shrink_to_fit();
 }
 
+mod application;
 mod create;
 mod receipts;
 mod review;

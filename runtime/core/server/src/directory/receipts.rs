@@ -33,7 +33,7 @@ struct Cursor {
     pending: Option<Pending>,
 }
 
-fn name(key: Retry) -> String {
+pub(super) fn name(key: Retry) -> String {
     format!(
         "receipt-{}",
         hex(&content_hash(

@@ -9,7 +9,7 @@ import {
   discontinuity,
   sessionSocket,
 } from "../src/host/transport.ts";
-import { didFromDigest, type SigningKey } from "../src/identity/mod.ts";
+import { didFromDigest, parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   type Bytes,
   decodeControl,
@@ -17,17 +17,25 @@ import {
   decodeResolution,
   decodeRows,
   decodeServerMessage,
+  decodeSpaceMessage,
   type Described,
   encodeControl,
   encodeDescription,
   encodeMessage,
   encodeResolution,
+  encodeSpaceMessage,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
   FrameWriter,
+  genesisSigningBytes,
+  invitationKey,
+  inviteArguments,
   type Positions,
   type RowDelivery,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+  spaceVerbs,
 } from "../src/protocol/mod.ts";
 
 /** A test deployment with two writers and a separate owner-only target. */
@@ -49,6 +57,12 @@ export interface Deployment {
 
   /** Reopens the same store, optionally raising its generation. */
   restart(raiseGeneration: boolean): Promise<void>;
+
+  /** Starts a signed creation directory with the same test principals. */
+  withDirectory(check: (origin: string) => Promise<void>): Promise<void>;
+
+  /** Runs the delegated socket adapter with an operator revocation handle. */
+  delegation(): Promise<void>;
 
   /** Runs a check against a real instance readable only by the first writer. */
   withPrivateTarget(
@@ -157,7 +171,7 @@ export function target(origin: string, space: string, instance: string) {
 }
 
 /** Waits for one binary response or an explicit disconnect. */
-function receive(socket: WebSocket) {
+export function receive(socket: WebSocket) {
   const next = Promise.withResolvers<Bytes>();
   const stop = new AbortController();
   socket.addEventListener("message", ({ data }) => {
@@ -529,17 +543,10 @@ async function restart(
       discontinuity(held.positions, incoming.positions),
       "generation",
     );
-    // A driver can retry the baseline on the occupied subscription ID.
-    // Release that demand before rebuilding from a fresh identifier.
-    if (resume.kind === "refusal") {
-      assert(
-        resume.reason === "refused" && resume.subId === incoming.subId &&
-          resume.requestId !== incoming.requestId,
-        "Unexpected refusal while resubscribing",
-      );
-    } else assert(resume.kind === "first");
+    assert(resume.kind === "first", "Expected a replacement baseline");
+    assertEquals(resume.positions, incoming.positions);
     driver.unsubscribe(1);
-    const reply = await driver.subscribe(2);
+    const reply = await driver.subscribe(1);
     assert(reply.kind === "first");
     assertEquals(discontinuity(held.positions, reply.positions), "generation");
     assert(
@@ -548,7 +555,6 @@ async function restart(
     );
     assertEquals(reply.positions.space, held.positions.space);
     assertEquals(reply.positions, incoming.positions);
-    return resume.kind;
   });
 }
 
@@ -597,7 +603,187 @@ async function surface(
   }
 }
 
-/** Runs each live scenario and reports unsupported server operations separately. */
+/** Runs a signed owner request in a fresh space with an optional installed root. */
+export async function withCreatedSpace(
+  d: Deployment,
+  origin: string,
+  rooted: boolean,
+  run: (
+    owner: WebSocket,
+    space: string,
+    instance: string,
+    did: string,
+    generation: bigint,
+  ) => Promise<void>,
+) {
+  const signer = new SigningKey();
+  const space = parseDid(signer.did)!.toHex();
+  const genesis = {
+    space,
+    firstOwner: parseDid(d.key.did)!.toHex(),
+    root: rooted ? "01".repeat(32) : undefined,
+    createdAtMs: BigInt(Date.now()),
+  };
+  await wire(
+    d,
+    async (owner) => {
+      owner.send(encodeSpaceMessage({
+        kind: "create",
+        requestId: 1,
+        genesis: {
+          ...genesis,
+          signature: signer.sign(genesisSigningBytes(genesis)).toHex(),
+        },
+      }));
+      const reply = decodeSpaceMessage(await receive(owner));
+      assert(reply.kind === "created" && reply.result.kind === "created");
+      assertEquals(reply.result.space, space);
+      const instance = reply.result.spaceInstance;
+      await run(owner, space, instance, signer.did, reply.result.generation);
+    },
+    true,
+    d.key,
+    origin,
+  );
+}
+
+/** Opens the designated application or redeems a named invitation. */
+async function createSpace(d: Deployment, origin: string, rooted: boolean) {
+  await withCreatedSpace(
+    d,
+    origin,
+    rooted,
+    async (owner, space, instance, did) => {
+      const read = async (
+        socket: WebSocket,
+        instance: string,
+        view: number,
+      ) => {
+        socket.send(encodeMessage({
+          kind: "subscribe",
+          space,
+          instance,
+          view,
+          subId: 1,
+          requestId: 4,
+          parameters: new Uint8Array(),
+          window: { count: 5, cursor: new Uint8Array() },
+          includeChanges: false,
+          heldPlanHashes: [],
+          once: true,
+        }));
+        return decodeServerMessage(await receive(socket));
+      };
+      const invoke = async (
+        socket: WebSocket,
+        instance: string,
+        handler: number,
+        args: Bytes,
+        evidence?: Bytes,
+      ) => {
+        const clientEventId = crypto.getRandomValues(new Uint8Array(32))
+          .toHex();
+        socket.send(encodeMessage({
+          kind: "event",
+          space,
+          instance,
+          handler,
+          clientEventId,
+          createdAtMs: Date.now(),
+          arguments: args,
+          evidence,
+          sessionValues: new Uint8Array(),
+          dependencies: [],
+        }));
+        const frame = decodeServerMessage(await receive(socket));
+        assert(frame.kind === "frame");
+        assertEquals(frame.outcomes[0]?.clientEventId, clientEventId);
+        assertEquals(frame.outcomes[0]?.kind, "committed");
+      };
+      if (rooted) {
+        assertEquals((await read(owner, instance, 2)).kind, "first");
+        owner.send(encodeResolution({
+          kind: "resolve",
+          requestId: 2,
+          address: "cf://" + new URL(origin).host + "/" + did + "/~root",
+        }));
+        const resolved = decodeResolution(await receive(owner));
+        assert(
+          resolved.kind === "resolved" && resolved.result.kind === "found",
+        );
+        const { entity, target } = resolved.result;
+        assert(entity !== instance && target.kind === "instance");
+        assertEquals(target.lineage, "01".repeat(32));
+        owner.send(
+          encodeDescription({
+            kind: "describe",
+            space,
+            instance: entity,
+            requestId: 3,
+          }),
+        );
+        const description = decodeDescription(await receive(owner));
+        assert(description.kind === "described");
+        assertEquals(description.planHash, target.plan);
+        const view = description.exports.find((e) => e.kind !== "verb");
+        assert(
+          view &&
+            description.exports.some((e) =>
+              e.kind === "verb" && e.name === "add"
+            ),
+        );
+        const first = await read(owner, entity, view.id);
+        assert(first.kind === "first", "Created root failed to open");
+        assertEquals(baseline(first, description).instance, entity);
+        return;
+      }
+      await wire(
+        d,
+        async (guest) => {
+          assertEquals((await read(guest, instance, 1)).kind, "refusal");
+          const verbId = spaceVerbs.invite;
+          owner.send(
+            encodeSpaceMessage({ kind: "review", requestId: 2, space, verbId }),
+          );
+          const nonce = decodeSpaceMessage(await receive(owner));
+          assert(nonce.kind === "nonce");
+          const id = crypto.getRandomValues(new Uint8Array(16));
+          const args = inviteArguments({
+            id,
+            role: 1,
+            addressee: parseDid(d.other.did)!.toHex(),
+            uses: 1,
+            expiresAtMs: BigInt(Date.now() + 60_000),
+            note: "Join",
+          });
+          const signed = spaceReviewSigningBytes({
+            space,
+            verbId,
+            arguments: args,
+            nonce: nonce.nonce,
+            gestureTimeMs: BigInt(Date.now()),
+            surface: "terminal",
+          });
+          await invoke(
+            owner,
+            instance,
+            verbId,
+            args,
+            spaceReviewEvidence(signed, d.key.sign(signed)),
+          );
+          await invoke(guest, instance, spaceVerbs.redeem, invitationKey(id));
+          const me = await read(guest, instance, 1);
+          assert(me.kind === "first" && me.rows.length > 0);
+        },
+        true,
+        d.other,
+        origin,
+      );
+    },
+  );
+}
+
+/** Reports each live contract and each surface adapter. */
 export async function runMatrix(
   d: Deployment,
   adapters: readonly Surface[],
@@ -673,15 +859,11 @@ export async function runMatrix(
     assert(description, "Missing interface");
     recovered = await recover(d, connect, description);
   });
-  let retryRefused = false;
+
   await test("restart-and-generation", async () => {
     assert(recovered, "Missing recovered outcome");
-    retryRefused = await restart(d, connect, recovered) === "refusal";
+    await restart(d, connect, recovered);
   });
-  if (retryRefused) {
-    rows[rows.length - 1].detail =
-      "Server refused the driver's same-ID retry. Recovered on a fresh subscription ID.";
-  }
   const results: Verdict[] = [];
   for (const [index, adapter] of adapters.entries()) {
     results.push(
@@ -705,12 +887,10 @@ export async function runMatrix(
     return Promise.resolve();
   });
   for (const result of results) rows.push(result);
-  for (const row of ["create", "invite-and-redeem", "delegation"]) {
-    rows.push({
-      row,
-      status: "pending",
-      detail: "Requires server wire support",
-    });
-  }
+  await test("create", () =>
+    d.withDirectory((origin) => createSpace(d, origin, true)));
+  await test("invite-and-redeem", () =>
+    d.withDirectory((origin) => createSpace(d, origin, false)));
+  await test("delegation", () => d.delegation());
   return rows;
 }
