@@ -9,13 +9,14 @@ use std::{
     fs,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use crate::{
     HostResult,
     auth::{decode_hex, parse_did},
+    connectors::Registry,
     directory::SpaceDirectory,
     exec_core::Bootstrap,
     queue::Limits,
@@ -84,6 +85,8 @@ impl RootLink {
 pub struct MultiConfig {
     pub spaces: Vec<Registration>,
     #[serde(skip)]
+    effects: Option<DirectoryEffects>,
+    #[serde(skip)]
     pub home_link: Option<RootLink>,
     pub home_plan_hash: Option<String>,
     #[serde(default)]
@@ -116,7 +119,56 @@ fn idle_ms() -> u64 {
     30_000
 }
 
+// The HTTP directory opener receives only the canonical data path and
+// creation policy. Scope the handoff to the lifetime of the serving config.
+static DIRECTORY_EFFECTS: Mutex<BTreeMap<PathBuf, Weak<Registry>>> = Mutex::new(BTreeMap::new());
+
+struct DirectoryEffects {
+    root: PathBuf,
+    _registry: Arc<Registry>,
+}
+
+impl Drop for DirectoryEffects {
+    fn drop(&mut self) {
+        DIRECTORY_EFFECTS
+            .lock()
+            .expect("directory effects")
+            .remove(&self.root);
+    }
+}
+
+pub(crate) fn directory_effects(path: &Path) -> Arc<Registry> {
+    DIRECTORY_EFFECTS
+        .lock()
+        .expect("directory effects")
+        .get(path)
+        .and_then(Weak::upgrade)
+        .unwrap_or_default()
+}
+
 impl MultiConfig {
+    /// Installs operator bindings for the lifetime of the deployment.
+    pub fn bind_effects(&mut self, registry: Registry) -> HostResult<()> {
+        if !self.spaces.is_empty() || self.home_plan_hash.is_some() {
+            return Err("Pooled writers require effect-aware service turns".into());
+        }
+        let root = self.plans_dir.canonicalize()?.join("spaces");
+        if root.is_symlink() {
+            return Err("Invalid directory effects path".into());
+        }
+        let registry = Arc::new(registry);
+        let mut bindings = DIRECTORY_EFFECTS.lock().expect("directory effects");
+        if bindings.contains_key(&root) {
+            return Err("Directory already has effect bindings".into());
+        }
+        bindings.insert(root.clone(), Arc::downgrade(&registry));
+        self.effects = Some(DirectoryEffects {
+            root,
+            _registry: registry,
+        });
+        Ok(())
+    }
+
     pub(crate) fn start(
         self,
         public: &Path,
