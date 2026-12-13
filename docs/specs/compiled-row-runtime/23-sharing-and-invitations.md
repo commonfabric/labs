@@ -190,28 +190,51 @@ from, and what the engine does not hold for it.
 | --- | --- | --- |
 | Invite a person by a link | An open invitation (SHARE-4) | The link, and the page that previews and asks to join |
 | Add a person whose principal is known | `grant`, or an addressed invitation the person accepts | The picker that finds the principal |
-| Offer a person something in a space of mine | An addressed invitation or a grant, and an event to an `offer` verb of the person's home pattern, which admits senders | The offer's rows, and the rule in the home pattern that lists them |
+| Offer a person something in a space of mine | An addressed invitation or a grant, and an event to an `offer` verb of the person's home pattern, which admits senders. With `sender_role` off, an offer reaches only a person who shares a space with the offerer, and otherwise the product gives the offerer a link | The offer's rows, and the rule in the home pattern that lists them |
 | A person's list of spaces | Rows in the home space, written after `create` and after `redeem` | The rows and their view |
 | A roster shown in a room | Rows of the room's pattern, written by a verb a new member calls | The rows |
-| Tell "joined" from "ready to show" | A committed `redeem`, then the first frame of a subscription to the root | Nothing |
+| Tell "joined" from "ready to show" | A committed `redeem` and a role in `me` (SHARE-20), then the first frame of a subscription to the root | Nothing |
 | A room anyone with the link may enter | An open invitation with many uses, or a reviewed `grant` to `everyone` | The link |
 | One room per meeting, whoever asks first | A pattern with a verb that records the first space registered for a key and returns it | The allocator's space and its rows |
 | Share one row or one view with a person who is not a member | A grant to that principal, read through a mirror ([XSPACE-17](12-across-spaces-and-servers.md)) | The rows that list what was shared |
 | Data from a connector visible to a space's members | A label that names the space | The record of what the person consented to |
-| Leave | `leave`, then the removal of the row in the home space | Nothing |
+| Leave | `leave`, then the removal of the row in the home space that records that membership (SHARE-21) | Nothing |
 | An agent that works in a person's spaces | A delegation (IDENT-13) | Nothing |
 
-- **SHARE-18.** A protocol this repository ships that takes several
-  events in several spaces, such as redeeming and then recording the
-  space in the home space, derives each step's client event identifier
-  from the invitation's or the space's identifier and the step. Any client
-  of the same principal that repeats the protocol sends the same events,
-  each step is redelivered or run once, and no step depends on the client
-  that began it. No such protocol needs two spaces to commit together.
+- **SHARE-18.** A protocol this repository ships that takes several events
+  in several spaces, such as redeeming and then recording the space in the
+  home space, begins with an event in the person's home space that writes a
+  row for the run: what is begun, the space, and the invitation's identifier
+  where there is one, and never a secret. Each later step's client event
+  identifier is derived from that row's identifier and the step's name. A
+  run has a row of its own, and no row is used for a later run, so a second
+  join or leave of one space sends events the first did not. Any client of
+  the same principal that finds the row sends the same events, each step is
+  redelivered or run once, and no step depends on the client that began it.
+  No such protocol needs two spaces to commit together.
 - **SHARE-19.** A rule that acts on what arrived in a person's space, such
   as listing a new offer, runs on the server as a rule of the home
   pattern ([VIEW-63](07-queries-views-and-rules.md#rules)). It does not depend
   on a client of the person being connected.
+- **SHARE-20.** Each step of such a protocol may run again with the same
+  effect, and has a read that shows whether it took effect, so a run that is
+  resumed after the retry window
+  ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again))
+  completes by reading and not by redelivery. `redeem` is such a step
+  (SHARE-10). A person has joined when `redeem` has committed and `me`
+  returns a role. A person has left when `me` no longer returns the entry
+  the run recorded, or the space gives the refusal a missing space gets. A
+  client that resumes a run completes what those reads allow. A step that
+  needs a secret the client does not hold, such as the redemption of an open
+  invitation that the person opened on another device, is left as begun, and
+  the client says so.
+- **SHARE-21.** The row in a home space that records a space records the
+  membership as well: the identifier of the principal's own entry, read from
+  `me` ([SPACE-16](21-spaces-and-membership.md#the-space-instance)). The
+  step that removes the row names that identifier and removes only a row
+  that records it. A removal that arrives after a later join therefore
+  changes nothing, and a later join never leaves an earlier membership's
+  identifier in the row.
 
 ## Failure modes this design rules out
 
@@ -258,13 +281,13 @@ from, and what the engine does not hold for it.
   responses are equal bytes. A count of events and reads from another
   principal does not change them.
 - **T-SHARE-5. The secret.** After an issue, a preview, and a redemption,
-  the store, the server's log, the directory, every route the server
-  serves, and every frame sent to any session are searched for the
-  secret: it occurs nowhere. The digest of one space's invitation does
-  not redeem an invitation with the same identifier and secret in
-  another space. In the shell, the address bar and the history hold no
-  fragment after the join page loads, and no request is sent before the
-  person asks to join.
+  the store, the server's log, the directory, every route the server serves,
+  and every frame sent to any session are searched for the secret: it occurs
+  nowhere. The digest of one space's invitation does not redeem an
+  invitation with the same identifier and secret in another space. In the
+  shell, the address bar and the history hold no fragment after the join
+  page loads, no request is sent before the fragment is removed and the
+  person acts, and no `redeem` is sent before the person asks to join.
 - **T-SHARE-6. The issuer's ownership.** An owner issues an invitation,
   is lowered to `writer`, and is raised to `owner` again: the invitation
   does not hold at any later time, and a second owner's invitation is not
@@ -288,13 +311,21 @@ from, and what the engine does not hold for it.
   that no owner may read is refused at commit. Senders fill their share
   of the queue: the next sender's event gets `busy`, and a member's event
   sent at that moment commits within the member's ordinary bound.
-- **T-SHARE-11. A protocol repeats.** The shipped join protocol is cut
-  after the redemption and before the row in the home space. A second
-  client of the same principal, with no state from the first, runs the
-  protocol: the redemption is not counted again, the home space has one
-  row, and the root's subscription opens. An offer delivered while the
-  receiver has no client connected is listed when a client first
-  connects.
+- **T-SHARE-11. A protocol repeats.** The shipped join protocol is cut after
+  the redemption and before the row in the home space that records the
+  space. A second client of the same principal, with no state from the
+  first, finds the run's row and completes it: the redemption is not counted
+  again, the home space has one row for the space, holding the entry's
+  identifier, and the root's subscription opens. The same holds when the
+  second client starts after the retry window. For an open invitation whose
+  redemption did not commit and whose secret the second client does not
+  hold, the run stays begun and the client reports it. A person joins,
+  leaves, joins again, and leaves again, each leave cut between the target
+  space and the home space and completed by another client: every step runs
+  once, the first leave's removal arriving after the second join removes
+  nothing, and at the end the person has no role and the home space holds no
+  row for the space. An offer delivered while the receiver has no client
+  connected is listed when a client first connects.
 - **T-SHARE-12. No product in the engine.** The names of the relations,
   views, and verbs of the space instance, the server's routes, and its
   configuration keys equal the lists in this specification. The server's
@@ -341,6 +372,11 @@ no invitation and no capability that admits a write without a read.
 
 ## Open questions
 
+- **How a verb declares the role it needs.** SHARE-14 reads the role from
+  the requirements of PLAN-51, and the pattern language has no form that
+  states one. One candidate is an exported constant record from each
+  verb's name to a role. Until the language modules define a form, a name
+  that the server reserves among a pattern's exports is not one.
 - **Preview before signing in.** SHARE-8 needs an authenticated session,
   so a person with no identity makes one before seeing who invited them.
   Whether a preview may be read with no principal is the owner's to say.

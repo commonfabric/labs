@@ -43,7 +43,7 @@ lists what does.
   ```text
   address   = "cf://" authority [ "/" space [ "/" entity *( "/" token ) ] ]
   authority = host [ ":" port ]
-  space     = 1*( unreserved / ":" )
+  space     = "did:peer:3z" 46base58
   entity    = row-id / name / reserved
   row-id    = "cfrow1:" 64( DIGIT / "a"-"f" )
   name      = word *( "-" word )            ; at most 80 characters
@@ -52,8 +52,12 @@ lists what does.
   token     = 1*( unreserved / pct-encoded )
   ```
 
-  `host`, `port`, `unreserved`, and `pct-encoded` are those of RFC 3986.
-  An address has no query and no fragment.
+  `host`, `port`, `unreserved`, and `pct-encoded` are those of RFC 3986,
+  and `base58` is a character of the Bitcoin alphabet. A space is written
+  as its identifier
+  ([IDENT-1](22-identity-and-delegation.md#principals)), which has 57
+  characters. The examples in this module shorten it. An address has no
+  query and no fragment.
 
   ```text
   cf://bakery.example
@@ -152,13 +156,14 @@ lists what does.
 
 - **ADDR-13.** There is one reader and one writer of addresses in each
   language a shipped client is written in, and each passes one file of
-  vectors kept with the vectors of
-  [CONN-2](17-connection-and-compatibility.md#kinds-of-client). A vector
-  is an input, a mode, a base where the mode is lenient, and either the
-  parts and the canonical form or the refusal. The command line, the
-  file-system mount, the inspector, the shell, the agent harness, and the
-  server call that reader and that writer, and no tool parses or prints
-  an address by other code ([LIFE-52](13-lifecycle-and-migration.md#tools)).
+  vectors, a reader kept in another repository as CONN-2 says. The file is
+  kept with the vectors of
+  [CONN-2](17-connection-and-compatibility.md#kinds-of-client). A vector is
+  an input, a mode, a base where the mode is lenient, and either the parts
+  and the canonical form or the refusal. The command line, the file-system
+  mount, the inspector, the shell, the agent harness, and the server call
+  that reader and that writer, and no tool parses or prints an address by
+  other code ([LIFE-52](13-lifecycle-and-migration.md#tools)).
 
 ### Resolution
 
@@ -208,11 +213,14 @@ lists what does.
   is not found there. A product that moves a space writes the new address
   where the space's members read it.
 - **ADDR-20.** No address of the runtime this engine replaces resolves
-  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)), and the
-  reader refuses its forms: an address with no scheme, an address with a
-  member or a qualifier after the entity, a space written as a name that
-  is not an identifier, and a space written as the identifier of an
-  Ed25519 key ([IDENT-23](22-identity-and-delegation.md#principals)).
+  ([LIFE-31](13-lifecycle-and-migration.md#the-transition)), and the reader
+  refuses its forms: an address with no scheme, an address with a member or
+  a qualifier after the entity, a space written as a name that is not an
+  identifier, and a space written as the identifier of an Ed25519 key
+  ([IDENT-23](22-identity-and-delegation.md#principals)). The refusal of an
+  address with no scheme is the strict mode's. In the lenient mode such a
+  string is a relative reference (ADDR-12) and is never read as an earlier
+  form.
 - **ADDR-21.** A link of a product that designates something in a space
   contains the canonical address as one percent-encoded component. A
   product adds its own state, such as which panel is open, beside the
@@ -261,14 +269,14 @@ enum Kind {
 
 ## Tests
 
-- **T-ADDR-1. Vectors.** The file of address vectors is read in strict
-  and lenient mode by the Rust, TypeScript, and Swift readers with equal
-  results, and each writer produces the canonical bytes. The file has at
-  least one refused vector for each rule of ADDR-2 and ADDR-11: an
-  uppercase scheme, a default port, a trailing slash, an empty token, a
-  dot token, lowercase percent digits, an encoded unreserved character, a
-  query, a fragment, a name with an uppercase letter, a row identifier
-  of 63 digits, and 2,049 bytes.
+- **T-ADDR-1. Vectors.** The file of address vectors is read in strict and
+  lenient mode by the Rust and TypeScript readers, and by the Swift reader
+  in its own repository, with equal results, and each writer produces the
+  canonical bytes. The file has at least one refused vector for each rule of
+  ADDR-2 and ADDR-11: an uppercase scheme, a default port, a trailing slash,
+  an empty token, a dot token, lowercase percent digits, an encoded
+  unreserved character, a query, a fragment, a name with an uppercase
+  letter, a row identifier of 63 digits, and 2,049 bytes.
 - **T-ADDR-2. One reader.** A search of the tools' sources finds no
   parsing or printing of an address outside the shared reader and
   writer. Every address the command line, the mount, the inspector, the

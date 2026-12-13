@@ -69,6 +69,7 @@ the same time.
 | C.16 The agent harness | M9, C.6, C.7, C.9 | `runtime/cf-harness/` |
 | C.17 The home pattern and the shipped protocols | M7, C.10 | The patterns that list a person's spaces and offers |
 | C.18 The conformance kit | C.2 to C.11 | A scripted run for clients outside this repository |
+| C.19 The deployed path | C.2 to C.18 | The server's one form, each surface's shipped entry point, and the removal of what only tests reach |
 
 ### C.0 What the other packages are built on
 
@@ -138,7 +139,8 @@ the same time.
 - **Rules.** Every message gains its kind, its length, and a list of
   tagged fields before any other package adds a message. No code path
   that decides compatibility reads a build identifier.
-- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12.
+- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12. T-CONN-13 with
+  C.19.
 
 ### C.3 Builds and assets
 
@@ -334,7 +336,7 @@ the same time.
 
 - [ ] **Goal.** A home pattern that lists a person's spaces and the
       offers sent to them, and the join protocol, each step with a
-      derived identifier (SHARE-18, SHARE-19).
+      derived identifier (SHARE-18 to SHARE-21).
 - **Read first.** Sharing and invitations: "Product protocols".
 - **Files owned.** The home pattern under `patterns/system/`.
 - **Rules.** Nothing here adds a relation, a verb, or a route to the
@@ -358,6 +360,33 @@ the same time.
 - **Done when.** The command line, the mount, the harness, and the shell
   pass it in this repository's own lanes.
 
+### C.19 The deployed path
+
+- [ ] **Goal.** The binary a deployment starts serves every contract of
+      this lane in one form (CONN-23), each surface's shipped entry point
+      uses its adapter, and each test of this lane drives that path
+      (VERIFY-23).
+- **Read first.** Connection and compatibility: CONN-23. Verification:
+  VERIFY-17, VERIFY-23. Surfaces.
+- **Files owned.** The server's entry point and configuration, and the
+  entry points of the command line, the mount, the shell, and the agent
+  harness.
+- **Rules.** This package adds no contract. It removes the single-space
+  and configured forms of the server, the configuration that names
+  principals, owners, spaces, and plans, the handshake that is not the
+  one of module 17, every route of the operator's that changes a
+  space's state, and every file of a space's state kept beside its
+  store (SPACE-20). A library that only a test constructs is either put
+  on the binary's path or removed. A test that called a function of the
+  server's crates is moved to a socket, or kept as a unit test and not
+  counted for the requirement.
+- **Tests.** T-CONN-13, and every test of this lane again under
+  VERIFY-23.
+- **Done when.** A search finds no constructor of a contract's library
+  that only tests call, no configuration key outside the list in the
+  specification, and no production code of a surface that its shipped
+  entry point does not reach.
+
 ## Gate
 
 - Every test this lane names passes, with each setting of [Settings for proposed
@@ -366,6 +395,9 @@ the same time.
 - The marker script lists every site built on a row of modules 17 to 23
   that has no ruling.
 - The command line, the mount, the inspector, the shell, and the agent
-  harness pass the conformance kit.
+  harness pass the conformance kit, each started from the entry point it
+  ships.
+- Every test this lane names drives the server's binary in its one form
+  (VERIFY-23).
 - The server's routes, its configuration keys, and the names the space
   instance exports equal the lists in the specification (T-SHARE-12).

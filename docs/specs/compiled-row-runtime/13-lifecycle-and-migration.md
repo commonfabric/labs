@@ -281,37 +281,41 @@ archive.
   identifier. A reference to something that was not carried is left out
   and reported.
 - **LIFE-76.** A principal is carried as an ML-DSA-65 principal
-  ([IDENT-23](22-identity-and-delegation.md#principals)) or not at all.
-  The tool reads, from the record that decides it in the runtime this
-  engine replaces, the binding of each Ed25519 principal, and writes the
-  identifier of the bound ML-DSA-65 key wherever a carried member entry,
-  label, or user-scope value named that principal. A principal with no binding is
-  not carried: what names it is left out and reported. A profile, whose
-  key no one holds, is carried with a key the tool makes for it: the tool
-  verifies the profile's earlier root statement, signs a control
-  statement ([IDENT-11](22-identity-and-delegation.md#representing-a-principal))
-  to the person that statement named, as carried, and discards the key.
-  The report holds the map from each earlier identifier to its new one,
-  for a product that keeps principals outside a space. The engine reads
-  no binding and no earlier statement at any time.
-- **LIFE-77.** The tool makes a carried space as any client does
-  (LIFE-28). For each one it makes a key, signs a genesis that names the
-  transition principal as first owner, and sends `create`
-  ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)), so the space
-  has a new identifier (LIFE-31). As owner it saves the rewritten
-  patterns and calls their verbs. It then sends a `grant` for each
-  carried member, with the principals of LIFE-76, and `leave`. The
-  evidence for those grants is of the kind `terminal`
+  ([IDENT-23](22-identity-and-delegation.md#principals)) or not at all. The
+  tool reads, from the record that decides it in the runtime this engine
+  replaces, the binding of each Ed25519 principal, and writes the identifier
+  of the bound ML-DSA-65 key wherever a carried member entry, label, or
+  user-scope value named that principal. A principal with no binding is not
+  carried: what names it is left out and reported. A profile, whose key no
+  one holds, is carried with a key the tool makes for it: the tool verifies
+  the profile's earlier root statement, signs a control statement
+  ([IDENT-11](22-identity-and-delegation.md#representing-a-principal)) to
+  the person that statement named, as carried, and discards the key. The
+  report holds the map from each earlier identifier to its new one, for a
+  product that keeps principals outside a space. The engine reads no binding
+  and no earlier statement at any time.
+- **LIFE-77.** The tool makes a carried space as any client does (LIFE-28).
+  For each one it makes a key, signs a genesis that names the transition
+  principal as first owner, and sends `create`
+  ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)), so the space has
+  a new identifier (LIFE-31). As owner it saves the rewritten patterns and
+  calls their verbs. It then sends a `grant` for each carried member, with
+  the principals of LIFE-76, and `leave`. The evidence for those grants is
+  of the kind `terminal`
   ([SPACE-25](21-spaces-and-membership.md#the-space-instance)): the tool
-  shows the operator the member lists it carries, and the operator's
-  confirmation at its prompt is the gesture. A space whose carried
-  members hold no owner is not carried. A home space is not carried,
-  because only its person can sign its genesis: each person creates
+  shows the operator the member lists it carries, and on the operator's
+  confirmation at its prompt it signs one evidence for each `grant`, each
+  with its own nonce. A space whose source holds no member list, or whose
+  carried members hold no owner, is not carried. A home space is not
+  carried, because only its person can sign its genesis: each person creates
   theirs after this engine opens. The tool writes the addresses of the
-  carried spaces each person is a member of as rows of a space it makes
-  for that purpose, each row readable by its person, and a product reads
-  them from there. When the tool has finished, the transition principal
-  holds a role in that one space and in no other.
+  carried spaces each person is a member of as rows of a space it makes for
+  that purpose, each row readable by its person, and a product reads them
+  from there. That space's pattern is part of the tool and is the one
+  pattern that exists for the transition. No product pattern gets a verb for
+  it. When the tool has finished, the transition principal holds a role in
+  that one space and in no other, and the operator keeps its key for as long
+  as that space is kept.
 - **LIFE-32.** A value becomes a reference only where the carry map says
   the field is one. A value that merely has the shape of a reference is
   carried as data.
@@ -328,12 +332,16 @@ archive.
   carry map names, for each label class of source document it accepts, the
   verb and the destination. A source document with no label, or with a
   label class the carry map does not name, is not carried.
-- **LIFE-35.** What was carried is checked against the source. For each
-  kind on the carry list and a stated set of viewers, the fields of each
-  carried entity, read through today's runtime on the copy, are compared
-  with what the rewritten pattern's views return here. The check never
-  compares the tool's output with itself. Its differences are in the
-  report, and the owner decides whether they are acceptable.
+- **LIFE-35.** What was carried is checked against the source. For each kind
+  on the carry list and a stated set of viewers, the fields of each carried
+  entity, read through today's runtime on the copy, are compared with what
+  the rewritten pattern's views return here. The check never compares the
+  tool's output with itself. Its differences are in the report, and the
+  owner decides whether they are acceptable. The tool holds no person's key.
+  It reads this engine as principals it makes for the check, each granted
+  the role of one carried member for the length of the check and removed
+  before the tool leaves. What a label lets only a named person read is not
+  checked, and the report lists it.
 - **LIFE-36.** The transition runs in this order. Today's runtime stops
   admitting events for every space, runs each event it has admitted to an
   outcome, and syncs. The tool reads copies taken at that position and
@@ -592,8 +600,9 @@ an outcome, a retry key, and a place in the batch log
   carried exists here under a new identifier, a reference between two
   carried entities points at the new identifier, and the report lists each
   thing left behind. The check of LIFE-35 runs for three viewers with
-  different access. The tool holds a session of the transition principal
-  and nothing else, and the originals are unchanged.
+  different access. The tool holds sessions of the transition principal and
+  of the principals it makes for the check and no other key, and the
+  originals are unchanged.
 - **T-LIFE-6. What is not carried.** A source value with the shape of a
   reference in a data field stays data. A source document with no label,
   and one whose label class the carry map does not name, are not carried
@@ -767,6 +776,11 @@ first two are parked until the milestone on lifecycle.
 - **The carry list and the list of rewritten patterns** are the owner's to
   choose, and neither is chosen. The transition tool and the rewrite are
   sized by them.
+- **Data written with no label.** LIFE-34 carries no document that has no
+  label. A deployment whose data was written before labels existed
+  carries nothing unless the data is labeled before the stop of LIFE-36,
+  or unless a carry map may name the class "no label" and the owner
+  accepts, per kind, the label the verb gives. The owner decides which.
 - **Authorship of carried data.** A carried entity is issued by the
   transition principal (LIFE-34), so the person who wrote it under today's
   runtime cannot later act on it as its issuer. If that is wanted for a

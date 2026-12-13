@@ -36,12 +36,13 @@ named features.
   the agent harness, a background service, and a native application that
   shows rows are row clients. The server accepts the same messages from
   both and runs them the same way.
-- **CONN-2.** Everything a row client is sent is in the one byte encoding
-  of [SERVER-9](11-server-host.md#transport), which is published with a
-  file of vectors. A decoder in each language a shipped client is written
-  in (Rust, TypeScript, and Swift) reads every vector to the stated
-  value. No client decodes a message with code that is not tested against
-  that file.
+- **CONN-2.** Everything a row client is sent is in the one byte encoding of
+  [SERVER-9](11-server-host.md#transport), which is published with a file of
+  vectors. A decoder in each language a shipped client is written in (Rust,
+  TypeScript, and Swift) reads every vector to the stated value. A decoder
+  kept in another repository is tested there against the same file, and that
+  repository records the revision of the file it read. No client decodes a
+  message with code that is not tested against that file.
 
 ### The server description
 
@@ -73,15 +74,31 @@ named features.
   serve equal descriptions apart from the identity, the authority, and
   the signature. A check that a deployment is alive is a separate
   location that returns the same body for every caller.
+- **CONN-23.** A server has one form. It serves the spaces in its directory,
+  each made by `create`
+  ([SPACE-4](21-spaces-and-membership.md#what-a-space-is)), and every
+  session opens by the handshake of this module. Its configuration names no
+  owner, no member, no space, no plan, and no root instance. It may bound
+  who creates a space
+  ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) and decides
+  nothing else about a principal: a principal that authenticates is refused
+  a session for no reason outside CONN-11. A server that lacks what the
+  handshake needs, such as the deployment's signing key, does not start. The
+  operator's own routes report the state of the process and stop it. None of
+  them changes a member relation, a delegation, a revocation, or a row: an
+  operator who must change one does it as a principal with a role, on a
+  session.
 
 ### Features
 
-- **CONN-5.** A _feature_ is a name that stands for message kinds, fields
-  of messages, or behaviors that this specification defines together.
-  The first release defines one feature, `base`, which is every message
-  and field in this specification. A later change to the protocol adds a
-  feature with a new name, and this specification lists it. No message
-  carries a number that the two sides compare to decide compatibility.
+- **CONN-5.** A _feature_ is a name that stands for message kinds, fields of
+  messages, or behaviors that this specification defines together. The first
+  release defines one feature, `base`, which is every message and field in
+  this specification. A later change to the protocol adds a feature with a
+  new name, and this specification lists it. No message carries a number
+  that the two sides compare to decide compatibility. The fixed header of a
+  frame and the name of the transport's subprotocol identify the encoding of
+  CONN-2. They are the same for every feature and are not such a number.
 - **CONN-6.** Every message is preceded by its kind and its length, and
   ends with a list of fields that each carry a tag and a length. A
   decoder skips a kind and a field it does not know. A sender does not
@@ -227,7 +244,8 @@ struct Welcome {
   | `restart` | The process is stopping or the deployment is being upgraded | Waits the stated time, reads the server description again, and connects |
   | `expired` | The session was not renewed | Connects again |
   | `authority` | A delegation in the chain no longer holds ([IDENT-20](22-identity-and-delegation.md#ending-a-delegation)) | Does not connect with the same chain |
-  | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
+  | `protocol` | The session sent a message the server could not read, or one that its state does not allow | Reports a fault of the client, and does not expect the same client to fare better on a new session |
+| `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
 
   After `closing` the server admits no event from the session. An event
   the session sent that was not admitted gets no outcome, and the client
@@ -293,11 +311,11 @@ struct Welcome {
 
 ## Tests
 
-- **T-CONN-1. Vectors.** The file of message vectors is decoded and
-  encoded again by the Rust, TypeScript, and Swift decoders with equal
-  bytes. A message with an unknown kind and a message with an unknown
-  field at its end are skipped by each, and the messages after them are
-  read.
+- **T-CONN-1. Vectors.** The file of message vectors is decoded and encoded
+  again by the Rust and TypeScript decoders, and by the Swift decoder in its
+  own repository (CONN-2), with equal bytes. A message with an unknown kind
+  and a message with an unknown field at its end are skipped by each, and
+  the messages after them are read.
 - **T-CONN-2. Features.** A client that requires a feature the server
   lacks is refused with `features` and the name. A client that does not
   list a feature the server requires is refused with `update-required`. A
@@ -358,6 +376,14 @@ struct Welcome {
   check, `challenge`, `welcome`, and every `refused` are compared between
   two deployments that differ only in the spaces they hold: they are
   equal apart from nonces, times, and signatures.
+- **T-CONN-13. One form.** The server's binary is started with the
+  configuration its documentation gives. A principal the configuration does
+  not name opens a session, is refused `create` where the configuration
+  bounds it, redeems an invitation, and reads a space that grants `everyone`
+  a role. The binary does not start without its signing key. The list of
+  configuration keys holds none that names an owner, a member, a space, a
+  plan, or a root instance, and no route of the operator's changes a member
+  relation, a delegation, a revocation, or a row.
 
 ## Interfaces to other modules
 

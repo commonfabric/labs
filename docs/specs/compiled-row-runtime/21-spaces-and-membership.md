@@ -106,11 +106,14 @@ enum CreateResult {
 
 ### Members and roles
 
-- **SPACE-9.** A space's _member relation_ holds its members. Each entry
-  has a subject, which is one principal or `everyone`, and one role. A
-  subject has at most one entry. The relation is the access-control list of
-  [LABEL-51](08-labels-and-policy.md#grants-and-revocation): it is part of the
-  monotone plane, and no recovery, undo, restore, or upgrade reverts it.
+- **SPACE-9.** A space's _member relation_ holds its members. Each entry has
+  a subject, which is one principal or `everyone`, and one role. A subject
+  has at most one entry. The relation is the access-control list of
+  [LABEL-51](08-labels-and-policy.md#grants-and-revocation): it is part of
+  the monotone plane, and no recovery, undo, restore, or upgrade reverts it.
+  An entry has an identifier, 16 bytes that the core mints when the entry is
+  added. A change of the entry's role keeps it, and an entry added after a
+  removal has a new one.
 - **SPACE-10.** There are four roles, ordered `sender`, `reader`, `writer`,
   `owner`. Each admits what the roles below it admit and this:
 
@@ -197,7 +200,7 @@ struct MembershipChange {
 
   | View | Rows | Readable by |
   | --- | --- | --- |
-  | `me` | The caller's role, and whether it comes from the caller's own entry | Any principal with a role |
+  | `me` | The caller's role, whether it comes from the caller's own entry, and that entry's identifier (SPACE-9) | Any principal with a role, `sender` included |
   | `space` | The space's identifier, root lineage, creation time, and generation | `reader` and higher |
   | `members` | Every entry of the member relation | Owners |
   | `changes` | Every membership change (SPACE-20) | Owners |
@@ -228,40 +231,43 @@ struct MembershipChange {
   An invitation's redemption
   ([SHARE-9](23-sharing-and-invitations.md#redemption)) is the one other
   way an entry is added.
-- **SPACE-25.** The space instance has no template, so evidence for one
-  of its reviewed verbs is not the evidence of
-  [CLIENT-65](09-client-and-rendering.md#trusted-actions). The client
-  sends `review` with the space and the verb, and the server returns
-  `nonce` with a nonce and the time it lapses, and records with the nonce
-  the space, the verb, and the session's principal. The evidence is a
-  signature by the session's signing key over the space, the verb's
-  permanent identifier, the digest of the event's arguments in the
-  encoding of the `abi` crate, the nonce, the time of the gesture, and
-  the kind of surface that showed the arguments: `shell` or `terminal`.
-  The server verifies each covered field against the nonce's record and
-  the event that carries the evidence, builds none of it (LABEL-25), and
-  consumes the nonce in the transaction that commits
-  ([CLIENT-69](09-client-and-rendering.md#trusted-actions)). A client
-  produces this evidence only on a surface of its own that showed the
-  person every argument, and what the verb's requirement adds, and on
-  which the person then acted: the shell's surface outside every
-  pattern's elements (CLIENT-73), or the command line's prompt on a
-  terminal. The command line produces none when its input is not a
-  terminal. A session with an `acts-for` link is sent no nonce
-  ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)). The
-  record of SPACE-20 holds the kind of surface, and this
-  holds for every reviewed verb the space instance has, in this module
-  and in others.
+- **SPACE-25.** The space instance has no template, so evidence for one of
+  its reviewed verbs is not the evidence of
+  [CLIENT-65](09-client-and-rendering.md#trusted-actions). The client sends
+  `review` with the space and the verb, and the server returns `nonce` with
+  a nonce and the time it lapses, and records with the nonce the space, the
+  verb, and the session's principal. The evidence is a signature by the
+  session's signing key over the space, the verb's permanent identifier, the
+  digest of the event's arguments in the encoding of the `abi` crate, the
+  nonce, the time of the gesture, and the kind of surface that showed the
+  arguments: `shell` or `terminal`. The server verifies each covered field
+  against the nonce's record and the event that carries the evidence, builds
+  none of it (LABEL-25), and consumes the nonce in the transaction that
+  commits ([CLIENT-69](09-client-and-rendering.md#trusted-actions)). A
+  client produces this evidence only on a surface of its own that showed the
+  person every argument, and what the verb's requirement adds, and on which
+  the person then acted: the shell's surface outside every pattern's
+  elements (CLIENT-73), or the command line's prompt on a terminal. The
+  command line produces none when its input is not a terminal. A nonce is
+  sent only to a session whose principal's role admits the verb, and a nonce
+  that has lapsed is removed. A session with an `acts-for` link is sent no
+  nonce ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)).
+  The record of SPACE-20 holds the kind of surface, and this holds for every
+  reviewed verb the space instance has, in this module and in others.
 - **SPACE-19.** `leave` is admitted from any principal that has an entry
   of its own, with no evidence. It removes that entry and leaves the
   `everyone` entry as it is, so a principal that leaves a space that
   admits everyone keeps the role everyone has.
-- **SPACE-20.** Every change to the member relation is recorded in the
-  same transaction as the change: the position, the acting principal, the
+- **SPACE-20.** Every change to the member relation is recorded in the same
+  transaction as the change: the position, the acting principal, the
   subject, the roles before and after, the cause, and the digest of the
   evidence. The record is part of the monotone plane. A redelivered event
   records nothing a second time
-  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)).
+  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). The
+  relation, this record, a consumed nonce, an invitation, and a redemption
+  are rows of the space's file, written in that transaction. No part of a
+  space's state is kept in a file beside it, apart from the restore journal
+  that the directory keeps ([SERVER-48](11-server-host.md)).
 - **SPACE-21.** A stored plan learns nothing from the member relation
   except through labels: a policy that names the space, and the acting
   principal's own role where a declared policy tests it. No pattern reads
@@ -309,17 +315,16 @@ struct MembershipChange {
 
 ## Tests
 
-- **T-SPACE-1. Creation.** A `create` makes a space whose first owner
-  opens it and whose `me` view returns `owner`. The same genesis sent
-  again, from a second session, and after a restart of the server, returns
-  the same result and the directory holds one entry. Two sessions send one
-  genesis at the same time: one space exists. A genesis with a wrong
-  signature, with a first owner that is not the session's principal, from
-  a principal over its limit, and for an identifier that has a space, is
-  each refused, and the refusals of the last case and of a principal with
-  no role are equal bytes. The server is stopped between the file and the
-  directory entry: after a restart no file remains and a `create`
-  succeeds.
+- **T-SPACE-1. Creation.** A `create` makes a space whose first owner opens
+  it and whose `me` view returns `owner`. The same genesis sent again, from
+  a second session, and after a restart of the server, returns the same
+  result and the directory holds one entry. Two sessions send one genesis at
+  the same time: one space exists. A genesis with a wrong signature, with a
+  first owner that is not the session's principal, from a principal over its
+  limit, and for an identifier that has a space, is each refused, the last
+  with the reason that a message naming an identifier no space has gets
+  (SPACE-7). The server is stopped between the file and the directory entry:
+  after a restart no file remains and a `create` succeeds.
 - **T-SPACE-2. Nothing else creates.** A subscribe, a resolve, a describe,
   an event, and an `outcome` query, each naming an identifier with no
   space, return the refusal of DATA-61, and the directory and the data
@@ -356,10 +361,12 @@ struct MembershipChange {
   and is refused. Evidence used once is refused a second time
   (LABEL-77), and a redelivery of the first event returns its recorded
   outcome.
-- **T-SPACE-8. The record survives.** After grants, a revocation, a
-  recovery to a position before them, and a restore of a backup taken
-  before them, the member relation and the `changes` view equal what they
-  were before the recovery and the restore.
+- **T-SPACE-8. The record survives.** After grants, a revocation, a recovery
+  to a position before them, and a restore of a backup taken before them,
+  the member relation and the `changes` view equal what they were before the
+  recovery and the restore. The backup is taken through the interface of
+  SERVER-46 and is the space's one file, and the restore is that of
+  SERVER-49, which applies the restore journal to it.
 - **T-SPACE-9. Deletion.** `delete` with a second owner present is
   refused. With one owner it commits, subscriptions end, and after a
   restart every message kind from the former owner, from a former reader,

@@ -41,6 +41,7 @@ success the sender may not observe, and retrieval.
   | Target | The client | An instance and a handler, which is an exported verb or a bound handler ([CORE-108](04-core-execution.md)), and the owning row where the handler belongs to a sub-pattern applied per row (STORE-14). The handler is named by its permanent identifier (PLAN-8). An address designates an exported verb and no bound handler, so a client that holds no template calls exported verbs. |
   | Arguments | The client | One value of the verb's event type (PLAN-51), in the encoding of the `abi` crate |
   | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
+| Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
   | Evidence | The shell | Gesture evidence for a trusted action (CLIENT-65) |
   | Request identifier | The client | Carried to the outcome and the deltas for tracing (SERVER-10). It identifies nothing durable. |
@@ -82,22 +83,32 @@ a restart and through a restore that the restore journal covers
 (SERVER-49).
 
 - **CALL-6.** Admission checks an event before it gets an ingress
-  identifier: the arguments decode against the verb's event type, the
-  target and every reference resolve for the session, the created time is
-  inside the retry window, each dependency names an event the server
-  knows, and the space's queue and the principal's bound have room. An
-  event that fails a check is not admitted. It gets a _response_ and no
+  identifier: the arguments decode against the verb's event type, the target
+  and every reference resolve for the session, the caller's role admits the
+  verb ([SPACE-14](21-spaces-and-membership.md#members-and-roles),
+  [SHARE-14](23-sharing-and-invitations.md)), the created time is inside the
+  retry window and no later than the server's clock by more than a bound the
+  deployment's configuration states, each dependency names an event the
+  server knows, and the space's queue and the principal's bound have room.
+  An event that fails a check is not admitted. It gets a _response_ and no
   outcome, and nothing about it is recorded.
 - **CALL-7.** There are two responses that are not outcomes. `busy` says
   when to send again (SERVER-23, SERVER-24). `rejected` carries one reason
   of the table in CALL-14 and says that this message will be rejected
   again unless something it names changes. After either, the client event
   identifier is unused, and a query for it (CALL-18) finds no record.
-- **CALL-8.** Every admitted event settles, and settles once. Its outcome
-  is one of four: committed, refused, `fault`, or `plan-changed`, with the
-  meanings of
-  [the outcome table](09-client-and-rendering.md#the-protocol). An outcome
-  never changes after it is recorded.
+- **CALL-8.** Every admitted event settles, and settles once. Its outcome is
+  one of four: committed, refused, `fault`, or `plan-changed`, with the
+  meanings of [the outcome table](09-client-and-rendering.md#the-protocol).
+  An outcome never changes after it is recorded. A verb's _argument
+  contract_ is its event type and the requirements a caller has to meet
+  (PLAN-51). Where the plan an event states (CALL-2) is not the plan its
+  target's lineage runs, the server compares the verb's argument contract in
+  the two plans. Where the verb is still exported under its permanent
+  identifier and the contracts are equal, the event runs under the plan the
+  lineage runs. Where they differ, or the server no longer holds the stated
+  plan, the outcome is `plan-changed`. A difference of the hash alone
+  refuses nothing.
 - **CALL-9.** The server sends an outcome only after it is durable
   (SERVER-11), in a `frame`. A session with no subscription receives the
   frame as any session does. No client learns an outcome by waiting for a
@@ -164,7 +175,7 @@ enum Shown<T> { Value(T), Withheld }
   | Class | Stated when | Detail | Response or outcome |
   | --- | --- | --- | --- |
   | `invalid` | The arguments do not decode against the event type | The position in the event type | `rejected` |
-  | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, and one the principal may not read are the same (DATA-61) | None | `rejected` |
+  | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, one the principal may not read, and a verb the caller's role does not admit are the same (DATA-61) | None | `rejected` |
   | `expired` | The created time is outside the retry window (STORE-17) | The window | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
@@ -366,11 +377,12 @@ identifier and the step, and it keeps no journal.
 
 ## Tests
 
-- **T-CALL-1. One contract.** One event, sent by a browser, by a row
-  client, and by the setup tool, with equal arguments, gives equal rows,
-  labels, and outcomes. Each disposition and each reason class is encoded
-  and decoded. No byte of any outcome differs between two runs in which
-  another principal sent a different number of events to the space.
+- **T-CALL-1. One contract.** One event, sent by a browser, by a row client,
+  and by the setup tool, with equal arguments, gives equal rows, labels, and
+  outcomes. Each disposition and each reason class is encoded and decoded.
+  Apart from the positions CALL-13 lets the caller see, no byte of any
+  outcome differs between two runs in which another principal sent a
+  different number of events to the space.
 - **T-CALL-2. A lost response.** The connection is cut after a batch is
   durable and before its frame is sent. The client sends the event again
   on a new session: it receives the recorded outcome, and the handler ran

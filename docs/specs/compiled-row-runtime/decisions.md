@@ -118,6 +118,9 @@ and an implementer does not settle one silently.
 | Q21 | May a pattern ask its host to move to another instance, set a title, or open a location outside, and through what? No module covers it | 24, 09 |
 | Q22 | May a host's own native control produce evidence of a gesture, as the shell's surface and a terminal's prompt do? | 21, 24 |
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
+| Q24 | Is data written with no label carried? LIFE-34 leaves it behind, and a rehearsal on a copy of a real space found no label on any document of the kinds to be carried. Either the data is labeled in the runtime this engine replaces before it stops, or a carry map may name the class "no label" and the owner accepts, per kind, the label the rewritten pattern's verb gives | 13 |
+| Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
+| Q26 | How does a pattern declare the role a verb needs (SHARE-14)? The pattern language has no form for it | 23 |
 
 ## Rulings the CFC specification has to make
 

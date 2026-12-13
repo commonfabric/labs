@@ -179,14 +179,17 @@ struct Export {
   | `reader`, `writer` | Found where it may read existence | The interface, where it may receive the plan | What labels admit |
   | `owner` | The same | The same | The same, and the owner views of the space instance |
 
-- **READ-18.** No online message reads an earlier position, the batch
-  log, another principal's events, or the store's tables. A person reads
-  their own events' outcomes for the retry window
-  ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)),
-  and membership changes through the `changes` view. Everything else
-  about the past is read offline by the inspector
-  ([LIFE-50](13-lifecycle-and-migration.md#tools)), by whoever the
-  operator lets hold the space's file.
+- **READ-18.** No online message reads an earlier position, the batch log,
+  another principal's events, or the store's tables. A person reads their
+  own events' outcomes for the retry window
+  ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)), and
+  membership changes through the `changes` view. Everything else about the
+  past is read offline by the inspector
+  ([LIFE-50](13-lifecycle-and-migration.md#tools)), by whoever the operator
+  lets hold the space's file. An owner's administration is the exception:
+  the `history` and `branches` views, a read on a branch made at an earlier
+  position, and `undo`
+  ([LIFE-68](13-lifecycle-and-migration.md#administration)).
 
 ## Failure modes this design rules out
 

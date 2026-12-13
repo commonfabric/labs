@@ -82,7 +82,7 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Kind | `represents` or `acts-for` |
   | Scope | What the delegation covers (IDENT-6) |
   | Not before, expires | The times between which it holds |
-  | Signature | By the issuer's key, or by a key that represents the issuer |
+  | Signature | By the issuer's key (IDENT-1) |
 
 - **IDENT-6.** A scope has these parts, and each bounds what the
   delegation conveys:
@@ -95,12 +95,15 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
   | Reads | The most confidential label the delegate is sent, or no bound |
   | Further delegation | Whether the delegate may issue a delegation under this one |
 
-- **IDENT-7.** A _chain_ is a list of delegations in which each one's
-  issuer is the delegate of the one before, and the last one's delegate is
-  the session's signing key. Every link after the first has a scope that
-  is within the scope before it in every part, an expiry no later, and a
+- **IDENT-7.** A _chain_ is a list of delegations in which each one's issuer
+  is the delegate of the one before, and the last one's delegate is the
+  session's signing key. Every link after the first has a scope that is
+  within the scope before it in every part, an expiry no later, and a
   predecessor that permits further delegation. A chain has at most four
-  links. A chain that breaks any of these conveys nothing.
+  links. A chain that breaks any of these conveys nothing. No statement is
+  signed by a key other than its issuer's: a key that represents a principal
+  delegates further by issuing a link of its own. A control statement
+  (IDENT-11) stands only as the first link of a chain.
 - **IDENT-8.** Every delegation expires, except a control statement
   (IDENT-11). The deployment's configuration bounds the lifetime a server
   accepts for each kind. A statement is tested against the time of the
@@ -150,12 +153,17 @@ enum Covered<T> { All, Only(Vec<T>) }
   `represents` delegation, issued by the profile's key to a person, with
   every space and verb in scope, the `owner` role, further delegation
   permitted, and no expiry. The profile's key signs it and is then
-  discarded. The person, and each device that represents the person,
-  opens a session as the profile by presenting the control statement at
-  the head of the chain. A control statement has this one form. A
-  profile of the runtime this engine replaces is carried with a new key
-  and a new statement
-  ([LIFE-76](13-lifecycle-and-migration.md#the-transition)).
+  discarded. The person, and each device that represents the person, opens a
+  session as the profile by presenting the control statement at the head of
+  the chain. A control statement has this one form. A profile of the runtime
+  this engine replaces is carried with a new key and a new statement
+  ([LIFE-76](13-lifecycle-and-migration.md#the-transition)). A verifier does
+  not tell a profile from another principal. Any principal's statement of
+  this form is a control statement, and whoever issues one has given its
+  delegate everything the issuer's key can do, until the statement is
+  revoked (IDENT-18). A client this repository ships issues one only for a
+  key it then discards, and gives a device a delegation that expires
+  (IDENT-10).
 - **IDENT-12.** A session is one principal and has no other principal's
   access. A session open as a profile does not read what its person may
   read, and a session open as the person does not read what the profile
@@ -351,19 +359,20 @@ social space, and a profile exists so that it does not.
   chain is not affected.
 - **T-IDENT-11. A profile.** A control statement opens a session as the
   profile for the person it names and for a device that represents that
-  person. A statement with an expiry, with a scope narrower than every
-  space and verb, with a role below `owner`, with an issuer that is not
-  the profile, or in the root form of the runtime this engine replaces is
-  refused.
+  person. A statement with an expiry, with a scope narrower than every space
+  and verb, with a role below `owner`, with an issuer that is not the
+  profile, or in the root form of the runtime this engine replaces is
+  refused. A chain with a control statement after its first link is refused.
 - **T-IDENT-13. One kind of key.** For a session's opening, a genesis, a
   delegation, a revocation, evidence of a gesture, and a server's
-  description: a signature by an ML-DSA-65 principal is accepted, and a
-  bare Ed25519 signature, a signature in the bound form with a valid
-  binding, and an ML-DSA-65 signature made as another principal with the
-  same key are each refused. A `create` whose space is an identifier of
-  an Ed25519 key is refused, and so is a `grant` to one. A search of the
-  engine's sources finds no Ed25519 verification outside the transition
-  tool.
+  description: a signature by an ML-DSA-65 principal is accepted, and a bare
+  Ed25519 signature, a signature in the bound form with a valid binding, and
+  an ML-DSA-65 signature made as another principal with the same key are
+  each refused. Wherever an identifier is text (an address, the
+  configuration, `open`, a delegation), the identifier of an Ed25519 key is
+  refused, and a genesis whose signing key does not hash to the space's
+  identifier is refused. A search of the engine's sources finds no Ed25519
+  verification outside the transition tool.
 - **T-IDENT-12. Races.** A revocation and an event from the revoked
   session are admitted to one batch in each order: the event commits only
   when it precedes the revocation in the batch, and the outcome is the
