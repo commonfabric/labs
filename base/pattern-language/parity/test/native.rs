@@ -46,6 +46,70 @@ struct Step {
     index: Option<usize>,
     detail: Option<Value>,
     refuse_as: Option<usize>,
+    refusal: Option<String>,
+}
+
+#[allow(dead_code)]
+mod rows {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/rows.rs"));
+
+    pub(super) fn seed(root: &std::path::Path, config: &mut Json) -> HostResult<()> {
+        let source = root.join(format!(
+            "{}.plan",
+            config["spaces"][0]["plan_hash"].as_str().unwrap()
+        ));
+        let db: PathBuf = serde_json::from_value(config["bootstrap"]["database"].take())?;
+        config["bootstrap"]
+            .as_object_mut()
+            .unwrap()
+            .remove("database");
+        config["spaces"][0]["sqlite_path"] = serde_json::json!(db);
+        let mut seeds = config["bootstrap"]["rows"].take();
+        let mut ordered = vec![];
+        let mut args = vec![];
+        let mut libraries = vec![];
+        for row in seeds.as_array_mut().unwrap() {
+            if row["singleton"] != false {
+                continue;
+            }
+            if let Some(hash) = row["provider"].as_str() {
+                args.extend([
+                    format!("{hash}.plan"),
+                    row["title"].as_str().unwrap().to_owned(),
+                    row["relation"].to_string(),
+                    ordered.len().to_string(),
+                ]);
+                libraries.push(hash.to_owned());
+            }
+            ordered.push(row.take());
+        }
+        seeds.as_array_mut().unwrap().retain(|r| !r.is_null());
+        config["bootstrap"]["rows"] = seeds;
+        config["spaces"][0]["libraries"] = serde_json::json!(libraries);
+        if !ordered.is_empty() {
+            install(
+                &db,
+                &source,
+                &ordered,
+                &super::socket::key(1).did().to_string(),
+            )?;
+        }
+        if !args.is_empty() {
+            let dir = db.parent().unwrap();
+            std::fs::copy(&source, dir.join("instance.plan"))?;
+            for arg in args.chunks_exact(4) {
+                std::fs::copy(root.join(&arg[0]), dir.join(&arg[0]))?;
+            }
+            let status =
+                std::process::Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/members"))
+                    .current_dir(dir)
+                    .args(args)
+                    .stdout(std::process::Stdio::null())
+                    .status()?;
+            assert!(status.success());
+        }
+        Ok(())
+    }
 }
 
 mod bundle {
@@ -89,8 +153,7 @@ mod bundle {
         auth: Auth,
     ) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<HostResult<()>>) {
         config["bootstrap"] = BOOTSTRAP.with(Clone::clone);
-        // Native links share the root lineage. PlanAssets follows their hashes.
-        config["spaces"][0]["libraries"] = json!([]);
+        rows::seed(root, &mut config).unwrap();
         let service = installation::serve(root, config, auth).await;
         ADDRESS.set(service.0).unwrap();
         service
@@ -127,7 +190,7 @@ fn bootstrap(compiled: &CompiledPlan, seeds: Vec<Value>) -> Value {
                 .unwrap();
             let order = contract.outputs.keys().next().unwrap();
             unbound.insert((relation, field));
-            members.insert(id, json!({"collection":vec![id as u8;32],"order":order.0}));
+            members.insert(id, json!({"collection":vec![8;32],"order":order.0}));
             return false;
         }
         if def.wish.is_some() {
@@ -183,33 +246,89 @@ fn snapshot(app: &Harness, n: usize) -> Value {
         "article",
         "cf-markdown",
         "span",
+        "code",
+        "small",
+        "aside",
+        "blockquote",
+        "cf-badge",
+        "h4",
     ] {
         let values: Vec<_> = view
             .all(tag)
-            .map(|e| json!({"text":e.text,"value":e.value}))
+            .map(|e| json!({"text":e.text,"value":e.value,"pressed":e.attributes.get("aria-pressed")}))
             .collect();
         result.insert(tag, values);
     }
     json!(result)
 }
 
-#[tokio::main(worker_threads = 2)]
-async fn main() {
-    let trace: Trace = serde_json::from_reader(std::io::stdin()).unwrap();
-    let compiled = match compile_in_process(&CompileRequest {
-        entry: trace.entry,
-        modules: trace.modules,
-        lock: None,
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    }) {
+fn compile(request: &CompileRequest) -> CompiledPlan {
+    match compile_in_process(request) {
         CompileResponse::Analyzed {
             executable: Some(p),
             ..
         } => *p,
         other => panic!("Rewrite compilation failed: {other:?}"),
+    }
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() {
+    let mut trace: Trace = serde_json::from_reader(std::io::stdin()).unwrap();
+    let mut request = CompileRequest {
+        entry: trace.entry,
+        modules: trace.modules,
+        lock: None,
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
     };
-    let config = bootstrap(&compiled, trace.seeds);
+    let mut compiled = compile(&request);
+    // A bound provider needs its own durable lineage with the consumer's
+    // interface IDs. Compile the authored exports under that reserved lock.
+    let mut bindings = vec![];
+    let mut pins = BTreeMap::new();
+    for (i, row) in trace.seeds.iter_mut().enumerate() {
+        let Some(name) = row["provider"].as_str() else {
+            continue;
+        };
+        let mut lock = compiled.updated_lock.clone();
+        lock.lineage = socket::hex(&[u8::try_from(i + 1).unwrap(); 32]);
+        let relation = lock.relations.active[&format!("{name}/PerSpace")];
+        bindings.extend(
+            bundle::singleton_inputs(&lock)
+                .into_iter()
+                .filter(|b| b[1] == relation),
+        );
+        request.lock = Some(lock);
+        request.lock_mode = LockMode::Check;
+        let provider = compile(&request)
+            .links
+            .into_iter()
+            .find(|link| link.root == name)
+            .unwrap();
+        let plan = decode_executable(&provider.plan_bytes).unwrap();
+        pins.insert(
+            name.to_owned(),
+            (
+                commonfabric_core_store::schema::RelationKey {
+                    lineage: plan.header.lineage,
+                    relation: RelationId(relation),
+                },
+                compiled.updated_lock.fields[&relation].active["pinned"],
+            ),
+        );
+        row["title"] = row["fields"]["title"].clone();
+        row["provider"] = json!(socket::hex(&provider.plan_hash));
+        compiled.links.push(provider);
+    }
+    let mut config = bootstrap(&compiled, trace.seeds);
+    config["inputs"]
+        .as_array_mut()
+        .unwrap()
+        .extend(bindings.into_iter().map(|b| json!(b)));
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("space.db");
+    config["database"] = json!(db);
     let home = trace.profile.as_deref().map(gesture::compile);
     let hash = PlanHash(compiled.plan_hash);
     let root = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
@@ -286,7 +405,12 @@ async fn main() {
                 root,
             )
             .await;
-            let event = submission.event.clone().expect("Expected a durable event");
+            let event = submission.event.clone().unwrap_or_else(|| {
+                panic!(
+                    "Expected a durable event for {} {:?}, refused={}",
+                    step.event, step.text, submission.predicted.refused
+                )
+            });
             let id = event.client_event_id.clone();
             peer.send(Message::Binary(
                 ClientMessage::Event(event).encode().unwrap().into(),
@@ -300,6 +424,16 @@ async fn main() {
             );
         }
         let delivery = app.settle(submission).await;
+        let rejected = matches!(delivery.outcome, Some(Outcome::Refused { .. }))
+            || (delivery.outcome.is_none() && delivery.submission.predicted.refused);
+        assert_eq!(
+            rejected,
+            step.refusal.is_some(),
+            "Unexpected outcome for {} {:?}: {:?}",
+            step.event,
+            step.text,
+            delivery.outcome
+        );
         let outcome = match delivery.outcome {
             Some(Outcome::Committed { .. }) => "committed",
             Some(Outcome::Refused { .. }) => "refused",
@@ -310,4 +444,23 @@ async fn main() {
         println!("{}", json!({"outcome":outcome,"views":views(&app)}));
     }
     app.shutdown().await;
+    // SendMember must commit the provider's state as well as the counter
+    // in the chat. Read the provider lineage after the server parks it.
+    if !pins.is_empty() {
+        use commonfabric_core_store::{binding::Store, schema::Value as Stored};
+        let store = Store::open(db).unwrap();
+        let mut reader = store.reader().unwrap();
+        let mut pinned = BTreeMap::new();
+        for (name, (key, field)) in pins {
+            let rows = reader.read(|s| s.scan_relation(key)).unwrap();
+            let [row] = rows.as_slice() else {
+                panic!("Expected one {name} state row, got {rows:?}")
+            };
+            let Stored::Bool(value) = row.fields[&field] else {
+                panic!("Expected a pin flag")
+            };
+            pinned.insert(name, value);
+        }
+        println!("{}", json!(pinned));
+    }
 }

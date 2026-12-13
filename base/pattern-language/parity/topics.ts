@@ -1,20 +1,120 @@
 /** LIFE-39 decisions for topics. Parameterized cases use their registration template. */
 import type { ParityMap } from "./harness.ts";
 
-export const scenario = "comments and per-user paging";
-
+// Card navigation and cold opening use mounted controls after reload. The
+// mention picker supplies numbered targets. Shell and prose editor
+// internals are outside these counterparts.
 export const decisions: ParityMap = [
   {
     originalTest:
       "integration/topic-board-child-contract.test.ts#carries the updated comment count on the board's index row",
     status: "covered",
-    counterpart: scenario,
+    counterpart: "count",
   },
   {
     originalTest:
       "integration/topic-board-paging.test.ts#shows the next cards in every session of the user who presses Show more, and to no other user, until that user presses Show fewer",
     status: "covered",
-    counterpart: scenario,
+    counterpart: "preference",
+  },
+  {
+    originalTest: "apps/topics/activity-scalars.test.tsx",
+    status: "covered",
+    counterpart: "activity",
+  },
+  {
+    originalTest: "apps/topics/listing.test.tsx",
+    status: "covered",
+    counterpart: "listing",
+  },
+  {
+    originalTest: "apps/topics/multi-user.test.tsx",
+    status: "covered",
+    counterpart: "authors",
+  },
+  {
+    originalTest: "apps/topics/naming.test.tsx",
+    status: "covered",
+    counterpart: "naming",
+  },
+  {
+    originalTest: "apps/topics/topics-rejections.test.tsx",
+    status: "covered",
+    counterpart: "validation",
+  },
+  {
+    originalTest: "apps/topics/topics.test.tsx",
+    status: "covered",
+    counterpart: "board",
+  },
+  {
+    originalTest:
+      "integration/topic-board-child-contract.test.ts#drops only the retracted edge on unmention, leaving the other standing",
+    status: "covered",
+    counterpart: "unmention",
+  },
+  {
+    originalTest:
+      "integration/topic-board-child-contract.test.ts#gives each mentioned topic its own inbound edge, and is not symmetric",
+    status: "covered",
+    counterpart: "directed",
+  },
+  {
+    originalTest:
+      "integration/topic-board-child-contract.test.ts#leaves the body-update stamps unset on a topic filed with a body",
+    status: "covered",
+    counterpart: "initialBody",
+  },
+  {
+    originalTest:
+      "integration/topic-board-child-contract.test.ts#lists one row per topic, claiming no edges before any mention",
+    status: "covered",
+    counterpart: "noEdges",
+  },
+  {
+    originalTest:
+      "integration/topic-board-child-contract.test.ts#records a self-mention without earning the topic an inbound edge",
+    status: "covered",
+    counterpart: "self",
+  },
+  {
+    originalTest:
+      "integration/topic-board-child-contract.test.ts#wires a filed topic to the board's collection, so a sibling's mention becomes an inbound reference",
+    status: "covered",
+    counterpart: "backlink",
+  },
+  {
+    originalTest:
+      "integration/topic-board-demo.test.ts#opens a topic from its card, follows its backlink, and adds a comment the thread shows",
+    status: "covered",
+    counterpart: "navigate",
+  },
+  {
+    originalTest:
+      "integration/topic-retraction-controls.test.ts#retracts the record the reader sees at that row, and stamps rather than removes it",
+    status: "covered",
+    counterpart: "retract",
+  },
+  {
+    originalTest: "apps/topics/card-paging.test.tsx",
+    status: "covered",
+    counterpart: "page",
+  },
+  {
+    originalTest: "apps/topics/render-shape.test.tsx",
+    status: "covered",
+    counterpart: "shape",
+  },
+  {
+    originalTest: "apps/topics/view-identity.test.tsx",
+    status: "covered",
+    counterpart: "identity",
+  },
+  {
+    originalTest:
+      "integration/topics-navigation.test.ts#opens a topic after a cold browser load without scheduler handlers",
+    status: "covered",
+    counterpart: "cold",
   },
   ...[
     "apps/topics/author-migration-multi-user.test.tsx",
@@ -41,38 +141,20 @@ export const decisions: ParityMap = [
       "There is no legacy author or state-version importer on the interactive board.",
   })),
   ...[
-    "apps/topics/activity-scalars.test.tsx",
     "apps/topics/backlinks-error.test.tsx",
-    "apps/topics/listing.test.tsx",
-    "apps/topics/multi-user.test.tsx",
-    "apps/topics/naming.test.tsx",
     "apps/topics/topic.test.tsx",
-    "apps/topics/topics-rejections.test.tsx",
-    "apps/topics/topics.test.tsx",
-    "integration/topic-board-child-contract.test.ts#drops only the retracted edge on unmention, leaving the other standing",
-    "integration/topic-board-child-contract.test.ts#gives each mentioned topic its own inbound edge, and is not symmetric",
-    "integration/topic-board-child-contract.test.ts#leaves the body-update stamps unset on a topic filed with a body",
-    "integration/topic-board-child-contract.test.ts#lists one row per topic, claiming no edges before any mention",
-    "integration/topic-board-child-contract.test.ts#records a self-mention without earning the topic an inbound edge",
-    "integration/topic-board-child-contract.test.ts#wires a filed topic to the board's collection, so a sibling's mention becomes an inbound reference",
-    "integration/topic-board-demo.test.ts#opens a topic from its card, follows its backlink, and adds a comment the thread shows",
-    "integration/topic-retraction-controls.test.ts#retracts the record the reader sees at that row, and stamps rather than removes it",
   ].map((originalTest) => ({
     originalTest,
     status: "dropped" as const,
     reason:
-      "The interactive board does not implement the complete child-piece API for editing, backlinks, retraction and independent edge reads.",
+      "The board links topics directly. It has no disconnected child board or prose editor that resolves embedded references.",
   })),
   ...[
-    "apps/topics/card-paging.test.tsx",
     "apps/topics/collection-budget.test.tsx",
-    "apps/topics/render-shape.test.tsx",
-    "apps/topics/view-identity.test.tsx",
   ].map((originalTest) => ({
     originalTest,
     status: "dropped" as const,
-    reason:
-      "The row board always renders paging actions. Original visibility, view identity and cell collection budgets do not carry over.",
+    reason: "The board has no cell collection read budget to measure.",
   })),
   ...[
     "integration/topic-board-fixture.test.ts#crossrefTargets / returns as many citations as were asked for",
@@ -127,7 +209,6 @@ export const decisions: ParityMap = [
     "integration/topics-navigation-helpers.test.ts#clickCellLink() / resolves again a link whose first resolution was superseded by a new source",
     "integration/topics-navigation-helpers.test.ts#clickCellLink() / returns the destination resolved for this click, not one an earlier interaction left",
     "integration/topics-navigation-helpers.test.ts#clickCellLink() / revalidates after a surviving link's box settles",
-    "integration/topics-navigation.test.ts#opens a topic after a cold browser load without scheduler handlers",
   ].map((originalTest) => ({
     originalTest,
     status: "dropped" as const,

@@ -32,6 +32,7 @@ import {
   removeFavorite,
   removeSharedSpace,
   removeSpace,
+  renameProfile,
   renameSpace,
   retitleSharedSpace,
   selectTab,
@@ -55,6 +56,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const status = filterMembership(state);
   const kind = filterKind(state);
   const newProfile = createProfile(state);
+  const rename = renameProfile(state);
   const selectProfile = chooseProfile(state);
   const retire = setRetired(state);
   const record = addJournalEntry(state);
@@ -355,6 +357,16 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                               {profile.name.slice(0, 1)}
                             </cf-avatar>
                             <strong style="flex-grow:1">{profile.name}</strong>
+                            {!profile.retired &&
+                              state.profileName.trim() !== "" && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  rename({ profile, name: state.profileName })}
+                              >
+                                Rename {profile.name}
+                              </button>
+                            )}
                             {profile.retired
                               ? (
                                 <button
@@ -399,6 +411,8 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                       placeholder="Display name"
                       value={state.profileName}
                       oncf-input={editProfileName(state)}
+                      oncf-submit={() =>
+                        newProfile({ name: state.profileName })}
                     />
                     <button
                       type="button"

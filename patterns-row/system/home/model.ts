@@ -357,6 +357,19 @@ const createProfile = handler<{ name: string }, Picker>(
   },
 );
 
+const renameProfile = handler<{ profile: Profile; name: string }, Picker>(
+  ({ profile, name }, state, { issuer }) => {
+    requireOwner(state.owner, issuer);
+    const label = name.trim();
+    if (
+      !state.profiles.includes(profile) || profile.retired || label === "" ||
+      state.profiles.some((row) => row.name === label)
+    ) return;
+    if (state.defaultProfile === profile.name) state.defaultProfile = label;
+    profile.name = label;
+  },
+);
+
 const chooseProfile = handler<{ profile: Profile }, Picker>(
   ({ profile }, state, { issuer, time }) => {
     requireOwner(state.owner, issuer);
@@ -439,6 +452,7 @@ export {
   removeFavorite,
   removeSharedSpace,
   removeSpace,
+  renameProfile,
   renameSpace,
   retitleSharedSpace,
   selectTab,
