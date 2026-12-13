@@ -144,7 +144,17 @@ pub(super) async fn connect_view(
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
-    let socket = authenticate(addr, n, signer).await;
+    let mut socket = authenticate(addr, n, signer).await;
+    // Sending the proof does not pin the writer. The server handles the ping
+    // after attaching the session, so a zero-idle pool cannot park during bootstrap.
+    socket
+        .send(Message::Ping(Default::default()))
+        .await
+        .unwrap();
+    assert_eq!(
+        socket.next().await.unwrap().unwrap(),
+        Message::Pong(Default::default())
+    );
     let instance = bootstrap(addr, &format!("/spaces/{}", hex(&[n; 32])), Some(hash)).await;
     subscription(socket, vec![n; 32], instance.to_vec(), paint, view).await
 }

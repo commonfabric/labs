@@ -11,7 +11,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener},
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::ExitStatusExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -171,6 +171,7 @@ struct Server {
     socket: PathBuf,
     http: SocketAddr,
     work: mpsc::Receiver<PeerWork>,
+    stderr: mpsc::Receiver<String>,
 }
 
 impl Drop for Server {
@@ -197,8 +198,10 @@ impl Server {
             .spawn()
             .unwrap();
         let (report, work) = mpsc::channel();
+        let (log, stderr) = mpsc::channel();
         let mut server = Self {
             work,
+            stderr,
             child,
             socket: PathBuf::new(),
             http: ([127, 0, 0, 1], 0).into(),
@@ -207,7 +210,10 @@ impl Server {
         let (send, recv) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut address = None;
+            let mut output = String::new();
             for line in BufReader::new(err).lines().map_while(Result::ok) {
+                output.push_str(&line);
+                output.push('\n');
                 if let Some(count) = line.strip_prefix("Peer stage rows_decoded=") {
                     let _ = report.send(PeerWork::Decoded(count.parse().unwrap()));
                     continue;
@@ -231,6 +237,7 @@ impl Server {
                     let _ = send.send((PathBuf::from(path), address.unwrap()));
                 }
             }
+            let _ = log.send(output);
         });
         (server.socket, server.http) = recv.recv_timeout(LIMIT).expect("stock server startup");
         server
@@ -240,7 +247,7 @@ impl Server {
         self.work.recv_timeout(LIMIT).expect("Peer work report")
     }
 
-    fn stop(mut self) {
+    fn stop(mut self, role: &str) {
         assert!(
             Command::new("kill")
                 .args(["-TERM", &self.child.id().to_string()])
@@ -248,7 +255,14 @@ impl Server {
                 .unwrap()
                 .success()
         );
-        assert!(self.child.wait().unwrap().success());
+        let status = self.child.wait().unwrap();
+        assert!(
+            status.success(),
+            "{role} exited after SIGTERM with code {:?}, signal {:?}\nstderr:\n{}",
+            status.code(),
+            status.signal(),
+            self.stderr.recv().unwrap_or_default()
+        );
         assert!(self.socket.as_os_str().is_empty() || !self.socket.exists());
     }
 
@@ -521,7 +535,7 @@ fn exercise(target: &str, restart: bool) {
     }
     let provider = if restart {
         reader.rows("subscribe", &q);
-        provider.stop();
+        provider.stop("provider");
         reader.rows("mirror", &q);
         let config_path = b.path().join("config.json");
         let original = fs::read(&config_path).unwrap();
@@ -532,7 +546,7 @@ fn exercise(target: &str, restart: bool) {
         let wrong = Server::start(b.path(), &[]);
         // Even a valid proof for the replacement server cannot change A's pin.
         assert_eq!(reader.stage("read", &signed(3, 6)).0, 403);
-        wrong.stop();
+        wrong.stop("replacement provider");
         fs::write(&config_path, original).unwrap();
         fs::write(b.path().join("seed"), [2; 32]).unwrap();
         let restarted = Server::start(b.path(), &[]);
@@ -566,14 +580,14 @@ fn exercise(target: &str, restart: bool) {
     assert_eq!(reader.stage("mirror", &q).0, 503);
     assert_eq!(reader.stage("read", &q).0, 403);
     assert_eq!(reader.stage("fence", &q).0, 403);
-    provider.stop();
+    provider.stop("provider");
     let provider = Server::start(b.path(), &[]);
     assert_eq!(reader.stage("read", &q).0, 403);
     if !restart {
         check_home(&reader);
     }
-    reader.stop();
-    provider.stop();
+    reader.stop("reader");
+    provider.stop("provider");
 }
 
 mod application {
@@ -1133,6 +1147,13 @@ mod application {
     }
 
     #[test]
+    fn accepts_sigterm_as_soon_as_the_server_announces_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        configure(dir.path(), 2, address(), ([127, 0, 0, 1], 0).into(), None);
+        Server::launch(dir.path(), &[], false).stop("provider");
+    }
+
+    #[test]
     fn m10_3_stock_live_index_seeks_two_rows_at_both_scales() {
         use PeerWork::{Decoded, Pushed};
 
@@ -1209,8 +1230,8 @@ mod application {
                 })
             );
             drop(socket);
-            reader.stop();
-            provider.stop();
+            reader.stop("reader");
+            provider.stop("provider");
         }
     }
 
@@ -1298,7 +1319,7 @@ mod application {
                 assert!(image.rows.is_empty());
             }
         });
-        provider.stop();
+        provider.stop("provider");
     }
 
     #[test]
@@ -1350,7 +1371,7 @@ mod application {
         let once = read(&mut narrow, SPACE, consumer[0], 0, 2, true, vec![]);
         assert!(matches!(once, ServerMessage::First(ref f) if f.request_id == 2));
         rows(once, 3, false, &[1, 2, 3, 4]);
-        provider.stop();
+        provider.stop("provider");
         let provider = Server::launch(b.path(), &[], false);
         insert(&provider, SOURCE, source[0], hash, 5);
         rows(next(&mut wide), 4, true, &[5]);
@@ -1360,7 +1381,7 @@ mod application {
         assert!(matches!(again, ServerMessage::First(ref f) if f.request_id == 3));
         rows(again, 4, false, &[1, 2, 3, 4, 5, 6]);
         drop((narrow, wide));
-        reader.stop();
-        provider.stop();
+        reader.stop("reader");
+        provider.stop("provider");
     }
 }

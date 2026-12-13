@@ -186,6 +186,8 @@ mod native {
             return Err("Keep connector headers outside the public asset directory".into());
         }
         let registry = super::connectors::registry(config.effects)?;
+        // A supervisor can signal us as soon as either listener is visible.
+        let shutdown = shutdown_signal()?;
         let listener = TcpListener::bind(config.listen).await?;
         if let Some(address) = peer_listen {
             config.peers.peer_listen = Some(address);
@@ -220,12 +222,7 @@ mod native {
                         node.multi(&mut multi)?;
                     }
                     return serve_multi_with_compiler(
-                        listener,
-                        static_dir,
-                        auth,
-                        multi,
-                        compile,
-                        shutdown(),
+                        listener, static_dir, auth, multi, compile, shutdown,
                     )
                     .await;
                 }
@@ -267,7 +264,7 @@ mod native {
                 },
                 space,
                 compile,
-                shutdown(),
+                shutdown,
             )
             .await
         }
@@ -278,19 +275,26 @@ mod native {
         result
     }
 
+    /// Registers both signals immediately, before the server polls the future.
     #[cfg(unix)]
-    async fn shutdown() {
-        let mut terminate = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("register SIGTERM handler");
-        tokio::select! {
-            _ = signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
+    fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+        use signal::unix::{SignalKind, signal};
+
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        Ok(async move {
+            tokio::select! {
+                _ = interrupt.recv() => {},
+                _ = terminate.recv() => {},
+            }
+        })
     }
 
     #[cfg(not(unix))]
-    async fn shutdown() {
-        let _ = signal::ctrl_c().await;
+    fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
+        Ok(async {
+            let _ = signal::ctrl_c().await;
+        })
     }
 
     #[cfg(test)]

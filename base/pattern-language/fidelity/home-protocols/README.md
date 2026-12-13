@@ -58,18 +58,25 @@ cleanup, even with identical metadata. Calling leave again after a rejoin starts
 a new leave for the current membership.
 
 The [shell adapter](../../../../runtime/shell/src/row/leave.ts) exports
-`leaveRowSpace(target, home)` from `@commonfabric/shell/row`. Give each endpoint
-a dedicated authenticated binary WebSocket, the verified welcome principal, and
+`leaveRowSpace(target, home)` from `@commonfabric/shell/row`. Use full-authority
+sessions for the same principal on both verified deployments. Give each endpoint
+a dedicated authenticated binary WebSocket, the verified welcome principal and
 the hex space and instance IDs. Use the reserved space instance on the target
-and the configured Home pattern instance on the personal server. The adapter
-requires a complete, unambiguous listing and a matching committed target receipt
-before cleanup. With no Home row it checks that the target's `me` view reports
-`fromOwnEntry` false.
+and the configured Home pattern instance on the personal server.
 
-The target directory checks access before replay. A principal with remaining
-access through `Everyone` can recover the receipt. If leaving ends all access, a
-fresh session cannot confirm the result. The adapter rejects and preserves the
-Home entry in that case. A refusal alone never confirms absence.
+The adapter requires a complete, unambiguous Home listing. With a matching row,
+it resolves the target's `~space` address and sends the leave event for that
+membership. A matching committed receipt permits cleanup. A principal who
+retains access through `Everyone` can replay that receipt after an interruption.
+
+If leaving a private space ends all access, the directory hides the receipt.
+When both target resolution and the retry with the same leave event ID return
+`not-found`, the adapter treats the requested absence as settled and removes the
+matching Home row. A refusal alone never confirms absence. A restricted session
+could hide a membership that still exists.
+
+With no Home row, the adapter finishes if the target is inaccessible. If the
+target resolves, its `me` view must report `fromOwnEntry` false.
 
 ## Native verification and integration limits
 
@@ -91,8 +98,11 @@ The shell test compiles the shipped
 [Home entry](../../../../patterns-row/system/home-protocols/main.tsx) against
 its checked lock. It starts two native servers, interrupts Home cleanup after
 the target commit, and restarts both from their durable stores. A newly linked
-device replays the same target receipt, cleans up Home, and confirms absence. A
-subsequent grant and recording produce a different leave ID.
+device finishes Home cleanup through receipt replay with `Everyone` access or
+through confirmed absence for a private space. The test checks that an outsider
+gets identical replies for a private space and a missing space on resolution,
+outcome lookup and leave retry. A subsequent grant and recording produce a
+different leave ID.
 
 The server supports a complete, input-independent
 [`verbRoles` declaration](../../../../runtime/core/server/src/describe/roles.rs)
