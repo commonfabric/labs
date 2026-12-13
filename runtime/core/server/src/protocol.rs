@@ -5,6 +5,8 @@ mod wire;
 #[cfg(not(target_arch = "wasm32"))]
 pub use commonfabric_core_abi::describe::{Describe, Described};
 #[cfg(not(target_arch = "wasm32"))]
+pub use commonfabric_core_abi::outcome_query::{OutcomeQuery, Settled, SettledState};
+#[cfg(not(target_arch = "wasm32"))]
 pub use commonfabric_core_abi::resolve::{Resolve, Resolved, ResolvedMessage};
 
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
@@ -246,6 +248,42 @@ pub struct EventMessage {
     pub evidence: Option<Vec<u8>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl EventMessage {
+    /// Returns the fixed-size CALL-20 key for a concrete invocation site.
+    pub fn outcome_target(&self) -> Option<[u8; 32]> {
+        use commonfabric_core_ir::identity::{Cause, Derivation, IdentityKey, SpaceIdentity, mint};
+        let instance = self.instance.as_slice().try_into().ok()?;
+        let owning_row = match self.owning_row.as_deref() {
+            None => None,
+            Some(bytes) if bytes.len() == 32 => Some(bytes.try_into().ok()?),
+            Some(bytes) => {
+                // Match the queue's pre-allocation identity for a provisional owner.
+                let cause = commonfabric_core_abi::Core::allocation_cause(bytes)?;
+                if !self.dependencies.contains(&cause.event) {
+                    return None;
+                }
+                Some(
+                    *mint(
+                        &SpaceIdentity::new(&instance),
+                        &Cause::Derived {
+                            site: cause.site,
+                            from: Derivation::Group(IdentityKey::Bytes(bytes)),
+                        },
+                    )
+                    .as_bytes(),
+                )
+            }
+        };
+        let target = commonfabric_core_store::events::EventTarget {
+            instance,
+            handler: self.handler,
+            owning_row,
+        };
+        Some(commonfabric_core_ir::bundle::content_hash(&target.encode()))
+    }
+}
+
 const EVENT_PLAN: u8 = 1;
 
 /// The result of an event, identified by the client retry key.
@@ -331,10 +369,11 @@ pub struct RefusalMessage {
     pub reason: Refusal,
 }
 
-/// The refusal variants available for a subscription request.
+/// Refusals of subscription and request-scoped operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     Refused,
+    NotFound,
     Busy { retry_after_ms: u32 },
 }
 
@@ -559,9 +598,14 @@ impl ServerMessage {
                 w.u64(positive(m.seq)?)?;
                 w.u32(m.sub_id)?;
                 w.u32(positive(m.request_id)?)?;
-                w.bool(matches!(m.reason, Refusal::Busy { .. }))?;
-                if let Refusal::Busy { retry_after_ms } = m.reason {
-                    w.u32(retry_after_ms)?;
+                match m.reason {
+                    Refusal::Refused => w.u8(0)?,
+                    Refusal::Busy { retry_after_ms } => {
+                        w.u8(1)?;
+                        w.u32(retry_after_ms)?;
+                    }
+                    Refusal::NotFound if m.sub_id == 0 => w.u8(2)?,
+                    Refusal::NotFound => return Err(CodecError("Invalid subscription refusal")),
                 }
             }
             Self::Stream(m) => {
@@ -718,18 +762,25 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
             )?;
             ServerMessage::Frame(frame)
         }
-        6 => ServerMessage::Refusal(RefusalMessage {
-            seq: positive(r.u64()?)?,
-            sub_id: r.u32()?,
-            request_id: positive(r.u32()?)?,
-            reason: if r.bool()? {
-                Refusal::Busy {
+        6 => {
+            let seq = positive(r.u64()?)?;
+            let sub_id = r.u32()?;
+            let request_id = positive(r.u32()?)?;
+            let reason = match r.u8()? {
+                0 => Refusal::Refused,
+                1 => Refusal::Busy {
                     retry_after_ms: r.u32()?,
-                }
-            } else {
-                Refusal::Refused
-            },
-        }),
+                },
+                2 if sub_id == 0 => Refusal::NotFound,
+                _ => return Err(CodecError("Invalid refusal reason")),
+            };
+            ServerMessage::Refusal(RefusalMessage {
+                seq,
+                sub_id,
+                request_id,
+                reason,
+            })
+        }
         7 => ServerMessage::Stream(StreamMessage {
             seq: positive(r.u64()?)?,
             sub_id: r.u32()?,

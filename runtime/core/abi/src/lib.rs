@@ -22,6 +22,8 @@ mod flows;
 #[cfg(feature = "tooling")]
 mod operations;
 #[cfg(feature = "tooling")]
+pub mod outcome_query;
+#[cfg(feature = "tooling")]
 mod plan;
 #[cfg(feature = "tooling")]
 pub mod resolve;

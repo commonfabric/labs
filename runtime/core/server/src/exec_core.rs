@@ -2125,12 +2125,19 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
     assets: Arc<PlanAssets>,
     bindings: B,
     source_changed: bool,
+    receipts: ReceiptOwner,
     image: Option<MemoryImage>,
     members: Option<crate::plans::ReaderPlans>,
     observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
 }
 
 impl ExecSpaceCore {
+    /// Binds additional delivery requirements to an invocation site. The host
+    /// supplies these with its installation, never from a client request.
+    pub fn set_outcome_policy(&mut self, target: [u8; 32], policy: OutcomePolicy) {
+        self.receipts.policies.insert(target, policy);
+    }
+
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {
         self.bindings.roots.roles = roles;
         self.bindings.roots.space = space;
@@ -2176,6 +2183,7 @@ impl<B: Bindings> ExecSpaceCore<B> {
             assets,
             bindings,
             source_changed: true,
+            receipts: Default::default(),
             image: None,
             members: None,
             observer: None,
@@ -2245,7 +2253,18 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         Ok(())
     }
     fn event_preparer(&self) -> EventPreparer {
-        self.bindings.event_preparer()
+        let prepare = self.bindings.event_preparer();
+        let pending = self.receipts.pending.clone();
+        Box::new(move |actor, event| {
+            let input = prepare(actor, event)?;
+            if let Some(key) = Retry::from_message(actor.principal, event) {
+                pending
+                    .lock()
+                    .expect("outcome admissions")
+                    .insert(key, actor.id);
+            }
+            Ok(input)
+        })
     }
     fn subscribe(
         &mut self,
@@ -2303,7 +2322,16 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             }
             self.bindings.publish(image.sequenced());
         }
+        let complete = || {
+            let mut pending = self.receipts.pending.lock().expect("outcome admissions");
+            for event in events {
+                if let Some(key) = Retry::from_message(event.session.principal, &event.message) {
+                    pending.remove(&key);
+                }
+            }
+        };
         if rejected.len() == events.len() {
+            complete();
             return Ok(BatchDelivery {
                 outcomes: rejected.into_values().collect(),
                 ..Default::default()
@@ -2381,6 +2409,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 return Err(error.into());
             }
         };
+        complete();
         if let Some(observer) = &self.observer {
             observer(events.len(), resources.sequencer.store().take_work());
         }
@@ -2405,4 +2434,373 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         }
         Ok(delivery)
     }
+}
+
+/// The digest preserves the handler and owning row in a fixed-width query.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Retry {
+    pub principal: [u8; 32],
+    pub target: [u8; 32],
+    pub event: [u8; 32],
+}
+
+impl Retry {
+    pub(crate) fn from_message(actor: PrincipalId, event: &EventMessage) -> Option<Self> {
+        Some(Self::new(
+            actor.0,
+            event.outcome_target()?,
+            &event.client_event_id,
+        ))
+    }
+
+    /// Browser gestures use a session ID followed by an ordinal. Give those
+    /// IDs a separate target domain so their digest cannot alias a literal ID.
+    pub(crate) fn new(principal: [u8; 32], mut target: [u8; 32], id: &[u8]) -> Self {
+        use commonfabric_core_ir::bundle::content_hash;
+        let event = id.try_into().unwrap_or_else(|_| {
+            target = content_hash(&target);
+            content_hash(id)
+        });
+        Self {
+            principal,
+            target,
+            event,
+        }
+    }
+}
+
+fn logged_key(event: &commonfabric_core_store::log::LoggedEvent) -> Option<Retry> {
+    let EventOutcome::Invocation { receipt, .. } = &event.outcome else {
+        return None;
+    };
+    Some(Retry::new(
+        event.principal,
+        commonfabric_core_ir::bundle::content_hash(&event.target),
+        receipt.event.as_deref()?,
+    ))
+}
+
+/// Index only locations in retained history. A lookup always decodes the
+/// durable receipt and filters it in the same snapshot as the current labels.
+#[derive(Default)]
+struct ReceiptIndex {
+    through: u64,
+    floor: u64,
+    time: i64,
+    batches: BTreeMap<Retry, u64>,
+}
+
+impl ReceiptIndex {
+    fn lookup(
+        &mut self,
+        snapshot: &binding::Snapshot<'_>,
+        generation: u64,
+        key: Retry,
+    ) -> binding::Result<Option<commonfabric_core_store::log::LoggedEvent>> {
+        use commonfabric_core_store::log;
+        let head = snapshot.image_positions()?;
+        if head.generation != generation {
+            return Err(binding::Error::Format("Space generation changed"));
+        }
+        let floor = log::history_floor(snapshot)?.max(1);
+        if floor > self.floor {
+            self.batches.retain(|_, batch| *batch >= floor);
+            self.floor = floor;
+        }
+        let read = |batch| {
+            log::read_batch(snapshot, generation, batch)?
+                .ok_or(binding::Error::Format("Missing retained batch"))
+        };
+        for batch in self.through.saturating_add(1).max(floor)..=head.batch {
+            let record = read(batch)?;
+            self.time = self.time.max(record.header.coarse_time_ms);
+            for event in &record.events {
+                if let Some(key) = logged_key(event) {
+                    self.batches.insert(key, batch);
+                }
+            }
+            self.through = batch;
+        }
+        let Some(&batch) = self.batches.get(&key) else {
+            return Ok(None);
+        };
+        let record = read(batch)?;
+        record
+            .events
+            .into_iter()
+            .find(|event| logged_key(event) == Some(key))
+            .map(Some)
+            .ok_or(binding::Error::Format("Missing indexed receipt"))
+    }
+}
+
+/// A policy in the target's lineage and an optional read grant on the target.
+/// Both must still be available when the server releases this observation.
+#[derive(Clone, Copy, Default)]
+pub struct Observation {
+    pub policy: Option<PolicyId>,
+    pub grant: Option<commonfabric_core_store::labels::GrantId>,
+}
+
+/// Independent ceilings for the verdict and its value or refusal detail.
+#[derive(Clone, Copy, Default)]
+pub struct OutcomePolicy {
+    pub disposition: Observation,
+    pub detail: Observation,
+}
+
+/// Each worker shares its pending keys with readers on all attached sessions.
+/// The writer removes the key after sync, before releasing the reply.
+type Admissions = Arc<std::sync::Mutex<BTreeMap<Retry, SessionId>>>;
+
+/// The writer closes the shared reader before parking, even when sockets
+/// still hold a handle during shutdown.
+#[derive(Default)]
+struct ReceiptOwner {
+    pending: Admissions,
+    handle: ReceiptHandle,
+    policies: BTreeMap<[u8; 32], OutcomePolicy>,
+}
+
+pub(crate) type ReceiptHandle = Arc<std::sync::Mutex<Option<Receipts>>>;
+
+impl Drop for ReceiptOwner {
+    fn drop(&mut self) {
+        self.handle.lock().expect("receipt reader").take();
+    }
+}
+
+pub(crate) struct Receipts {
+    generation: u64,
+    policies: BTreeMap<[u8; 32], OutcomePolicy>,
+    pending: Admissions,
+    reader: binding::Reader,
+    index: ReceiptIndex,
+}
+
+impl Receipts {
+    pub(crate) fn attach(
+        store: &Store,
+        core: &dyn std::any::Any,
+    ) -> HostResult<(u64, ReceiptHandle)> {
+        let Some(core) = core.downcast_ref::<ExecSpaceCore>() else {
+            // Test and non-browser adapters do not store browser invocations.
+            let generation = store
+                .reader()?
+                .read(|s| Ok(s.image_positions()?.generation))?;
+            return Ok((generation, Default::default()));
+        };
+        let handle = core.receipts.handle.clone();
+        let mut slot = handle.lock().expect("receipt reader");
+        if slot.is_none() {
+            let mut reader = store.reader()?;
+            let generation = reader.read(|s| Ok(s.image_positions()?.generation))?;
+            *slot = Some(Self {
+                generation,
+                index: ReceiptIndex::default(),
+                pending: core.receipts.pending.clone(),
+                policies: core.receipts.policies.clone(),
+                reader,
+            });
+        }
+        let generation = slot.as_ref().unwrap().generation;
+        drop(slot);
+        Ok((generation, handle))
+    }
+
+    pub(crate) fn reject(&self, key: Retry, session: SessionId) {
+        let mut pending = self.pending.lock().expect("outcome admissions");
+        if pending.get(&key) == Some(&session) {
+            pending.remove(&key);
+        }
+    }
+
+    pub(crate) fn query(&mut self, key: Retry) -> HostResult<crate::protocol::SettledState> {
+        use crate::protocol::SettledState;
+        use commonfabric_core_store::events::AdmissionConfig;
+        let pending = self
+            .pending
+            .lock()
+            .expect("outcome admissions")
+            .contains_key(&key);
+        self.reader.read(|s| {
+            if let Some(event) = self.index.lookup(s, self.generation, key)? {
+                let EventOutcome::Invocation { mut receipt, .. } = event.outcome else {
+                    return Err(binding::Error::Format("Missing invocation receipt"));
+                };
+                let instance = event
+                    .target
+                    .first_chunk()
+                    .ok_or(binding::Error::Format("Invalid event target"))?;
+                let target = commonfabric_core_ir::bundle::content_hash(&event.target);
+                receipt.event = Some(key.event.to_vec());
+                return Ok(check_delivery(
+                    s,
+                    PrincipalId(key.principal),
+                    *instance,
+                    target,
+                    &self.policies,
+                    &mut receipt,
+                )
+                .map(|()| SettledState::Found(*receipt)));
+            }
+            let now = (crate::lifecycle::now() as i64 / 1000 * 1000).max(self.index.time);
+            let trimmed_before_ms =
+                now.saturating_sub_unsigned(AdmissionConfig::default().retry_window_ms);
+            Ok(Ok(if pending {
+                SettledState::Admitted
+            } else {
+                SettledState::NotRecorded { trimmed_before_ms }
+            }))
+        })?
+    }
+
+    pub(crate) fn deliver(
+        &mut self,
+        actor: PrincipalId,
+        instance: [u8; 32],
+        target: [u8; 32],
+        receipt: &mut call::Outcome,
+    ) -> HostResult<()> {
+        self.reader.read(|s| {
+            Ok(check_delivery(
+                s,
+                actor,
+                instance,
+                target,
+                &self.policies,
+                receipt,
+            ))
+        })?
+    }
+}
+
+/// Applies the current instance and row ceilings to the observations that
+/// survived execution. A removed reference cannot confer a name on a session.
+fn check_delivery(
+    snapshot: &binding::Snapshot<'_>,
+    actor: PrincipalId,
+    instance: [u8; 32],
+    target: [u8; 32],
+    policies: &BTreeMap<[u8; 32], OutcomePolicy>,
+    receipt: &mut call::Outcome,
+) -> HostResult<()> {
+    use commonfabric_core_store::labels::LabelPosition;
+    let mut labels = LabelStore::load(snapshot)?;
+    let now = crate::lifecycle::now() / 1000;
+    let policy = BrowserPolicy {
+        time: now,
+        position: labels.position(),
+        ..Default::default()
+    };
+    let (_, viewer) = checked(policy.session(
+        &BrowserSession {
+            principal: subject(actor),
+            id: vec![],
+        },
+        0,
+        labels.dictionary(),
+    ))?;
+    let instance = Id::from_bytes(instance);
+    let Some(installed) = snapshot.instance(instance)? else {
+        receipt.disposition = Disposition::Undisclosed;
+        return Ok(());
+    };
+    let permits = |part: Observation| {
+        let name = subject(actor);
+        let granted = part.grant.is_none_or(|id| {
+            labels.grant(&id).is_some_and(|grant| {
+                grant.kind == "read"
+                    && grant.resource == target
+                    && grant.grantee == Atom::User(name.clone())
+                    && grant.deadline.is_none_or(|deadline| now < deadline)
+            })
+        });
+        granted
+            && part.policy.is_none_or(|id| {
+                labels
+                    .policies()
+                    .get(&(installed.lineage, id))
+                    .and_then(|def| confidentiality(def, &name).ok())
+                    .and_then(|label| FactoredLabel::try_from(label).ok())
+                    .is_some_and(|label| viewer.allows(&label))
+            })
+    };
+    let requirements = policies.get(&target).copied().unwrap_or_default();
+    if !permits(requirements.disposition)
+        || snapshot.instance_label(instance)?.is_some_and(|class| {
+            !labels
+                .label(class)
+                .and_then(|label| labels.dictionary().resolve(label).ok())
+                .is_some_and(|label| viewer.allows(label))
+        })
+    {
+        receipt.disposition = Disposition::Undisclosed;
+        return Ok(());
+    }
+    let show_detail = permits(requirements.detail);
+    let mut visible = |id: &[u8; 32]| -> HostResult<bool> {
+        for key in snapshot.relations() {
+            let Some(row) = snapshot.get(key, id)? else {
+                continue;
+            };
+            if row.partition != 0 && (row.owner != actor.0 || row.partition != partition(actor)) {
+                return Ok(false);
+            }
+            let existence = labels.row_label(snapshot, key, &row, LabelPosition::RowExistence)?;
+            return Ok(viewer.allows(labels.dictionary().resolve(&existence)?));
+        }
+        Ok(false)
+    };
+    match &mut receipt.disposition {
+        Disposition::Committed { minted, result, .. } => {
+            let mut keep = Vec::new();
+            for row in std::mem::take(minted) {
+                if visible(&row.id)? {
+                    keep.push(row);
+                }
+            }
+            *minted = keep;
+            if let Shown::Value(value) = result
+                && (!show_detail || !references_visible(value, &mut visible)?)
+            {
+                *result = Shown::Withheld;
+            }
+        }
+        Disposition::Refused { reason } => {
+            if !show_detail
+                || matches!(reason.detail(), Some(call::Detail::Row(id)) if !visible(id)?)
+            {
+                *reason = Reason::new(reason.class());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn references_visible(
+    value: &Stored,
+    visible: &mut impl FnMut(&[u8; 32]) -> HostResult<bool>,
+) -> HostResult<bool> {
+    match value {
+        Stored::Ref(id) => return visible(id),
+        Stored::Record(fields) => {
+            for item in fields.values() {
+                if !references_visible(item, visible)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Stored::Array(items) => {
+            for item in items.iter().flatten() {
+                if !references_visible(item, visible)? {
+                    return Ok(false);
+                }
+            }
+        }
+        Stored::Union(_, Some(inner)) => return references_visible(inner, visible),
+        _ => {}
+    }
+    Ok(true)
 }

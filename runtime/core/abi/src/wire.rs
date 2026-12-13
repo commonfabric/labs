@@ -11,6 +11,11 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::{Error, MAX_FRAME_BYTES, Result};
 
+#[cfg(feature = "tooling")]
+pub const OUTCOME: u8 = 24;
+#[cfg(feature = "tooling")]
+pub const SETTLED: u8 = 25;
+
 pub(super) const HEADER: &[u8] = b"CRAB\x01";
 pub(super) const MAX_POLICY_BYTES: usize = 65_536;
 const BODY_START: usize = HEADER.len() + 1 + 4;
@@ -280,6 +285,18 @@ impl Writer {
         bytes.push(kind);
         bytes.resize(BODY_START, 0);
         Self(bytes)
+    }
+
+    /// Writes required fields numbered consecutively from one.
+    #[cfg(feature = "tooling")]
+    pub fn tagged(mut self, fields: &[&[u8]]) -> Option<Vec<u8>> {
+        self.len(fields.len()).ok()?;
+        for (index, bytes) in fields.iter().enumerate() {
+            self.byte((index + 1).try_into().ok()?).ok()?;
+            self.len(bytes.len()).ok()?;
+            self.bytes(bytes).ok()?;
+        }
+        Some(self.finish_fields())
     }
 
     /// Ends a session message with the empty extension list.

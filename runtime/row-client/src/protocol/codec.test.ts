@@ -3,6 +3,9 @@
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
+import corpus from "../../../core/abi/vectors/messages.json" with {
+  type: "json",
+};
 import {
   type Bytes,
   FrameReader,
@@ -12,8 +15,14 @@ import {
 import {
   decodeClientMessage,
   decodeMessage,
+  decodeOutcomeQuery,
   decodeServerMessage,
+  decodeSettled,
   encodeMessage,
+  encodeOutcomeQuery,
+  encodeSettled,
+  outcomeQuery,
+  outcomeTarget,
 } from "./codec.ts";
 import type { RowMessage } from "./messages.ts";
 
@@ -39,6 +48,92 @@ function withFields(frame: Bytes, count: number, fields: number[]): Bytes {
 }
 
 describe("codec", () => {
+  describe("CALL-18", () => {
+    it("distinguishes a missing space from a missing record", () => {
+      const refusal = {
+        kind: "refusal",
+        seq: 2n,
+        requestId: 9,
+        subId: 0,
+        reason: "refused",
+        code: "not-found",
+      } as const;
+      expect(decodeServerMessage(encodeMessage(refusal))).toEqual(refusal);
+      expect(() => encodeMessage({ ...refusal, subId: 1 })).toThrow();
+    });
+
+    it("includes handler and owner in the target digest", () => {
+      const site = { instance: "22".repeat(32), handler: 7 };
+      const query = decodeOutcomeQuery(
+        Uint8Array.fromHex(corpus.outcomes.accepted[0].hex),
+      );
+      expect(outcomeTarget(site)).toBe(query.target);
+      expect(outcomeTarget({ ...site, handler: 8 })).not.toBe(query.target);
+      expect(outcomeTarget({ ...site, owningRow: new Uint8Array(32) })).not
+        .toBe(query.target);
+    });
+    it("matches browser gesture and provisional owner keys", async () => {
+      const owner = new FrameWriter("payload");
+      owner.identifier("42");
+      owner.bytes(new Uint8Array(32).fill(11));
+      owner.u64(17n);
+      const event = {
+        kind: "event",
+        space: "11".repeat(32),
+        instance: "22".repeat(32),
+        handler: 7,
+        createdAtMs: 1,
+        owningRow: owner.finish(),
+        dependencies: ["42"],
+        clientEventId: "33".repeat(40),
+        arguments: new Uint8Array(),
+        sessionValues: new Uint8Array(),
+      } as const;
+      const query = await outcomeQuery(9, event);
+      expect(query.target).toBe(
+        "5bca61d3f5e4a179825691c11264072beb2aec6a766326d95e049e968c1bda65",
+      );
+      expect(query.clientEventId).toBe(
+        "e69e5e6f3541ea47026a711c50e1b0f79537e2898c0a72af9909c1702821ca6c",
+      );
+      const literal = await outcomeQuery(9, {
+        ...event,
+        clientEventId: query.clientEventId,
+      });
+      expect(literal.target).not.toBe(query.target);
+      await expect(outcomeQuery(9, { ...event, dependencies: [] })).rejects
+        .toThrow("Unknown allocation cause");
+    });
+
+    it("agrees with Rust on every query and settlement byte", () => {
+      for (
+        const v of [...corpus.outcomes.accepted, ...corpus.outcomes.skipped]
+      ) {
+        const bytes = Uint8Array.fromHex(v.hex);
+        const m = bytes[5] === 24
+          ? decodeOutcomeQuery(bytes)
+          : decodeSettled(bytes);
+        const encoded = m.kind === "outcome"
+          ? encodeOutcomeQuery(m)
+          : encodeSettled(m);
+        const text = JSON.stringify(
+          m,
+          (_, value) => typeof value === "bigint" ? String(value) : value,
+        );
+        expect(JSON.parse(text)).toEqual(v.value);
+        expect(encoded.toHex()).toBe("canonical" in v ? v.canonical : v.hex);
+      }
+    });
+    for (const v of corpus.outcomes.refused) {
+      it("rejects " + v.name, () => {
+        const bytes = Uint8Array.fromHex(v.hex);
+        expect(() =>
+          bytes[5] === 24 ? decodeOutcomeQuery(bytes) : decodeSettled(bytes)
+        ).toThrow();
+      });
+    }
+  });
+
   it("round-trips identifiers through the four-delegation open byte limit", () => {
     for (const length of [5_261, 65_536]) {
       const writer = new FrameWriter();

@@ -114,3 +114,105 @@ fn unknown_class_skips_the_complete_detail() {
     bytes[1] = ReasonClass::NotFound as u8;
     assert_eq!(Response::decode(None, &bytes), None);
 }
+
+#[cfg(feature = "tooling")]
+#[test]
+fn t_call_18_shared_outcome_envelopes() {
+    use commonfabric_core_abi::outcome_query::*;
+    let file: serde_json::Value =
+        serde_json::from_str(include_str!("../vectors/messages.json")).unwrap();
+    let hex = |s: &str| {
+        s.as_bytes()
+            .chunks_exact(2)
+            .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
+            .collect::<Vec<_>>()
+    };
+    for group in ["accepted", "skipped", "refused"] {
+        for v in file["outcomes"][group].as_array().unwrap() {
+            let bytes = hex(v["hex"].as_str().unwrap());
+            let encoded = match bytes[5] {
+                OUTCOME => OutcomeQuery::decode(&bytes).and_then(|m| {
+                    assert_eq!(
+                        (m.request_id, m.space_id, m.client_event_id),
+                        (9, [0x11; 32], [0x33; 32])
+                    );
+                    assert_eq!(
+                        m.target.as_slice(),
+                        hex(v["value"]["target"].as_str().unwrap())
+                    );
+                    m.encode()
+                }),
+                SETTLED => Settled::decode(&bytes).and_then(|m| {
+                    assert_eq!((m.seq, m.request_id), (3, 9));
+                    let expected = &v["value"]["state"];
+                    match &m.state {
+                        SettledState::Found(receipt) => {
+                            assert_eq!(receipt.event, Some(vec![0x33; 32]));
+                            assert_eq!(receipt.generation, 2);
+                            assert_eq!(receipt.request, None);
+                            let kind = match &receipt.disposition {
+                                Disposition::Committed {
+                                    positions,
+                                    result,
+                                    minted,
+                                } => {
+                                    assert_eq!(
+                                        *positions,
+                                        Positions {
+                                            space: 42,
+                                            user: Some(3)
+                                        }
+                                    );
+                                    assert_eq!(
+                                        minted,
+                                        &[Minted {
+                                            site: [0x55; 32],
+                                            ordinal: 0,
+                                            id: [0x44; 32]
+                                        }]
+                                    );
+                                    assert_eq!(
+                                        *result,
+                                        if expected["outcome"]["result"]["kind"] == "value" {
+                                            Shown::Value(Value::Int(-7))
+                                        } else {
+                                            Shown::Withheld
+                                        }
+                                    );
+                                    "committed"
+                                }
+                                Disposition::Refused { reason } => {
+                                    assert_eq!(
+                                        *reason,
+                                        Reason::detailed(Detail::Handler(
+                                            "no".encode_utf16().collect()
+                                        ))
+                                    );
+                                    "refused"
+                                }
+                                Disposition::Fault => "fault",
+                                Disposition::PlanChanged => "plan-changed",
+                                Disposition::Undisclosed => "undisclosed",
+                            };
+                            assert_eq!(expected["outcome"]["kind"], kind);
+                        }
+                        SettledState::Admitted => assert_eq!(expected["kind"], "admitted"),
+                        SettledState::NotRecorded { trimmed_before_ms } => {
+                            assert_eq!(*trimmed_before_ms, -123)
+                        }
+                    }
+                    m.encode()
+                }),
+                _ => panic!("Unexpected outcome kind"),
+            };
+            if group == "refused" {
+                assert!(encoded.is_none(), "{v}");
+            } else {
+                assert_eq!(
+                    encoded.unwrap(),
+                    hex(v.get("canonical").unwrap_or(&v["hex"]).as_str().unwrap())
+                );
+            }
+        }
+    }
+}

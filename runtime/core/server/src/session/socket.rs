@@ -1,6 +1,8 @@
 //! One deployment socket multiplexes space workers in a single delivery order.
 
 use super::*;
+use crate::exec_core::{ReceiptHandle, Retry};
+use crate::protocol::{Disposition, Outcome, Shown, call};
 use crate::resolve::SessionIds;
 use crate::{
     describe::{Delivery, describe_plan},
@@ -14,6 +16,7 @@ use crate::{
     },
 };
 use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe};
+use commonfabric_core_abi::outcome_query::{OUTCOME, OutcomeQuery, SETTLED, Settled, SettledState};
 use commonfabric_core_abi::resolve::{RESOLVE, RESOLVED, Resolve, Resolved, ResolvedMessage};
 use commonfabric_core_abi::session::{Closing, Control, Refused};
 use commonfabric_core_address::{Address, Entity, parse_strict};
@@ -124,7 +127,7 @@ async fn handshake(
                 if let Some(Control::Open(open)) = Control::decode(&bytes) {
                     break open;
                 }
-                if matches!(ClientMessage::decode(&bytes), Err(DecodeError::Unknown { kind }) if kind > DESCRIBED)
+                if matches!(ClientMessage::decode(&bytes), Err(DecodeError::Unknown { kind }) if kind > SETTLED)
                 {
                     continue;
                 }
@@ -146,18 +149,31 @@ async fn handshake(
     Ok(lease)
 }
 
+struct SentEvent {
+    instance: [u8; 32],
+    target: [u8; 32],
+    key: Retry,
+    outstanding: usize,
+}
+
 struct Lane {
     connection: Connection,
     assets: Arc<PlanAssets>,
     output: mpsc::Receiver<Outbound>,
     generation: u64,
+    receipts: ReceiptHandle,
+    events: BTreeMap<Vec<u8>, SentEvent>,
+    designations: BTreeSet<Vec<u8>>,
     resync: bool,
     closed: std::pin::Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
 }
 
 impl Lane {
-    /// The queue pins the store generation for the life of this attachment.
-    async fn attach(state: &Arc<HttpState>, lease: &Lease, id: &[u8]) -> Option<Self> {
+    async fn connect(
+        state: &Arc<HttpState>,
+        lease: &Lease,
+        id: &[u8],
+    ) -> Option<(Connection, mpsc::Receiver<Outbound>, Arc<PlanAssets>)> {
         let principal = lease.principal;
         let server = state.clone();
         let token = lease.token;
@@ -173,7 +189,7 @@ impl Lane {
             };
             Some((connection, output, endpoint.plans.clone()))
         };
-        let (connection, output, plans) = match &state.routes {
+        Some(match &state.routes {
             Routes::Single(e) if e.queue.id == id => connect(e)?,
             Routes::Multi { pool, .. } => {
                 let space = id.try_into().ok()?;
@@ -186,18 +202,31 @@ impl Lane {
                     .ok()??
             }
             _ => return None,
+        })
+    }
+
+    /// The queue pins the store generation for the life of this attachment.
+    async fn attach(
+        state: &Arc<HttpState>,
+        lease: &Lease,
+        id: &[u8],
+    ) -> Result<Option<Self>, Closing> {
+        let Some((connection, output, plans)) = Self::connect(state, lease, id).await else {
+            return Ok(None);
         };
+        if !role(lease.principal, &connection.roles).is_some_and(Role::can_read) {
+            return Ok(None);
+        }
         let (reply, receive) = tokio::sync::oneshot::channel();
-        let assets = Arc::new(PlanAssets {
-            generation_only: true,
-            ..Default::default()
-        });
         connection
             .queue
-            .pattern(PatternCommand::Instances { assets, reply }, 0)
-            .ok()?;
+            .pattern(PatternCommand::Receipts(reply), 0)
+            .map_err(|_| Closing::Restart)?;
         connection.notify();
-        let generation = receive.await.ok()?.ok()?.first()?.as_u64()?;
+        let (generation, receipts) = receive
+            .await
+            .map_err(|_| Closing::Restart)?
+            .map_err(|_| Closing::Restart)?;
         state.sources.lock().expect("source sessions").insert(
             (lease.token, id.to_vec()),
             SourceSession {
@@ -207,7 +236,7 @@ impl Lane {
         );
         let closed = connection.session.closed.clone();
         let finished = connection.session.finished.clone();
-        Some(Self {
+        Ok(Some(Self {
             closed: Box::pin(async move {
                 tokio::select! {
                     _ = closed.cancelled() => {},
@@ -218,8 +247,11 @@ impl Lane {
             assets: plans,
             output,
             generation,
+            receipts,
+            events: BTreeMap::new(),
+            designations: BTreeSet::new(),
             resync: false,
-        })
+        }))
     }
 
     fn drain(&mut self, wake: Outbound) -> Option<Vec<u8>> {
@@ -249,6 +281,7 @@ impl Lane {
 }
 
 enum Request {
+    Outcome(OutcomeQuery),
     Resolve(Resolve, Option<Address>),
     Describe(Describe),
     View(ClientMessage, ReadOptions),
@@ -258,6 +291,7 @@ enum Request {
 impl Request {
     fn space(&self, subs: &BTreeMap<u32, Vec<u8>>) -> Option<Vec<u8>> {
         Some(match self {
+            Self::Outcome(m) => m.space_id.to_vec(),
             Self::Describe(m) => m.space.to_vec(),
             Self::Resolve(_, address) => crate::auth::parse_did(address.as_ref()?.space()?)?
                 .digest()
@@ -278,12 +312,17 @@ impl Request {
 
     fn refused(&self) -> Option<Vec<u8>> {
         let view = match self {
-            Self::Describe(m) => {
+            Self::Outcome(OutcomeQuery { request_id, .. })
+            | Self::Describe(Describe { request_id, .. }) => {
                 return ServerMessage::Refusal(RefusalMessage {
                     seq: 1,
                     sub_id: 0,
-                    request_id: m.request_id,
-                    reason: Refusal::Refused,
+                    request_id: *request_id,
+                    reason: if matches!(self, Self::Outcome(_)) {
+                        Refusal::NotFound
+                    } else {
+                        Refusal::Refused
+                    },
                 })
                 .encode()
                 .ok();
@@ -314,16 +353,7 @@ impl Request {
             }
             _ => return None,
         };
-        let outcome = |id: &Vec<u8>| {
-            ServerMessage::Frame(FrameMessage {
-                seq: 1,
-                outcomes: vec![EventOutcome {
-                    client_event_id: id.clone(),
-                    kind: crate::queue::rejected(ReasonClass::Policy),
-                }],
-                ..Default::default()
-            })
-        };
+        let outcome = |id: &[u8]| event_reply(id, crate::queue::rejected(ReasonClass::NotFound));
         let refusal = |sub_id, request_id| {
             ServerMessage::Refusal(RefusalMessage {
                 seq: 1,
@@ -368,7 +398,106 @@ fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
     .encode()
 }
 
+fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
+    ServerMessage::Frame(FrameMessage {
+        seq: 1,
+        outcomes: vec![EventOutcome {
+            client_event_id: id.to_vec(),
+            kind,
+        }],
+        ..Default::default()
+    })
+}
+
+fn grant_names(ids: &mut SessionIds, space: SpaceId, receipt: &call::Outcome) {
+    if let Disposition::Committed { minted, result, .. } = &receipt.disposition {
+        for row in minted {
+            ids.sent(space, row.id);
+        }
+        if let Shown::Value(call::Value::Ref(id)) = result {
+            ids.sent(space, *id);
+        }
+    }
+}
+
 impl Lane {
+    async fn lookup(&self, key: Retry) -> Result<SettledState, Closing> {
+        let receipts = self.receipts.clone();
+        self.connection
+            .state
+            .lookup(move || {
+                receipts
+                    .lock()
+                    .expect("receipt reader")
+                    .as_mut()
+                    .ok_or(Closing::Restart)?
+                    .query(key)
+                    .map_err(|_| Closing::Restart)
+            })
+            .await
+            .map_err(|_| Closing::Restart)?
+    }
+
+    /// The socket owns this packet before awaiting the reader. No incoming
+    /// message can cancel a partially checked delivery.
+    async fn filter_frame(&mut self, frame: &mut FrameMessage) -> Result<(), Closing> {
+        let receipts = self.receipts.clone();
+        let session = self.connection.session.acting;
+        let actor = session.principal;
+        let roles = self.connection.roles.clone();
+        let events = frame
+            .replies
+            .iter()
+            .map(|r| {
+                if self.designations.remove(&r.client_event_id) {
+                    return Ok(None);
+                }
+                let event = self
+                    .events
+                    .get_mut(&r.client_event_id)
+                    .ok_or(Closing::Restart)?;
+                let target = (event.instance, event.target, event.key);
+                event.outstanding -= 1;
+                if event.outstanding == 0 {
+                    self.events.remove(&r.client_event_id);
+                }
+                Ok(Some(target))
+            })
+            .collect::<Result<Vec<_>, Closing>>()?;
+        let mut replies = std::mem::take(&mut frame.replies);
+        frame.replies = self
+            .connection
+            .state
+            .lookup(move || {
+                let mut reader = receipts.lock().expect("receipt reader");
+                for (reply, event) in replies.iter_mut().zip(events) {
+                    let Some((instance, target, key)) = event else {
+                        continue;
+                    };
+                    match &mut reply.kind {
+                        Outcome::Receipt(receipt) => reader
+                            .as_mut()
+                            .ok_or("Closed receipt reader")?
+                            .deliver(actor, instance, target, receipt)?,
+                        Outcome::Rejected { reason } if reason.class() == ReasonClass::Budget => {
+                            if let Some(reader) = reader.as_ref() {
+                                reader.reject(key, session.id);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !role(actor, &roles).is_some_and(Role::can_read) {
+                        reply.kind = crate::queue::rejected(ReasonClass::NotFound);
+                    }
+                }
+                HostResult::Ok(replies)
+            })
+            .await
+            .map_err(|_| Closing::Restart)?
+            .map_err(|_| Closing::Restart)?;
+        Ok(())
+    }
+
     async fn instances(&self) -> Option<Vec<serde_json::Value>> {
         let c = &self.connection;
         let (reply, receive) = tokio::sync::oneshot::channel();
@@ -474,7 +603,7 @@ impl Routing {
         {
             Some(index) => index,
             None => {
-                let Some(lane) = Lane::attach(state, lease, &id).await else {
+                let Some(lane) = Lane::attach(state, lease, &id).await? else {
                     return Ok(request.refused());
                 };
                 self.lanes.push(lane);
@@ -482,13 +611,37 @@ impl Routing {
             }
         };
         lease.live()?;
-        let lane = &self.lanes[index];
+        let lane = &mut self.lanes[index];
         let c = &lane.connection;
         let actor = lease.principal;
         let Some(access) = role(actor, &c.roles).filter(|r| *r >= Role::Reader) else {
             return Ok(request.refused());
         };
         match &mut request {
+            Request::Outcome(m) => {
+                let key = Retry {
+                    principal: actor.0,
+                    target: m.target,
+                    event: m.client_event_id,
+                };
+                let state = lane.lookup(key).await?;
+                lease.live()?;
+                if !role(actor, &c.roles).is_some_and(Role::can_read) {
+                    return Ok(request.refused());
+                }
+                if let SettledState::Found(receipt) = &state {
+                    grant_names(&mut self.ids, m.space_id, receipt);
+                }
+                return Ok(Some(
+                    Settled {
+                        seq: 1,
+                        request_id: m.request_id,
+                        state,
+                    }
+                    .encode()
+                    .ok_or(Closing::Restart)?,
+                ));
+            }
             Request::Describe(m) => {
                 if !self.ids.contains(m.space, m.instance) {
                     return Ok(request.refused());
@@ -626,24 +779,83 @@ impl Routing {
                         self.subs.remove(&m.sub_id);
                         self.targets.remove(&m.sub_id);
                     }
-                    ClientMessage::Event(m) if !self.ids.permits(m) => {
-                        return Ok(ServerMessage::Frame(FrameMessage {
-                            seq: 1,
-                            outcomes: vec![EventOutcome {
-                                client_event_id: m.client_event_id.clone(),
-                                kind: crate::queue::rejected(ReasonClass::NotFound),
-                            }],
-                            ..Default::default()
-                        })
-                        .encode()
-                        .ok());
+                    ClientMessage::DesignateRoot {
+                        client_event_id, ..
+                    } => {
+                        if lane.events.contains_key(client_event_id)
+                            || !lane.designations.insert(client_event_id.clone())
+                        {
+                            return Err(Closing::Authority);
+                        }
                     }
-                    ClientMessage::Event(m)
-                        if !crate::exec_core::is_refresh(m) && !access.can_write() =>
-                    {
-                        return Ok(request.refused());
+                    ClientMessage::Event(m) => {
+                        if lane.designations.contains(&m.client_event_id) {
+                            return Err(Closing::Authority);
+                        }
+                        let Some(target) = m.outcome_target() else {
+                            return Ok(event_reply(
+                                &m.client_event_id,
+                                crate::queue::rejected(ReasonClass::Invalid),
+                            )
+                            .encode()
+                            .ok());
+                        };
+                        let key = Retry::new(actor.0, target, &m.client_event_id);
+                        if !self.ids.permits(m)
+                            || (!crate::exec_core::is_refresh(m) && !access.can_write())
+                        {
+                            // Only a fixed-width CALL-18 key can recover a receipt
+                            // without prior name delivery. Other IDs must first
+                            // resolve the target on this session or use a query.
+                            if m.client_event_id.len() != 32 {
+                                return Ok(request.refused());
+                            }
+                            let cutoff = crate::lifecycle::now() / 1000 * 1000;
+                            let kind = if m.created_at_ms
+                                < cutoff.saturating_sub(
+                                    commonfabric_core_store::events::AdmissionConfig::default()
+                                        .retry_window_ms,
+                                ) as f64
+                            {
+                                crate::queue::rejected(ReasonClass::Expired)
+                            } else {
+                                let SettledState::Found(receipt) = lane.lookup(key).await? else {
+                                    return Ok(request.refused());
+                                };
+                                lease.live()?;
+                                if !role(actor, &c.roles).is_some_and(Role::can_read) {
+                                    return Ok(request.refused());
+                                }
+                                grant_names(
+                                    &mut self.ids,
+                                    id.as_slice().try_into().map_err(|_| Closing::Restart)?,
+                                    &receipt,
+                                );
+                                Outcome::Receipt(Box::new(receipt))
+                            };
+                            return Ok(event_reply(&m.client_event_id, kind).encode().ok());
+                        }
+                        let instance = m
+                            .instance
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| Closing::Authority)?;
+                        let sent =
+                            lane.events
+                                .entry(m.client_event_id.clone())
+                                .or_insert(SentEvent {
+                                    instance,
+                                    target,
+                                    key,
+                                    outstanding: 0,
+                                });
+                        // A frame correlates by identifier only. Never check a
+                        // receipt against another outstanding event's target.
+                        if sent.target != target {
+                            return Err(Closing::Authority);
+                        }
+                        sent.outstanding += 1;
                     }
-                    _ => {}
                 }
                 let Request::View(message, _) = request else {
                     unreachable!()
@@ -653,9 +865,25 @@ impl Routing {
                 }
                 let queue = c.queue.clone();
                 let session = c.session.clone();
+                let attempt = match &message {
+                    ClientMessage::Event(m) => lane
+                        .events
+                        .get(&m.client_event_id)
+                        .filter(|sent| sent.outstanding == 1)
+                        .map(|sent| (sent.key, m.client_event_id.clone(), lane.receipts.clone())),
+                    _ => None,
+                };
                 state
                     .lookup(move || {
                         queue.request(session.clone(), message, size)?;
+                        // A rate or capacity refusal follows argument preparation.
+                        // Clear it even if this socket closes before draining Busy.
+                        if let Some((key, id, receipts)) = attempt
+                            && session.depends_on_busy(&[id])
+                            && let Some(reader) = receipts.lock().expect("receipt reader").as_ref()
+                        {
+                            reader.reject(key, session.acting.id);
+                        }
                         if let Some(sub_id) = release {
                             queue.request(
                                 session,
@@ -685,7 +913,7 @@ impl Routing {
         Ok(None)
     }
 
-    async fn next_packet(&mut self, lease: &Lease) -> Result<Vec<u8>, Closing> {
+    async fn next_packet(&mut self) -> Result<(usize, Vec<u8>), Closing> {
         loop {
             let (index, wake) = poll_fn(|cx| {
                 while let Poll::Ready(Some(result)) = self.saves.poll_join_next(cx) {
@@ -709,150 +937,166 @@ impl Routing {
             let wake = wake.ok_or(Closing::Restart)?;
             let lane = &mut self.lanes[index];
             if let Some(bytes) = lane.drain(wake) {
-                return if matches!(bytes[5], 4 | 5) {
-                    let mut view = ServerMessage::decode(&bytes).map_err(|_| Closing::Restart)?;
-                    let projected = match &view {
-                        ServerMessage::First(first) => self.reads.contains_key(&first.sub_id),
-                        ServerMessage::Frame(frame) => frame
-                            .deltas
-                            .iter()
-                            .any(|d| self.reads.contains_key(&d.sub_id)),
-                        _ => false,
-                    };
-                    if let Ok(space) = SpaceId::try_from(lane.connection.queue.id.as_slice()) {
-                        let empty = || crate::protocol::Dictionaries {
-                            plans: vec![0; 4],
-                            ..Default::default()
-                        };
-                        match &mut view {
-                            ServerMessage::First(first)
-                                if self.reads.contains_key(&first.sub_id) =>
-                            {
-                                let read = &self.reads[&first.sub_id];
-                                if !commonfabric_core_abi::describe::matches_first(
-                                    &first.dictionaries.identifiers,
-                                    &space,
-                                    &read.instance,
-                                    read.hash,
-                                    read.slot,
-                                ) {
-                                    return Err(Closing::Restart);
-                                }
-                                first.dictionaries = empty();
-                                read.release(
-                                    first.sub_id,
-                                    &mut first.positions,
-                                    &mut first.rows,
-                                    false,
-                                    &mut first.dictionaries,
-                                )
-                                .ok_or(Closing::Restart)?;
-                                first.support_rows.clear();
-                                first.changes = None;
-                                self.ids.sent(space, read.instance);
-                                if read.once {
-                                    self.reads.remove(&first.sub_id);
-                                } else {
-                                    self.released.insert(first.sub_id, read.instance);
-                                }
-                            }
-                            ServerMessage::Frame(frame) if !lease.engine || projected => {
-                                frame.dictionaries = empty();
-                                frame.deltas.retain(|d| {
-                                    self.subs.get(&d.sub_id).is_some_and(|s| s == &space)
-                                });
-                                for d in &mut frame.deltas {
-                                    let read = self.reads.get(&d.sub_id).ok_or(Closing::Restart)?;
-                                    read.release(
-                                        d.sub_id,
-                                        &mut d.positions,
-                                        &mut d.delta,
-                                        true,
-                                        &mut frame.dictionaries,
-                                    )
-                                    .ok_or(Closing::Restart)?;
-                                }
-                                if frame.deltas.is_empty()
-                                    && frame.outcomes.is_empty()
-                                    && frame.replies.is_empty()
-                                {
-                                    continue;
-                                }
-                            }
-                            ServerMessage::First(_) if !lease.engine => continue,
-                            ServerMessage::First(first) => {
-                                if let Some((actual, instance)) =
-                                    commonfabric_core_abi::resolve::first_target(
-                                        &first.dictionaries.identifiers,
-                                    )
-                                    && actual == space
-                                    && self.subs.contains_key(&first.sub_id)
-                                {
-                                    self.released.insert(first.sub_id, instance);
-                                }
-                            }
-                            _ => {}
-                        }
-                        self.ids.delivery(space, &view);
-                        if let ServerMessage::Frame(frame) = &view {
-                            for delta in &frame.deltas {
-                                if let Some(&(request, target)) = self.targets.get(&delta.sub_id)
-                                    && delta.request_id == Some(request)
-                                    && self.subs.get(&delta.sub_id).is_some_and(|id| id == &space)
-                                {
-                                    self.targets.remove(&delta.sub_id);
-                                    self.released.insert(delta.sub_id, target);
-                                    self.ids.sent(space, target);
-                                }
-                            }
-                        } else if let ServerMessage::First(first) = &view {
-                            self.targets.remove(&first.sub_id);
-                        }
-                    }
-                    let bytes = if bytes[5] == 5 && lease.engine && !projected {
-                        bytes
-                    } else {
-                        let tables = match &mut view {
-                            ServerMessage::First(first) => {
-                                if lease.engine && !projected {
-                                    commonfabric_core_abi::session::bind_first_session(
-                                        &mut first.dictionaries.identifiers,
-                                        &lease.public_id,
-                                    )
-                                    .ok_or(Closing::Restart)?;
-                                }
-                                &mut first.dictionaries
-                            }
-                            ServerMessage::Frame(frame) => &mut frame.dictionaries,
-                            _ => unreachable!(),
-                        };
-                        if !lease.engine {
-                            tables.plans = 0u32.to_le_bytes().to_vec();
-                        }
-                        view.encode().map_err(|_| Closing::Restart)?
-                    };
-                    with_generation(bytes, lane.generation).map_err(|_| Closing::Restart)
-                } else {
-                    if bytes[5] == 6
-                        && let Ok(ServerMessage::Refusal(m)) = ServerMessage::decode(&bytes)
-                    {
-                        if self
-                            .targets
-                            .get(&m.sub_id)
-                            .is_some_and(|(id, _)| *id == m.request_id)
-                        {
-                            self.targets.remove(&m.sub_id);
-                        }
-                        if matches!(m.reason, Refusal::Refused) {
-                            self.subs.remove(&m.sub_id);
-                            self.released.remove(&m.sub_id);
-                            self.reads.remove(&m.sub_id);
-                        }
-                    }
-                    Ok(bytes)
-                };
+                return Ok((index, bytes));
             }
         }
+    }
+
+    async fn deliver_packet(
+        &mut self,
+        lease: &Lease,
+        index: usize,
+        bytes: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, Closing> {
+        let lane = &mut self.lanes[index];
+        if matches!(bytes[5], 4 | 5) {
+            let mut view = ServerMessage::decode(&bytes).map_err(|_| Closing::Restart)?;
+            let filtered = matches!(&view,ServerMessage::Frame(frame) if !frame.replies.is_empty());
+            if let ServerMessage::Frame(frame) = &mut view
+                && filtered
+            {
+                lane.filter_frame(frame).await?;
+                lease.live()?;
+            }
+            let projected = match &view {
+                ServerMessage::First(first) => self.reads.contains_key(&first.sub_id),
+                ServerMessage::Frame(frame) => frame
+                    .deltas
+                    .iter()
+                    .any(|d| self.reads.contains_key(&d.sub_id)),
+                _ => false,
+            };
+            if let Ok(space) = SpaceId::try_from(lane.connection.queue.id.as_slice()) {
+                let empty = || crate::protocol::Dictionaries {
+                    plans: vec![0; 4],
+                    ..Default::default()
+                };
+                match &mut view {
+                    ServerMessage::First(first) if self.reads.contains_key(&first.sub_id) => {
+                        let read = &self.reads[&first.sub_id];
+                        if !commonfabric_core_abi::describe::matches_first(
+                            &first.dictionaries.identifiers,
+                            &space,
+                            &read.instance,
+                            read.hash,
+                            read.slot,
+                        ) {
+                            return Err(Closing::Restart);
+                        }
+                        first.dictionaries = empty();
+                        read.release(
+                            first.sub_id,
+                            &mut first.positions,
+                            &mut first.rows,
+                            false,
+                            &mut first.dictionaries,
+                        )
+                        .ok_or(Closing::Restart)?;
+                        first.support_rows.clear();
+                        first.changes = None;
+                        self.ids.sent(space, read.instance);
+                        if read.once {
+                            self.reads.remove(&first.sub_id);
+                        } else {
+                            self.released.insert(first.sub_id, read.instance);
+                        }
+                    }
+                    ServerMessage::Frame(frame) if !lease.engine || projected => {
+                        frame.dictionaries = empty();
+                        frame
+                            .deltas
+                            .retain(|d| self.subs.get(&d.sub_id).is_some_and(|s| s == &space));
+                        for d in &mut frame.deltas {
+                            let read = self.reads.get(&d.sub_id).ok_or(Closing::Restart)?;
+                            read.release(
+                                d.sub_id,
+                                &mut d.positions,
+                                &mut d.delta,
+                                true,
+                                &mut frame.dictionaries,
+                            )
+                            .ok_or(Closing::Restart)?;
+                        }
+                        if frame.deltas.is_empty()
+                            && frame.outcomes.is_empty()
+                            && frame.replies.is_empty()
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    ServerMessage::First(_) if !lease.engine => return Ok(None),
+                    ServerMessage::First(first) => {
+                        if let Some((actual, instance)) =
+                            commonfabric_core_abi::resolve::first_target(
+                                &first.dictionaries.identifiers,
+                            )
+                            && actual == space
+                            && self.subs.contains_key(&first.sub_id)
+                        {
+                            self.released.insert(first.sub_id, instance);
+                        }
+                    }
+                    _ => {}
+                }
+                self.ids.delivery(space, &view);
+                if let ServerMessage::Frame(frame) = &view {
+                    for delta in &frame.deltas {
+                        if let Some(&(request, target)) = self.targets.get(&delta.sub_id)
+                            && delta.request_id == Some(request)
+                            && self.subs.get(&delta.sub_id).is_some_and(|id| id == &space)
+                        {
+                            self.targets.remove(&delta.sub_id);
+                            self.released.insert(delta.sub_id, target);
+                            self.ids.sent(space, target);
+                        }
+                    }
+                } else if let ServerMessage::First(first) = &view {
+                    self.targets.remove(&first.sub_id);
+                }
+            }
+            let bytes = if bytes[5] == 5 && lease.engine && !projected && !filtered {
+                bytes
+            } else {
+                let tables = match &mut view {
+                    ServerMessage::First(first) => {
+                        if lease.engine && !projected {
+                            commonfabric_core_abi::session::bind_first_session(
+                                &mut first.dictionaries.identifiers,
+                                &lease.public_id,
+                            )
+                            .ok_or(Closing::Restart)?;
+                        }
+                        &mut first.dictionaries
+                    }
+                    ServerMessage::Frame(frame) => &mut frame.dictionaries,
+                    _ => unreachable!(),
+                };
+                if !lease.engine {
+                    tables.plans = 0u32.to_le_bytes().to_vec();
+                }
+                view.encode().map_err(|_| Closing::Restart)?
+            };
+            with_generation(bytes, lane.generation).map_err(|_| Closing::Restart)
+        } else {
+            if bytes[5] == 6
+                && let Ok(ServerMessage::Refusal(m)) = ServerMessage::decode(&bytes)
+            {
+                if self
+                    .targets
+                    .get(&m.sub_id)
+                    .is_some_and(|(id, _)| *id == m.request_id)
+                {
+                    self.targets.remove(&m.sub_id);
+                }
+                if matches!(m.reason, Refusal::Refused) {
+                    self.subs.remove(&m.sub_id);
+                    self.released.remove(&m.sub_id);
+                    self.reads.remove(&m.sub_id);
+                }
+            }
+            Ok(bytes)
+        }
+        .map(Some)
     }
 }
 
@@ -870,11 +1114,14 @@ async fn exchange(
         .iter()
         .all(|l| l.connection.session.has_reply_capacity());
     let incoming = tokio::select! {
-        packet = routing.next_packet(lease) => Ok(packet?),
+        packet = routing.next_packet() => Ok(packet?),
         msg = socket.recv(), if capacity => Err(msg),
     };
     let mut bytes = match incoming {
-        Ok(packet) => packet,
+        Ok((index, bytes)) => match routing.deliver_packet(lease, index, bytes).await? {
+            Some(bytes) => bytes,
+            None => return Ok(true),
+        },
         Err(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => return Ok(true),
         Err(Some(Ok(Message::Binary(bytes)))) => {
             lease.live()?;
@@ -895,6 +1142,9 @@ async fn exchange(
             }
             let request = match ClientMessage::decode_read(&bytes) {
                 Ok((m, options)) => Request::View(m, options),
+                Err(DecodeError::Unknown { kind: OUTCOME }) => {
+                    Request::Outcome(OutcomeQuery::decode(&bytes).ok_or(Closing::Authority)?)
+                }
                 Err(DecodeError::Unknown { kind: DESCRIBE }) => {
                     Request::Describe(Describe::decode(&bytes).ok_or(Closing::Authority)?)
                 }
@@ -911,9 +1161,9 @@ async fn exchange(
                     Request::Resolve(m, address)
                 }
                 Err(DecodeError::Unknown {
-                    kind: RESOLVED | DESCRIBED,
+                    kind: RESOLVED | DESCRIBED | SETTLED,
                 }) => return Err(Closing::Authority),
-                Err(DecodeError::Unknown { kind }) if kind > DESCRIBED => return Ok(true),
+                Err(DecodeError::Unknown { kind }) if kind > SETTLED => return Ok(true),
                 Err(_) => Request::Source(SourceMessage::decode(&bytes).ok_or(Closing::Authority)?),
             };
             let Some(reply) = routing.dispatch(state, lease, request, bytes.len()).await? else {

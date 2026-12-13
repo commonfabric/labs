@@ -4,6 +4,8 @@
  * separate delivery number to each fragment passed to the core.
  */
 
+import { sha256 } from "@commonfabric/content-hash";
+
 import {
   baselineMode,
   type Bytes,
@@ -13,11 +15,15 @@ import {
 } from "./binary.ts";
 import type {
   ClientMessage,
+  EventMessage,
   EventOutcome,
   FrameMessage,
+  OutcomeQuery,
   Positions,
   RowMessage,
   ServerMessage,
+  Settled,
+  SettledState,
   UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
@@ -218,6 +224,13 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.u64(positive(message.seq));
       writer.u32(message.subId);
       writer.u32(positive(message.requestId));
+      if (message.reason === "refused" && message.code === "not-found") {
+        if (message.subId !== 0) {
+          throw new TypeError("Invalid subscription refusal");
+        }
+        writer.u8(2);
+        break;
+      }
       if (message.reason !== "busy" && message.reason !== "refused") {
         throw new TypeError("Invalid refusal reason");
       }
@@ -520,7 +533,19 @@ function readMessage(
       const seq = positive(read.u64());
       const subId = read.u32();
       const requestId = positive(read.u32());
-      return read.bool()
+      const reason = read.u8();
+      if (reason === 2 && subId === 0) {
+        return {
+          kind: "refusal",
+          seq,
+          subId,
+          requestId,
+          reason: "refused",
+          code: "not-found",
+        };
+      }
+      if (reason > 1) throw new TypeError("Invalid refusal reason");
+      return reason === 1
         ? {
           kind: "refusal",
           seq,
@@ -593,4 +618,193 @@ function readMessage(
     default:
       return { kind: "unknown", tag: kind };
   }
+}
+
+const OUTCOME = 24;
+
+/** Reply kind for transports that multiplex queries and view deliveries. */
+export const SETTLED = 25;
+
+/** Computes the retry scope from the canonical store target (STORE-14). */
+export function outcomeTarget(event: {
+  instance: string;
+  handler: number;
+  owningRow?: Bytes;
+}): string {
+  const w = new FrameWriter("payload");
+  writeHash(w, event.instance);
+  w.u32(event.handler);
+  if (event.owningRow) writeHash(w, event.owningRow.toHex());
+  return sha256(w.finish()).toHex();
+}
+
+/** Resolves provisional owners the same way as the server admission queue. */
+async function retryOwner(event: EventMessage) {
+  const bytes = event.owningRow;
+  if (!bytes || bytes.length === 32) return bytes;
+  const cause = new FrameReader(bytes, "payload");
+  if (!event.dependencies.includes(cause.identifier())) {
+    throw new TypeError("Unknown allocation cause");
+  }
+  const site = cause.bytes(32);
+  cause.u64();
+  cause.end();
+  const data = new FrameWriter("payload");
+  data.bytes(new TextEncoder().encode("cf-row-identity/v1\0"));
+  data.u8(3);
+  data.bytes(site);
+  data.u8(2);
+  data.u8(9);
+  const length = new Uint8Array(8);
+  new DataView(length.buffer).setBigUint64(0, BigInt(bytes.length));
+  data.bytes(length);
+  data.bytes(bytes);
+  const key = await crypto.subtle.importKey(
+    "raw",
+    Uint8Array.fromHex(event.instance),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  return new Uint8Array(await crypto.subtle.sign("HMAC", key, data.finish()));
+}
+
+/** Keeps literal 32-byte retry IDs separate from digests of browser gesture IDs. */
+export async function outcomeQuery(
+  requestId: number,
+  event: EventMessage,
+): Promise<OutcomeQuery> {
+  const owningRow = await retryOwner(event);
+  const target = outcomeTarget({ ...event, owningRow });
+  const id = Uint8Array.fromHex(event.clientEventId);
+  if (!id.length || id.length > 65536 || id.toHex() !== event.clientEventId) {
+    throw new TypeError("Invalid event ID");
+  }
+  return {
+    kind: "outcome",
+    requestId,
+    space: event.space,
+    target: id.length === 32
+      ? target
+      : sha256(Uint8Array.fromHex(target)).toHex(),
+    clientEventId: id.length === 32 ? event.clientEventId : sha256(id).toHex(),
+  };
+}
+
+/** Writes the correlation ID followed by the required fields in tag order. */
+function queryFields(w: FrameWriter, requestId: number, fields: Bytes[]) {
+  const id = new FrameWriter("payload");
+  id.u32(positive(requestId));
+  return w.finishMessage([id.finish(), ...fields].map((b, i) => [i + 1, b]));
+}
+
+/** Checks every known field once, including fields after unknown extensions. */
+function readQueryFields(r: FrameReader, count: number) {
+  const fields = new Map<number, Bytes>();
+  r.endMessage((tag, bytes) => {
+    if (tag < 1 || tag > count) return;
+    if (fields.has(tag)) throw new TypeError("Duplicate outcome field");
+    fields.set(tag, bytes);
+  });
+  if (fields.size !== count || fields.get(1)?.length !== 4) {
+    throw new TypeError("Invalid outcome fields");
+  }
+  const requestId = positive(new FrameReader(fields.get(1)!, "payload").u32());
+  return { requestId, fields };
+}
+
+/** Encodes a read that cannot admit or run an event. */
+export function encodeOutcomeQuery(query: OutcomeQuery): Bytes {
+  const w = new FrameWriter();
+  w.messageKind(OUTCOME);
+  const fields = [query.space, query.target, query.clientEventId].map((id) => {
+    const field = new FrameWriter("payload");
+    writeHash(field, id);
+    return field.finish();
+  });
+  return queryFields(w, query.requestId, fields);
+}
+
+/** Decodes the three fixed-width identifiers of an outcome query. */
+export function decodeOutcomeQuery(bytes: Bytes): OutcomeQuery {
+  const { kind, body } = readEnvelope(bytes);
+  if (kind !== OUTCOME) throw new TypeError("Expected outcome query");
+  const { requestId, fields } = readQueryFields(
+    new FrameReader(body, "payload"),
+    4,
+  );
+  const id = (tag: number) => {
+    const value = fields.get(tag)!;
+    if (value.length !== 32) throw new TypeError("Invalid outcome ID");
+    return value.toHex();
+  };
+  return {
+    kind: "outcome",
+    requestId,
+    space: id(2),
+    target: id(3),
+    clientEventId: id(4),
+  };
+}
+
+/** Encodes a query response using the same receipt as a frame. */
+export function encodeSettled(message: Settled): Bytes {
+  const w = new FrameWriter();
+  w.messageKind(SETTLED);
+  w.u64(positive(message.seq));
+  const state = new FrameWriter("payload");
+  const reply = message.state;
+  switch (reply.kind) {
+    case "found":
+      state.u8(0);
+      writeHash(state, reply.outcome.clientEventId);
+      writeResponse(state, reply.outcome);
+      break;
+    case "admitted":
+      state.u8(1);
+      break;
+    case "not-recorded":
+      state.u8(2);
+      if (BigInt.asIntN(64, reply.trimmedBeforeMs) !== reply.trimmedBeforeMs) {
+        throw new RangeError("Invalid retry boundary");
+      }
+      state.u64(BigInt.asUintN(64, reply.trimmedBeforeMs));
+      break;
+  }
+  return queryFields(w, message.requestId, [state.finish()]);
+}
+
+/** Decodes a settlement, rejecting admission responses inside a receipt. */
+export function decodeSettled(bytes: Bytes): Settled {
+  const { kind, body } = readEnvelope(bytes);
+  if (kind !== SETTLED) throw new TypeError("Expected settled reply");
+  const r = new FrameReader(body, "payload");
+  const seq = positive(r.u64());
+  const { requestId, fields } = readQueryFields(r, 2);
+  const payload = new FrameReader(fields.get(2)!, "payload");
+  let state: SettledState;
+  switch (payload.u8()) {
+    case 0: {
+      const clientEventId = payload.bytes(32).toHex();
+      const outcome = readResponse(payload);
+      if (outcome.kind === "busy" || outcome.kind === "rejected") {
+        throw new TypeError("Expected durable outcome");
+      }
+      state = { kind: "found", outcome: { clientEventId, ...outcome } };
+      break;
+    }
+    case 1:
+      state = { kind: "admitted" };
+      break;
+    case 2:
+      state = {
+        kind: "not-recorded",
+        trimmedBeforeMs: BigInt.asIntN(64, payload.u64()),
+      };
+      break;
+    default:
+      throw new TypeError("Invalid settlement state");
+  }
+  payload.end();
+  return { kind: "settled", seq, requestId, state };
 }

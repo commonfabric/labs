@@ -9,12 +9,18 @@ import type { SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
   decodeServerMessage,
+  decodeSettled,
   encodeMessage,
+  encodeOutcomeQuery,
   type EventMessage,
   type KnownClientMessage,
   type KnownServerMessage,
   type LockMode,
+  type OutcomeQuery,
+  outcomeQuery,
   type Positions,
+  SETTLED,
+  type Settled,
   type SourceBundle,
   type SubscribeMessage,
   type ViewWindow,
@@ -25,6 +31,9 @@ interface Root {
   planHash: string;
   rootViewId: number;
 }
+
+/** Deliveries recorded in the authenticated session transcript. */
+type Delivery = KnownServerMessage | Settled;
 
 const digest = /^[a-f0-9]{64}$/;
 
@@ -53,7 +62,7 @@ export class RowDriver {
   readonly #socket: WebSocket;
   readonly #space: string;
   readonly #root: Root;
-  readonly #messages: KnownServerMessage[] = [];
+  readonly #messages: Delivery[] = [];
   readonly #closed = Promise.withResolvers<void>();
   #changed = Promise.withResolvers<void>();
   #failure?: Error;
@@ -73,7 +82,10 @@ export class RowDriver {
         if (!(data instanceof ArrayBuffer)) {
           throw new Error("Expected binary reply");
         }
-        const message = decodeServerMessage(new Uint8Array(data));
+        const bytes = new Uint8Array(data);
+        const message = bytes[5] === SETTLED
+          ? decodeSettled(bytes)
+          : decodeServerMessage(bytes);
         if (message.kind === "unknown") return;
         if (message.seq !== BigInt(this.#messages.length + 1)) {
           throw new Error("Unexpected session sequence " + message.seq);
@@ -99,7 +111,7 @@ export class RowDriver {
   }
 
   /** All known deliveries, including streams and unrelated deltas. */
-  get messages(): readonly KnownServerMessage[] {
+  get messages(): readonly Delivery[] {
     return this.#messages;
   }
 
@@ -164,7 +176,7 @@ export class RowDriver {
   event(
     handler: number,
     args: Bytes,
-    clientEventId = crypto.getRandomValues(new Uint8Array(16)).toHex(),
+    clientEventId = crypto.getRandomValues(new Uint8Array(32)).toHex(),
   ): EventMessage {
     return {
       kind: "event",
@@ -190,6 +202,40 @@ export class RowDriver {
             item.clientEventId === event.clientEventId
           )
           : undefined,
+    );
+  }
+
+  /** Looks up an invocation on any session of its principal. */
+  async queryOutcome(event: EventMessage) {
+    const requestId = ++this.#request;
+    const query = await outcomeQuery(requestId, event);
+    return this.#exchange(
+      query,
+      (message) => {
+        if (
+          message.kind === "refusal" && message.requestId === requestId &&
+          message.reason === "refused" && message.code === "not-found"
+        ) {
+          return { kind: "rejected", reason: { class: "not-found" } } as const;
+        }
+        if (message.kind !== "settled" || message.requestId !== requestId) {
+          return;
+        }
+        if (
+          message.state.kind === "found" &&
+          message.state.outcome.clientEventId !== query.clientEventId
+        ) {
+          throw new Error("Mismatched outcome identifier");
+        }
+        if (message.state.kind !== "found") return message.state;
+        return {
+          kind: "found",
+          outcome: {
+            ...message.state.outcome,
+            clientEventId: event.clientEventId,
+          },
+        } as const;
+      },
     );
   }
 
@@ -230,7 +276,7 @@ export class RowDriver {
   }
 
   /** Waits for the next delivery, including unsolicited frames and streams. */
-  async receive(index = this.#messages.length): Promise<KnownServerMessage> {
+  async receive(index = this.#messages.length): Promise<Delivery> {
     if (!Number.isSafeInteger(index) || index < 0) {
       throw new RangeError("Invalid transcript index");
     }
@@ -247,12 +293,16 @@ export class RowDriver {
     return this.#closed.promise;
   }
 
-  #send(request: KnownClientMessage) {
+  #send(request: KnownClientMessage | OutcomeQuery) {
     if (this.#failure) throw this.#failure;
     if (this.#socket.readyState !== WebSocket.OPEN) {
       throw new Error("Row session closed");
     }
-    this.#socket.send(encodeMessage(request));
+    this.#socket.send(
+      request.kind === "outcome"
+        ? encodeOutcomeQuery(request)
+        : encodeMessage(request),
+    );
   }
 
   /** Matches window and resume deltas by both subscription and request. */
@@ -274,8 +324,8 @@ export class RowDriver {
 
   /** Each caller scans only deliveries received after its own send. */
   async #exchange<T>(
-    request: KnownClientMessage,
-    select: (message: KnownServerMessage) => T | undefined,
+    request: KnownClientMessage | OutcomeQuery,
+    select: (message: Delivery) => T | undefined,
   ): Promise<T> {
     let index = this.#messages.length;
     this.#send(request);

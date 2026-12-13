@@ -8,6 +8,7 @@ import {
   encodeMessage,
   type EndSession,
   type EventMessage,
+  type SettledState,
 } from "../protocol/mod.ts";
 import {
   PendingEventsStore,
@@ -61,6 +62,138 @@ function sent(store: PendingEventsStore, now = 1) {
 }
 
 describe("pending-events", () => {
+  describe("CALL-18 journal recovery", () => {
+    function restart() {
+      const disk = storage();
+      const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+      const original = open();
+      const event = events()[0];
+      original.track(event, labels[0]);
+      expect(original.persist().saved).toBe(true);
+      return { open, event, queue: open() };
+    }
+
+    const committed = {
+      kind: "committed",
+      positions: { space: 7n },
+      minted: [],
+    } as const;
+    for (
+      const disposition of [
+        {
+          ...committed,
+          result: { kind: "value", value: { kind: "int", value: 42n } },
+        },
+        { ...committed, result: { kind: "withheld" } },
+        { kind: "undisclosed" },
+        { kind: "refused", reason: { class: "handler", detail: "closed" } },
+        { kind: "fault" },
+        { kind: "plan-changed" },
+      ] as const
+    ) {
+      const name = disposition.kind === "committed"
+        ? disposition.kind + " " + disposition.result.kind
+        : disposition.kind;
+      it("returns and clears " + name + " without retrying", async () => {
+        const { queue, event, open } = restart();
+        const outcome = {
+          ...disposition,
+          generation: 1n,
+          clientEventId: event.clientEventId,
+        };
+        const result = await queue.recover(event.clientEventId, (saved) => {
+          expect(encodeMessage(saved)).toEqual(encodeMessage(event));
+          return Promise.resolve({ kind: "found", outcome });
+        });
+        expect(result).toEqual(outcome);
+        expect(queue.actions).toEqual([]);
+        expect(sent(open())).toEqual([]);
+      });
+    }
+
+    it("holds admitted events on reconnect and resumes the same bytes only after a conclusive miss", async () => {
+      const { queue, event, open } = restart();
+      const lookup = (state: SettledState) =>
+        queue.recover(event.clientEventId, () => Promise.resolve(state));
+      expect(await lookup({ kind: "admitted" })).toEqual({ kind: "admitted" });
+      queue.reconnect();
+      expect(sent(queue)).toEqual([]);
+      expect(sent(open())).toEqual([]);
+      expect(queue.actions).toHaveLength(1);
+      expect(await lookup({ kind: "not-recorded", trimmedBeforeMs: 122n }))
+        .toEqual({ kind: "not-applied" });
+      expect(sent(queue)).toEqual([encodeMessage(event)]);
+      expect(sent(open())).toEqual([encodeMessage(event)]);
+    });
+
+    it("keeps a query refusal distinct from an event refusal", async () => {
+      const { queue, event, open } = restart();
+      const rejection = {
+        kind: "rejected",
+        reason: { class: "not-found" },
+      } as const;
+      expect(
+        await queue.recover(
+          event.clientEventId,
+          () => Promise.resolve(rejection),
+        ),
+      ).toEqual(rejection);
+      expect(sent(open())).toEqual([]);
+      expect(queue.actions).toHaveLength(1);
+    });
+
+    it("does not clear an unrelated entry on a mismatched receipt", async () => {
+      const { queue, event, open } = restart();
+      await expect(queue.recover(event.clientEventId, () =>
+        Promise.resolve({
+          kind: "found",
+          outcome: { generation: 1n, clientEventId: "ff", kind: "undisclosed" },
+        }))).rejects.toThrow("Mismatched receipt");
+      const restored = open();
+      expect(sent(restored)).toEqual([encodeMessage(event)]);
+      expect(restored.actions).toHaveLength(1);
+    });
+
+    it("preserves busy deadlines and serializes lookups through a transport failure", async () => {
+      const { queue, event } = restart();
+      const id = event.clientEventId;
+      expect(sent(queue, 0)).toEqual([encodeMessage(event)]);
+      queue.settle({ kind: "busy", clientEventId: id, retryAfterMs: 10 }, 1);
+      const wait = Promise.withResolvers<SettledState>();
+      const lookup = queue.recover(id, () => wait.promise);
+      expect(sent(queue, 20)).toEqual([]);
+      expect(
+        await queue.recover(id, () => {
+          throw new Error("duplicate");
+        }),
+      ).toBeUndefined();
+      wait.reject(new Error("disconnected"));
+      await expect(lookup).rejects.toThrow("disconnected");
+      await queue.recover(
+        id,
+        () => Promise.resolve({ kind: "not-recorded", trimmedBeforeMs: 0n }),
+      );
+      expect(sent(queue, 10)).toEqual([]);
+      expect(sent(queue, 11)).toEqual([encodeMessage(event)]);
+    });
+
+    for (const trimmedBeforeMs of [123n, 124n]) {
+      it("preserves uncertainty at cutoff " + trimmedBeforeMs, async () => {
+        const { queue, event, open } = restart();
+        expect(
+          await queue.recover(
+            event.clientEventId,
+            () => Promise.resolve({ kind: "not-recorded", trimmedBeforeMs }),
+          ),
+        ).toEqual({ kind: "outside-retry-window" });
+        queue.reconnect();
+        expect(sent(queue)).toEqual([]);
+        expect(sent(open())).toEqual([]);
+        expect(queue.actions).toHaveLength(1);
+      });
+    }
+  });
+
   for (const end of [update, closing]) {
     it("replays three exact wire images after " + end.reason, () => {
       const disk = storage();

@@ -243,6 +243,7 @@ pub(crate) enum PatternCommand {
         reply: oneshot::Sender<crate::HostResult<Vec<serde_json::Value>>>,
     },
     Membership(oneshot::Sender<Members>),
+    Receipts(oneshot::Sender<crate::HostResult<(u64, crate::exec_core::ReceiptHandle)>>),
     Fetch {
         session: Arc<Session>,
         hash: PlanHash,
@@ -268,13 +269,16 @@ impl PatternCommand {
     pub(crate) fn run(
         self,
         sequencer: &mut Sequencer<'_>,
-        core: &mut impl SpaceCore,
+        core: &mut (impl SpaceCore + 'static),
         max_bytes: usize,
     ) -> crate::HostResult<()> {
         let store = sequencer.store();
         match self {
             Self::Instances { assets, reply } => {
                 let _ = reply.send(assets.bootstrap(store));
+            }
+            Self::Receipts(reply) => {
+                let _ = reply.send(crate::exec_core::Receipts::attach(store, core));
             }
             Self::Membership(reply) => {
                 let _ = reply.send(store.members().clone());
