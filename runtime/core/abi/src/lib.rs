@@ -217,6 +217,9 @@ impl Core {
     }
 }
 
+#[cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+pub use browser::decode_projection;
+
 #[cfg(test)]
 mod tests {
     use commonfabric_core_ir::plan::{self as ir, ProfileHash};

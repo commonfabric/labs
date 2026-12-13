@@ -38,7 +38,7 @@ pub fn export(e: &Export) -> Json {
         "effects":e.effects,"requirements":e.requirements,"callable":e.callable.map(|v|format!("{v:?}"))})
 }
 
-fn output(value: &Value, base: &Address) -> Result<Json> {
+pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
     Ok(match value {
         Value::Unit => Json::Null,
         Value::Bool(v) => json!(v),

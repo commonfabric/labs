@@ -232,6 +232,7 @@ export const decisions: ParityMap = [
     originalTest: "system/fabrichat/window-sessions.test.tsx",
     status: "covered",
     counterpart: "windowSessions",
+    patternTest: "FabriChat windows expand independently",
   },
   {
     originalTest: "system/fabrichat/windows.test.tsx",

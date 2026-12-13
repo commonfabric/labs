@@ -6,7 +6,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::Value;
 
 #[derive(Parser)]
-#[command(name = "cf-row", about = "Authenticated row client. Results are JSON.")]
+#[command(
+    name = "cf-row",
+    about = "Authenticated row client and local pattern tests."
+)]
 pub struct Cli {
     /// Deployment WebSocket origin
     #[arg(long, global = true, env = "CF_ROW_SERVER")]
@@ -120,6 +123,21 @@ pub enum Delegation {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Compile and run local pattern tests in isolated spaces
+    Test {
+        /// One or more .test.ts or .test.tsx modules
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Reproduce principal keys and batch logs
+        #[arg(long, default_value_t = 0)]
+        seed: u64,
+        /// Print a single machine-readable report
+        #[arg(long)]
+        json: bool,
+        /// Keep each test's SQLite store under this directory
+        #[arg(long, value_name = "DIR")]
+        store_dir: Option<PathBuf>,
+    },
     /// Generate a private seed and print its DID
     Keygen { path: PathBuf },
     /// Print the signing key’s DID

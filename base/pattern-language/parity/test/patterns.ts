@@ -1,0 +1,85 @@
+/** Stages focused pattern tests with the declarations from each rewrite. */
+
+import { join } from "@std/path";
+
+import { run } from "./native.ts";
+
+const core = new URL("../../../../runtime/core/", import.meta.url);
+const fixtures = new URL("cf-row/tests/fixtures/parity/", core);
+const rewrites = new URL("../../patterns-row/", core);
+
+/** Reads the current checkout so a change to a rewrite reaches its tests. */
+function source(file: string) {
+  return Deno.readTextFile(new URL(file, rewrites));
+}
+
+/** Projects the paging handler and its single state field out of the chat catalog. */
+async function paging() {
+  const main = await source("system/fabrichat/main.tsx");
+  const rows = await source("system/fabrichat/rows.tsx");
+  const handler = main.match(/^const earlier = handler[^]*?^\);/m)?.[0];
+  const count = rows.match(/^\s*count: PerSession<.*>;/m)?.[0];
+  if (!handler || !count) {
+    throw new Error("Missing FabriChat paging declarations");
+  }
+  return `import { handler, type Default, type PerSession } from "@commonfabric/pattern-language";
+export interface Chat {
+${count}
+}
+export ${handler}
+`;
+}
+
+/**
+ * Runs the native tests in a closed import tree. The fixtures live in the
+ * Cargo workspace so Deno never evaluates their declaration-only imports.
+ */
+export async function patternTests() {
+  const dir = await Deno.makeTempDir();
+  try {
+    const entries = [];
+    for (const item of Deno.readDirSync(fixtures)) {
+      if (!item.isFile) continue;
+      const target = join(dir, item.name);
+      await Deno.copyFile(new URL(item.name, fixtures), target);
+      if (/\.test\.tsx?$/.test(item.name)) entries.push(target);
+    }
+    // Expose private helpers to the test patterns in the temporary bundle.
+    await Deno.writeTextFile(
+      join(dir, "main.tsx"),
+      await source("apps/lunch-poll/main.tsx") +
+        "\nexport { type Profile, selectedProfile };\n",
+    );
+    await Deno.writeTextFile(
+      join(dir, "ui.tsx"),
+      await source("apps/topics/ui.tsx") + "\nexport { audit };\n",
+    );
+    for (const file of ["model.ts", "cards.tsx"]) {
+      await Deno.copyFile(
+        new URL("system/home/" + file, rewrites),
+        join(dir, file),
+      );
+    }
+    await Deno.writeTextFile(join(dir, "paging.ts"), await paging());
+    const [output] = await run("cargo", [
+      "run",
+      "--quiet",
+      "--locked",
+      "--bin",
+      "cf-row",
+      "--",
+      "test",
+      "--json",
+      "--seed",
+      "42",
+      ...entries.sort(),
+    ]);
+    return JSON.parse(output) as {
+      seed: number;
+      kind: string;
+      tests: { name: string; passed: boolean }[];
+    };
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+}

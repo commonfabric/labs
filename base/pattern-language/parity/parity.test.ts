@@ -17,12 +17,19 @@ import {
 import * as home from "./home.ts";
 import * as poll from "./lunch-poll.ts";
 import { build } from "./test/native.ts";
+import { patternTests } from "./test/patterns.ts";
 import * as topics from "./topics.ts";
 
 const native =
   (await Deno.permissions.query({ name: "run", command: "cargo" })).state ===
     "granted";
 describe("parity", () => {
+  const suites = Object.entries({
+    "system/fabrichat": chat,
+    "apps/topics": topics,
+    "system/home": home,
+    "apps/lunch-poll": poll,
+  });
   const cases = ["original"];
   const map: ParityMap = [{
     originalTest: "original",
@@ -80,14 +87,26 @@ describe("parity", () => {
     )).rejects.toThrow("failed in rendered");
     expect(ran).toEqual(["plain", "rendered"]);
   });
+  it("checks rewrite functions and controls through `cf-row test`", {
+    ignore: !native,
+  }, async () => {
+    const expected = suites.flatMap(([, { decisions }]) => {
+      const names = decisions.flatMap((entry) =>
+        entry.status === "covered" && entry.patternTest
+          ? [entry.patternTest]
+          : []
+      );
+      expect(names.length).toBeGreaterThan(0);
+      return names;
+    });
+    const report = await patternTests();
+    expect(report.seed).toBe(42);
+    expect(report.kind).toBe("Passed");
+    expect(report.tests.filter((t) => t.passed).map((t) => t.name).sort())
+      .toEqual(expected.sort());
+  });
   describe("installed rewrites", () => {
     let dir: string;
-    const suites = Object.entries({
-      "system/fabrichat": chat,
-      "apps/topics": topics,
-      "system/home": home,
-      "apps/lunch-poll": poll,
-    });
     let results: PromiseSettledResult<Map<string, Counterpart>>[];
     beforeAll(async () => {
       if (!native) return;

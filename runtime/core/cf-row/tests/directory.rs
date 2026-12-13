@@ -153,6 +153,19 @@ const append = handler<{title:string},State>(({title},s)=>{s.items.push({title})
 export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.items.length}));
 "#;
 
+fn scalar(reply: &Value) -> &Value {
+    let edit = reply["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["op"] == "update")
+        .unwrap();
+    assert!(reply["rows"].as_array().unwrap().contains(&edit["address"]));
+    let fields = edit["fields"].as_object().unwrap();
+    assert_eq!(fields.len(), 1);
+    fields.values().next().unwrap()
+}
+
 #[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
@@ -268,10 +281,14 @@ fn signed_directory_lifecycle() {
         }
     });
     let next = || rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
-    assert_eq!(next()["status"], "first");
+    let baseline = next();
+    assert_eq!(baseline["status"], "first");
+    assert_eq!(scalar(&first), &json!(0.0));
+    assert_eq!(scalar(&baseline), scalar(&first));
     let reply = s.ok(&["call", &verb, &args]);
     let delta = next();
     assert_eq!(delta["status"], "delta");
+    assert_eq!(scalar(&delta), &json!(1.0));
     assert!(!delta["projection"].as_str().unwrap().is_empty());
     drop(follow);
     let id = reply["client_event_id"].as_str().unwrap();
@@ -457,9 +474,9 @@ export const Bound = pattern((s:PatternState<{title:string}>)=>({heading:s.title
     let heading = format!("{app}/heading");
     let before = s.ok(&["read", &heading]);
     s.ok(&["bind", space, app, &input, r#""after""#]);
-    assert_ne!(
-        before["projection"],
-        s.ok(&["read", &heading])["projection"]
-    );
+    let after = s.ok(&["read", &heading]);
+    assert_eq!(scalar(&before), "before");
+    assert_eq!(scalar(&after), "after");
+    assert_ne!(before["projection"], after["projection"]);
     s.ok(&["delete", space, "--confirm-stdin"]);
 }
