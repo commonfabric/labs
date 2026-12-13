@@ -35,7 +35,7 @@ pub(crate) struct Field {
     pub(crate) default: bool,
 }
 impl Field {
-    fn new(ty: Ty) -> Self {
+    pub(crate) fn new(ty: Ty) -> Self {
         Self {
             ty,
             attributes: vec![],
@@ -180,7 +180,7 @@ impl Ty {
     }
     // Keep field names and element types in the analysis. A recursive row
     // reference terminates the expansion at its nominal boundary.
-    fn shape(&self) -> String {
+    pub(crate) fn shape(&self) -> String {
         self.shape_in_union(false)
     }
     fn shape_in_union(&self, tagged: bool) -> String {
@@ -269,6 +269,7 @@ impl Ty {
 pub(crate) struct Source<'a> {
     pub program: &'a Program<'a>,
     pub refs: Map<u32, SymbolId>,
+    pub accesses: Map<u32, &'a StaticMemberExpression<'a>>,
     pub decls: Map<SymbolId, AstKind<'a>>,
     pub origins: Map<SymbolId, Origin>,
     pub type_only: Set<SymbolId>,
@@ -282,6 +283,7 @@ impl<'a> Source<'a> {
         Self {
             program,
             refs: Map::new(),
+            accesses: Map::new(),
             decls: Map::new(),
             origins: Map::new(),
             type_only: Set::new(),
@@ -309,6 +311,12 @@ impl<'a> Source<'a> {
                 {
                     self.refs.insert(id.span.start, s);
                 }
+                None
+            }
+            AstKind::StaticMemberExpression(m)
+                if matches!(m.object.get_inner_expression(), Expression::Identifier(_)) =>
+            {
+                self.accesses.insert(m.span.start, m);
                 None
             }
             AstKind::CallExpression(c) => {
@@ -361,6 +369,8 @@ pub(crate) struct Facts<'a> {
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
     pub regions: Set<(String, u32)>,
     pub applications: Map<(String, u32), Key>,
+    pub instance_args: Map<(String, u32), Ty>,
+    pub instance_sites: Map<(String, u32), String>,
     pub decorated_records: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
 }
@@ -654,6 +664,13 @@ impl<'a> Checker<'a, '_> {
                     }
                     true
                 }
+                (T::Instance(actual), T::Instance(required)) => {
+                    let Some(fields) = required.fields() else {
+                        return Ok(false);
+                    };
+                    c.assignable(actual, &T::Record(fields.clone().into()))?
+                }
+                (T::Verb(actual), T::Verb(required)) => c.assignable(required, actual)?,
                 (T::Row(k, _), T::Ref(l)) | (T::Ref(k), T::Row(l, _)) => k == l,
                 (T::Handler(event, state), T::Function(params, result, _)) => {
                     matches!(params.as_slice(), [input] if c.assignable(input, state)?)

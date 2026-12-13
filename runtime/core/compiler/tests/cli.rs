@@ -156,6 +156,16 @@ export const Page=pattern((s:PatternState<{name:string}>)=>({[UI]:<Label name={s
         hash.map(|b| format!("{b:02x}")).concat()
     );
     let original = fs::read_to_string(&lock).unwrap();
+    let view_id = commonfabric_core_compiler::PlanLock::parse(&original)
+        .unwrap()
+        .root_view_id()
+        .unwrap();
+    assert_eq!(summary["rootViewId"], view_id);
+    assert!(
+        plan.executable.views[&commonfabric_core_ir::plan::ViewId(view_id)]
+            .template
+            .is_some()
+    );
     let copy = dir.0.join("copy.lock");
     let other = dir.0.join("other");
     let independent = manifest(

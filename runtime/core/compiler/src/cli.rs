@@ -209,6 +209,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         "entry": name,
         "lineage": lineage,
         "bundleHash": hex(&bundle_hash),
+        "rootViewId": plan.updated_lock.views.active.get(&format!("{}.[UI]",plan.root)),
         "root": root,
         "links": links,
         "lock": "root.lock",

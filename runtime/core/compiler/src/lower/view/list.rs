@@ -148,7 +148,12 @@ impl<'a> Lower<'a, '_> {
                 ),
             });
         }
-        Err(base.fail("use an input or literal list argument"))
+        Err(self.graph.error(
+            &base.file,
+            e.span(),
+            "PLAN-61",
+            "use an input or literal list argument",
+        ))
     }
 
     fn pipeline_labels(&mut self, query: QueryId, pipe: &mut Pipeline) -> Option<InstructionSite> {
@@ -467,6 +472,117 @@ impl<'a> Lower<'a, '_> {
         }))
     }
 
+    // The member projection has one output row per handle in source order.
+    // Pair them before filtering so a view and its verbs share the same receiver.
+    fn members(
+        &mut self,
+        pipe: &mut Pipeline,
+        file: &str,
+        input: InputId,
+        interface: InterfaceId,
+    ) -> Result<QueryEdge> {
+        let instance = self.ty(TypeDef::Reference {
+            kind: RefKind::Instance { interface },
+        });
+        pipe.inputs.insert(ViewInput::Binding { input });
+        let from = pipe.add(
+            instance,
+            Operator::Input {
+                input,
+                arguments: Map::new(),
+            },
+        );
+        let outputs = self.plan.interface.requires[&interface].outputs.clone();
+        if outputs.is_empty() {
+            return Ok(from);
+        }
+        pipe.inputs.insert(ViewInput::Members {
+            collection: CollectionSource::Binding { input },
+            interface,
+        });
+        let row = self.ty(TypeDef::Row {
+            fields: outputs
+                .iter()
+                .map(|(id, f)| (FieldId(id.0), f.ty.clone()))
+                .collect(),
+        });
+        let projected = pipe.add(
+            row,
+            Operator::Members {
+                from: from.clone(),
+                interface,
+            },
+        );
+        let mut names = vec![String::new()];
+        let mut fields = Map::from([(0, field_type(instance))]);
+        for field in outputs.values() {
+            names.push(
+                String::from_utf16(&field.name.current.to_utf16())
+                    .map_err(|_| Error::error(file, "PLAN-14", "invalid output name"))?,
+            );
+            fields.insert(fields.len() as u32, field.ty.clone());
+        }
+        let pair = TypeId(self.plan.types.len() as u32);
+        self.plan.types.push(TypeDef::Record { fields });
+        self.names.insert(pair, names);
+        self.member_records.insert(pair);
+        let mut f = self.frame(file, true);
+        let handles = f.param(self.ty(TypeDef::Array { element: instance }));
+        let rows = f.param(self.ty(TypeDef::Array { element: row }));
+        let ty = self.ty(TypeDef::Array { element: pair });
+        let result = f.push(ty, Operation::ArrayNew { elements: vec![] }, Trace::new());
+        let result = self
+            .iterate_indexed(
+                &mut f,
+                handles,
+                Some(result.clone()),
+                |this, inner, item, index| {
+                    let value = inner.push(
+                        row,
+                        Operation::ArrayGet {
+                            array: rows.id,
+                            index,
+                            out_of_range: OutOfRange::Fault,
+                        },
+                        Trace::new(),
+                    );
+                    let mut values = vec![item];
+                    for (id, field) in &outputs {
+                        values.push(inner.push(
+                            field.ty.ty,
+                            Operation::RowGet {
+                                row: value.id,
+                                field: FieldId(id.0),
+                            },
+                            Trace::new(),
+                        ));
+                    }
+                    let record = this.value_record(inner, pair, &values);
+                    inner.push(
+                        this.ty(TypeDef::Int),
+                        Operation::ArrayPush {
+                            array: result.id,
+                            value: record.id,
+                        },
+                        Trace::new(),
+                    );
+                    Ok(Trace::new())
+                },
+            )?
+            .unwrap();
+        f.block.exit = Exit::Return {
+            value: Some(result.id),
+        };
+        let function = self.finish(f, ty, false)?;
+        Ok(pipe.add(
+            pair,
+            Operator::Apply {
+                sources: vec![from, projected],
+                function,
+            },
+        ))
+    }
+
     fn list_source(
         &mut self,
         pipe: &mut Pipeline,
@@ -483,6 +599,15 @@ impl<'a> Lower<'a, '_> {
         let file = base.file.clone();
         if let Some(Binding::Field(name)) = self.binding(base, e) {
             let slot = &self.state[&name];
+            if let TypeDef::Reference {
+                kind: RefKind::Members { interface },
+            } = self.plan.types[base.slots[&name].ty.0 as usize]
+            {
+                let def = &self.plan.relations[&slot.relation].fields[&slot.field.unwrap()];
+                pipe.trace
+                    .insert(self.influence(base, &name, e.span(), def.floor, true));
+                return self.members(pipe, &file, slot.input, interface);
+            }
             let TypeDef::Array { element } = self.plan.types[base.slots[&name].ty.0 as usize]
             else {
                 return Err(base.fail("expected collection"));
@@ -525,6 +650,62 @@ impl<'a> Lower<'a, '_> {
                 match name.as_str() {
                     "filter" | "map" => self.project(pipe, from, c, None),
                     "slice" => {
+                        // A slice from the end needs JavaScript's signed bound
+                        // semantics, including -0 and fractional counts.
+                        if let Some(path) = self.sites.get(&(file.clone(), c.span.start)) {
+                            let site = self.lock.site_id(path).map_err(|_| {
+                                Error::error(&file, "PLAN-12", "missing slice site")
+                            })?;
+                            let mut f = self.frame(&file, true);
+                            let ty = self.ty(TypeDef::Array {
+                                element: from.row_type,
+                            });
+                            let rows = f.param(ty);
+                            let mut arguments = vec![];
+                            let mut bounds = vec![];
+                            for e in args {
+                                let negated = matches!(e,Expression::UnaryExpression(u) if u.operator.as_str()=="-");
+                                let arg = match e {
+                                    Expression::UnaryExpression(u) if negated => &u.argument,
+                                    _ => e,
+                                };
+                                arguments.push(self.list_argument(pipe, arg)?);
+                                let number = self.ty(TypeDef::Number);
+                                let param = f.param(number);
+                                bounds.push(if negated {
+                                    f.push(
+                                        number,
+                                        Operation::NumberNegate { value: param.id },
+                                        Trace::new(),
+                                    )
+                                    .id
+                                } else {
+                                    param.id
+                                });
+                            }
+                            let value = f.push(
+                                ty,
+                                Operation::ArraySlice {
+                                    array: rows.id,
+                                    start: bounds[0],
+                                    end: bounds.get(1).copied(),
+                                },
+                                Trace::new(),
+                            );
+                            f.block.exit = Exit::Return {
+                                value: Some(value.id),
+                            };
+                            let function = self.finish(f, ty, false)?;
+                            return Ok(pipe.add(
+                                from.row_type,
+                                Operator::ApplyWithArguments {
+                                    sources: vec![from],
+                                    arguments,
+                                    function,
+                                    site,
+                                },
+                            ));
+                        }
                         let mut bounds = args
                             .iter()
                             .map(|e| self.list_argument(pipe, e))
@@ -619,9 +800,10 @@ impl<'a> Lower<'a, '_> {
             let fields = projection
                 .values
                 .iter()
-                .map(|(id, v)| (*id, field_type(v.ty)))
+                .map(|(id, v)| (*id, self.projection_field(v.ty)))
                 .collect();
             let ty = self.ty(TypeDef::Row { fields });
+            self.resolve_captures(&f.file, view, ty, projection.deferred)?;
             let vs = projection
                 .values
                 .into_iter()
@@ -644,8 +826,9 @@ impl<'a> Lower<'a, '_> {
             }
             match param.source {
                 ParameterSource::Input { input } => {
-                    let slot = self.state.values().find(|s| s.input == input).unwrap();
-                    if slot.field.is_none() {
+                    if let Some(slot) = self.state.values().find(|s| s.input == input)
+                        && slot.field.is_none()
+                    {
                         let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
                         else {
                             unreachable!()
@@ -763,7 +946,9 @@ impl<'a> Lower<'a, '_> {
                 row_type: output.row_type,
                 demand: Demand::Maintained,
                 inputs: inputs.clone(),
-                template: Some(template),
+                // A list embeds the item template in TemplateNode::List.
+                // Only the entry view is independently mountable.
+                template: None,
                 kept: None,
                 label: LabelExpr::Dynamic,
             },

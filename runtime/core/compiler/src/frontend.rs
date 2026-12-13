@@ -15,7 +15,7 @@ use {
 use oxc_allocator::Allocator;
 use oxc_ast::{
     AstKind,
-    ast::{BindingPattern, Expression, PropertyKey, StringLiteral},
+    ast::{BindingPattern, Expression, PropertyKey, StringLiteral, TemplateElement},
 };
 use oxc_parser::Parser;
 use oxc_semantic::{Scoping, SemanticBuilder};
@@ -119,20 +119,31 @@ pub(crate) fn literal(s: &StringLiteral<'_>) -> Text {
     return Text::from_utf16(&s.value.encode_utf16().collect::<Vec<_>>());
 
     #[cfg(not(feature = "oxc-0-158"))]
-    {
-        if !s.lone_surrogates {
-            return s.value.as_str().into();
-        }
-        // In flagged strings Oxc escapes every surrogate and U+FFFD as
-        // U+FFFD followed by the four hexadecimal digits of the code unit.
-        let mut parts = s.value.split('\u{fffd}');
-        let mut units: Vec<_> = parts.next().unwrap().encode_utf16().collect();
-        for part in parts {
-            units.push(u16::from_str_radix(&part[..4], 16).expect("Oxc surrogate escape"));
-            units.extend(part[4..].encode_utf16());
-        }
-        Text::from_utf16(&units)
+    decode_units(s.value.as_str(), s.lone_surrogates)
+}
+
+pub(crate) fn template(element: &TemplateElement<'_>) -> Option<Text> {
+    let value = element.value.cooked.as_ref()?;
+    #[cfg(feature = "oxc-0-158")]
+    return Some(Text::from_utf16(&value.encode_utf16().collect::<Vec<_>>()));
+    #[cfg(not(feature = "oxc-0-158"))]
+    Some(decode_units(value.as_str(), element.lone_surrogates))
+}
+
+#[cfg(not(feature = "oxc-0-158"))]
+fn decode_units(value: &str, lone_surrogates: bool) -> Text {
+    if !lone_surrogates {
+        return value.into();
     }
+    // In flagged strings Oxc escapes every surrogate and U+FFFD as
+    // U+FFFD followed by the four hexadecimal digits of the code unit.
+    let mut parts = value.split('\u{fffd}');
+    let mut units: Vec<_> = parts.next().unwrap().encode_utf16().collect();
+    for part in parts {
+        units.push(u16::from_str_radix(&part[..4], 16).expect("Oxc surrogate escape"));
+        units.extend(part[4..].encode_utf16());
+    }
+    Text::from_utf16(&units)
 }
 
 /// Decodes entity references in JSX syntax. Expression strings stay literal.
@@ -409,6 +420,12 @@ fn parse<'a>(
         }
     }
     for node in nodes.iter() {
+        if let AstKind::JSXOpeningElement(open) = node.kind()
+            && let oxc_ast::ast::JSXElementName::Identifier(id) = &open.name
+            && let Some(symbol) = scopes.find_binding(node.scope_id(), id.name.into())
+        {
+            source.refs.insert(id.span.start, symbol);
+        }
         source.index(node.kind(), scopes);
     }
     Ok((module, source))

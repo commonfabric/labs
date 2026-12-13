@@ -10,7 +10,10 @@ impl<'a> Lower<'a, '_> {
     ) -> TypeId {
         let def = TypeDef::Record { fields };
         for (id, ns) in &self.names {
-            if ns == &names && self.plan.types[id.0 as usize] == def {
+            if !self.member_records.contains(id)
+                && ns == &names
+                && self.plan.types[id.0 as usize] == def
+            {
                 return *id;
             }
         }
@@ -61,6 +64,18 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn cast_value(&mut self, f: &mut Frame, v: Value, ty: TypeId) -> Result<Value> {
+        if matches!(
+            self.plan.types[ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Instance { .. }
+            }
+        ) && self.is_instance(v.ty)
+            && v.ty != ty
+            && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
+        {
+            let (member, _) = self.instance(f, v)?;
+            return self.cast_value(f, member, ty);
+        }
         if ty == v.ty {
             return Ok(v);
         }
@@ -130,6 +145,15 @@ impl<'a> Lower<'a, '_> {
                     .and_then(|ns| ns.iter().position(|n| n == name))
                     .ok_or_else(|| f.fail(&format!("unknown record field {name}")))?
                     as u32;
+                let mut trace = v.trace;
+                if self.member_records.contains(&v.ty)
+                    && let TypeDef::Reference {
+                        kind: RefKind::Instance { interface },
+                    } = self.plan.types[fields[&0].ty.0 as usize]
+                {
+                    let floor = self.member_floors.get(&(interface, name.into())).copied();
+                    trace.insert(self.influence(f, name, span, floor, true));
+                }
                 let ty = self.read_type(&fields[&field].clone());
                 Ok(f.push(
                     ty,
@@ -137,8 +161,27 @@ impl<'a> Lower<'a, '_> {
                         record: v.id,
                         field,
                     },
-                    v.trace,
+                    trace,
                 ))
+            }
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            } => {
+                let (source, input) = self
+                    .projections
+                    .iter()
+                    .find_map(|((source, field), input)| {
+                        (field == name && f.slots.get(source).is_some_and(|slot| slot.id == v.id))
+                            .then_some((source, *input))
+                    })
+                    .ok_or_else(|| f.fail("project the member from its instance input"))?;
+                let mut value = f.slots[&format!("{source}.{name}")].clone();
+                value.trace = v.trace;
+                let floor = self.member_floors.get(&(*interface, name.into())).copied();
+                let mut read = self.influence(f, name, span, floor, floor.is_none());
+                read.input = Some(input.0);
+                value.trace.insert(read);
+                Ok(value)
             }
             TypeDef::Row { .. } | TypeDef::Reference { .. } => {
                 let (relation, row) =

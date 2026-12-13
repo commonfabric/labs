@@ -17,6 +17,7 @@ use std::collections::{BTreeMap as Map, BTreeSet as Set};
 mod composition;
 mod data;
 mod function;
+mod interface;
 mod iteration;
 mod query;
 mod schema;
@@ -39,6 +40,8 @@ struct Lower<'a, 'b> {
     graph: Graph<'a, 'b>,
     applications: Map<u32, Application>,
     pending: Map<SubPlanUseId, PendingUse>,
+    instances: Map<u32, Value>,
+    projections: Map<(String, String), InputId>,
     arguments: Map<InputId, Trace>,
     providers: schema::Providers,
     plan: ExecutablePlan,
@@ -49,6 +52,10 @@ struct Lower<'a, 'b> {
     row_types: Map<Key, (TypeId, Fields)>,
     handlers: Map<(String, u32), HandlerId>,
     events: Map<HandlerId, Map<String, FieldId>>,
+    event_names: Map<(InterfaceId, VerbId), Vec<String>>,
+    member_records: Set<TypeId>,
+    member_floors: Map<(InterfaceId, String), PolicyId>,
+    member_handlers: Map<(InterfaceId, VerbId), HandlerId>,
     sinks: Vec<Sink>,
     notices: Vec<Error>,
     active: Set<Key>,
@@ -77,6 +84,8 @@ fn field_type(ty: TypeId) -> FieldType {
 fn export_path(lock: Option<&PlanLock>, path: &str, verb: bool) -> String {
     if lock.is_some_and(|l| l.exports.active.contains_key(path)) {
         path.into()
+    } else if lock.is_some_and(|l| l.exports.active.contains_key(&format!("root-view:{path}"))) {
+        format!("root-view:{path}")
     } else if verb {
         format!("verb:{path}")
     } else {
@@ -137,7 +146,24 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
     }
     let selected = entry(&graph, &patterns)?;
     let sequence = order(&patterns, &selected)?;
-    composition::storage(&mut patterns, &sequence, &mut decl)?;
+    // Reserve the entry path in the existing export namespace. Preserve
+    // unmarked UI exports on replay of an older version 1 lock.
+    let ui = format!("{selected}.[UI]");
+    let ordinary = format!("output:{ui}");
+    if req.lock.as_ref().is_some_and(|l| {
+        l.root_view_id().is_some() && !l.exports.active.contains_key(&format!("root-view:{ui}"))
+    }) {
+        return Err(error("PLAN-11", "lock names a different root view".into()));
+    }
+    if let Some(key) = decl.exports.iter_mut().find(|k| **k == ordinary)
+        && !req
+            .lock
+            .as_ref()
+            .is_some_and(|l| l.exports.active.contains_key(&ordinary))
+    {
+        *key = format!("root-view:{ui}");
+    }
+    composition::storage(&mut patterns, &sequence, &mut decl, &graph.facts)?;
     let lineage = req.lineage(graph.analysis);
     for name in &mut decl.policies {
         if let Some(path) = name.strip_suffix(":Confidential") {
@@ -167,6 +193,21 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             .map_err(|_| error("PLAN-11", "invalid lineage".into()))?
     }
     let mut lock = lock;
+    let mut implemented = Map::<String, Vec<Ty>>::new();
+    for pattern in patterns.values() {
+        for (&start, app) in &pattern.applications {
+            if let Some(contract) = graph
+                .facts
+                .instance_args
+                .get(&(pattern.body_file.clone(), start))
+            {
+                implemented
+                    .entry(app.target.clone())
+                    .or_default()
+                    .push(contract.clone());
+            }
+        }
+    }
     let mut lowered = vec![];
     let mut inputs = Map::<InputId, Trace>::new();
     let mut policies = Map::new();
@@ -189,6 +230,8 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             graph,
             applications,
             pending: Map::new(),
+            instances: Map::new(),
+            projections: Map::new(),
             arguments: Map::new(),
             providers,
             plan: emit::new_plan(LineageId(bytes)),
@@ -199,6 +242,10 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             row_types: Map::new(),
             handlers: Map::new(),
             events: Map::new(),
+            event_names: Map::new(),
+            member_records: Set::new(),
+            member_floors: Map::new(),
+            member_handlers: Map::new(),
             sinks: vec![],
             notices: vec![],
             active: Set::new(),
@@ -218,6 +265,9 @@ fn build(mut graph: Graph<'_, '_>) -> Result<Option<CompiledPlan>> {
             l.handler(&key.0, id, callback, &ts)?;
         }
         l.outputs(&body_file, body, &root, outputs, &output)?;
+        for contract in implemented.remove(&root).unwrap_or_default() {
+            l.provide(&root, &contract)?;
+        }
         if let Some((&start, _)) = l.applications.first_key_value() {
             return Err(l.graph.error(
                 &body_file,

@@ -155,6 +155,7 @@ impl<'a> Checker<'a, '_> {
                 Ok((*r).clone())
             }
             (T::Verb(t), _) => {
+                self.facts.writes.insert((self.file.clone(), s.start));
                 match args {
                     [] if matches!(*t, T::Void | T::Undefined) => {}
                     [x] => {
@@ -605,6 +606,9 @@ impl<'a> Checker<'a, '_> {
                         };
                         let (t, w) = self.callback(x, &ps, target)?;
                         if w {
+                            self.facts
+                                .writes
+                                .insert((self.file.clone(), x.span().start));
                             self.write()
                         }
                         mapped = Some(t);

@@ -1727,3 +1727,46 @@ fn relative_positions_preserve_identity_for_opaque_row_handles() {
         assert_eq!(app.output("included"), Value::Bool(included));
     }
 }
+
+#[test]
+fn scalar_library_calls_run_with_javascript_rounding_and_replacement() {
+    let mut app = Survey::source(
+        r#"
+        import {pattern, type PatternState} from '@commonfabric/pattern-language';
+        export const Values = pattern((s:PatternState<{n:number; t:string}>) => ({
+            floor:Math.floor(s.n), ceil:Math.ceil(s.n), round:Math.round(s.n),
+            trunc:Math.trunc(s.n), abs:Math.abs(s.n), max:Math.max(1,s.n,3),
+            min:Math.min(1,s.n,3), str:String(s.n), method:s.n.toString(),
+            repeat:s.t.repeat(2), left:s.t.padStart(6,"0"), right:s.t.padEnd(6,"!"),
+            index:s.t.lastIndexOf("a"), once:s.t.replace("a","X"),
+            all:s.t.replace(/a/g,"X"), trim:s.t.trim()
+        }));
+    "#,
+    );
+    app.set_input("n", number(-1.5));
+    app.set_input("t", Value::Text(" aa ".into()));
+    for (name, expected) in [
+        ("floor", -2.),
+        ("ceil", -1.),
+        ("round", -1.),
+        ("trunc", -1.),
+        ("abs", 1.5),
+        ("max", 3.),
+        ("min", -1.5),
+        ("index", 2.),
+    ] {
+        assert_eq!(app.output(name), number(expected), "{name}");
+    }
+    for (name, expected) in [
+        ("str", "-1.5"),
+        ("method", "-1.5"),
+        ("repeat", " aa  aa "),
+        ("left", "00 aa "),
+        ("right", " aa !!"),
+        ("once", " Xa "),
+        ("all", " XX "),
+        ("trim", "aa"),
+    ] {
+        assert_eq!(app.output(name), Value::Text(expected.into()), "{name}");
+    }
+}

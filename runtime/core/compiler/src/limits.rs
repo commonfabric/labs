@@ -105,18 +105,11 @@ pub(crate) fn validate_module(
 /// Tracks delimiters and template substitutions iteratively. A separate
 /// ceiling catches long operator and prefix chains with no open delimiters.
 fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
-    // Lexing slash, quotes and angle brackets depends on parser context.
-    // Bound recursion candidates even in regions the scanner treats as opaque.
     let mut markers = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        if b"([{<!~+-*/%&|^?.=:`".contains(&b) {
-            markers += 1;
-            if markers > 2048 {
-                return Some(i);
-            }
-        }
-    }
-    let mut jsx = 0usize;
+    // Each element records the delimiter depth of its opening tag.
+    // At that depth its children are JSX text until a tag or expression.
+    let mut closing = false;
+    let mut jsx = Vec::<(usize, bool)>::new();
     let mut prefix = 0;
     let mut last = None;
 
@@ -138,13 +131,26 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
             } else if q == b'`' && b == b'$' && next == Some(b'{') {
                 quoted = None;
                 stack.push(b'$');
-                if stack.len() > max {
+                last = Some(b'{');
+                if stack.len() + jsx.len() > max {
                     return Some(i);
                 }
                 i += 1;
             }
             i += 1;
             continue;
+        }
+        let child_text = jsx.last() == Some(&(stack.len(), false));
+        if child_text && !matches!(b, b'<' | b'{') {
+            i += 1;
+            continue;
+        }
+        if b"([{<!~+-*/%&|^?.=:`".contains(&b) && !(b == b'/' && matches!(next, Some(b'/' | b'*')))
+        {
+            markers += 1;
+            if markers > 2048 {
+                return Some(i);
+            }
         }
         if b.is_ascii_whitespace() {
             i += 1;
@@ -159,6 +165,11 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
                 i += 1;
             }
             let word = &bytes[start..i];
+            // A constrained generic arrow can omit the trailing comma.
+            if word == b"extends" && jsx.last() == Some(&(stack.len(), true)) {
+                jsx.pop();
+                angles += 1;
+            }
             if matches!(
                 word,
                 b"new"
@@ -180,10 +191,25 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
             last = Some(if word == b"return" { b'=' } else { b'a' });
             continue;
         }
+        if b == b'/'
+            && !matches!(next, Some(b'/' | b'*'))
+            && matches!(
+                last,
+                None | Some(b'=' | b'(' | b'[' | b'{' | b',' | b':' | b'?' | b'|' | b'&' | b'!')
+            )
+            && let Some(end) = regex_end(bytes, i + 1)
+        {
+            i = end;
+            last = Some(b'a');
+            continue;
+        }
         match b {
             b'/' if next == Some(b'/') => {
                 i += 2;
-                while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+                while i < bytes.len()
+                    && !matches!(bytes[i], b'\n' | b'\r')
+                    && !matches!(bytes.get(i..i + 3), Some([0xe2, 0x80, 0xa8 | 0xa9]))
+                {
                     i += 1;
                 }
                 continue;
@@ -203,7 +229,12 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
                     quoted = Some(b'`');
                 }
             }
-            b'<' if tsx && next == Some(b'/') => jsx = jsx.saturating_sub(1),
+            b'<' if tsx && next == Some(b'/') => {
+                if let Some((_, tag)) = jsx.last_mut() {
+                    *tag = true;
+                    closing = true;
+                }
+            }
             b'<' if tsx
                 && (next == Some(b'>') || next.is_some_and(|b| b.is_ascii_alphabetic()))
                 && (last.is_none()
@@ -211,12 +242,24 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
                         last,
                         Some(b'=' | b'(' | b'{' | b'>' | b':' | b'?' | b'[' | b',' | b'&' | b'|')
                     )
-                    || jsx > 0 && stack.is_empty()) =>
+                    || child_text) =>
             {
-                jsx += 1;
+                jsx.push((stack.len(), true));
             }
             b'<' => angles += 1,
-            b'>' if tsx && last == Some(b'/') => jsx = jsx.saturating_sub(1),
+            b'>' if jsx.last() == Some(&(stack.len(), true)) => {
+                if last == Some(b'/') || closing {
+                    closing = false;
+                    jsx.pop();
+                } else if let Some((_, tag)) = jsx.last_mut() {
+                    *tag = false;
+                }
+            }
+            // A trailing comma distinguishes a TSX generic arrow parameter.
+            b',' if jsx.last() == Some(&(stack.len(), true)) => {
+                jsx.pop();
+                chain = 0;
+            }
             b'>' => angles = angles.saturating_sub(1),
             b';' | b',' => chain = 0,
             b'!' | b'~' | b'+' | b'-' | b'.' | b'?' | b'=' | b'*' | b'&' | b'|' => chain += 1,
@@ -228,8 +271,25 @@ fn too_deep(bytes: &[u8], max: usize, tsx: bool) -> Option<usize> {
             prefix = 0;
         }
         last = Some(b);
-        if stack.len() + jsx > max || angles > max || prefix > max || chain > MAX_DEPTH * 2 {
+        if stack.len() + jsx.len() > max || angles > max || prefix > max || chain > MAX_DEPTH * 2 {
             return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+// Quotes in a regular expression cannot open a JavaScript string.
+fn regex_end(bytes: &[u8], mut i: usize) -> Option<usize> {
+    let mut class = false;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'\n' | b'\r' => return None,
+            b'\\' => i += 1,
+            b'[' => class = true,
+            b']' => class = false,
+            b'/' if !class => return Some(i + 1),
+            _ => {}
         }
         i += 1;
     }
