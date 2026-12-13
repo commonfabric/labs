@@ -5,6 +5,8 @@
   },
   "exports": {
     ".": "./src/mod.ts",
+    "./dialog": "./src/dialog/mod.ts",
+    "./fidelity/fabrichat": "./fidelity/fabrichat/conversation.ts",
     "./jsx-runtime": "./src/jsx-runtime.ts",
     "./plain-eval": "./src/plain-eval.ts",
     "./for-testing-only": "./src/for-testing-only.ts"

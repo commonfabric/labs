@@ -6,7 +6,7 @@ work="$PWD/.work"
 core="$PWD/../../../../runtime/core"
 mkdir -p "$work/bin"
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work"
-deno check --frozen ./*.ts ./*.tsx probes/*.tsx
+deno check --frozen ./*.ts test/compare.ts ./*.tsx probes/*.tsx
 if [[ ${1:-} != browser ]]; then
   (
     cd "$core"
@@ -18,7 +18,7 @@ if [[ ${1:-} != browser ]]; then
     await linkTool(base+"/verify.rs",base+"/.work/verify","commonfabric-compiler",
       ["--offline","-p","commonfabric-core-compiler"]);
   '
-  deno run -A --frozen compare.ts main.tsx portable.tsx open.tsx catalog.tsx pieces.tsx probes/*.tsx ../../survey/fabrichat/main.tsx
+  deno run -A --frozen test/compare.ts main.tsx portable.tsx open.tsx catalog.tsx pieces.tsx probes/*.tsx ../../survey/fabrichat/main.tsx
   if [[ ${1:-} == compare ]]; then exit 0; fi
 else
   shift
@@ -52,5 +52,6 @@ chmod +x "$work/bin/bash"
 if [[ $# == 0 ]]; then set -- read pin post react thread offers obliterate lifecycle; fi
 for scenario in "$@"; do
   echo "Chrome $scenario"
-  PATH="$work/bin:$PATH" CHAT_CASE="$scenario" deno run -A --frozen browser.ts
+  PATH="$work/bin:$PATH" CHAT_CASE="$scenario" deno run -A --frozen \
+    ../../../../runtime/row-client/integration/fabrichat-browser.ts
 done

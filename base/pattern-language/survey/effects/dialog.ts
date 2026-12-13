@@ -3,7 +3,7 @@
  * is session-local. Chunks never change the pending message.
  */
 
-import { type DialogMessage, llmDialog } from "../../src/mod.ts";
+import { type DialogMessage, llmDialog } from "../../src/dialog/mod.ts";
 
 const person = 1;
 const model = 2;

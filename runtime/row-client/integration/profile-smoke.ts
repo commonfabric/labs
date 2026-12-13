@@ -3,21 +3,23 @@
 import { expect } from "@std/expect";
 import { resolve } from "@std/path";
 
-import {
-  chrome,
-  withShell,
-} from "../../../../runtime/row-client/integration/browser.ts";
-import { commitGesture } from "../../../../runtime/row-client/scripts/browser-transfers.ts";
-import { build } from "../../../../runtime/row-client/scripts/build-browser.ts";
-import { decodeServerMessage } from "../../../../runtime/row-client/src/protocol/mod.ts";
-
-import { buildConversation } from "../fabrichat/browser.ts";
+import { commitGesture } from "../scripts/browser-transfers.ts";
+import { build } from "../scripts/build-browser.ts";
+import { decodeServerMessage } from "../src/protocol/mod.ts";
+import { chrome, withShell } from "./browser.ts";
+import { buildConversation } from "./fabrichat-browser.ts";
 
 /** Installs three independent Rust roots with no local identity bindings. */
 async function prepare(dir: string) {
-  for (const [name, folder] of [["profile", "."], ["poll", "../lunch-poll"]]) {
+  const fidelity = resolve(
+    import.meta.dirname!,
+    "../../../base/pattern-language/fidelity",
+  );
+  for (
+    const [name, folder] of [["profile", "profile"], ["poll", "lunch-poll"]]
+  ) {
     await build(
-      import.meta.dirname + "/" + folder + "/main.tsx",
+      resolve(fidelity, folder, "main.tsx"),
       dir + "/" + name,
       undefined,
       undefined,
@@ -242,7 +244,7 @@ const [mode, output] = Deno.args;
 if (mode === "--build" && output) {
   await prepare(resolve(output));
 } else if (mode) {
-  throw new Error("Usage: smoke.ts [--build DIRECTORY]");
+  throw new Error("Usage: profile-smoke.ts [--build DIRECTORY]");
 } else {
   const dir = await Deno.makeTempDir();
   try {

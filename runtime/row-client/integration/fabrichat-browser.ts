@@ -1,111 +1,20 @@
 /** Exercises the compiled conversation through two authenticated row clients. */
 
 import { expect } from "@std/expect";
+import { resolve } from "@std/path";
 
 import {
-  chrome,
-  withShell,
-} from "../../../../runtime/row-client/integration/browser.ts";
-import { commitGesture } from "../../../../runtime/row-client/scripts/browser-transfers.ts";
-import type {
-  SeedRow,
-  Sessions,
-} from "../../../../runtime/row-client/scripts/fabrichat-browser.ts";
-import { linkTool } from "../../../../runtime/row-client/scripts/native-fixture.ts";
-import { decodeServerMessage } from "../../../../runtime/row-client/src/protocol/mod.ts";
+  cards,
+  first,
+  implementations,
+  rows,
+} from "@commonfabric/pattern-language/fidelity/fabrichat";
 
-const actor = { principal: true };
-const room = "studio";
-const rows: SeedRow[] = [
-  {
-    relation: "rooms",
-    id: "studio",
-    fields: {
-      key: room,
-      owner: actor,
-      place: { tag: 0, payload: { 0: "group", 1: "Design studio" } },
-    },
-  },
-  {
-    relation: "rooms",
-    id: "dm",
-    fields: {
-      key: "dm",
-      owner: actor,
-      place: { tag: 1, payload: { 0: "direct", 1: "Amara" } },
-    },
-  },
-  {
-    relation: "rooms",
-    id: "garden",
-    fields: {
-      key: "garden",
-      owner: actor,
-      place: { tag: 2, payload: { 0: "Greenhouse", 1: "shared" } },
-    },
-  },
-  { relation: "members", id: "anna", fields: { room, name: "Anna", actor } },
-];
-const cards = [
-  ["file", "Plan.pdf", "PDF · 248 KB"],
-  ["invite", "Garden club", "Greenhouse"],
-  ["link", "Reference", "https://example.org/"],
-  ["note", "Field notes", "Meet at the north gate."],
-  ["poll", "Best day?", "Saturday or Sunday"],
-];
-const implementations = new Map([["note", "Note"], ["poll", "Poll"], [
-  "link",
-  "LinkCard",
-]]);
-for (const [kind, title, value] of cards) {
-  rows.push({
-    relation: "cards",
-    id: kind,
-    fields: {
-      room,
-      title,
-      kind,
-      value,
-      pinChanges: 0,
-      item: implementations.has(kind) ? { ref: kind } : undefined,
-    },
-  });
-}
-
-const first = "Remember to bring the samples.";
-for (let i = 0; i < 32; i++) {
-  const text = i === 0
-    ? first
-    : i === 25
-    ? "**Review sketches**"
-    : i === 30
-    ? "When can we meet?"
-    : i === 31
-    ? "Sunday at noon."
-    : "Sketch " + i;
-  rows.push({
-    relation: "bodies",
-    id: "body" + i,
-    fields: { text, name: "Anna", author: actor },
-  });
-  rows.push({
-    relation: "messages",
-    id: "m" + i,
-    fields: {
-      room,
-      body: { ref: "body" + i },
-      stamp: "10:" + String(i).padStart(2, "0"),
-      sent: i,
-      replies: i === 30 ? 1 : 0,
-      edited: false,
-
-      status: "live",
-      card: i >= 26 && i <= 30 ? { ref: cards[i - 26][0] } : undefined,
-      root: i === 31 ? { ref: "m30" } : undefined,
-      quote: i === 30 ? { ref: "m0" } : undefined,
-    },
-  });
-}
+import { commitGesture } from "../scripts/browser-transfers.ts";
+import type { Sessions } from "../scripts/fabrichat-browser.ts";
+import { linkTool } from "../scripts/native-fixture.ts";
+import { decodeServerMessage } from "../src/protocol/mod.ts";
+import { chrome, withShell } from "./browser.ts";
 
 async function check(
   sessions: Pick<Sessions, "connections" | "frames" | "pages">,
@@ -329,7 +238,10 @@ async function check(
   ).toBe(1);
 }
 
-const base = import.meta.dirname!;
+const base = resolve(
+  import.meta.dirname!,
+  "../../../base/pattern-language/fidelity/fabrichat",
+);
 const work = base + "/.work";
 
 /** Builds the conversation with three live attachment providers. */
@@ -363,13 +275,12 @@ export async function buildConversation(dir: string, bind = false) {
       ],
     }),
   );
-  const client = base + "/../../../../runtime/row-client";
   const build = new Deno.Command(Deno.execPath(), {
     args: [
       "run",
       "--frozen",
       "-A",
-      client + "/scripts/build-browser.ts",
+      resolve(import.meta.dirname!, "../scripts/build-browser.ts"),
       base + "/main.tsx",
       dir,
       "--compiler=rust",
@@ -399,7 +310,6 @@ export async function buildConversation(dir: string, bind = false) {
   const providers: {
     plan: { file: string; hash: string };
     ordinal: number;
-    index: number;
   }[] = [];
   for (const [kind, name] of implementations) {
     const root = "pieces.tsx#" + name;
@@ -455,9 +365,8 @@ export async function buildConversation(dir: string, bind = false) {
       hash: String(provider.planHash),
       file,
     };
-    const index = plans.length;
     plans.push(plan);
-    providers.push({ plan, ordinal, index });
+    providers.push({ plan, ordinal });
   }
   await Deno.writeTextFile(
     dir + "/manifest.json",
@@ -485,13 +394,19 @@ export async function buildConversation(dir: string, bind = false) {
   const pairs = providers.map(({ plan }, i) =>
     Uint8Array.from(ids[i]).toHex() + plan.hash
   ).sort();
-  return { config, pairs, providers };
+  return { config, pairs, providers, rootHash: String(plans[0].hash) };
 }
 
 async function run() {
   const dir = await Deno.makeTempDir({ dir: work });
   try {
-    const { config, pairs, providers } = await buildConversation(dir, true);
+    const { config, pairs, providers, rootHash } = await buildConversation(
+      dir,
+      true,
+    );
+    // The native bootstrap enumerates installed roots in plan hash order.
+    // Imported children share the chat lineage and have no instance index.
+    const roots = [rootHash, ...providers.map(({ plan }) => plan.hash)].sort();
     const fixture = work + "/fixture";
     await withShell(
       ["runtime/row-client/demo/serve.ts", "--dev-principals", "2", config],
@@ -560,7 +475,9 @@ async function run() {
           const start = async (page: Sessions["pages"][number], i: number) => {
             monitor(page, i, true);
             const response = await page.goto(
-              "http://" + address + "/?viewer=" + i,
+              `http://${address}/?viewer=${i}&instance=${
+                roots.indexOf(rootHash)
+              }`,
             );
             if (response?.status() !== 200) {
               throw new Error(await page.locator("body").innerText());
@@ -580,15 +497,18 @@ async function run() {
 
           /** Observes the actual provider roots independently of the chat receipt. */
           async function pin() {
-            for (const { ordinal, index } of providers) {
+            for (const { ordinal, plan } of providers) {
               const title = String(rows[ordinal].fields.title);
               const tabs = await Promise.all(pages.map(async (chat, i) => {
                 const page = await chat.context().newPage();
                 monitor(page, i, false);
                 const connected = page.waitForEvent("websocket");
-                const response = await page.goto(
-                  chat.url() + "&instance=" + index,
+                const url = new URL(chat.url());
+                url.searchParams.set(
+                  "instance",
+                  String(roots.indexOf(plan.hash)),
                 );
+                const response = await page.goto(url.href);
                 expect(response?.status()).toBe(200);
                 await page.locator('body[data-ready="true"]').waitFor();
                 const badge = page.locator("main strong");

@@ -75,12 +75,14 @@ independent provider roots.
 ### Live provider state and shell delivery
 
 - **Installation.** `members.rs` seeds the ordered public collection with
-  occurrence IDs as handles. `browser.ts` replays the compiler lock with a
-  separate lineage per provider and registers its native plan and inputs. The
-  stock shell generates all identifiers. The test checks the three instance and
-  hash pairs on initial delivery and every identifier refresh. Installing the
-  providers as imported children in the chat lineage leaves no independent
-  target for a durable send. A pin then reports `Member call refused` and
+  occurrence IDs as handles.
+  [The browser driver](../../../../runtime/row-client/integration/fabrichat-browser.ts)
+  replays the compiler lock with a separate lineage per provider and registers
+  its native plan and inputs. The stock shell generates all identifiers. The
+  test checks the three instance and hash pairs on initial delivery and every
+  identifier refresh. Installing the providers as imported children in the chat
+  lineage leaves no independent target for a durable send. A pin then reports
+  `Member call refused` and
   `Execution refused phase=event step=evaluate plan=78370232b198 view=3351049640 error=HostError`.
 - **Pin.** Run `bash run.sh browser pin`. Each signer opens chat and a
   subscription to each provider via the stock instance selector. Click “Toggle
