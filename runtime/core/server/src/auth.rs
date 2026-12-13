@@ -59,6 +59,7 @@ pub struct Auth {
     spaces: BTreeMap<[u8; 32], SpaceRoles>,
     dev: Vec<SigningKey>,
     pub(crate) dev_origins: BTreeMap<String, Authority>,
+    pub(crate) deployment: Option<crate::lifecycle::Deployment>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -84,9 +85,50 @@ impl Auth {
             spaces: BTreeMap::new(),
             dev,
             dev_origins: BTreeMap::new(),
+            deployment: None,
             pending: Semaphore::new(max_challenges),
             lifetime,
         })
+    }
+
+    /// Binds binary sessions to the provisioned deployment DID.
+    pub fn with_sessions(
+        mut self,
+        key: SigningKey,
+        config: crate::lifecycle::SessionConfig,
+    ) -> crate::HostResult<Self> {
+        if key.did().as_str() != self.server {
+            return Err("Deployment signer does not match server DID".into());
+        }
+        self.deployment = Some(crate::lifecycle::Deployment::new(key, config)?);
+        Ok(self)
+    }
+
+    /// Returns the operator handle for this deployment.
+    pub fn sessions(&self) -> Option<crate::lifecycle::Sessions> {
+        Some(self.deployment.as_ref()?.sessions.clone())
+    }
+
+    /// Loads the operator's raw 32-byte seed outside the static asset tree.
+    pub(crate) fn provision(self, static_dir: &std::path::Path) -> crate::HostResult<Self> {
+        if self.deployment.is_some() {
+            return Ok(self);
+        }
+        let Some(file) = std::env::var_os("CF_ROW_SIGNING_SEED_FILE") else {
+            return Ok(self);
+        };
+        let path = std::fs::canonicalize(file)?;
+        if path.starts_with(static_dir) {
+            return Err("Deployment seed must be outside the static asset tree".into());
+        }
+        let seed: [u8; 32] = std::fs::read(path)?
+            .try_into()
+            .map_err(|_| "Expected a 32-byte deployment seed")?;
+        let config = crate::lifecycle::SessionConfig {
+            authority: std::env::var("CF_ROW_AUTHORITY").ok(),
+            ..Default::default()
+        };
+        self.with_sessions(SigningKey::from_seed(&seed), config)
     }
 
     /// Supplies founding principals for spaces without a durable ACL.

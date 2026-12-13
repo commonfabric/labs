@@ -261,9 +261,13 @@ impl Writer {
     /// Ends a session message with the empty extension list.
     pub fn finish_message(mut self) -> Result<Vec<u8>> {
         self.u32(0)?;
+        Ok(self.finish_fields())
+    }
+
+    pub fn finish_fields(mut self) -> Vec<u8> {
         let len = (self.0.len() - BODY_START) as u32;
         self.0[BODY_START - 4..BODY_START].copy_from_slice(&len.to_le_bytes());
-        Ok(self.0)
+        self.0
     }
 
     pub fn success() -> Self {

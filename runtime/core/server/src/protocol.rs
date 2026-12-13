@@ -90,6 +90,13 @@ fn decode<T>(
     bytes: &[u8],
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
 ) -> std::result::Result<T, DecodeError> {
+    decode_with_generation(bytes, read).map(|(message, _)| message)
+}
+
+fn decode_with_generation<T>(
+    bytes: &[u8],
+    read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
+) -> std::result::Result<(T, Option<u64>), DecodeError> {
     let mut r = Reader::new(bytes)?;
     let kind = r.u8()?;
     let len = r.u32()? as usize;
@@ -100,15 +107,42 @@ fn decode<T>(
         return Err(DecodeError::Unknown { kind });
     }
     let message = read(&mut r, kind)?;
+    let mut generation = None;
     if kind != 3 {
-        r.list(|r| {
-            let _tag = r.u8()?;
-            r.blob()?;
-            Ok(())
-        })?;
+        for (tag, value) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
+            if matches!(kind, 0 | 4 | 5) && tag == 2 {
+                if generation.is_some() {
+                    return Err(CodecError("Duplicate generation").into());
+                }
+                generation = Some(u64::from_le_bytes(
+                    value
+                        .try_into()
+                        .map_err(|_| CodecError("Invalid generation"))?,
+                ));
+            }
+        }
     }
     r.end()?;
-    Ok(message)
+    Ok((message, generation))
+}
+
+/// Adds the generation to a locally encoded subscribe, first or frame.
+pub fn with_generation(mut bytes: Vec<u8>, generation: u64) -> Result<Vec<u8>> {
+    if bytes.len() < BODY_START + 4
+        || bytes.len() > MAX_FRAME_BYTES - 13
+        || !matches!(bytes[5], 0 | 4 | 5)
+        || !bytes.ends_with(&[0; 4])
+    {
+        return Err(CodecError("Expected unextended position message"));
+    }
+    let end = bytes.len() - 4;
+    bytes[end..].copy_from_slice(&1u32.to_le_bytes());
+    bytes.push(2);
+    bytes.extend_from_slice(&8u32.to_le_bytes());
+    bytes.extend_from_slice(&generation.to_le_bytes());
+    let len = (bytes.len() - BODY_START) as u32;
+    bytes[BODY_START - 4..BODY_START].copy_from_slice(&len.to_le_bytes());
+    Ok(bytes)
 }
 
 /// Durable positions for a space and the viewer's optional user partition.
@@ -373,9 +407,28 @@ impl ClientMessage {
         w.finish_message()
     }
 
+    /// Reads the generation carried by a position-bearing message.
+    pub fn decode_positioned(
+        bytes: &[u8],
+    ) -> std::result::Result<(Self, Option<u64>), DecodeError> {
+        let (message, generation) = decode_with_generation(bytes, read_client)?;
+        if generation.is_some()
+            && matches!(
+                message,
+                Self::Subscribe(SubscribeMessage {
+                    positions: None,
+                    ..
+                })
+            )
+        {
+            return Err(CodecError("Missing generation positions").into());
+        }
+        Ok((message, generation))
+    }
+
     /// Decodes one client message or signals an opaque kind to skip.
     pub fn decode(bytes: &[u8]) -> std::result::Result<Self, DecodeError> {
-        decode(bytes, read_client)
+        Self::decode_positioned(bytes).map(|(message, _)| message)
     }
 }
 
@@ -433,6 +486,13 @@ impl ServerMessage {
             }
         }
         w.finish_message()
+    }
+
+    /// Reads the generation carried by a position-bearing message.
+    pub fn decode_positioned(
+        bytes: &[u8],
+    ) -> std::result::Result<(Self, Option<u64>), DecodeError> {
+        decode_with_generation(bytes, read_server)
     }
 
     /// Decodes one server message or signals an opaque kind to skip.

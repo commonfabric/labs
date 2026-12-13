@@ -19,6 +19,9 @@ pub mod exec_core;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "session/lifecycle.rs"]
+pub mod lifecycle;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod queue;
 pub mod runtime;
 #[cfg(not(target_arch = "wasm32"))]

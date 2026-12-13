@@ -21,6 +21,8 @@ mod flows;
 mod operations;
 #[cfg(feature = "tooling")]
 mod plan;
+#[cfg(feature = "tooling")]
+pub mod session;
 mod wire;
 
 pub use browser::outcome;
@@ -115,6 +117,7 @@ pub struct Core {
     installed_bytes: usize,
     last_handle: u32,
     browser: commonfabric_core_exec::client::BrowserCore,
+    retired: Vec<commonfabric_core_exec::render::Change>,
 }
 
 impl Core {

@@ -27,7 +27,7 @@ use tokio_tungstenite::{
 };
 
 pub(super) struct Socket {
-    inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    pub(super) inner: WebSocketStream<MaybeTlsStream<TcpStream>>,
     pub instance: [u8; 32],
 }
 

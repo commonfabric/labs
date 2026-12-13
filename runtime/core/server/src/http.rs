@@ -62,6 +62,9 @@ use crate::{
     source::{NativeEmitter, PatternCommand, PatternService, SaveError, decode_bundle, wire},
 };
 
+#[path = "session/socket.rs"]
+mod socket;
+
 const WRITE_DEADLINE: Duration = Duration::from_secs(10);
 const HTTP_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -72,6 +75,7 @@ pub struct PlanAssets {
     order: Vec<PlanHash>,
     libraries: BTreeSet<PlanHash>,
     registered: BTreeSet<PlanHash>,
+    generation_only: bool,
 }
 
 pub(crate) struct PlanAsset {
@@ -333,6 +337,12 @@ impl PlanAssets {
     }
 
     pub(crate) fn bootstrap(self: &Arc<Self>, store: &Store) -> HostResult<Vec<serde_json::Value>> {
+        if self.generation_only {
+            let generation = store
+                .reader()?
+                .read(|s| Ok(s.image_positions()?.generation))?;
+            return Ok(vec![generation.into()]);
+        }
         let current = self.current(store)?;
         let mut instances = Vec::new();
         for (_, asset) in current.roots() {
@@ -465,8 +475,10 @@ struct SourceSession {
     session: Arc<Session>,
 }
 
+type SourceKey = ([u8; 32], Vec<u8>);
+
 struct HttpState {
-    sources: Mutex<BTreeMap<[u8; 32], SourceSession>>,
+    sources: Mutex<BTreeMap<SourceKey, SourceSession>>,
     // Bound large bundles waiting for serialization across all spaces.
     source_reads: Semaphore,
     // Bound the number of transport lookups queued on the reader pool.
@@ -605,6 +617,7 @@ async fn listen(
     compile: CompileConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> HostResult<()> {
+    let auth = auth.provision(&static_dir)?;
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -628,7 +641,10 @@ async fn listen(
         .route("/ws", get(websocket));
     let router = match routes {
         Routes::Single(_) => scoped,
-        Routes::Multi { .. } => Router::new().nest("/spaces/{space}", scoped),
+        Routes::Multi { .. } => Router::new()
+            .nest("/spaces/{space}", scoped)
+            .route("/ws", get(websocket))
+            .route("/health", get(socket::alive)),
     };
     let state = Arc::new(HttpState {
         sources: Mutex::default(),
@@ -645,6 +661,7 @@ async fn listen(
         stopping: stopping.clone(),
     });
     let router = router
+        .route("/.well-known/cf-server", get(socket::description))
         .route("/api/compile", get(compile_socket))
         .route("/auth/dev/{principal}", post(development))
         .route(
@@ -843,8 +860,24 @@ pub(crate) fn root_view(plan: &ExecutablePlan) -> Option<ViewId> {
     roots.next().is_none().then_some(root)
 }
 
-async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response {
-    let start = |endpoint: &Endpoint| {
+async fn bootstrap(
+    State(state): State<Arc<HttpState>>,
+    path: Route,
+    headers: HeaderMap,
+) -> Response {
+    let principal = if let Some(deployment) = &state.auth.deployment {
+        let Some(actor) = socket::token(&headers).and_then(|t| deployment.sessions.principal(&t))
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        Some(actor)
+    } else {
+        None
+    };
+    let start = move |endpoint: &Endpoint| {
+        if let Some(actor) = principal {
+            role(actor, &endpoint.roles).filter(|r| *r >= Role::Reader)?;
+        }
         let (reply, receive) = tokio::sync::oneshot::channel();
         endpoint
             .queue
@@ -859,6 +892,7 @@ async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response
         Some((endpoint.queue.clone(), receive))
     };
     let pending = match (&state.routes, state.target(&path)) {
+        (_, Err(_)) if principal.is_some() => return StatusCode::FORBIDDEN.into_response(),
         (_, Err(status)) => return status.into_response(),
         (Routes::Single(endpoint), _) => start(endpoint),
         (Routes::Multi { pool, .. }, Ok(Some(id))) => pool
@@ -869,12 +903,20 @@ async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response
         _ => None,
     };
     let Some((queue, receive)) = pending else {
+        if principal.is_some() {
+            return StatusCode::FORBIDDEN.into_response();
+        }
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     state.notify_queue(&queue);
     let Ok(Ok(instances)) = receive.await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if let Some(deployment) = &state.auth.deployment
+        && socket::token(&headers).and_then(|t| deployment.sessions.principal(&t)) != principal
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let body = Json(serde_json::json!({
         "spaceId": hex(&queue.id),
         "instances": instances,
@@ -891,6 +933,9 @@ struct Health {
 }
 
 async fn health(State(state): State<Arc<HttpState>>, path: Route) -> Response {
+    if state.auth.deployment.is_some() {
+        return socket::alive().await;
+    }
     let endpoint = match state.metadata(&path).await {
         Ok(e) => e,
         Err(status) => return status.into_response(),
@@ -1072,6 +1117,9 @@ async fn websocket(
     if let Err(status) = check_socket(&state, peer, &headers) {
         return status.into_response();
     }
+    if state.auth.deployment.is_some() {
+        return socket::upgrade(state, headers, upgrade);
+    }
     let target = match state.target(&path) {
         Ok(id) => id,
         Err(status) => return status.into_response(),
@@ -1175,7 +1223,7 @@ impl Drop for Connection {
                 .sources
                 .lock()
                 .expect("source sessions")
-                .remove(&token);
+                .remove(&(token, self.queue.id.clone()));
         }
         self.queue.disconnect(&self.session);
         self.notify();
@@ -1194,7 +1242,7 @@ impl Connection {
             let mut token = [0; 32];
             getrandom::fill(&mut token).ok()?;
             self.state.sources.lock().expect("source sessions").insert(
-                token,
+                (token, self.queue.id.clone()),
                 SourceSession {
                     queue: self.queue.clone(),
                     session: self.session.clone(),
@@ -1449,7 +1497,7 @@ impl Connection {
 }
 
 /// GET /api/source/{hash} under the same space prefix as /ws. Authorization
-/// uses the bearer returned by sending the text frame `source-token`.
+/// uses the bearer issued to the session holding the requested plan.
 async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: HeaderMap) -> Response {
     let refused = || {
         (
@@ -1458,29 +1506,30 @@ async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: Heade
         )
             .into_response()
     };
-    let Some(token) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .and_then(crate::auth::decode_hex::<32>)
-    else {
+    let Some(token) = socket::token(&headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
-    let Some(SourceSession { queue, session }) = state
-        .sources
-        .lock()
-        .expect("source sessions")
-        .get(&token)
-        .cloned()
-    else {
+    if let Some(deployment) = &state.auth.deployment
+        && deployment.sessions.principal(&token).is_none()
+    {
         return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Ok(target) = state.target(&path) else {
-        return refused();
-    };
-    if target.is_some_and(|id| queue.id != id) {
-        return refused();
     }
+    let id = match (&state.routes, state.target(&path)) {
+        (Routes::Single(e), _) => e.queue.id.clone(),
+        (_, Ok(Some(id))) => id.to_vec(),
+        _ => return refused(),
+    };
+    let source = {
+        let sources = state.sources.lock().expect("source sessions");
+        if let Some(source) = sources.get(&(token, id)) {
+            source.clone()
+        } else if state.auth.deployment.is_some() || sources.keys().any(|(key, _)| *key == token) {
+            return refused();
+        } else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    };
+    let SourceSession { queue, session } = source;
     let Some(hash) = path
         .get("hash")
         .and_then(|value| crate::auth::decode_hex(value))
@@ -1504,6 +1553,11 @@ async fn source(State(state): State<Arc<HttpState>>, path: Route, headers: Heade
             .into_response(),
         _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
+    if let Some(deployment) = &state.auth.deployment
+        && deployment.sessions.principal(&token).is_none()
+    {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
@@ -1560,6 +1614,9 @@ fn source_response(hash: PlanHash, wire::Fetched { record, history }: wire::Fetc
 }
 
 async fn plan(State(state): State<Arc<HttpState>>, Path(file): Path<String>) -> Response {
+    if state.auth.deployment.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let Some(hash) = file
         .strip_suffix(".plan")
         .and_then(crate::auth::decode_hex::<32>)

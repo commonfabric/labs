@@ -68,7 +68,8 @@ mod live {
         fs::create_dir(&static_dir).unwrap();
         let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
         let signer = SigningKey::generate().unwrap();
-        let server = SigningKey::generate().unwrap().did().clone();
+        let deployment = SigningKey::generate().unwrap();
+        let server = deployment.did().clone();
         let auth = Auth::new(
             server.clone(),
             [signer.did().clone()],
@@ -76,6 +77,8 @@ mod live {
             Duration::from_secs(30),
             64,
         )
+        .unwrap()
+        .with_sessions(deployment, Default::default())
         .unwrap()
         .with_pattern_owners([("01".repeat(32), signer.did().to_string())].into())
         .unwrap();
@@ -116,6 +119,8 @@ mod live {
             panic!("Missing baseline")
         };
         assert_eq!(first.seq, 1);
+        let generation = driver.generation.unwrap();
+        assert_eq!(first.dictionaries.plans, 0u32.to_le_bytes());
         assert_eq!(driver.messages().len(), 1);
         assert!(matches!(
             driver
@@ -170,7 +175,10 @@ mod live {
 
         let mut retry = connect(Some(hash)).await;
         assert_eq!(retry.root.instance_id.as_slice(), event.instance);
-        let ServerMessage::Frame(frame) = retry.subscribe(1, Some(first.positions)).await else {
+        let ServerMessage::Frame(frame) = retry
+            .subscribe(1, Some((generation, first.positions)))
+            .await
+        else {
             panic!("Expected retained delta")
         };
         assert_eq!(frame.seq, 1);
@@ -478,6 +486,74 @@ mod vectors {
         }
     }
 
+    fn control(message: &commonfabric_core_abi::session::Control) -> Value {
+        use commonfabric_core_abi::session::{ClientKind, Control};
+        match message {
+            Control::Challenge {
+                nonce,
+                identity,
+                time,
+                offers,
+                requires,
+            } => {
+                json!({"kind":"challenge","nonce":hex(nonce),"identity":identity,"time":time.to_string(),"offers":offers,"requires":requires})
+            }
+            Control::Open(m) => {
+                let mut value = json!({"kind":"open","clientKind":"row","understands":m.understands,"requires":m.requires,"clientNonce":hex(m.client_nonce),"signingKey":m.signing_key,"signature":hex(&m.signature),"chain":m.chain.iter().map(hex).collect::<Vec<_>>()});
+                if let ClientKind::Engine(core) = &m.kind {
+                    value["clientKind"] = json!("engine");
+                    value["core"] = json!({"formats":core.formats,"profiles":core.profiles.iter().map(hex).collect::<Vec<_>>()});
+                }
+                if let Some(scope) = &m.scope {
+                    value["scope"] = json!(hex(scope));
+                }
+                if let Some(info) = &m.client {
+                    value["client"] = json!({"name":info.name,"build":info.build});
+                }
+                value
+            }
+            Control::Welcome {
+                principal,
+                expires,
+                renewal_nonce,
+                retry_window_ms,
+                limits,
+                token,
+                server_signature,
+            } => {
+                json!({"kind":"welcome","principal":principal,"expires":expires.to_string(),"renewalNonce":hex(renewal_nonce),"retryWindowMs":retry_window_ms.to_string(),"limits":limits,"token":hex(token),"serverSignature":hex(server_signature)})
+            }
+            Control::Refused {
+                reason,
+                features,
+                retry_after_ms,
+            } => {
+                let mut v = json!({"kind":"refused","reason":reason,"features":features});
+                if let Some(ms) = retry_after_ms {
+                    v["retryAfterMs"] = json!(ms);
+                }
+                v
+            }
+            Control::Renew { signature } => json!({"kind":"renew","signature":hex(signature)}),
+            Control::Renewed {
+                expires,
+                renewal_nonce,
+            } => {
+                json!({"kind":"renewed","expires":expires.to_string(),"renewalNonce":hex(renewal_nonce)})
+            }
+            Control::Closing {
+                reason,
+                retry_after_ms,
+            } => {
+                let mut v = json!({"kind":"closing","reason":reason});
+                if let Some(ms) = retry_after_ms {
+                    v["retryAfterMs"] = json!(ms);
+                }
+                v
+            }
+        }
+    }
+
     impl Vector {
         // A skipped kind has a valid envelope but no known encoding. Only
         // decoder failures count as refusals.
@@ -485,6 +561,16 @@ mod vectors {
             let mut bytes = hex::decode(&self.hex).unwrap();
             bytes.resize(bytes.len() + self.zero_bytes, 0);
             let decoded = match (self.direction.as_str(), bytes.get(5)) {
+                (direction, Some(13..=19)) => {
+                    use commonfabric_core_abi::session::Control;
+                    let message = Control::decode(&bytes)?;
+                    if matches!(message, Control::Open(_) | Control::Renew { .. })
+                        != (direction == "client")
+                    {
+                        return None;
+                    }
+                    return Some((control(&message), Some(message.encode()?)));
+                }
                 ("client", Some(8 | 9)) | ("server", Some(10 | 11)) => {
                     let m = SourceMessage::decode(&bytes)?;
                     return Some((source(&m), Some(m.encode().unwrap())));

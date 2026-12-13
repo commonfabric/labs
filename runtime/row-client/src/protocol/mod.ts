@@ -50,3 +50,13 @@ export type {
   ResultValue,
   Shown,
 } from "./outcome.ts";
+export {
+  type Challenge,
+  type Control,
+  type CoreSupport,
+  decodeControl,
+  encodeControl,
+  type EndSession,
+  type Open,
+  type Welcome,
+} from "./session.ts";

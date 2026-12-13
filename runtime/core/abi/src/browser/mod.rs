@@ -92,7 +92,13 @@ impl Core {
             read.finish()?;
             let deadline = self.browser.next_deadline(now_ms);
             self.browser
-                .tick_with(now_ms, |batch| {
+                .tick_with(now_ms, |mut batch| {
+                    if !self.retired.is_empty() {
+                        batch
+                            .roots
+                            .changes
+                            .splice(0..0, self.retired.iter().cloned());
+                    }
                     encode_reply(|| {
                         let mut output = Writer::success();
                         render::batch(&mut output, &batch)?;
@@ -102,6 +108,7 @@ impl Core {
                         Ok(output)
                     })
                 })
+                .inspect(|_| self.retired.clear())
                 .map_err(refusal)
         })())
     }
@@ -132,7 +139,7 @@ impl Core {
     fn deliver_message(&mut self, bytes: &[u8]) -> Result<Writer> {
         let (fragment, mut read) = Reader::message(bytes)?;
         let tag = match fragment {
-            4..=7 | 0x14 | 0x25 | 0x36 => fragment & 15,
+            4..=7 | 0x14 | 0x25 | 0x36 | 0x44 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
             // An opaque kind consumes neither a delivery ordinal nor an acknowledgment.
             _ => return Ok(Writer::success()),
@@ -225,6 +232,11 @@ impl Core {
                 }
                 let adopt = sequence == 1 && changes.is_some();
                 let time = first.policy.time;
+                // A host-local history reset retires rows and predictions before
+                // applying a baseline whose counters may have moved backward.
+                if fragment == 0x44 {
+                    self.retired.extend(self.browser.unsubscribe(id).changes);
+                }
                 self.browser
                     .first_with_views(first, support, classes, projected)
                     .map_err(refusal)?;

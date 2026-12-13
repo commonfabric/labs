@@ -5,6 +5,7 @@
  */
 
 import {
+  baselineMode,
   type Bytes,
   FrameReader,
   FrameWriter,
@@ -242,6 +243,22 @@ export function encodeMessage(message: RowMessage): Bytes {
       Uint8Array.fromHex(message.planHash),
     ]]);
   }
+  const generation = message.kind === "frame"
+    ? message.deltas[0]?.positions.generation
+    : message.kind === "first" || message.kind === "subscribe"
+    ? message.positions?.generation
+    : undefined;
+  if (
+    message.kind === "frame" &&
+    message.deltas.some((d) => d.positions.generation !== generation)
+  ) {
+    throw new TypeError("Mixed space generations");
+  }
+  if (generation !== undefined) {
+    const field = new FrameWriter("payload");
+    field.u64(generation);
+    return writer.finishMessage([[2, field.finish()]]);
+  }
   return writer.finishMessage();
 }
 
@@ -260,6 +277,33 @@ export function decodeMessage(bytes: Bytes): RowMessage | UnknownMessage {
       planHash = value.toHex();
     });
     if (planHash !== undefined) return { ...message, planHash };
+  } else if (
+    message.kind === "first" || message.kind === "frame" ||
+    message.kind === "subscribe"
+  ) {
+    let generation: bigint | undefined;
+    reader.endMessage((tag, value) => {
+      if (tag !== 2) return;
+      if (generation !== undefined || value.length !== 8) {
+        throw new TypeError("Invalid generation");
+      }
+      generation = new FrameReader(value, "payload").u64();
+    });
+    if (generation !== undefined) {
+      if (message.kind === "frame") {
+        return {
+          ...message,
+          deltas: message.deltas.map((d) => ({
+            ...d,
+            positions: { ...d.positions, generation },
+          })),
+        };
+      }
+      if (!message.positions) {
+        throw new TypeError("Missing generation positions");
+      }
+      return { ...message, positions: { ...message.positions, generation } };
+    }
   } else if (message.kind !== "unknown") reader.endMessage();
   return message;
 }
@@ -305,6 +349,26 @@ export function decodeServerMessage(
   const message = decodeMessage(bytes);
   if (message.kind !== "unknown" && !("seq" in message)) {
     throw new TypeError("Expected a server message");
+  }
+  // A live replacement advances positions without completing a request.
+  // The host forwards the original First bytes to the core for installation.
+  if (
+    message.kind === "first" && baselineMode in bytes &&
+    bytes[baselineMode] === "live"
+  ) {
+    return {
+      kind: "frame",
+      seq: message.seq,
+      plans: message.plans,
+      identifiers: message.identifiers,
+      labels: message.labels,
+      deltas: [{
+        subId: message.subId,
+        positions: message.positions,
+        delta: new Uint8Array(),
+      }],
+      outcomes: [],
+    };
   }
   if (message.kind === "frame") {
     return { ...message, outcomes: message.outcomes.map(forImporter) };

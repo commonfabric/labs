@@ -30,7 +30,10 @@ async function runServer(
   const written = await new Deno.Command(fixture, { cwd: dir }).output();
   expect(written.success).toBe(true);
   const key = new SigningKey();
-  const serverDid = new SigningKey().did;
+  const seed = crypto.getRandomValues(new Uint8Array(32));
+  const serverDid = new SigningKey(seed).did;
+  const file = join(dir, "deployment.seed");
+  await Deno.writeFile(file, seed, { mode: 0o600 });
   const space = "01".repeat(32);
   await Deno.mkdir(join(dir, "public"));
   const config = join(dir, "server.json");
@@ -48,6 +51,7 @@ async function runServer(
     }),
   );
   const child = new Deno.Command(server, {
+    env: { CF_ROW_SIGNING_SEED_FILE: file },
     args: ["--compile-mode", "in-process", config],
     stderr: "piped",
   }).spawn();
