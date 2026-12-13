@@ -68,6 +68,37 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn jsx(&mut self, x: &'a JSXElement<'a>) -> Result<Ty> {
         self.step(|c| c.element(x))
     }
+    // An event choice selects a binding, so its leaves need not take
+    // the same payload. Each leaf is checked in its own narrowed scope.
+    fn event_choices(&mut self, expr: &'a Expression<'a>) -> Result<usize> {
+        self.step(|c| {
+            let expr = expr.get_inner_expression();
+            if let Expression::ConditionalExpression(branch) = expr {
+                c.expr(&branch.test, None)?;
+                let saved = c.flow.facts.clone();
+                c.narrow(&branch.test, true)?;
+                let yes = c.event_choices(&branch.consequent)?;
+                let facts = std::mem::replace(&mut c.flow.facts, saved);
+                c.narrow(&branch.test, false)?;
+                let no = c.event_choices(&branch.alternate)?;
+                c.flow.facts.retain(|k, v| facts.get(k) == Some(v));
+                return Ok(yes + no);
+            }
+            let ty = if let Expression::CallExpression(call) = expr {
+                c.call(call, None, true)?
+            } else {
+                c.expr(expr, None)?
+            };
+            if !matches!(
+                ty.present(),
+                T::Function(..) | T::Verb(_) | T::Writable(_) | T::Undefined
+            ) {
+                return Err(c.error(expr.span(), "expected an event binding or `undefined`"));
+            }
+            Ok(1)
+        })
+    }
+
     fn element(&mut self, x: &'a JSXElement<'a>) -> Result<Ty> {
         let c = self;
         let open = &x.opening_element;
@@ -208,6 +239,7 @@ impl<'a> Checker<'a, '_> {
             }
         }
         let mut supplied = Set::new();
+        let mut choices = 1usize;
         for attr in &open.attributes {
             match attr {
                 JSXAttributeItem::SpreadAttribute(sp) => {
@@ -236,15 +268,15 @@ impl<'a> Checker<'a, '_> {
                                 .expression
                                 .as_expression()
                                 .ok_or_else(|| c.bad(a.span, "expected a value"))?;
-                            if special.contains_key(k)
-                                && k.starts_with("on")
-                                && let Expression::CallExpression(call) =
-                                    expr.get_inner_expression()
-                            {
-                                c.step(|c| c.call(call, want, true))?
-                            } else {
-                                c.expr(expr, want)?
+                            if special.contains_key(k) && k.starts_with("on") {
+                                let leaves = c.event_choices(expr)?;
+                                choices = choices.saturating_mul(leaves);
+                                if !supplied.insert(k.into()) {
+                                    return Err(c.error(a.span, "duplicate event"));
+                                }
+                                continue;
                             }
+                            c.expr(expr, want)?
                         }
                         Some(JSXAttributeValue::StringLiteral(l)) => {
                             T::Literal(crate::frontend::jsx_attribute(l))
@@ -286,12 +318,7 @@ impl<'a> Checker<'a, '_> {
                             matches!(actual.present().wide(), T::String | T::Record(_))
                         }
                         Some(&"theme") => matches!(actual.wide(), T::String | T::Record(_)),
-                        Some(_) if k.starts_with("on") => {
-                            matches!(
-                                actual.present(),
-                                T::Function(..) | T::Verb(_) | T::Writable(_)
-                            )
-                        }
+                        Some(_) if k.starts_with("on") => false,
                         Some(text) if text.starts_with("CellLike") => {
                             matches!(actual, T::Writable(_))
                                 || (*text == "CellLike<any>"
@@ -308,6 +335,14 @@ impl<'a> Checker<'a, '_> {
                     supplied.insert(k.into());
                 }
             }
+        }
+        if choices > 1 {
+            // One binary region per internal node of the binding tree.
+            c.budget
+                .charge(&c.file, choices.saturating_mul(x.span.size() as usize))?;
+            c.facts
+                .regions
+                .insert((c.file.clone(), open.span.start), choices - 1);
         }
         for (k, f) in props {
             if !matches!(f.ty, T::Optional(_)) && !supplied.contains(&k) {

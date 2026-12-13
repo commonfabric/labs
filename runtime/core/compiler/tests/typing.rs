@@ -235,3 +235,110 @@ fn typed_map_pairs_allow_mixed_scalars_but_collections_stay_local() {
         );
     }
 }
+
+#[test]
+fn inherited_fields_require_the_same_type_and_wrappers() {
+    for field in [
+        "'only'",
+        "PerUser<string>",
+        "Confidential<string,readonly []>",
+        "Default<string,'x'>",
+    ] {
+        let source = format!(
+            "import type {{PerUser,Confidential,Default}} from '@commonfabric/pattern-language'; interface Base {{name:string}} interface Child extends Base {{name:{field}}}"
+        );
+        assert!(
+            matches!(check(&source), CompileResponse::Rejected(_)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn wrappers_show_the_canonical_type_in_the_diagnostic() {
+    let prefix = "import type {Wish,PerSpace,PerUser,Writable,Confidential,Default} from '@commonfabric/pattern-language'; type Team=readonly []; ";
+    let source = |ty: &str| format!("{prefix} type Input={{value:{ty}}}");
+    let ordered = "PerUser<Confidential<Default<number, 0>, Team>>";
+    assert!(matches!(
+        check(&source(ordered)),
+        CompileResponse::Analyzed { .. }
+    ));
+    assert!(matches!(
+        check(&source(
+            "Wish<PerSpace<Writable<Confidential<Default<number,0>,Team>>>, 'space', 'total'>"
+        )),
+        CompileResponse::Analyzed { .. }
+    ));
+    for (ty, fix) in [
+        ("Confidential<PerUser<Default<number,0>>,Team>", ordered),
+        ("Writable<PerUser<number>>", "PerUser<Writable<number>>"),
+        (
+            "PerSpace<Wish<number,'space','total'>>",
+            "Wish<PerSpace<number>, 'space', 'total'>",
+        ),
+        (
+            "Default<Confidential<number,Team>,0>",
+            "Confidential<Default<number, 0>, Team>",
+        ),
+    ] {
+        let CompileResponse::Rejected(ds) = check(&source(ty)) else {
+            panic!("accepted {ty}")
+        };
+        assert!(ds.iter().any(|d| d.message.contains(fix)), "{ds:?}");
+    }
+    for ty in ["PerUser<PerSpace<number>>", "Default<Default<number,0>,0>"] {
+        assert!(
+            matches!(check(&source(ty)), CompileResponse::Rejected(_)),
+            "{ty}"
+        );
+    }
+}
+
+#[test]
+fn tagged_union_rejects_overlapping_tags_and_inconsistent_common_fields() {
+    for second in ["'both'", "'other'"] {
+        let source = format!(
+            "type Item={{kind:'thread'|'both';size:number}}|{{kind:{second};size:string}};function read(i:Item){{return i.size}}"
+        );
+        assert!(
+            matches!(check(&source), CompileResponse::Rejected(_)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn handler_annotation_must_match_both_state_and_event() {
+    let prefix =
+        "import {handler,type Verb} from '@commonfabric/pattern-language';type State={n:number};";
+    for signature in [
+        "(state:State)=>Verb<number>",
+        "(state:{n:0})=>Verb<void>",
+        "(state:{n:number;extra:string})=>Verb<void>",
+    ] {
+        let source =
+            format!("{prefix}const act:{signature}=handler<void,State>((_,s)=>{{s.n=1}});");
+        assert!(
+            matches!(check(&source), CompileResponse::Rejected(_)),
+            "{signature}"
+        );
+    }
+}
+
+#[test]
+fn reordered_types_expand_scope_aliases_and_keep_generic_policy_names() {
+    let prefix = "import type {PerUser,Default,Confidential} from '@commonfabric/pattern-language'; type Team=readonly []; type Private<T>=Confidential<T,Team>; type Scoped=PerUser<number>;";
+    for (written, fix) in [
+        ("Private<PerUser<number>>", "PerUser<Private<number>>"),
+        (
+            "Confidential<Scoped,Team>",
+            "PerUser<Confidential<number, Team>>",
+        ),
+    ] {
+        let src = format!("{prefix} type Input={{n:{written}}}");
+        let CompileResponse::Rejected(ds) = check(&src) else {
+            panic!("{src}")
+        };
+        assert!(ds[0].message.contains(fix), "{ds:?}");
+    }
+}

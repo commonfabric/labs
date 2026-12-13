@@ -1914,8 +1914,12 @@ fn open_member_sends_reveal_the_note_text_and_poll_votes() {
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(members.len(), 2);
-    for (name, expected) in [("Note", text("North entrance")), ("Poll", number(4.))] {
+    assert_eq!(members.len(), 3);
+    for (name, expected) in [
+        ("Note", text("North entrance")),
+        ("Poll", number(4.)),
+        ("LinkCard", text("https://example.org/")),
+    ] {
         assert!(!before.iter().any(|c| matches!(c,
             render::Command::Render(render::Change::SetHole{value,..}) if *value.value==expected
         )));
@@ -2933,4 +2937,97 @@ fn flattening_and_reducing_stop_at_the_query_budget() {
         Err(Refusal::Limit)
     ));
     assert_eq!(app.output("total"), number(1296.));
+}
+
+#[path = "../fixtures/v2.rs"]
+mod v2;
+
+#[test]
+fn conditional_click_offers_an_action_only_while_allowed_and_checks_again_on_send() {
+    let mut app = Survey::source(v2::CONDITIONAL);
+    let id = HandlerId(app.lock.handlers.active["entry#act"]);
+    assert!(app.plan.handlers[&id].bound);
+    let mut tree = render::Composition::default();
+    for allowed in [false, true, false] {
+        app.set_input("allowed", Value::Bool(allowed));
+        let commands = app.paint(&mut tree);
+        let arm = commands
+            .iter()
+            .find_map(|command| match command {
+                render::Command::Render(render::Change::SetRegion { arm, .. }) => *arm,
+                _ => None,
+            })
+            .unwrap();
+        let root = app.plan.views[&ViewId(app.lock.root_view_id().unwrap())]
+            .template
+            .unwrap();
+        let TemplateNode::Region { arms, .. } = &app.plan.templates[&root].root else {
+            panic!()
+        };
+        let TemplateNode::Element { events, .. } = &app.plan.templates[&arms[&arm]].root else {
+            panic!()
+        };
+        assert_eq!(events.len(), usize::from(allowed));
+        if allowed {
+            assert_eq!(
+                events[&Text::from("click")].target,
+                EventBindingTarget::Handler { handler: id }
+            );
+        }
+        let before = app.output("count");
+        app.send("act", vec![]);
+        assert_eq!(
+            app.output("count"),
+            if allowed { number(1.) } else { before }
+        );
+    }
+}
+
+#[test]
+fn flattened_tagged_members_read_common_fields_and_dispatch_by_each_literal() {
+    let mut app = Survey::source(v2::TAGS);
+    for (tag, kind, expected) in [
+        (0, "thread", 5.),
+        (1, "both", 10.),
+        (2, "direct", 3.),
+        (3, "other", 4.),
+    ] {
+        let mut fields = vec![text(kind), text("title")];
+        if tag < 2 {
+            fields.push(number(5.));
+        }
+        app.set_input(
+            "item",
+            Value::Union {
+                tag,
+                payload: app.value(app.record(fields)),
+            },
+        );
+        assert_eq!(app.output("name"), text("title"));
+        assert_eq!(app.output("kind"), text(kind));
+        assert_eq!(app.output("size"), number(expected));
+    }
+}
+
+#[test]
+fn annotated_writer_updates_the_inherited_default() {
+    let mut app = Survey::source(v2::WRITER);
+    assert_eq!(app.output("count"), number(0.));
+    app.send("act", vec![]);
+    assert_eq!(app.output("count"), number(1.));
+}
+
+#[test]
+fn unbound_writable_uses_the_instances_own_scoped_default() {
+    let mut app = Survey::source(
+        r#"
+        import {handler,pattern,type PatternState,type PerUser,type Writable,type Default} from '@commonfabric/pattern-language';
+        interface State {n:PerUser<Writable<Default<number,7>>>}
+        const advance=handler<void,State>((_,s)=>{s.n.set(s.n.get()+1);});
+        export const App=pattern((s:PatternState<State>)=>({n:s.n.get(),advance:advance(s)}));
+    "#,
+    );
+    assert_eq!(app.output("n"), number(7.));
+    app.send("advance", vec![]);
+    assert_eq!(app.output("n"), number(8.));
 }

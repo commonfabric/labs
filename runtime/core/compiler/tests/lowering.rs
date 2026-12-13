@@ -1893,17 +1893,14 @@ fn fabrichat_adapters_resolve_every_provider_view_and_verb() {
     use commonfabric_core_ir::plan::ViewId;
     let open = include_str!("../../../../base/pattern-language/fidelity/fabrichat/open.tsx");
     let pieces = include_str!("../../../../base/pattern-language/fidelity/fabrichat/pieces.tsx");
-    for (source, providers) in [
-        (open, &["Note", "Poll"][..]),
-        (pieces, &["Note", "Poll", "LinkCard"][..]),
-    ] {
+    for source in [open, pieces] {
         let (app, _) = linked(&request(source));
         let adapter = child_plan(&app, "Adapter");
         let reader = verify_plan(&adapter).unwrap();
         let (&id, contract) = adapter.interface.requires.first_key_value().unwrap();
         assert_eq!(contract.verbs.len(), 1);
         let verb = *contract.verbs.keys().next().unwrap();
-        for name in providers {
+        for name in ["Note", "Poll", "LinkCard"] {
             let plan = child_plan(&app, name);
             let provider = verify_plan(&plan).unwrap();
             let view = reader
@@ -2262,4 +2259,99 @@ interface Input { xs:Wish<Row[],"space","fruit"> }
 export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.length:0}</p>}));"#,
     ));
     assert!(plan.queries.values().any(|q| !q.guards.is_empty()));
+}
+
+#[path = "fixtures/v2.rs"]
+mod v2;
+
+#[test]
+fn conditional_event_keeps_the_handler_bound_without_exporting_it() {
+    for branch in [
+        "allowed ? move : undefined",
+        "allowed ? undefined : act(s)",
+        "allowed ? ()=>move() : undefined",
+    ] {
+        let (a, plan) = accepted(&request(
+            &v2::CONDITIONAL.replace("allowed ? move : undefined", branch),
+        ));
+        let h = &plan.handlers
+            [&commonfabric_core_ir::plan::HandlerId(a.updated_lock.handlers.active["entry#act"])];
+        assert!(h.bound);
+        assert!(h.exported_verb.is_none());
+    }
+}
+
+#[test]
+fn flattened_tagged_union_has_a_case_for_each_literal() {
+    let (_, plan) = accepted(&request(v2::TAGS));
+    assert!(
+        plan.types.iter().any(
+            |t| matches!(t, commonfabric_core_ir::plan::TypeDef::Union{cases} if cases.len()==4)
+        )
+    );
+}
+
+#[test]
+fn written_handler_and_identical_inherited_policy_link_to_the_writer() {
+    let (_, plan) = accepted(&request(v2::WRITER));
+    assert!(
+        plan.policies
+            .values()
+            .any(|p| p.authorized_writers.is_some())
+    );
+}
+
+#[test]
+fn writable_keeps_its_scoped_policy_and_default() {
+    let (_, plan) = accepted(&request(
+        r#"
+    import {pattern,type PatternState,type PerSpace,type Writable,type MaxConfidentiality,type Default} from '@commonfabric/pattern-language';
+    interface State {n:PerSpace<Writable<MaxConfidentiality<Default<number,7>,readonly []>>>}
+    export const App=pattern((s:PatternState<State>)=>({n:s.n.get()}));
+    "#,
+    ));
+    assert!(plan.relations.values().any(|r| {
+        r.scope == Scope::PerSpace
+            && r.fields
+                .values()
+                .any(|f| f.default.is_some() && f.write_ceiling.is_some())
+    }));
+}
+
+#[test]
+fn conditional_actions_share_children_and_keep_payloads_on_the_chosen_branch() {
+    let src = r#"
+        import {handler,pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface State {allowed:boolean; n:number}
+        const set=handler<{n:number},State>(({n},s)=>{s.n=n;});
+        export const App=pattern((s:PatternState<State>)=>{
+            const change=set(s);
+            return {[UI]:<div>
+                <button onClick={s.allowed ? ()=>change({n:s.n+1}) : s.n>0 ? ()=>change({n:0}) : undefined}
+                    onInput={s.n>1 ? change : undefined}>{s.n}{s.allowed && <span>Ready</span>}</button>
+                <button onClick={undefined}>Wait</button>
+            </div>};
+        });
+    "#;
+    accepted(&request(src));
+    assert!(matches!(
+        parity(&request(&src.replace("s.n>1 ? change", "s.n>1 ? 3"))),
+        CompileResponse::Rejected(_)
+    ));
+}
+
+#[test]
+fn shared_literal_field_cannot_select_a_tagged_case() {
+    accepted(&request(
+        r#"
+        import {handler,pattern,type PatternState,UI} from '@commonfabric/pattern-language';
+        type Entry={common:"x";kind:"a"|"b";n:number}|{common:"x";kind:"c";msg:string};
+        type State={n:number};
+        const set=handler<{item:Entry},State>(({item},s)=>{if(item.kind==="c"){s.n=item.msg.length;}});
+        export const App=pattern((s:PatternState<State>)=>{
+            const update=set(s);
+            return {[UI]:<button onClick={()=>update({item:{common:"x",kind:"c",msg:"ok"}})}>Set</button>};
+        });
+    "#,
+    ));
 }

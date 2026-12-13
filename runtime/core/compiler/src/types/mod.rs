@@ -80,7 +80,6 @@ pub(crate) enum Ty {
     Set(Rc<Ty>),
     Writable(Rc<Ty>),
     Available(Rc<Ty>),
-    Default(Rc<Ty>),
     Vector(Rc<Ty>),
     Function(Rc<Vec<Ty>>, Rc<Ty>, bool),
     Generic(Key),
@@ -111,6 +110,28 @@ fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
 }
 
 impl Ty {
+    /// Finds the case selected by a literal on a discriminating field.
+    pub(crate) fn tagged_case(
+        cases: &[Ty],
+        key: &str,
+        value: &commonfabric_core_ir::plan::Text,
+    ) -> Option<usize> {
+        let mut seen = Set::new();
+        let mut found = None;
+        for (i, case) in cases.iter().enumerate() {
+            let T::Literal(tag) = &case.fields()?.get(key)?.ty else {
+                return None;
+            };
+            if !seen.insert(tag) {
+                return None;
+            }
+            if tag == value {
+                found = Some(i);
+            }
+        }
+        found
+    }
+
     // Mutable collections require the same row shape in both directions.
     // A narrower handler state may omit policies enforced by the stored row.
     fn same_element_type(&self, other: &Self) -> bool {
@@ -235,7 +256,6 @@ impl Ty {
                 format!("{kind}<{}>", t.shape())
             }
             T::Map(k, v) => format!("Map<{},{}>", k.shape(), v.shape()),
-            T::Default(t) => t.shape(),
             _ => kind.into(),
         }
     }
@@ -268,7 +288,6 @@ impl Ty {
             Self::View => "Template",
             Self::Vector(_) => "Vector",
             Self::Available(_) => "Available",
-            Self::Default(t) => t.plan(),
             Self::Regex => "RegExp",
             Self::Function(..) | Self::Generic(_) => "Function",
             Self::Author(_) | Self::Namespace(_) | Self::Builtin(_) | Self::Method(..) => "Binding",
@@ -376,7 +395,7 @@ pub(crate) struct Facts<'a> {
     pub expressions: Map<(String, u32, u32), Ty>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
-    pub regions: Set<(String, u32)>,
+    pub regions: Map<(String, u32), usize>,
     pub applications: Map<(String, u32), Key>,
     pub instance_args: Map<(String, u32), Ty>,
     pub instance_sites: Map<(String, u32), String>,
@@ -593,7 +612,6 @@ impl<'a> Checker<'a, '_> {
                 | T::Optional(x)
                 | T::Nullable(x)
                 | T::Writable(x)
-                | T::Default(x)
                 | T::Available(x)
                 | T::Vector(x)
                 | T::Instance(x)
@@ -689,7 +707,7 @@ impl<'a> Checker<'a, '_> {
                 (T::Verb(actual), T::Verb(required)) => c.assignable(required, actual)?,
                 (T::Row(k, _), T::Ref(l)) | (T::Ref(k), T::Row(l, _)) => k == l,
                 (T::Handler(event, state), T::Function(params, result, _)) => {
-                    matches!(params.as_slice(), [input] if c.assignable(input, state)?)
+                    matches!(params.as_slice(), [input] if input.fields() == state.fields())
                         && matches!(&**result, T::Verb(e) if e==event)
                 }
                 (_, T::Record(fs)) => {

@@ -62,7 +62,7 @@ struct Lower<'a, 'b> {
     sites: Map<(String, u32), String>,
     lists: Map<(String, u32), String>,
     projection: Option<(Frame, Vec<Parameter>)>,
-    regions: Map<(String, u32), [String; 2]>,
+    regions: Map<(String, u32), Vec<[String; 2]>>,
 }
 
 struct Slot {

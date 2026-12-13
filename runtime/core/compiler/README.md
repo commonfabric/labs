@@ -12,8 +12,8 @@ From `runtime/core`, run the compiler on a trusted local entry.
 
 ```sh
 cargo run --offline -p commonfabric-core-compiler --bin commonfabric-compiler -- \
-  --compile ../../base/pattern-language/survey/lunch-poll/main.tsx \
-  --out-dir /tmp/lunch-poll
+  --compile compiler/tests/fixtures/tasting.tsx \
+  --out-dir /tmp/tasting
 ```
 
 The entry's directory is the source root. The compiler follows static relative
@@ -71,8 +71,13 @@ Run `cargo test --offline -p commonfabric-core-compiler --test survey` from
 and checks the selected entry's reachable modules. The compiler rejects a bundle
 with surplus modules under PLAN-91.
 
-Lunch Poll (`main.tsx`), Topics (`main.ts`), and Topics UI (`ui.tsx`) produce
-verified executables. The tests compare the canonical bytes, plan hash, lock,
+Lunch Poll (`main.tsx`), Topics (`main.ts`), and Topics UI (`ui.tsx`) require a
+single declaration of each field and its policies. Put `WriteAuthorizedBy`
+inside `PerSpace` and outside `Default` on the original field. Where the policy
+names its own handler, give the handler constant its written type
+`(state: State) => Verb<Event>` (LANG-9, LANG-101, LANG-102).
+
+For executable entries the tests compare the canonical bytes, plan hash, lock,
 and D18 flow report from both compiler hosts. They decode the executable and its
 debug frame, run `verify_plan`, and replay the generated Rust lock in check
 mode. The checked-in Lunch Poll and Topics fixtures have different derived site
@@ -122,6 +127,9 @@ produce no executable, plan hash, updated lock, or flow report.
 
 | Workload    | Source            | Stage  | First blocker                                                                         |
 | ----------- | ----------------- | ------ | ------------------------------------------------------------------------------------- |
+| Lunch Poll  | `main.tsx:293:11` | Typing | `PollInput.people` adds a policy outside the scope inherited from `Poll`              |
+| Topics      | `main.ts:147:11`  | Typing | `TopicsInput.topics` adds a policy outside the scope inherited from `Filing`          |
+| Topics UI   | `ui.tsx:82:11`    | Typing | `Board.topics` adds a policy outside the scope inherited from `Filing`                |
 | Home        | `main.tsx:261:77` | Typing | The two return records lack a shared literal discriminant under LANG-100 and LANG-103 |
 | FabriChat   | `main.tsx:65:5`   | Typing | LANG-101 excludes the union operand in the intersection defining `Message`            |
 | Mixed List  | `main.tsx:196:36` | Typing | The `satisfies` annotation uses `object` for `[UI]`, outside LANG-100                 |
