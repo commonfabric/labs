@@ -18,6 +18,40 @@ interface AuthoringCase {
 /** Each defined authoring export has a fixture at its public import site. */
 export const authoringMatrix: readonly AuthoringCase[] = [
   {
+    exports: "AdmitsSender",
+    test: admitted(
+      `
+      import { type AdmitsSender, handler, pattern, type PatternState, type Verb } from "@commonfabric/pattern-language";
+      type State = { count: number };
+      type Event = { amount: number };
+      const add = handler<AdmitsSender<Event>, State>(({ amount }, state) => {
+        state.count += amount;
+      });
+      export const probe = pattern((state: PatternState<State>) => {
+        const send: Verb<Event> = add(state);
+        return { send };
+      });
+      `,
+      { count: 5 },
+      {
+        requiredSections: ["handlers"],
+        verifyPlan: (plan) => {
+          const [verb] = plan.interface.verbs.values();
+          assert(plan.interface.senderHandlers?.has(verb.handler));
+        },
+        probes: [{
+          name: "probe",
+          inputs: () => ({ args: [{ count: 2 }] }),
+          observe: ({ probe }, ...args) => {
+            if (typeof probe !== "function") throw new Error("Missing probe");
+            probe(...args).send({ amount: 3 });
+            return args[0];
+          },
+        }],
+      },
+    ),
+  },
+  {
     exports:
       "PerSpace PerUser PerSession Default Kept Statement Principal Collection PatternState PatternContext HandlerContext Verb PatternRef Pattern handler pattern UI JSX",
     test: admitted(

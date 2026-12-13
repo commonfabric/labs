@@ -274,6 +274,29 @@ export class Symbols {
     return symbol !== undefined && symbol === this.#exports.get(name);
   }
 
+  /** Follows outer type aliases before TypeScript erases `AdmitsSender<T>`. */
+  admitsSender(node: ts.Node | undefined): boolean {
+    const seen = new Set<ts.Symbol>();
+    while (node) {
+      if (ts.isParenthesizedTypeNode(node)) {
+        node = node.type;
+        continue;
+      }
+      const name = ts.isTypeReferenceNode(node)
+        ? node.typeName
+        : ts.isExpressionWithTypeArguments(node)
+        ? node.expression
+        : undefined;
+      if (!name) return false;
+      const symbol = symbolAt(this.checker, name);
+      if (!symbol || seen.has(symbol)) return false;
+      if (this.isNamed(symbol, "AdmitsSender")) return true;
+      seen.add(symbol);
+      node = symbol.declarations?.find(ts.isTypeAliasDeclaration)?.type;
+    }
+    return false;
+  }
+
   callName(call: ts.CallExpression): string | undefined {
     const symbol = symbolAt(
       this.checker,

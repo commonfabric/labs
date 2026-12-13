@@ -101,6 +101,23 @@ export class SchemaChecks {
   }
 
   typeReference(node: TypeApplication): void {
+    if (this.#symbols.admitsSender(node)) {
+      let outer: ts.Node = node;
+      while (ts.isParenthesizedTypeNode(outer.parent)) outer = outer.parent;
+      const parent = outer.parent;
+      const alias = ts.isTypeAliasDeclaration(parent) && parent.type === outer;
+      const event = ts.isCallExpression(parent) &&
+        parent.typeArguments?.[0] === outer &&
+        this.#symbols.callName(parent) === "handler";
+      if (!alias && !event) {
+        this.#report(
+          node,
+          "SHARE-22",
+          "Only the outermost handler event type can declare `AdmitsSender<T>`.",
+          "Use `handler<AdmitsSender<T>, State>` and export `Verb<T>`.",
+        );
+      }
+    }
     this.#visitTypeReference(node, new Map(), new Set(), true);
   }
 

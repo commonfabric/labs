@@ -151,6 +151,41 @@ function replace(
 
 describe("plan-codec", () => {
   describe("Rust wire parity", () => {
+    it("encodes only nonempty sender handler sets in canonical order", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const encode = (senderHandlers: Set<number>) =>
+        encodeExecutablePlan({
+          ...plan,
+          interface: { ...plan.interface, senderHandlers },
+        }).bytes;
+      expect(encode(new Set())).toEqual(RUST_EXECUTABLE);
+      const bytes = concat(RUST_EXECUTABLE, Uint8Array.of(0xfd, 2, 0, 1));
+      expect(encode(new Set([1, 0]))).toEqual(bytes);
+      expect(decodeExecutablePlan(bytes).interface.senderHandlers)
+        .toEqual(new Set([0, 1]));
+      expect(() =>
+        decodeExecutablePlan(concat(RUST_EXECUTABLE, Uint8Array.of(0xfd, 0)))
+      ).toThrow("InvalidInteger");
+    });
+
+    it("reads sender handlers after work sites and before the debug suffix", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const executable: ExecutablePlan = {
+        ...plan,
+        interface: {
+          ...plan.interface,
+          collectionReadSites: new Map([[new Uint8Array(32), {
+            variant: "Point",
+          }]]),
+          relationWorkSites: new Map(),
+          senderHandlers: new Set([0]),
+        },
+      };
+      const debug = decodeDebugFrame(RUST_DEBUG, RUST_PLAN_HASH);
+      const encoded = encodePlan({ executable, debug });
+      expect(decodePlan(encoded.bytes)).toEqual({ executable, debug });
+    });
+
     it("decodes all sixteen executable sections of the Rust vector", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       expect(plan.header).toMatchObject({
