@@ -106,6 +106,16 @@ export interface FirstMessage extends DeliveryDictionaries {
 export interface FrameMessage extends DeliveryDictionaries {
   readonly kind: "frame";
   readonly seq: bigint;
+  /** Generation on batches without any surviving deltas. */
+  readonly generation?: bigint;
+
+  /** Subscriptions closed by this batch before any later delivery. */
+  readonly refusals?: readonly {
+    readonly subId: number;
+    readonly requestId: number;
+    readonly code: "not-found";
+  }[];
+
   readonly deltas: readonly SubscriptionDelta[];
   readonly outcomes: readonly EventOutcome[];
 }

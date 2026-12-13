@@ -92,3 +92,14 @@ export {
   type RowDelivery,
   type RowEdit,
 } from "./rows.ts";
+export {
+  decodeSpaceMessage,
+  encodeSpaceMessage,
+  type Genesis,
+  genesisSigningBytes,
+  type ReviewedVerb,
+  type SpaceReply,
+  type SpaceRequest,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+} from "./space.ts";

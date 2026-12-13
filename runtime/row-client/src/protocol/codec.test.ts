@@ -1,5 +1,6 @@
 /** T-CONN-1 checks the same CRAB vectors as the Rust server and source codecs. */
 
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 import { expect } from "@std/expect";
 
@@ -25,6 +26,13 @@ import {
   outcomeTarget,
 } from "./codec.ts";
 import type { RowMessage } from "./messages.ts";
+import {
+  decodeSpaceMessage,
+  encodeSpaceMessage,
+  genesisSigningBytes,
+  spaceReviewEvidence,
+  spaceReviewSigningBytes,
+} from "./space.ts";
 
 /** Reads the complete frames used by the Rust round-trip tests. */
 function vectors(): Bytes[] {
@@ -48,6 +56,74 @@ function withFields(frame: Bytes, count: number, fields: number[]): Bytes {
 }
 
 describe("codec", () => {
+  describe("space messages", () => {
+    it("preserves the signed facts and canonical tags across Rust and TypeScript", () => {
+      for (const v of [...corpus.spaces.accepted, ...corpus.spaces.skipped]) {
+        const m = decodeSpaceMessage(Uint8Array.fromHex(v.hex));
+        expect(
+          JSON.parse(
+            JSON.stringify(m, (_, x) => typeof x === "bigint" ? String(x) : x),
+          ),
+        ).toEqual(v.value);
+        expect(encodeSpaceMessage(m).toHex()).toBe(
+          "canonical" in v ? v.canonical : v.hex,
+        );
+        if (m.kind === "create" && "signing" in v) {
+          expect(genesisSigningBytes(m.genesis).toHex()).toBe(v.signing);
+        }
+      }
+    });
+    it("matches the core terminal grant signing domain", () => {
+      const signed = spaceReviewSigningBytes({
+        space: "09".repeat(32),
+        verbId: 1,
+        arguments: Uint8Array.fromHex(
+          "02000000010000000520000000" + "02".repeat(32) + "020000000701000000",
+        ),
+        nonce: "08".repeat(32),
+        gestureTimeMs: 101n,
+        surface: "terminal",
+      });
+      expect(new Uint8Array(sha256(signed)).toHex()).toBe(
+        "28d2b4fa1a80d0ece1014705d3e2589b58e29137b409772e3e386869f29697de",
+      );
+      expect(
+        spaceReviewEvidence(signed, new Uint8Array(5261)).slice(
+          0,
+          signed.length,
+        ),
+      ).toEqual(signed);
+      expect(() => spaceReviewEvidence(signed, new Uint8Array(5260))).toThrow();
+    });
+    it("retains ended subscriptions alongside surviving deltas", () => {
+      for (const [count, hex] of corpus.spaces.batches.entries()) {
+        const frame = decodeServerMessage(Uint8Array.fromHex(hex));
+        if (frame.kind !== "frame") throw new Error("Expected a batch");
+        expect(frame.refusals).toEqual([{
+          subId: 3,
+          requestId: 9,
+          code: "not-found",
+        }]);
+        expect(frame.deltas.length).toBe(count);
+        expect(frame.deltas[0]?.positions.generation ?? frame.generation).toBe(
+          8n,
+        );
+        expect(encodeMessage(frame).toHex()).toBe(hex);
+        expect(() =>
+          encodeMessage({
+            ...frame,
+            refusals: [...frame.refusals!, ...frame.refusals!],
+          })
+        ).toThrow();
+      }
+    });
+    for (const v of corpus.spaces.refused) {
+      it("rejects " + v.name, () => {
+        expect(() => decodeSpaceMessage(Uint8Array.fromHex(v.hex))).toThrow();
+      });
+    }
+  });
+
   describe("CALL-18", () => {
     it("distinguishes a missing space from a missing record", () => {
       const refusal = {
@@ -59,7 +135,12 @@ describe("codec", () => {
         code: "not-found",
       } as const;
       expect(decodeServerMessage(encodeMessage(refusal))).toEqual(refusal);
-      expect(() => encodeMessage({ ...refusal, subId: 1 })).toThrow();
+      const subscription = { ...refusal, subId: 1 };
+      const bytes = encodeMessage(subscription);
+      expect(decodeServerMessage(bytes)).toEqual(subscription);
+      // A request-scoped tag cannot close a subscription.
+      bytes[26] = 2;
+      expect(() => decodeServerMessage(bytes)).toThrow();
     });
 
     it("includes handler and owner in the target digest", () => {

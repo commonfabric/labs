@@ -8,6 +8,8 @@ pub use commonfabric_core_abi::describe::{Describe, Described};
 pub use commonfabric_core_abi::outcome_query::{OutcomeQuery, Settled, SettledState};
 #[cfg(not(target_arch = "wasm32"))]
 pub use commonfabric_core_abi::resolve::{Resolve, Resolved, ResolvedMessage};
+#[cfg(not(target_arch = "wasm32"))]
+pub use commonfabric_core_abi::space::{Create, CreateResult, Created, Genesis, Nonce, Review};
 
 use std::{collections::HashSet, error::Error, fmt, hash::Hash};
 
@@ -112,12 +114,13 @@ fn decode_with_generation<T>(
     bytes: &[u8],
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
 ) -> std::result::Result<(T, Option<u64>), DecodeError> {
-    decode_extended(bytes, read).map(|(m, o)| (m, o.generation))
+    decode_extended(bytes, read, &mut Vec::new()).map(|(m, o)| (m, o.generation))
 }
 
 fn decode_extended<T>(
     bytes: &[u8],
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
+    ended: &mut Vec<(u32, u32)>,
 ) -> std::result::Result<(T, ReadOptions), DecodeError> {
     let mut r = Reader::new(bytes)?;
     let kind = r.u8()?;
@@ -142,6 +145,21 @@ fn decode_extended<T>(
                         .try_into()
                         .map_err(|_| CodecError("Invalid generation"))?,
                 ));
+            } else if kind == 5 && tag == 5 {
+                if !ended.is_empty()
+                    || value.is_empty()
+                    || value.len() % 8 != 0
+                    || value.len() > 65536 * 8
+                {
+                    return Err(CodecError("Invalid subscription refusals").into());
+                }
+                for pair in value.chunks_exact(8) {
+                    ended.push((
+                        u32::from_le_bytes(pair[..4].try_into().unwrap()),
+                        positive(u32::from_le_bytes(pair[4..].try_into().unwrap()))?,
+                    ));
+                }
+                distinct(ended.iter().map(|p| p.0))?;
             } else if kind == 0 && tag == 3 {
                 if once.is_some() || !matches!(value.as_slice(), [0] | [1]) {
                     return Err(CodecError("Invalid once flag").into());
@@ -170,7 +188,11 @@ fn decode_extended<T>(
 }
 
 /// Adds the generation to a locally encoded subscribe, first or frame.
-pub fn with_generation(mut bytes: Vec<u8>, generation: u64) -> Result<Vec<u8>> {
+pub fn with_generation(bytes: Vec<u8>, generation: u64) -> Result<Vec<u8>> {
+    with_extensions(bytes, generation, &[])
+}
+
+fn with_extensions(mut bytes: Vec<u8>, generation: u64, ended: &[(u32, u32)]) -> Result<Vec<u8>> {
     if bytes.len() < BODY_START + 4
         || bytes.len() > MAX_FRAME_BYTES - 13
         || !matches!(bytes[5], 0 | 4 | 5)
@@ -179,10 +201,21 @@ pub fn with_generation(mut bytes: Vec<u8>, generation: u64) -> Result<Vec<u8>> {
         return Err(CodecError("Expected unextended position message"));
     }
     let end = bytes.len() - 4;
-    bytes[end..].copy_from_slice(&1u32.to_le_bytes());
+    bytes[end..].copy_from_slice(&(1 + u32::from(!ended.is_empty())).to_le_bytes());
     bytes.push(2);
     bytes.extend_from_slice(&8u32.to_le_bytes());
     bytes.extend_from_slice(&generation.to_le_bytes());
+    if !ended.is_empty() {
+        if ended.len() > 65536 || bytes.len() + 5 + 8 * ended.len() > MAX_FRAME_BYTES {
+            return Err(CodecError("Too many subscription refusals"));
+        }
+        bytes.push(5);
+        bytes.extend(((8 * ended.len()) as u32).to_le_bytes());
+        for &(sub, request) in ended {
+            bytes.extend(sub.to_le_bytes());
+            bytes.extend(positive(request)?.to_le_bytes());
+        }
+    }
     let len = (bytes.len() - BODY_START) as u32;
     bytes[BODY_START - 4..BODY_START].copy_from_slice(&len.to_le_bytes());
     Ok(bytes)
@@ -537,7 +570,7 @@ impl ClientMessage {
 
     /// Retains the row options for the session dispatcher.
     pub fn decode_read(bytes: &[u8]) -> std::result::Result<(Self, ReadOptions), DecodeError> {
-        let (message, options) = decode_extended(bytes, read_client)?;
+        let (message, options) = decode_extended(bytes, read_client, &mut Vec::new())?;
         if options.generation.is_some()
             && matches!(
                 message,
@@ -555,6 +588,47 @@ impl ClientMessage {
     /// Decodes one client message or signals an opaque kind to skip.
     pub fn decode(bytes: &[u8]) -> std::result::Result<Self, DecodeError> {
         Self::decode_positioned(bytes).map(|(message, _)| message)
+    }
+}
+
+impl FrameMessage {
+    /// Tag five ends demand at the same delivery ordinal as the batch.
+    pub fn encode_batch(self, generation: u64, ended: &[(u32, u32)]) -> Result<Vec<u8>> {
+        distinct(
+            self.deltas
+                .iter()
+                .map(|d| d.sub_id)
+                .chain(ended.iter().map(|p| p.0)),
+        )?;
+        with_extensions(ServerMessage::Frame(self).encode()?, generation, ended)
+    }
+
+    /// Decodes subscription refusals alongside the surviving deltas.
+    pub fn decode_batch(
+        bytes: &[u8],
+    ) -> std::result::Result<(Self, Vec<RefusalMessage>), DecodeError> {
+        let mut ended = Vec::new();
+        let (ServerMessage::Frame(frame), _) = decode_extended(bytes, read_server, &mut ended)?
+        else {
+            return Err(CodecError("Expected a frame").into());
+        };
+        distinct(
+            frame
+                .deltas
+                .iter()
+                .map(|d| d.sub_id)
+                .chain(ended.iter().map(|p| p.0)),
+        )?;
+        let refusals = ended
+            .into_iter()
+            .map(|(sub_id, request_id)| RefusalMessage {
+                seq: frame.seq,
+                sub_id,
+                request_id,
+                reason: Refusal::NotFound,
+            })
+            .collect();
+        Ok((frame, refusals))
     }
 }
 
@@ -605,7 +679,7 @@ impl ServerMessage {
                         w.u32(retry_after_ms)?;
                     }
                     Refusal::NotFound if m.sub_id == 0 => w.u8(2)?,
-                    Refusal::NotFound => return Err(CodecError("Invalid subscription refusal")),
+                    Refusal::NotFound => w.u8(3)?,
                 }
             }
             Self::Stream(m) => {
@@ -772,6 +846,7 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                     retry_after_ms: r.u32()?,
                 },
                 2 if sub_id == 0 => Refusal::NotFound,
+                3 if sub_id != 0 => Refusal::NotFound,
                 _ => return Err(CodecError("Invalid refusal reason")),
             };
             ServerMessage::Refusal(RefusalMessage {
