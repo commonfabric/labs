@@ -35,24 +35,26 @@ the form of an address, and the parts of an outcome are in every message a
 client stores or sends, and the surfaces outside this repository are built
 against them.
 
-So the lane starts when the first server host exists, and each package
+So the packages that serve a client start when the first server host
+exists, the packages that need no engine start earlier, and each package
 names the milestone it needs. The tools are not a package of the
 lifecycle milestone. [M11.5](m11-lifecycle-and-rewrite.md) checks them
 against a space the transition wrote.
 
 ## Work packages
 
-C.0 comes before any other package and before the core lane adds a message, a
-field of an outcome, a check of ownership, or a check of a signature. C.1 and
-C.4 start with it and need no engine. The other packages each need the milestone
-they name and the packages they name. Packages that own different files run at
-the same time.
+C.1 and C.4 need no engine and start when M1's gate holds. C.0 starts when
+M2's gate holds and is done before M3.5 and M3.6 add the first messages, and
+so before the core lane adds a field of an outcome, a check of ownership, or
+a check of a signature. The other packages each need the milestone they name
+and the packages they name. Packages that own different files run at the
+same time.
 
 | Package | Needs | Owns |
 | --- | --- | --- |
-| C.0 What the other packages are built on | M3 | The message envelope, the root instance's row, the outcome record, the role function, the identity library's use |
+| C.0 What the other packages are built on | M2, and before M3.5 and M3.6 | The message envelope, the root instance's row, the outcome record, the role function, the identity library's use |
 | C.1 Vectors and the row-client driver | M1 | The vector files and a test driver |
-| C.2 Sessions | M3, C.1 | The handshake in the server and the client transport |
+| C.2 Sessions | M3, C.0, C.1 | The handshake in the server and the client transport |
 | C.3 Builds and assets | M8, C.2 | The manifest and the engine client's reload |
 | C.4 The address codec | M1 | One reader and writer per language |
 | C.5 Resolution and names | M5, C.2, C.4 | `resolve`, and the `names` relation |
@@ -93,7 +95,8 @@ the same time.
          signing key apart from its principal, and no field's limit is
          below a signature's length (IDENT-1, IDENT-4, IDENT-23).
 - **Read first.** The requirements named above, with their sections.
-  The hybrid identity specification (`docs/specs/hybrid-identity.md`).
+  The hybrid identity specification (`docs/specs/hybrid-identity.md`,
+  which pull request commonfabric/labs#10546 adds).
 - **Files owned.** The message codec in `runtime/core/abi/` and its
   TypeScript counterpart, the instance table and the outcome record in
   `runtime/core/store/`, a new `runtime/core/identity/`, and the one
@@ -361,14 +364,16 @@ the same time.
   client's use of the contracts and nothing of the client's own
   behavior.
 - **Done when.** The command line, the mount, the harness, and the shell
-  pass it in this repository's own lanes.
+  pass it in this repository's own lanes, and the inspector passes the
+  rows of its matrix on a copy of the file of the deployment the kit ran
+  against.
 
 ### C.19 The deployed path
 
 - [ ] **Goal.** The binary a deployment starts serves every contract of
       this lane in one form (CONN-23), each surface's shipped entry point
-      uses its adapter, and each test of this lane drives that path
-      (VERIFY-23).
+      uses its adapter, and each test of this lane that VERIFY-23 covers
+      drives that path.
 - **Read first.** Connection and compatibility: CONN-23. Verification:
   VERIFY-17, VERIFY-23. Surfaces.
 - **Files owned.** The server's entry point and configuration, and the
@@ -379,12 +384,16 @@ the same time.
   principals, owners, spaces, and plans, the handshake that is not the
   one of module 17, every route of the operator's that changes a
   space's state, and every file of a space's state kept beside its
-  store (SPACE-20). A library that only a test constructs is either put
+  store, other than the restore journal that the directory keeps
+  (SPACE-20, SERVER-48). A library that only a test constructs is either put
   on the binary's path or removed. A test that called a function of the
   server's crates is moved to a socket, or kept as a unit test and not
   counted for the requirement.
-- **Tests.** T-CONN-13, and every test of this lane again under
-  VERIFY-23.
+- **Tests.** T-CONN-13. Each test of this lane of what a client is sent
+  or may do runs again against the binary, and each test of a surface
+  runs again from the surface's shipped entry point (VERIFY-23). A test
+  of a codec against its vectors, and any other test of a function that
+  its requirement is about, stays a unit test.
 - **Done when.** A search finds no constructor of a contract's library
   that only tests call, no configuration key outside the list in the
   specification, and no production code of a surface that its shipped
@@ -397,10 +406,12 @@ the same time.
   off and on.
 - The marker script lists every site built on a row of modules 17 to 23
   that has no ruling.
-- The command line, the mount, the inspector, the shell, and the agent
-  harness pass the conformance kit, each started from the entry point it
-  ships.
-- Every test this lane names drives the server's binary in its one form
-  (VERIFY-23).
+- The command line, the mount, the shell, and the agent harness pass the
+  conformance kit, each started from the entry point it ships, and the
+  inspector passes the rows of its matrix on a copy of that deployment's
+  file.
+- Every test this lane names of what a client is sent or may do drives
+  the server's binary in its one form, and every test of a surface starts
+  the entry point the surface ships (VERIFY-23).
 - The server's routes, its configuration keys, and the names the space
   instance exports equal the lists in the specification (T-SHARE-12).

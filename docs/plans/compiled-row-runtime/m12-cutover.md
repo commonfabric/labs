@@ -136,5 +136,6 @@ something others depend on. Each is confirmed by the owner before it runs.
   it.
 - Every person and profile to be carried has a binding in the record
   that decides it, or is in the report as left behind (LIFE-76).
-- A client older than the cutover is refused with `update-required`, and
-  no client of the replaced runtime can open a session (CONN-7).
+- No client of the replaced runtime can open a session: the server has
+  one form and accepts the handshake of module 17 and no other (CONN-23,
+  T-CONN-13).

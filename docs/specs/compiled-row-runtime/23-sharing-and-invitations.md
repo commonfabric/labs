@@ -76,14 +76,23 @@ do it either, because no stored plan writes the member relation
   evidence is of a gesture on a surface that showed the role, the
   addressee or that there is none, the uses, the expiry, and that whoever
   redeems it will read what the space's members can read.
-- **SHARE-6.** The secret of an open invitation is at least 16 random
-  bytes that the issuing client makes. The space stores the digest and
-  never the secret. The secret is carried in the arguments of `invite`,
-  `redeem`, and the preview, and in no other part of any message, address,
-  route, or log. A client this repository ships puts it in the fragment
-  of a link, removes the fragment from the address bar and from history
-  before it sends any request, and sends `redeem` only after the person
-  asks to join.
+- **SHARE-6.** The secret of an open invitation is at least 16 random bytes
+  that the issuing client makes. The space stores the secret digest and
+  never the secret. `invite` carries the secret digest, which the issuing
+  client computes, and never the secret. `redeem` and the preview carry the
+  secret. The server replaces the secret by the secret digest, computed with
+  the space and the invitation the message names, when the message arrives
+  and before the event or the read is queued, recorded, or logged. The
+  handler, the event's record ([STORE-15](06-store-and-commit.md)), the
+  batch log, and a replay of the log ([STORE-32](06-store-and-commit.md))
+  therefore hold the digest and never the secret. A digest sent in place of
+  a secret redeems nothing, because the server takes the digest of what it
+  is sent. The server knows these fields because the verbs and the view are
+  the space instance's, and no pattern's verb has a field of this kind. The
+  secret is in no other part of any message, address, route, or log. A
+  client this repository ships puts it in the fragment of a link, removes
+  the fragment from the address bar and from history before it sends any
+  request, and sends `redeem` only after the person asks to join.
 - **SHARE-7.** An invitation stops holding when its expiry passes, when
   its uses are spent, when an owner sends the verb `withdraw` for it, and
   when its issuer stops being an owner. The event that removes or lowers
@@ -307,13 +316,17 @@ from, and what the engine does not hold for it.
   responses are equal bytes. A count of events and reads from another
   principal does not change them.
 - **T-SHARE-5. The secret.** After an issue, a preview, and a redemption,
-  the store, the server's log, the directory, every route the server serves,
-  and every frame sent to any session are searched for the secret: it occurs
-  nowhere. The digest of one space's invitation does not redeem an
-  invitation with the same identifier and secret in another space. In the
-  shell, the address bar and the history hold no fragment after the join
-  page loads, no request is sent before the fragment is removed and the
-  person acts, and no `redeem` is sent before the person asks to join.
+  the store with its batch log and its records of events, the server's log,
+  the directory, every route the server serves, and every frame sent to any
+  session are searched for the secret: it occurs nowhere. A replay of the
+  batch log from before the issue reproduces the invitation and the
+  redemption. A `redeem` that carries the secret digest read from the log in
+  place of the secret is refused. The digest of one space's invitation does
+  not redeem an invitation with the same identifier and secret in another
+  space. In the shell, the address bar and the history hold no fragment
+  after the join page loads, no request is sent before the fragment is
+  removed and the person acts, and no `redeem` is sent before the person
+  asks to join.
 - **T-SHARE-6. The issuer's ownership.** An owner issues an invitation,
   is lowered to `writer`, and is raised to `owner` again: the invitation
   does not hold at any later time, and a second owner's invitation is not
