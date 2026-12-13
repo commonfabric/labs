@@ -598,9 +598,11 @@ gains a source that a declassifier reports as missing today.
       receipts of every event, their evidence included, and a job's result and
       report. It writes as they are only the fields that hold ids, tokens,
       digests, codes or labels, which its store names in one place, with the
-      same `holdsIdentifier()` for the fields of an event or a report: a
-      request's inputs, the routes of its spaces, its mounts, its image bytes
-      and the command host's ids in its `context`; and of an event or a report,
+      same `holdsIdentifier()` for the fields of an event or a report, which
+      goes by a field's name and, where only the end of the name says so, takes
+      a value with white space in it for words: a request's inputs, the routes
+      of its spaces, its mounts, its image bytes and the command host's ids in
+      its `context`; and of an event or a report,
       the ids of runs, subagents, sessions, commands, messages, jobs, passages
       and scopes, a site, the consent an action rested on, error codes, labels,
       digests, and where a run's artifacts are. A number in a field's name is

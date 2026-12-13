@@ -144,28 +144,42 @@ export const describeCardNumbers = (text: string): string =>
   replaceCardNumbers(text, (digits) => `[${describeCardNumber(digits)}]`);
 
 /**
- * Which fields of a record are stored as they are: `true` for one kept whole,
- * the names of any fields within it included, and for any other the rule for
- * the fields of what it holds. Each element of an array is stored by the
- * array's rule.
+ * Which fields of a record are stored as they are, by a field's name and what
+ * it holds: `true` for one kept whole, the names of any fields within it
+ * included, and for any other the rule for the fields of what it holds. Each
+ * element of an array is stored by the array's rule.
  */
-export type KeptFields = (field: string) => true | KeptFields;
+export type KeptFields = (field: string, held: unknown) => true | KeptFields;
 
 /** The rule that keeps no field. */
 export const NO_KEPT_FIELDS: KeptFields = () => NO_KEPT_FIELDS;
 
-/** The names of fields that hold an identifier, of which some share an end. */
+/** The names of fields that hold an identifier, whatever it looks like. */
 const IDENTIFIER_FIELD =
-  /^(?:id|ref|token|path|cwd|browsingScope|browsingRun|harnessHomeIdentity)$|(?:_id|Id|Ids|Ref|Key|Digest|Path|Dir|Root)$/;
+  /^(?:id|ref|token|path|cwd|browsingScope|browsingRun|harnessHomeIdentity)$/;
+
+/** The ends of the names of other fields that hold an identifier. */
+const IDENTIFIER_FIELD_END = /(?:_id|Id|Ids|Ref|Key|Digest|Path|Dir|Root)$/;
 
 /**
- * Whether the records this repository writes name with `field` only an
- * identifier that code chose or a host gave: an id, a reference, a token, a
- * digest, a key or a path, whose reader needs it exactly as it was. One may
- * be shaped like a payment card number, such as a run's id in digits alone.
+ * Whether `held`, the value of a record's `field`, is an identifier that code
+ * chose or a host gave: an id, a reference, a token, a digest, a key or a
+ * path, whose reader needs it exactly as it was. One may be shaped like a
+ * payment card number, such as a run's id in digits alone. Where only the end
+ * of the field's name says so, a value with white space in it is taken for
+ * words.
  */
-export const holdsIdentifier = (field: string): boolean =>
-  IDENTIFIER_FIELD.test(field);
+export const holdsIdentifier = (field: string, held: unknown): boolean =>
+  IDENTIFIER_FIELD.test(field) ||
+  (IDENTIFIER_FIELD_END.test(field) && isUnspaced(held));
+
+/** Helper for {@link holdsIdentifier}: whether no string in `held` has white space. */
+const isUnspaced = (held: unknown): boolean =>
+  typeof held === "string"
+    ? !/\s/.test(held)
+    : Array.isArray(held)
+    ? held.every(isUnspaced)
+    : !isObjectNotArray(held) || Object.values(held).every(isUnspaced);
 
 /**
  * `value` as it is stored as JSON: each payment card number described, in
@@ -209,7 +223,7 @@ export const describedRecordOf = (
         }
         names.add(name);
       }
-      const within = kept(field);
+      const within = kept(field, held);
       return [name, within === true ? held : describedAsStored(held, within)];
     }),
   );

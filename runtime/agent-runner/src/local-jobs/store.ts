@@ -2189,7 +2189,8 @@ const KEPT_AS_WRITTEN = {
    * runs, subagents, sessions, commands, messages and scopes, a site, the
    * consent an action rested on, the codes of an error, and labels.
    */
-  record: (field) => holdsIdentifier(field) || RECORD_FIELDS(field),
+  record: (field, held) =>
+    holdsIdentifier(field, held) || RECORD_FIELDS(field, held),
 } satisfies Record<string, KeptFields>;
 
 /** The rest of {@link KEPT_AS_WRITTEN}'s fields of an event or a report. */

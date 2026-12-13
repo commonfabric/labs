@@ -109,18 +109,18 @@ const WRITTEN_FIELDS: ReadonlySet<string> = new Set([
  * one record to another and that a resumed or continued run reads back, and
  * the image frames, which are paths and digests under the ids of tool outputs.
  */
-const KEPT_IN_RECORDS: KeptFields = (field) =>
+const KEPT_IN_RECORDS: KeptFields = (field, held) =>
   WRITTEN_FIELDS.has(field)
     ? NO_KEPT_FIELDS
-    : holdsIdentifier(field) || field === "observedImageFrames" ||
+    : holdsIdentifier(field, held) || field === "observedImageFrames" ||
       KEPT_IN_RECORDS;
 
 /**
  * What the file of a tool's output keeps as it is: the identifiers among the
  * output's own fields. What those hold, a page or a person may have written.
  */
-const KEPT_IN_TOOL_OUTPUT: KeptFields = (field) =>
-  holdsIdentifier(field) || NO_KEPT_FIELDS;
+const KEPT_IN_TOOL_OUTPUT: KeptFields = (field, held) =>
+  holdsIdentifier(field, held) || NO_KEPT_FIELDS;
 
 // Artifacts such as run-state.json are the canonical audit and resume record and
 // are rewritten on every tool call. A crash partway through a plain truncating

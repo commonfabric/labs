@@ -188,7 +188,7 @@ describe("card-numbers", () => {
   });
 
   describe("holdsIdentifier()", () => {
-    it("returns `true` for a field that names an id, a reference, a key, a digest or a path, and `false` for one that names words", () => {
+    it("returns `true` for an unspaced value of a field that names an id, a reference, a key, a digest or a path, and `false` for a field that names words", () => {
       for (
         const field of [
           "id",
@@ -203,13 +203,25 @@ describe("card-numbers", () => {
           "currentDir",
         ]
       ) {
-        expect(holdsIdentifier(field)).toBe(true);
+        expect(holdsIdentifier(field, "4111111111111111")).toBe(true);
       }
       for (
         const field of ["text", "content", "task", "valid", "paid", "monkey"]
       ) {
-        expect(holdsIdentifier(field)).toBe(false);
+        expect(holdsIdentifier(field, "4111111111111111")).toBe(false);
       }
+    });
+
+    it("returns `false` for words under a name that only ends as an identifier's does, at any depth", () => {
+      const words = "pay with 4111111111111111";
+
+      expect(holdsIdentifier("customerRef", words)).toBe(false);
+      expect(holdsIdentifier("browsingScope", words)).toBe(true);
+      expect(holdsIdentifier("toolCallIds", ["a-1", "a-2"])).toBe(true);
+      expect(holdsIdentifier("toolCallIds", ["a-1", words])).toBe(false);
+      expect(holdsIdentifier("runRef", { runId: "a-1", depth: 1 })).toBe(true);
+      expect(holdsIdentifier("runRef", { runId: "a-1", note: words }))
+        .toBe(false);
     });
   });
 
