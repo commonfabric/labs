@@ -141,6 +141,42 @@ describe("pattern-lifecycle client", () => {
       }]);
     });
 
+    it("carries the pin the update is proved against only when set", async () => {
+      const { cfg, sent } = sessionConfig(() =>
+        Promise.resolve({
+          pieceId: "p1",
+          pattern: { identity: "i", symbol: "s" },
+          revisionId: "r1",
+          seq: 7,
+          detachedOrigin: null,
+        })
+      );
+      await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        program: PROGRAM,
+        expectedPattern: { identity: "i0", symbol: "s" },
+      });
+      await setPieceSourceOnServer(cfg, {
+        space: SPACE_DID,
+        piece: "p1",
+        program: PROGRAM,
+      });
+      expect(sent).toEqual([{
+        space: SPACE_DID,
+        verb: "setsrc",
+        body: {
+          piece: "p1",
+          program: PROGRAM,
+          expectedPattern: { identity: "i0", symbol: "s" },
+        },
+      }, {
+        space: SPACE_DID,
+        verb: "setsrc",
+        body: { piece: "p1", program: PROGRAM },
+      }]);
+    });
+
     it("raises the server's refusal with its code", async () => {
       const { cfg } = sessionConfig(() =>
         Promise.reject(refusal("source-moved", "the piece moved"))

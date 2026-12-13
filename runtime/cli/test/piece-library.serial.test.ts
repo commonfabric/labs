@@ -32,7 +32,9 @@ import {
   loadPieces,
   newPiece,
   pullServed,
+  type SavedPieceSource,
   savePiecePattern,
+  type SavePiecePatternDependencies,
 } from "../lib/piece.ts";
 import { withEnv } from "./utils.ts";
 
@@ -272,12 +274,34 @@ describe("piece-library", () => {
       await Deno.remove(directory, { recursive: true });
     });
 
-    /** Saves the source of a piece whose stored program is `program`. */
-    function save(program: RuntimeProgram | undefined): Promise<void> {
+    /** The source state the saved piece is read at. */
+    const SNAPSHOT = {
+      pattern: { identity: "saved-identity", symbol: "default" },
+      origin: null,
+      revisionId: "revision-1",
+    };
+
+    /**
+     * Saves the source of a piece whose stored program is `program`, at
+     * `snapshot`, under `jsonOutput` when it is set.
+     */
+    function save(
+      program: RuntimeProgram | undefined,
+      snapshot: {
+        pattern: { identity: string; symbol: string };
+        origin: string | null;
+        revisionId: string | null;
+      } = SNAPSHOT,
+      jsonOutput?: boolean,
+      output: Pick<SavePiecePatternDependencies, "printOut" | "printError"> =
+        {},
+    ): Promise<SavedPieceSource | undefined> {
       const pieces = {
         get: () =>
           Promise.resolve({
             id: "fid1:saved",
+            getSourceSnapshotProgram: () =>
+              Promise.resolve({ snapshot, program }),
             getPatternSourceProgram: () => Promise.resolve(program),
           }),
       };
@@ -287,11 +311,65 @@ describe("piece-library", () => {
           space: "did:key:z6Mk-saved",
           identity: "/unused/identity.key",
           piece: "fid1:saved",
+          ...(jsonOutput === undefined ? {} : { jsonOutput }),
         },
         directory,
-        { loadPieces: () => Promise.resolve(pieces as never) },
+        { loadPieces: () => Promise.resolve(pieces as never), ...output },
       );
     }
+
+    it("returns the pattern, revision and origin the saved files were read at under `jsonOutput`, and nothing without it", async () => {
+      const program = {
+        main: "/main.tsx",
+        files: [{ name: "/main.tsx", contents: "export default 1;\n" }],
+      };
+
+      expect(await save(program)).toBeUndefined();
+      expect(await save(program, SNAPSHOT, true)).toEqual({
+        piece: "fid1:saved",
+        patternIdentity: "saved-identity",
+        symbol: "default",
+        revisionId: "revision-1",
+      });
+      expect(
+        await save(program, {
+          ...SNAPSHOT,
+          origin: "system:saved.tsx",
+          revisionId: null,
+        }, true),
+      ).toEqual({
+        piece: "fid1:saved",
+        patternIdentity: "saved-identity",
+        symbol: "default",
+        origin: "system:saved.tsx",
+      });
+    });
+
+    it("writes the data-file warning to stderr under `jsonOutput`, leaving stdout to the caller", async () => {
+      const out: string[] = [];
+      const errors: string[] = [];
+
+      await save(
+        {
+          main: "/main.tsx",
+          dataFiles: ["/data/notes.txt"],
+          files: [
+            { name: "/main.tsx", contents: "export default 1;\n" },
+            { name: "/data/notes.txt", contents: "kept as data" },
+          ],
+        },
+        SNAPSHOT,
+        true,
+        {
+          printOut: (message) => out.push(message),
+          printError: (message) => errors.push(message),
+        },
+      );
+
+      expect(out).toEqual([]);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toContain("--datafile ./data/notes.txt");
+    });
 
     it("throws for a piece that holds no pattern source, and writes nothing", async () => {
       await expect(save(undefined)).rejects.toThrow(
