@@ -82,6 +82,12 @@ export async function runJoinProtocol<Frame>(
 
 /** Membership removal and cleanup in the same principal's Home. */
 export interface LeaveClient {
+  /**
+   * Reads the owner's Home spaces view and returns the matching row ID.
+   * Return undefined only after confirming absence in both spaces.
+   */
+  membershipRow(spaceId: string): Promise<Uint8Array | undefined>;
+
   /** Resolves on commit or confirmed absence of the principal's own entry. */
   leave(spaceId: Uint8Array, eventId: Uint8Array): Promise<void>;
 
@@ -89,22 +95,17 @@ export interface LeaveClient {
   removeSpace(eventId: Uint8Array, row: { spaceId: string }): Promise<void>;
 }
 
-/**
- * Repeats both steps with the position that established this membership.
- * Retain the original position across retries, including after removal.
- */
+/** Derives both steps from the Home row that survives until cleanup commits. */
 export async function runLeaveProtocol(
   client: LeaveClient,
   spaceId: Uint8Array,
-  membershipPosition: bigint,
 ): Promise<void> {
   const space = identifier(spaceId, 32);
-  if (membershipPosition <= 0n || membershipPosition > 0xffff_ffff_ffff_ffffn) {
-    throw new RangeError("Invalid membership position.");
-  }
-  const membership = new Uint8Array(40);
+  const row = await client.membershipRow(space.toHex());
+  if (row === undefined) return;
+  const membership = new Uint8Array(64);
   membership.set(space);
-  new DataView(membership.buffer).setBigUint64(32, membershipPosition, true);
+  membership.set(identifier(row, 32), 32);
   await client.leave(space.slice(), deriveProtocolEventId(membership, "leave"));
   await client.removeSpace(
     deriveProtocolEventId(membership, "remove-home-space"),

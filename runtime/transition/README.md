@@ -29,10 +29,13 @@ on failure.
 The built-in catalog identifies four legacy Topic result layouts. The `scan`
 section counts the durable arguments and comments reached through those views.
 They have no approved label mapping. The `actual` section counts ordinary
-per-document writes. When no row qualifies, `compared` is false. An optional
-separate `synthetic` measurement uses generated public records with matching
-text lengths, whitespace classes and thread sizes. It uses fresh identities and
-its own database. Its results cannot establish source parity.
+per-document writes. `actual.dispositions` records the outcome for topics and
+comments separately. When neither kind carries rows, `actual.compared` is false.
+Use `--require-actual-carry` for a release gate. It exits unsuccessfully on an
+empty comparison even when the synthetic workload succeeds. An optional separate
+`synthetic` measurement uses generated public records with matching text
+lengths, whitespace classes and thread sizes. It uses fresh identities and its
+own database. Its results cannot establish source parity.
 
 For eligible per-document layouts, pass `--inventory /private/space.json`.
 Supply `legacy` and `catalog` from one space in the inventory below, the
@@ -156,17 +159,19 @@ Each row below describes one source document. The view must preserve row IDs.
 The columns are listed in permanent field order. The authenticated writer is the
 issuer. Historical names are text and no timestamp is synthesized.
 
-| Kind       | Source fields               | Verb        | View and columns                             |
-| ---------- | --------------------------- | ----------- | -------------------------------------------- |
-| topics     | createdBy.name, body, title | file        | topics (author, body, issuer, number, title) |
-| comments   | author.name, body, topic    | comment     | comments (author, issuer, text, topic)       |
-| lunch-poll | title                       | addOption   | options (title)                              |
-| fabrichat  | name, text                  | submit      | messages (name, text)                        |
-| home       | role, spaceId, title        | recordSpace | spaces (role, rootAddress, spaceId, title)   |
+| Kind       | Source fields               | Verb        | View and columns                                           |
+| ---------- | --------------------------- | ----------- | ---------------------------------------------------------- |
+| topics     | createdBy.name, body, title | file        | topics (author, body, continuation, issuer, number, title) |
+| comments   | author.name, body, topic    | comment     | comments (author, continuation, issuer, text, topic)       |
+| lunch-poll | title                       | addOption   | options (title)                                            |
+| fabrichat  | name, text                  | submit      | messages (name, text)                                      |
+| home       | role, spaceId, title        | recordSpace | spaces (role, rootAddress, spaceId, title)                 |
 
 Comments require a carried topic in the same installation and a declared local
-reference or source ID. Retracted comments are omitted. Home resolves the space
-ID and address through `addresses`. Text resembling a link stays text.
+reference or source ID. Retracted comments are omitted. For both topics and
+comments, verification appends every continuation string to the initial text in
+order before comparing the body. Home resolves the space ID and address through
+`addresses`. Text resembling a link stays text.
 
 Check the installed interface before choosing a kind. Some fidelity entries
 expose only UI or counts, or keep a handler private. A missing verb is a skip. A
@@ -181,4 +186,5 @@ correctly hidden entity counts as one visibility match.
 replaying writes. Run
 `deno test -A --frozen runtime/transition/test/transition.test.ts` from the
 root. The suite builds the locked native compiler and server and exercises
-SQLite fixtures with the Topics board handlers and test projections.
+SQLite fixtures against the
+[shipped Topics entry](../../patterns-row/apps/topics/ui.tsx).

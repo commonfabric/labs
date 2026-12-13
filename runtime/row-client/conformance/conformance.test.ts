@@ -24,6 +24,7 @@ import {
   check,
   columns,
   committed,
+  requireLiveRoster,
   runMatrix,
   type Surface,
   target,
@@ -226,6 +227,13 @@ describe("conformance", () => {
       "invite-and-redeem",
       "delegation",
     ]);
+    for (const missing of rows) {
+      const incomplete = rows.filter((r) => r !== missing);
+      expect(() => requireLiveRoster(incomplete)).toThrow("Incomplete live");
+      expect(() => requireLiveRoster([...incomplete, incomplete[0]])).toThrow(
+        "Incomplete live",
+      );
+    }
     const contracts = rows.filter((r) => !r.row.startsWith("surface/"));
     const count = (status: string) =>
       contracts.filter((r) => r.status === status).length;

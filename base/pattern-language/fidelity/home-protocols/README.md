@@ -28,11 +28,11 @@ resolve after commit or redelivery. Failures reject and stop subsequent steps. A
 fresh client for the same principal can repeat the original request without a
 progress record.
 
-| Operation | Identifier                                      | Ordered steps                              |
-| --------- | ----------------------------------------------- | ------------------------------------------ |
-| Join      | 16-byte invitation ID                           | `redeem`, `record-home-space`, `open-root` |
-| Leave     | 32-byte space ID and 8-byte membership position | `leave`, `remove-home-space`               |
-| Offer     | 16-byte invitation ID                           | `offer-invite`, `deliver-offer`            |
+| Operation | Identifier                               | Ordered steps                              |
+| --------- | ---------------------------------------- | ------------------------------------------ |
+| Join      | 16-byte invitation ID                    | `redeem`, `record-home-space`, `open-root` |
+| Leave     | 32-byte space ID and 32-byte Home row ID | `leave`, `remove-home-space`               |
+| Offer     | 16-byte invitation ID                    | `offer-invite`, `deliver-offer`            |
 
 The [shared step encoder](steps.ts) is available at
 `@commonfabric/pattern-language/home-steps`. Each ID is SHA-256 over the UTF-8
@@ -46,17 +46,19 @@ open invitation's secret goes only to redemption. The join client returns the
 role and root address from redemption and waits for the root's first frame. This
 protocol requires a target with a designated root.
 
-Pass `runLeaveProtocol(client, spaceId, membershipPosition)` the positive
-`bigint` position that established the principal's current entry. For a join,
-retain `positions.space` from the committed redemption receipt. An owner can
-also read `at` from the corresponding entry creation in the `~space` changes
-view. Both leave steps append this position as an unsigned little-endian 64-bit
-integer to the space ID to form the subject.
+Call `runLeaveProtocol(client, spaceId)` for a membership recorded in Home. On
+each attempt, `membershipRow` reads the owner's `spaces` view and resolves the
+unique row for that space. Both steps use the space ID followed by the raw row
+ID. Changing the title or role preserves that row ID. If the target has
+committed and the device disconnects, another device reads the same Home row and
+derives the same two event IDs.
 
-Keep the original position with the leave request across devices and retries,
-even after the entry disappears. A later join establishes a new position. The
-leave adapter must confirm removal or absence of the caller's own entry. A
-generic refusal alone is insufficient.
+The adapter must confirm removal or absence of the caller's own target entry
+before removing the directory row. A refusal alone is insufficient. Return
+`undefined` from `membershipRow` only when both entries are confirmed absent.
+Reject incomplete reads and ambiguous matches. Finish cleanup before rejoining
+the space. Recording the new membership then allocates a fresh Home row even
+when the role, root address and join time are identical.
 
 ## Native verification and integration limits
 
@@ -74,11 +76,12 @@ deterministic test signatures, and an in-memory Home row snapshot. It replaces
 the client between attempts while keeping the writers alive. This exercises
 client disconnects. It does not simulate server recovery.
 
-The compiled `verbRoles` view declares `sender` for `deliverOffer` and `owner`
-for the other verbs. The fixture reads that view and applies the native sender
-admission and commit checks. The stock server describes compiled verbs as
-requiring `writer`. It does not bind this view to admission. A sender-only call
-through that server remains unavailable.
+The server supports a complete, input-independent
+[`verbRoles` declaration](../../../../runtime/core/server/src/describe/roles.rs)
+including `sender`. Home declares `sender` for `deliverOffer` and `owner` for
+the other verbs. The fixture evaluates that declaration and exercises sender
+admission and commit checks directly. End-to-end offer delivery to an installed
+Home over a sender-only server connection remains unverified by this suite.
 
 The fixture evaluates the compiled summary at delivery before the first receiver
 subscription. The plan stores pending status at commit and computes the views on

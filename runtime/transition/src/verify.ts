@@ -35,6 +35,20 @@ function actualValue(value: ResultValue | undefined, type?: string) {
   return value.kind === "text" ? value.value : undefined;
 }
 
+/** A missing array or a non-text part makes the whole projection incompatible. */
+function continuedText(
+  first: string | undefined,
+  tail: ResultValue | undefined,
+) {
+  if (first === undefined || tail?.kind !== "array") return;
+  const parts = [first];
+  for (const item of tail.items) {
+    if (item?.kind !== "text") return;
+    parts.push(item.value);
+  }
+  return parts.join("");
+}
+
 /** Compares each carried source path with its declared column, including absence. */
 export async function compareViews(
   options: Options,
@@ -140,11 +154,8 @@ export async function compareViews(
               diff("visibility", "visible", denied ? "denied" : "missing");
               continue;
             }
-            for (
-              const [field, { path, column, type }] of Object.entries(
-                map.fields,
-              )
-            ) {
+            for (const [field, spec] of Object.entries(map.fields)) {
+              const { path, column, type, continuationColumn } = spec;
               const value = getAtPath(row.document?.value, path);
               let expected = typeof value === "string" ? value : undefined;
               if (type === "topic") {
@@ -164,7 +175,10 @@ export async function compareViews(
                   ? parseAddressStrict(address).space ?? undefined
                   : address;
               }
-              const actual = actualValue(projected.get(column), type);
+              const first = actualValue(projected.get(column), type);
+              const actual = continuationColumn === undefined
+                ? first
+                : continuedText(first, projected.get(continuationColumn));
               if (expected !== undefined && expected === actual) {
                 result.matches++;
               } else {

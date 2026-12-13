@@ -41,6 +41,7 @@ export interface CarryMap {
       {
         path: string[];
         column: number;
+        continuationColumn?: number;
         type?: "topic" | "principal" | "space" | "address";
       }
     >
@@ -71,10 +72,10 @@ export const carryMaps: readonly CarryMap[] = [
     view: "topics",
     fields: {
       author: { path: ["createdBy", "name"], column: 0 },
-      body: { path: ["body"], column: 1 },
-      title: { path: ["title"], column: 4 },
+      body: { path: ["body"], column: 1, continuationColumn: 2 },
+      title: { path: ["title"], column: 5 },
     },
-    issuerColumn: 2,
+    issuerColumn: 3,
     arguments({ author, body, title }) {
       const { first, continuation } = parts(body);
       return [[{ record: [author, first, continuation, title] }]];
@@ -88,10 +89,10 @@ export const carryMaps: readonly CarryMap[] = [
     afterTopics: true,
     fields: {
       author: { path: ["author", "name"], column: 0 },
-      text: { path: ["body"], column: 2 },
-      topic: { path: ["topic"], column: 3, type: "topic" },
+      text: { path: ["body"], column: 3, continuationColumn: 1 },
+      topic: { path: ["topic"], column: 4, type: "topic" },
     },
-    issuerColumn: 1,
+    issuerColumn: 2,
     arguments({ author, text }, topic) {
       if (!topic) throw new TypeError("Missing parent topic");
       const { first, continuation } = parts(text);

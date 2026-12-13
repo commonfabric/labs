@@ -12,6 +12,7 @@ import {
   type Binding,
   carryMaps,
   type Declaration,
+  type Report,
   runTransition,
   TransitionFailure,
 } from "./mod.ts";
@@ -235,6 +236,21 @@ async function measure(
   return { ...result.metrics, databaseBytes, storedBytes, reads };
 }
 
+/** Keeps excluded view arguments separate from per-document carry attempts. */
+function disposition(
+  actual: Report["counts"][string],
+  detached: { skipped: number; missingLabels: number },
+) {
+  if (actual.carried) return "compared";
+  if (actual.refused) return "refused";
+  if (actual.unmappedLabels || detached.missingLabels) {
+    return "empty-unlabeled-held-for-LIFE-34";
+  }
+  if (actual.skipped) return "skipped";
+  if (detached.skipped) return "skipped-detached";
+  return "empty";
+}
+
 interface Inventory {
   legacy: string;
   catalog: Declaration[];
@@ -315,7 +331,13 @@ export async function rehearse(
         ...inventory,
         scan: stats,
         rowsPerSecond: stats.documents * 1000 / actual.scanMs,
-        actual,
+        actual: {
+          ...actual,
+          dispositions: {
+            topics: disposition(actual.topics, stats.topics),
+            comments: disposition(actual.comments, stats.comments),
+          },
+        },
         synthetic,
       };
     } finally {
@@ -334,7 +356,7 @@ if (import.meta.main) {
   try {
     const args = parseArgs(Deno.args, {
       string: ["snapshot", "target-dir", "limit", "inventory"],
-      boolean: ["full", "json"],
+      boolean: ["full", "json", "require-actual-carry"],
       unknown: () => {
         throw new Error("Unknown option");
       },
@@ -353,7 +375,10 @@ if (import.meta.main) {
       },
     );
     console.log(JSON.stringify(report, null, args.json ? 0 : 2));
-    if (report.actual.parity.some((v) => v.differences)) Deno.exitCode = 1;
+    if (
+      report.actual.parity.some((v) => v.differences) ||
+      (args["require-actual-carry"] && !report.actual.compared)
+    ) Deno.exitCode = 1;
   } catch (error) {
     const item = error instanceof TransitionFailure
       ? error.integrity[0]

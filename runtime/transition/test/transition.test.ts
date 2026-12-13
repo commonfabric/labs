@@ -1,7 +1,4 @@
-/**
- * Compiles the ordinary Topics board handlers and drives a native server.
- * The test entry exports their rows as viewer-readable projections.
- */
+/** Exercises the shipped Topics entry on a native server. */
 
 import { expect } from "@std/expect";
 import { dirname, join } from "@std/path";
@@ -52,8 +49,9 @@ const space = "01".repeat(32);
 const title = "cf://example.org/row/looks-like-a-reference";
 const topic = { title, body: "After patch", createdBy: { name: "Pat" } };
 const legacy = vectors.seeds[0].ed25519Did;
+
 /** Creates a memory v2 copy, including a patch over an older value. */
-function fixture(dir: string) {
+function fixture(dir: string, comment: string) {
   const file = join(dir, "board.sqlite");
   const db = new Database(file);
   const catalog: Declaration[] = [];
@@ -122,7 +120,7 @@ function fixture(dir: string) {
     );
     add("a-post", "comments", {
       author: { name: "Lee" },
-      body: "A reply",
+      body: comment,
       topic: "z-board",
     });
     add("orphan", "comments", {
@@ -160,12 +158,13 @@ async function setup(
   build: Awaited<ReturnType<typeof buildServer>>,
   run: (options: Options, driver: RowDriver, file: string) => Promise<void>,
   direct?: (driver: RowDriver) => Promise<void>,
+  comment = "A reply",
 ) {
   const dir = Deno.makeTempDirSync();
   try {
     const source = join(dir, "copies");
     Deno.mkdirSync(source);
-    const { file, catalog } = fixture(source);
+    const { file, catalog } = fixture(source, comment);
     const original = sha256(Deno.readFileSync(file)).toHex();
     const writerSeed = crypto.getRandomValues(new Uint8Array(32));
     const key = new SigningKey(writerSeed);
@@ -444,9 +443,9 @@ describe("transition", () => {
         );
         const direct = rows.get(next.minted[0].id)!;
         const original = rows.get(carried.targetId!)!;
-        expect(original.get(3)).toEqual({ kind: "number", value: 2 });
-        expect(direct.get(3)).toEqual({ kind: "number", value: 3 });
-        for (const column of [0, 1, 2, 4]) {
+        expect(original.get(4)).toEqual({ kind: "number", value: 2 });
+        expect(direct.get(4)).toEqual({ kind: "number", value: 3 });
+        for (const column of [0, 1, 2, 3, 5]) {
           expect(direct.get(column)).toEqual(
             original.get(column),
           );
@@ -480,6 +479,46 @@ describe("transition", () => {
     });
   });
 
+  it("round-trips a 32,769-unit comment across a split surrogate pair", async () => {
+    const body = "x".repeat(32767) + "🌿";
+    expect(body.length).toBe(32769);
+    await setup(
+      built,
+      async (options) => {
+        const report = await runTransition(options);
+        expect(report.counts.comments.carried).toBe(1);
+        expect(report.viewers.map((v) => [v.matches, v.differences])).toEqual([
+          [12, []],
+          [12, []],
+          [3, []],
+        ]);
+        const session = await connect(options, owner);
+        try {
+          const target = destination(
+            options.spaces["board.sqlite"].installations.comments,
+            carryMaps.find((map) => map.kind === "comments")!,
+          );
+          const rows = await readView(session, space, target);
+          const id = report.items.find((item) => item.id === "a-post")!
+            .targetId!;
+          const row = rows.get(id)!;
+          expect(row.get(3)).toEqual({
+            kind: "text",
+            value: body.slice(0, 32768),
+          });
+          expect(row.get(1)).toEqual({
+            kind: "array",
+            items: [{ kind: "text", value: body.slice(32768) }],
+          });
+        } finally {
+          await session.close();
+        }
+      },
+      undefined,
+      body,
+    );
+  });
+
   it("T-LIFE-6 observes a later ordinary edit only for authorized viewers", async () => {
     await setup(built, async (options, driver) => {
       const report = await runTransition(options);
@@ -508,11 +547,11 @@ describe("transition", () => {
       w.u8(4);
       w.text("Editor");
       w.u32(1);
+      w.u8(1);
+      w.bool(false);
+      w.u32(2);
       w.u8(4);
       w.text("Changed");
-      w.u32(2);
-      w.u8(1);
-      w.bool(true);
       w.u32(3);
       w.u8(10);
       w.u32(item.relation!);

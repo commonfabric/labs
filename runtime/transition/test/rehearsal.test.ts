@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { join } from "@std/path";
+import { dirname, fromFileUrl, join } from "@std/path";
 // deno-lint-ignore no-import-prefix no-external-import -- Same SQLite pin as state-inspector.
 import { Database } from "jsr:@db/sqlite@0.13.0";
 
@@ -123,6 +123,10 @@ describe("rehearse()", () => {
           expect(report.scan.linked).toBe(1);
           expect(report.scan.inline).toBe(1);
           expect(report.actual.compared).toBe(false);
+          expect(report.actual.dispositions).toEqual({
+            topics: "empty-unlabeled-held-for-LIFE-34",
+            comments: "empty-unlabeled-held-for-LIFE-34",
+          });
           expect(report.actual.reads.cold50.rows).toBe(0);
           expect(report.rowsPerSecond).toBeGreaterThan(0);
           const load = report.synthetic!;
@@ -149,7 +153,48 @@ describe("rehearse()", () => {
       },
     );
   }
-  it("checks eligible source fields and parent references through signed views within the topic limit", async () => {
+  it("exits unsuccessfully when only the synthetic workload carries rows in strict mode", async () => {
+    const file = join(dir, "strict.sqlite");
+    const catalog = fixture(file);
+    const inventory = join(dir, "strict.json");
+    const owner = join(dir, "strict-owner");
+    const member = join(dir, "strict-member");
+    Deno.writeFileSync(owner, new Uint8Array(32).fill(1));
+    Deno.writeFileSync(member, new Uint8Array(32).fill(2));
+    Deno.writeTextFileSync(
+      inventory,
+      JSON.stringify({
+        legacy: "example",
+        owner,
+        member,
+        bindings: [],
+        catalog,
+      }),
+    );
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--config",
+        fromFileUrl(new URL("../../../deno.jsonc", import.meta.url)),
+        "-A",
+        "--frozen",
+        fromFileUrl(new URL("../rehearsal.ts", import.meta.url)),
+        "--snapshot",
+        file,
+        "--inventory",
+        inventory,
+        "--require-actual-carry",
+        "--json",
+      ],
+      env: { CARGO_TARGET_DIR: dirname(dirname(build.binary)) },
+    }).output();
+    const report = JSON.parse(new TextDecoder().decode(result.stdout));
+    expect(report.actual.compared).toBe(false);
+    expect(report.synthetic.compared).toBe(true);
+    expect(result.code).toBe(1);
+  });
+
+  it("checks a two-part continuation and parent references through signed views within the topic limit", async () => {
     const root = Deno.makeTempDirSync();
     try {
       const file = join(root, "public.sqlite");
@@ -165,7 +210,7 @@ describe("rehearse()", () => {
       const thread = {
         title: size,
         author: size,
-        body: size,
+        body: { ...size, length: 65537 },
         comments: [{ author: size, body: { ...size, trimmed: true } }],
       };
       const fixture = await loadProbe(
@@ -180,6 +225,10 @@ describe("rehearse()", () => {
       });
       expect(report.synthetic).toBeUndefined();
       expect(report.actual.compared).toBe(true);
+      expect(report.actual.dispositions).toEqual({
+        topics: "compared",
+        comments: "compared",
+      });
       expect(report.actual.topics.carried).toBe(1);
       expect(report.actual.topics.reasons.limit).toBe(1);
       expect(report.actual.comments.carried).toBe(1);

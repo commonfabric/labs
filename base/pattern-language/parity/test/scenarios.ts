@@ -44,6 +44,7 @@ type Scenario = {
   signers: number[];
   seeds?: unknown[];
   profile?: string;
+  observeRoomKeys?: boolean;
   shared: State;
   personal: (actor: number) => State;
   steps: Step[];
@@ -857,6 +858,48 @@ function attachmentComposer(): Scenario {
   });
 }
 
+/** The group and the existing shared placement have the same heading. */
+function roomIdentity(): Scenario {
+  const { steps, after } = script();
+  const one = after(submit(" One "));
+  const room = after(click("# One"));
+  const created = after(submit("Greenhouse"));
+  const selected = after(click("# Greenhouse"), click("↗ Greenhouse", 1));
+  const switched = after(click("↗ Greenhouse"), click("# Greenhouse", 1));
+  const reopened = after(reload(), reload(1));
+  return {
+    ...conversation(steps, [], {
+      created(f) {
+        expect(buttons(f[one])).toContain("# One");
+        expect(buttons(f[room])).toContain("› # One");
+        expect(texts(f[room], "h2").at(-1)).toBe("One");
+        const original = ["studio", "dm", "garden"];
+        const catalog = [...original, "One", "Greenhouse"];
+        for (const actor of [0, 1]) {
+          expect(texts(f[one], "code", actor).slice(1)).toEqual([
+            ...original,
+            "One",
+          ]);
+          expect(texts(f[created], "code", actor).slice(1)).toEqual(catalog);
+        }
+        expect(texts(f[room], "code")[0]).toBe("One");
+        const checkpoints = [
+          [selected, ["Greenhouse", "garden"]],
+          [switched, ["garden", "Greenhouse"]],
+          [reopened, ["garden", "Greenhouse"]],
+        ] as const;
+        for (const [index, keys] of checkpoints) {
+          for (const [actor, key] of keys.entries()) {
+            expect(texts(f[index], "h2", actor).at(-1)).toBe("Greenhouse");
+            expect(texts(f[index], "code", actor)).toEqual([key, ...catalog]);
+          }
+        }
+      },
+    }),
+    observeRoomKeys: true,
+  };
+}
+
 /** Traces two independent readers of a catalog with three live providers. */
 function chat(): Scenario {
   const { steps, after } = script();
@@ -1168,11 +1211,6 @@ function chat(): Scenario {
         "# Two",
       ]);
       expect(bodies(f[two], 1)).toEqual(["Personal"]);
-    },
-    created(f) {
-      expect(buttons(f[one])).toContain("# One");
-      expect(buttons(f[room])).toContain("› # One");
-      expect(texts(f[room], "h2").at(-1)).toBe("One");
     },
     catalog(f) {
       expect(buttons(f[persisted]).slice(0, 6)).toEqual([
@@ -1641,7 +1679,7 @@ function topics(): Scenario {
 const workloads = new Map([
   ["apps/lunch-poll", [poll]],
   ["apps/topics", [topics]],
-  ["system/fabrichat", [chat, attachmentComposer]],
+  ["system/fabrichat", [chat, attachmentComposer, roomIdentity]],
   ["system/home", [home]],
 ]);
 
@@ -1665,6 +1703,17 @@ async function execute(s: Scenario, path: string, bin: string) {
   const modules = Object.fromEntries(
     s.files.map((file) => [file, source("patterns-row/" + path + "/" + file)]),
   );
+  // The shipped catalog uses room keys as addresses within a single instance.
+  // Expose the stored keys and the independent per-user selection to both
+  // routes in the identity trace. Keep the full conversation uninstrumented.
+  if (s.observeRoomKeys) {
+    modules[s.files[0]] = modules[s.files[0]].replace(
+      "<h4>Conversations</h4>",
+      `<h4>Conversations</h4>
+       <code>{s.current}</code>
+       {s.rooms.map((room) => <code>{room.key}</code>)}`,
+    );
+  }
   const evaluated = plain(s, modules);
   const lines = await run(bin, [], {
     entry: s.files[0],

@@ -39,6 +39,10 @@ jobs:
         working-directory: .
         run: deno task check-host-boundary
 
+      - name: 🧪 Check compiled row ruling markers
+        working-directory: .
+        run: deno task check-ruling-markers
+
       # Compare the PR merge commit with its base parent. Only the builds
       # depend on the paths listed under push, so every PR checks SERVER-6.
       - &core-changes
@@ -77,6 +81,11 @@ jobs:
       - name: Run native tests
         if: *build
         run: cargo test --locked --workspace
+
+      - name: 🧪 Check native pattern language table parity
+        if: *build
+        working-directory: .
+        run: deno test -A --frozen base/pattern-language/test/table-parity.test.ts --shuffle=$(deno task -q test-seed)
 
       - name: Compare both ABI builds and reject the UTF-16 mutant
         if: *build
