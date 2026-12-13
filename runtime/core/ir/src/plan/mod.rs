@@ -477,6 +477,7 @@ record! {
         result: TypeId,
         state: PlanTable<ParameterId, InputId>,
         exported_verb: Option<VerbId>,
+        bound: bool,
         effects: EffectSummary,
     }
 }

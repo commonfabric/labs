@@ -110,7 +110,7 @@ open.
 | `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
-| `event` | Client to server | A client event identifier, the instance and the verb, the owning row where the verb belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
+| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
 | `first` | Server to client | The answer to a `subscribe`: the plans the client lacks, the window's rows, the support rows, a filled change list, and the positions the rows are current at |
 | `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33 |
@@ -179,7 +179,7 @@ An event ends in one of five outcomes, and the client acts on each:
 | Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
 | `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
 | `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
-| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
+| `plan-changed` | The space moved to a new plan and the handler no longer admits the event, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
 
 - **CLIENT-24.** After a `busy` outcome the client waits the stated time and
   sends that event again, and after it every later event it had sent to the
@@ -213,8 +213,9 @@ A template holds:
 - _regions_, each of which switches between sub-templates on a value;
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
-- _event bindings_, each naming a verb and the expressions that compute its
-  arguments from the row the binding sits in;
+- _event bindings_, each naming a handler, a verb reference, or a field
+  reference (LANG-56), and the expressions that compute its arguments
+  from the row the binding sits in;
 - _applications_ of other patterns, each resolved to that pattern's plan with
   its inputs bound.
 
@@ -283,8 +284,9 @@ instance of the sub-pattern's template per item.
   relation by that identity and is never kept in the element.
 - **CLIENT-38.** State follows the row through a reorder, through leaving and
   entering the window, and through a remount.
-- **CLIENT-39.** An event from an item names the verb and the owning row. Two
-  items of one list that bind the same verb send events for different rows.
+- **CLIENT-39.** An event from an item names the handler and the owning row.
+  Two items of one list that bind the same handler send events for
+  different rows.
 - **CLIENT-40.** A session draft of an item is a row in the session
   partition, keyed by the site and the owning row. A trusted action's
   bindings in an item belong to that item's row.
@@ -304,7 +306,7 @@ the only source of confirmed state.
 - **CLIENT-42.** Confirmed rows change only when a `frame` is applied. A
   prediction never writes to them, so a refusal cannot leave them wrong.
 - **CLIENT-43.** A gesture enters the core as one event. The core gives it a
-  client event identifier and runs the verb's handler: the same function, by
+  client event identifier and runs the event's handler: the same function, by
   the same hash, through the same executor as the server. The handler reads
   the _visible state_, which is the confirmed rows with the writes of every
   earlier pending event applied in order.
@@ -399,7 +401,10 @@ Session-scope rows are held by the client and are never written to the
 server's durable store (DATA-24).
 
 - **CLIENT-52.** A handler that writes only session-scope rows runs on the
-  client, and its result is final there. Nothing is sent.
+  client, and its result is final there. Nothing is sent. Where a handler
+  runs follows from the scopes of the rows it writes and from nothing
+  else: a bound handler that the pattern does not return is sent as a
+  verb is when it writes a row of another scope.
 - **CLIENT-53.** A handler that reads session-scope rows and writes rows of
   another scope runs on the client as a prediction and on the server for the
   commit. The plan lists the session-scope fields the handler reads, and the
@@ -708,7 +713,9 @@ process, with the registered `cf-*` components.
 - **T-CLIENT-13. Scopes on screen.** Two tabs of one person and a second
   person: a draft stays in its tab, a preference follows the person to the
   other tab, a send clears the draft, a refused send returns it, and the
-  server's database holds no session-scope row.
+  server's database holds no session-scope row. A button bound to a
+  handler that the pattern does not return, which writes a shared field,
+  commits on the server and reaches the second person.
 - **T-CLIENT-14. The session's principal.** An event whose body names another
   principal, sent from the browser host and from each page that ships with
   the runtime, runs as the session's principal or is refused.

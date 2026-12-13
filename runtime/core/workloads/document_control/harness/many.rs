@@ -184,7 +184,7 @@ impl Chain {
     ) -> EventOutcome {
         let target = EventTarget {
             instance: ADA,
-            verb: 1,
+            handler: 1,
             owning_row: None,
         };
         let Admission::New(event) = space.admit(PrincipalId(ADA), target, retry, n).unwrap() else {
@@ -244,7 +244,7 @@ impl Chain {
             principal: ADA,
             target: EventTarget {
                 instance: ADA,
-                verb: 1,
+                handler: 1,
                 owning_row: None,
             },
             plan: executable_hash(&self.db[1].layout.plan).unwrap().0,

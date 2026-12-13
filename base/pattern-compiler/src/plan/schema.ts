@@ -1420,6 +1420,7 @@ const handlerDef = record({
   result: u32,
   state: map(u32, u32),
   exportedVerb: option(u32),
+  bound: bool,
   effects: effectSummary,
 });
 

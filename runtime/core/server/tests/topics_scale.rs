@@ -49,11 +49,11 @@ fn record(fields: impl IntoIterator<Item = Value>) -> Datum {
 async fn send(
     socket: &mut Socket,
     hash: PlanHash,
-    verb: VerbId,
+    handler: HandlerId,
     sequence: u32,
     argument: Value,
 ) -> (Vec<Id>, Vec<SubscriptionDelta>) {
-    submit(socket, hash, verb, sequence, |event| {
+    submit(socket, hash, handler, sequence, |event| {
         event.arguments.insert(0, datum(argument));
     })
     .await
@@ -62,7 +62,7 @@ async fn send(
 async fn submit(
     socket: &mut Socket,
     hash: PlanHash,
-    verb: VerbId,
+    handler: HandlerId,
     sequence: u32,
     prepare: impl FnOnce(&mut Event),
 ) -> (Vec<Id>, Vec<SubscriptionDelta>) {
@@ -71,7 +71,7 @@ async fn submit(
         id: sequence.to_le_bytes().to_vec(),
         space: vec![1; 32],
         instance: hash.0.to_vec(),
-        verb,
+        handler,
         target: None,
         causes: Default::default(),
         session_values: Default::default(),
@@ -145,7 +145,10 @@ async fn exercise() {
     );
     let lock = &compiled.updated_lock;
     let relation = RelationId(lock.relations.active["entry#Topics.topics"]);
-    let verb = |name: &str| VerbId(lock.exports.active[&format!("verb:entry#Topics.{name}")]);
+    let handler = |name: &str| {
+        plan.interface.verbs[&VerbId(lock.exports.active[&format!("verb:entry#Topics.{name}")])]
+            .handler
+    };
     let mut inputs = vec![];
     for (name, r) in &lock.relations.active {
         if let Some((path, _)) = name.split_once('/') {
@@ -209,7 +212,7 @@ async fn exercise() {
         let (batch, _) = send(
             &mut importer,
             hash,
-            verb("file"),
+            handler("file"),
             start as u32,
             Value::Array(rows),
         )
@@ -234,7 +237,7 @@ async fn exercise() {
         let (batch, _) = send(
             &mut importer,
             hash,
-            verb("comment"),
+            handler("comment"),
             (COUNT + i) as u32,
             Value::Array(rows),
         )
@@ -248,7 +251,7 @@ async fn exercise() {
         let (_, deltas) = send(
             &mut reader,
             hash,
-            verb("selectTopic"),
+            handler("selectTopic"),
             (2 * COUNT + i) as u32,
             Value::Number(Number::new(number as f64)),
         )
@@ -276,6 +279,7 @@ async fn exercise() {
     let partition = u32::from_le_bytes(principal[..4].try_into().unwrap()).max(1);
     let row = client::session_key(&plan, RelationId(relation), partition);
     let (_, deltas) = submit(&mut reader, hash, client::views::REFRESH, 9000, |event| {
+        event.target = Some(client::Target::Refresh);
         for (name, value) in [
             ("mode", Value::Enum(1)),
             ("needle", Value::Text("1234".into())),

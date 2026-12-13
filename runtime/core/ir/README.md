@@ -164,6 +164,11 @@ sends the event to the resolved verb. A writable field target directs the write
 to the resolved field. These are the reference destinations in LANG-56 and
 DATA-79.
 
+Each handler encodes its `bound` boolean immediately after `exported_verb`. The
+verifier derives the mark from template event targets and verb references. A
+handler can have either mark, both, or neither. Only exported handlers appear in
+the public verb interface.
+
 ## Row identities
 
 The [identity codec and test vectors](vectors/identity/README.md) describe the

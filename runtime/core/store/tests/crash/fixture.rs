@@ -29,7 +29,7 @@ pub(super) const RELATION: RelationKey = RelationKey {
 pub(super) const PRINCIPAL: PrincipalId = PrincipalId([1; 32]);
 pub(super) const TARGET: EventTarget = EventTarget {
     instance: [2; 32],
-    verb: 3,
+    handler: 3,
     owning_row: None,
 };
 

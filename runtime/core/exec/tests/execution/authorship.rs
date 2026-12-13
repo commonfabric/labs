@@ -104,6 +104,7 @@ fn authored_plan(writers: &[HandlerId]) -> ExecutablePlan {
         let mut f = plan.functions[1].clone();
         let mut h = plan.handlers[&HANDLER].clone();
         h.exported_verb = None;
+        h.bound = false;
         h.argument_row_type = record;
         f.effects = Default::default();
         f.body.parameters = vec![record];

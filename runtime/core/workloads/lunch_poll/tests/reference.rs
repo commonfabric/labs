@@ -361,7 +361,7 @@ impl ReferenceSubject {
         for request in requests {
             let target = EventTarget {
                 instance: hash,
-                verb: verb(&request.action),
+                handler: handler(&request.action),
                 owning_row: None,
             };
             let retry_key = request.retry_key.map(|key| key.to_le_bytes().to_vec());
@@ -380,9 +380,9 @@ impl ReferenceSubject {
                     input_order.push(ingress);
                     by_ingress.insert(ingress, request);
                     // QueuedEvent takes the wire target. EventAdmission takes the
-                    // typed form of the same space-wide (instance, verb) target.
+                    // typed form of the same space-wide (instance, handler) target.
                     let mut wire_target = target.instance.to_vec();
-                    wire_target.extend(target.verb.to_le_bytes());
+                    wire_target.extend(target.handler.to_le_bytes());
                     queued.push(QueuedEvent {
                         ingress,
                         principal: event.principal().0,
@@ -1278,7 +1278,7 @@ fn number(record: &BTreeMap<u32, Datum>, field: FieldId) -> i64 {
     value
 }
 
-fn verb(action: &Action) -> u32 {
+fn handler(action: &Action) -> u32 {
     match action {
         Action::Join => 1,
         Action::Leave => 2,

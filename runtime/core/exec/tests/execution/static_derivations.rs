@@ -551,7 +551,7 @@ fn replay(
         payload: Default::default(),
     };
     let submitted = browser.submit(gesture, 0.0).map(|s| {
-        assert_eq!(s.event.unwrap().verb, VerbId(0));
+        assert_eq!(s.event.unwrap().handler, HANDLER);
         s.render.changes
     });
     assert_eq!(submitted.is_err(), exhausted, "{case:?} {submitted:?}");

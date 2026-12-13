@@ -170,7 +170,7 @@ pub(super) fn event_target(event: &EventMessage) -> Option<EventTarget> {
     };
     Some(EventTarget {
         instance: event.instance.as_slice().try_into().ok()?,
-        verb: event.verb,
+        handler: event.handler,
         owning_row,
     })
 }

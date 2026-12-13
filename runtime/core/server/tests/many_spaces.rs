@@ -150,7 +150,7 @@ fn event(kind: u8, fuel: u64) -> Event {
         PrincipalId(id(1)),
         EventTarget {
             instance: id(1),
-            verb: kind.into(),
+            handler: kind.into(),
             owning_row: None,
         },
         EventInput {

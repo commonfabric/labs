@@ -603,10 +603,10 @@ fn viewer_class_parity_and_join_recompute_after_either_space_parks() {
     }
 }
 
-fn target(verb: u32) -> EventTarget {
+fn target(handler: u32) -> EventTarget {
     EventTarget {
         instance: [3; 32],
-        verb,
+        handler,
         owning_row: None,
     }
 }
@@ -637,10 +637,10 @@ fn rule(mode: RuleMode) -> Rule {
     }
 }
 
-fn action(verb: u32, n: u32) -> Action {
+fn action(handler: u32, n: u32) -> Action {
     Action {
         principal: [7; 32],
-        target: target(verb),
+        target: target(handler),
         plan: [9; 32],
         arguments: vec![],
         seed: id(n),
@@ -681,9 +681,9 @@ impl Host for TestHost {
         fuel: &mut Fuel,
     ) -> binding::Result<EventOverlay> {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![1]));
-        let verb = u32::from_le_bytes(event.target[32..36].try_into().unwrap());
+        let handler = u32::from_le_bytes(event.target[32..36].try_into().unwrap());
         let n = u32::from_be_bytes(event.random_seed[..4].try_into().unwrap());
-        self.handlers.borrow_mut().push((event.ingress, verb));
+        self.handlers.borrow_mut().push((event.ingress, handler));
         let mut output = row(n, 1);
         if let Some(h) = h {
             if h.ticket.source != h.destination {
@@ -709,7 +709,7 @@ impl Host for TestHost {
                 output.fields.insert(9, Stored::Int(count + 1));
             }
         }
-        match verb {
+        match handler {
             2 => overlay.deletes.push((REL, id(n))),
             3 => overlay.upserts.push((OTHER, output)),
             4 => {

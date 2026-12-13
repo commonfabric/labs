@@ -467,6 +467,7 @@ fn initial_projection_withholds_private_component_values_and_keeps_public_text()
     hole.sink = SinkClass::ComponentProperty {
         property: "value".into(),
     };
+    plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
     template.root = TemplateNode::Component {
         component: "cf-input".into(),
         properties: [("value".into(), Attribute::Hole { hole: HoleId(0) })].into(),

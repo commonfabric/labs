@@ -196,6 +196,7 @@ pub fn plans() -> [ExecutablePlan; 2] {
             sink: SinkClass::Text,
         },
     );
+    parent.handlers.get_mut(&HANDLER).unwrap().bound = false;
     template.root = TemplateNode::MemberView {
         member: HoleId(0),
         interface: CONTRACT,

@@ -26,7 +26,10 @@ use crate::{
     HostResult,
     auth::did,
     http::PlanAssets,
-    protocol::{FirstMessage, Outcome, Refusal, ServerMessage, SubscribeMessage, WindowMessage},
+    protocol::{
+        EventMessage, FirstMessage, Outcome, Refusal, ServerMessage, SubscribeMessage,
+        WindowMessage,
+    },
     queue::{
         AdmittedRequest, BatchDelivery, CoreRead, EventInput, EventPreparer, FrameDelivery,
         SpaceCore, SpaceResources, ViewReply,
@@ -552,6 +555,10 @@ fn window(request: &crate::protocol::ViewWindow) -> HostResult<ViewWindow> {
     })
 }
 
+fn is_refresh(message: &EventMessage) -> bool {
+    HandlerId(message.handler) == views::REFRESH && message.arguments.is_empty()
+}
+
 impl BrowserBindings {
     fn report_event(
         &self,
@@ -565,7 +572,7 @@ impl BrowserBindings {
                 .find(|d| d.subscription.plan == hash || d.children.contains(&hash))
                 .map(|d| d.subscription.view)
         });
-        let phase = if VerbId(request.target.verb) == views::REFRESH {
+        let phase = if is_refresh(&request.message) {
             "editor"
         } else {
             "event"
@@ -593,7 +600,7 @@ impl BrowserBindings {
                 Failure::new("validate", commonfabric_core_exec::Refusal::InvalidInput),
             )
         };
-        if request.rule.is_none() && VerbId(request.target.verb) == views::REFRESH {
+        if request.rule.is_none() && is_refresh(&request.message) {
             let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
             let Some(peer) = self.peers.get(&actor.id) else {
                 return Ok(invalid("unknown session"));
@@ -648,7 +655,7 @@ impl BrowserBindings {
         let rule = request.rule.map(|id| &plan.rules[&id]);
         let handler = match rule {
             Some(rule) => rule.handler,
-            None => plan.interface.verbs[&VerbId(request.target.verb)].handler,
+            None => HandlerId(request.target.handler),
         };
         let message = &request.message;
         let mut resolved = BTreeMap::new();
@@ -739,16 +746,6 @@ impl BrowserBindings {
                 return Ok(invalid("undeclared session input"));
             }
         }
-        let supplied_fields = values.keys().cloned().collect::<BTreeSet<_>>();
-        let mut previous = Vec::new();
-        for ((row, field), value) in values {
-            let fields = &mut world
-                .rows
-                .get_mut(&row)
-                .ok_or("Missing session row")?
-                .fields;
-            previous.push((row, field, fields.insert(field, value)));
-        }
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let allocations = Default::default();
@@ -761,6 +758,7 @@ impl BrowserBindings {
             &authority,
         );
         evaluator.allocations = Some(&allocations);
+        evaluator.session_inputs = Some(&values);
         let mut fuel = request.fuel();
         let event = if let Some(rule) = rule {
             let mut counters = Default::default();
@@ -795,18 +793,6 @@ impl BrowserBindings {
             .and_then(|()| {
                 evaluator.run_handler(handler, args, request.ingress(), dictionary, fuel)
             });
-        for (row, field, value) in previous {
-            let fields = &mut world
-                .rows
-                .get_mut(&row)
-                .ok_or("Missing session row")?
-                .fields;
-            if let Some(value) = value {
-                fields.insert(field, value);
-            } else {
-                fields.remove(&field);
-            }
-        }
         let mut run = match execution {
             Ok(run) => run,
             Err(commonfabric_core_exec::Refusal::Missing)
@@ -819,8 +805,7 @@ impl BrowserBindings {
             Err(error) => return Ok(declined("refused", Failure::new("run_handler", error))),
         };
         if run.observations.fields.keys().any(|key| {
-            plan.relations[&key.0.relation].scope == Scope::PerSession
-                && !supplied_fields.contains(key)
+            plan.relations[&key.0.relation].scope == Scope::PerSession && !values.contains_key(key)
         }) {
             return Ok(invalid("missing session input"));
         }
@@ -1407,10 +1392,10 @@ impl Bindings for BrowserBindings {
                     demand::collections(plan, plan.queries[&rule.query].inputs.iter().cloned()),
                 )?;
                 rule.handler
-            } else if VerbId(event.target.verb) == views::REFRESH {
+            } else if is_refresh(&event.message) {
                 continue;
             } else {
-                plan.interface.verbs[&VerbId(event.target.verb)].handler
+                HandlerId(event.target.handler)
             };
             pending.push((hash, handler));
         }
@@ -1479,22 +1464,16 @@ impl Bindings for BrowserBindings {
             let hash = PlanHash(plan_hash);
             let verified = assets.instance(hash)?.installed.verified();
             if assets.root(hash).is_none()
-                && (!supplied.contains_key(&actor.principal.0)
-                    || VerbId(message.verb) == views::REFRESH)
+                && (!supplied.contains_key(&actor.principal.0) || is_refresh(message))
             {
                 return None;
             }
-            if VerbId(message.verb) == views::REFRESH {
+            if is_refresh(message) {
                 if message.evidence.is_some()
                     || message.owning_row.is_some()
                     || !message.dependencies.is_empty()
-                    || message.arguments != [0; 4]
                     || message.session_values.len() > 65536
-                    || verified
-                        .executable()
-                        .interface
-                        .verbs
-                        .contains_key(&views::REFRESH)
+                    || message.session_values.is_empty()
                 {
                     return None;
                 }
@@ -1504,11 +1483,7 @@ impl Bindings for BrowserBindings {
                     fuel: NonZeroU64::new(1)?,
                 });
             }
-            verified
-                .executable()
-                .interface
-                .verbs
-                .get(&VerbId(message.verb))?;
+            verified.session_handler(HandlerId(message.handler))?;
             if message.evidence.is_some() {
                 return None;
             }
@@ -1690,9 +1665,7 @@ impl Bindings for BrowserBindings {
             // A session-only write has no effects on another viewer.
             if report.changed.is_empty()
                 && !replies.contains_key(&id)
-                && events
-                    .iter()
-                    .all(|event| VerbId(event.target.verb) == views::REFRESH)
+                && events.iter().all(|event| is_refresh(&event.message))
             {
                 continue;
             }

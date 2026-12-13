@@ -332,9 +332,14 @@ application sites and member handles against the installed plans, including
 plans arriving with a later frame. A member without the requested exported view
 receives a `Minimum` command carrying the reader's text field. The renderer
 inserts a text node at the anchor. List moves preserve the mounted subtree.
-Removal retires its listeners and event targets. Child handlers can update
-session state and their own bound user fields in the browser session. The host
-does not persist library writes.
+Removal retires its listeners and event targets.
+
+A direct gesture names the handler in its instance's plan. Session-only edits
+run locally. The browser can refresh a remote view that depends on changed
+session fields without invoking a handler on the server. Shared and per-user
+edits go to the server even when the handler has no public verb. For mixed
+writes the browser keeps predicted session edits pending until the server
+commits them or a refusal restores the previous values.
 
 ## Applying changes
 

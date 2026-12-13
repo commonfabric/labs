@@ -149,12 +149,12 @@ pub fn complete_internal(
 }
 
 impl EventTarget {
-    /// Encodes the instance, little-endian verb, and optional owning row.
+    /// Encodes the instance, little-endian handler, and optional owning row.
     /// The length distinguishes the two canonical forms.
     pub fn encode(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(if self.owning_row.is_some() { 68 } else { 36 });
         bytes.extend_from_slice(&self.instance);
-        bytes.extend_from_slice(&self.verb.to_le_bytes());
+        bytes.extend_from_slice(&self.handler.to_le_bytes());
         if let Some(owner) = self.owning_row {
             bytes.extend_from_slice(&owner);
         }
@@ -175,10 +175,10 @@ impl EventTarget {
                 check: "The target instance must contain 32 bytes",
             });
         };
-        let Some((verb, rest)) = rest.split_first_chunk::<4>() else {
+        let Some((handler, rest)) = rest.split_first_chunk::<4>() else {
             return Err(Error::BlobDecode {
                 offset: bytes.len(),
-                check: "The target verb must contain four bytes",
+                check: "The target handler must contain four bytes",
             });
         };
         let owning_row = match rest {
@@ -190,7 +190,7 @@ impl EventTarget {
         };
         Ok(Self {
             instance: *instance,
-            verb: u32::from_le_bytes(*verb),
+            handler: u32::from_le_bytes(*handler),
             owning_row,
         })
     }

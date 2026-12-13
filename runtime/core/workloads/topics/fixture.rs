@@ -355,7 +355,7 @@ impl Engine {
                 };
                 let target = EventTarget {
                     instance: [3; 32],
-                    verb: action.handler.0,
+                    handler: action.handler.0,
                     owning_row: None,
                 };
                 let Admission::New(admitted) = live

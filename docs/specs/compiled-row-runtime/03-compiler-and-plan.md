@@ -195,7 +195,7 @@ struct Plan {
 | Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
 | Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
-| Handlers | For each handler: its function, its event and result types, its state references, whether it is an exported verb, and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
+| Handlers | For each handler: its function, its event and result types, its state references, whether it is an exported verb, whether it is bound (PLAN-97), and its declared reads, writes, creations, effects, and sends | The sequencer, the verifier |
 | Rules | For each rule: its trigger query, its handler, whether it fires for every occurrence or for the latest state, its principal, and its budget | The rule engine |
 | Effect nodes | For each effect: the sink's name, the request function, the response type, whether it is repeatable, and the handler that receives the response | The outbox |
 | Templates | Element trees with holes, regions, keyed lists, component bindings, and event bindings. Each event binding lists the lookups its handler performs, the session-scope fields it reads, and whether it can be predicted ([CLIENT-49](09-client-and-rendering.md) to CLIENT-53). | The client, the server when it fills a first frame, and the verifier (CORE-101) |
@@ -227,8 +227,19 @@ struct Plan {
 - **PLAN-17.** There is one representation of a view, the template, and the
   server and the client both read it.
 - **PLAN-18.** Every event binding in a template names a handler that is in
-  the plan, with arguments whose types match the handler's event type. A
-  binding to a handler that is not in the plan is a compile error.
+  the plan, a verb reference among the view's values, or a field reference
+  (LANG-56), with arguments whose types match the event type of what it
+  names. A binding to a handler that is not in the plan is a compile
+  error.
+- **PLAN-97.** A handler's entry is marked _bound_ exactly when an event
+  binding of the plan's templates names the handler, or the plan gives
+  the handler out as a verb reference (DATA-79). The mark is separate
+  from the mark of an exported verb, and a handler may have both, one, or
+  neither. The verifier computes the mark from the templates and the
+  functions, and rejects a plan whose stated mark differs. There is no
+  second table of handlers that a view may fire and no second kind of
+  identifier for them: an event names a handler of the instance's plan,
+  and the two marks say who may send to it (CORE-108).
 - **PLAN-19.** A plan refers to another plan only by hash, in a sub-plan
   use. Installing a plan installs the plans it uses. The same sub-plan used
   at two sites is stored once.
@@ -900,8 +911,10 @@ rewrite of those patterns is.
 - **T-PLAN-9. Views.** An unresolved component, an unsupported event
   attribute, a handler with a block body, and a style object each compile
   completely or fail with an error. Every event binding in every emitted
-  template names a handler in the plan. The server's first frame and the
-  client's rendering of one template show the same elements.
+  template names a handler in the plan, a verb reference, or a field
+  reference, and each handler so named is marked bound. The server's
+  first frame and the client's rendering of one template show the same
+  elements.
 - **T-PLAN-10. Policy and labels.** For each CFC authoring type, a fixture
   compiles to the expected canonical policy. A policy through an unresolved
   constant fails. Each query's membership derivation includes the labels of

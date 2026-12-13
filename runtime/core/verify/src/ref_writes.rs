@@ -237,6 +237,7 @@ mod tests {
                     result: unit,
                     state: [(PARAM, INPUT)].into(),
                     exported_verb: None,
+                    bound: false,
                     effects,
                 },
             )]

@@ -52,7 +52,7 @@ export interface EventMessage {
   readonly clientEventId: string;
   readonly space: string;
   readonly instance: string;
-  readonly verb: number;
+  readonly handler: number;
   /** Core-assigned creation time retained unchanged across retries. */
   readonly createdAtMs: number;
   readonly owningRow?: Bytes;

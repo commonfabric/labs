@@ -289,7 +289,7 @@ instance per row (D8).
   state row that does not exist reads as the declared defaults. A collection
   whose rows have no local state stores nothing for them.
 - **DATA-38.** The sub-pattern's handlers take the owning row as an argument
-  the runtime supplies. An event names the verb and the owning row.
+  the runtime supplies. An event names the handler and the owning row.
 - **DATA-39.** The sub-pattern's derived values are columns of a join
   between the collection and the state relation, evaluated for the rows in
   the window.

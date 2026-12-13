@@ -97,7 +97,7 @@ export function resolveBoundHandler(
 /** Builds handler entries and their complete declarations before publishing a plan. */
 export function lowerHandlers(
   context: HandlerLowerContext,
-): LowerResult<ReadonlyMap<HandlerId, HandlerDef>> {
+): LowerResult<Map<HandlerId, HandlerDef>> {
   const diagnostics: LowerDiagnostic[] = [];
   try {
     const { declarations, expressions, pattern } = context;
@@ -371,6 +371,7 @@ function lowerWithState(
       result,
       state,
       exportedVerb,
+      bound: false,
       effects: lowered.value.effects,
     },
     diagnostics: lowered.diagnostics,
@@ -466,9 +467,11 @@ export function handlerRoute(
       return "the handler needs rows beyond its bound inputs and support lookups";
     }
   };
-  const confirmedReason = reason();
+  const local = !external && !unknownWrite && writes.size > 0 &&
+    [...writes].every(session);
+  const confirmedReason = local ? undefined : reason();
   return {
-    local: !confirmedReason && writes.size > 0 && [...writes].every(session),
+    local,
     sessionReads: new Set(sessionReads.values()),
     writtenInputs,
     confirmedReason,

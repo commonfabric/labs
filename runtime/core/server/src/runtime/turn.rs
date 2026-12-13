@@ -328,7 +328,7 @@ mod tests {
                 PrincipalId([1; 32]),
                 EventTarget {
                     instance: [1; 32],
-                    verb: 1,
+                    handler: 1,
                     owning_row: None,
                 },
                 EventInput {

@@ -44,7 +44,7 @@ describe("protocol", () => {
       clientEventId: "00d8",
       space: "0100",
       instance: "0080",
-      verb: 3,
+      handler: 3,
       createdAtMs: 12.5,
       owningRow: bytes,
       arguments: bytes,

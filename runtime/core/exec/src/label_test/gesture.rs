@@ -12,7 +12,7 @@ pub fn message(event: &AdmittedEvent, reference: [u8; 32]) -> Vec<u8> {
     bytes.extend_from_slice(&event.principal().0);
     bytes.extend_from_slice(&event.ingress().to_be_bytes());
     bytes.extend_from_slice(&event.target().instance);
-    bytes.extend_from_slice(&event.target().verb.to_be_bytes());
+    bytes.extend_from_slice(&event.target().handler.to_be_bytes());
     if let Some(owner) = event.target().owning_row {
         bytes.extend_from_slice(&owner);
     }

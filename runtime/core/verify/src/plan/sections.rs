@@ -12,6 +12,7 @@ impl Schema<'_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub fn bindings_and_templates(&self) -> Check<editors::Editors> {
         let mut editors = editors::Editors::default();
+        let mut bound = PlanKeys::new();
         self.exports()?;
         for sub in self.plan.sub_plans.values() {
             let row = match sub.mode {
@@ -22,7 +23,7 @@ impl Schema<'_> {
                     Some(query.output.row_type)
                 }
             };
-            self.sub_bindings(sub, &sub.bindings, row)?;
+            self.sub_bindings(sub, &sub.bindings, row, &mut bound)?;
         }
         for template in self.plan.templates.values() {
             let view = self.view(template.view)?;
@@ -38,7 +39,14 @@ impl Schema<'_> {
                 &template.root,
                 view.row_type,
                 &mut editors,
+                &mut bound,
                 &mut PlanTable::new(),
+            )?;
+        }
+        for (&id, handler) in &self.plan.handlers {
+            require(
+                handler.bound == bound.contains(&id),
+                InvalidBoundHandler(id),
             )?;
         }
         editors.finish();
@@ -165,6 +173,7 @@ impl Schema<'_> {
         sub: &SubPlanUse,
         bindings: &PlanTable<InputId, Binding>,
         row: Option<TypeId>,
+        bound: &mut PlanKeys<HandlerId>,
     ) -> Check {
         match sub.target {
             SubPlanTarget::Reference { interface } => {
@@ -175,21 +184,26 @@ impl Schema<'_> {
                         .get(&ExportFieldId(id.0))
                         .ok_or(UnknownInput(id))?
                         .ty;
-                    self.binding_type(self.binding(binding, row)?, expected)?;
+                    self.binding_type(self.binding(binding, row, bound)?, expected)?;
                 }
             }
             SubPlanTarget::Plan { hash } => {
                 let remote = self.imported(hash)?;
                 for (&id, binding) in bindings {
                     let expected = remote.inputs.get(&id).ok_or(UnknownInput(id))?;
-                    self.import_type(self.binding(binding, row)?, remote, expected.ty)?;
+                    self.import_type(self.binding(binding, row, bound)?, remote, expected.ty)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn binding(&self, binding: &Binding, row: Option<TypeId>) -> Check<TypeId> {
+    fn binding(
+        &self,
+        binding: &Binding,
+        row: Option<TypeId>,
+        bound: &mut PlanKeys<HandlerId>,
+    ) -> Check<TypeId> {
         let ty = match binding {
             Binding::Input { input } => self.input(*input)?.ty,
             Binding::Constant { constant } => self.value_constant(*constant)?,
@@ -234,7 +248,7 @@ impl Schema<'_> {
                     if let Some(binding) = captured.get(&parameter.id) {
                         require(
                             parameter.source == ParameterSource::Caller
-                                && self.binding(binding, row)? == parameter.ty,
+                                && self.binding(binding, row, bound)? == parameter.ty,
                             InvalidBinding,
                         )?;
                     } else if parameter.source == ParameterSource::Caller {
@@ -250,6 +264,7 @@ impl Schema<'_> {
                 self.signature_ref(&unbound, query.output.row_type, false)?
             }
             Binding::Verb { handler, state } => {
+                bound.insert(*handler);
                 let handler = self.handler(*handler)?;
                 require(state.len() == handler.state.len(), InvalidBinding)?;
                 for (&parameter, binding) in state {
@@ -258,7 +273,7 @@ impl Schema<'_> {
                         .get(&parameter)
                         .ok_or(UnknownParameter(parameter))?;
                     require(
-                        self.binding(binding, row)? == self.input(input)?.ty,
+                        self.binding(binding, row, bound)? == self.input(input)?.ty,
                         InvalidBinding,
                     )?;
                 }
@@ -343,6 +358,7 @@ impl Schema<'_> {
         node: &TemplateNode,
         row: TypeId,
         editors: &mut editors::Editors,
+        bound: &mut PlanKeys<HandlerId>,
         attributes_by_hole: &mut PlanTable<HoleId, bool>,
     ) -> Check {
         match node {
@@ -361,7 +377,7 @@ impl Schema<'_> {
                 ..
             } => {
                 for event in events.values() {
-                    self.event_binding(template, event, row)?;
+                    self.event_binding(template, event, row, bound)?;
                 }
                 let editor = self.editor(node);
                 let native = node.uses_native_properties();
@@ -422,12 +438,12 @@ impl Schema<'_> {
                     }
                 }
                 for child in children {
-                    self.template_node(template, child, row, editors, attributes_by_hole)?;
+                    self.template_node(template, child, row, editors, bound, attributes_by_hole)?;
                 }
             }
             TemplateNode::Fragment { children } => {
                 for child in children {
-                    self.template_node(template, child, row, editors, attributes_by_hole)?;
+                    self.template_node(template, child, row, editors, bound, attributes_by_hole)?;
                 }
             }
             TemplateNode::Text { .. } => {}
@@ -474,7 +490,7 @@ impl Schema<'_> {
                 require(*key != ElementIdentity::Untraced, QueryIdentity)?;
             }
             TemplateNode::Application { sub_plan, bindings } => {
-                self.sub_bindings(self.sub_plan(*sub_plan)?, bindings, Some(row))?
+                self.sub_bindings(self.sub_plan(*sub_plan)?, bindings, Some(row), bound)?
             }
             TemplateNode::MemberView {
                 member,
@@ -506,10 +522,17 @@ impl Schema<'_> {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn event_binding(&self, template: &TemplateDef, event: &EventBinding, row: TypeId) -> Check {
+    fn event_binding(
+        &self,
+        template: &TemplateDef,
+        event: &EventBinding,
+        row: TypeId,
+        bound: &mut PlanKeys<HandlerId>,
+    ) -> Check {
         let argument = self.row(event.argument_row_type)?;
         let handler = match &event.target {
             EventBindingTarget::Handler { handler } => {
+                bound.insert(*handler);
                 let handler = self.handler(*handler)?;
                 require(
                     handler.argument_row_type == event.argument_row_type,
@@ -519,7 +542,7 @@ impl Schema<'_> {
             }
             EventBindingTarget::VerbRef { reference } => {
                 let RefKind::Verb { signature } =
-                    self.reference(self.binding(reference, Some(row))?)?
+                    self.reference(self.binding(reference, Some(row), bound)?)?
                 else {
                     return Err(InvalidReferenceKind);
                 };
@@ -534,7 +557,7 @@ impl Schema<'_> {
             }
             EventBindingTarget::FieldRef { reference } => {
                 let RefKind::Writable { row_type, field } =
-                    self.reference(self.binding(reference, Some(row))?)?
+                    self.reference(self.binding(reference, Some(row), bound)?)?
                 else {
                     return Err(InvalidReferenceKind);
                 };

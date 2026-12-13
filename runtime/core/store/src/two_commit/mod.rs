@@ -115,7 +115,7 @@ impl Handoff {
                     label,
                     self.principal,
                     self.target.instance,
-                    self.target.verb,
+                    self.target.handler,
                     self.target.owning_row,
                     self.plan,
                 ],
@@ -268,7 +268,7 @@ impl<'a> Space<'a> {
                 principal: r.get(6)?,
                 target: EventTarget {
                     instance: r.get(7)?,
-                    verb: r.get(8)?,
+                    handler: r.get(8)?,
                     owning_row: r.get(9)?,
                 },
                 plan: r.get(10)?,

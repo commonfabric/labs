@@ -164,7 +164,7 @@ that `abi` defines.
 
 | Entry point | Arguments | Result |
 | --- | --- | --- |
-| `install_plan` | The bytes of a plan | The plan's hash and a handle for each function, view, and handler it exports. Or a rejection that names the verifier's rule and the location in the plan. |
+| `install_plan` | The bytes of a plan | The plan's hash and a handle for each function and view it exports and for each handler that is an exported verb or is bound. Or a rejection that names the verifier's rule and the location in the plan. |
 | `open_space` | A space identifier and a storage handle. For a new space, also entropy for the space's secret. | A space handle and the space's sequenced and durable positions. A space that was parked is woken, as [Store and commit](06-store-and-commit.md) defines. |
 | `submit` | A space handle, the current time, and a batch of events. Each event carries the session it arrived on with that session's authenticated principal, its target (an instance and a handler), its arguments, an optional retry key, and any evidence. | One outcome per event: committed with its position, refused, or faulted with a code. Each outcome is already filtered to what its session may observe. Also the messages the host is to send: outbox entries and messages to other spaces. |
 | `read` | A space handle, a session with its principal, a handle of an exported view, parameters, a window, and optionally a position | The rows of the window as one batch of columns, with the position they were read at. Or a refusal. |
@@ -197,6 +197,14 @@ that `abi` defines.
   authenticated as, which the host attaches. The core rejects an event whose
   arguments name a principal for the handler to act as
   ([Labels and policy](08-labels-and-policy.md), LABEL-24).
+- **CORE-108.** `submit` refuses an event whose target is a handler that
+  is neither an exported verb nor bound (PLAN-97) in the plan of the
+  instance it names. The refusal is made before any function runs and is
+  the refusal an event to an unknown handler gets. Such a handler is run
+  only by a send from a handler of its own plan, by a rule, or by
+  `deliver`. An event to a bound handler is admitted and checked as an
+  event to a verb is: the binding it came through proves nothing about
+  its arguments or its sender.
 - **CORE-27.** On the server, `read` and `subscribe` may be called from any
   thread, and they read a snapshot without waiting for the sequencer.
   `submit`, `deliver`, and `park` for one space are called by that space's
@@ -776,12 +784,16 @@ which CORE-20, CORE-21, and CORE-61 remove.
   to a slot of another type, a layout with reordered slots, a handler whose
   body writes a relation it does not declare, a function with one parameter
   more than its entry states, a label derivation narrower than the
-  conservative join, and an event binding whose listed lookups omit one
-  its handler performs.
+  conservative join, an event binding whose listed lookups omit one its
+  handler performs, a handler that an event binding names with its bound
+  mark cleared, and a handler that nothing binds with the mark set.
 - **T-CORE-3. Nothing taken on trust.** A plan whose body was changed and
   whose stated hash was not is rejected. A plan whose authorization fields
   disagree with its policy section is rejected. No entry point accepts a
-  lattice or a clearance.
+  lattice or a clearance. An event submitted for a session to the handler
+  of an effect's response, and one to a handler that only another handler
+  sends to, are refused with nothing run. An event to a handler that a
+  template binds and the pattern does not return is admitted.
 - **T-CORE-4. Differential.** Generated functions and every function of
   every plan in the tree give the same record of observations in the
   reference interpreter and in the executor, compared as decoded values.

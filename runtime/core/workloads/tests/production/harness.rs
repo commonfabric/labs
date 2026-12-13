@@ -256,11 +256,12 @@ impl Module {
             id: id.to_le_bytes().to_vec(),
             space: SPACE.to_vec(),
             instance: self.hash.0.to_vec(),
-            verb: VerbId(
+            handler: self.plan.interface.verbs[&VerbId(
                 self.lock["exports"]["active"][format!("verb:{}.{name}", self.prefix)]
                     .as_u64()
                     .unwrap() as u32,
-            ),
+            )]
+                .handler,
             target: None,
             causes: Default::default(),
             session_values: Default::default(),

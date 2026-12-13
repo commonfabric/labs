@@ -276,6 +276,7 @@ impl Body {
                 result,
                 state: Default::default(),
                 exported_verb: Some(verb),
+                bound: false,
                 effects: effects.clone(),
             },
         );

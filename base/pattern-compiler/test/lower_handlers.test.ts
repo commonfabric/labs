@@ -181,7 +181,7 @@ describe("lowerHandlers", () => {
     }
   });
 
-  it("waits for server time even when the only write is session scoped", async () => {
+  it("uses the local event time when the only write is session scoped", async () => {
     const result = compile(
       imports.replace("type PerSpace", "type PerSession") + `
       interface State { stamp: PerSession<Default<number,0>> }
@@ -195,9 +195,9 @@ describe("lowerHandlers", () => {
     const root =
       result.plan.templates.get(result.plan.views.get(0)!.template!)!.root;
     if (root.variant !== "Element") throw new Error("Expected button");
-    expect(root.events.get("click")!.prediction.variant).toBe("ConfirmedOnly");
+    expect(root.events.get("click")!.prediction.variant).toBe("SessionLocal");
     expect(result.diagnostics.some((d) => d.message.includes("server time")))
-      .toBe(true);
+      .toBe(false);
     await runNativePlan({ plan: result.planBytes.toHex(), runs: [] });
   });
 
@@ -259,7 +259,11 @@ describe("lowerHandlers", () => {
     for (const binding of [next, save]) {
       expect(binding.sessionReads).toEqual(new Set([{ relation, field }]));
     }
-    expect(save.target.variant).toBe("VerbRef");
+    const id = result.lock.handlers.active["entry#save"];
+    expect(save.target).toEqual({ variant: "Handler", handler: id });
+    expect(result.plan.handlers.get(id)!.bound).toBe(true);
+    expect(result.plan.handlers.get(id)!.exportedVerb).toBeUndefined();
+    expect(handlerFor(result, "next").definition.bound).toBe(true);
     expect(save.prediction).toEqual({
       variant: "Predict",
       holes: new Set([0]),
@@ -289,7 +293,11 @@ describe("lowerHandlers", () => {
       throw new Error("Expected controls and list");
     }
     const click = button.events.get("click")!;
-    expect(click.target.variant).toBe("VerbRef");
+    const bump = result.lock.handlers.active["entry#bump"];
+    expect(click.target).toEqual({ variant: "Handler", handler: bump });
+    expect(result.plan.handlers.get(bump)!.bound).toBe(true);
+    expect(result.plan.handlers.get(bump)!.exportedVerb).toBeUndefined();
+    expect(handlerFor(result, "add").definition.bound).toBe(false);
     expect(click.prediction).toEqual({
       variant: "Predict",
       holes: new Set([0]),

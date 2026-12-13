@@ -161,7 +161,7 @@ export function encodeMessage(message: RowMessage): Bytes {
       writer.identifier(message.clientEventId);
       writer.identifier(message.space);
       writer.identifier(message.instance);
-      writer.u32(message.verb);
+      writer.u32(message.handler);
       writer.f64(eventTime(message.createdAtMs));
       writeOptional(writer, message.owningRow, (row) => writer.blob(row));
       writer.blob(message.arguments);
@@ -321,7 +321,7 @@ function readMessage(read: FrameReader): RowMessage {
       const clientEventId = read.identifier();
       const space = read.identifier();
       const instance = read.identifier();
-      const verb = read.u32();
+      const handler = read.u32();
       const createdAtMs = eventTime(read.f64());
       const owningRow = optional(read, () => read.blob());
       const args = read.blob();
@@ -333,7 +333,7 @@ function readMessage(read: FrameReader): RowMessage {
         clientEventId,
         space,
         instance,
-        verb,
+        handler,
         createdAtMs,
         ...(owningRow === undefined ? {} : { owningRow }),
         arguments: args,

@@ -129,6 +129,7 @@ fn fixture() -> ExecutablePlan {
         result: UNIT,
         state,
         exported_verb: None,
+        bound: false,
         effects: EffectSummary::default(),
     };
     ExecutablePlan {
@@ -315,6 +316,7 @@ fn query_fixture() -> ExecutablePlan {
             label: LabelExpr::Dynamic,
         },
     );
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = true;
     plan.templates.insert(
         TEMPLATE,
         PlanTemplate::from(TemplateDef {
@@ -823,6 +825,32 @@ fn query_export_and_template_mutations() {
         event_mut(plan).target = EventBindingTarget::Handler {
             handler: HandlerId(9),
         };
+    });
+}
+
+#[test]
+fn bound_mark_must_match_direct_and_reference_bindings() {
+    let mut plan = query_fixture();
+    for id in [RECEIVE, HANDLE] {
+        mutation(&plan, InvalidBoundHandler(id), |plan| {
+            let handler = plan.handlers.get_mut(&id).unwrap();
+            handler.bound = !handler.bound;
+        });
+    }
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Verb {
+            signature: EVENT_SIG,
+        },
+    });
+    event_mut(&mut plan).target = EventBindingTarget::VerbRef {
+        reference: Binding::Verb {
+            handler: RECEIVE,
+            state: Default::default(),
+        },
+    };
+    verify_plan(&plan).unwrap();
+    mutation(&plan, InvalidBoundHandler(RECEIVE), |plan| {
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
     });
 }
 
@@ -3502,6 +3530,7 @@ fn per_row_identity_belongs_to_the_consumed_edge() {
         plan.relations
             .insert(other_relation, plan.relations[&RELATION].clone());
         plan.views.clear();
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
         plan.templates.clear();
         plan.interface.outputs.clear();
 
@@ -3714,6 +3743,7 @@ fn every_rejection_rule_has_a_mutation() {
         refuses_forged_reference_literals,
         schema_and_reference_mutations,
         query_export_and_template_mutations,
+        bound_mark_must_match_direct_and_reference_bindings,
         all_handler_observations_are_required_directly_and_two_calls_down,
         recursive_calls_use_declared_contracts_and_check_argument_mapping,
         pure_functions_expose_transitive_reads_to_queries,
@@ -4139,6 +4169,7 @@ fn sinks_match_every_template_use_site() {
             },
         );
         let attributes = [(Text::from(name), Attribute::Hole { hole: id })].into();
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
         template.root = if component {
             TemplateNode::Component {
                 component: "cf-input".into(),
@@ -4205,6 +4236,7 @@ fn native_property_holes_require_browser_scalar_types() {
                 },
             },
         );
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
         template.root = TemplateNode::Element {
             tag: "input".into(),
             attributes: [(property.into(), Attribute::Hole { hole: hole_id })].into(),
@@ -4232,6 +4264,8 @@ fn native_property_holes_require_browser_scalar_types() {
 
 fn text_editor_plan(scope: Scope) -> ExecutablePlan {
     let mut plan = query_fixture();
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    plan.handlers.get_mut(&HANDLE).unwrap().bound = true;
     let relation = plan.relations.get_mut(&RELATION).unwrap();
     relation.scope = scope;
     let column = relation.fields.get_mut(&FIELD).unwrap();
@@ -4459,6 +4493,7 @@ fn dynamic_style_accepts_a_string_attribute_only_for_exclusive_style_uses() {
     else {
         unreachable!()
     };
+    plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
     events.clear();
     attributes.insert("style".into(), Attribute::Hole { hole });
     verify_plan(&plan).unwrap();
@@ -4594,6 +4629,15 @@ fn member_verbs_reject_ambiguous_providers_and_weaker_caller_requirements() {
     let resolve =
         |p: &ExecutablePlan| reader.member_verb(interface, verb, &verify_plan(p).unwrap());
     assert_eq!(resolve(&implementation).unwrap(), RECEIVE);
+    let mut private = query_fixture();
+    private.interface.provides = implementation.interface.provides.clone();
+    assert!(
+        verify_plan(&private)
+            .unwrap()
+            .session_handler(RECEIVE)
+            .is_some()
+    );
+    assert_eq!(resolve(&private), Err(UnknownVerb(verb)));
     let mut ambiguous = implementation.clone();
     ambiguous
         .interface

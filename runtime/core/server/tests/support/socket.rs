@@ -9,7 +9,7 @@ use std::{
 
 use commonfabric_core_abi::Core;
 use commonfabric_core_exec::{Datum, Value, client::Event};
-use commonfabric_core_ir::plan::{PlanHash, VerbId};
+use commonfabric_core_ir::plan::{HandlerId, PlanHash};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     auth::{Challenge, PROTOCOL, did},
@@ -172,7 +172,7 @@ pub(super) async fn send_event(socket: &mut Socket, space: u8, hash: PlanHash, i
         id: id.to_vec(),
         space: vec![space; 32],
         instance: hash.0.to_vec(),
-        verb: VerbId(0),
+        handler: HandlerId(0),
         target: None,
         causes: Default::default(),
         session_values: Default::default(),

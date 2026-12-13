@@ -5,10 +5,13 @@ import { type EventMessage, FrameReader } from "../protocol/mod.ts";
 
 /** Only a single text edit of a confirmed row can be a local refresh. */
 function localRefresh(event: EventMessage, fields: [number, number][]) {
-  // The reserved refresh verb has no durable invocation or pending prediction.
+  // The reserved refresh handler has no durable invocation or pending prediction.
   // A single CRAB text value needs a count, row tag, relation, row ID,
   // field, text tag and length, followed by its UTF-16 code units.
-  if (event.verb !== 0xffff_ffff || event.sessionValues.length < 50) {
+  if (
+    event.handler !== 0xffff_ffff || event.arguments.length !== 0 ||
+    event.sessionValues.length < 50
+  ) {
     return false;
   }
   const reader = new FrameReader(event.sessionValues, "payload");

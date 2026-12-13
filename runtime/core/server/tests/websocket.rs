@@ -107,7 +107,7 @@ impl SpaceCore for StoreBackedTestCore {
                     value: event.arguments.clone(),
                     label: 0,
                 }],
-                fuel: NonZeroU64::new(u64::from(event.verb)).unwrap(),
+                fuel: NonZeroU64::new(u64::from(event.handler)).unwrap(),
             })
         })
     }
@@ -533,7 +533,7 @@ fn event(id: u8) -> EventMessage {
         client_event_id: vec![id],
         space: SPACE.to_vec(),
         instance: vec![8; 32],
-        verb: 9,
+        handler: 9,
         created_at_ms: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

@@ -185,9 +185,9 @@ that space's queue.
   names the plan hash its events ran under, so a replay of the log runs each
   event under the plan it had.
 - **LIFE-14.** A client's pending event that arrives after the cutover is
-  matched to its verb by identifier. It runs under the new plan if the
-  verb's argument contract still accepts it, and is otherwise refused with
-  an outcome that tells the client to load the new plan.
+  matched to its handler by identifier. It runs under the new plan if the
+  handler is still exported or bound and its argument contract still accepts
+  the event. Otherwise the refusal tells the client to load the new plan.
 - **LIFE-15.** All instances of a pattern in a space run one version of its
   plan. An upgrade is one event and moves them together. No instance names
   a plan of its own, and none is upgraded or held back alone, so a space
@@ -424,7 +424,7 @@ and a case that shows it:
   keeps its state, a new site reads defaults, a consumer bound to an
   unchanged export still reads, a consumer bound to an incompatibly changed
   export caused the upgrade to be refused, a pending event for a changed
-  verb is refused with the stated outcome, and a replay of the log runs old
+  handler is refused with the stated outcome, and a replay of the log runs old
   events under the old plan. With three instances of the pattern in the
   space, all three run the new plan after the one upgrade event, and no
   command upgrades one of them alone (LIFE-15).

@@ -567,6 +567,7 @@ function fixture(source: string, fileName = "/fixture.tsx") {
           result: unit,
           state: new Map(),
           exportedVerb: undefined,
+          bound: false,
           effects: noEffects,
         });
         functions.push({

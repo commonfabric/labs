@@ -3,6 +3,7 @@
  * verbs. The survey importer builds a different entry.
  */
 
+import { decodeExecutablePlan } from "../../../../pattern-compiler/src/mod.ts";
 import {
   type Bytes,
   decodeServerMessage,
@@ -160,6 +161,9 @@ async function sendBatch(
 /** Submits ordered batches and uses only committed row IDs for later edges. */
 async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
   const lock = JSON.parse(await Deno.readTextFile(dir + "/instance.lock"));
+  const plan = decodeExecutablePlan(
+    await Deno.readFile(dir + "/instance.plan"),
+  );
   const manifest = JSON.parse(await Deno.readTextFile(dir + "/manifest.json"));
   const relation = lock.relations.active["entry#Topics.topics"];
   const metadata = await (await fetch(origin + "/api/bootstrap")).json();
@@ -196,7 +200,8 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
     socket.send((await proof.json()).proof);
     const submit = async (name: Verb, rows: Field[][]) => {
       const verb = lock.exports.active["verb:entry#Topics." + name];
-      if (verb === undefined) throw new Error(`Missing verb ${name}`);
+      const handler = plan.interface.verbs.get(verb)?.handler;
+      if (handler === undefined) throw new Error(`Missing verb ${name}`);
       // Keep URL validation and duplicate edge lookups in small batches.
       const limit = name === "file" ? 16 : name === "comment" ? 32 : 4;
       const ids: Bytes[] = [];
@@ -222,7 +227,7 @@ async function seed(origin: string, dir: string, topics: SnapshotTopic[]) {
         const message = encodeMessage({
           kind: "event",
           clientEventId,
-          verb,
+          handler,
           instance: instance.instanceId,
           space: metadata.spaceId,
           createdAtMs: Date.now(),

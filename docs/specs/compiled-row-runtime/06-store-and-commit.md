@@ -268,7 +268,7 @@ runs.
   a backup continues above every identifier given out after the backup,
   and no allocation of DATA-17 repeats.
 - **STORE-14.** The acting principal of an event is the session's
-  (LABEL-24). The target is an instance and a verb, and for a sub-pattern
+  (LABEL-24). The target is an instance and a handler, and for a sub-pattern
   also the owning row (DATA-38).
 - **STORE-15.** A client may attach a _retry key_ to an event. A retry key
   is compared only with keys of the same principal and the same target. An

@@ -200,6 +200,7 @@ fn handler(plan: &mut ExecutablePlan, body: Block, locals: &[TypeId]) -> Handler
             result: UNIT,
             state: BTreeMap::new(),
             exported_verb: None,
+            bound: false,
             effects: EffectSummary::default(),
         },
     );
@@ -286,6 +287,7 @@ fn typed_handler(plan: &mut ExecutablePlan, function: FunctionId, result: TypeId
             result,
             state,
             exported_verb: None,
+            bound: false,
             effects: definition.effects.clone(),
         },
     );

@@ -159,6 +159,12 @@ stored relation layouts, scopes, and state bindings before writing any plan. A
 server embedding the crate can provide other `Bindings` for a verified plan with
 a different argument or projection format.
 
+A browser event names a handler ID in the installed plan. Before evaluating any
+function, the server checks that the handler is bound or exported. Unknown and
+internal handlers receive the same refusal. Calls from another pattern resolve
+through the exported interface. A view refresh uses the maximum ID and omits the
+argument record. Even a void handler at that ID carries an encoded empty record.
+
 Admission resolves an authenticated event's retry key and assigns fresh ingress
 IDs before enqueueing. The space worker owns the SQLite writer and reserves
 blocks of IDs durably. Admission looks up retries through a read-only connection

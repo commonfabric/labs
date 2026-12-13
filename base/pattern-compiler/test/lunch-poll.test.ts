@@ -92,23 +92,14 @@ function render(
           }
           const visitChildren = () => node.children.flatMap(visit);
           for (const [name, event] of node.events) {
-            if (event.target.variant === "VerbRef") {
-              // Choosing a removal checks the host and the live options before
-              // updating the session's target.
-              expect(event.target.reference).toMatchObject({
-                variant: "Verb",
-                handler: chooseRemoval,
-              });
-              expect(event.prediction.variant).toBe("ConfirmedOnly");
-            } else if (event.target.variant === "Handler") {
-              expect(event.target.handler).not.toBe(chooseRemoval);
-            } else {
+            if (event.target.variant !== "Handler") {
               throw new Error("Unexpected ballot event target");
             }
-            if (
-              event.target.variant === "Handler" &&
-              event.target.handler === cast
-            ) {
+            expect(plan.handlers.get(event.target.handler)!.bound).toBe(true);
+            if (event.target.handler === chooseRemoval) {
+              expect(event.prediction.variant).toBe("SessionLocal");
+            }
+            if (event.target.handler === cast) {
               const captured = [...event.arguments.values()].map((arg) => {
                 if (arg.variant !== "Column") {
                   throw new Error("Expected a projected cast argument");
@@ -215,19 +206,10 @@ describe("Lunch Poll", () => {
           drafts++;
           expect(prediction.variant).toBe("SessionLocal");
         }
-        if (
-          target.variant === "VerbRef" && target.reference.variant === "Verb" &&
-          target.reference.handler === cast
-        ) {
+        if (target.variant === "Handler" && target.handler === cast) {
           buttons++;
           expect(prediction.variant).toBe("ConfirmedOnly");
-          expect(target.reference.state).toEqual(
-            new Map(
-              [...plan.handlers.get(cast)!.state].map((
-                [parameter, input],
-              ) => [parameter, { variant: "Input", input }]),
-            ),
-          );
+          expect(plan.handlers.get(cast)!.bound).toBe(true);
         }
       }
     }

@@ -344,9 +344,18 @@ ends.
   request. It may not wait. A response to an effect request arrives as a
   later event with a declared type.
 - **LANG-42.** A pattern's verbs are the handlers its pattern function
-  returns. A handler used only to seed a test or to repair data is not
-  returned by a pattern, and nothing outside the pattern's own module can
-  call it.
+  returns. A handler that the pattern's view binds to an event attribute,
+  or that the pattern passes on applied to its state, is a _bound
+  handler_, whether or not it is returned. A bound handler that is not
+  returned is not an export: no other pattern, no tool, and no interface
+  names it. A session can send it an event as it can send one to a verb,
+  with any arguments of its event type, so it makes the checks a verb
+  makes (LANG-32, LANG-34), and it relies neither on the arguments its
+  binding computes nor on who is shown the control. A handler that is
+  neither returned nor bound runs only when a handler of its own module
+  sends to it, when a rule fires it, or when an effect's response
+  arrives, and nothing outside the pattern's own module can call it. A
+  handler used only to seed a test or to repair data is such a handler.
 - **LANG-43.** Helper functions may read, check, and write. The compiler
   follows calls into helpers, so an authorization check written once in a
   helper is the check for every handler that calls it.

@@ -77,9 +77,36 @@ fn refused(r: &CompileRequest, rule: &str) -> Diagnostic {
 }
 
 #[test]
+fn event_bindings_and_exports_are_independent() {
+    let source = COUNTER
+        .replace("increment:Verb<void>;", "")
+        .replace("increment:add,", "")
+        .replace("<cf-button onClick={reset(s)}>Reset</cf-button>", "");
+    let (compiled, plan) = accepted(&request(&source));
+    let id = |name: &str| {
+        commonfabric_core_ir::plan::HandlerId(compiled.updated_lock.handlers.active[name])
+    };
+    let increment = &plan.handlers[&id("entry#increment")];
+    assert!(increment.bound);
+    assert_eq!(increment.exported_verb, None);
+    let reset = &plan.handlers[&id("entry#reset")];
+    assert!(!reset.bound);
+    assert_eq!(plan.interface.verbs.len(), 1);
+    assert_eq!(
+        plan.interface.verbs[&reset.exported_verb.unwrap()].handler,
+        id("entry#reset")
+    );
+}
+
+#[test]
 fn interactive_counter_has_verifiable_identical_bytes_in_both_hosts() {
     let (a, p) = accepted(&request(COUNTER));
     assert_eq!(p.handlers.len(), 2);
+    assert!(
+        p.handlers
+            .values()
+            .all(|h| h.bound && h.exported_verb.is_some())
+    );
     assert_eq!(p.interface.verbs.len(), 2);
     assert_eq!(p.templates.len(), 1);
     assert_eq!(p.views.len(), 2);
@@ -298,7 +325,11 @@ export default start((s:PatternState<State>)=>({add:add(s),count:s.count.get()})
 #[test]
 fn output_derivations_do_not_export_unrelated_template_columns() {
     let (a, p) = accepted(&request(COUNTER));
-    assert!(a.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
+    assert!(!a.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
+    let (list, _) = accepted(&request(
+        &LIST.replace("<div>", "<div><button onClick={add(s)}>Add</button>"),
+    ));
+    assert!(list.diagnostics.iter().any(|d| d.rule == "CLIENT-50"));
     for output in p.interface.outputs.values() {
         let commonfabric_core_ir::plan::TypeDef::Row { fields } =
             &p.types[output.row_type.0 as usize]

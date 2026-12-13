@@ -88,6 +88,7 @@ fn parent() -> ExecutablePlan {
     );
     let root = plan.templates.get_mut(&TemplateId(0)).unwrap();
     root.holes.clear();
+    plan.handlers.get_mut(&HANDLER).unwrap().bound = false;
     root.root = TemplateNode::List {
         view: VIEW,
         item,
@@ -126,11 +127,13 @@ fn provider(kind: u8) -> ExecutablePlan {
         );
     }
     plan.relations.get_mut(&REL).unwrap().scope = Scope::PerSession;
-    let TemplateNode::Element { children, .. } =
-        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    let TemplateNode::Element {
+        children, events, ..
+    } = &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
     else {
         unreachable!()
     };
+    events.values_mut().next().unwrap().prediction = Prediction::SessionLocal;
     children.insert(
         0,
         TemplateNode::Text {
@@ -183,6 +186,7 @@ pub fn list() -> (ExecutablePlan, First) {
             );
             let root = child.templates.get_mut(&TemplateId(0)).unwrap();
             root.holes.clear();
+            child.handlers.get_mut(&HANDLER).unwrap().bound = false;
             root.root = TemplateNode::Application {
                 sub_plan,
                 bindings: Default::default(),
