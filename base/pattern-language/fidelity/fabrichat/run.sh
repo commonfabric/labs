@@ -18,7 +18,7 @@ if [[ ${1:-} != browser ]]; then
     await linkTool(base+"/verify.rs",base+"/.work/verify","commonfabric-compiler",
       ["--offline","-p","commonfabric-core-compiler"]);
   '
-  deno run -A --frozen compare.ts main.tsx portable.tsx open.tsx catalog.tsx probes/*.tsx ../../survey/fabrichat/main.tsx
+  deno run -A --frozen compare.ts main.tsx portable.tsx open.tsx catalog.tsx pieces.tsx probes/*.tsx ../../survey/fabrichat/main.tsx
   if [[ ${1:-} == compare ]]; then exit 0; fi
 else
   shift
@@ -49,7 +49,7 @@ else
 fi
 SH
 chmod +x "$work/bin/bash"
-if [[ $# == 0 ]]; then set -- read post react thread offers obliterate lifecycle; fi
+if [[ $# == 0 ]]; then set -- read pin post react thread offers obliterate lifecycle; fi
 for scenario in "$@"; do
   echo "Chrome $scenario"
   PATH="$work/bin:$PATH" CHAT_CASE="$scenario" deno run -A --frozen browser.ts

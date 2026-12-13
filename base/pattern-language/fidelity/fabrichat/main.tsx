@@ -11,6 +11,8 @@ import {
   type PatternState,
   UI,
 } from "@commonfabric/pattern-language";
+
+import type { Attachment } from "./pieces.tsx";
 import {
   type Card,
   type Change,
@@ -22,11 +24,8 @@ import {
   type Offer,
   Placement,
   Preview,
-  type Room,
   submit,
 } from "./rows.tsx";
-
-import { type Attachment, LinkCard, Note, Poll } from "./pieces.tsx";
 
 interface Conversation extends Chat {
   attachments: Members<Attachment>;
@@ -76,11 +75,12 @@ const earlier = handler<{ count: number }, Pick<Chat, "count">>(
   },
 );
 
+// A room button binds its row key. Resetting session drafts must also work
+// when the browser has only the projected labels for the other rooms.
 const switchRoom = handler<
-  { room: Room },
+  { key: string },
   Pick<
     Chat,
-    | "rooms"
     | "current"
     | "count"
     | "pending"
@@ -91,9 +91,8 @@ const switchRoom = handler<
     | "draft"
     | "replyDraft"
   >
->(({ room }, s) => {
-  if (!s.rooms.includes(room)) throw new Error("Room unavailable.");
-  s.current = room.key;
+>(({ key }, s) => {
+  s.current = key;
   s.pending = undefined;
   s.count = 30;
   s.thread = undefined;
@@ -173,13 +172,21 @@ const select = handler<
   },
 );
 
-// Keep dispatch in the root plan so the verifier can resolve the provider
-// independently of the picker. Expose no click target until binding succeeds.
-const togglePiece = handler<void, Pick<Chat, "picked">>((_, s) => {
-  const card = s.picked;
-  if (card === undefined) return;
+const togglePiece = handler<
+  { message: Message },
+  Pick<Chat, "messages" | "current">
+>(({ message }, s) => {
+  const card = message.card;
+  if (
+    !s.messages.includes(message) || message.room !== s.current ||
+    message.status !== "live" || card === undefined || card.room !== s.current
+  ) {
+    throw new Error("Attachment unavailable.");
+  }
   const item = card.item;
-  if (item !== undefined) item.toggle();
+  if (item === undefined) throw new Error("No attachment provider.");
+  item.toggle();
+  card.pinChanges = card.pinChanges + 1;
 });
 
 const choose = handler<
@@ -269,9 +276,14 @@ export const FabriChat = pattern(
     const open = switchRoom(s);
     const more = earlier(s);
     const pick = choose(s);
+    const pin = togglePiece(s);
     const focusThread = focus(s);
     const act = select(s);
     const toggle = react(s);
+    const selected: string =
+      "cursor:pointer;font-family:system-ui;border:1px solid var(--accent);border-radius:12px;padding:5px 9px;box-shadow:0 2px 5px #ccd5ec;transition:box-shadow 120ms;background-color:var(--accent);color:white";
+    const unselected: string =
+      "cursor:pointer;font-family:system-ui;border:1px solid transparent;border-radius:12px;padding:5px 9px;transition:box-shadow 120ms;background-color:#f1f5fa;color:#38527a";
 
     const post = submit(s);
     const remove = obliterate(s);
@@ -279,17 +291,6 @@ export const FabriChat = pattern(
     const join = accept(s);
     const roster = s.members.filter((p) => p.room === current);
     return {
-      togglePiece: togglePiece(s),
-      offerRoom,
-      join,
-      focusThread,
-      open,
-      more,
-      pick,
-      act,
-      toggle,
-      post,
-      remove,
       [UI]: (
         <div style="--accent:#315cc8;font-family:'Avenir Next',system-ui;display:flex;height:89vh;min-height:480px;color:#203049;background-color:#ffffff;font-size:15px;line-height:1.4">
           <nav style="width:190px;flex-shrink:0;background-color:#eef2fa;padding:16px;border-radius:14px;overflow:auto">
@@ -305,7 +306,7 @@ export const FabriChat = pattern(
               <button
                 type="button"
                 style="display:block;width:100%;text-align:left;padding:10px;border-radius:9px;border-width:0;background-color:#e1eaff"
-                onClick={() => open({ room })}
+                onClick={() => open({ key: room.key })}
               >
                 {room.key === current ? "› " : ""}
                 <Placement room={room} />
@@ -394,7 +395,18 @@ export const FabriChat = pattern(
                   />
                   {m.status === "live" && m.card !== undefined && (
                     <div style="margin-left:48px;margin-top:8px">
-                      {m.card.item !== undefined && <span>{m.card.item}</span>}
+                      {m.card.item !== undefined && (
+                        <span>
+                          {m.card.item}
+                          <button
+                            type="button"
+                            onClick={() => pin({ message: m })}
+                          >
+                            Toggle pin · {m.card.title}
+                          </button>
+                          <small>Pin changes · {m.card.pinChanges}</small>
+                        </span>
+                      )}
                       <Preview card={m.card} />
                     </div>
                   )}
@@ -403,16 +415,7 @@ export const FabriChat = pattern(
                       <div>
                         <button
                           type="button"
-                          style={{
-                            padding: "5px 9px",
-                            borderRadius: "12px",
-                            borderWidth: 0,
-                            backgroundColor: mine.get(m)
-                              ? "#315cc8"
-                              : "#f1f5fa",
-                            color: mine.get(m) ? "white" : "#38527a",
-                            margin: "2px",
-                          }}
+                          style={mine.get(m) ? selected : unselected}
                           disabled={unavailable}
                           onClick={() =>
                             toggle({ name, message: m, emoji: "👍" })}
@@ -422,16 +425,7 @@ export const FabriChat = pattern(
                         </button>
                         <button
                           type="button"
-                          style={{
-                            padding: "5px 9px",
-                            borderRadius: "12px",
-                            borderWidth: 0,
-                            backgroundColor: loved.get(m)
-                              ? "#315cc8"
-                              : "#f1f5fa",
-                            color: loved.get(m) ? "white" : "#38527a",
-                            margin: "2px",
-                          }}
+                          style={loved.get(m) ? selected : unselected}
                           disabled={unavailable}
                           onClick={() =>
                             toggle({ name, message: m, emoji: "❤️" })}
@@ -559,25 +553,23 @@ export const FabriChat = pattern(
                 oncf-input={input(s)}
               />
               <div style="display:flex;gap:6px;align-items:center">
-                {s.editing === undefined && (
-                  <details style="flex-grow:1">
-                    <summary>＋ Attach a piece</summary>
-                    {s.cards.filter((card) => card.room === current).map(
-                      (card) => (
-                        <button
-                          type="button"
-                          style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
-                          onClick={() => pick({ card })}
-                        >
-                          {card.kind === "note" && <Note />}
-                          {card.kind === "poll" && <Poll />}
-                          {card.kind === "link" && <LinkCard />}
-                          {card.title}
-                        </button>
-                      ),
-                    )}
-                  </details>
-                )}
+                {/* The shared catalog keeps its occurrence IDs across room and editor changes. */}
+                <details style="flex-grow:1">
+                  <summary>＋ Attach a piece</summary>
+                  {s.cards.map(
+                    (card) => (
+                      <button
+                        type="button"
+                        style="padding:5px 9px;border-radius:12px;border-width:0;background-color:#f1f5fa;color:#38527a;margin:2px"
+                        disabled={s.editing !== undefined ||
+                          card.room !== current}
+                        onClick={() => pick({ card })}
+                      >
+                        {card.title}
+                      </button>
+                    ),
+                  )}
+                </details>
                 {picked !== undefined && (
                   <button
                     type="button"
@@ -598,12 +590,13 @@ export const FabriChat = pattern(
                   type="button"
                   style="padding:9px 18px;background-color:var(--accent);cursor:pointer;color:white;border-radius:18px;border-width:0"
                   disabled={unavailable || s.pending !== undefined}
-                  onClick={() => post({
-                    erase: false,
-                    name,
-                    text: s.draft,
-                    inThread: false,
-                  })}
+                  onClick={() =>
+                    post({
+                      erase: false,
+                      name,
+                      text: s.draft,
+                      inThread: false,
+                    })}
                 >
                   {s.editing === undefined ? "Send" : "Save"}
                 </button>

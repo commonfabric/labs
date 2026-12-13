@@ -1,5 +1,6 @@
 /** Runs both front ends and installs each emitted bundle in dependency order. */
 
+import { expect } from "@std/expect";
 import { basename, dirname, join } from "@std/path";
 import {
   compilePatternSource,
@@ -17,10 +18,10 @@ const kernel = join(
 
 const flowDecider = await loadFlowDecider(await Deno.readFile(kernel));
 
-async function verify(frames: string[]) {
+async function verify(frames: string[], args: string[] = []) {
   const child = new Deno.Command(
     join(work, "verify"),
-    { stdout: "piped", stdin: "piped", stderr: "piped" },
+    { args, stdout: "piped", stdin: "piped", stderr: "piped" },
   ).spawn();
   const input = child.stdin.getWriter();
   await input.write(new TextEncoder().encode(frames.join("\n") + "\n"));
@@ -53,33 +54,55 @@ function occurrences(value: unknown, variant: string): number {
     );
 }
 
-function inspect(entry: string, bytes: Uint8Array, native: boolean) {
+function inspect(entry: string, bytes: Uint8Array, dir?: string) {
   const plan = decodeExecutablePlan(bytes);
   const views = occurrences(plan.templates, "MemberView");
   const sends = occurrences(plan.functions, "SendMember");
   console.log({ views, sends });
-  if (native && entry === "main.tsx") {
-    const policies = [...plan.policies.values()].filter((p) =>
-      p.authorizedWriters !== undefined
+  if (dir && entry === "main.tsx") {
+    expect(views).toBe(3);
+    expect(sends).toBe(1);
+    expect(plan.interface.verbs.size).toBe(0);
+    expect([...plan.handlers.values()].every((h) => h.bound)).toBe(true);
+    const lock = JSON.parse(Deno.readTextFileSync(join(dir, "root.lock")));
+    const text = "entry#FabriChat.bodies.text:";
+    const policy = plan.policies.get(
+      lock.policies.active[text + "authorizedWriters"],
     );
-    const writers = new Set(
-      policies.flatMap((p) =>
-        Array.from(p.authorizedWriters!.clauses).flatMap((c) =>
-          Array.from(c.alternatives).flatMap((a) =>
-            a.parameters.map((v) => v.variant === "Int" ? v.value : undefined)
-          )
-        )
-      ),
+    const clauses = Array.from(policy!.authorizedWriters!.clauses);
+    expect(clauses).toHaveLength(1);
+    const writers = Array.from(
+      clauses[0].alternatives,
+      (a) =>
+        a.parameters.map((v) =>
+          v.variant === "Int" ? Number(v.value) : undefined
+        ),
     );
-    console.log("Writer policies", policies.length, writers);
-    if (
-      views !== 3 || sends !== 1 || policies.length !== 4 ||
-      writers.size !== 2 || writers.has(undefined)
-    ) {
-      throw new Error("Missing chat contract");
+    expect(writers).toHaveLength(2);
+    for (const name of ["submit", "obliterate"]) {
+      expect(writers).toContainEqual([
+        lock.handlers.active["rows.tsx#" + name],
+      ]);
     }
+    expect(plan.policies.has(lock.policies.active[text + "authorship"])).toBe(
+      true,
+    );
+    console.log("Bound handlers", plan.handlers.size, "body writers", writers);
   }
 }
+
+const refusals = new Map([
+  [
+    "probes/availability.tsx",
+    "[PLAN-14] unsupported value type Available(String)",
+  ],
+  ["probes/flow.tsx", "[D18] write to publicCount"],
+  ["probes/slot.tsx", "[PLAN-4] use a statically resolved child pattern"],
+  [
+    "../../survey/fabrichat/main.tsx",
+    "[Unresolved type] intersection requires records or rows",
+  ],
+]);
 
 async function compare(entry: string) {
   console.log("\n" + entry);
@@ -90,25 +113,26 @@ async function compare(entry: string) {
       join(work, "target/debug/commonfabric-compiler"),
       { args: ["--compile", path, "--out-dir", dir] },
     ).output();
-    if (!rust.success) console.log(decoder.decode(rust.stderr).trim());
-    else {
+    if (!rust.success) {
+      const message = decoder.decode(rust.stderr).trim();
+      console.log(message);
+      const refusal = refusals.get(entry);
+      if (!refusal || !message.includes(refusal)) throw new Error(message);
+    } else {
       const manifest = JSON.parse(
         await Deno.readTextFile(join(dir, "manifest.json")),
       );
       const plans = [...manifest.links, manifest.root];
       console.log("Rust", plans.map((p) => [p.root, p.flows, p.planHash]));
-      inspect(entry, Deno.readFileSync(join(dir, manifest.root.plan)), true);
+      inspect(entry, Deno.readFileSync(join(dir, manifest.root.plan)), dir);
       const verified = await verify(
         plans.map((p) =>
           p.planHash + Deno.readFileSync(join(dir, p.plan)).toHex()
         ),
+        plans.map((p) => p.root),
       );
-      if (entry === "main.tsx" && !verified) {
-        throw new Error("Chat verification failed");
-      }
-    }
-    if (entry === "main.tsx" && !rust.success) {
-      throw new Error("Chat compilation failed");
+      if (!verified) throw new Error("Verification failed for " + entry);
+      if (entry === "probes/flow.tsx") throw new Error("Missing D18 refusal");
     }
     const files: Record<string, string> = {};
     const collect = (name: string) => {
@@ -148,7 +172,7 @@ async function compare(entry: string) {
           ],
         ),
       );
-      inspect(entry, result.planBytes, false);
+      inspect(entry, result.planBytes);
       await verify(plans.map((p) => p.planHash.toHex() + p.planBytes.toHex()));
     }
   } finally {

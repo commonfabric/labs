@@ -1,7 +1,7 @@
-//! Verifies each dependency before using it to check the importing plan.
+//! Verifies the bundle, then checks concrete providers regardless of link order.
 
 use commonfabric_core_ir::plan::{PlanHash, ViewId, decode_executable};
-use commonfabric_core_verify::{InstalledPlan, verify_plan, verify_plan_with_imports};
+use commonfabric_core_verify::{InstalledPlan, verify_plan_with_imports};
 use std::io::{self, BufRead};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -16,38 +16,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let expected = PlanHash(hash.try_into()?);
         let plan = decode_executable(frame)?;
         let imports = installed.iter().collect::<Vec<_>>();
-        let verified = if plan.sub_plans.is_empty() {
-            verify_plan(&plan)?
-        } else {
-            verify_plan_with_imports(&plan, &imports)?
-        };
-        assert_eq!(verified.hash(), expected);
-        // Installation alone does not check invocation against a concrete provider.
-        for (&id, contract) in &plan.interface.requires {
-            for other in &installed {
+        assert_eq!(verify_plan_with_imports(&plan, &imports)?.hash(), expected);
+        installed.push(InstalledPlan::install_with_imports(
+            frame, expected, &imports,
+        )?);
+    }
+    // An adapter can precede all its providers in the compiler manifest.
+    let names = std::env::args().skip(1).collect::<Vec<_>>();
+    let mut matched = std::collections::BTreeSet::new();
+    for reader in &installed {
+        let verified = reader.verified();
+        for (&id, contract) in &verified.executable().interface.requires {
+            for (other, name) in installed.iter().zip(&names) {
                 let provider = other.verified();
                 if !provider.executable().interface.provides.contains_key(&id) {
                     continue;
                 }
                 for q in contract.queries.keys() {
-                    eprintln!(
-                        "Provider {:02x?} MemberView {:?}",
-                        &provider.hash().0[..4],
-                        verified.member_view(id, ViewId(q.0), &provider)
-                    );
-                }
-                for v in contract.verbs.keys() {
-                    eprintln!(
-                        "Member verb {:?} {:?}",
-                        v,
-                        verified.member_verb(id, *v, &provider)
-                    );
+                    let view = verified
+                        .member_view(id, ViewId(q.0), &provider)?
+                        .ok_or("Missing member view")?;
+                    assert!(provider.executable().views[&view].template.is_some());
+                    eprintln!("{name} member_view {view:?}");
+                    for v in contract.verbs.keys() {
+                        let handler = verified.member_verb(id, *v, &provider)?;
+                        eprintln!("{name} member_verb {handler:?}");
+                        matched.insert(name.as_str());
+                    }
                 }
             }
         }
-        installed.push(InstalledPlan::install_with_imports(
-            frame, expected, &imports,
-        )?);
+    }
+    if let Some(root) = names.last() {
+        let expected: &[&str] = match root.as_str() {
+            "entry#Gallery" | "entry#Conversation" => {
+                &["entry#LinkCard", "entry#Note", "entry#Poll"]
+            }
+            "entry#FabriChat" if names.iter().any(|n| n == "pieces.tsx#Note") => {
+                &["pieces.tsx#LinkCard", "pieces.tsx#Note", "pieces.tsx#Poll"]
+            }
+            _ => &[],
+        };
+        assert_eq!(matched.into_iter().collect::<Vec<_>>(), expected);
     }
     println!("{}", installed.len());
     Ok(())
