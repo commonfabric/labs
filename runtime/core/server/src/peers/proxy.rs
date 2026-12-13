@@ -1,5 +1,5 @@
-//! Test-only TCP relay. A held frame leaves the forwarding path so that
-//! another frame on the same socket can overtake it in either direction.
+//! Test-only TCP relay. One ordered queue per direction delays each frame
+//! from its arrival time, so every frame in a burst can be in flight.
 
 use commonfabric_core_server::peers::Kind;
 use std::{
@@ -7,7 +7,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -25,6 +25,7 @@ pub enum Action {
     Drop,
     Tamper,
     Replay,
+    Truncate,
 }
 struct Rule {
     kind: Kind,
@@ -74,12 +75,22 @@ impl Proxy {
             b.set_nodelay(true).unwrap();
             for (mut rx, tx) in [(a.try_clone().unwrap(), b.try_clone().unwrap()), (b, a)] {
                 let state = shared.clone();
-                let writer = Arc::new(Mutex::new(tx));
+                let (send, frames) = mpsc::sync_channel(64);
                 thread::spawn(move || {
                     while let Ok(bytes) = read(&mut rx) {
-                        forward(bytes, &state, writer.clone());
+                        if send.send(schedule(bytes, &state)).is_err() {
+                            break;
+                        }
                     }
-                    let _ = writer.lock().unwrap().shutdown(Shutdown::Both);
+                });
+                thread::spawn(move || {
+                    let mut tx = tx;
+                    for frame in frames {
+                        if frame.forward(&mut tx).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = tx.shutdown(Shutdown::Both);
                 });
             }
         });
@@ -119,11 +130,18 @@ fn read(rx: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut frame = vec![0; 4 + n];
     frame[..4].copy_from_slice(&prefix);
     rx.read_exact(&mut frame[4..])?;
-    assert_eq!(&frame[4..9], b"CRPW\x01");
+    assert_eq!(&frame[4..9], b"CRPW\x02");
     Ok(frame)
 }
 
-fn forward(mut bytes: Vec<u8>, state: &Mutex<State>, writer: Arc<Mutex<TcpStream>>) {
+struct Delivery {
+    bytes: Vec<u8>,
+    due: Instant,
+    rule: Option<Rule>,
+}
+
+fn schedule(bytes: Vec<u8>, state: &Mutex<State>) -> Delivery {
+    let arrived = Instant::now();
     let kind = bytes[9];
     let reply = bytes[10] == 1;
     let mut state = state.lock().unwrap();
@@ -146,30 +164,51 @@ fn forward(mut bytes: Vec<u8>, state: &Mutex<State>, writer: Arc<Mutex<TcpStream
     let rule = state
         .next
         .take_if(|r| r.kind as u8 == kind && r.reply == reply);
-    drop(state);
-    // Independent timers inject propagation delay without serializing a burst.
-    thread::spawn(move || {
+    Delivery {
+        bytes,
+        due: arrived + delay,
+        rule,
+    }
+}
+
+impl Delivery {
+    fn forward(self, tx: &mut TcpStream) -> io::Result<()> {
+        let Self {
+            mut bytes,
+            due,
+            rule,
+        } = self;
         let mut replay = false;
         if let Some(rule) = rule {
             let _ = rule.hit.send(());
             match rule.action {
                 Action::Hold => {
                     if rule.release.recv().is_err() {
-                        return;
+                        return Ok(());
                     }
                 }
-                Action::Drop => return,
+                Action::Drop => return Ok(()),
                 Action::Tamper => *bytes.last_mut().unwrap() ^= 1,
                 Action::Replay => replay = true,
+                Action::Truncate => {
+                    tx.write_all(&bytes[..bytes.len() - 1])?;
+                    return tx.shutdown(Shutdown::Both);
+                }
             }
         }
-        if !delay.is_zero() {
-            thread::sleep(delay);
+        // Shorten successive sleeps to limit timer coalescing on macOS.
+        // Every frame waits until at least its own half-RTT deadline.
+        while let Some(left) = due.checked_duration_since(Instant::now()) {
+            if left > Duration::from_micros(100) {
+                thread::sleep(left / 2);
+            } else {
+                std::hint::spin_loop();
+            }
         }
-        let mut tx = writer.lock().unwrap();
-        let _ = tx.write_all(&bytes);
+        tx.write_all(&bytes)?;
         if replay {
-            let _ = tx.write_all(&bytes);
+            tx.write_all(&bytes)?;
         }
-    });
+        Ok(())
+    }
 }

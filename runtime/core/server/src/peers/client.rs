@@ -1,15 +1,11 @@
-//! One reader demultiplexes signed replies and incoming operations. Writers
-//! share the socket only for the final write, so a delayed call holds no lock.
+//! One reader demultiplexes authenticated replies and incoming operations.
+//! Writers assign sequence numbers under the socket lock in wire order.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     net::{Shutdown, TcpStream},
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, Weak, mpsc},
     thread,
     time::Duration,
 };
@@ -31,20 +27,34 @@ use super::{
 
 type Waiters = BTreeMap<u64, (Kind, mpsc::Sender<Outcome<Vec<u8>>>)>;
 
+struct Writer {
+    stream: TcpStream,
+    traffic: wire::Traffic,
+}
+
+impl Writer {
+    fn write(&mut self, bytes: &[u8]) -> Outcome<()> {
+        self.stream.write_all(bytes).map_err(|error| {
+            // A partial write leaves the stream between frame boundaries.
+            let _ = self.stream.shutdown(Shutdown::Both);
+            disconnected(error)
+        })
+    }
+}
+
 struct Link {
     key: Arc<SigningKey>,
     remote: MlDsa65Did,
-    session: Key,
-    stream: Mutex<TcpStream>,
-    next: AtomicU64,
+    writer: Mutex<Writer>,
     waiters: Mutex<Option<Waiters>>,
+    viewer_proofs: Mutex<BTreeSet<Key>>,
     timeout: Duration,
 }
 
 impl Drop for Link {
     fn drop(&mut self) {
-        if let Ok(stream) = self.stream.get_mut() {
-            let _ = stream.shutdown(Shutdown::Both);
+        if let Ok(writer) = self.writer.get_mut() {
+            let _ = writer.stream.shutdown(Shutdown::Both);
         }
     }
 }
@@ -84,40 +94,14 @@ impl Pending {
     }
 }
 
-// A bounded replay window permits independent deliveries, including a
-// revocation overtaking an earlier push. Older frames fail closed.
-#[derive(Default)]
-struct Window {
-    high: u64,
-    seen: u128,
-}
-
-impl Window {
-    fn accept(&mut self, id: u64) -> Outcome<()> {
-        if id == 0 {
-            return Err(Refusal);
-        }
-        if id > self.high {
-            self.seen = self
-                .seen
-                .checked_shl((id - self.high).min(128) as u32)
-                .unwrap_or(0);
-            self.high = id;
-        }
-        let offset = self.high - id;
-        if offset >= 128 || self.seen & (1 << offset) != 0 {
-            return Err(Refusal);
-        }
-        self.seen |= 1 << offset;
-        Ok(())
-    }
-}
-
 impl Peer {
+    /// Open a mutually authenticated session. Provision an independent random
+    /// 32-byte secret privately to this pair of principals before connecting.
     pub fn open(
         mut stream: TcpStream,
         key: Arc<SigningKey>,
         remote: MlDsa65Did,
+        shared_secret: &Key,
         timeout: Duration,
     ) -> Outcome<(Self, mpsc::Receiver<Incoming>)> {
         stream.set_nodelay(true).map_err(disconnected)?;
@@ -127,22 +111,24 @@ impl Peer {
         stream
             .set_write_timeout(Some(timeout))
             .map_err(disconnected)?;
-        let session = wire::authenticate(&mut stream, &key, &remote)?;
+        let (traffic, mut receive) = wire::authenticate(&mut stream, &key, &remote, shared_secret)?;
         stream.set_read_timeout(None).map_err(disconnected)?;
         let peer = Self(Arc::new(Link {
             key,
-            remote: remote.clone(),
-            session,
-            stream: Mutex::new(stream.try_clone().map_err(disconnected)?),
-            next: AtomicU64::new(1),
+            remote,
+            writer: Mutex::new(Writer {
+                stream: stream.try_clone().map_err(disconnected)?,
+                traffic,
+            }),
             waiters: Mutex::new(Some(BTreeMap::new())),
+            viewer_proofs: Mutex::default(),
             timeout,
         }));
         let (send, recv) = mpsc::sync_channel(64);
         let weak = Arc::downgrade(&peer.0);
         thread::Builder::new()
             .spawn(move || {
-                let result = Self::receive(&mut stream, &remote, &session, &weak, send);
+                let result = Self::receive(&mut stream, &mut receive, &weak, send, timeout);
                 let _ = stream.shutdown(Shutdown::Both);
                 if let Some(link) = weak.upgrade()
                     && let Ok(mut state) = link.waiters.lock()
@@ -159,14 +145,13 @@ impl Peer {
 
     fn receive(
         stream: &mut TcpStream,
-        remote: &MlDsa65Did,
-        session: &Key,
+        traffic: &mut wire::Traffic,
         link: &Weak<Link>,
         send: mpsc::SyncSender<Incoming>,
+        timeout: Duration,
     ) -> Failure {
-        let mut window = Window::default();
         let mut next = || -> Outcome<()> {
-            let frame = Frame::receive(stream, remote, session, wire::MAX)?;
+            let frame = traffic.receive(stream, timeout)?;
             let peer = Peer(link.upgrade().ok_or(Refusal)?);
             if frame.reply {
                 let mut state = peer.0.waiters.lock().map_err(disconnected)?;
@@ -177,7 +162,6 @@ impl Peer {
                     let _ = reply.send(wire::unpack_response(&frame.body));
                 }
             } else {
-                window.accept(frame.id)?;
                 let request = Request::decode(&peer, frame.kind, &frame.body)?;
                 send.try_send(Incoming {
                     peer,
@@ -206,61 +190,71 @@ impl Peer {
         &self.0.key
     }
 
-    fn write(&self, bytes: &[u8]) -> Outcome<()> {
-        self.0
-            .stream
-            .lock()
-            .map_err(disconnected)?
-            .write_all(bytes)
-            .map_err(disconnected)
+    // Only the signature check is stable. The connection fixes source and
+    // consumer, and the digest covers viewer, statement fields and signature.
+    // Access::authorize and Stage::execute still check live policy on every use.
+    pub(super) fn verify_viewer(&self, query: &Query) -> Outcome<()> {
+        let digest = commonfabric_core_ir::bundle::content_hash(&query.encode()?);
+        let proofs = &self.0.viewer_proofs;
+        if proofs.lock().map_err(disconnected)?.contains(&digest) {
+            return Ok(());
+        }
+        query.verify()?;
+        let mut verified = proofs.lock().map_err(disconnected)?;
+        if verified.len() >= 256 {
+            verified.clear();
+        }
+        verified.insert(digest);
+        Ok(())
     }
 
     pub(super) fn respond(&self, kind: Kind, id: u64, result: Outcome<Vec<u8>>) -> Outcome<()> {
-        self.write(
-            &Frame {
-                kind,
-                id,
-                reply: true,
-                body: wire::response(result)?,
-            }
-            .sign(self.key(), &self.0.session)?,
-        )
-    }
-
-    fn prepare(&self, kind: Kind, body: Vec<u8>) -> Outcome<(Pending, Vec<u8>)> {
-        let id = self
-            .0
-            .next
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
-            .map_err(invalid)?;
-        let bytes = Frame {
+        let frame = Frame {
             kind,
             id,
-            reply: false,
-            body,
-        }
-        .sign(self.key(), &self.0.session)?;
-        let (tx, rx) = mpsc::channel();
+            reply: true,
+            body: wire::response(result)?,
+        };
+        let mut writer = self.0.writer.lock().map_err(disconnected)?;
+        let mut bytes = Vec::new();
+        writer.traffic.seal(&frame, &mut bytes)?;
+        writer.write(&bytes)
+    }
+
+    fn send_all(&self, kind: Kind, bodies: Vec<Vec<u8>>) -> Outcome<Vec<Pending>> {
+        let mut writer = self.0.writer.lock().map_err(disconnected)?;
+        let mut calls = Vec::with_capacity(bodies.len());
+        let mut bytes = Vec::new();
         let mut state = self.0.waiters.lock().map_err(disconnected)?;
         let waiters = state.as_mut().ok_or_else(|| disconnected(()))?;
-        if waiters.len() >= 64 {
+        if waiters.len() + bodies.len() > 64 {
             return Err(Refusal);
         }
-        waiters.insert(id, (kind, tx));
-        Ok((
-            Pending {
+        writer.traffic.check_batch(&bodies)?;
+        for body in bodies {
+            let id = writer.traffic.next()?;
+            let frame = Frame {
+                kind,
+                id,
+                reply: false,
+                body,
+            };
+            writer.traffic.seal(&frame, &mut bytes)?;
+            let (tx, reply) = mpsc::channel();
+            waiters.insert(id, (kind, tx));
+            calls.push(Pending {
                 peer: self.clone(),
                 id,
-                reply: rx,
-            },
-            bytes,
-        ))
+                reply,
+            });
+        }
+        drop(state);
+        writer.write(&bytes)?;
+        Ok(calls)
     }
 
     fn send(&self, kind: Kind, body: Vec<u8>) -> Outcome<Pending> {
-        let (pending, bytes) = self.prepare(kind, body)?;
-        self.write(&bytes)?;
-        Ok(pending)
+        self.send_all(kind, vec![body])?.pop().ok_or(Refusal)
     }
 
     pub fn read(&self, query: &Query) -> Outcome<RemoteStageResponse> {
@@ -268,31 +262,17 @@ impl Peer {
         query.image(bytes)
     }
 
-    /// Sign in parallel and issue every request before collecting any reply.
+    /// Issue all requests in one write before collecting any reply.
     pub fn fanout(&self, queries: &[Query]) -> Outcome<Vec<Outcome<RemoteStageResponse>>> {
         if queries.len() > 64 {
             return Err(Refusal);
         }
-        let calls = thread::scope(|scope| {
-            let mut jobs = vec![];
-            for q in queries {
-                jobs.push(
-                    thread::Builder::new()
-                        .spawn_scoped(scope, || self.prepare(Kind::Stage, q.encode()?))
-                        .map_err(disconnected)?,
-                );
-            }
-            jobs.into_iter()
-                .map(|j| j.join().map_err(disconnected)?)
-                .collect::<Outcome<Vec<_>>>()
-        })?;
-        for (_, bytes) in &calls {
-            self.write(bytes)?;
-        }
+        let bodies = queries.iter().map(Query::encode).collect::<Outcome<_>>()?;
+        let calls = self.send_all(Kind::Stage, bodies)?;
         Ok(calls
             .into_iter()
             .zip(queries)
-            .map(|((p, _), q)| p.wait().and_then(|b| q.image(b)))
+            .map(|(p, q)| p.wait().and_then(|b| q.image(b)))
             .collect())
     }
 

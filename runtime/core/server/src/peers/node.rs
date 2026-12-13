@@ -2,7 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    thread,
 };
 
 use crate::{HostResult, lifecycle::chain::Revocations};
@@ -100,7 +101,7 @@ impl Query {
         };
         Ok(q)
     }
-    fn verify(&self) -> Outcome<()> {
+    pub(super) fn verify(&self) -> Outcome<()> {
         verify_principal_signature(self.viewer.as_str(), &self.statement()?, &self.signature)
             .map(|_| ())
             .map_err(invalid)
@@ -337,7 +338,7 @@ impl Request {
     }
 }
 
-/// Only the server that authenticated the request can sign its response.
+/// An authenticated request and its return path on the same connection.
 pub struct Incoming {
     pub(super) peer: Peer,
     pub(super) id: u64,
@@ -346,12 +347,47 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    /// Dispatch independent requests on a bounded pool and return the number
+    /// dispatched when the connection closes. The host synchronizes access
+    /// to each space writer. Ordered notice consumers use `handle` directly.
+    pub fn serve(
+        incoming: mpsc::Receiver<Self>,
+        run: impl Fn(&Peer, Request) -> Outcome<Reply> + Sync,
+    ) -> usize {
+        let queue = Mutex::new(incoming);
+        let worker = || {
+            let mut count = 0;
+            loop {
+                let next = queue.lock().expect("peer queue").recv();
+                let Ok(call) = next else { return count };
+                count += 1;
+                let _ = call.handle(&run);
+            }
+        };
+        let parallelism = thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 1..parallelism {
+                // The calling thread can drain the queue on its own.
+                let Ok(handle) = thread::Builder::new().spawn_scoped(scope, worker) else {
+                    break;
+                };
+                workers.push(handle);
+            }
+            let mut count = worker();
+            for handle in workers {
+                count += handle.join().expect("peer worker");
+            }
+            count
+        })
+    }
+
     /// Return an acknowledgment only after the receiver applies the operation.
     pub fn handle(self, run: impl FnOnce(&Peer, Request) -> Outcome<Reply>) -> Outcome<()> {
         // Verify viewer proofs on the space worker so independent queries
         // can proceed together. No handler sees an unverified viewer.
         let verified = match &self.request {
-            Request::Stage(q) | Request::Subscribe(q) => q.verify(),
+            Request::Stage(q) | Request::Subscribe(q) => self.peer.verify_viewer(q),
             _ => Ok(()),
         };
         let result = verified
