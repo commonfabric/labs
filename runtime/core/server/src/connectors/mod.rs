@@ -1,5 +1,8 @@
 //! Drives the durable outbox from host ticks and connector notifications.
 
+pub mod http;
+pub mod model;
+
 use std::{
     collections::BTreeMap,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -56,6 +59,12 @@ pub trait Connector {
     fn accepts(&self, bytes: &[u8]) -> bool;
     fn send(&mut self, delivery: Delivery<'_>) -> Reply;
     fn decodes(&self, bytes: &[u8]) -> bool;
+
+    /// True when chunks are display previews of a complete encoded end frame.
+    /// Otherwise the chunks and the end frame form one concatenated response.
+    fn complete_end_frame(&self) -> bool {
+        false
+    }
 }
 
 /// Protocol boundaries for host instrumentation and crash testing.
@@ -74,6 +83,7 @@ struct InFlight {
     frames: Receiver<Frame>,
     bytes: Vec<u8>,
     limit: usize,
+    complete_end_frame: bool,
 }
 
 impl Drop for InFlight {
@@ -219,6 +229,7 @@ impl OutboxDispatcher {
                             frames,
                             bytes: Vec::new(),
                             limit: self.sinks[&request.sink_id].max_response_bytes,
+                            complete_end_frame: connector.complete_end_frame(),
                             request,
                         },
                     );
@@ -258,6 +269,7 @@ impl OutboxDispatcher {
                         active.request.binding.response_label.clone(),
                     ));
                 }
+                Ok(Frame::End(result)) if active.complete_end_frame => result,
                 Ok(Frame::End(result)) => result.map(|tail| {
                     active.bytes.extend(tail);
                     std::mem::take(&mut active.bytes)
