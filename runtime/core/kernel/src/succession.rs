@@ -55,16 +55,141 @@ pub fn plan_matches_statement(
             edges.entry(link.from_plan).or_default().push(link.to_plan);
         }
     }
-    let mut pending = vec![root.plan_hash];
+    reaches(root.plan_hash, candidate_plan, edges)
+}
+
+fn reaches<T: Ord>(start: T, target: T, mut edges: BTreeMap<T, Vec<T>>) -> bool {
+    let mut pending = vec![start];
     while let Some(plan) = pending.pop() {
         if let Some(successors) = edges.remove(&plan) {
-            if successors.contains(&candidate_plan) {
+            if successors.contains(&target) {
                 return true;
             }
             pending.extend(successors);
         }
     }
     false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use publication::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod publication {
+    use super::*;
+
+    /// The issuer was an owner when this statement was made in this space.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct OwnerStatement {
+        pub issuer: Digest,
+        pub space: Digest,
+    }
+
+    /// Historical FOLLOW-12 facts at installation, authenticated by the host.
+    /// A subsequent withdrawal cannot authorize another installation.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct FollowInstallation {
+        pub space: Digest,
+        pub source_space: Digest,
+        pub lineage: Digest,
+        pub publisher: Digest,
+    }
+
+    /// RULING-PENDING(LABEL-97). The host authenticates the publication and
+    /// resolves its endpoints from signed releases. Only a map changes lineage.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum Evidence {
+        Direct(SuccessionLink),
+        Release {
+            link: SuccessionLink,
+            source_space: Digest,
+            installed: Option<FollowInstallation>,
+        },
+        Replacement {
+            link: SuccessionLink,
+            source_space: Digest,
+            installed: Option<FollowInstallation>,
+            replacement_lineage: Digest,
+        },
+    }
+
+    /// RULING-PENDING(LABEL-97). Verified publication facts for a trusted
+    /// review, including any ordinary signatures needed along the same path.
+    pub struct PublicationPath {
+        pub lineage: Digest,
+        pub candidate_lineage: Digest,
+        pub owner: Option<OwnerStatement>,
+        pub links: Vec<Evidence>,
+    }
+
+    /// RULING-PENDING(LABEL-97). Each path inherits only the original issuer's
+    /// delegations. Removing each predecessor bounds traversal by the number
+    /// of signed edges, including in a graph with cycles or competing paths.
+    pub fn plan_matches_evidence(
+        statement: &PlanStatement<'_>,
+        owner: Option<OwnerStatement>,
+        candidate_lineage: Digest,
+        candidate_plan: Digest,
+        links: impl IntoIterator<Item = Evidence>,
+        settings: SuccessionSettings,
+    ) -> bool {
+        let root = &statement.endorsement;
+        if root.revoked {
+            return false;
+        }
+        let start = (statement.lineage, root.plan_hash);
+        let target = (candidate_lineage, candidate_plan);
+        if start == target {
+            return true;
+        }
+        // RULING-PENDING(LABEL-97). Strict deployments never follow a link.
+        if !settings.successor_trust {
+            return false;
+        }
+        let mut edges = BTreeMap::<_, Vec<_>>::new();
+        for proof in links {
+            let (link, lineage, publication) = match proof {
+                Evidence::Direct(link) => (link, link.lineage, None),
+                // RULING-PENDING(LABEL-97). FOLLOW-37 joins adjacent releases.
+                Evidence::Release {
+                    link,
+                    source_space,
+                    installed,
+                } => (link, link.lineage, installed.map(|f| (source_space, f))),
+                // RULING-PENDING(LABEL-97). FOLLOW-58 joins only the paired release.
+                Evidence::Replacement {
+                    link,
+                    source_space,
+                    installed,
+                    replacement_lineage,
+                } => {
+                    if replacement_lineage == link.lineage {
+                        continue;
+                    }
+                    (
+                        link,
+                        replacement_lineage,
+                        installed.map(|f| (source_space, f)),
+                    )
+                }
+            };
+            let local_owner = publication.and_then(|(source, f)| {
+                owner.filter(|o| {
+                    o.space == f.space
+                        && source == f.source_space
+                        && link.lineage == f.lineage
+                        && link.issuer == f.publisher
+                })
+            });
+            if root.authorizes_publication(link.issuer, local_owner) {
+                edges
+                    .entry((link.lineage, link.from_plan))
+                    .or_default()
+                    .push((lineage, link.to_plan));
+            }
+        }
+        reaches(start, target, edges)
+    }
 }
 
 #[cfg(test)]

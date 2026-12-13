@@ -4,6 +4,7 @@
 //! binding contracts and reserved ingress from the admission queue.
 
 mod cutover;
+pub mod follow;
 mod function;
 mod labels;
 #[cfg(not(target_arch = "wasm32"))]

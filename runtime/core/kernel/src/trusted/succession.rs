@@ -1,9 +1,17 @@
 //! RULING-PENDING(LABEL-97). Plan trust under the space's current policy.
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::succession::OwnerStatement;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::succession::{
+    PlanStatement, PublicationPath, SuccessionSettings, plan_matches_evidence,
+};
+
 use super::SessionCrypto;
 
 /// An authenticated plan statement and its current revocation status.
 /// The issuer binds the delegate list to this particular statement.
+#[cfg_attr(not(target_arch = "wasm32"), derive(Clone, Copy))]
 pub struct Endorsement<'a> {
     pub plan_hash: [u8; 32],
     pub issuer: [u8; 32],
@@ -15,6 +23,17 @@ impl Endorsement<'_> {
     /// RULING-PENDING(LABEL-97). Delegation belongs to this statement alone.
     pub(crate) fn authorizes_successor(&self, signer: [u8; 32]) -> bool {
         signer == self.issuer || self.succession_signers.contains(&signer)
+    }
+
+    /// RULING-PENDING(LABEL-97). Only an installation in the owner's
+    /// space can extend the signer set of an owner-issued statement.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn authorizes_publication(
+        &self,
+        signer: [u8; 32],
+        owner: Option<OwnerStatement>,
+    ) -> bool {
+        self.authorizes_successor(signer) || owner.is_some_and(|o| o.issuer == self.issuer)
     }
 }
 
@@ -52,6 +71,18 @@ pub trait SuccessionEvidence {
         from: [u8; 32],
         to: [u8; 32],
     ) -> Option<Vec<VerifiedSigner>>;
+
+    /// RULING-PENDING(LABEL-97). The native host verifies publication
+    /// signatures and the follow at the installation recorded by LIFE-62.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn verified_publication(
+        &self,
+        _crypto: &dyn SessionCrypto,
+        _root: &Endorsement<'_>,
+        _to: [u8; 32],
+    ) -> Option<PublicationPath> {
+        None
+    }
 }
 
 /// RULING-PENDING(LABEL-97). Current transaction inputs for one space.
@@ -75,6 +106,24 @@ impl PlanTrust<'_> {
             return false;
         };
         live.any(|e| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(path) = chain.verified_publication(crypto, e, plan_hash)
+                && plan_matches_evidence(
+                    &PlanStatement {
+                        lineage: path.lineage,
+                        endorsement: *e,
+                    },
+                    path.owner,
+                    path.candidate_lineage,
+                    plan_hash,
+                    path.links,
+                    SuccessionSettings {
+                        successor_trust: self.successor_trust,
+                    },
+                )
+            {
+                return true;
+            }
             let Some(signers) = chain.verified_signers(crypto, e.plan_hash, plan_hash) else {
                 return false;
             };
