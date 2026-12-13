@@ -205,7 +205,12 @@ impl Server {
         self.subscribe_instance(kind, resume, vec![2; 32]).await
     }
 
-    async fn subscribe_instance(&self, kind: ClientKind, resume: bool, instance: Vec<u8>) -> Vec<u8> {
+    async fn subscribe_instance(
+        &self,
+        kind: ClientKind,
+        resume: bool,
+        instance: Vec<u8>,
+    ) -> Vec<u8> {
         let mut request = format!("ws://{}/ws", self.addr)
             .into_client_request()
             .unwrap();
@@ -311,7 +316,9 @@ async fn t_conn_8_checks_each_plan_on_first_and_resume_and_keeps_rows_plan_free(
         ));
     }
     core.profiles.push([7; 32]);
-    let packet = server.subscribe(ClientKind::Engine(core.clone()), false).await;
+    let packet = server
+        .subscribe(ClientKind::Engine(core.clone()), false)
+        .await;
     let ServerMessage::First(engine) = ServerMessage::decode(&packet).unwrap() else {
         panic!()
     };
