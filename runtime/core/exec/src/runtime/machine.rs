@@ -706,6 +706,7 @@ impl<'p> Machine<'p, '_, '_> {
                 (at, args.into_iter().next())
             } else {
                 match exit {
+                    Exit::InvalidValue => return Err(Failure::invalid_value()),
                     Exit::Fault { reason } => {
                         // The throw is unconditional here. Only its text depends on this operand.
                         let data = self.arg(top, *reason)?;

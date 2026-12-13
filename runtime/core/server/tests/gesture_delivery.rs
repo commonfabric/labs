@@ -10,7 +10,7 @@ use commonfabric_core_compiler::CompiledPlan;
 use commonfabric_core_exec::{Reference, Value};
 use commonfabric_core_ir::plan::decode_executable;
 use commonfabric_core_kernel::LabelDictionary;
-use commonfabric_core_server::protocol::Outcome;
+use commonfabric_core_server::protocol::{Outcome, Reason, ReasonClass};
 use serde_json::json;
 use support::gesture::*;
 
@@ -198,10 +198,7 @@ async fn session_refuses_response_send_only_and_repair_handlers_like_unknown_tar
         assert_eq!(
             result.outcome,
             Some(Outcome::Refused {
-                reason: commonfabric_core_server::protocol::ReasonClass::NotFound
-                    .name()
-                    .encode_utf16()
-                    .collect()
+                reason: Reason::new(ReasonClass::NotFound)
             })
         );
         assert_eq!(result.broadcasts, 0);

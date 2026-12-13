@@ -441,6 +441,44 @@ fn pool(mode: CompileMode) -> CompilePool {
     .unwrap()
 }
 
+fn assert_install_receipt(store: &Store, outcome: &call::Outcome) {
+    store
+        .reader()
+        .unwrap()
+        .read(|snapshot| {
+            let head = snapshot.image_positions()?;
+            let batch =
+                commonfabric_core_store::log::read_batch(snapshot, head.generation, head.batch)?
+                    .unwrap();
+            let [event] = batch.events.as_slice() else {
+                panic!("Expected one installation")
+            };
+            let commonfabric_core_store::log::EventOutcome::Accepted(digest) = &event.outcome
+            else {
+                panic!("Missing installation digest")
+            };
+            assert_eq!(digest.len(), 32);
+            assert_eq!(
+                *outcome,
+                call::Outcome {
+                    event: None,
+                    request: None,
+                    generation: head.generation,
+                    disposition: Disposition::Committed {
+                        positions: call::Positions {
+                            space: head.space_position,
+                            user: None
+                        },
+                        result: Shown::Value(Stored::Bytes(digest.clone())),
+                        minted: vec![],
+                    },
+                }
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[tokio::test]
 async fn owner_save_and_explicit_recompile_share_one_bundle_across_parks() {
     let dir = tempfile::tempdir().unwrap();
@@ -456,6 +494,7 @@ async fn owner_save_and_explicit_recompile_share_one_bundle_across_parks() {
 
     let path = dir.path().join("space.sqlite");
     let store = Store::open(&path).unwrap();
+    assert_install_receipt(&store, &saved.outcome);
     let stored = store.source_bundle(hash).unwrap().unwrap();
     let stored_files = stored.files.clone().expect("file-backed manifest");
     assert_eq!(stored_files.entry, "main.ts");
@@ -492,6 +531,7 @@ async fn owner_save_and_explicit_recompile_share_one_bundle_across_parks() {
     space.shutdown().await.unwrap();
 
     let store = Store::open(path).unwrap();
+    assert_install_receipt(&store, &upgraded.outcome);
     assert_eq!(store.source_bundle(hash).unwrap(), Some(stored.clone()));
     let successor = store
         .source_bundle(upgraded.source.plan_hash)
@@ -3044,7 +3084,13 @@ async fn t_call_1_returns_the_new_row_and_replays_the_receipt_after_restart() {
                 let [event] = batch.events.as_slice() else {
                     panic!("Expected one event in the creating batch")
                 };
-                assert_eq!(event.outcome, receipt.record()?);
+                assert_eq!(
+                    event.outcome,
+                    commonfabric_core_store::log::EventOutcome::Invocation {
+                        receipt: receipt.clone(),
+                        applied: true,
+                    }
+                );
                 assert_eq!(batch.header.space_position, head.space_position);
                 assert_eq!(receipt.generation, head.generation);
                 let Disposition::Committed { minted, .. } = receipt.disposition else {

@@ -91,9 +91,32 @@ pub enum Detail {
 /// target never has a detail.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "server", serde(try_from = "StoredReason"))]
 pub struct Reason {
     class: ReasonClass,
     detail: Option<Detail>,
+}
+
+#[cfg(feature = "server")]
+#[derive(Deserialize)]
+struct StoredReason {
+    class: ReasonClass,
+    detail: Option<Detail>,
+}
+
+#[cfg(feature = "server")]
+impl TryFrom<StoredReason> for Reason {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredReason) -> Result<Self, Self::Error> {
+        let reason = stored
+            .detail
+            .map_or_else(|| Self::new(stored.class), Self::detailed);
+        if reason.class != stored.class {
+            return Err("Invalid refusal detail");
+        }
+        Ok(reason)
+    }
 }
 
 impl Reason {

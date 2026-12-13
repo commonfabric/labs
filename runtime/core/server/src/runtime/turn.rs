@@ -215,7 +215,7 @@ pub(super) fn commit<C: Core>(
         let fuel = budgets.next().expect("one budget per event");
         catch_unwind(AssertUnwindSafe(|| core.run(id, event, view, fuel))).unwrap_or_else(|_| {
             Ok(EventOverlay::new(EventOutcome::Refused(
-                RefusalReason::Fault("Handler panicked".into()),
+                RefusalReason::Fault,
             )))
         })
     };

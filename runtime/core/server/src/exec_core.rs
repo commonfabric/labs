@@ -608,9 +608,10 @@ impl BrowserBindings {
             .positions()
             .clone();
         let finish = |disposition| -> HostResult<EventOverlay> {
-            Ok(EventOverlay::new(
-                receipt(request, head.generation, disposition).record()?,
-            ))
+            Ok(EventOverlay::new(EventOutcome::Invocation {
+                applied: matches!(disposition, Disposition::Committed { .. }),
+                receipt: Box::new(receipt(request, head.generation, disposition)),
+            }))
         };
         let decline = |class| finish(refused(class));
         let refresh = request.rule.is_none() && is_refresh(&request.message);
@@ -697,14 +698,12 @@ impl BrowserBindings {
         let message = &request.message;
         let mut resolved = BTreeMap::new();
         for dependency in &message.dependencies {
-            let Some(EventOutcome::Accepted(payload)) =
+            let Some(EventOutcome::Invocation { receipt, .. }) =
                 overlay.predecessor(&actor.principal.0, &request.target.instance, dependency)?
             else {
                 return decline(ReasonClass::Dependency);
             };
-            let Disposition::Committed { minted, .. } =
-                call::Outcome::restore(&payload)?.disposition
-            else {
+            let Disposition::Committed { minted, .. } = receipt.disposition else {
                 return decline(ReasonClass::Dependency);
             };
             for item in minted {
@@ -936,7 +935,10 @@ impl BrowserBindings {
                     Some(head.partitions.get(&policy.partition).copied().unwrap_or(0) + 1);
             }
         }
-        result.commit_decision = receipt(request, head.generation, disposition).record()?;
+        result.commit_decision = EventOutcome::Invocation {
+            receipt: Box::new(receipt(request, head.generation, disposition)),
+            applied: true,
+        };
         Ok(result)
     }
 
@@ -1741,19 +1743,22 @@ impl Bindings for BrowserBindings {
                 Role::Writer
             };
             if role(actor.principal, &roles).is_none_or(|r| r < required) {
-                return None;
+                return Err(ReasonClass::Policy);
             }
-            let &lineage = targets.get(message.instance.as_slice())?;
-            let assets = admission.read().ok()?;
+            let &lineage = targets
+                .get(message.instance.as_slice())
+                .ok_or(ReasonClass::NotFound)?;
+            let assets = admission.read().map_err(|_| ReasonClass::Unavailable)?;
             let (&hash, asset) = assets
                 .installed_plans()
-                .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)?;
-            let plan_hash = message.plan?;
+                .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)
+                .ok_or(ReasonClass::NotFound)?;
+            let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let verified = asset.installed.verified();
             if assets.root(hash).is_none()
                 && (!supplied.contains_key(&actor.principal.0) || is_refresh(message))
             {
-                return None;
+                return Err(ReasonClass::NotFound);
             }
             if is_refresh(message) {
                 if message.evidence.is_some()
@@ -1762,16 +1767,18 @@ impl Bindings for BrowserBindings {
                     || message.session_values.len() > 65536
                     || message.session_values.is_empty()
                 {
-                    return None;
+                    return Err(ReasonClass::Invalid);
                 }
-                return Some(EventInput {
+                return Ok(EventInput {
                     plan_hash,
                     arguments: vec![],
-                    fuel: NonZeroU64::new(1)?,
+                    fuel: NonZeroU64::MIN,
                 });
             }
             if plan_hash == hash.0 {
-                verified.session_handler(HandlerId(message.handler))?;
+                verified
+                    .session_handler(HandlerId(message.handler))
+                    .ok_or(ReasonClass::NotFound)?;
             }
             let mut arguments = vec![LoggedArgument {
                 value: message.arguments.clone(),
@@ -1780,13 +1787,15 @@ impl Bindings for BrowserBindings {
             if !message.session_values.is_empty() {
                 arguments.push(LoggedArgument {
                     value: message.session_values.clone(),
-                    label: *supplied.get(&actor.principal.0)?,
+                    label: *supplied
+                        .get(&actor.principal.0)
+                        .ok_or(ReasonClass::NotFound)?,
                 });
             }
-            Some(EventInput {
+            Ok(EventInput {
                 plan_hash,
                 arguments,
-                fuel: NonZeroU64::new(1_000_000)?,
+                fuel: NonZeroU64::new(1_000_000).unwrap(),
             })
         })
     }
@@ -2098,15 +2107,9 @@ pub trait Bindings {
     ) -> HostResult<BatchDelivery>;
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
         let disposition = match outcome {
-            EventOutcome::Accepted(payload) => {
-                return Ok(Outcome::Receipt(Box::new(call::Outcome::restore(
-                    &payload,
-                )?)));
-            }
-            EventOutcome::Refused(RefusalReason::VersionGuard) => refused(ReasonClass::Guard),
-            EventOutcome::Refused(RefusalReason::OutOfFuel) => refused(ReasonClass::Budget),
-            EventOutcome::Refused(RefusalReason::Fault(_)) => Disposition::Fault,
-            EventOutcome::Refused(_) => refused(ReasonClass::Policy),
+            EventOutcome::Invocation { receipt, .. } => return Ok(Outcome::Receipt(receipt)),
+            EventOutcome::Accepted(_) => return Err("Missing invocation receipt".into()),
+            EventOutcome::Refused(reason) => reason.disposition(),
         };
         Ok(Outcome::Receipt(Box::new(call::Outcome {
             event: None,
@@ -2321,9 +2324,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 .bindings
                 .current_event(request, PlanHash(queued.plan_hash))
             {
-                return Ok(EventOverlay::new(
-                    receipt(request, generation, Disposition::PlanChanged).record()?,
-                ));
+                return Ok(EventOverlay::new(EventOutcome::Invocation {
+                    receipt: Box::new(receipt(request, generation, Disposition::PlanChanged)),
+                    applied: false,
+                }));
             }
             let asset = self
                 .assets

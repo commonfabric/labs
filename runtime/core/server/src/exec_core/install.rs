@@ -234,7 +234,7 @@ pub fn authorize_pattern_upgrade(
     if role(actor, &space.roles) == Some(Role::Owner) {
         Ok(UpgradeAuthority::Owner)
     } else {
-        Err(RefusalReason::Refused("Pattern upgrade denied".into()))
+        Err(RefusalReason::class(ReasonClass::Policy))
     }
 }
 

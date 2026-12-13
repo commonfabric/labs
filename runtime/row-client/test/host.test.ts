@@ -23,6 +23,7 @@ import {
   type KnownClientMessage,
   type KnownServerMessage,
   openWorkerCore,
+  type Reason,
   type RenderBatch,
   RowClientHost,
   type RowClientHostOptions,
@@ -132,7 +133,7 @@ const committed = (
   minted: [],
   result: { kind: "value", value: { kind: "unit" } },
 });
-const refused = (clientEventId: string, reason: string): Change => ({
+const refused = (clientEventId: string, reason: Reason): Change => ({
   kind: "Refused",
   event: id(clientEventId),
   reason,
@@ -1361,7 +1362,7 @@ describe("host", () => {
           event("d"),
         ]
       ) f.submit({ event: pending, changes: [] });
-      f.stage([refused("b", "refused")]);
+      f.stage([refused("b", { class: "policy" })]);
       f.transport.receive(frame(2n, [committed("a")]));
       f.scheduler.paint();
       f.transport.setConnected(false);
@@ -1432,11 +1433,9 @@ describe("host", () => {
           event: event("unrelated"),
           changes: [setHole(1, 0, "kept")],
         });
-        const reason = kind === "refused"
-          ? "Refused"
-          : kind === "fault"
-          ? "Action failed"
-          : "Action was not applied";
+        const reason: Reason = kind === "refused"
+          ? { class: "policy" }
+          : { class: "unavailable" };
         f.onDeliver((message) => {
           if (message.kind === "frame") {
             f.stage([
@@ -1965,7 +1964,7 @@ describe("host", () => {
     it("closes safely from a refusal callback during a paint", async () => {
       const f = fixture(() => f.host.close());
       f.show();
-      f.stage([refused("a", "Refused")]);
+      f.stage([refused("a", { class: "policy" })]);
       f.transport.receive(frame(2n));
       f.scheduler.paint();
       await f.host.close();

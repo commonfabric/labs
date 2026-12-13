@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use commonfabric_core_ir::plan::RuleMode;
 use commonfabric_core_kernel::{FactoredLabel, LabelDictionary};
+use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
     binding::{Error, Result, Row},
     labels::LabelStore,
@@ -62,7 +63,7 @@ pub(super) fn check_flow(
     view: &OverlayView<'_>,
     overlay: &EventOverlay,
 ) -> std::result::Result<(), RefusalReason> {
-    let refused = || RefusalReason::CommitCheck("Trigger exceeds destination ceiling".into());
+    let refused = || RefusalReason::class(ReasonClass::Policy);
     let mut d = LabelDictionary::new();
     let source = d.intern(trigger.clone()).map_err(|_| refused())?;
     let mut fits = |id| {

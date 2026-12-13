@@ -194,8 +194,9 @@ pub enum Outcome {
     Committed {
         allocations: Vec<u8>,
     },
+    #[cfg(not(target_arch = "wasm32"))]
     Refused {
-        reason: Text,
+        reason: Reason,
     },
     Fault,
     Busy {
@@ -649,7 +650,7 @@ impl EventOutcome {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let denied = |reason: &Reason| Outcome::Refused {
-                reason: reason.class().name().encode_utf16().collect(),
+                reason: reason.clone(),
             };
             let kind = match &self.kind {
                 Outcome::Receipt(receipt) => match &receipt.disposition {
@@ -734,9 +735,9 @@ fn write_outcome(w: &mut Writer, outcome: &EventOutcome) -> Result<()> {
             result: Shown::Value(call::Value::Bytes(allocations.clone())),
             minted: vec![],
         }),
-        Outcome::Refused { .. } => call::Response::Rejected {
-            reason: Reason::new(ReasonClass::NotFound),
-        },
+        Outcome::Refused { reason } => settled(Disposition::Refused {
+            reason: reason.clone(),
+        }),
         Outcome::Fault => settled(Disposition::Fault),
         Outcome::Busy { retry_after_ms } => call::Response::Busy {
             retry_after_ms: *retry_after_ms,

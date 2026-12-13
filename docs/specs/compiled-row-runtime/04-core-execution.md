@@ -352,8 +352,8 @@ all of them:
 
 - **CORE-52.** The faults are: fuel exhausted, memory limit exceeded, call
   depth exceeded, value too large, integer overflow, division by zero, index
-  out of range, row absent where the function required one, and a failed
-  assertion. Each has a fixed code. The reference interpreter and the
+  out of range, invalid value, row absent where the function required one,
+  and a failed assertion. Each has a fixed code. The reference interpreter and the
   executor raise the same code for the same input, in both builds. No
   condition that input can cause is reported as a trap, a panic, or a
   host's exception.

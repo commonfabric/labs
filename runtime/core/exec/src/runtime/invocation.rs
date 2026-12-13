@@ -14,13 +14,15 @@ fn refuse(class: ReasonClass) -> Disposition {
     }
 }
 
-fn classify(error: Refusal) -> Disposition {
-    refuse(match error {
-        Refusal::Missing => ReasonClass::NotFound,
-        Refusal::InvalidInput => ReasonClass::Invalid,
-        Refusal::Limit => ReasonClass::Budget,
-        Refusal::Refused => ReasonClass::Policy,
-    })
+impl From<Refusal> for ReasonClass {
+    fn from(error: Refusal) -> Self {
+        match error {
+            Refusal::Missing => ReasonClass::NotFound,
+            Refusal::InvalidInput => ReasonClass::Invalid,
+            Refusal::Limit => ReasonClass::Budget,
+            Refusal::Refused => ReasonClass::Policy,
+        }
+    }
 }
 
 impl Evaluator<'_> {
@@ -80,7 +82,7 @@ impl Evaluator<'_> {
         }
         let run = self
             .trace_handler(handler, args, ingress, labels, budget)
-            .map_err(classify)?;
+            .map_err(|error| refuse(error.into()))?;
         let disclosed = labels.can_access_id(viewer, &run.branch_label) == Ok(true);
         let result = match &run.result {
             Ok(value) => value,

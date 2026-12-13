@@ -320,6 +320,7 @@ impl<'p> Body<'_, 'p> {
                 };
                 check.exit_value(*value, expected, InvalidExit)?;
             }
+            Exit::InvalidValue => {}
             Exit::Fault { reason } => {
                 check.operand(*reason, &TypeDef::String)?;
             }

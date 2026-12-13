@@ -199,10 +199,15 @@ impl Server {
         };
         assert_eq!(frame.outcomes.len(), 1);
         assert_eq!(frame.outcomes[0].client_event_id, [id]);
+        let Outcome::Receipt(receipt) = &frame.replies[0].kind else {
+            panic!("Missing durable receipt")
+        };
+        assert_eq!(receipt.event.as_deref(), Some([id].as_slice()));
         assert!(
-            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
-            "{:?}",
-            frame.outcomes
+            matches!(&receipt.disposition,
+                Disposition::Committed { minted, .. } if minted.len() == 1
+            ),
+            "{receipt:?}"
         );
         frame
     }

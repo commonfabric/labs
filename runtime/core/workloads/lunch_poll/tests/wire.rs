@@ -158,11 +158,14 @@ fn positions(seq: &Sequencer) -> Positions {
 }
 fn response(outcome: EventOutcome) -> wire::Outcome {
     match outcome {
+        EventOutcome::Invocation { receipt, .. } => wire::Outcome::Receipt(receipt),
         EventOutcome::Accepted(allocations) => wire::Outcome::Committed { allocations },
-        EventOutcome::Refused(RefusalReason::Refused(text)) => wire::Outcome::Refused {
-            reason: text.encode_utf16().collect(),
-        },
-        _ => wire::Outcome::Fault,
+        EventOutcome::Refused(reason) => wire::Outcome::Receipt(Box::new(wire::call::Outcome {
+            event: None,
+            request: None,
+            generation: 0,
+            disposition: reason.disposition(),
+        })),
     }
 }
 
@@ -182,14 +185,14 @@ impl Bindings for FixtureBindings {
         let instance = self.instance;
         Box::new(move |_, message| {
             let (_, action, named): (i64, Action, Option<Viewer>) =
-                serde_json::from_slice(&message.arguments).ok()?;
+                serde_json::from_slice(&message.arguments).map_err(|_| ReasonClass::Invalid)?;
             if message.instance != instance
                 || message.plan != Some(hash)
                 || message.handler != handler(&action)
             {
-                return None;
+                return Err(ReasonClass::Invalid);
             }
-            Some(EventInput {
+            Ok(EventInput {
                 plan_hash: hash,
                 arguments: named
                     .map(|v| LoggedArgument {
@@ -198,7 +201,7 @@ impl Bindings for FixtureBindings {
                     })
                     .into_iter()
                     .collect(),
-                fuel: NonZeroU64::new(BUDGET)?,
+                fuel: NonZeroU64::new(BUDGET).unwrap(),
             })
         })
     }
@@ -286,7 +289,7 @@ impl Bindings for FixtureBindings {
             let outcome = if snapshot.host() == request.session {
                 Outcome::Accepted
             } else {
-                Outcome::Refused(Refusal::HostOnly)
+                Outcome::Refused(Reason::new(ReasonClass::Policy))
             };
             (receipt(outcome, None), RowWrites::default())
         } else {
@@ -707,17 +710,17 @@ impl LunchPollSubject for Subject {
                 for delta in frame.deltas {
                     apply(&mut self.views.get_mut(&viewer).unwrap().1, &delta.delta);
                 }
-                for outcome in frame.outcomes {
-                    let verdict = match outcome.kind {
-                        wire::Outcome::Committed { allocations } => {
-                            EventOutcome::Accepted(allocations)
-                        }
-                        wire::Outcome::Refused { reason } => EventOutcome::Refused(
-                            RefusalReason::Refused(String::from_utf16(&reason).unwrap()),
-                        ),
-                        other => panic!("transport refusal {other:?}"),
+                for outcome in frame.replies {
+                    let wire::Outcome::Receipt(reply) = outcome.kind else {
+                        panic!("unexpected admission response {:?}", outcome.kind)
                     };
-                    receipts.insert(outcome.client_event_id, decode_receipt(&verdict));
+                    assert_eq!(reply.event.as_ref(), Some(&outcome.client_event_id));
+                    let receipt = match reply.disposition {
+                        Disposition::Committed { result: wire::Shown::Value(Stored::Bytes(fuel)), .. } =>
+                            decode_receipt(&EventOutcome::Accepted(fuel)),
+                        disposition => declined(disposition),
+                    };
+                    receipts.insert(outcome.client_event_id, receipt);
                 }
             }
             let mut result = commit.unwrap();

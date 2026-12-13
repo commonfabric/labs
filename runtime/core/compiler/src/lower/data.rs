@@ -108,11 +108,6 @@ impl<'a> Lower<'a, '_> {
         )))
     }
 
-    pub(super) fn fault(&mut self, f: &mut Frame, msg: &str) {
-        let reason = self.literal(f, TypeDef::String, Literal::String { value: msg.into() });
-        f.block.exit = Exit::Fault { reason: reason.id };
-    }
-
     /// The verifier needs a local proof even when an earlier guard returned.
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
         let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
@@ -130,7 +125,7 @@ impl<'a> Lower<'a, '_> {
             v.trace.clone(),
         );
         let mut no = self.branch_frame(f, 1)?;
-        self.fault(&mut no, "Missing required value");
+        no.block.exit = Exit::InvalidValue;
         Ok(f.push(
             value,
             Operation::If {
@@ -246,7 +241,7 @@ impl<'a> Lower<'a, '_> {
                             value: Some(field.id),
                         };
                     } else {
-                        self.fault(&mut arm, "Field absent from union variant")
+                        arm.block.exit = Exit::InvalidValue;
                     }
                     arms.insert(tag, arm.into_arm());
                 }
@@ -800,7 +795,10 @@ impl<'a> Lower<'a, '_> {
                 Statement::BreakStatement(b) if b.label.is_none() => true,
                 _ => {
                     self.statement(f, st)?;
-                    matches!(f.block.exit, Exit::Return { .. } | Exit::Fault { .. })
+                    matches!(
+                        f.block.exit,
+                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+                    )
                 }
             };
         }

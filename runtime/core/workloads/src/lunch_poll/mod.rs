@@ -4,6 +4,7 @@ pub mod meaning;
 
 use std::collections::BTreeMap;
 
+use commonfabric_core_abi::outcome::Reason;
 use commonfabric_core_kernel::FactoredLabel;
 
 /// An authenticated session's viewer within the poll fixture.
@@ -93,24 +94,13 @@ impl Request {
     }
 }
 
-/// The visible reason delivered for a refused event.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Refusal {
-    JoinBeforeVoting,
-    JoinBeforeClaiming,
-    ProfileUnavailable,
-    HostOnly,
-    OptionUnavailable,
-    PrincipalMismatch,
-    Withheld,
-    Fault(String),
-}
-
 /// The caller's result after clearance and commit checks.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Outcome {
     Accepted,
-    Refused(Refusal),
+    Refused(Reason),
+    Fault,
+    Undisclosed,
 }
 
 /// Observable run data, including any reported deterministic timing buckets.

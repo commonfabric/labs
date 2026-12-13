@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     binding::{Database, Error, Result, Store, Writer},
     log::{
-        BatchRecord, EventOutcome, Header, LoggedEvent, PlaneRecord, RemoteBasisEntry, capture,
-        head_batch, meta, read_batch_header, sql_position,
+        BatchRecord, Header, LoggedEvent, PlaneRecord, RemoteBasisEntry, capture, head_batch, meta,
+        read_batch_header, sql_position,
     },
     schema::{RelationKey, Schema},
 };
@@ -118,9 +118,10 @@ impl PreparedBatch {
         let mut events = Vec::with_capacity(self.events.len());
         for (event, retry_key) in self.events {
             write_event(writer, batch, &event, retry_key)?;
-            match event.outcome {
-                EventOutcome::Accepted(_) => report.accepted += 1,
-                EventOutcome::Refused(_) => report.refused += 1,
+            if event.outcome.applied() {
+                report.accepted += 1;
+            } else {
+                report.refused += 1;
             }
             events.push(event);
         }

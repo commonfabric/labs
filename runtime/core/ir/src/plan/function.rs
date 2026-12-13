@@ -83,6 +83,7 @@ tagged! {
         2 => BranchIf { condition: ValueId, yes: Branch, no: Branch },
         3 => Return { value: Option<ValueId> },
         4 => Fault { reason: ValueId },
+        5 => InvalidValue,
     }
 }
 

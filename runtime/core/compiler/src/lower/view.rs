@@ -1680,7 +1680,10 @@ fn compact(
 // enclosing slots. Discard a pure aggregation loop if no live projection
 // reads the maps it populates. Keep control exits and local mutations.
 fn needs_iteration(block: &Block, live: &Set<ValueId>) -> bool {
-    if matches!(block.exit, Exit::Return { .. } | Exit::Fault { .. }) {
+    if matches!(
+        block.exit,
+        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+    ) {
         return true;
     }
     block.instructions.iter().any(|i| match &i.operation {
@@ -1700,6 +1703,7 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
     let mut live = Set::from_iter(keep);
     match &block.exit {
         Exit::Return { value } | Exit::Yield { value } => live.extend(value),
+        Exit::InvalidValue => {}
         Exit::Fault { reason } => {
             live.insert(*reason);
         }
@@ -1784,6 +1788,7 @@ fn compact_block(block: &mut Block, keep: Option<ValueId>) -> Result<Map<ValueId
     }
     match &mut block.exit {
         Exit::Return { value } | Exit::Yield { value } => value.iter_mut().for_each(rename),
+        Exit::InvalidValue => {}
         Exit::Fault { reason } => rename(reason),
         Exit::Branch { target } => {
             if target.kind == BranchKind::Continue {

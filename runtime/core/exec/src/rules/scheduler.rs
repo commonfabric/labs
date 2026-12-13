@@ -10,6 +10,7 @@ use std::{
 use commonfabric_core_ir::plan::{RuleBudget, RuleMode};
 use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_oplib::Fuel;
+use commonfabric_core_store::schema::outcome::ReasonClass;
 use commonfabric_core_store::{
     binding::{Error, Result},
     events::{Admission, EventTarget, PrincipalId},
@@ -401,31 +402,31 @@ impl<'a> Engine<'a> {
             staged: vec![],
         });
         let mut run = |event: &QueuedEvent, view: &mut OverlayView<'_>| {
-            let refuse = |why: &str| {
+            let refuse = |class| {
                 Ok(EventOverlay::new(EventOutcome::Refused(
-                    RefusalReason::Refused(why.into()),
+                    RefusalReason::class(class),
                 )))
             };
             let mut fuel = Fuel::new(firing.as_ref().map_or(1_048_576, |(_, r, _)| r.cost.fuel));
             if let Some((_, r, charge)) = &firing {
                 if charge.is_none() {
-                    return refuse("Rule depth exceeded");
+                    return refuse(ReasonClass::Budget);
                 }
                 if !host.access(r, r.principal, &labels, now)
                     || !host.access(r, r.installer, &labels, now)
                 {
-                    return refuse("Rule access refused");
+                    return refuse(ReasonClass::Policy);
                 }
             }
             let source = parent.and_then(|h| self.spaces.get(&h.ticket.source));
             let result = host.run(event, parent, source, view, &mut fuel)?;
             if !result.rule_firings.is_empty() || !result.plane_records.is_empty() {
-                return refuse("Unexpected handler side effects");
+                return refuse(ReasonClass::Invalid);
             }
             if let Some((_, r, _)) = &firing
                 && result.outbox.len() > r.cost.effects as usize
             {
-                return refuse("Rule effect bound exceeded");
+                return refuse(ReasonClass::Budget);
             }
             Ok(result)
         };
@@ -440,7 +441,7 @@ impl<'a> Engine<'a> {
                 .observe(&self.rules, &labels, view, overlay)
                 .map_err(|err| {
                     *trigger_error.borrow_mut() = Some(err);
-                    RefusalReason::CommitCheck("Cannot resolve trigger".into())
+                    RefusalReason::class(ReasonClass::Policy)
                 })
         };
         let options = BatchOptions {

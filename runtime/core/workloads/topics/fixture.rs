@@ -424,16 +424,19 @@ impl Engine {
                 &empty,
                 &authority,
             );
-            let Ok(run) = evaluator.run_handler(
+            let run = match evaluator.run_handler(
                 action.handler,
                 vec![value.clone()],
                 event.ingress,
                 &mut labels,
                 FUEL,
-            ) else {
-                return Ok(EventOverlay::new(EventOutcome::Refused(
-                    RefusalReason::Refused("Topics handler refused".into()),
-                )));
+            ) {
+                Ok(run) => run,
+                Err(error) => {
+                    return Ok(EventOverlay::new(EventOutcome::Refused(
+                        RefusalReason::class(error.into()),
+                    )));
+                }
             };
             let mut changes = EventOverlay::new(EventOutcome::Accepted(vec![]));
             let mut inserted = Vec::new();

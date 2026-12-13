@@ -1385,11 +1385,11 @@ impl Connection {
                                 && !crate::exec_core::is_refresh(event)
                                 && !role(self.session.acting.principal, &self.roles).is_some_and(Role::can_write)
                             {
-                                use crate::protocol::{EventOutcome, FrameMessage, Outcome, ServerMessage};
+                                use crate::protocol::{EventOutcome, FrameMessage, ReasonClass, ServerMessage};
                                 self.session.send(ServerMessage::Frame(FrameMessage {
                                     outcomes: vec![EventOutcome {
                                         client_event_id: event.client_event_id.clone(),
-                                        kind: Outcome::Refused { reason: "Refused".encode_utf16().collect() },
+                                        kind: crate::queue::rejected(ReasonClass::Policy),
                                     }],
                                     ..Default::default()
                                 }));

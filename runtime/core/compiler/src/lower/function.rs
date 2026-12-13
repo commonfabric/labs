@@ -1602,8 +1602,10 @@ impl<'a> Lower<'a, '_> {
             Statement::ExpressionStatement(st) => self.action(f, &st.expression),
             Statement::BlockStatement(b) => {
                 for st in &b.body {
-                    if matches!(f.block.exit, Exit::Return { .. } | Exit::Fault { .. })
-                        && !f.path.is_empty()
+                    if matches!(
+                        f.block.exit,
+                        Exit::Return { .. } | Exit::Fault { .. } | Exit::InvalidValue
+                    ) && !f.path.is_empty()
                     {
                         return Err(f.fail("unreachable statement after return"));
                     }
