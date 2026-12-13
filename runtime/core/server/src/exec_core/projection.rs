@@ -108,6 +108,16 @@ impl Read<'_> {
         demand: &mut Demand,
         worlds: &mut Worlds,
     ) -> HostResult<world::Output> {
+        self.project_at(verified, demand, worlds, false)
+    }
+
+    fn project_at(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        worlds: &mut Worlds,
+        historical: bool,
+    ) -> HostResult<world::Output> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
@@ -119,7 +129,7 @@ impl Read<'_> {
             self.root,
             None,
         )?;
-        self.evaluate(verified, demand, projection)
+        self.evaluate_at(verified, demand, projection, historical)
     }
 
     pub(super) fn evaluate(
@@ -127,6 +137,16 @@ impl Read<'_> {
         verified: &commonfabric_core_exec::VerifiedPlan,
         demand: &mut Demand,
         projection: &mut world::Projection,
+    ) -> HostResult<world::Output> {
+        self.evaluate_at(verified, demand, projection, false)
+    }
+
+    fn evaluate_at(
+        &self,
+        verified: &commonfabric_core_exec::VerifiedPlan,
+        demand: &mut Demand,
+        projection: &mut world::Projection,
+        historical: bool,
     ) -> HostResult<world::Output> {
         if demand.position != self.policy.position {
             demand.cache.park();
@@ -178,14 +198,18 @@ impl Read<'_> {
             let mut view_id = request.view;
             let mut step = "provider";
             let walk = reader.read(|snapshot| {
-                let postings = self.sites.get(&plan.header.lineage).map(|sites| {
-                    commonfabric_core_exec::eval::postings::Postings {
+                // SQLite indexes describe the head. Rewound projections read
+                // their materialized relations in the private image.
+                let postings = self
+                    .sites
+                    .get(&plan.header.lineage)
+                    .filter(|_| !historical)
+                    .map(|sites| commonfabric_core_exec::eval::postings::Postings {
                         expired: &projection.expired,
                         snapshot,
                         sites,
                         classes: &projection.classes,
-                    }
-                });
+                    });
                 let mut evaluator = Evaluator::new(
                     verified,
                     world,
@@ -223,7 +247,7 @@ impl Read<'_> {
                     };
                     let mut evaluate = || {
                         let source = q.nodes.first().and_then(|n| match n.operator {
-                            Operator::Scan { relation } => {
+                            Operator::Scan { relation } if !historical => {
                                 Some(indexed::Source::Sqlite(snapshot, key(plan, relation)))
                             }
                             _ => None,
@@ -444,4 +468,244 @@ pub(super) fn indexed(
             Ok(Some(_))
         ))
     })?)
+}
+
+/// Rebuilds the demanded relations at a confirmed pair of partition positions.
+/// A position can span several batches, including writes by other principals.
+fn retained_image(
+    read: &CoreRead,
+    requested: crate::protocol::Positions,
+    part: u32,
+    plan: &ExecutablePlan,
+    demand: &Demand,
+) -> HostResult<MemoryImage> {
+    use commonfabric_core_store::{log, sequencer::change_floor};
+
+    let store = read.store();
+    let mut relations = demand.relations.clone();
+    for view in &demand.mounted {
+        relations.extend(demand::collections(
+            plan,
+            plan.views[view].inputs.iter().cloned(),
+        ));
+    }
+    demand::include_targets(plan, &mut relations);
+    let keys = relations
+        .into_iter()
+        .map(|r| key(plan, r))
+        .collect::<Vec<_>>();
+    let (base, state) = store.reader()?.read(|snapshot| {
+        let head = snapshot.image_positions()?;
+        let invalid = binding::Error::Format("Unavailable subscription position");
+        let Some(user) = requested.user else {
+            return Err(invalid);
+        };
+        if requested.space < change_floor(snapshot, 0)? || user < change_floor(snapshot, part)? {
+            return Err(invalid);
+        }
+        let floor = log::history_floor(snapshot)?;
+        let mut batch = head.batch;
+        while batch >= floor && batch > 0 {
+            let Some(record) = log::read_batch(snapshot, head.generation, batch)? else {
+                return Err(invalid);
+            };
+            let header = record.header;
+            let position = header.partition_positions.get(&part).copied().unwrap_or(0);
+            if header.generation != head.generation
+                || header.space_position < requested.space
+                || position < user
+            {
+                return Err(invalid);
+            }
+            if (header.space_position, position) == (requested.space, user) {
+                break;
+            }
+            batch -= 1;
+        }
+        if batch < floor || (batch == 0 && (requested.space != 0 || user != 0)) {
+            return Err(invalid);
+        }
+        let base = image::Positions {
+            generation: head.generation,
+            batch,
+            space_position: requested.space,
+            partitions: [(part, user)].into_iter().collect(),
+        };
+        Ok((
+            base,
+            log::rebuild_at_batch(snapshot, head.generation, batch, &keys)?,
+        ))
+    })?;
+    let mut image = MemoryImage::new(base.clone());
+    for (key, rows) in state {
+        let mut columns = checked(client::storage_columns(plan, key.relation))?;
+        columns.indexes = store.image_indexes(key)?;
+        let loaded = image.accounting().build_relation(
+            key,
+            &columns,
+            rows.into_values().map(image::Row::from),
+        )?;
+        image.install_relation(loaded, &base, &[])?;
+    }
+    Ok(image)
+}
+
+impl ExecSpaceCore {
+    /// Computes a catch-up frame against the newly admitted, checked window.
+    /// The historical read has private demand and cannot advance the live peer.
+    pub(crate) fn resume(
+        &self,
+        read: CoreRead,
+        actor: ActingSession,
+        sub: u32,
+        requested: crate::protocol::Positions,
+    ) -> HostResult<crate::protocol::FrameMessage> {
+        let host = &self.bindings;
+        let peer = &host.peers[&actor.id];
+        let current = &peer.demand[&sub];
+        let subscription = current.subscription.clone();
+        let verified = host.assets.entries[&subscription.plan].installed.verified();
+        let plan = verified.executable();
+        let mut policy = host.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
+        let mut demand = Demand::new(&host.assets, plan, subscription.clone(), &policy)?;
+        // These inputs have no historical representation in the row log.
+        if !host.seed.members.is_empty()
+            || plan.inputs.values().any(|i| i.wish.is_some())
+            || !current.controls.is_empty()
+        {
+            return Err("Subscription requires a fresh baseline".into());
+        }
+        let old = retained_image(&read, requested, policy.partition, plan, &demand)?;
+        let (views, applied) = Read {
+            roots: &host.roots,
+            sites: &host.sites,
+            assets: &host.assets,
+            members: &host.seed.members,
+            root: old.sequenced(),
+            actor,
+            session: &peer.session,
+            labels: read.labels,
+            policy: &policy,
+            identity: host.identity.as_ref().ok_or("Missing identity")?,
+            revisions: &host.revisions,
+            store: read.store(),
+        }
+        .project_at(&verified, &mut demand, &mut Worlds::default(), true)?;
+        host.bind_slots(&mut policy, &demand, &applied)?;
+        let rows = world::rows(
+            old.sequenced(),
+            plan,
+            actor.principal,
+            demand.relations.iter().copied(),
+        )?;
+        let support = demand.support(old.sequenced(), plan, actor.principal, &rows)?;
+        let mut classes = table(read.labels, &policy, &rows)?;
+        classes.extend(table(read.labels, &policy, &support)?);
+        let classes = classes.into_iter().collect::<Vec<_>>();
+        let baseline = client::First {
+            policy: policy.clone(),
+            session: peer.session.clone(),
+            subscription,
+            request_id: 1,
+            sequence: 1,
+            space_position: requested.space,
+            user_position: requested.user,
+            rows,
+            plans: vec![],
+        };
+        let release = Release {
+            plan: &verified,
+            session: &peer.session,
+            policy: &policy,
+        };
+        let first = checked(release.first_views(&baseline, &support, &classes, false, views))?;
+        let mut prior = Recipient::new(peer.session.clone());
+        checked(prior.admit(&first))?;
+        let next_views = peer.recipient.views(sub).ok_or("Missing current window")?;
+        let changes = views::diff(first.views(), next_views);
+        let mut projections = views::Frames::new();
+        if !changes.is_empty() {
+            projections.insert(sub, changes);
+        }
+        let root = host.root.as_ref().ok_or("Missing current image")?;
+        let rows = world::rows(
+            root,
+            plan,
+            actor.principal,
+            current.relations.iter().copied(),
+        )?;
+        let mut remaining = baseline
+            .rows
+            .iter()
+            .chain(&support)
+            .map(|row| (row.row.id, row))
+            .collect::<BTreeMap<_, _>>();
+        let mut edits = Vec::new();
+        for (row, supporting) in rows
+            .iter()
+            .map(|r| (r, false))
+            .chain(peer.recipient.support(sub).map(|r| (r, true)))
+        {
+            if remaining
+                .remove(&row.row.id)
+                .is_none_or(|old| old.row != row.row)
+            {
+                let value = Box::new(row.clone());
+                edits.push(if supporting {
+                    client::RowEdit::PutSupport(value)
+                } else {
+                    client::RowEdit::Put(value)
+                });
+            }
+        }
+        for row in remaining.into_values() {
+            edits.push(client::RowEdit::Remove {
+                relation: row.relation,
+                id: row.row.id,
+            });
+        }
+        host.bind_slots(&mut policy, current, &current.applied)?;
+        let release = Release {
+            plan: &verified,
+            session: &peer.session,
+            policy: &policy,
+        };
+        let head = read.sequencer.durable();
+        let frame = client::Frame {
+            sequence: 1,
+            deltas: vec![client::ConfirmedDelta {
+                subscription: sub,
+                request_id: None,
+                window: None,
+                policy: Some(policy.clone()),
+                space_position: head.space_position,
+                user_position: Some(
+                    *head
+                        .partition_positions
+                        .get(&policy.partition)
+                        .unwrap_or(&0),
+                ),
+                edits,
+            }],
+            plans: vec![],
+            settlements: vec![],
+        };
+        let mut classes = table(read.labels, &policy, &rows)?;
+        for row in peer.recipient.support(sub) {
+            classes.extend(table(read.labels, &policy, std::slice::from_ref(row))?);
+        }
+        let classes = classes.into_iter().collect::<Vec<_>>();
+        let delivery = checked(CheckedFrame::check_views(
+            &frame,
+            &classes,
+            &prior,
+            &[(sub, release)].into(),
+            projections,
+        ))?;
+        let bytes = commonfabric_core_abi::encode_frame(&delivery).ok_or("Invalid resume frame")?;
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {
+            return Err("Expected resume frame".into());
+        };
+        Ok(frame)
+    }
 }

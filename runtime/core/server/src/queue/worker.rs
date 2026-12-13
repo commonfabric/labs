@@ -174,7 +174,7 @@ pub trait SpaceCore {
     }
 }
 
-pub(super) fn run<C: SpaceCore>(
+pub(super) fn run<C: SpaceCore + 'static>(
     config: SpaceConfig,
     mut core: C,
     queue: &Queue,
@@ -201,6 +201,14 @@ pub(super) fn run<C: SpaceCore>(
     queue.stop();
     drop(core);
     result.and(running.park(queue))
+}
+
+impl Queue {
+    /// Wakes the single-space worker as well as recording pooled work.
+    pub(crate) fn resync(&self, id: SessionId) {
+        self.source_changed(id);
+        self.wake.notify_one();
+    }
 }
 
 /// Durable writer and subscription state that can move between pool workers.
@@ -276,7 +284,7 @@ impl Running {
     pub(crate) fn step(
         &mut self,
         queue: &Queue,
-        core: &mut impl SpaceCore,
+        core: &mut (impl SpaceCore + 'static),
         worlds: &mut crate::exec_core::Worlds,
         super::Step(turn, reserve): super::Step,
     ) -> HostResult<bool> {
@@ -294,7 +302,7 @@ impl Running {
     fn process(
         &mut self,
         queue: &Queue,
-        core: &mut impl SpaceCore,
+        core: &mut (impl SpaceCore + 'static),
         worlds: &mut crate::exec_core::Worlds,
         (turn, reserve): (Turn, bool),
     ) -> HostResult<bool> {
@@ -318,13 +326,54 @@ impl Running {
                 .supply_ingress(block);
         }
 
-        if let Turn::View(request) = &turn
+        // Reuse the normal durable subscribe path. A source-change turn
+        // can also carry a real refresh, which must still run below.
+        let replacement = if let Turn::SourceChanged(id) = &turn {
+            let session = queue
+                .state
+                .lock()
+                .expect("queue lock")
+                .sessions
+                .get(id)
+                .cloned();
+            session.and_then(|session| {
+                let message = ClientMessage::Subscribe(session.resync_request()?);
+                Some(Request {
+                    session,
+                    message,
+                    size: 0,
+                })
+            })
+        } else {
+            None
+        };
+        let view = match &turn {
+            Turn::View(request) => Some(request),
+            _ => replacement.as_ref(),
+        };
+        if let Some(request) = view
             && let ClientMessage::Subscribe(message) = &request.message
             && message.space == queue.id
             && !request.session.closed.is_cancelled()
             && let Err(error) = core.prepare_view(store, labels, request.session.acting, message)
         {
             crate::exec_core::diagnostics::subscription(message, "prepare", &*error);
+            if replacement.is_some() {
+                request.session.unsubscribed(message.sub_id);
+                let actor = request.session.acting;
+                if let Some((_, active)) = subscribed.get_mut(&actor.id) {
+                    active.remove(&message.sub_id);
+                }
+                core.unsubscribe(
+                    CoreRead {
+                        worlds,
+                        sequencer: &Sequencer::resume(store, sequencing),
+                        labels,
+                    },
+                    actor,
+                    message.sub_id,
+                );
+            }
             request.session.send(refusal(
                 message.sub_id,
                 message.request_id,
@@ -386,6 +435,9 @@ impl Running {
             Turn::Stop => return Ok(false),
             Turn::ReserveIngress => {}
             Turn::SourceChanged(id) => {
+                if let Some(request) = replacement {
+                    worker.view(queue, request, true)?;
+                }
                 if worker.subscribed.contains_key(&id) {
                     let delivery = worker.core.source_changed(
                         CoreRead {
@@ -408,13 +460,17 @@ impl Running {
                 worker.events(queue, sessions, admitted, work)?;
             }
             Turn::Rule(event) => worker.events(queue, vec![], vec![*event], Work::default())?,
-            Turn::View(request) => worker.view(queue, request)?,
+            Turn::View(request) => worker.view(queue, request, false)?,
         }
 
         Ok(true)
     }
 
-    fn release(&mut self, core: &mut impl SpaceCore, worlds: &mut crate::exec_core::Worlds) {
+    fn release(
+        &mut self,
+        core: &mut (impl SpaceCore + 'static),
+        worlds: &mut crate::exec_core::Worlds,
+    ) {
         Worker {
             core,
             worlds,
@@ -439,8 +495,13 @@ struct Worker<'a, 'store, C> {
     subscribed: &'a mut HashMap<SessionId, (ActingSession, HashSet<u32>)>,
 }
 
-impl<C: SpaceCore> Worker<'_, '_, C> {
-    fn view(&mut self, queue: &Queue, request: Request<ClientMessage>) -> HostResult<()> {
+impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
+    fn view(
+        &mut self,
+        queue: &Queue,
+        request: Request<ClientMessage>,
+        replacement: bool,
+    ) -> HostResult<()> {
         let session = request.session;
         if session.closed.is_cancelled() {
             return Ok(());
@@ -471,14 +532,41 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
                         },
                     )
                 } else {
-                    match self.core.subscribe(read, acting, message)? {
+                    match self.core.subscribe(read, acting, message.clone())? {
                         ViewReply::Delivery(mut first) => {
                             active.insert(sub_id);
                             first.sub_id = sub_id;
                             first.request_id = request_id;
-                            ServerMessage::First(first)
+                            let frame = self.resume(acting, &message, &first, replacement);
+                            if replacement {
+                                if frame.is_some_and(|frame| session.catch_up(frame)) {
+                                    return Ok(());
+                                }
+                                ServerMessage::First(first)
+                            } else {
+                                session.subscribed(message);
+                                frame.map_or_else(
+                                    || ServerMessage::First(first),
+                                    ServerMessage::Frame,
+                                )
+                            }
                         }
-                        ViewReply::Refusal(reason) => refusal(sub_id, request_id, reason),
+                        ViewReply::Refusal(reason) => {
+                            if replacement {
+                                active.remove(&sub_id);
+                                session.unsubscribed(sub_id);
+                                self.core.unsubscribe(
+                                    CoreRead {
+                                        worlds: self.worlds,
+                                        sequencer: self.sequencer,
+                                        labels: self.labels,
+                                    },
+                                    acting,
+                                    sub_id,
+                                );
+                            }
+                            refusal(sub_id, request_id, reason)
+                        }
                     }
                 }
             }
@@ -492,7 +580,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
                         sequencer: self.sequencer,
                         labels: self.labels,
                     };
-                    match self.core.window(read, acting, message)? {
+                    match self.core.window(read, acting, message.clone())? {
                         ViewReply::Delivery(mut delivery) => {
                             let [delta] = delivery.deltas.as_mut_slice() else {
                                 return Err(
@@ -501,6 +589,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
                             };
                             delta.sub_id = sub_id;
                             delta.request_id = Some(request_id);
+                            session.window(message);
                             ServerMessage::Frame(FrameMessage {
                                 dictionaries: delivery.dictionaries,
                                 deltas: delivery.deltas,
@@ -515,6 +604,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
                 if let Some((_, active)) = self.subscribed.get_mut(&acting.id)
                     && active.remove(&message.sub_id)
                 {
+                    session.unsubscribed(message.sub_id);
                     self.core.unsubscribe(read, acting, message.sub_id);
                 }
                 return Ok(());
@@ -523,6 +613,63 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
         };
         session.send(reply);
         Ok(())
+    }
+
+    /// A successful subscribe has already checked and registered the current
+    /// image. Keep that baseline whenever the old one cannot be established.
+    fn resume(
+        &mut self,
+        actor: ActingSession,
+        request: &SubscribeMessage,
+        first: &FirstMessage,
+        replacement: bool,
+    ) -> Option<FrameMessage> {
+        let last = request.positions?;
+        let head = first.positions;
+        // A live cursor belongs to this writer. A reconnect supplies only
+        // counters, so after a restore its generation is ambiguous (STORE-70).
+        if (!replacement && self.sequencer.durable().generation != 0)
+            || last.space > head.space
+            || last.user.is_some() != head.user.is_some()
+            || last.user > head.user
+        {
+            return None;
+        }
+        let mut frame = if last == head {
+            if replacement {
+                return None;
+            }
+            FrameMessage {
+                deltas: vec![SubscriptionDelta {
+                    sub_id: request.sub_id,
+                    positions: head,
+                    request_id: None,
+                    delta: vec![],
+                }],
+                ..FrameMessage::default()
+            }
+        } else {
+            // Only the browser adapter owns the checked projection history.
+            let core = (self.core as &dyn std::any::Any)
+                .downcast_ref::<crate::exec_core::ExecSpaceCore>()?;
+            core.resume(
+                CoreRead {
+                    worlds: self.worlds,
+                    sequencer: self.sequencer,
+                    labels: self.labels,
+                },
+                actor,
+                request.sub_id,
+                last,
+            )
+            .ok()?
+        };
+        frame
+            .dictionaries
+            .plans
+            .clone_from(&first.dictionaries.plans);
+        frame.deltas[0].request_id = (!replacement).then_some(request.request_id);
+        Some(frame)
     }
 
     fn is_subscribed(&self, id: SessionId, sub_id: u32) -> bool {
