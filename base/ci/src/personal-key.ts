@@ -1,21 +1,22 @@
 /**
  * The personal key that lets a person's local test runs report: where it
- * and the delivery identity it is sealed to are kept, what a key file
- * holds, and the broker that mints one. Every repository that records
+ * is kept, what a key file holds, whose account it signs in as, and the
+ * broker that registers one. Every repository that records
  * local runs shares one key file, whose folders cover each of them. This
  * module reaches nothing of the continuous-integration machinery, so the
  * test runners that record a run load none of it through it.
  */
 
+import { encodeHex } from "@std/encoding/hex";
 import { basename, dirname, join } from "@std/path";
 import { type Environment, readEnv } from "@commonfabric/test-support/records";
 import { isObjectOrArray } from "@commonfabric/js-values/types";
 
 /**
- * The service that mints personal keys: a repository of the broker's
- * whose workflow, dispatched with a `recipient`, the `username` of a GitHub
- * login and which of that login's keys to `revoke` first (`Revocation`),
- * seals a key to that recipient and publishes it as an artifact of its run.
+ * The service that registers personal keys: a repository of the broker's
+ * whose workflow, dispatched with a key's `certificate`, the `username` of
+ * a GitHub login and which of that login's keys to `revoke` first
+ * (`isRevocation()`), gives the key's public half to the login's account.
  */
 export interface KeyBroker {
   /** The repository the minting workflow is in, as `owner/name`. */
@@ -33,20 +34,17 @@ export interface KeyBroker {
    */
   command: string;
 
-  /** Where the keys this broker mints live, and whose they are. */
+  /** Where the keys this broker registers live, and whose they are. */
   names: KeyNames;
 }
 
 /**
- * Where a workstation keeps a personal key and the delivery identity it is
- * sealed to, and how the broker's accounts are named. Every repository
+ * Where a workstation keeps a personal key, and how the broker's accounts
+ * are named. Every repository
  * that records local runs reads the one key file these name.
  */
 export interface KeyNames {
-  /**
-   * The directory, under the per-user configuration home, holding the key
-   * and the delivery identity.
-   */
+  /** The directory, under the per-user configuration home, for the key. */
   dir: string;
 
   // TODO(hixie): Remove this, `movedKeyPath`, and the key tool's move
@@ -60,27 +58,49 @@ export interface KeyNames {
     dir: string;
 
     /**
-     * The name, in either directory, the delivery identity was kept under
-     * for as long as the key it was minted for.
+     * The names, in either directory, of files that the delivery of a key
+     * made elsewhere used. Nothing is delivered, and the key tool removes
+     * them.
      */
-    identityFile: string;
+    deliveryFiles: string[];
   };
 
   /** The key file's name in `dir`. */
   file: string;
 
   /**
-   * The name, in `dir`, of the delivery identity of a mint whose key is not
-   * installed yet. Installing the key deletes it.
-   */
-  identityFile: string;
-
-  /**
-   * What begins the address of every account the broker mints a key for,
-   * before its holder's username, which is how a key file that names no
-   * holder is read as its holder's.
+   * What begins the address of every account the broker registers a key
+   * for, before its holder's username, which is how a key file that names
+   * no holder is read as its holder's.
    */
   accountPrefix: string;
+
+  /** The Google Cloud project the accounts are in. */
+  accountProject: string;
+}
+
+/** The longest id Google Cloud lets a service account have. */
+const ACCOUNT_ID_LIMIT = 30;
+
+/**
+ * The address of the account holding a username's keys. Its id is the prefix
+ * and the lowercased username where they fit the limit, and a truncation with
+ * a six-digit digest suffix where they do not, so long usernames stay
+ * deterministic and distinct.
+ */
+export async function accountEmailFor(
+  names: KeyNames,
+  username: string,
+): Promise<string> {
+  const lowered = username.toLowerCase();
+  let id = names.accountPrefix + lowered;
+  if (id.length > ACCOUNT_ID_LIMIT || id.endsWith("-")) {
+    const digest = encodeHex(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(lowered)),
+    ).slice(0, 6);
+    id = `${id.slice(0, ACCOUNT_ID_LIMIT - 7).replace(/-+$/, "")}-${digest}`;
+  }
+  return `${id}@${names.accountProject}.iam.gserviceaccount.com`;
 }
 
 /** `name` under the per-user configuration home, where there is one. */
@@ -97,9 +117,9 @@ function underConfigHome(
 }
 
 /**
- * The per-user configuration directory `names` places the personal key
- * and the delivery identity in. Undefined when neither XDG_CONFIG_HOME nor
- * HOME (nor, on Windows, USERPROFILE) is set.
+ * The per-user configuration directory `names` places the personal key in.
+ * Undefined when neither XDG_CONFIG_HOME nor HOME (nor, on Windows,
+ * USERPROFILE) is set.
  */
 export function configDir(
   names: KeyNames,
@@ -122,8 +142,8 @@ export function keyFilePath(
 }
 
 /**
- * The legacy configuration directory, where a workstation's key and
- * delivery identity can still be. Undefined where `configDir` is, and
+ * The legacy configuration directory, where a workstation's key can still
+ * be. Undefined where `configDir` is, and
  * where `names` has none.
  */
 export function legacyConfigDir(
@@ -152,8 +172,8 @@ export function movedKeyPath(
 
 /**
  * A personal key file is the service-account key JSON with one extra
- * field: the GitHub username the minting workflow issued it for, which
- * names the holder's own submissions folder.
+ * field: the GitHub username it was registered for, which names the
+ * holder's own submissions folder.
  */
 export interface PersonalKeyFile {
   client_email: string;
@@ -161,40 +181,42 @@ export interface PersonalKeyFile {
   token_uri: string;
   cf_username: string;
 
-  /** The key's id in IAM, which a mint replacing it names to revoke it. */
+  /** The key's id in IAM, which a key replacing it names to revoke it. */
   private_key_id?: string;
+
+  /**
+   * The certificate, base64 DER, the key's public half was registered as.
+   * Only a key made on the machine holding it has one; a key made
+   * elsewhere reached the machine in a delivery.
+   */
+  certificate?: string;
+
+  /** What registering the key is to revoke, until it is installed. */
+  revoke?: string;
 }
 
-/**
- * Which of an account's keys a mint revokes before it creates the new
- * one: every key, none, or the one key with this id, which is the key
- * the requesting machine holds and is replacing.
- */
-export type Revocation = "all" | "none" | { keyId: string };
-
 /** Whether a string is an IAM service-account key id. */
-export function isKeyId(text: string): boolean {
+function isKeyId(text: string): boolean {
   return /^[0-9a-f]{40}$/.test(text);
 }
 
-/** Reads a revocation as the minting workflow's input spells it. */
-export function parseRevocation(text: string): Revocation | undefined {
-  if (text === "all" || text === "none") return text;
-  return isKeyId(text) ? { keyId: text } : undefined;
-}
-
-/** A revocation as the minting workflow's input spells it. */
-export function revocationInput(revocation: Revocation): string {
-  return typeof revocation === "string" ? revocation : revocation.keyId;
+/**
+ * Whether a string says which of an account's keys the broker revokes before
+ * it registers a new one: `all`, `none`, or the id of the one key the
+ * requesting machine holds and is replacing.
+ */
+export function isRevocation(text: unknown): text is string {
+  return typeof text === "string" &&
+    (text === "all" || text === "none" || isKeyId(text));
 }
 
 /**
  * The one token endpoint a personal key may name. The uploader sends a
  * signed assertion wherever this field points, so the parser accepts
- * exactly Google's HTTPS endpoint — the value every minted key carries —
+ * exactly Google's HTTPS endpoint — the value every key carries —
  * and nothing else.
  */
-const KEY_TOKEN_URI = "https://oauth2.googleapis.com/token";
+export const KEY_TOKEN_URI = "https://oauth2.googleapis.com/token";
 
 /**
  * Parses a personal key file whose accounts `names` describes, returning
@@ -217,6 +239,8 @@ export function parsePersonalKeyFile(
     token_uri,
     cf_username,
     private_key_id,
+    certificate,
+    revoke,
   } = value;
   if (
     typeof client_email !== "string" || typeof private_key !== "string" ||
@@ -239,5 +263,7 @@ export function parsePersonalKeyFile(
     ...(typeof private_key_id === "string" && isKeyId(private_key_id)
       ? { private_key_id }
       : {}),
+    ...(typeof certificate === "string" ? { certificate } : {}),
+    ...(isRevocation(revoke) ? { revoke } : {}),
   };
 }

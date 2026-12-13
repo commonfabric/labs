@@ -37,9 +37,9 @@ describe("test-records-key", () => {
       );
     }
 
-    it("sends only inputs the minting workflow takes", async () => {
+    it("sends the inputs the minting workflow takes", async () => {
       // GitHub refuses a dispatch naming an input the workflow does not
-      // declare, so the two have to agree.
+      // declare, or leaving out one it requires, so the two have to agree.
       let inputs: string[] = [];
       const deps: KeyToolDeps = {
         broker: LABS_KEY_BROKER,
@@ -58,16 +58,16 @@ describe("test-records-key", () => {
 
       await requestCommand(deps);
 
-      const workflow = parseYaml(await mintWorkflow()) as {
-        on: { workflow_dispatch: { inputs: Record<string, unknown> } };
+      const { on } = parseYaml(await mintWorkflow()) as {
+        on: {
+          workflow_dispatch: { inputs: Record<string, { required: boolean }> };
+        };
       };
-      // A checkout that sends no revocation gets what its tool expects.
-      expect(workflow.on.workflow_dispatch.inputs.revoke).toMatchObject({
-        default: "all",
-      });
-      const declared = Object.keys(workflow.on.workflow_dispatch.inputs);
-      expect(inputs.length).toBeGreaterThan(0);
-      expect(inputs.filter((name) => !declared.includes(name))).toEqual([]);
+      const declared = on.workflow_dispatch.inputs;
+      expect(inputs.sort()).toEqual(Object.keys(declared).sort());
+      // A person filling them in by hand leaves nothing to a default.
+      expect(Object.values(declared).every(({ required }) => required))
+        .toBe(true);
     });
 
     it("finds the workflow running one login's mints one at a time", async () => {
@@ -81,12 +81,15 @@ describe("test-records-key", () => {
       // Waiting runs queue in order rather than a newer one cancelling
       // the one before it.
       expect(workflow.concurrency).toEqual({
-        group: "test-records-mint-${{ inputs.username || github.actor }}",
+        group: "test-records-mint-${{ inputs.username }}",
         "cancel-in-progress": false,
         queue: "max",
       });
-      expect(text).toContain("MINT_REVOKE: ${{ inputs.revoke }}");
-      expect(text).toContain('--revoke "${MINT_REVOKE:-all}"');
+      for (const input of ["certificate", "username", "revoke"]) {
+        expect(text).toContain(
+          `MINT_${input.toUpperCase()}: \${{ inputs.${input} }}`,
+        );
+      }
     });
   });
 

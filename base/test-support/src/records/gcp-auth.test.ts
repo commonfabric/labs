@@ -6,6 +6,7 @@ import {
   importRsaSigningKey,
   saAssertion,
   type ServiceAccountKey,
+  tokenFromKey,
 } from "./gcp-auth.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -112,6 +113,65 @@ describe("gcp-auth", () => {
         iat: 1_755_000_000,
         exp: 1_755_003_600,
       });
+    });
+
+    it("names the key by its id where the key file gives one", async () => {
+      const { key } = await generateKey();
+      const header = async (from: ServiceAccountKey) =>
+        JSON.parse(
+          new TextDecoder().decode(
+            b64urlDecode((await saAssertion(from, 0, "s")).split(".")[0]!),
+          ),
+        );
+      expect(await header({ ...key, private_key_id: "abc" }))
+        .toEqual({ alg: "RS256", typ: "JWT", kid: "abc" });
+      expect(await header(key)).toEqual({ alg: "RS256", typ: "JWT" });
+    });
+  });
+
+  describe("tokenFromKey()", () => {
+    /** What `tokenFromKey()` makes of `answer`, and what it sent for it. */
+    async function exchanged(
+      answer: Response,
+    ): Promise<{ token: Promise<string>; sent: URLSearchParams }> {
+      const { key } = await generateKey();
+      const sent = Promise.withResolvers<URLSearchParams>();
+      await using server = Deno.serve(
+        { hostname: "127.0.0.1", port: 0, onListen: () => {} },
+        async (request) => {
+          sent.resolve(new URLSearchParams(await request.text()));
+          return answer;
+        },
+      );
+      const token = tokenFromKey({
+        ...key,
+        private_key_id: "0123",
+        token_uri: `http://127.0.0.1:${server.addr.port}/token`,
+      }, "scope");
+      await token.catch(() => {});
+      return { token, sent: await sent.promise };
+    }
+
+    it("returns the token given for an assertion naming the key", async () => {
+      const { token, sent } = await exchanged(
+        Response.json({ access_token: "ya29" }),
+      );
+      expect(await token).toBe("ya29");
+      expect(sent.get("grant_type")).toBe(
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      );
+      const header = sent.get("assertion")!.split(".")[0]!;
+      expect(JSON.parse(new TextDecoder().decode(b64urlDecode(header))).kid)
+        .toBe("0123");
+    });
+
+    it("throws for a refusal and for an answer with no token", async () => {
+      const refused = await exchanged(new Response("{}", { status: 400 }));
+      await expect(refused.token).rejects.toThrow(
+        "token exchange failed: HTTP 400",
+      );
+      const empty = await exchanged(Response.json({ access_token: "" }));
+      await expect(empty.token).rejects.toThrow("returned no access_token");
     });
   });
 });

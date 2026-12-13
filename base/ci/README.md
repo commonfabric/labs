@@ -179,7 +179,7 @@ pull requests, is likewise handed only that part's `name`.
 | `./records-local`       | Runs `-- <command...>` as one recorded local run.                                            |
 | `./records-key`         | The personal key tool: `setup [--rotate] [--everywhere]`, `request`, `collect`, `uninstall`. |
 | `./personal-key`        | What a key broker names, and where a workstation keeps the personal key.                     |
-| `./records-crypto`      | Seals a minted key to a delivery identity, and opens it.                                     |
+| `./records-certificate` | Makes a machine's own key pair, and the certificate its public half is registered as.        |
 
 `./records-local` also exports `startRunRecording(repository)`, which a
 TypeScript entry point awaits before its own run, and
@@ -212,13 +212,13 @@ stands.
 
 `./records-key` takes no repository: its `main()` is handed what
 `defaultDeps(broker)` builds from the `KeyBroker` (`./personal-key`), which
-names the minting workflow, which takes `recipient`, `username` and `revoke`
+names the minting workflow, which takes `certificate`, `username` and `revoke`
 inputs, the branch it is dispatched at, the `command` the repository's people
 type to run the tool, which its messages repeat, and the `KeyNames`: the
-directory, under the per-user configuration home, holding the key and the
-delivery identity of a mint not installed yet, their file names, the directory
-and identity file name an older install can still use, which the tool moves out
-of, and what begins the address of each account the broker mints for. One key
+directory, under the per-user configuration home, holding the key, the key
+file's name, the directory and file names an older install can still use, which
+the tool moves out of and removes, and what begins the address of each account
+the broker registers keys with and the project those accounts are in. One key
 serves every repository the broker reports for, so each names the same
 `KeyNames`, and hands them to a run as its `LocalRepository`'s `keyNames`. A run
 reads the key `CF_TEST_RECORDS_KEY_FILE` names; with it unset, the key file in

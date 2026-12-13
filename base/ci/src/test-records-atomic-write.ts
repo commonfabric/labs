@@ -50,7 +50,8 @@ async function target(path: string): Promise<string> {
   const real = await ifPresent(() => Deno.realPath(path));
   if (real !== undefined) return real;
   const itself = await ifPresent(() => Deno.lstat(path));
-  if (itself === undefined) return path;
+  // A file there now was made since realPath looked.
+  if (itself === undefined || !itself.isSymlink) return path;
   // Something is there that realPath would not follow: a link with
   // nothing at the end of it, which still says where the file goes.
   const named = await Deno.readLink(path);
@@ -68,10 +69,15 @@ async function permissions(path: string): Promise<number | undefined> {
  * any link leading to it survive; a failure leaves the file as it was.
  * A file this creates is readable only by its owner, which is the safe
  * end of the choice for something a person's environment is read from.
+ * With `secret`, so is one it replaces, whatever its permissions were.
  */
-export async function replaceFile(path: string, text: string): Promise<void> {
+export async function replaceFile(
+  path: string,
+  text: string,
+  { secret = false } = {},
+): Promise<void> {
   const real = await target(path);
-  const mode = await permissions(real);
+  const mode = secret ? undefined : await permissions(real);
   const temporary = join(dirname(real), `.${crypto.randomUUID()}.tmp`);
   try {
     await Deno.writeTextFile(temporary, text, { mode: 0o600, createNew: true });

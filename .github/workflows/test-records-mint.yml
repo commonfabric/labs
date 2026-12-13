@@ -1,52 +1,43 @@
-# Mints a personal test-records reporting key. Dispatching a workflow
-# takes write access to this repository, so the ability to trigger this is
-# the authorization check: team members mint for themselves, and the
-# username input lets a team member mint on someone's behalf when that is
-# ever wanted (the dispatch log records who minted for whom). The revoke
-# input says which of the login's keys go first: the key tool sends the
-# id of the key the requesting machine is replacing, so the keys of the
-# person's other machines keep working. The broker
-# identity this
-# workflow assumes is pinned to exactly this file on main (infra:
-# tofu/test-records). The key leaves here only sealed to the requester's
-# delivery recipient, published as a short-lived artifact named by the
-# recipient's fingerprint so the requester's tool finds its own delivery.
+# Registers a personal test-records reporting key. The person's machine
+# makes the key pair and sends the certificate of its public half, so no
+# private key is ever here. Dispatching a workflow takes write access to
+# this repository, so the ability to trigger this is the authorization
+# check: team members register for themselves, and the username input lets
+# a team member register on someone's behalf when that is ever wanted (the
+# dispatch log records who registered for whom, and the certificate names
+# the login it was made for). The revoke input says which of the login's
+# keys go first: the key tool sends the id of the key the requesting
+# machine is replacing, so the keys of the person's other machines keep
+# working. The broker identity this workflow assumes is pinned to exactly
+# this file on main (infra: tofu/test-records).
 
 name: Test Records Mint
 
-# The run name carries the recipient so that the requester's tool can
-# find the run minting for it, and follow that one run to its conclusion,
-# rather than inferring which of the workflow's runs is theirs. The
-# recipient is a public key, and is already visible as a dispatch input.
-run-name: >-
-  Mint reporting key for ${{ inputs.username || github.actor }}
-  (${{ inputs.recipient }})
+run-name: Register reporting key for ${{ inputs.username }}
 
 on:
   workflow_dispatch:
     inputs:
-      recipient:
+      certificate:
         description: >-
-          Delivery recipient (cfr1...) printed by
-          `deno task test-records-key setup`
+          Certificate printed by `deno task test-records-key setup`
         required: true
       username:
         description: >-
-          GitHub login to mint for; defaults to whoever dispatches
-        required: false
-        default: ""
+          GitHub login the certificate was made for, as printed with it.
+          Running this for someone else, check that it is their own login
+        required: true
       revoke:
         description: >-
           Which of the login's keys to revoke first: all, none (a machine
           with no key yet), or the id of the key the machine is replacing
-        required: false
-        default: "all"
+        required: true
 
 # Mints for one login run one at a time, in the order they were asked
 # for, so a mint that revokes every key cannot be overtaken by one still
 # going that would make a key after it.
 concurrency:
-  group: test-records-mint-${{ inputs.username || github.actor }}
+  group: test-records-mint-${{ inputs.username }}
   cancel-in-progress: false
   queue: max
 
@@ -77,27 +68,12 @@ jobs:
           token_format: access_token
           create_credentials_file: false
 
-      - name: 🔐 Mint and seal the key
-        id: mint
+      - name: 🔐 Register the key
         env:
           TEST_RECORDS_GCP_TOKEN: ${{ steps.auth.outputs.access_token }}
-          MINT_RECIPIENT: ${{ inputs.recipient }}
+          MINT_CERTIFICATE: ${{ inputs.certificate }}
           MINT_USERNAME: ${{ inputs.username }}
           MINT_REVOKE: ${{ inputs.revoke }}
-          DISPATCHER: ${{ github.actor }}
         run: |
-          username="${MINT_USERNAME:-$DISPATCHER}"
-          deno run --allow-read --allow-write --allow-env --allow-net \
-            tasks/test-records-mint.ts \
-            --recipient "$MINT_RECIPIENT" \
-            --username "$username" \
-            --revoke "${MINT_REVOKE:-all}" \
-            --out sealed-delivery
-
-      - name: 📤 Publish the sealed delivery
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: test-records-key-${{ steps.mint.outputs.fingerprint }}
-          path: sealed-delivery/
-          retention-days: 7
-          if-no-files-found: error
+          deno run --allow-read --allow-env --allow-net \
+            tasks/test-records-mint.ts
