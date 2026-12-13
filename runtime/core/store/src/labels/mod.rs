@@ -129,6 +129,16 @@ pub type PolicyKey = (LineageId, PolicyId);
 /// The space's current declarations keyed by plan lineage and policy ID.
 pub type PolicySet = BTreeMap<PolicyKey, PolicyDef>;
 
+pub(crate) use codec::encode_policy;
+
+pub(crate) fn decode_policy(bytes: &[u8]) -> Result<(PolicyKey, PolicyDef)> {
+    codec::decode_policy(Record {
+        table: "branch",
+        id: 0,
+        bytes,
+    })
+}
+
 /// The slot occupied by a label in a stored row.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LabelPosition {
@@ -289,6 +299,32 @@ impl LabelStore {
         &self.dictionary
     }
 
+    /// Reserves the same class numbers during preparation as the batch writer.
+    pub(crate) fn next_class(&self, staged: usize) -> Result<LabelClassId> {
+        next_class_id(self.classes.len().max(1), staged)
+    }
+
+    /// Stages metadata in the sequencer transaction. The caller discards this
+    /// snapshot and reopens the dictionary after the batch becomes durable.
+    pub(crate) fn batch_writer<'a, 'db>(
+        &'a self,
+        writer: &'a Writer<'db>,
+    ) -> Result<LabelWriteTx<'a, 'db>> {
+        self.check_head(writer.db())?;
+        let mut tx = LabelWriteTx {
+            writer,
+            base: self,
+            delta: PendingLabelDelta {
+                position: self.position,
+                ..Default::default()
+            },
+        };
+        if self.classes.is_empty() {
+            tx.intern_class(Label::default())?;
+        }
+        Ok(tx)
+    }
+
     /// Returns the durable ID of a local, committed kernel class.
     pub fn class_id(&self, id: LabelId) -> Option<LabelClassId> {
         self.class_ids.get(&id).copied()
@@ -436,18 +472,7 @@ impl LabelStore {
         let mut rejected = None;
         let result = store.write(|writer| {
             let result = (|| {
-                self.check_head(writer.db())?;
-                let mut tx = LabelWriteTx {
-                    writer,
-                    base: self,
-                    delta: PendingLabelDelta {
-                        position: self.position,
-                        ..Default::default()
-                    },
-                };
-                if self.classes.is_empty() {
-                    tx.intern_class(Label::default())?;
-                }
+                let mut tx = self.batch_writer(writer)?;
                 let value = write(&mut tx)?;
                 Ok((value, tx.delta))
             })();
@@ -756,7 +781,9 @@ fn class_entry<'a>(
     }
 }
 
-fn row_label_positions(row: &Row) -> impl Iterator<Item = (LabelPosition, LabelClassId)> + '_ {
+pub(crate) fn row_label_positions(
+    row: &Row,
+) -> impl Iterator<Item = (LabelPosition, LabelClassId)> + '_ {
     use LabelPosition::*;
     let RowLabels {
         declared,

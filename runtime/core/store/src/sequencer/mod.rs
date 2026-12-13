@@ -83,7 +83,7 @@ impl QueuedEvent {
         bytes
     }
 
-    fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
+    pub(crate) fn into_logged(self, outcome: EventOutcome) -> LoggedEvent {
         LoggedEvent {
             ingress: self.ingress,
             principal: self.principal,

@@ -325,7 +325,11 @@ fn retain(writer: &Writer<'_>, value: Value) -> Result<PriorFieldValue> {
     Ok(PriorFieldValue::BlobHash { kind, hash })
 }
 
-fn apply(db: &Database, rows: &mut BTreeMap<[u8; 32], Row>, change: PriorRowChange) -> Result<()> {
+pub(crate) fn apply(
+    db: &Database,
+    rows: &mut BTreeMap<[u8; 32], Row>,
+    change: PriorRowChange,
+) -> Result<()> {
     let current = rows.remove(&change.id);
     if let PriorRowState::Existed(mut prior) = change.prior {
         let mut fields = current.map_or_else(BTreeMap::new, |row| row.fields);
