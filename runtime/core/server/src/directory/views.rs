@@ -248,6 +248,10 @@ pub(super) struct InstancePlan {
     pub hash: PlanHash,
     pub plan: commonfabric_core_ir::plan::ExecutablePlan,
     pub lock: Option<Vec<u8>>,
+    pub branch: Option<(
+        commonfabric_core_exec::space_instance::BranchView,
+        super::branch::Image,
+    )>,
 }
 
 impl InstancePlan {
@@ -310,6 +314,7 @@ impl Live {
         let mut hash = row.plan;
         let mut lock = None;
         let mut bytes = None;
+        let mut snapshot = None;
         if let Some(branch) = branch {
             let view = self.branch(peer, branch)?;
             let image = super::branch::Image::load(self, view).ok()?;
@@ -327,6 +332,7 @@ impl Live {
             hash = PlanHash(v.hash);
             bytes = v.executable.clone();
             lock = v.lock.clone();
+            snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| reader.read(|s| s.plan_bytes(hash)).ok().flatten())?;
         let plan = commonfabric_core_ir::plan::decode_executable(&bytes).ok()?;
@@ -342,7 +348,12 @@ impl Live {
                 .and_then(|v| v.files)
                 .map(|f| f.lock);
         }
-        Some(InstancePlan { hash, plan, lock })
+        Some(InstancePlan {
+            hash,
+            plan,
+            lock,
+            branch: snapshot,
+        })
     }
 
     pub(super) fn resolve(
@@ -481,10 +492,10 @@ impl Demand {
         branch: Option<u64>,
     ) -> Option<Self> {
         if m.instance != live.instance {
-            if branch.is_some() || !peer.access(live)?.can_read() {
+            if !peer.access(live)?.can_read() {
                 return None;
             }
-            let plan = live.instance_plan(peer, m.instance.as_slice().try_into().ok()?, None)?;
+            let plan = live.instance_plan(peer, m.instance.as_slice().try_into().ok()?, branch)?;
             let mut request = m.clone();
             let read = super::application::Read::new(peer, &plan, &mut request, options)?;
             return Some(Self {

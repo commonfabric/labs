@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use crate::{compile::CompilePool, lifecycle::chain::Verified};
+use crate::{compile::CompilePool, lifecycle::chain::Verified, protocol::call};
 use commonfabric_core_abi::{
     administration::Options,
     outcome_query::Settled,
@@ -442,7 +442,15 @@ impl Shared {
                     Some(event),
                     changed || live.core.deleted(),
                     branch,
-                    if matches!(m.handler, 5 | 7) {
+                    if m.handler == SpaceVerbId::Bind as u32 && live.position > previous {
+                        let Some(call::Value::Bytes(id)) =
+                            commonfabric_core_abi::space::read_arguments(&m.arguments)
+                                .and_then(|mut args| args.remove(&1))
+                        else {
+                            return Err("Missing instance for rebind".into());
+                        };
+                        Publication::Rebind(id.as_slice().try_into()?)
+                    } else if matches!(m.handler, 5 | 7) {
                         Publication::Private
                     } else {
                         Publication::Space
@@ -453,19 +461,24 @@ impl Shared {
                 }
                 return Ok(());
             }
-            Request::View(ClientMessage::Event(m), _) if branch.is_none() => {
+            Request::View(ClientMessage::Event(m), _) => {
                 let Ok(instance) = m.instance.as_slice().try_into() else {
                     peer.refuse(&request);
                     return Ok(());
                 };
                 return slot.update(|live| {
                     let (mut live, kind, changed) =
-                        live.application_event(peer, m, &self.policy)?;
+                        live.application_event(peer, m, &self.policy, branch)?;
                     if let crate::protocol::Outcome::Receipt(r) = &kind
                         && let crate::protocol::Disposition::Committed { positions, .. } =
                             &r.disposition
-                        && let Some(key) = Retry::from_message(actor, m)
+                        && let Some(target) = m.outcome_target()
                     {
+                        let key = Retry::new(
+                            actor.0,
+                            super::receipts::scoped(target, branch),
+                            &m.client_event_id,
+                        );
                         super::receipts::provenance(
                             peer,
                             &path.join(super::receipts::name(key)),
@@ -480,7 +493,7 @@ impl Shared {
                         peer,
                         Some(event),
                         changed,
-                        None,
+                        branch,
                         Publication::Application(instance),
                     )?;
                     Ok(live)
@@ -520,6 +533,7 @@ impl Shared {
 enum Publication {
     Space,
     Private,
+    Rebind(SpaceId),
     Application(SpaceId),
 }
 
@@ -573,12 +587,17 @@ impl Live {
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
                         (Some(read), Publication::Application(instance)) => {
-                            if read.instance() != *instance {
+                            if read.instance() != *instance || branch != demand.branch {
+                                return true;
+                            }
+                        }
+                        (Some(read), Publication::Rebind(instance)) => {
+                            if demand.branch.is_some() || read.instance() != *instance {
                                 return true;
                             }
                         }
                         (Some(read), _) => {
-                            if read.current(self, &peer).is_some() {
+                            if read.current(self, &peer, demand.branch).is_some() {
                                 return true;
                             }
                             ended.push((sub, demand.request));

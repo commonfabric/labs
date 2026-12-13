@@ -12,7 +12,7 @@ use crate::{
     queue::rejected,
 };
 use commonfabric_core_abi::space::{decode_evidence, space_verb};
-use commonfabric_core_exec::space_instance::{AdminError, PrincipalId, Session};
+use commonfabric_core_exec::space_instance::{AdminError, PrincipalId, Session, SpaceVerbId};
 use commonfabric_core_ir::bundle::content_hash;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path};
@@ -25,12 +25,20 @@ struct Pending {
     handler: u32,
     arguments: Vec<u8>,
     target: [u8; 32],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance: Option<serde_json::Value>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     position: u64,
     pending: Option<Pending>,
+}
+
+pub(super) fn scoped(target: [u8; 32], branch: Option<u64>) -> [u8; 32] {
+    branch.map_or(target, |id| {
+        content_hash(&[target.as_slice(), &id.to_le_bytes()].concat())
+    })
 }
 
 pub(super) fn name(key: Retry) -> String {
@@ -58,14 +66,19 @@ fn index(path: &Path, key: Retry, receipt: &call::Outcome) -> HostResult<()> {
 
 /// Keep only the public write provenance next to a settled event. Never
 /// persist signed links, invitation arguments or the session token.
-pub(super) fn provenance(peer: &super::Peer, file: &Path, position: u64) -> HostResult<()> {
-    if let Some(proof) = peer.verified.provenance() {
-        let record = serde_json::json!({
+fn proof(peer: &super::Peer, position: u64) -> Option<serde_json::Value> {
+    peer.verified.provenance().map(|proof| {
+        serde_json::json!({
             "position": position,
             "issuer":proof.issuer.0,
             "principal":peer.verified.principal().digest(),
             "delegations":proof.delegations
-        });
+        })
+    })
+}
+
+pub(super) fn provenance(peer: &super::Peer, file: &Path, position: u64) -> HostResult<()> {
+    if let Some(record) = proof(peer, position) {
         replace(
             &file.with_extension("provenance"),
             &serde_json::to_vec(&record)?,
@@ -89,6 +102,22 @@ impl Live {
         let Some(p) = cursor.pending else {
             return Ok(());
         };
+        if p.handler == SpaceVerbId::Instantiate as u32 {
+            // A reservation or an uncommitted prepare can grow the journal too.
+            // Only the executor's resolved creation proves the instance survived.
+            if let Some(receipt) = self.creation(PrincipalId(p.principal), &p.event) {
+                self.advance(&receipt);
+                let key = Retry::new(p.principal, p.target, &p.event);
+                if let Some(record) = p.provenance {
+                    replace(
+                        &path.join(name(key)).with_extension("provenance"),
+                        &serde_json::to_vec(&record)?,
+                    )?;
+                }
+                index(path, key, &receipt)?;
+            }
+            return save(path, self.position, None);
+        }
         // SpaceInstance::open truncates torn appends. The single writer
         // cannot have appended anything else after this cursor.
         let length = fs::metadata(&self.journal)?.len();
@@ -128,6 +157,22 @@ impl Live {
             .invoke(&ReviewCrypto, session, &p.event, verb, None, 0)?)
     }
 
+    fn creation(&self, actor: PrincipalId, event: &[u8]) -> Option<call::Outcome> {
+        let (created, space) = self.core.creation_receipt(actor, event)?;
+        Some(call::Outcome {
+            event: Some(event.to_vec()),
+            request: None,
+            generation: self.generation,
+            disposition: Disposition::Committed {
+                positions: call::Positions { space, user: None },
+                result: call::Shown::Value(call::Value::Bytes(
+                    created.instance_id.as_bytes().to_vec(),
+                )),
+                minted: vec![],
+            },
+        })
+    }
+
     fn advance(&mut self, receipt: &call::Outcome) {
         if let Disposition::Committed { positions, .. } = receipt.disposition {
             self.position = self.position.max(positions.space);
@@ -156,12 +201,31 @@ impl Live {
         let session = peer.session;
         let key = Retry::new(session.principal.0, target, &m.client_event_id);
         if m.handler == 6 || m.handler >= 9 {
-            let target = branch.map_or(target, |id| {
-                content_hash(&[target.as_slice(), &id.to_le_bytes()].concat())
-            });
+            let target = scoped(target, branch);
             let key = Retry::new(session.principal.0, target, &m.client_event_id);
-            if let SettledState::Found(receipt) = self.lookup(path, key)? {
+            if let SettledState::Found(mut receipt) = self.lookup(path, key)? {
+                receipt.event = Some(m.client_event_id.clone());
                 return Ok(Outcome::Receipt(Box::new(receipt)));
+            }
+            if branch.is_none() && m.handler == SpaceVerbId::Instantiate as u32 {
+                if let Some(receipt) = self.creation(session.principal, &m.client_event_id) {
+                    index(path, key, &receipt)?;
+                    return Ok(Outcome::Receipt(Box::new(receipt)));
+                }
+                // Retain only the lookup key. Bindings stay in the instance store.
+                save(
+                    path,
+                    self.position,
+                    Some(Pending {
+                        journal_len: fs::metadata(&self.journal)?.len(),
+                        principal: session.principal.0,
+                        event: m.client_event_id.clone(),
+                        handler: m.handler,
+                        arguments: vec![],
+                        provenance: proof(peer, self.position + 1),
+                        target,
+                    }),
+                )?;
             }
             let disposition = match self.admin(peer, m, branch, pool) {
                 Ok(value) => {
@@ -243,6 +307,7 @@ impl Live {
             event: m.client_event_id.clone(),
             handler: m.handler,
             arguments: m.arguments.clone(),
+            provenance: None,
             target,
         };
         save(path, self.position, Some(pending))?;

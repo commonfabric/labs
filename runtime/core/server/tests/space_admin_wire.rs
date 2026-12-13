@@ -746,3 +746,404 @@ export const List = pattern((s:PatternState<State>)=>({
     ));
     server.stop().await;
 }
+
+fn instantiate(
+    target: Space,
+    lock: &commonfabric_core_compiler::PlanLock,
+    inputs: std::collections::BTreeMap<u32, Value>,
+) -> EventMessage {
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(inputs)),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    event(target, 2, SpaceVerbId::Instantiate, args, None)
+}
+
+async fn rows(s: &mut Socket, app: Space, view: u32, branch: Option<u64>) -> Vec<u8> {
+    let response = read(s, app, view, vec![], branch).await;
+    let ServerMessage::First(first) = response else {
+        panic!("{response:?}")
+    };
+    first.rows
+}
+
+fn ids(rows: &[u8]) -> Vec<[u8; 32]> {
+    // The wire carries a placement and a field update for the same row.
+    let mut ids = commonfabric_core_abi::resolve::released_rows(rows, false).unwrap();
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+#[tokio::test]
+async fn instantiate_recovers_one_instance_after_interrupted_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (lock, _) = install(&mut owner, target).await;
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let m = instantiate(target, &lock, Default::default());
+    let site = m.outcome_target().unwrap();
+    let digest = content_hash(&[id(1), site, [2; 32]].concat());
+    let data = dir
+        .path()
+        .join("directory/data")
+        .join(hex::encode(target.0));
+    let record = data.join(format!("receipt-{}", hex::encode(digest)));
+    let start = now();
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 55000),
+    )
+    .unwrap();
+    let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
+    assert!(matches!(control, Control::Welcome { .. }));
+    // The provenance rename follows the instance sync and precedes the index.
+    let proof = record.with_extension("provenance");
+    fs::create_dir(&proof).unwrap();
+    let reply = exchange(
+        &mut device,
+        ClientMessage::Event(m.clone()).encode().unwrap(),
+    )
+    .await;
+    assert!(
+        matches!(
+            Control::decode(&reply),
+            Some(Control::Closing {
+                reason: commonfabric_core_abi::session::Closing::Restart,
+                ..
+            })
+        ),
+        "{:?}",
+        FrameMessage::decode_batch(&reply)
+    );
+    server.stop().await;
+    assert!(!record.exists());
+    fs::remove_dir(&proof).unwrap();
+    let committed = {
+        let store =
+            commonfabric_core_store::binding::Store::open(data.join("space.sqlite")).unwrap();
+        let space = core::SpaceInstance::open(store, true).unwrap();
+        let instances = space.instances(PrincipalId(id(1))).unwrap();
+        assert_eq!(instances.len(), 1);
+        *instances[0].instance_id.as_bytes()
+    };
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: site,
+        client_event_id: [2; 32],
+    };
+    let found = exchange(&mut owner, query.encode().unwrap()).await;
+    let SettledState::Found(receipt) = Settled::decode(&found).unwrap().state else {
+        panic!()
+    };
+    assert!(proof.is_file());
+    let retry = invoke(&mut owner, m).await;
+    assert_eq!(retry.replies[0].kind, Outcome::Receipt(Box::new(receipt)));
+    assert_eq!(result(&retry), &Value::Bytes(committed.to_vec()));
+    assert_eq!(ids(&rows(&mut owner, target, 9, None).await), [committed]);
+    server.stop().await;
+}
+
+const INBOX: &str = r#"
+import {pattern,handler,type PatternState,type Default,type Principal} from '@commonfabric/pattern-language';
+type State = {owner:Principal; items:Default<{title:string}[],[]>};
+const deliver = handler<{},State>((_,s)=>{s.items.push({title:"delivered"});});
+const record = handler<{},State>((_,s,{issuer})=>{
+  if (issuer !== s.owner) throw new Error("Owner required");
+  s.items.push({title:"recorded"});
+});
+export const Inbox = pattern((s:PatternState<State>,{viewer})=>{
+  const items = s.items.filter((_)=>viewer===s.owner);
+  return {items:items.map((row)=>row.title),summary:items.length,deliver:deliver(s),record:record(s),
+    verbRoles:{deliver:"sender",record:"writer"}};
+});
+"#;
+
+fn principal(n: u8) -> Value {
+    Value::text(&commonfabric_core_ir::plan::Text::from(
+        did(&id(n)).as_str(),
+    ))
+}
+
+struct Inbox {
+    app: Space,
+    input: u32,
+    description: Described,
+}
+
+impl Inbox {
+    async fn install(owner: &mut Socket, target: Space) -> Self {
+        let (saved, o) = save(owner, target, INBOX, None, options(1, Condition::First)).await;
+        let SaveResult::Accepted { lock, .. } = saved else {
+            panic!("{saved:?} {o:?}")
+        };
+        let lock = commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap())
+            .unwrap();
+        let input = *lock
+            .exports
+            .active
+            .iter()
+            .find(|(name, _)| name.starts_with("input:") && name.ends_with(".owner"))
+            .unwrap()
+            .1;
+        let created = invoke(
+            owner,
+            instantiate(target, &lock, [(input, principal(1))].into()),
+        )
+        .await;
+        let Value::Bytes(id) = result(&created) else {
+            panic!()
+        };
+        let app = (target.0, id.as_slice().try_into().unwrap());
+        let describe = Describe {
+            space: app.0,
+            instance: app.1,
+            request_id: 1,
+        }
+        .encode()
+        .unwrap();
+        let description = Described::decode(&exchange(owner, describe).await).unwrap();
+        Self {
+            app,
+            input,
+            description,
+        }
+    }
+
+    fn rebind(&self, target: Space, n: u8, value: Value) -> EventMessage {
+        let args = arguments(
+            &[
+                (1, Value::Bytes(self.app.1.to_vec())),
+                (2, Value::Int(self.input.into())),
+                (3, value),
+            ]
+            .into(),
+        )
+        .unwrap();
+        event(target, n, SpaceVerbId::Bind, args, None)
+    }
+
+    fn export(&self, name: &str) -> u32 {
+        self.description
+            .exports
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id
+    }
+
+    fn call(&self, n: u8, name: &str) -> EventMessage {
+        let mut m = event(self.app, n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.handler = self.export(name);
+        m.plan = Some(self.description.plan_hash.0);
+        m
+    }
+
+    async fn assert_items(&self, s: &mut Socket, branch: Option<u64>, expected: &[&str]) {
+        let value = rows(s, self.app, self.export("items"), branch).await;
+        assert_value(
+            &value,
+            Value::Array(
+                expected
+                    .iter()
+                    .map(|t| Some(Value::text(&commonfabric_core_ir::plan::Text::from(*t))))
+                    .collect(),
+            ),
+        );
+    }
+}
+
+fn assert_value(rows: &[u8], value: Value) {
+    // Skip the single-field argument count and ID to match the typed value.
+    let encoded = arguments(&[(1, value)].into()).unwrap();
+    assert!(
+        rows.windows(encoded.len() - 8).any(|v| v == &encoded[8..]),
+        "{rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn bound_owner_receives_offline_delivery_and_rebind_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let inbox = Inbox::install(&mut owner, target).await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    drop(owner);
+    let mut sender = server.connect(2).await;
+    assert_eq!(
+        result(&invoke(&mut sender, inbox.call(5, "deliver")).await),
+        &Value::Unit
+    );
+    let mut owner = server.connect(1).await;
+    inbox.assert_items(&mut owner, None, &["delivered"]).await;
+    let summary = rows(&mut owner, inbox.app, inbox.export("summary"), None).await;
+    assert_value(&summary, Value::Number(1f64.to_bits()));
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.call(6, "record")).await),
+        &Value::Unit
+    );
+    let invalid = invoke(&mut owner, inbox.rebind(target, 10, Value::Bool(false))).await;
+    assert!(matches!(invalid.outcomes[0].kind, Outcome::Refused { .. }));
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded"])
+        .await;
+    let mut next = server.connect(3).await;
+    inbox.assert_items(&mut next, None, &[]).await;
+    subscribe(&mut owner, inbox.app, inbox.export("items")).await;
+    let rebound = invoke(&mut owner, inbox.rebind(target, 7, principal(3))).await;
+    assert_eq!(result(&rebound), &Value::Unit);
+    assert_value(&rebound.deltas[0].delta, Value::Array(vec![]));
+    inbox
+        .assert_items(&mut next, None, &["delivered", "recorded"])
+        .await;
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let mut next = server.connect(3).await;
+    inbox.assert_items(&mut owner, None, &[]).await;
+    assert!(matches!(
+        invoke(&mut owner, inbox.call(8, "record")).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    assert_eq!(
+        result(&invoke(&mut next, inbox.call(9, "record")).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut next, None, &["delivered", "recorded", "recorded"])
+        .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn branch_application_subscribes_at_base_and_writes_only_the_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let inbox = Inbox::install(&mut owner, target).await;
+    assert_eq!(
+        result(&invoke(&mut owner, inbox.call(3, "deliver")).await),
+        &Value::Unit
+    );
+    let fork = event(
+        target,
+        4,
+        SpaceVerbId::Branch,
+        one(3u64.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!()
+    };
+    let branch_id = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let branch = Some(branch_id);
+    let edit = inbox.call(5, "record");
+    // The same gesture on main has an independent retry scope.
+    assert_eq!(
+        result(&invoke(&mut owner, edit.clone()).await),
+        &Value::Unit
+    );
+    inbox
+        .assert_items(&mut owner, None, &["delivered", "recorded"])
+        .await;
+    inbox.assert_items(&mut owner, branch, &["delivered"]).await;
+    let view = inbox.export("items");
+    let main = rows(&mut owner, inbox.app, view, None).await;
+    let request = ClientMessage::decode(&subscription(target.0, inbox.app.1, view)).unwrap();
+    let first = exchange(&mut owner, request.encode_scoped(branch).unwrap()).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&first).unwrap() else {
+        panic!()
+    };
+    assert_value(
+        &first.rows,
+        Value::Array(vec![Some(Value::text(&"delivered".into()))]),
+    );
+    let scoped = |m| ClientMessage::Event(m).encode_scoped(branch).unwrap();
+    let (reply, _) =
+        FrameMessage::decode_batch(&exchange(&mut owner, scoped(edit.clone())).await).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
+    assert_eq!(reply.deltas.len(), 1);
+    assert_eq!(reply.deltas[0].sub_id, view);
+    assert_value(
+        &reply.deltas[0].delta,
+        Value::Array(vec![
+            Some(Value::text(&"delivered".into())),
+            Some(Value::text(&"recorded".into())),
+        ]),
+    );
+    let add = inbox.call(6, "deliver");
+    let (reply, _) =
+        FrameMessage::decode_batch(&exchange(&mut owner, scoped(add.clone())).await).unwrap();
+    assert_eq!(result(&reply), &Value::Unit);
+    let mut reader = server.connect(1).await;
+    inbox
+        .assert_items(&mut reader, branch, &["delivered", "recorded", "delivered"])
+        .await;
+    assert_eq!(rows(&mut reader, inbox.app, view, None).await, main);
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: add.outcome_target().unwrap(),
+        client_event_id: [6; 32],
+    };
+    let answer = exchange(&mut reader, query.encode().unwrap()).await;
+    assert!(matches!(
+        Settled::decode(&answer).unwrap().state,
+        SettledState::NotRecorded { .. }
+    ));
+    assert_eq!(
+        result(&invoke(&mut reader, inbox.rebind(target, 7, principal(3))).await),
+        &Value::Unit
+    );
+    inbox.assert_items(&mut reader, None, &[]).await;
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let (retry, _) = FrameMessage::decode_batch(&exchange(&mut owner, scoped(add)).await).unwrap();
+    assert_eq!(retry.replies, reply.replies);
+    let merge = event(
+        target,
+        8,
+        SpaceVerbId::Merge,
+        one(branch_id.to_le_bytes()),
+        None,
+    );
+    assert!(matches!(
+        invoke(&mut owner, merge).await.outcomes[0].kind,
+        Outcome::Refused { .. }
+    ));
+    inbox
+        .assert_items(&mut owner, branch, &["delivered", "recorded", "delivered"])
+        .await;
+    inbox.assert_items(&mut owner, None, &[]).await;
+    server.stop().await;
+}

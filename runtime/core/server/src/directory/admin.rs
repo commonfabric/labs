@@ -146,12 +146,13 @@ impl Live {
                     .iter()
                     .map(|(id, v)| Ok((InputId(*id), binding(v)?)))
                     .collect::<Result<_>>()?;
-                let instance = self.core.instantiate(
+                let instance = self.core.instantiate_event(
                     session,
                     LineageId(fixed(first)?),
                     &bindings,
                     *root,
                     time,
+                    Some((&m.client_event_id, self.position + 1)),
                 )?;
                 return Ok(Value::Bytes(instance.instance_id.as_bytes().to_vec()));
             }
@@ -178,11 +179,18 @@ impl Live {
                 return Ok(Value::Bytes(id.to_le_bytes().to_vec()));
             }
             (14, 1) => {
+                let id = n()?;
+                let view = self.branch(peer, id).ok_or(ReasonClass::NotFound)?;
+                // Merge consumes the branch even on a replay refusal. Keep
+                // it intact while replay only supports saves and removals.
+                if super::branch::Image::load(self, view)?.has_application_events {
+                    return Err(ReasonClass::Policy.into());
+                }
                 let mut removals = vec![];
                 let mut previous = self.previous_locks(actor)?;
                 let result = self
                     .core
-                    .merge_branch(session, n()?, time, |input| match input {
+                    .merge_branch(session, id, time, |input| match input {
                         Replay::Save(save) => {
                             super::source::replay(save, pool, peer, &mut previous)
                         }

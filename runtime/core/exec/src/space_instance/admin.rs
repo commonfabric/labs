@@ -10,8 +10,8 @@ use commonfabric_core_ir::{
     bundle::{SourceBundle, content_hash},
     identity::Id,
     plan::{
-        ExecutablePlan, InputId, InputKind, LineageId, PlanHash, SiteId, decode_executable,
-        encode_executable, executable_hash,
+        ExecutablePlan, InputDef, InputId, InputKind, LineageId, PlanHash, RefKind, SiteId,
+        TypeDef, decode_executable, encode_executable, executable_hash,
     },
 };
 use commonfabric_core_kernel::{Clearance, trusted::SessionCrypto};
@@ -23,9 +23,9 @@ use commonfabric_core_store::{
         Admission, AdmissionConfig, AdmittedEvent, EventTarget, IngressReservations, ReadAdmission,
     },
     history::{self, Branch, BranchEvent, MergeReport, RecoveryReport, UndoReport},
-    instances::{Binding, Instance, Source, mint_instance},
+    instances::{Binding, Instance, Labeled, Source, mint_instance},
     log::{self, EventOutcome, LoggedArgument, RefusalReason},
-    schema::{RelationKey, outcome::ReasonClass},
+    schema::{RelationKey, Value, key::Kind, outcome::ReasonClass, packed::Layout},
     sequencer::{
         BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, RowId, Sequencer,
     },
@@ -191,8 +191,9 @@ pub(super) struct Administration {
     pending: Option<Pending>,
     versions: BTreeMap<LineageId, Vec<(u64, Option<Saved>)>>,
     receipts: HashMap<(PrincipalId, Hash), std::result::Result<Saved, SaveRefusal>>,
+    creations: HashMap<(PrincipalId, Hash), (InstanceView, u64)>,
     instances: BTreeMap<Id, InstanceView>,
-    binders: BTreeMap<(Id, InputId), PrincipalId>,
+    binders: BTreeMap<(Id, InputId), Vec<(u64, PrincipalId)>>,
     removed: HashSet<Id>,
     root_made: bool,
     branches: BTreeMap<u64, PrincipalId>,
@@ -202,7 +203,7 @@ pub(super) struct Administration {
 pub(super) enum Change {
     Install(LineageId, PlanHash, Option<Hash>, Option<Hash>),
     Guard(LineageId, Hash),
-    Create(Id, LineageId, bool),
+    Create(Id, LineageId, bool, Option<(Hash, u64)>),
     Bind(Id, InputId),
     Remove(Id),
     Forget(LineageId),
@@ -265,11 +266,16 @@ impl Entry {
                         data.extend(lineage.0);
                         data.extend(event);
                     }
-                    Change::Create(id, lineage, root) => {
-                        data.push(2);
+                    Change::Create(id, lineage, root, operation) => {
+                        // Tag 2 remains the format for unkeyed and adopted instances.
+                        data.push(if operation.is_some() { 7 } else { 2 });
                         data.extend(id.as_bytes());
                         data.extend(lineage.0);
                         data.push(root.into());
+                        if let Some((key, position)) = operation {
+                            data.extend(key);
+                            data.extend(position.to_le_bytes());
+                        }
                     }
                     Change::Bind(id, input) => {
                         data.push(3);
@@ -322,13 +328,18 @@ impl Entry {
                         optional(data)?,
                     ),
                     1 => Change::Guard(LineageId(take(data)?), take(data)?),
-                    2 => Change::Create(
+                    tag @ (2 | 7) => Change::Create(
                         Id::from_bytes(take(data)?),
                         LineageId(take(data)?),
                         match byte(data)? {
                             0 => false,
                             1 => true,
                             _ => return Err(INVALID),
+                        },
+                        if tag == 7 {
+                            Some((take(data)?, number(data)?))
+                        } else {
+                            None
                         },
                     ),
                     3 => Change::Bind(
@@ -386,7 +397,7 @@ impl Administration {
                     Err(SaveRefusal::Condition { present_revision }),
                 );
             }
-            Change::Create(instance_id, lineage, is_root) => {
+            Change::Create(instance_id, lineage, is_root, operation) => {
                 if is_root && self.root_made {
                     return Err(INVALID);
                 }
@@ -402,9 +413,16 @@ impl Administration {
                         is_root,
                     },
                 );
+                if let Some((key, position)) = operation {
+                    self.creations
+                        .insert((actor, key), (self.instances[&instance_id], position));
+                }
             }
             Change::Bind(id, input) => {
-                self.binders.insert((id, input), actor);
+                self.binders
+                    .entry((id, input))
+                    .or_default()
+                    .push((p.batch, actor));
             }
             Change::Remove(id) => {
                 self.instances.remove(&id).ok_or(INVALID)?;
@@ -535,7 +553,7 @@ impl SpaceInstance {
                 actor: founder,
                 ingress: 0,
                 batch: 0,
-                change: Change::Create(instance.id, instance.lineage, Some(instance) == root),
+                change: Change::Create(instance.id, instance.lineage, Some(instance) == root, None),
             };
             self.commit(Record::Admin(Entry::Prepare(p)))?;
             self.commit(Record::Admin(Entry::Finish(true)))?;
@@ -550,6 +568,15 @@ impl SpaceInstance {
     }
 
     fn admission(&mut self, actor: PrincipalId) -> binding::Result<AdmittedEvent> {
+        self.admit_admin(actor, None, 0)
+    }
+
+    fn admit_admin(
+        &mut self,
+        actor: PrincipalId,
+        event: Option<&[u8]>,
+        time: i64,
+    ) -> binding::Result<AdmittedEvent> {
         let config = AdmissionConfig {
             block_size: 1.try_into().unwrap(),
             ..Default::default()
@@ -569,11 +596,15 @@ impl SpaceInstance {
         self.fenced = false;
         let target = EventTarget {
             instance: content_hash(super::SPACE_INSTANCE.as_bytes()),
-            handler: 0,
+            handler: if event.is_some() {
+                SpaceVerbId::Instantiate as u32
+            } else {
+                0
+            },
             owning_row: None,
         };
         let mut queue = ReadAdmission::open(&self.store, config, block)?;
-        match queue.admit(actor, target, None, 0, 0)? {
+        match queue.admit(actor, target, event.map(<[u8]>::to_vec), time, time)? {
             Some(Admission::New(event)) => Ok(event),
             _ => Err(INVALID),
         }
@@ -615,7 +646,7 @@ impl SpaceInstance {
         write: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
     ) -> Result<()> {
         let admission = self.admission(actor)?;
-        self.write_admitted(admission, now_ms, change, write)
+        self.write_admitted(admission, now_ms, change, vec![], write)
     }
 
     fn write_admitted(
@@ -623,6 +654,7 @@ impl SpaceInstance {
         admission: AdmittedEvent,
         now_ms: i64,
         change: Change,
+        arguments: Vec<LoggedArgument>,
         write: impl FnOnce(&Writer<'_>) -> binding::Result<()>,
     ) -> Result<()> {
         let pending = Pending {
@@ -636,10 +668,14 @@ impl SpaceInstance {
         self.transact(pending, |store| {
             let mut sequencer = Sequencer::open(store, BatchLimits::default())?;
             let now = now_ms.max(sequencer.coarse_time_ms());
-            let mut event = admission.queue([0; 32], vec![], Some(input), now, [0; 32]);
-            event.target = b"CF/admin/1".to_vec();
+            let mut event = admission.queue([0; 32], arguments, Some(input), now, [0; 32]);
+            if event.retry_key.is_none() {
+                event.target = b"CF/admin/1".to_vec();
+            }
             let verdict = if matches!(change, Change::Guard(..)) {
                 EventOutcome::Refused(RefusalReason::class(ReasonClass::Guard))
+            } else if let Change::Create(id, _, _, Some(_)) = change {
+                EventOutcome::Accepted(id.as_bytes().to_vec())
             } else {
                 EventOutcome::Accepted(vec![])
             };
@@ -1082,9 +1118,32 @@ fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, Execu
 
 /// Bindings supplied by the executor have passed the source's type, label
 /// and capability checks. This entry point verifies the destination slot.
-fn compatible(kind: &InputKind, binding: &Binding) -> bool {
-    match (kind, &binding.source) {
-        (InputKind::Value, Source::Value(_)) => true,
+fn compatible(plan: &ExecutablePlan, slot: &InputDef, binding: &Binding) -> bool {
+    match (&slot.kind, &binding.source) {
+        (InputKind::Value, Source::Value(value)) => {
+            let mut ty = &plan.types[slot.ty.0 as usize];
+            if let TypeDef::Optional { value } = ty {
+                ty = &plan.types[value.0 as usize];
+            }
+            match (ty, &value.value) {
+                (TypeDef::Unit, Value::Unit)
+                | (TypeDef::Bool, Value::Bool(_))
+                | (TypeDef::Number, Value::Number(_))
+                | (TypeDef::Int | TypeDef::Time | TypeDef::Date, Value::Int(_))
+                | (TypeDef::String | TypeDef::Principal, Value::Text(_))
+                | (TypeDef::Opaque | TypeDef::Principal, Value::Opaque(_))
+                | (TypeDef::Bytes, Value::Bytes(_))
+                | (TypeDef::Record { .. }, Value::Record(_))
+                | (TypeDef::Array { .. }, Value::Array(_))
+                | (TypeDef::Union { .. }, Value::Union(..))
+                | (TypeDef::Vector { .. }, Value::Vector(_)) => true,
+                (TypeDef::Enum { cases }, Value::Enum(case)) => cases.contains_key(case),
+                (TypeDef::Decimal { scale }, Value::Decimal { scale: actual, .. }) => {
+                    scale == actual
+                }
+                _ => false,
+            }
+        }
         (InputKind::Reference { reads, writes }, Source::Reference(link)) => {
             (writes.is_empty() || link.writable)
                 && reads
@@ -1097,6 +1156,12 @@ fn compatible(kind: &InputKind, binding: &Binding) -> bool {
     }
 }
 
+// The first rebind after a branch base holds the value at that base.
+// Keep its class alongside the packed record in the same retained batch.
+fn prior_input() -> Layout {
+    Layout::new(1, [(0, Kind::Compound)].into())
+}
+
 impl SpaceInstance {
     /// Creates a top-level instance with the caller as its recorded creator.
     pub fn instantiate(
@@ -1107,10 +1172,40 @@ impl SpaceInstance {
         is_root: bool,
         now_ms: i64,
     ) -> Result<InstanceView> {
+        self.instantiate_event(session, lineage, bindings, is_root, now_ms, None)
+    }
+
+    /// Returns the original creation even if a later turn removed the instance.
+    pub fn creation_receipt(
+        &self,
+        actor: PrincipalId,
+        event: &[u8],
+    ) -> Option<(InstanceView, u64)> {
+        self.admin
+            .creations
+            .get(&(actor, content_hash(event)))
+            .copied()
+    }
+
+    /// Couples a directory event and its publication position to the minted ID.
+    pub fn instantiate_event(
+        &mut self,
+        session: Session,
+        lineage: LineageId,
+        bindings: &BTreeMap<InputId, Binding>,
+        is_root: bool,
+        now_ms: i64,
+        operation: Option<(&[u8], u64)>,
+    ) -> Result<InstanceView> {
         let actor = session.principal;
         let role = self.require_role(actor)?;
         if !role.can_write() || is_root && !role.is_owner() {
             return Err(ReasonClass::Policy.into());
+        }
+        if let Some((event, _)) = operation
+            && let Some((instance, _)) = self.creation_receipt(actor, event)
+        {
+            return Ok(instance);
         }
         if is_root
             && (self.metadata.root_lineage != Some(lineage)
@@ -1123,13 +1218,25 @@ impl SpaceInstance {
         let plan = self.plan(saved.plan_hash)?;
         if bindings.keys().any(|key| !plan.inputs.contains_key(key))
             || plan.inputs.iter().any(|(id, slot)| match bindings.get(id) {
-                Some(value) => !compatible(&slot.kind, value),
-                None => slot.wish.is_none() && slot.default.is_none(),
+                Some(value) => !compatible(&plan, slot, value),
+                // Compiled singleton state has a private writable handle.
+                // The directory binds it to the instance's own column.
+                None => {
+                    slot.wish.is_none()
+                        && slot.default.is_none()
+                        && !(operation.is_some()
+                            && matches!(
+                                plan.types[slot.ty.0 as usize],
+                                TypeDef::Reference {
+                                    kind: RefKind::Writable { .. }
+                                }
+                            ))
+                }
             })
         {
             return Err(ReasonClass::Invalid.into());
         }
-        let admission = self.admission(actor)?;
+        let admission = self.admit_admin(actor, operation.map(|(event, _)| event), now_ms)?;
         let id = mint_instance(
             &self.store.space_identity()?,
             admission.ingress(),
@@ -1146,7 +1253,13 @@ impl SpaceInstance {
         self.write_admitted(
             admission,
             now_ms,
-            Change::Create(id, lineage, is_root),
+            Change::Create(
+                id,
+                lineage,
+                is_root,
+                operation.map(|(event, pos)| (content_hash(event), pos)),
+            ),
+            vec![],
             |writer| {
                 writer.create_instance(instance, bindings)?;
                 if is_root {
@@ -1188,17 +1301,85 @@ impl SpaceInstance {
         if !plan
             .inputs
             .get(&input)
-            .is_some_and(|slot| compatible(&slot.kind, binding))
-            || !self
-                .store
-                .reader()?
-                .read(|s| Ok(s.bindings(id)?.contains_key(&input)))?
+            .is_some_and(|slot| compatible(&plan, slot, binding))
         {
             return Err(ReasonClass::Invalid.into());
         }
-        self.write_admin(actor, now_ms, Change::Bind(id, input), |writer| {
-            writer.rebind(id, input, binding)
-        })
+        let prior = self
+            .store
+            .reader()?
+            .read(|s| Ok(s.bindings(id)?.remove(&input)))?
+            .ok_or(ReasonClass::Invalid)?;
+        let mut arguments = vec![];
+        if let Source::Value(value) = prior.source {
+            let record = Value::Record([(input.0, value.value)].into());
+            arguments.push(LoggedArgument {
+                value: prior_input()
+                    .encode(&[(0, record)].into(), |_| None)
+                    .map_err(|_| INVALID)?,
+                label: value.label,
+            });
+        }
+        let admission = self.admission(actor)?;
+        self.write_admitted(
+            admission,
+            now_ms,
+            Change::Bind(id, input),
+            arguments,
+            |writer| writer.rebind(id, input, binding),
+        )
+    }
+
+    /// Restores the scalar bindings visible at a retained branch base.
+    /// Missing prior evidence fails closed instead of substituting main.
+    pub fn bindings_at(
+        &self,
+        actor: PrincipalId,
+        id: Id,
+        base: u64,
+    ) -> Result<BTreeMap<InputId, Binding>> {
+        self.owner(actor)?;
+        if self
+            .admin
+            .instances
+            .get(&id)
+            .is_none_or(|i| i.created_at_position > base)
+        {
+            return Err(ReasonClass::NotFound.into());
+        }
+        Ok(self.store.reader()?.read(|snapshot| {
+            let mut bindings = snapshot.bindings(id)?;
+            for (&input, binding) in &mut bindings {
+                let Some(&(batch, _)) = self
+                    .admin
+                    .binders
+                    .get(&(id, input))
+                    .and_then(|versions| versions.iter().find(|(n, _)| *n > base))
+                else {
+                    continue;
+                };
+                let record =
+                    log::read_batch(snapshot, self.metadata.generation, batch)?.ok_or(INVALID)?;
+                let [event] = record.events.as_slice() else {
+                    return Err(INVALID);
+                };
+                let [prior] = event.arguments.as_slice() else {
+                    return Err(INVALID);
+                };
+                let Some(Value::Record(mut fields)) = prior_input()
+                    .decode(&prior.value, |_| None)
+                    .map_err(|_| INVALID)?
+                    .remove(&0)
+                else {
+                    return Err(INVALID);
+                };
+                binding.source = Source::Value(Labeled {
+                    value: fields.remove(&input.0).ok_or(INVALID)?,
+                    label: prior.label,
+                });
+            }
+            Ok(bindings)
+        })?)
     }
 
     pub fn bound_by(&self, actor: PrincipalId, id: Id, input: InputId) -> Result<PrincipalId> {
@@ -1211,11 +1392,12 @@ impl SpaceInstance {
         {
             return Err(ReasonClass::NotFound.into());
         }
-        Ok(*self
+        Ok(self
             .admin
             .binders
             .get(&(id, input))
-            .unwrap_or(&instance.created_by))
+            .and_then(|history| history.last())
+            .map_or(instance.created_by, |&(_, actor)| actor))
     }
 
     /// The journal tombstones the top-level identity. The store removes
@@ -1300,6 +1482,48 @@ impl SpaceInstance {
         Ok(branch
             .get(&self.store, actor, clearance, relation, row)?
             .cloned())
+    }
+
+    /// Resolves candidate keys against one private overlay and its immutable
+    /// base. Every returned row passes live membership and policy checks.
+    pub fn branch_rows(
+        &self,
+        actor: PrincipalId,
+        id: u64,
+        clearance: &Clearance,
+        keys: impl IntoIterator<Item = (RelationKey, RowId)>,
+    ) -> Result<Vec<(RelationKey, Row)>> {
+        let branch = self.open_branch(actor, id)?;
+        let mut rows = Vec::new();
+        for (relation, key) in keys {
+            if let Some(row) = branch.get(&self.store, actor, clearance, relation, &key)? {
+                rows.push((relation, row.clone()));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Looks up the caller's original invocation in this branch alone.
+    pub fn branch_receipt(
+        &self,
+        actor: PrincipalId,
+        id: u64,
+        target: EventTarget,
+        key: &[u8],
+    ) -> Result<Option<Box<super::Outcome>>> {
+        let branch = self.open_branch(actor, id)?;
+        let target = target.encode();
+        Ok(branch.events().iter().find_map(|event| {
+            if event.principal == actor.0
+                && event.target == target
+                && let EventOutcome::Invocation { receipt, .. } = &event.outcome
+                && receipt.event.as_deref() == Some(key)
+            {
+                Some(receipt.clone())
+            } else {
+                None
+            }
+        }))
     }
 
     /// Records a trusted executor decision. Only the executor may build

@@ -46,11 +46,11 @@ impl Read {
         self.delivery.instance
     }
 
-    pub fn current(&self, live: &Live, peer: &Peer) -> Option<InstancePlan> {
+    pub fn current(&self, live: &Live, peer: &Peer, branch: Option<u64>) -> Option<InstancePlan> {
         if !peer.access(live)?.can_read() {
             return None;
         }
-        live.instance_plan(peer, self.delivery.instance, None)
+        live.instance_plan(peer, self.delivery.instance, branch)
             .filter(|p| p.hash == self.delivery.hash)
     }
 
@@ -63,25 +63,25 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        let installed = self.current(live, peer)?;
+        let installed = self.current(live, peer, demand.branch)?;
         let verified = commonfabric_core_verify::verify_plan(&installed.plan).ok()?;
         let Projection {
-            policy,
+            mut policy,
             session,
             world,
             mut labels,
             mut positions,
             ..
-        } = live.projection(peer, self.delivery.instance, &installed.plan)?;
+        } = live.projection(peer, self.delivery.instance, &installed)?;
         let (caller, display) = policy.session(&session, 0, &labels).ok()?;
-        let bindings = BTreeMap::new();
+        let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(
             &verified,
             &world,
             &caller,
             &live.application.identity,
-            &bindings,
+            &query_bindings,
             &authority,
         );
         let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
@@ -128,6 +128,9 @@ impl Read {
             return None;
         }
         let image = views::Image::from([((view, 0), packed)]);
+        // This interface releases only the checked view. Its recipient has
+        // no local state rows with which to resolve private singleton slots.
+        policy.inputs.clear();
         let release = Release {
             plan: &verified,
             session: &session,
