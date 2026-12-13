@@ -30,6 +30,7 @@ pub mod runtime;
 pub mod scalar;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod sources;
+pub mod streams;
 pub mod subs;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod wish;
