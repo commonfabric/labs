@@ -52,7 +52,7 @@ else.
 
 - **READ-4.** The `describe` message carries a request identifier, a
   space, and an instance the session was sent or resolved. The server
-  answers with `described`, which carries the instance's lineage, the
+  returns `described`, which carries the instance's lineage, the
   hash of its plan, and its interface as the plan states it: for each
   export its present name, its permanent identifier, its kind, its row
   type or its event and result types, its parameters, its declared
@@ -124,7 +124,7 @@ struct Export {
 ### Reading
 
 - **READ-10.** A `subscribe` with the flag `once` is a _read_. The server
-  answers with one `first`, at a durable position that the `first`
+  returns one `first`, at a durable position that the `first`
   states, and holds no subscription afterwards. The demand a read
   creates ends when its response is sent. A read commits nothing: it
   admits no event, advances no position, and materializes no row that a

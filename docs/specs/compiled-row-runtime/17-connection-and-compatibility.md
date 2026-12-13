@@ -97,7 +97,7 @@ named features.
 ### Opening a session
 
 A client connects to the socket. The server sends `challenge` at once.
-The client answers with `open`, and the server with `welcome` or
+The client responds with `open`, and the server with `welcome` or
 `refused`. A client may send its first subscriptions and events directly
 after `open`, and the server reads them only after it has sent `welcome`.
 
@@ -131,7 +131,7 @@ after `open`, and the server reads them only after it has sent `welcome`.
   deployment's key over the client's nonce and the session's principal.
   A client that holds the deployment's identity verifies the signature
   and ends the connection where it fails.
-- **CONN-10.** A nonce is used once. An `open` that answers a nonce the
+- **CONN-10.** A nonce is used once. An `open` that names a nonce the
   server did not send on this connection, or that arrives after the time
   the deployment's configuration allows, is refused.
 - **CONN-11.** A `refused` has one of these reasons, and the connection
@@ -194,7 +194,7 @@ struct Welcome {
 
 - **CONN-14.** A session expires at the time `welcome` states, which is no
   later than the expiry of any delegation in its chain. Before then the
-  client sends `renew`, and the server answers `renewed`. Subscriptions,
+  client sends `renew`, and the server returns `renewed`. Subscriptions,
   the session's sequence, and its set of sent identifiers continue across
   a renewal. A session that is not renewed receives `closing` with the
   reason `expired`.
@@ -348,7 +348,7 @@ struct Welcome {
   unsettled events is told `update-required`. After it loads the new
   build, the three events are sent with their identifiers and settle
   once. With storage unavailable, the client shows the three actions and
-  does not reload until the person answers.
+  does not reload until the person chooses.
 - **T-CONN-11. A slow session.** A session stops reading while a space
   commits past the session's buffer. The session stays open, commits and
   other sessions are not delayed, and when it reads again it receives a

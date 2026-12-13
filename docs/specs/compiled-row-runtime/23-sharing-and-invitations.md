@@ -12,7 +12,7 @@ Contextual Flow Control specification's rules on grants and references.
 [Spaces and membership](21-spaces-and-membership.md) lets an owner add a
 principal it can name. [Data model](05-data-model.md#references) says that
 a reference designates and grants nothing. Neither covers the two cases a
-product meets most often: inviting someone by a link before knowing which
+product has most often: inviting someone by a link before knowing which
 principal will open it, and delivering an offer to a person whose space the
 sender has no role in. This module adds what those need and no more: an
 invitation that one event redeems, and the rules for the `sender` role.
@@ -183,7 +183,7 @@ mail.
 
 ### Product protocols
 
-Each row is something a product does today or will do, what it is built
+Each row is something a product does, what it is built
 from, and what the engine does not hold for it.
 
 | Need | Built from | Held by the product |

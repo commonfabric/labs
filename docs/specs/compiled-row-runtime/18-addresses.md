@@ -160,7 +160,7 @@ lists what does.
 ### Resolution
 
 - **ADDR-14.** The `resolve` message carries a request identifier and a
-  canonical address of this deployment. The server answers with
+  canonical address of this deployment. The server returns
   `resolved`:
 
   | Result | Meaning |
@@ -278,7 +278,7 @@ enum Kind {
 - **T-ADDR-4. Not found is uniform.** For a principal with no role and
   for a `reader`, each case of ADDR-15 is resolved in a pair of worlds
   that differ only in whether the thing exists: the `resolved` messages
-  are equal bytes, and the time to answer does not tell the pair apart
+  are equal bytes, and the time to respond does not tell the pair apart
   beyond the bound of [LABEL-59](08-labels-and-policy.md#timing).
 - **T-ADDR-5. Names.** A name is bound, resolved, and released, and
   bound to another instance: an address with the name then resolves to
@@ -295,7 +295,7 @@ enum Kind {
   refusal of a missing row.
 - **T-ADDR-7. No rights.** A principal with no role resolves, describes,
   and subscribes with a canonical address copied from an owner's
-  session: every answer is the answer for a missing space. Every address
+  session: every result is the result for a missing space. Every address
   in the vectors and in the tools' output is searched for an
   invitation's secret and a session's token, and none contains one.
 - **T-ADDR-8. Earlier forms.** Each form of ADDR-20 is refused by the

@@ -400,12 +400,11 @@ identifier and the step, and it keeps no journal.
   the trimmed time. The handler does not run a second time. An event
   created after the trimmed time and reported as not recorded has written
   no row.
-- **T-CALL-8. Responses that are not outcomes.** An event answered `busy`
-  and sent again runs once. An event rejected as `invalid`, and one
-  rejected as `not-found`, leave no record, and a query for each finds
-  none. In two worlds, one in which a named row does not exist and one in
-  which it exists and the caller may not read it, the `rejected` response
-  has the same bytes.
+- **T-CALL-8. Responses that are not outcomes.** An event that is returned
+  `busy` and sent again runs once. An event rejected as `invalid`, and one
+  rejected as `not-found`, leave no record, and a query for each finds none. In
+  two worlds, one in which a named row does not exist and one in which it exists
+  and the caller may not read it, the `rejected` response has the same bytes.
 - **T-CALL-9. A plan that changes.** An event is sent while an upgrade is
   queued ahead of it. Where the verb's argument contract still accepts
   the event, it runs under the new plan and commits. Where it does not,

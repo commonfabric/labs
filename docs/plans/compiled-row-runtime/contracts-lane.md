@@ -36,7 +36,7 @@ client stores or sends, and the surfaces outside this repository are built
 against them.
 
 So the lane starts when the first server host exists, and each package
-names the milestone it needs. The tools are no longer a package of the
+names the milestone it needs. The tools are not a package of the
 lifecycle milestone. [M11.5](m11-lifecycle-and-rewrite.md) checks them
 against a space the transition wrote.
 
