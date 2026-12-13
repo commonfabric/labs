@@ -153,7 +153,7 @@ function hostedJob(id: number, runId: number): ActiveJob {
 
 // A runner of machine `ci-mac-01`, which takes the jobs labeled `labs`.
 function runner(name: string, online = true): Runner {
-  return { owner: "acme", name, labels: ["self-hosted", "macOS", "ci-mac-01", "labs"], online };
+  return { owner: "acme", name, labels: ["self-hosted", "macOS", "ci-mac-01", "labs"], online, outOfService: false };
 }
 
 const RUNNERS = [runner("ci-mac-01-1"), runner("ci-mac-01-2")];
@@ -566,6 +566,46 @@ describe("runner-view", () => {
             expect(texts(elements.chrome).map(({ text }) => text)).not.toContain("1");
           });
 
+          it("stripes the box of a machine whose runners are all out of service, and no other", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const out = (name: string) => ({ ...runner(name), outOfService: true });
+            const stripes = () =>
+              context2dOf(elements.chrome).marks.filter((mark) =>
+                mark.kind === "stroke" && mark.clip?.[0]?.kind === "box" &&
+                mark.shapes.length > 0 && mark.shapes.every((shape) => shape.kind === "line")
+              );
+            view.show(boardOf([], { runners: [out("ci-mac-01-1"), out("ci-mac-01-2")] }), noOutcome, true);
+            expect(stripes()).toHaveLength(1);
+            view.show(boardOf([], { runners: [out("ci-mac-01-1"), runner("ci-mac-01-2")] }), noOutcome, true);
+            expect(stripes()).toEqual([]);
+          });
+
+          it("outlines the slot of a runner out of service in dashes, crossed out or red only while in service and offline", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const out = (name: string, online: boolean) => ({ ...runner(name, online), outOfService: true });
+            view.show(
+              boardOf([], {
+                runners: [out("ci-mac-01-1", true), out("ci-mac-01-2", false), runner("ci-mac-01-3"), runner("ci-mac-01-4", false)],
+              }),
+              noOutcome,
+              true,
+            );
+            const slots = context2dOf(elements.chrome).marks.flatMap((mark) =>
+              mark.kind === "stroke" && mark.shapes.length === 1 && mark.shapes[0].kind === "circle"
+                ? [[mark.dashed, mark.color === OUTCOME_COLORS.failed]]
+                : []
+            );
+            expect(slots).toEqual([[true, false], [true, false], [false, false], [false, true]]);
+            const crosses = context2dOf(elements.chrome).marks.filter((mark) =>
+              mark.kind === "stroke" && mark.shapes.some((shape) => shape.kind === "line")
+            );
+            expect(crosses).toHaveLength(1);
+            expect(texts(elements.chrome).map(({ text }) => text)).toEqual(expect.arrayContaining(["1", "2", "3"]));
+            expect(texts(elements.chrome).map(({ text }) => text)).not.toContain("4");
+          });
+
           it("labels no slot once the slots are too small to hold a label", () => {
             const elements = mount();
             const { view } = viewOf(elements);
@@ -610,7 +650,7 @@ describe("runner-view", () => {
             const { view } = viewOf(elements);
             const runners = Array.from({ length: 80 }, (_, n) => {
               const label = `idle-${String(n).padStart(2, "0")}`;
-              return { owner: "acme", name: `${label}-x7k2`, labels: ["self-hosted", label], online: true };
+              return { owner: "acme", name: `${label}-x7k2`, labels: ["self-hosted", label], online: true, outOfService: false };
             });
             view.show(boardOf([job(1, 7, { labels: ["self-hosted", "zz"], runner: "zz-1" })], { runners }), noOutcome, true);
             browser.frame();
@@ -982,6 +1022,7 @@ describe("runner-view", () => {
               name: `pool${i}-1`,
               labels: ["self-hosted", "Linux", `pool${i}`],
               online: true,
+              outOfService: false,
             }));
             view.show(
               boardOf(runners.map((pool, i) => job(i + 1, 7, { runner: pool.name, labels: ["self-hosted", `pool${i}`] })), {
@@ -1031,6 +1072,20 @@ describe("runner-view", () => {
               ["ci-mac-01-2: offline", ""],
               [expect.stringMatching(/: free$/), ""],
             ]);
+          });
+
+          it("names the slot of a runner out of service, idle, offline, or finishing a job", () => {
+            const elements = mount();
+            const { view } = viewOf(elements);
+            const runners = [runner("ci-mac-01-1"), runner("ci-mac-01-2", false)].map((one) => ({ ...one, outOfService: true }));
+            view.show(boardOf([job(1, 7, { runner: "ci-mac-01-1" })], { runners }), noOutcome, true);
+            browser.frame();
+            const names = outlines(elements.chrome).map(({ x, y, r }) => {
+              // The slot's edge, outside the ball it may hold.
+              pointAt(elements.board, x - r * 0.8, y - r * 0.8);
+              return named(elements);
+            });
+            expect(names).toEqual(["ci-mac-01-1: out of service, finishing a job", "ci-mac-01-2: out of service, offline"]);
           });
 
           it("hides the tooltip, and clears the cursor, once the pointer moves off a ball to empty board, or off the board", () => {

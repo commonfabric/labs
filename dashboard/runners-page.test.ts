@@ -202,10 +202,10 @@ const NEWS: readonly News[] = [
 ];
 
 const RUNNERS: readonly Runner[] = [
-  { owner: "example", name: "ci-mac-01-1", labels: ["self-hosted", "macOS", "ci-mac-01", "mac"], online: true },
-  { owner: "example", name: "ci-mac-01-2", labels: ["self-hosted", "macOS", "ci-mac-01", "mac"], online: true },
-  { owner: "example", name: "ci-mac-02-1", labels: ["self-hosted", "macOS", "ci-mac-02", "mac"], online: false },
-  { owner: "example", name: "spare-1", labels: ["self-hosted", "linux", "spare"], online: true },
+  { owner: "example", name: "ci-mac-01-1", labels: ["self-hosted", "macOS", "ci-mac-01", "mac"], online: true, outOfService: false },
+  { owner: "example", name: "ci-mac-01-2", labels: ["self-hosted", "macOS", "ci-mac-01", "mac"], online: true, outOfService: false },
+  { owner: "example", name: "ci-mac-02-1", labels: ["self-hosted", "macOS", "ci-mac-02", "mac"], online: false, outOfService: false },
+  { owner: "example", name: "spare-1", labels: ["self-hosted", "linux", "spare"], online: true, outOfService: false },
 ];
 
 const LARGER: readonly LargerRunner[] = [

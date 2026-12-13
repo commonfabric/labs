@@ -939,6 +939,22 @@ its queue is on the left and its runners are on the right, in boxes:
   it is for, is on the machine the first label names. Each machine is a box with
   a slot for each of its runners. An offline runner's slot is red and crossed
   out. Machines that share a label other than their names form one pool.
+- A runner that GitHub lists with no labels of its own, beyond those that say
+  what system it runs, when it had some, is out of service, as a CI Mac's
+  runners are while an update takes their labels away so that they take no
+  jobs. It stays where the labels it had put it, and counts as neither idle nor
+  offline. A machine's runner out of service has its slot outlined in dashes,
+  and its box and the board's summary count it as out of service. A machine
+  whose runners are all out of service has its box striped across. The server
+  remembers the labels of its own each runner GitHub lists has, or last had, in
+  `fabric-wall-runners-labels.json` in its cache directory, holding the file's
+  lock and starting from what is there, so a restart forgets none. When two
+  reads of the runners overlap, what the one that started later found stands,
+  except that a runner it listed and knew no labels for keeps any the earlier
+  one found. The server forgets a runner once two reads in turn have not listed
+  it, as GitHub's list, read a page at a time, can leave out a runner while
+  others come and go. A runner that never had labels of its own is pooled as
+  any other is.
 - Other self-hosted runners, such as virtual machines made for each job, are
   pooled by their labels. A job that asks for a runner group rather than labels
   is pooled by that group, queued or running.
@@ -990,8 +1006,9 @@ The balls are as big as lets every pool fit, from 16 pixels down to 6; when not
 every pool fits even at 6, the pools with no jobs are left off first, if any
 pool has jobs, and those left off are counted at the bottom.
 
-A queued job waits in the pool of the first online runner that has every label
-it asks for, or, when all those runners are offline, of the first of them.
+A queued job waits in the pool of the first runner online and in service that
+has every label it asks for, or, when none of those runners is, of the first of
+them.
 Failing that, it waits for the larger runner it names, or in the pool of runners
 with its labels, made for it if it asks for a self-hosted runner, so that a job
 that may never be taken can be seen. Any other job waits for GitHub's runners.
@@ -2248,7 +2265,7 @@ it.
 | `COMMON_FABRIC_URL` | production | override the public-site URL (e.g. the `www` host if the apex redirects). |
 | `DASHBOARD_REPO` | CI tiles, github users | which repo the CI tiles read. Its owner is the organization the **github users** tile reads (default `commonfabric/labs`). The flakes, selection, and coverage debt tiles read the repository their dataset names instead (see [Repositories with test records](#repositories-with-test-records)). |
 | `GITHUB_WEBHOOK_RELAY` | GitHub tiles | the `host:port` of the GitHub webhook relay's subscriber listener (default `github-webhooks.stage.commonfabric.dev:8081`). An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
-| `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, or the runtime benchmark history, it removes the temporary files beside that file that interrupted writes left behind. |
+| `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts, and the `fabric-wall-runners-recent.json` and `fabric-wall-runners-labels.json` files that keep the runners page's kinds of job and runners' labels across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, the runtime benchmark history, or one of the runners page's files, it removes the temporary files beside that file that interrupted writes left behind. |
 | `SIGNOZ_UI_URL` | prod errors, dau | browser-facing SigNoz URL for the explorer pop-outs: **prod errors** links to `/logs/logs-explorer` and **dau** to `/traces-explorer` under it. Defaults to `SIGNOZ_URL` when that is a public `https://` URL. An in-cluster `http://` URL, which a browser cannot reach, leaves both tiles with no pop-out at all, so set this whenever the server reaches SigNoz over one. |
 | `PROD_SERVICE` | prod errors, dau | the `service.name` production reports under in SigNoz, which both trace-reading tiles scope to. Defaults to `toolshed-production`. A name outside `[A-Za-z0-9._-]` is ignored, since it lands inside a query expression. |
 

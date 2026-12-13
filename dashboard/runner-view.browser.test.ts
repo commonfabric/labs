@@ -136,7 +136,7 @@ function job(id: number, runId: number, fields: Partial<ActiveJob> = {}): Active
 
 // A runner of machine `ci-mac-01`, which takes the jobs labeled `labs`.
 function runner(name: string): Runner {
-  return { owner: "acme", name, labels: ["self-hosted", "macOS", "ci-mac-01", "labs"], online: true };
+  return { owner: "acme", name, labels: ["self-hosted", "macOS", "ci-mac-01", "labs"], online: true, outOfService: false };
 }
 
 const RUNNERS = [runner("ci-mac-01-1"), runner("ci-mac-01-2")];

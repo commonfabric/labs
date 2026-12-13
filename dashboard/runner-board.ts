@@ -63,6 +63,12 @@ export interface Runner {
   readonly name: string;
   readonly labels: readonly string[];
   readonly online: boolean;
+  /**
+   * Whether it is out of service: whether GitHub lists it with no labels of
+   * its own, beyond those `isSystemLabel()` picks out, when it had some.
+   * `labels` then holds the labels of its own it last had as well.
+   */
+  readonly outOfService: boolean;
 }
 
 /**
@@ -108,6 +114,8 @@ export interface Slot {
   /** The runner's name without its machine's. */
   readonly label: string;
   readonly online: boolean;
+  /** Whether its runner is out of service, as `Runner.outOfService` says. */
+  readonly outOfService: boolean;
   job: Token | null;
   /** Whether it is a place in a box of places rather than a runner. */
   readonly place: boolean;
@@ -244,9 +252,22 @@ export function boxRunning(box: Box): number {
   return running;
 }
 
-/** Returns how many of the runners in `box` are offline. */
+/** Returns how many of the runners in `box` that are in service are offline. */
 export function boxOffline(box: Box): number {
-  return (box.slots ?? []).filter((slot) => !slot.online).length;
+  return (box.slots ?? []).filter((slot) => !slot.online && !slot.outOfService).length;
+}
+
+/** Returns how many of the runners in `box` are out of service. */
+export function boxOutOfService(box: Box): number {
+  return (box.slots ?? []).filter((slot) => slot.outOfService).length;
+}
+
+/**
+ * Returns whether `label` is one GitHub gives a self-hosted runner to say
+ * what system it runs, rather than one that says which jobs it takes.
+ */
+export function isSystemLabel(label: string): boolean {
+  return ["self-hosted", "linux", "macos", "windows", "x64", "arm64", "arm"].includes(label.toLowerCase());
 }
 
 /**
@@ -281,14 +302,15 @@ type Asking = Pick<ActiveJob, "owner" | "labels" | "runnerGroup"> & { readonly r
  *
  * A runner whose name is one of its labels, or one of its labels, a dash and
  * a word, as `ci-mac-01-3` is, and that has another label to say what it is
- * for, is on the machine that label names, and has a slot in its box.
- * Machines that share a label other than their names are one pool, with
- * every machine that shares one with them. Other runners not in GitHub's own
- * group are pooled by their labels, with a box that grows with the jobs on
- * them. Each larger runner is a pool of its own. GitHub's own runners are one
- * pool, with a box for each set of labels jobs ask for. A queued job waits in
- * the pool of the first online runner that has every label it asks for, or,
- * with none online, of the first that has; failing that, in the pool of the
+ * for, is on the machine that label names, and has a slot in its box. A
+ * runner out of service is where the labels it had put it. Machines that
+ * share a label other than their names are one pool, with every machine that
+ * shares one with them. Other runners not in GitHub's own group are pooled by
+ * their labels, with a box that grows with the jobs on them. Each larger
+ * runner is a pool of its own. GitHub's own runners are one pool, with a box
+ * for each set of labels jobs ask for. A queued job waits in the pool of the
+ * first runner online and in service that has every label it asks for, or,
+ * with none such, of the first that has; failing that, in the pool of the
  * larger runner it names, or of runners with the labels it asks for, made for
  * it if it asks for a self-hosted runner; and failing that, for one of
  * GitHub's. Every larger runner, and every pool of runners that come and go
@@ -306,26 +328,16 @@ export function buildBoard(
   pullRequest: (runId: number) => number | undefined,
   recent: readonly RecentKind[] = [],
 ): Board {
-  const SYSTEM = [
-    "self-hosted",
-    "linux",
-    "macos",
-    "windows",
-    "x64",
-    "arm64",
-    "arm",
-  ];
   const HOSTED_GROUP = "GitHub Actions";
   const HOSTED = "github-hosted";
   const HOSTED_TITLE = "GitHub-hosted";
   const lower = (text: string) => text.toLowerCase();
-  const isSystem = (label: string) => SYSTEM.includes(lower(label));
   // The labels that say which jobs a runner takes, rather than what system
   // it runs, each once however it is written, in order.
   const distinctive = (labels: readonly string[]): string[] => {
     const seen = new Set<string>();
     return labels.filter((label) => {
-      if (isSystem(label) || seen.has(lower(label))) return false;
+      if (isSystemLabel(label) || seen.has(lower(label))) return false;
       seen.add(lower(label));
       return true;
     }).sort((a, b) => compareTuples([lower(a)], [lower(b)]));
@@ -334,7 +346,7 @@ export function buildBoard(
   const system = (labels: readonly string[]): string => {
     const seen = new Set<string>();
     return labels.filter((label) => {
-      if (!isSystem(label) || seen.has(lower(label))) return false;
+      if (!isSystemLabel(label) || seen.has(lower(label))) return false;
       seen.add(lower(label));
       return true;
     }).join(" ");
@@ -420,7 +432,7 @@ export function buildBoard(
     const id = `${job.owner}/${job.runner}`;
     if (known.has(id)) continue;
     known.add(id);
-    runners.push({ owner: job.owner, name: job.runner, labels: asked(job), online: true });
+    runners.push({ owner: job.owner, name: job.runner, labels: asked(job), online: true, outOfService: false });
   }
 
   // Where each runner is: its pool, its box, and whether it has a slot.
@@ -496,6 +508,7 @@ export function buildBoard(
             name: runner.name,
             label: label === "" ? runner.name : label,
             online: runner.online,
+            outOfService: runner.outOfService,
             job: null,
             place: false,
           };
@@ -612,18 +625,18 @@ export function buildBoard(
     const box = pool.boxes[0];
     const busy = new Set(box.jobs.map((job) => job.runner));
     box.idle = (comeAndGo.get(box.id) ?? []).filter((runner) =>
-      runner.online && !busy.has(runner.name)
+      runner.online && !runner.outOfService && !busy.has(runner.name)
     ).length;
   }
 
   // The jobs queued, each in the queue of the pool that will take it. Online
-  // runners come first, as offline ones take nothing.
+  // runners in service come first, as the others take nothing.
   const poolOrder = (pool: Pool) => [pool.kind, pool.title, pool.id];
   const order = [...pools.values()].sort((a, b) => compareTuples(poolOrder(a), poolOrder(b)))
     .map((pool) => pool.id);
   const candidates = [...places].map(([id, place]) => ({
     pool: place.pool,
-    order: [place.runner.online ? 0 : 1, order.indexOf(place.pool), id],
+    order: [place.runner.online && !place.runner.outOfService ? 0 : 1, order.indexOf(place.pool), id],
     labels: new Set(place.runner.labels.map(lower)),
   })).sort((a, b) => compareTuples(a.order, b.order));
   // The listed runner that would take a job asking for what `job` asks for.
@@ -778,6 +791,7 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
           name: `${pool.title} place ${place + 1}`,
           label: "",
           online: true,
+          outOfService: false,
           job,
           place: true,
         })),

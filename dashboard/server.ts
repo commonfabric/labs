@@ -91,13 +91,11 @@ const ctx = makeCtx(
   new RunLists(dashboardCacheFile("fabric-wall-run-lists-tiles.json")),
 );
 // The runners page's feed, which `start()` binds to the relay it follows.
-const RUNNERS_RECENT_FILE = dashboardCacheFile("fabric-wall-runners-recent.json");
-let runnersFeed = new RunnersFeed(
-  dashboardRunnersGitHub(),
-  githubWebhooks,
-  SERVING_VERSION,
-  RUNNERS_RECENT_FILE,
-);
+const RUNNERS_FILES = {
+  recent: dashboardCacheFile("fabric-wall-runners-recent.json"),
+  labels: dashboardCacheFile("fabric-wall-runners-labels.json"),
+};
+let runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), githubWebhooks, SERVING_VERSION, RUNNERS_FILES);
 const views = new Map<string, TileView>();
 const lastRun = new Map<string, number>();
 const activityBadges = new Map<string, string>();
@@ -956,7 +954,7 @@ export function start(
     onListen: () => console.log(`\n  Dashboard LIVE:  http://localhost:${PORT}\n  ${TILES.length} tiles registered.\n`),
   }, handle);
   if (webhooks !== githubWebhooks) {
-    runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), webhooks, SERVING_VERSION, RUNNERS_RECENT_FILE);
+    runnersFeed = new RunnersFeed(dashboardRunnersGitHub(), webhooks, SERVING_VERSION, RUNNERS_FILES);
   }
   // Taken in once every other listener, the run lists among them, has taken
   // the delivery in.
