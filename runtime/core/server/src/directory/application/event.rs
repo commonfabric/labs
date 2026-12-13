@@ -34,9 +34,11 @@ impl Live {
         peer: &Peer,
         message: &EventMessage,
         settings: &CreationPolicy,
+        branch: Option<u64>,
     ) -> HostResult<(Self, Outcome, bool)> {
         let actor = peer.session.principal;
-        let Some((instance, installed, handler, required)) = self.authorize(peer, message) else {
+        let Some((instance, installed, handler, required)) = self.authorize(peer, message, branch)
+        else {
             return Ok((self, rejected(ReasonClass::Policy), false));
         };
         if !matches!(message.session_values.as_slice(), [] | [0, 0, 0, 0])
@@ -51,11 +53,23 @@ impl Live {
             handler: message.handler,
             owning_row: None,
         };
+        let lookup = |live: &Self, id| {
+            live.core
+                .branch_receipt(actor, id, target, &message.client_event_id)
+                .map_err(|_| "Branch lookup failed")
+        };
+        if let Some(id) = branch
+            && let Some(receipt) = lookup(&self, id)?
+        {
+            let mut outcome = Outcome::Receipt(receipt);
+            self.filter_receipt(actor, message, &mut outcome)?;
+            return Ok((self, outcome, false));
+        }
         let time = (now() / 1000 * 1000) as i64;
         let Some(decision) = self.application.admission.admit(
             actor,
             target,
-            Some(message.client_event_id.clone()),
+            branch.is_none().then(|| message.client_event_id.clone()),
             message.created_at_ms as i64,
             time,
         )?
@@ -92,16 +106,36 @@ impl Live {
                 } else {
                     self.run(peer, message, &installed, handler, required, &queued)
                 };
-                // The journal and the sequencer use the exact same SQLite writer.
-                // Reopening the space journal restores live grants and review nonces.
-                let mut store = self.core.into_store()?;
-                let outcome = match prepared {
-                    Err(class) => rejected(class),
-                    Ok(overlay) => {
+                // Each admission consumes one ingress. Both writers replenish
+                // the same reservation only after the durable decision.
+                let (mut store, outcome) = match (prepared, installed.branch) {
+                    (Err(class), _) => (self.core.into_store()?, rejected(class)),
+                    (Ok(_), Some(_)) if !peer.active() => {
+                        (self.core.into_store()?, rejected(ReasonClass::Policy))
+                    }
+                    (Ok(overlay), Some((view, mut image))) => {
+                        let id = view.branch_id;
+                        image.stage(&overlay);
+                        image
+                            .save(&self, id)
+                            .map_err(|_| "Branch index write failed")?;
+                        self.core
+                            .branch_event(peer.session, id, queued, overlay)
+                            .map_err(|_| "Branch commit failed")?;
+                        // The store can refuse a proposed overlay under live floors.
+                        let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
+                        changed = matches!(
+                            receipt.disposition,
+                            Disposition::Committed { .. } | Disposition::Undisclosed
+                        );
+                        (self.core.into_store()?, Outcome::Receipt(receipt))
+                    }
+                    (Ok(overlay), None) => {
+                        let mut store = self.core.into_store()?;
                         let (receipt, edits) =
                             commit(&mut store, peer, message, self.generation, queued, overlay)?;
                         changed = edits;
-                        Outcome::Receipt(receipt)
+                        (store, Outcome::Receipt(receipt))
                     }
                 };
                 self.application.admission = admission(&mut store)?;
@@ -136,9 +170,10 @@ impl Live {
         &self,
         peer: &Peer,
         m: &EventMessage,
+        branch: Option<u64>,
     ) -> Option<([u8; 32], InstancePlan, HandlerId, Role)> {
         let instance = m.instance.as_slice().try_into().ok()?;
-        let installed = self.instance_plan(peer, instance, None)?;
+        let installed = self.instance_plan(peer, instance, branch)?;
         let plan = &installed.plan;
         let verb = VerbId(m.handler);
         let export = plan.interface.verbs.get(&verb)?;
@@ -201,17 +236,17 @@ impl Live {
             positions,
             classes,
         } = self
-            .projection(peer, instance, plan)
+            .projection(peer, instance, installed)
             .ok_or(ReasonClass::NotFound)?;
         let (caller, display) = policy.session(&session, 0, &labels)?;
-        let bindings = BTreeMap::new();
+        let query_bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let evaluator = Evaluator::new(
             &verified,
             &world,
             &caller,
             &self.application.identity,
-            &bindings,
+            &query_bindings,
             &authority,
         );
         let argument = commonfabric_core_abi::event_arguments(&m.arguments, &labels.public())
@@ -280,11 +315,29 @@ impl Live {
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut space = false;
         let mut user = false;
+        let relation_key = |relation| RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        };
+        let mut branch_rows = if let Some((view, _)) = &installed.branch {
+            let clearance = crate::describe::clearance(peer.session.principal, &classes);
+            let keys = changed
+                .iter()
+                .map(|k| (relation_key(k.relation), *k.id.as_bytes()));
+            let rows = self
+                .core
+                .branch_rows(peer.session.principal, view.branch_id, &clearance, keys)
+                .map_err(|_| ReasonClass::NotFound)?;
+            Some(
+                rows.into_iter()
+                    .map(|(key, row)| ((key, row.id), row))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        } else {
+            None
+        };
         for k in changed {
-            let relation = RelationKey {
-                lineage: plan.header.lineage,
-                relation: k.relation,
-            };
+            let relation = relation_key(k.relation);
             let def = &plan.relations[&k.relation];
             let partition = match def.scope {
                 Scope::PerSpace => {
@@ -299,11 +352,14 @@ impl Live {
             };
             let id = *k.id.as_bytes();
             let owner = owner(instance, peer.session.principal.0, def.scope);
-            let previous = self
-                .reader
-                .borrow_mut()
-                .read(|s| s.get(relation, &id))
-                .map_err(|_| ReasonClass::Invalid)?;
+            let previous = if let Some(rows) = &mut branch_rows {
+                rows.remove(&(relation, id))
+            } else {
+                self.reader
+                    .borrow_mut()
+                    .read(|s| s.get(relation, &id))
+                    .map_err(|_| ReasonClass::Invalid)?
+            };
             if previous
                 .as_ref()
                 .is_some_and(|r| r.owner != owner || r.partition != partition)
@@ -365,7 +421,7 @@ impl Live {
             positions: next, ..
         } = &mut disposition
         {
-            next.space = positions.space + u64::from(space);
+            next.space = positions.space + u64::from(space || installed.branch.is_some());
             next.user = user.then(|| positions.user.unwrap_or_default() + 1);
         }
         overlay.commit_decision = invocation(self.generation, m, disposition, true);

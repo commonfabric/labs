@@ -4,7 +4,7 @@
 mod event;
 mod read;
 
-use super::{Peer, create::Live};
+use super::{Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;
 use crate::{
     HostResult,
@@ -13,14 +13,23 @@ use crate::{
     lifecycle::now,
     protocol::Positions,
 };
+use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::{
     World,
     client::{self, BrowserPolicy, BrowserSession, ConfirmedRow},
 };
-use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
+use commonfabric_core_ir::{
+    identity::{Id, SpaceIdentity},
+    plan::*,
+};
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_store::events::{AdmissionConfig, IngressReservations, ReadAdmission};
-use commonfabric_core_store::{binding::Store, labels::LabelStore, schema::RelationKey};
+use commonfabric_core_store::{
+    binding::Store,
+    instances::{Binding, Source},
+    labels::LabelStore,
+    schema::RelationKey,
+};
 pub(super) use read::Read;
 use std::collections::BTreeMap;
 
@@ -76,47 +85,153 @@ impl Live {
         &self,
         peer: &Peer,
         instance: [u8; 32],
-        plan: &ExecutablePlan,
+        installed: &InstancePlan,
     ) -> Option<Projection> {
+        let plan = &installed.plan;
         let principal = peer.session.principal.0;
         let partition = u32::from_le_bytes(principal[..4].try_into().ok()?).max(1);
         let mut reader = self.reader.borrow_mut();
-        let (store, head, rows) = reader
-            .read(|snapshot| {
-                let mut rows = vec![];
-                for (&relation, def) in &plan.relations {
-                    if def.scope == Scope::PerSession {
-                        continue;
-                    }
-                    let key = RelationKey {
-                        lineage: plan.header.lineage,
-                        relation,
-                    };
-                    for row in snapshot.scan_relation(key)? {
-                        if row.owner == owner(instance, principal, def.scope)
-                            && row.partition
-                                == if def.scope == Scope::PerSpace {
-                                    0
-                                } else {
-                                    partition
-                                }
-                        {
-                            rows.push(ConfirmedRow {
-                                relation,
-                                row: row.into(),
-                            });
-                        }
-                    }
-                }
-                Ok((
-                    LabelStore::load(snapshot),
-                    snapshot.image_positions()?,
-                    rows,
-                ))
-            })
+        let (store, head) = reader
+            .read(|s| Ok((LabelStore::load(s), s.image_positions()?)))
             .ok()?;
         let store = store.ok()?;
+        let mut rows = vec![];
+        let owns = |relation: RelationId, id| {
+            let scope = plan.relations[&relation].scope;
+            scope != Scope::PerSession && id == owner(instance, principal, scope)
+        };
+        let mut collect = |key: RelationKey, row: commonfabric_core_store::binding::Row| {
+            let scope = plan.relations[&key.relation].scope;
+            if owns(key.relation, row.owner)
+                && row.partition
+                    == if scope == Scope::PerSpace {
+                        0
+                    } else {
+                        partition
+                    }
+            {
+                rows.push(ConfirmedRow {
+                    relation: key.relation,
+                    row: row.into(),
+                });
+            }
+        };
+        let (bindings, positions) = if let Some((view, image)) = &installed.branch {
+            // The store offers checked point reads on a branch. Enumerate
+            // candidates from the retained base and the staged overlay keys.
+            let mut keys = reader
+                .read(|s| {
+                    let relations = s
+                        .relations()
+                        .into_iter()
+                        .filter(|key| {
+                            key.lineage == plan.header.lineage
+                                && plan
+                                    .relations
+                                    .get(&key.relation)
+                                    .is_some_and(|d| d.scope != Scope::PerSession)
+                        })
+                        .collect::<Vec<_>>();
+                    let base = commonfabric_core_store::log::rebuild_at_batch(
+                        s,
+                        head.generation,
+                        view.base_batch,
+                        &relations,
+                    )?;
+                    Ok(base
+                        .into_iter()
+                        .flat_map(|(key, rows)| {
+                            rows.into_values()
+                                .filter(move |row| owns(key.relation, row.owner))
+                                .map(move |row| (key, row.id))
+                        })
+                        .collect::<std::collections::BTreeSet<_>>())
+                })
+                .ok()?;
+            keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
+                let relation = RelationId(number);
+                (plan.relations.contains_key(&relation) && owns(relation, owner)).then_some((
+                    RelationKey {
+                        lineage: plan.header.lineage,
+                        relation,
+                    },
+                    id,
+                ))
+            }));
+            let clearance = crate::describe::clearance(peer.session.principal, &store);
+            for (key, row) in self
+                .core
+                .branch_rows(peer.session.principal, view.branch_id, &clearance, keys)
+                .ok()?
+            {
+                collect(key, row);
+            }
+            let bindings = self
+                .core
+                .bindings_at(
+                    peer.session.principal,
+                    Id::from_bytes(instance),
+                    view.base_batch,
+                )
+                .ok()?;
+            let position = view.event_count as u64;
+            (
+                bindings,
+                Positions {
+                    space: position,
+                    user: Some(position),
+                },
+            )
+        } else {
+            let bindings = reader
+                .read(|snapshot| {
+                    for (&relation, def) in &plan.relations {
+                        if def.scope == Scope::PerSession {
+                            continue;
+                        }
+                        let key = RelationKey {
+                            lineage: plan.header.lineage,
+                            relation,
+                        };
+                        for row in snapshot.scan_relation(key)? {
+                            collect(key, row);
+                        }
+                    }
+                    snapshot.bindings(Id::from_bytes(instance))
+                })
+                .ok()?;
+            (
+                bindings,
+                Positions {
+                    space: head.space_position,
+                    user: Some(*head.partitions.get(&partition).unwrap_or(&0)),
+                },
+            )
+        };
+        let mut policy = BrowserPolicy {
+            instance,
+            partition,
+            time: now() / 1000,
+            position: store.position(),
+            ..Default::default()
+        };
         let mut labels = LabelDictionary::new();
+        let clearance = crate::describe::clearance(peer.session.principal, &store);
+        for binding in bindings.values() {
+            let Source::Value(value) = &binding.source else {
+                return None;
+            };
+            if !clearance.allows(store.dictionary().resolve(store.label(value.label)?).ok()?) {
+                return None;
+            }
+        }
+        bind_inputs(
+            installed,
+            &mut policy,
+            &bindings,
+            &mut rows,
+            &labels.public(),
+        )?;
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
         for row in &rows {
@@ -143,13 +258,6 @@ impl Live {
                 }
             }
         }
-        let policy = BrowserPolicy {
-            instance,
-            partition,
-            time: now() / 1000,
-            position: store.position(),
-            ..Default::default()
-        };
         let world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         Some(Projection {
             policy,
@@ -160,12 +268,108 @@ impl Live {
                 principal: did(&principal),
                 id: peer.id.to_vec(),
             },
-            positions: Positions {
-                space: head.space_position,
-                user: Some(*head.partitions.get(&partition).unwrap_or(&0)),
-            },
+            positions,
         })
     }
+}
+
+/// Resolves the compiler's paired value and writable slots to the same
+/// singleton column. The evaluator reads these through `World::inputs`.
+fn bind_inputs(
+    installed: &InstancePlan,
+    policy: &mut BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
+    rows: &mut Vec<ConfirmedRow>,
+    public: &commonfabric_core_kernel::TimedLabel,
+) -> Option<()> {
+    let plan = &installed.plan;
+    if bindings.is_empty()
+        && !plan.inputs.values().any(|i| {
+            matches!(
+                plan.types[i.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Writable { .. }
+                }
+            )
+        })
+    {
+        return Some(());
+    }
+    let lock = PlanLock::parse(std::str::from_utf8(installed.lock.as_ref()?).ok()?).ok()?;
+    let mut resolved = 0;
+    for (path, &number) in &lock.relations.active {
+        let relation = RelationId(number);
+        let Some(def) = plan.relations.get(&relation) else {
+            continue;
+        };
+        let Some((root, scope)) = path.rsplit_once('/') else {
+            continue;
+        };
+        if scope != format!("{:?}", def.scope) {
+            continue;
+        }
+        let mut seed = commonfabric_core_store::image::Row::default();
+        for (name, &field) in &lock.fields.get(&number)?.active {
+            let field = FieldId(field);
+            let column = def.fields.get(&field)?;
+            let slot = |prefix| {
+                lock.exports
+                    .active
+                    .get(&format!("{prefix}:{root}.{name}"))
+                    .copied()
+                    .map(InputId)
+            };
+            let input = slot("input")?;
+            let writable = slot("state")?;
+            let state = plan.inputs.get(&writable)?;
+            if !matches!(plan.types[state.ty.0 as usize], TypeDef::Reference {
+                kind: RefKind::Writable { row_type, field: f }
+            } if row_type == def.row_type && f == field)
+            {
+                return None;
+            }
+            for id in [input, writable] {
+                policy.inputs.insert(id, FieldUse { relation, field });
+            }
+            if let Some(binding) = bindings.get(&input) {
+                let Source::Value(value) = &binding.source else {
+                    return None;
+                };
+                seed.fields.insert(field.0, value.value.clone());
+                seed.field_labels.insert(field.0, value.label);
+                resolved += 1;
+            } else if let Some(id) = column.default {
+                let Constant::Value { value, .. } = &plan.constants[id.0 as usize] else {
+                    return None;
+                };
+                let value = commonfabric_core_exec::eval::constant_datum(value, public);
+                seed.fields.insert(
+                    field.0,
+                    client::encode_field(plan, column.ty.ty, &value).ok()?,
+                );
+            }
+        }
+        if let Some(existing) = rows.iter_mut().find(|r| r.relation == relation) {
+            for (&id, &label) in &seed.field_labels {
+                existing.row.fields.insert(id, seed.fields[&id].clone());
+                existing.row.field_labels.insert(id, label);
+            }
+        } else {
+            seed.partition = if def.scope == Scope::PerSpace {
+                0
+            } else {
+                policy.partition
+            };
+            seed.id = *client::session_key(policy.instance, relation, seed.partition)
+                .id
+                .as_bytes();
+            rows.push(ConfirmedRow {
+                relation,
+                row: seed,
+            });
+        }
+    }
+    (resolved == bindings.len()).then_some(())
 }
 
 fn admission(store: &mut Store) -> HostResult<ReadAdmission> {
