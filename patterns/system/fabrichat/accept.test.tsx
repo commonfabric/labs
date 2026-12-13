@@ -221,7 +221,6 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const catalog = emptyCatalog();
   const aliceProfile = Writable.of<TestProfile>({ name: "Alice" });
   const manager = FabriChatManagerCore({
-    myProfile: aliceProfile,
     sessionProfile: aliceProfile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -236,7 +235,6 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
   const againRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const againProfile = Writable.of<TestProfile>({ name: "Alice, again" });
   const again = FabriChatManagerCore({
-    myProfile: againProfile,
     sessionProfile: againProfile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -364,7 +362,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const bobProfile = Writable.of<TestProfile>({ name: "Bob" });
   const catalog = emptyCatalog();
   const manager = FabriChatManagerCore({
-    myProfile: bobProfile,
     sessionProfile: bobProfile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -393,7 +390,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   );
   const unresolvedProfile = Writable.of<TestProfile>();
   const profileless = FabriChatManagerCore({
-    myProfile: unresolvedProfile,
     sessionProfile: unresolvedProfile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: profilelessDirect,
@@ -421,7 +417,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const offeredRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const offeredProfile = Writable.of<TestProfile>({ name: "Bob, offered" });
   const offered = FabriChatManagerCore({
-    myProfile: offeredProfile,
     sessionProfile: offeredProfile,
     sharedSpaceCatalog: offeredCatalog,
     direct: offeredDirect,

@@ -211,7 +211,6 @@ export const alice = pattern<{ setup: Setup }>(({ setup }) => {
     offers: {},
   });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -390,7 +389,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
     offers: {},
   });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),

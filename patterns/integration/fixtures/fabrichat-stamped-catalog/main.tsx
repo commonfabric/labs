@@ -273,7 +273,6 @@ export default pattern<MainInput, MainOutput>((
   const inbox = new Writable<InboxOffers>([]).for("inbox");
   const profile = firstProfileOf(profiles);
   const chats = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct,

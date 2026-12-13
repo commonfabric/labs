@@ -69,7 +69,6 @@ export default pattern(() => {
     offers: {},
   });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -80,7 +79,6 @@ export default pattern(() => {
   // catalog alone, as one listed before memberships were recorded is.
   const otherRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const other = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: Writable.of<SharedSpaceCatalogStorage>({
       entries: {},

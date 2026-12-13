@@ -293,7 +293,6 @@ export const carol = pattern<{ setup: Setup }>(({ setup }) => {
   } as RoomArg);
   const requests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -378,7 +377,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const notices = Writable.of<ChatManagerNotice[]>([]);
   const catalog = emptyCatalog();
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: catalog,
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
@@ -400,7 +398,6 @@ export const bob = pattern<{ setup: Setup }>(({ setup }) => {
   const otherRequests = Writable.of<Record<string, ChatRequestOutcome>>({});
   const otherNotices = Writable.of<ChatManagerNotice[]>([]);
   const other = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),

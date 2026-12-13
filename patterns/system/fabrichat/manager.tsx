@@ -2375,14 +2375,6 @@ const NoticeTold = pattern<NoticeToldInput, NoticeToldOutput>(
 export interface FabriChatManagerCoreInput
   extends Required<FabriChatManagerInput> {
   /**
-   * The user's profile, which holds no value until it resolves. Nothing the
-   * manager derives reads it: each act is taken as `sessionProfile`.
-   */
-  // TODO(manager-my-profile): Remove, with the wish supplying it, in a change
-  // that also stops every host of the core passing it.
-  myProfile: ManagerProfileCell | undefined;
-
-  /**
    * The profile this session finds, which holds no value until it resolves,
    * and none where it is absent. What the manager says about whether its
    * reader can start a chat, and the address it shows them, are derived from
@@ -2726,13 +2718,11 @@ const FabriChatManager = pattern<
   // the profile each session finds for itself: a session whose wish finds
   // none, or fails, writes that into its own instance, never over the one a
   // session that found the profile reads.
-  const profileWish = wish<ChatManagerProfile>({ query: "#profile" });
   const sessionProfileWish = wish<PerSession<ChatManagerProfile>>({
     query: "#profile",
   });
   const core = FabriChatManagerCore(
     {
-      myProfile: profileWish.result,
       sessionProfile: sessionProfileWish.result,
       sharedSpaceCatalog: input.sharedSpaceCatalog,
       direct: input.direct,

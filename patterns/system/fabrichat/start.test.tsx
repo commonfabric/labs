@@ -56,7 +56,6 @@ export default pattern(() => {
   const notices = Writable.of<ChatManagerNotice[]>([]);
   const profile = Writable.of<TestProfile>({ name: "Tester" });
   const manager = FabriChatManagerCore({
-    myProfile: profile,
     sessionProfile: profile,
     sharedSpaceCatalog: emptyCatalog(),
     direct: Writable.of<Record<string, ChatIndexEntry>>({}),
