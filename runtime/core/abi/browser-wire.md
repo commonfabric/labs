@@ -16,6 +16,26 @@ and row identities are 32 raw bytes unless specified as blobs. Text is limited
 to 32,768 code units and lists to 65,536 elements. The value and instance codecs
 limit nesting to 32 levels.
 
+## Session envelope (CONN-2, CONN-6)
+
+Each binary session frame contains exactly one message. After the five-byte
+`CRAB 01` header come a one-byte kind and a little-endian u32 body length. The
+body contains the kind's required payload followed by a u32 count of tagged
+fields. Each field contains a one-byte tag, a u32 byte length, and exactly that
+many bytes. Senders write a count of zero. The body length includes the count
+and all fields. The complete frame is limited to 16 MiB plus 64 bytes.
+
+Readers check the body length against the frame even for an unknown kind, whose
+body they skip whole. For a known kind they skip unknown fields by length and
+require the list to end exactly at the body boundary. The session sequence of a
+server message starts at byte offset ten. The browser host dispatches only
+recognized view messages to the core.
+
+The [view and event vectors](../server/tests/protocol-vectors.hex) cover
+subscribe (0), window (1), unsubscribe (2), event (3), first (4), frame (5),
+refusal (6), stream (7), and designateRoot (12). The
+[source vectors](tests/source.hex) cover the four kinds below.
+
 ## Requests and replies
 
 - `deliver` accepts a [server message](../../row-client/src/protocol/codec.ts)
@@ -58,11 +78,10 @@ represents binary identifiers as lowercase hex.
 
 The [Rust source codec](src/browser/source.rs) and the
 [session codec](../../row-client/src/protocol/codec.ts) exchange complete CRAB
-frames. The tag follows the header. Each request starts with a positive u32
-request ID and a space identifier. Each reply starts with the session's positive
-u64 sequence number and the request ID. These replies consume no core delivery
-number. Only a requested bundle reply can carry source or debug data to the
-client (CLIENT-86).
+frames. Each request payload starts with a positive u32 request ID and a space
+identifier. Each reply payload starts with the session's positive u64 sequence
+number and the request ID. These replies consume no core delivery number. Only a
+requested bundle reply can carry source or debug data to the client (CLIENT-86).
 
 | Tag | Message                     | Fields after the request or reply prefix                                        |
 | --- | --------------------------- | ------------------------------------------------------------------------------- |
@@ -81,17 +100,16 @@ opaque. The bundle hash denotes the PLAN-92 manifest.
 
 A source result starts with a byte. Tag 0 (found) carries the bundle hash,
 bundle, compiler version text, optional declaration (module and export text) and
-optional debug blob. Tag 1 (no source) ends the message. Tag 2 denotes the
-uniform reason `refused` and also ends the message. The server decides access
-under LABEL-96.
+optional debug blob. Tags 1 (no source) and 2 (the uniform reason `refused`) end
+the required payload. The server decides access under LABEL-96.
 
 A save result starts with a byte. Tag 0 (accepted) carries the root plan hash, a
 list of sub-plan hashes, the updated lock blob and the diagnostics. Tag 1
 (rejected) carries diagnostics including at least one error. Tag 2 (busy)
 carries a u32 delay in milliseconds. Tag 3 (mismatch) carries the expected hash,
 compiled hash and compiler version text. Tags 4 (refused) and 5 (fault) end the
-message. Diagnostics are a list of file text, one-based u32 line and UTF-16
-column, rule text, severity byte (0 error, 1 notice) and message text.
+required payload. Diagnostics are a list of file text, one-based u32 line and
+UTF-16 column, rule text, severity byte (0 error, 1 notice) and message text.
 
 `RowClientHost.fetchSource(planHash, space?)` and
 `RowClientHost.savePattern({ entry, modules, lock?, lockMode?, expectedPlanHash?, space? })`

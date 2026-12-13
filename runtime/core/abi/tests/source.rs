@@ -51,26 +51,26 @@ fn rejects_noncanonical_fields_and_malformed_lengths() {
             "vector {index}, byte {offset}"
         );
     };
-    corrupt(0, 20, b"b"); // missing entry
-    corrupt(0, 28, &u32::MAX.to_le_bytes());
-    corrupt(0, 36, b"/");
-    corrupt(0, 44, &u32::MAX.to_le_bytes());
-    corrupt(0, 48, &[0xff]); // invalid UTF-8 source
-    corrupt(0, 55, &[b'a', 0]); // repeated module
-    corrupt(0, 55, &[b'A', 0]); // out of order
-    corrupt(0, 56, &[0xd8]); // unpaired surrogate
-    corrupt(0, 86, &[2]); // lock flag
-    corrupt(0, 87, &[3]); // lock mode
-    corrupt(0, 88, &[2]); // expected hash flag
-    corrupt(3, 6, &[0]); // request
-    corrupt(4, 6, &[0]); // sequence
-    corrupt(5, 35, &[0]); // diagnostic line
-    corrupt(5, 39, &[0]); // diagnostic column
-    corrupt(5, 53, &[1]); // rejection without error
-    corrupt(5, 53, &[2]); // severity
-    corrupt(6, 18, &[6]); // save result
-    corrupt(7, 19, &[0xab; 32]); // equal hashes
-    corrupt(13, 50, &[3]); // source result
+    corrupt(0, 24, b"b"); // missing entry
+    corrupt(0, 32, &u32::MAX.to_le_bytes());
+    corrupt(0, 40, b"/");
+    corrupt(0, 48, &u32::MAX.to_le_bytes());
+    corrupt(0, 52, &[0xff]); // invalid UTF-8 source
+    corrupt(0, 59, &[b'a', 0]); // repeated module
+    corrupt(0, 59, &[b'A', 0]); // out of order
+    corrupt(0, 60, &[0xd8]); // unpaired surrogate
+    corrupt(0, 90, &[2]); // lock flag
+    corrupt(0, 91, &[3]); // lock mode
+    corrupt(0, 92, &[2]); // expected hash flag
+    corrupt(3, 10, &[0]); // request
+    corrupt(4, 10, &[0]); // sequence
+    corrupt(5, 39, &[0]); // diagnostic line
+    corrupt(5, 43, &[0]); // diagnostic column
+    corrupt(5, 57, &[1]); // rejection without error
+    corrupt(5, 57, &[2]); // severity
+    corrupt(6, 22, &[6]); // save result
+    corrupt(7, 23, &[0xab; 32]); // equal hashes
+    corrupt(13, 54, &[3]); // source result
 }
 
 #[test]
@@ -137,15 +137,40 @@ fn source_history_preserves_install_order_and_checks_same_bundle_bits() {
         },
     };
     let mut bytes = message.encode().unwrap();
-    assert_eq!(bytes[50], 3);
-    assert_eq!(bytes[51..legacy.len()], legacy[51..]);
+    assert_eq!(bytes[54], 3);
+    assert_eq!(bytes[55..legacy.len() - 4], legacy[55..legacy.len() - 4]);
     assert_eq!(bytes.len(), legacy.len() + 4 + 3 * 65);
     assert_eq!(SourceMessage::decode(&bytes), Some(message));
     for n in 0..bytes.len() {
         assert!(SourceMessage::decode(&bytes[..n]).is_none());
     }
     for bit in [1, 2] {
-        *bytes.last_mut().unwrap() = bit;
+        let last_bit = bytes.len() - 5;
+        bytes[last_bit] = bit;
         assert!(SourceMessage::decode(&bytes).is_none());
+    }
+}
+
+#[test]
+fn t_conn_1_skips_source_extensions_and_rejects_invalid_lengths() {
+    for frame in vectors() {
+        let expected = SourceMessage::decode(&frame).unwrap();
+        let mut extended = frame.clone();
+        extended.truncate(frame.len() - 4);
+        extended.extend(2u32.to_le_bytes());
+        extended.extend([42, 0, 0, 0, 0, 255, 2, 0, 0, 0, 17, 18]);
+        let length = (extended.len() - 10) as u32;
+        extended[6..10].copy_from_slice(&length.to_le_bytes());
+        assert_eq!(SourceMessage::decode(&extended), Some(expected));
+        for offset in [6, frame.len() - 4, frame.len() + 6] {
+            let mut bad = extended.clone();
+            bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(SourceMessage::decode(&bad), None);
+        }
+        for end in frame.len()..extended.len() {
+            let mut short = extended[..end].to_vec();
+            short[6..10].copy_from_slice(&((end - 10) as u32).to_le_bytes());
+            assert_eq!(SourceMessage::decode(&short), None);
+        }
     }
 }

@@ -86,7 +86,24 @@ describe("protocol", () => {
       retryAfterMs: 0,
     },
     { kind: "stream", seq: 5n, subId: 1, hole: bytes, text },
+    {
+      kind: "designateRoot",
+      clientEventId: "00d8",
+      space: "0100",
+      instance: "0080",
+    },
   ];
+
+  it("matches the Rust server vectors byte for byte", async () => {
+    const path = new URL(
+      "../../core/server/tests/protocol-vectors.hex",
+      import.meta.url,
+    );
+    const vectors = (await Deno.readTextFile(path)).trim().split("\n");
+    expect(messages.map((message) => encodeMessage(message).toHex())).toEqual(
+      vectors,
+    );
+  });
 
   for (const message of messages) {
     const detail = message.kind === "refusal" ? ` (${message.reason})` : "";
@@ -96,6 +113,7 @@ describe("protocol", () => {
         ? decodeServerMessage(encoded)
         : decodeClientMessage(encoded);
       expect(decoded).toEqual(message);
+      if (decoded.kind === "unknown") throw new Error("Expected a known kind");
       expect(encodeMessage(decoded)).toEqual(encoded);
     });
   }
@@ -109,7 +127,7 @@ describe("protocol", () => {
       text: "\uFEFF\ud800\uFFFD\udc00",
     } as const;
     const encoded = encodeMessage(message);
-    expect([...encoded.slice(-8)]).toEqual([
+    expect([...encoded.slice(-12, -4)]).toEqual([
       0xff,
       0xfe,
       0,
@@ -157,7 +175,7 @@ describe("protocol", () => {
     }
   });
 
-  it("rejects unsupported headers, tags, lengths, and directions", () => {
+  it("rejects unsupported headers, lengths, and directions", () => {
     const stream = encodeMessage({
       kind: "stream",
       seq: 1n,
@@ -172,9 +190,12 @@ describe("protocol", () => {
     };
     expect(() => decodeMessage(corrupt(0, 0))).toThrow("Invalid CRAB header");
     expect(() => decodeMessage(corrupt(4, 2))).toThrow("Invalid CRAB header");
-    expect(() => decodeMessage(corrupt(5, 255))).toThrow("Invalid message tag");
-    expect(() => decodeMessage(corrupt(18, 255))).toThrow("Truncated frame");
-    expect(() => decodeMessage(corrupt(23, 255))).toThrow(
+    expect(decodeMessage(corrupt(5, 255))).toEqual({
+      kind: "unknown",
+      tag: 255,
+    });
+    expect(() => decodeMessage(corrupt(22, 255))).toThrow("Truncated frame");
+    expect(() => decodeMessage(corrupt(27, 255))).toThrow(
       "Oversized text field",
     );
     expect(() => decodeClientMessage(stream)).toThrow("Expected a client");
@@ -309,6 +330,9 @@ describe("protocol", () => {
           ? abi.decodeServerMessage(frame)
           : abi.decodeClientMessage(frame);
         expect(decoded).toEqual(message);
+        if (decoded.kind === "unknown") {
+          throw new Error("Expected a source message");
+        }
         expect(abi.encodeMessage(decoded)).toEqual(frame);
         const wrong = "seq" in message
           ? decodeClientMessage
@@ -340,7 +364,7 @@ describe("protocol", () => {
       ).toEqual(frame);
       for (const byte of [97, 65]) {
         const changed = frame.slice();
-        changed.set([byte, 0], 55);
+        changed.set([byte, 0], 59);
         expect(() => decodeMessage(changed)).toThrow(
           "Unsorted or duplicate modules",
         );
@@ -370,23 +394,23 @@ describe("protocol", () => {
         frame[offset] = value;
         expect(() => decodeMessage(frame)).toThrow();
       };
-      corrupt(0, 20, 98);
-      corrupt(0, 31, 1);
-      corrupt(0, 36, 47);
-      corrupt(0, 47, 1);
-      corrupt(0, 48, 0xff);
-      corrupt(0, 56, 0xd8);
-      corrupt(0, 86, 2);
-      corrupt(0, 87, 3);
-      corrupt(0, 88, 2);
-      corrupt(3, 6, 0);
-      corrupt(4, 6, 0);
-      corrupt(5, 35, 0);
+      corrupt(0, 24, 98);
+      corrupt(0, 35, 1);
+      corrupt(0, 40, 47);
+      corrupt(0, 51, 1);
+      corrupt(0, 52, 0xff);
+      corrupt(0, 60, 0xd8);
+      corrupt(0, 90, 2);
+      corrupt(0, 91, 3);
+      corrupt(0, 92, 2);
+      corrupt(3, 10, 0);
+      corrupt(4, 10, 0);
       corrupt(5, 39, 0);
-      corrupt(5, 53, 1);
-      corrupt(5, 53, 2);
-      corrupt(6, 18, 6);
-      corrupt(13, 50, 3);
+      corrupt(5, 43, 0);
+      corrupt(5, 57, 1);
+      corrupt(5, 57, 2);
+      corrupt(6, 22, 6);
+      corrupt(13, 54, 3);
       for (const hash of ["ab", planHash.toUpperCase(), planHash + "00"]) {
         expect(() =>
           encodeMessage({

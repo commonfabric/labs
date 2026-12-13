@@ -51,7 +51,7 @@ use crate::{
     compile::{CompileConfig, CompileError, CompilePool},
     config::MultiConfig,
     directory::SpaceId,
-    protocol::{ClientMessage, MAX_FRAME_BYTES},
+    protocol::{ClientMessage, DecodeError, MAX_FRAME_BYTES},
     queue::{Queue, Space},
     runtime::{
         SpaceRuntime,
@@ -1219,10 +1219,18 @@ impl Connection {
                 message = socket.recv() => {
                     match message {
                         Some(Ok(Message::Binary(bytes))) => {
-                            let Ok(message) = ClientMessage::decode(&bytes) else {
-                                let Some(message) = SourceMessage::decode(&bytes) else { break };
-                                if !self.source_request(message, &mut saves).await { break; }
-                                continue;
+                            let message = match ClientMessage::decode(&bytes) {
+                                Ok(message) => message,
+                                Err(DecodeError::Unknown { .. }) => continue,
+                                Err(DecodeError::Invalid(_)) => {
+                                    let Some(message) = SourceMessage::decode(&bytes) else {
+                                        let close = socket.send(Message::Close(None));
+                                        let _ = timeout(WRITE_DEADLINE, close).await;
+                                        break;
+                                    };
+                                    if !self.source_request(message, &mut saves).await { break; }
+                                    continue;
+                                }
                             };
                             if let ClientMessage::Subscribe(request) = &message
                                 && request.space != self.queue.id

@@ -13,6 +13,7 @@ use super::{Error, MAX_FRAME_BYTES, Result};
 
 pub(super) const HEADER: &[u8] = b"CRAB\x01";
 pub(super) const MAX_POLICY_BYTES: usize = 4_096;
+const BODY_START: usize = HEADER.len() + 1 + 4;
 const MAX_TEXT_UNITS: usize = 32_768;
 #[cfg(feature = "tooling")]
 const DATA_SLOT_BYTES: usize = 64;
@@ -43,6 +44,27 @@ impl<'a> Reader<'a> {
             return Err(Error::Limit);
         }
         Ok(Self(bytes.strip_prefix(HEADER).ok_or(Error::Version)?))
+    }
+
+    /// Opens one complete session envelope, including for an opaque kind.
+    pub fn message(bytes: &'a [u8]) -> Result<(u8, Self)> {
+        let mut frame = Self::new(bytes)?;
+        let kind = frame.byte()?;
+        let len = frame.u32()? as usize;
+        if len != frame.0.len() {
+            return Err(Error::Encoding);
+        }
+        Ok((kind, frame))
+    }
+
+    /// Checks the entire extension list before a delivery can affect the core.
+    pub fn finish_message(mut self) -> Result<()> {
+        for _ in 0..self.count(65_536, 5)? {
+            let _tag = self.byte()?;
+            let len = self.u32()? as usize;
+            self.take(len)?;
+        }
+        self.finish()
     }
 
     pub fn payload(bytes: &'a [u8]) -> Self {
@@ -228,8 +250,20 @@ impl Writer {
         Self(Vec::new())
     }
 
-    pub fn frame() -> Self {
-        Self(HEADER.to_vec())
+    /// Reserves the body length so it counts against the frame limit.
+    pub fn message(kind: u8) -> Self {
+        let mut bytes = HEADER.to_vec();
+        bytes.push(kind);
+        bytes.resize(BODY_START, 0);
+        Self(bytes)
+    }
+
+    /// Ends a session message with the empty extension list.
+    pub fn finish_message(mut self) -> Result<Vec<u8>> {
+        self.u32(0)?;
+        let len = (self.0.len() - BODY_START) as u32;
+        self.0[BODY_START - 4..BODY_START].copy_from_slice(&len.to_le_bytes());
+        Ok(self.0)
     }
 
     pub fn success() -> Self {

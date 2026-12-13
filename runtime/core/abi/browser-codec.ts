@@ -1,5 +1,6 @@
 /** Adapts the browser CRAB payloads to the row-client host and renderer. */
 
+import { deliveryFragment } from "../../row-client/src/protocol/binary.ts";
 import {
   type Bytes,
   decodeClientMessage,
@@ -548,14 +549,11 @@ export const browserCoreCodec: HostCoreCodec = {
   },
 
   encodeDelivery(bytes, ordinal, mode) {
-    if (bytes[5]! < 4 || bytes[5]! > 7) {
-      throw new TypeError("Expected a view delivery");
-    }
-    const fragment = bytes.slice();
-    fragment[5] = fragment[5]! |
-      ({ live: 0, replacement: 0x10, replay: 0x20, windowRefusal: 0x30 })[mode];
-    new DataView(fragment.buffer).setBigUint64(6, ordinal, true);
-    return fragment;
+    return deliveryFragment(
+      bytes,
+      ({ live: 0, replacement: 0x10, replay: 0x20, windowRefusal: 0x30 })[mode],
+      ordinal,
+    );
   },
 
   decodeDelivery(payload, ordinal, cancel) {

@@ -305,8 +305,7 @@ fn first(
     if !p.children.is_empty() || !p.members.is_empty() {
         slots(&mut meta, p)?;
     }
-    let mut write = Writer::frame();
-    write.byte(4)?;
+    let mut write = Writer::message(4);
     write.u64(message.sequence)?;
     write.u32(subscription.id)?;
     write.u32(request)?;
@@ -320,7 +319,7 @@ fn first(
         super::render::batch(&mut payload, changes)?;
         blob_out(&mut write, &payload.finish())?;
     }
-    Ok(write.finish())
+    write.finish_message()
 }
 
 /// Encodes one sequenced release frame in the row-client protocol.
@@ -335,8 +334,7 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
     if message.sequence == 0 {
         return Err(Error::Arguments);
     }
-    let mut write = Writer::frame();
-    write.byte(5)?;
+    let mut write = Writer::message(5);
     write.u64(message.sequence)?;
     let mut table = Writer::payload();
     let policies = message
@@ -441,7 +439,7 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
             Outcome::PlanChanged => write.byte(4)?,
         }
     }
-    Ok(write.finish())
+    write.finish_message()
 }
 
 #[cfg(test)]
@@ -474,10 +472,10 @@ mod tests {
         assert_eq!(
             bytes,
             [
-                0x43, 0x52, 0x41, 0x42, 1, 5, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0,
-                0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xaa, 0, 4, 0,
-                0, 0, 0, 0, 0, 0,
+                0x43, 0x52, 0x41, 0x42, 1, 5, 83, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 2, 0, 0, 0, 2,
+                0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                0xaa, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             ]
         );
         assert_eq!(core.deliver(&bytes)[5], 1);

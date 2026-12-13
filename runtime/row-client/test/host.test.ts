@@ -5,7 +5,6 @@ import {
   bindWasmCore,
   type Bytes,
   type Change,
-  type ClientMessage,
   type Clock,
   type CoreBridge,
   type CoreEntry,
@@ -21,13 +20,14 @@ import {
   type FrameScheduler,
   FrameWriter,
   type HostCoreCodec,
+  type KnownClientMessage,
+  type KnownServerMessage,
   openWorkerCore,
   type RenderBatch,
   RowClientHost,
   type RowClientHostOptions,
   type RowTransport,
   type RowTransportListener,
-  type ServerMessage,
   type SubmitResult,
   type SubscribeMessage,
   type UnsubscribeTarget,
@@ -81,7 +81,7 @@ class MemoryTransport implements RowTransport {
   listener?: RowTransportListener;
   connected = true;
   closed = false;
-  sent: ClientMessage[] = [];
+  sent: KnownClientMessage[] = [];
 
   listen(listener: RowTransportListener): () => void {
     this.listener = listener;
@@ -91,11 +91,12 @@ class MemoryTransport implements RowTransport {
 
   send(bytes: Bytes): boolean {
     if (!this.connected) return false;
-    this.sent.push(decodeClientMessage(bytes));
+    const message = decodeClientMessage(bytes);
+    if (message.kind !== "unknown") this.sent.push(message);
     return true;
   }
 
-  receive(message: ServerMessage): void {
+  receive(message: KnownServerMessage): void {
     this.listener?.receive(encodeMessage(message));
   }
 
@@ -241,7 +242,7 @@ function fixture(
   const transport = new MemoryTransport();
   const scheduler = new TestScheduler();
   const entries: CoreEntry[] = [];
-  const deliveries: ServerMessage[] = [];
+  const deliveries: KnownServerMessage[] = [];
   const times: { entry: string; now: number }[] = [];
   const targets: UnsubscribeTarget[] = [];
   const notices: unknown[] = [];
@@ -255,7 +256,7 @@ function fixture(
   let templates = [...initialTemplates];
   let heldPlanHashes = [oldHash];
   let releases = 0;
-  let onDeliver = (_message: ServerMessage): CoreReply => success();
+  let onDeliver = (_message: KnownServerMessage): CoreReply => success();
   let onSessionUnsubscribe = (): CoreReply => success();
   let onTick = (): void => {};
 
@@ -289,6 +290,7 @@ function fixture(
   const core: CoreBridge = {
     deliver(bytes) {
       const message = decodeServerMessage(bytes);
+      if (message.kind === "unknown") throw new Error("Unexpected delivery");
       deliveries.push(message);
       return onDeliver(message);
     },
@@ -407,7 +409,7 @@ function fixture(
     stage(batch: Change[]) {
       for (const change of batch) changes.push(change);
     },
-    onDeliver(handler: (message: ServerMessage) => CoreReply) {
+    onDeliver(handler: (message: KnownServerMessage) => CoreReply) {
       onDeliver = handler;
     },
     onSessionUnsubscribe(handler: () => CoreReply) {
@@ -843,6 +845,18 @@ describe("host", () => {
   });
 
   describe("message order", () => {
+    it("skips an opaque frame without advancing the delivery ordinal", () => {
+      const f = fixture();
+      f.show();
+      f.transport.listener!.receive(
+        Uint8Array.fromHex("4352414201fe0300000001ff02"),
+      );
+      f.transport.receive(frame(2n));
+      expect(f.deliveries.map((delivery) => delivery.seq)).toEqual([1n, 2n]);
+      expect(f.transport.subscriptions()).toHaveLength(1);
+      expect(f.errors).toEqual([]);
+    });
+
     it("drops duplicates and stale messages after a gap and resumes at a fresh first", () => {
       const f = fixture();
       f.show();

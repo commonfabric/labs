@@ -11,6 +11,7 @@ import { resolve } from "@std/path";
 
 import { chromium, type Page } from "playwright-core";
 
+import { decodeServerMessage } from "../src/protocol/mod.ts";
 import {
   importTopics,
   readTopics,
@@ -51,8 +52,9 @@ async function open(page: Page, url: string, topics: SnapshotTopic[]) {
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {
       if (typeof payload === "string") return;
-      if (payload[5] === 4) frame.resolve(payload.byteLength);
-      if (payload[5] === 5) console.log({ deltaBytes: payload.byteLength });
+      const { kind } = decodeServerMessage(new Uint8Array(payload));
+      if (kind === "first") frame.resolve(payload.byteLength);
+      if (kind === "frame") console.log({ deltaBytes: payload.byteLength });
     });
   });
   await page.addInitScript(() => {
