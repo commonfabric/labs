@@ -1,11 +1,11 @@
-/** Reviewed public-label projections from durable cells to ordinary events. */
+/** Reviewed source projections from durable cells to ordinary events. */
 
 import {
   type FabricValue,
   isFabricPlainObject,
 } from "@commonfabric/data-model";
 import type { decodeExecutablePlan } from "@commonfabric/pattern-compiler";
-import { parseAddressStrict } from "@commonfabric/row-client/address";
+
 import { FrameWriter } from "@commonfabric/row-client/protocol";
 import { decodedLinkOf, getAtPath } from "@commonfabric/state-inspector";
 
@@ -26,13 +26,12 @@ export type Argument = string | boolean | Reference | readonly Argument[] | {
 export interface Resolution {
   topic(id: string): Reference | undefined;
   identities: ReadonlyMap<string, TransitionIdentity>;
-  addresses: Readonly<Record<string, string>>;
 }
 
 /** Source paths and target projection positions are independent of event order. */
 export interface CarryMap {
   kind: string;
-  label: "public";
+  pattern: string;
   verb: string;
   view: string;
   fields: Readonly<
@@ -42,12 +41,12 @@ export interface CarryMap {
         path: string[];
         column: number;
         continuationColumn?: number;
-        type?: "topic" | "principal" | "space" | "address";
+        type?: "topic" | "principal";
       }
     >
   >;
   issuerColumn?: number;
-  afterTopics?: boolean;
+  personal?: boolean;
   arguments(
     fields: Readonly<Record<string, string>>,
     topic?: Reference,
@@ -67,7 +66,7 @@ function parts(text: string) {
 export const carryMaps: readonly CarryMap[] = [
   {
     kind: "topics",
-    label: "public",
+    pattern: "topics",
     verb: "file",
     view: "topics",
     fields: {
@@ -83,10 +82,9 @@ export const carryMaps: readonly CarryMap[] = [
   },
   {
     kind: "comments",
-    label: "public",
+    pattern: "topics",
     verb: "comment",
     view: "comments",
-    afterTopics: true,
     fields: {
       author: { path: ["author", "name"], column: 0 },
       text: { path: ["body"], column: 3, continuationColumn: 1 },
@@ -101,7 +99,7 @@ export const carryMaps: readonly CarryMap[] = [
   },
   {
     kind: "lunch-poll",
-    label: "public",
+    pattern: "lunch-poll",
     verb: "addOption",
     view: "options",
     fields: { title: { path: ["title"], column: 0 } },
@@ -109,29 +107,27 @@ export const carryMaps: readonly CarryMap[] = [
   },
   {
     kind: "fabrichat",
-    label: "public",
+    pattern: "fabrichat",
     verb: "submit",
     view: "messages",
     fields: {
       name: { path: ["name"], column: 0 },
       text: { path: ["text"], column: 1 },
     },
-    arguments: ({ name, text }) => [false, false, name, text],
+    arguments: ({ name, text }) => [name, text],
   },
   {
-    kind: "home",
-    label: "public",
-    verb: "recordSpace",
-    view: "spaces",
+    kind: "fabrichat",
+    pattern: "notes",
+    personal: true,
+    verb: "deliver",
+    view: "notes",
     fields: {
-      role: { path: ["role"], column: 0 },
-      rootAddress: { path: ["spaceId"], column: 1, type: "address" },
-      spaceId: { path: ["spaceId"], column: 2, type: "space" },
-      title: { path: ["title"], column: 3 },
+      name: { path: ["name"], column: 0 },
+      recipient: { path: ["recipient"], column: 1, type: "principal" },
+      text: { path: ["text"], column: 2 },
     },
-    arguments: (
-      { role, rootAddress, spaceId, title },
-    ) => [role, rootAddress, spaceId, title],
+    arguments: ({ name, recipient, text }) => [name, recipient, text],
   },
 ];
 
@@ -140,12 +136,18 @@ export function project(
   map: CarryMap,
   value: FabricValue,
   resolution: Resolution,
+  parent?: string,
+  person?: string,
 ) {
   if (!isFabricPlainObject(value)) throw new TypeError("Expected a record");
   const fields: Record<string, string> = Object.create(null);
   let topic: Reference | undefined;
   for (const [name, field] of Object.entries(map.fields)) {
-    const raw = getAtPath(value, field.path);
+    let raw = getAtPath(value, field.path);
+    if (name === "author" && raw === undefined) {
+      raw = value[field.path[0] + "Name"];
+    }
+    if (field.type === "topic" && parent) raw = parent;
     if (field.type === "topic") {
       const link = decodedLinkOf(raw);
       const id = typeof raw === "string"
@@ -158,20 +160,17 @@ export function project(
       fields[name] = topic.id;
       continue;
     }
+    if (field.type === "principal" && person !== undefined) {
+      if (raw !== undefined && raw !== person) {
+        return { reason: "unmapped-label" } as const;
+      }
+      raw = person;
+    }
     if (typeof raw !== "string") throw new TypeError("Expected text");
     if (field.type === "principal") {
       const person = resolution.identities.get(raw);
       if (!person || !("did" in person)) return { reason: "unbound" } as const;
       fields[name] = person.did;
-    } else if (field.type === "space" || field.type === "address") {
-      const address = Object.hasOwn(resolution.addresses, raw)
-        ? resolution.addresses[raw]
-        : undefined;
-      const space = address && parseAddressStrict(address).space;
-      if (!space || space === raw) {
-        return { reason: "missing-reference" } as const;
-      }
-      fields[name] = field.type === "space" ? space : address;
     } else fields[name] = raw;
   }
   return { fields, topic };
@@ -203,7 +202,10 @@ export function encodeArguments(
   }
   function write(value: Argument, id: number): void {
     const type = plan.types[id];
-    if (typeof value === "string" && type.variant === "String") {
+    if (typeof value === "string" && type.variant === "Principal") {
+      writer.u8(23);
+      writer.text(value);
+    } else if (typeof value === "string" && type.variant === "String") {
       writer.u8(4);
       writer.text(value);
     } else if (typeof value === "boolean" && type.variant === "Bool") {

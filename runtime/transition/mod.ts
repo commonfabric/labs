@@ -19,6 +19,5 @@ export {
   type Report,
   runTransition,
   type Space,
-  verifyTransition,
 } from "./src/transition.ts";
 export type { ViewerResult } from "./src/verify.ts";

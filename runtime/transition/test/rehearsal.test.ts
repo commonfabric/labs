@@ -1,5 +1,5 @@
 import { expect } from "@std/expect";
-import { dirname, fromFileUrl, join } from "@std/path";
+import { join } from "@std/path";
 // deno-lint-ignore no-import-prefix no-external-import -- Same SQLite pin as state-inspector.
 import { Database } from "jsr:@db/sqlite@0.13.0";
 
@@ -13,15 +13,15 @@ import {
   it,
 } from "@commonfabric/test-support/test";
 
-import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { Identity } from "@commonfabric/identity";
 import { TransitionFailure } from "../mod.ts";
 import { rehearse } from "../rehearsal.ts";
-import { loadProbe } from "../src/load-probe.ts";
+
 import { buildServer } from "../src/native.ts";
 import { submit } from "../src/target.ts";
 
 /** A local argument with both comment layouts and two untrusted lookalikes. */
-function fixture(path: string) {
+function fixture(path: string, owner = "") {
   const db = new Database(path);
   const schema = { type: "object", properties: { title: { type: "string" } } };
   const link = (id: string) => ({ "/": { "link@1": { id, path: [] } } });
@@ -41,6 +41,7 @@ function fixture(path: string) {
         argument: link("state"),
         value: { $UI: true },
       };
+      if (owner) put("of:example", { value: { [owner]: "OWNER" } });
       put("result", piece);
       put("other", { ...piece, patternIdentity: { identity: "other" } });
       put("topic/1", { ...piece, schema: { type: "boolean" } });
@@ -79,8 +80,7 @@ describe("rehearse()", () => {
   afterAll(() => Deno.removeSync(dir, { recursive: true }));
   for (const extension of [".sqlite", ".sqlite.gz"]) {
     it(
-      "preserves a `" + extension +
-        "` source and separates missing labels from signed synthetic writes",
+      "carries a real linked argument and both comment forms from " + extension,
       async () => {
         const root = Deno.makeTempDirSync();
         try {
@@ -88,7 +88,7 @@ describe("rehearse()", () => {
           const file = join(root, "source" + extension);
           const scratch = join(root, "scratch");
           Deno.mkdirSync(scratch);
-          const catalog = fixture(plain);
+          const catalog = fixture(plain, (await Identity.generate()).did());
           if (file !== plain) {
             await (await Deno.open(plain)).readable.pipeThrough(
               new CompressionStream("gzip"),
@@ -96,51 +96,35 @@ describe("rehearse()", () => {
             Deno.removeSync(plain);
           }
           const before = sha256(Deno.readFileSync(file)).toHex();
-          const owner = join(dir, "owner");
-          const member = join(dir, "member");
-          Deno.writeFileSync(owner, new Uint8Array(32).fill(1));
-          Deno.writeFileSync(member, new Uint8Array(32).fill(2));
           const report = await rehearse(file, scratch, 1, {
             compiled: build,
-            inventory: {
-              legacy: "example",
-              owner,
-              member,
-              bindings: [],
-              catalog,
-            },
+            legacy: "example",
+            catalog,
+            confirm: () => true,
           });
           expect(report.integrity).toEqual({
             before,
             after: before,
             sidecars: false,
           });
-          expect(sha256(Deno.readFileSync(file)).toHex()).toBe(before);
-          expect(report.scan.documents).toBe(5);
-          expect(report.tables.revision).toBe(5);
-          expect(report.scan.topics.missingLabels).toBe(1);
-          expect(report.scan.comments.missingLabels).toBe(2);
-          expect(report.scan.linked).toBe(1);
-          expect(report.scan.inline).toBe(1);
-          expect(report.actual.compared).toBe(false);
-          expect(report.actual.dispositions).toEqual({
-            topics: "empty-unlabeled-held-for-LIFE-34",
-            comments: "empty-unlabeled-held-for-LIFE-34",
+          expect(report.scan).toMatchObject({
+            topics: 1,
+            comments: 2,
+            inline: 1,
+            missingCarryMap: 3,
+            unmappedLabels: 0,
           });
-          expect(report.actual.reads.cold50.rows).toBe(0);
-          expect(report.rowsPerSecond).toBeGreaterThan(0);
-          const load = report.synthetic!;
-          expect(load.topics.carried).toBe(1);
-          expect(load.comments.carried).toBe(2);
-          expect(load.parity.map((v) => [v.matches, v.differences])).toEqual([
-            [12, 0],
-            [12, 0],
-            [3, 0],
-          ]);
-          expect(load.entitiesPerSecond).toBeGreaterThan(0);
-          expect(load.databaseBytes).toBeGreaterThan(0);
-          expect(load.reads.cold50.rows).toBe(1);
-          expect(load.reads.warm50.rows).toBe(1);
+          expect(report.actual.topics).toMatchObject({
+            carried: 1,
+            spaceGoverned: 1,
+            explicit: 0,
+          });
+          expect(report.actual.comments).toMatchObject({
+            carried: 2,
+            spaceGoverned: 2,
+          });
+          expect(report.actual.parity.map((v) => [v.matches, v.differences]))
+            .toEqual([[12, 0], [12, 0], [3, 0]]);
           expect(JSON.stringify(report)).not.toMatch(
             /Private|Secret|Example|did:|source\.sqlite/,
           );
@@ -153,149 +137,20 @@ describe("rehearse()", () => {
       },
     );
   }
-  async function strict(file: string, inventory: string, ...extra: string[]) {
-    const result = await new Deno.Command(Deno.execPath(), {
-      args: [
-        "run",
-        "--config",
-        fromFileUrl(new URL("../../../deno.jsonc", import.meta.url)),
-        "-A",
-        "--frozen",
-        fromFileUrl(new URL("../rehearsal.ts", import.meta.url)),
-        "--snapshot",
-        file,
-        "--inventory",
-        inventory,
-        "--require-actual-carry",
-        "--json",
-        ...extra,
-      ],
-      env: { CARGO_TARGET_DIR: dirname(dirname(build.binary)) },
-    }).output();
-    const report = JSON.parse(new TextDecoder().decode(result.stdout));
-    return { report, code: result.code };
-  }
-
-  it("exits unsuccessfully when only the synthetic workload carries rows in strict mode", async () => {
-    const file = join(dir, "strict.sqlite");
+  it("refuses an absent member list before creating a rehearsal board", async () => {
+    const file = join(dir, "no-acl.sqlite");
     const catalog = fixture(file);
-    const inventory = join(dir, "strict.json");
-    const owner = join(dir, "strict-owner");
-    const member = join(dir, "strict-member");
-    Deno.writeFileSync(owner, new Uint8Array(32).fill(1));
-    Deno.writeFileSync(member, new Uint8Array(32).fill(2));
-    Deno.writeTextFileSync(
-      inventory,
-      JSON.stringify({
-        legacy: "example",
-        owner,
-        member,
-        bindings: [],
-        catalog,
-      }),
-    );
-    const { report, code } = await strict(file, inventory);
-    expect(report.actual.compared).toBe(false);
-    expect(report.synthetic.compared).toBe(true);
-    expect(code).toBe(1);
-    expect(report.strict.missing).toEqual(["topics", "comments"]);
-  });
-
-  it("requires actual comments even when the topic comparison succeeds", async () => {
-    const file = join(dir, "topics-only.sqlite");
-    const inventory = join(dir, "topics-only.json");
-    const owner = join(dir, "probe-owner");
-    const member = join(dir, "probe-member");
-    const seed = new Uint8Array(32).fill(1);
-    const other = new Uint8Array(32).fill(2);
-    Deno.writeFileSync(owner, seed);
-    Deno.writeFileSync(member, other);
-    const size = { length: 10, blank: false, trimmed: false };
-    const data = await loadProbe(
-      file,
-      [{
-        title: size,
-        author: size,
-        body: size,
-        comments: [],
-      }],
-      new SigningKey(seed),
-      new SigningKey(other),
-    );
-    Deno.writeTextFileSync(
-      inventory,
-      JSON.stringify({ owner, member, ...data }),
-    );
-    const { report, code } = await strict(file, inventory);
-    expect(report.actual.topics.carried).toBe(1);
-    expect(report.actual.comments.carried).toBe(0);
-    expect(report.actual.dispositions).toEqual({
-      topics: "compared",
-      comments: "empty",
-    });
-    expect(report.strict.missing).toEqual(["comments"]);
-    expect(code).toBe(1);
-    const exception = await strict(
-      file,
-      inventory,
-      "--allow-empty-kind",
-      "comments",
-    );
-    expect(exception.report.strict).toEqual({
-      allowedEmpty: ["comments"],
-      missing: [],
-    });
-    expect(exception.code).toBe(0);
-  });
-
-  it("checks a two-part continuation and parent references through signed views within the topic limit", async () => {
-    const root = Deno.makeTempDirSync();
-    try {
-      const file = join(root, "public.sqlite");
-      const owner = join(root, "owner");
-      const member = join(root, "member");
-      const scratch = join(root, "scratch");
-      Deno.mkdirSync(scratch);
-      const seed = new Uint8Array(32).fill(1);
-      const other = new Uint8Array(32).fill(2);
-      Deno.writeFileSync(owner, seed);
-      Deno.writeFileSync(member, other);
-      const size = { length: 10, blank: false, trimmed: false };
-      const thread = {
-        title: size,
-        author: size,
-        body: { ...size, length: 65537 },
-        comments: [{ author: size, body: { ...size, trimmed: true } }],
-      };
-      const fixture = await loadProbe(
-        file,
-        [thread, thread],
-        new SigningKey(seed),
-        new SigningKey(other),
-      );
-      const report = await rehearse(file, scratch, 1, {
+    const scratch = join(dir, "scratch");
+    Deno.mkdirSync(scratch);
+    await expect(
+      rehearse(file, scratch, 1, {
         compiled: build,
-        inventory: { owner, member, ...fixture },
-      });
-      expect(report.synthetic).toBeUndefined();
-      expect(report.actual.compared).toBe(true);
-      expect(report.actual.dispositions).toEqual({
-        topics: "compared",
-        comments: "compared",
-      });
-      expect(report.actual.topics.carried).toBe(1);
-      expect(report.actual.topics.reasons.limit).toBe(1);
-      expect(report.actual.comments.carried).toBe(1);
-      expect(report.actual.comments.reasons["missing-reference"]).toBe(1);
-      expect(report.actual.parity.map((v) => [v.matches, v.fields])).toEqual([
-        [7, { text: 1 }],
-        [7, { text: 1 }],
-        [2, {}],
-      ]);
-      expect(Array.from(Deno.readDirSync(scratch))).toEqual([]);
-    } finally {
-      Deno.removeSync(root, { recursive: true });
-    }
+        legacy: "example",
+        catalog,
+        confirm: () => true,
+      }),
+    ).rejects.toThrow("member list");
+    expect(Array.from(Deno.readDirSync(scratch))).toEqual([]);
   });
 
   it("resubmits the same event once on backpressure and reports a second busy response", async () => {

@@ -1,16 +1,20 @@
-/** Exercises the shipped Topics entry on a native server. */
+/** Exercises signed creation, membership, and delivery after a directory restart. */
 
 import { expect } from "@std/expect";
-import { dirname, join } from "@std/path";
+import { join } from "@std/path";
 // deno-lint-ignore no-import-prefix no-external-import -- Same SQLite pin as state-inspector.
 import { Database } from "jsr:@db/sqlite@0.13.0";
 
 import { sha256 } from "@commonfabric/content-hash";
 import { type FabricValue, taggedHashStringOf } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
-import { Identity, issueDelegation } from "@commonfabric/identity";
-import { decodeExecutablePlan } from "@commonfabric/pattern-compiler";
-import { FrameWriter } from "@commonfabric/row-client/protocol";
+import {
+  Identity,
+  isCanonicalEd25519DID,
+  issueDelegation,
+} from "@commonfabric/identity";
+
+import type { ResultValue } from "@commonfabric/row-client/protocol";
 import {
   afterAll,
   beforeAll,
@@ -21,23 +25,31 @@ import {
 import vectors from "../../core/identity/tests/vectors/hybrid-identity.json" with {
   type: "json",
 };
-import { RowDriver } from "../../row-client/src/driver/mod.ts";
+
 import {
   decodeDelegation,
   SigningKey,
   verifyControl,
 } from "../../row-client/src/identity/mod.ts";
-import { buildServer, serveNative } from "../src/native.ts";
-import { runCli } from "../cli.ts";
-import { connect, destination, readDelivery, readView } from "../src/target.ts";
+import { directory } from "../src/directory.ts";
+import { encodeArguments } from "../src/maps.ts";
+import { buildServer, serveDirectory, serveNative } from "../src/native.ts";
+import { compareViews } from "../src/verify.ts";
+import { snapshot } from "../src/source.ts";
 import {
-  carryMaps,
+  connect,
+  destination,
+  eventFor,
+  readView,
+  submit,
+} from "../src/target.ts";
+import {
   type Declaration,
   type Options,
+  type Report,
   runTransition,
   TransitionFailure,
   transitionIdentities,
-  verifyTransition,
 } from "../mod.ts";
 
 const binding = {
@@ -45,13 +57,19 @@ const binding = {
   publicKey: vectors.seeds[0].publicKey,
 };
 const owner = new SigningKey(Uint8Array.fromHex(vectors.seeds[0].seed));
-const space = "01".repeat(32);
+
 const title = "cf://example.org/row/looks-like-a-reference";
 const topic = { title, body: "After patch", createdBy: { name: "Pat" } };
-const legacy = vectors.seeds[0].ed25519Did;
+const legacy = "social";
 
 /** Creates a memory v2 copy, including a patch over an older value. */
-function fixture(dir: string, comment: string) {
+function fixture(
+  dir: string,
+  comment: string,
+  profile: string,
+  unbound: string,
+  extraTopics: number,
+) {
   const file = join(dir, "board.sqlite");
   const db = new Database(file);
   const catalog: Declaration[] = [];
@@ -66,10 +84,13 @@ function fixture(dir: string, comment: string) {
       scope = "space",
       op = "set",
     ) => put.run(id, scope, ++seq, op, jsonFromFabricValue(value), seq);
+    db.exec("BEGIN");
     write("of:" + legacy, {
       value: {
         [binding.legacy]: "OWNER",
         [vectors.seeds[1].ed25519Did]: "READ",
+        [profile]: "WRITE",
+        [unbound]: "READ",
       },
     });
     const add = (
@@ -98,6 +119,13 @@ function fixture(dir: string, comment: string) {
       ) catalog.push({ pattern, kind, schemaHash, state: options.state });
       const label = options.label === "unknown"
         ? { confidentiality: ["private"] }
+        : options.label === "user"
+        ? {
+          confidentiality: [{
+            type: "https://commonfabric.org/cfc/atom/User",
+            subject: binding.legacy,
+          }],
+        }
         : { confidentiality: [] };
       const cfc = {
         version: 2,
@@ -146,6 +174,27 @@ function fixture(dir: string, comment: string) {
     add("integer", "topics", { ...topic, title: 9223372036854775807n });
     add("text", "topics", { ...topic, title: "9223372036854775807" });
     add("reject", "topics", { ...topic, title: " " });
+    add("meal", "lunch-poll", { title: "Soup" });
+    const message = { name: "Pat", text: "A message" };
+    add("message", "fabrichat", message);
+    add("note", "fabrichat", { ...message, text: "Only Pat" }, {
+      label: "user",
+    });
+    add("local", "fabrichat", { ...message, text: "A draft" }, {
+      scope: "user:" + encodeURIComponent(binding.legacy),
+      label: "missing",
+    });
+    add("conflict", "fabrichat", {
+      ...message,
+      recipient: vectors.seeds[1].ed25519Did,
+    }, { label: "user" });
+    add("absent", "fabrichat", message, {
+      scope: "user:" + encodeURIComponent(unbound),
+    });
+    for (let i = 0; i < extraTopics; i++) {
+      add("copy-" + i, "topics", topic, { label: "missing" });
+    }
+    db.exec("COMMIT");
     put.finalize();
   } finally {
     db.close();
@@ -153,217 +202,238 @@ function fixture(dir: string, comment: string) {
   return { file, catalog };
 }
 
-/** Starts a fresh native store and an unrelated signed client on each run. */
+/** Writes ordered versions so the inspector must select the current value. */
+function database(path: string, id: string, ...values: FabricValue[]) {
+  const db = new Database(path);
+  try {
+    db.exec(
+      "CREATE TABLE revision (branch TEXT, id TEXT, scope_key TEXT, seq INTEGER, op_index INTEGER, op TEXT, data TEXT, commit_seq INTEGER)",
+    );
+    const insert = db.prepare(
+      "INSERT INTO revision VALUES ('',?,'space',?,0,'set',?,?)",
+    );
+    try {
+      for (const [index, value] of values.entries()) {
+        insert.run(id, index + 1, jsonFromFabricValue({ value }), index + 1);
+      }
+    } finally {
+      insert.finalize();
+    }
+  } finally {
+    db.close();
+  }
+}
+
+const member = new SigningKey(Uint8Array.fromHex(vectors.seeds[1].seed));
+
+/** Only the independent applications that open the finished directory hold member keys. */
 async function setup(
   build: Awaited<ReturnType<typeof buildServer>>,
-  run: (options: Options, driver: RowDriver, file: string) => Promise<void>,
-  direct?: (driver: RowDriver) => Promise<void>,
+  run: (options: Options, profile: string, absent: string) => Promise<void>,
   comment = "A reply",
+  extraTopics = 0,
 ) {
   const dir = Deno.makeTempDirSync();
   try {
     const source = join(dir, "copies");
     Deno.mkdirSync(source);
-    const { file, catalog } = fixture(source, comment);
-    const original = sha256(Deno.readFileSync(file)).toHex();
-    const writerSeed = crypto.getRandomValues(new Uint8Array(32));
-    const key = new SigningKey(writerSeed);
-    Deno.writeFileSync(join(dir, "writer"), writerSeed, { mode: 0o600 });
-    Deno.writeTextFileSync(join(dir, "owner"), vectors.seeds[0].seed, {
-      mode: 0o600,
+    const profile = await Identity.generate();
+    const absent = (await Identity.generate()).did();
+    if (!isCanonicalEd25519DID(binding.legacy)) {
+      throw new Error("Invalid test identity");
+    }
+    const root = await issueDelegation(profile, {
+      aud: binding.legacy,
+      sub: profile.did(),
+      cmd: "/memory",
+      pol: [],
     });
+    const { file, catalog } = fixture(
+      source,
+      comment,
+      profile.did(),
+      absent,
+      extraTopics,
+    );
+    const original = sha256(Deno.readFileSync(file)).toHex();
     const person = vectors.seeds[1];
-    const member = new SigningKey(Uint8Array.fromHex(person.seed));
     const signer = await Identity.fromRaw(
       Uint8Array.fromHex(person.ed25519Seed),
     );
-    const signed = await signer.sign(
+    const proof = await signer.sign(
       new TextEncoder().encode(
         "commonfabric/identity/binding\n" + person.ed25519Did + "\n" +
           member.did,
       ),
     );
-    if (signed.error) throw signed.error;
+    if (proof.error) throw proof.error;
     const second = {
       legacy: person.ed25519Did,
       publicKey: person.publicKey,
       mldsa65Did: member.did,
-      signature: signed.ok.toHex(),
+      signature: proof.ok.toHex(),
     };
-    const seed = crypto.getRandomValues(new Uint8Array(32));
-    const server = new SigningKey(seed).did;
-    const privateFile = join(dir, "seed");
-    Deno.writeFileSync(privateFile, seed, { mode: 0o600 });
-    const config = join(dir, "server.json");
-    const assets = join(dir, "public");
-    Deno.mkdirSync(assets);
-    const serve = async (database: string, exercise: typeof run) => {
-      Deno.writeTextFileSync(
-        config,
-        JSON.stringify({
-          listen: "127.0.0.1:0",
-          server,
-          principals: [key.did, owner.did, member.did],
-          pattern_owners: { [space]: key.did },
-          static_dir: assets,
-          database,
-          space,
-          plans: [build.plan],
-          bootstrap: { inputs: build.inputs },
-        }),
-      );
-      try {
-        await serveNative(build.binary, config, privateFile, async (url) => {
-          const driver = await RowDriver.connect(url, key, server);
-          try {
-            const installation = {
-              plan: build.plan,
-              instance: driver.root.instanceId,
-            };
-            await exercise(
-              {
-                url,
-                source,
-                key,
-                server,
-                bindings: [binding, second],
-                carry: ["topics", "comments"],
-                createdAtMs: Date.now(),
-                rehearsal: true,
-                spaces: {
-                  "board.sqlite": {
-                    legacy,
-                    space,
-                    catalog,
-                    installations: {
-                      topics: installation,
-                      comments: installation,
-                    },
-                  },
-                },
-                viewers: [owner, member, new SigningKey()],
-              },
-              driver,
-              file,
-            );
-          } finally {
-            await driver.close();
-          }
-        });
-      } finally {
-        expect(sha256(Deno.readFileSync(file)).toHex()).toBe(original);
-        expect(Array.from(Deno.readDirSync(source), (e) => e.name)).toEqual([
-          "board.sqlite",
-        ]);
-      }
+    database(join(source, "first.sqlite"), "decision", {
+      ...binding,
+      signature: "00",
+    }, binding);
+    database(join(source, "second.sqlite"), "decision", second);
+    database(join(source, "profile.sqlite"), "control", root.bytes.toHex());
+    database(join(source, "unbound.sqlite"), "of:other", {
+      [absent]: "OWNER",
+      [binding.legacy]: "READ",
+    });
+    database(join(source, "missing.sqlite"), "of:missing", {
+      invalid: "UNKNOWN",
+    });
+    database(join(source, "private.sqlite"), "of:private", {
+      [binding.legacy]: "OWNER",
+    });
+    const spaces = {
+      "board.sqlite": { legacy, catalog },
+      "first.sqlite": {
+        legacy: binding.legacy,
+        catalog: [],
+        home: { binding: "decision" },
+      },
+      "second.sqlite": {
+        legacy: second.legacy,
+        catalog: [],
+        home: { binding: "decision" },
+      },
+      "profile.sqlite": {
+        legacy: profile.did(),
+        catalog: [],
+        home: { root: "control" },
+      },
+      "unbound.sqlite": { legacy: "other", catalog: [] },
+      "missing.sqlite": { legacy: "missing", catalog: [] },
+      "private.sqlite": { legacy: "private", catalog: [] },
     };
-    const target = join(dir, "new.sqlite");
-    if (direct) {
-      // Start from the same closed, empty target so the mint and sequence
-      // are identical even though the clients submit independent events.
-      await serve(target, async () => {});
-      const baseline = join(dir, "baseline.sqlite");
-      for (const suffix of ["", ".ingress"]) {
-        Deno.copyFileSync(target + suffix, baseline + suffix);
-      }
-      await serve(baseline, (_options, driver) => direct(driver));
-    }
-    await serve(target, run);
+    await run(
+      {
+        source,
+        target: join(dir, "target"),
+        authority: "test.invalid",
+        compiled: build,
+        key: new SigningKey(),
+        controls: dir,
+        carry: ["topics", "comments", "lunch-poll", "fabrichat"],
+        spaces,
+        confirm: () => true,
+      },
+      profile.did(),
+      absent,
+    );
+    expect(sha256(Deno.readFileSync(file)).toHex()).toBe(original);
+    expect(Array.from(Deno.readDirSync(source), (e) => e.name).sort()).toEqual(
+      Object.keys(spaces).sort(),
+    );
   } finally {
     Deno.removeSync(dir, { recursive: true });
   }
 }
 
-/** Constructs the ordinary one-row filing independently of the carry map. */
-function filing(subject = title) {
-  const w = new FrameWriter("payload");
-  w.u32(1);
-  w.u32(0);
-  w.u8(8);
-  w.u32(1);
-  w.u8(9);
-  w.u32(4);
-  w.u32(0);
-  w.u8(4);
-  w.text("Pat");
-  w.u32(1);
-  w.u8(4);
-  w.text(topic.body);
-  w.u32(2);
-  w.u8(8);
-  w.u32(0);
-  w.u32(3);
-  w.u8(4);
-  w.text(subject);
-  return w.finish();
+/** Reads the array projection produced by a viewer filter. */
+function visible(rows: Map<string, ReadonlyMap<number, ResultValue>>) {
+  const [row] = rows.values();
+  const [list] = row.values();
+  if (list?.kind !== "array") throw new Error("Expected personal view");
+  return list.items.map((item) =>
+    item?.kind === "record"
+      ? [...item.fields.values()].map((v) => "value" in v ? v.value : null)
+      : []
+  );
 }
 
-/** Sends the direct client's comment with its own minted topic reference. */
-function reply(relation: number, id: string) {
-  const w = new FrameWriter("payload");
-  w.u32(1);
-  w.u32(0);
-  w.u8(8);
-  w.u32(1);
-  w.u8(9);
-  w.u32(5);
-  w.u32(0);
-  w.u8(4);
-  w.text("Lee");
-  w.u32(1);
-  w.u8(8);
-  w.u32(0);
-  w.u32(2);
-  w.u8(1);
-  w.bool(false);
-  w.u32(3);
-  w.u8(4);
-  w.text("A reply");
-  w.u32(4);
-  w.u8(10);
-  w.u32(relation);
-  w.bytes(Uint8Array.fromHex(id));
-  return w.finish();
+/** Starts the offline result with a separate test client's authentication list. */
+async function reopen(
+  options: Options,
+  report: Report,
+  run: (url: string) => Promise<void>,
+) {
+  expect(report.server).toBeTruthy();
+  const config = join(options.target, "server.json");
+  const data = JSON.parse(Deno.readTextFileSync(config));
+  expect(data.principals).not.toContain(owner.did);
+  expect(data.principals).not.toContain(member.did);
+  const ready = join(options.target, "open.json");
+  const allowed = JSON.parse(Deno.readTextFileSync(ready)).principals;
+  expect(allowed).toContain(owner.did);
+  expect(allowed).toContain(member.did);
+  expect(report.viewers.every((v) => !allowed.includes(v.viewer))).toBe(true);
+  await serveNative(
+    options.compiled!.binary,
+    ready,
+    join(options.target, "server.seed"),
+    run,
+  );
 }
 
-describe("transition", () => {
+describe("runTransition()", () => {
   let dir: string;
-  let built: Awaited<ReturnType<typeof buildServer>>;
+  let build: Awaited<ReturnType<typeof buildServer>>;
   beforeAll(async () => {
     dir = Deno.makeTempDirSync();
-    built = await buildServer(dir);
+    build = await buildServer(dir, true);
   });
   afterAll(() => Deno.removeSync(dir, { recursive: true }));
 
-  it("T-LIFE-5 carries current public values and remaps only declared references", async () => {
-    const plan = decodeExecutablePlan(Deno.readFileSync(built.plan));
-    const view =
-      [...plan.interface.outputs].find(([, v]) =>
-        v.name.current === "topics"
-      )![0];
-    const file = [...plan.interface.verbs.values()].find((v) =>
-      v.name.current === "file"
-    )!;
-    const comments =
-      [...plan.interface.outputs].find(([, v]) =>
-        v.name.current === "comments"
-      )![0];
-    const comment = [...plan.interface.verbs.values()].find((v) =>
-      v.name.current === "comment"
-    )!;
-    let ordinary: Uint8Array | undefined;
-    let replies: Uint8Array | undefined;
-    await setup(built, async (options, driver) => {
-      const report = await runTransition(options);
-      expect(report.counts.topics).toEqual({
-        carried: 2,
-        skipped: 11,
+  it("carries bound members, omits Homes and ownerless spaces and exits after checking", async () => {
+    await setup(build, async (options, profile, absent) => {
+      const report = await runTransition({
+        ...options,
+        confirm(review) {
+          expect(review).toHaveLength(3);
+          expect(review[0].temporary.map((m) => m.role).sort()).toEqual([
+            "OWNER",
+            "READ",
+            "WRITE",
+          ]);
+          expect(review[0].members.map((m) => m.did)).toContain(owner.did);
+          return true;
+        },
+      });
+      const board = report.spaces[0];
+      expect(board.left).toBe(true);
+      expect(board.omitted).toEqual([{ legacy: absent, reason: "unbound" }]);
+      expect(board.revoked).toHaveLength(3);
+      expect(board.grants).toHaveLength(6);
+      expect(report.spaces.filter((s) => s.reason === "home")).toHaveLength(3);
+      expect(report.spaces.find((s) => s.file === "unbound.sqlite")?.reason)
+        .toBe("no-carried-owner");
+      expect(report.spaces.find((s) => s.file === "missing.sqlite")?.reason)
+        .toBe("missing-member-list");
+      const grants = [...report.spaces, report.directory!].flatMap((s) =>
+        s.grants
+      );
+      expect(new Set(grants.map((g) => g.nonce)).size).toBe(grants.length);
+      expect(grants.every((g) => g.surface === "terminal")).toBe(true);
+      expect(report.principalMap[binding.legacy]).toBe(owner.did);
+      expect(report.principalMap[absent]).toBeUndefined();
+      const control = report.identities.find((i) => i.legacy === profile);
+      if (!control || !("control" in control) || !control.control) {
+        throw new Error("Missing profile statement");
+      }
+      const statement = decodeDelegation(Uint8Array.fromHex(control.control));
+      expect(verifyControl(statement, report.principalMap[profile], 0n)).toBe(
+        true,
+      );
+      expect(statement.delegate).toBe(owner.did);
+      expect(
+        board.grants.some((g) =>
+          g.did === statement.issuer && g.role === "WRITE"
+        ),
+      ).toBe(true);
+      expect(report.counts.topics).toMatchObject({
+        carried: 3,
+        explicit: 2,
+        spaceGoverned: 1,
         refused: 1,
-        unmappedLabels: 3,
+        unmappedLabels: 2,
         incompatible: 2,
         reasons: {
           history: 1,
-          "missing-label": 1,
           "unmapped-label": 2,
           session: 1,
           incompatible: 2,
@@ -374,267 +444,360 @@ describe("transition", () => {
           handler: 1,
         },
       });
-      expect(report.counts.other.reasons).toEqual({ "not-listed": 1 });
       expect(report.counts.comments.reasons).toEqual({
         "missing-reference": 1,
       });
+      expect(report.counts.other.missingCarryMap).toBe(1);
       expect(report.items.find((i) => i.id === "wrong")?.reason).toBe(
-        "unclassified",
+        "missing-carry-map",
       );
       expect(report.items.find((i) => i.id === "integer")?.fingerprint).not
         .toBe(report.items.find((i) => i.id === "text")?.fingerprint);
-      expect(report.viewers[0]).toEqual({
-        viewer: owner.did,
-        matches: 12,
-        differences: [],
+      expect(report.counts["lunch-poll"].carried).toBe(1);
+      expect(report.counts.fabrichat).toMatchObject({
+        carried: 3,
+        explicit: 2,
+        spaceGoverned: 1,
+        reasons: { unbound: 1, "unmapped-label": 1 },
       });
-      const first = await driver.subscribe(1, undefined, { view });
-      if (first.kind !== "first") {
-        throw new Error(first.kind);
-      }
-      expect(first.rows).toEqual(ordinary);
-      const delivered = await driver.subscribe(3, undefined, {
-        view: comments,
-      });
-      if (delivered.kind !== "first") throw new Error(delivered.kind);
-      expect(delivered.rows).toEqual(replies);
-      const carried = report.items.find((i) =>
-        i.id === "z-board" && i.status === "carried"
-      )!;
-      expect(carried.targetId).toMatch(/^[0-9a-f]{64}$/);
-      const replay = await driver.invoke(
-        driver.event(file.handler, filing(), carried.clientEventId),
-      );
-      if (replay.kind !== "committed") {
-        throw new Error(replay.kind);
-      }
-      expect(replay.minted[0].id).toEqual(carried.targetId);
-      const after = await driver.subscribe(2, undefined, { view });
-      if (after.kind !== "first") {
-        throw new Error(after.kind);
-      }
-      expect(after.rows).toEqual(first.rows);
-      const next = await driver.invoke(driver.event(file.handler, filing()));
-      if (next.kind !== "committed") {
-        throw new Error(next.kind);
-      }
-      expect(next.minted[0].id).not.toBe(carried.targetId);
-      const member = await connect(options, owner);
-      try {
-        const target = destination(
-          options.spaces["board.sqlite"].installations.topics,
-          carryMaps.find((map) => map.kind === "topics")!,
-        );
-        const rows = await readView(member, space, target);
-        expect(rows.size).toBe(3);
-        const delivery = await readDelivery(member, space, target);
-        const evidence = (id: string) => {
-          const edit = delivery.edits.find((e) =>
-            e.kind === "update" && e.id === id
-          );
-          if (edit?.kind !== "update") throw new Error("Missing row");
-          return [
-            edit.label,
-            ...[...edit.fields.values()].map((c) => c?.labels),
-          ];
-        };
-        expect(evidence(next.minted[0].id)).toEqual(
-          evidence(carried.targetId!),
-        );
-        const direct = rows.get(next.minted[0].id)!;
-        const original = rows.get(carried.targetId!)!;
-        expect(original.get(4)).toEqual({ kind: "number", value: 2 });
-        expect(direct.get(4)).toEqual({ kind: "number", value: 3 });
-        for (const column of [0, 1, 2, 3, 5]) {
-          expect(direct.get(column)).toEqual(
-            original.get(column),
-          );
+      expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
+      expect(
+        report.viewers.slice(0, 4).map((v) => [v.matches, v.unchecked.length]),
+      ).toEqual([[19, 2], [19, 2], [19, 2], [6, 2]]);
+      expect(report.viewers.every((v) => v.viewer !== v.represents)).toBe(true);
+      await reopen(options, report, async (url) => {
+        const server = { url, server: report.server };
+        const index = report.directory!;
+        const privateSpace = report.spaces.find((s) =>
+          s.file === "private.sqlite"
+        )!;
+        const listing = destination(index.installations.directory, {
+          verb: "record",
+          view: "spaces",
+        });
+        const notes = destination(board.installations.notes, {
+          verb: "deliver",
+          view: "notes",
+        });
+        for (const person of [owner, member, options.key]) {
+          const client = await connect(server, person);
+          try {
+            const addresses = visible(
+              await readView(client, index.created!.space, listing),
+            ).flat().sort();
+            expect(addresses).toEqual(
+              person === owner
+                ? [board.address, privateSpace.address].sort()
+                : person === member
+                ? [board.address]
+                : [],
+            );
+            if (person === options.key) {
+              await expect(readView(client, board.created!.space, notes))
+                .rejects.toThrow("refused");
+            } else {
+              const messages = visible(
+                await readView(client, board.created!.space, notes),
+              );
+              expect(messages.flat().sort()).toEqual(
+                person === owner ? ["A draft", "Only Pat", "Pat", "Pat"] : [],
+              );
+            }
+          } finally {
+            await client.close();
+          }
         }
-      } finally {
-        await member.close();
-      }
-    }, async (driver) => {
-      await driver.subscribe(1, undefined, { view });
-      for (const subject of [" ", "9223372036854775807", title]) {
-        const result = await driver.invoke(
-          driver.event(file.handler, filing(subject)),
-        );
-        expect(result.kind === "committed").toBe(subject !== " ");
-        if (subject === title && result.kind === "committed") {
-          const args = reply([...file.effects.creates][0], result.minted[0].id);
-          const response = await driver.invoke(
-            driver.event(comment.handler, args),
-          );
-          expect(response.kind).toBe("committed");
-        }
-      }
-      const snapshot = await driver.subscribe(2, undefined, { view });
-      if (snapshot.kind !== "first") throw new Error(snapshot.kind);
-      ordinary = snapshot.rows;
-      const delivered = await driver.subscribe(3, undefined, {
-        view: comments,
       });
-      if (delivered.kind !== "first") throw new Error(delivered.kind);
-      replies = delivered.rows;
     });
   });
 
-  it("round-trips a 32,769-unit comment across a split surrogate pair", async () => {
-    const body = "x".repeat(32767) + "🌿";
-    expect(body.length).toBe(32769);
-    await setup(
-      built,
-      async (options) => {
-        const report = await runTransition(options);
-        expect(report.counts.comments.carried).toBe(1);
-        expect(report.viewers.map((v) => [v.matches, v.differences])).toEqual([
-          [12, []],
-          [12, []],
-          [3, []],
-        ]);
-        const session = await connect(options, owner);
+  it("checks continuations across a split surrogate pair and detects a changed projection", async () => {
+    await setup(build, async (options) => {
+      const report = await runTransition(options);
+      expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
+      const item = report.items.find((i) => i.id === "a-post")!;
+      expect(item.status).toBe("carried");
+      const board = report.spaces[0];
+      await reopen(options, report, async (url) => {
+        const server = { url, server: report.server };
+        const current = snapshot(
+          join(options.source, "board.sqlite"),
+          legacy,
+          options.spaces["board.sqlite"].catalog,
+        );
+        const source = current.rows.find((r) => r.id === "a-post")!;
+        source.document = {
+          ...source.document!,
+          value: {
+            author: { name: "Changed" },
+            body: "x".repeat(32767) + "🌿",
+            topic: "z-board",
+          },
+        };
+        const result = await compareViews(
+          server,
+          board.created!.space,
+          report.items.filter((i) => i.file === "board.sqlite"),
+          current.rows,
+          new Map([[binding.legacy, {
+            legacy: binding.legacy,
+            did: owner.did,
+          }]]),
+          board.installations,
+          options.key.did,
+          owner,
+          { did: owner.did, role: "OWNER" },
+          current.acl,
+        );
+        expect(result.differences).toEqual([{
+          file: "board.sqlite",
+          id: "a-post",
+          field: "author",
+          expected: "Changed",
+          actual: "Lee",
+        }]);
+      });
+    }, "x".repeat(32767) + "🌿");
+  });
+
+  it("refuses an existing deployment and stops on denied membership review", async () => {
+    await setup(build, async (options) => {
+      await expect(runTransition({ ...options, confirm: () => false })).rejects
+        .toThrow("review canceled");
+      expect(Array.from(Deno.readDirSync(options.target), (e) => e.name)).not
+        .toContain("open.json");
+      await expect(runTransition(options)).rejects.toThrow("exists");
+    });
+  });
+
+  it("ignores an older valid binding when the current Home decision is invalid", async () => {
+    await setup(build, async (options) => {
+      const home = new Database(join(options.source, "first.sqlite"));
+      try {
+        home.exec("DELETE FROM revision WHERE seq=1");
+        home.exec(
+          "INSERT INTO revision VALUES ('','decision','space',3,0,'set','{}',3)",
+        );
+      } finally {
+        home.close();
+      }
+      const report = await runTransition({
+        ...options,
+        confirm: () => {
+          throw new Error("No carried owner");
+        },
+      });
+      expect(report.principalMap[binding.legacy]).toBeUndefined();
+      expect(report.spaces[0].reason).toBe("no-carried-owner");
+      expect(report.spaces.every((s) => !s.created)).toBe(true);
+      expect(report.directory).toBeUndefined();
+    });
+  });
+
+  it("does not treat a pipe or closed input as terminal confirmation", async () => {
+    const cli = new URL("../cli.ts", import.meta.url).href;
+    const config = new URL("../../../deno.jsonc", import.meta.url);
+    for (const stdin of ["null", "piped"] as const) {
+      const child = new Deno.Command(Deno.execPath(), {
+        args: [
+          "eval",
+          "--frozen",
+          "--config",
+          config.pathname,
+          'import {confirmMembers} from "' + cli +
+          '"; console.log(confirmMembers([]));',
+        ],
+        stdin,
+        stdout: "piped",
+        stderr: "piped",
+      }).spawn();
+      if (stdin === "piped") {
+        const writer = child.stdin.getWriter();
+        await writer.write(new TextEncoder().encode("yes\n"));
+        await writer.close();
+      }
+      const result = await child.output();
+      expect(result.success).toBe(true);
+      expect(new TextDecoder().decode(result.stdout).trim()).toBe("false");
+    }
+  });
+
+  it("replays signed receipts and reads beyond the first window without duplicating rows", async () => {
+    const key = new SigningKey();
+    await serveDirectory(
+      join(dir, "window"),
+      build.binary,
+      key.did,
+      [],
+      1,
+      async (server) => {
+        const session = await connect(server, key);
         try {
-          const target = destination(
-            options.spaces["board.sqlite"].installations.comments,
-            carryMaps.find((map) => map.kind === "comments")!,
-          );
-          const rows = await readView(session, space, target);
-          const id = report.items.find((item) => item.id === "a-post")!
-            .targetId!;
-          const row = rows.get(id)!;
-          expect(row.get(3)).toEqual({
-            kind: "text",
-            value: body.slice(0, 32768),
-          });
-          expect(row.get(1)).toEqual({
-            kind: "array",
-            items: [{ kind: "text", value: body.slice(32768) }],
-          });
+          const admin = await directory(session, key);
+          try {
+            const created = await admin.create();
+            const installation = await admin.install(
+              created,
+              build.patterns.topics,
+            );
+            const target = destination(installation, {
+              verb: "file",
+              view: "topics",
+            });
+            const ids: string[] = [];
+            for (let i = 0; i < 257; i += 64) {
+              const args = encodeArguments(
+                [Array.from(
+                  { length: Math.min(64, 257 - i) },
+                  (_, j) => ({
+                    record: ["Ann", "Body", [], "Title " + (i + j)],
+                  }),
+                )],
+                target.plan,
+                target.verb!.argumentRowType,
+              );
+              const event = eventFor(
+                {
+                  file: "topics.sqlite",
+                  scope: "space",
+                  id: "batch" + i,
+                  kind: "topics",
+                  history: 0,
+                },
+                created.space,
+                target,
+                args,
+                Date.now(),
+              );
+              const receipt = await submit(session, event);
+              if (receipt.kind !== "committed") {
+                throw new Error(
+                  "Missing receipt",
+                );
+              }
+              const replay = await submit(session, event);
+              if (replay.kind !== "committed") {
+                throw new Error(
+                  "Missing replay",
+                );
+              }
+              expect(replay.minted).toEqual(receipt.minted);
+              for (const row of receipt.minted) ids.push(row.id);
+            }
+            const rows = await readView(session, created.space, target);
+            expect(rows.size).toBe(257);
+            expect(rows.get(ids[256])?.get(5)).toEqual({
+              kind: "text",
+              value: "Title 256",
+            });
+          } finally {
+            await admin.close();
+          }
         } finally {
           await session.close();
         }
       },
-      undefined,
-      body,
     );
   });
 
-  it("T-LIFE-6 observes a later ordinary edit only for authorized viewers", async () => {
-    await setup(built, async (options, driver) => {
-      const report = await runTransition(options);
-      expect(report.viewers.map((v) => [v.matches, v.differences])).toEqual([
-        [
-          12,
-          [],
-        ],
-        [12, []],
-        [3, []],
-      ]);
-      const item = report.items.find((i) =>
-        i.id === "z-board" && i.status === "carried"
-      )!;
-      const plan = decodeExecutablePlan(Deno.readFileSync(built.plan));
-      const view = [...plan.interface.outputs].find(([, v]) =>
-        v.name.current === "topics"
-      )![0];
-      const update = [...plan.interface.verbs.values()].find((v) =>
-        v.name.current === "update"
-      )!;
-      await driver.subscribe(1, undefined, { view });
-      const w = new FrameWriter("payload");
-      w.u32(4);
-      w.u32(0);
-      w.u8(4);
-      w.text("Editor");
-      w.u32(1);
-      w.u8(1);
-      w.bool(false);
-      w.u32(2);
-      w.u8(4);
-      w.text("Changed");
-      w.u32(3);
-      w.u8(10);
-      w.u32(item.relation!);
-      w.bytes(Uint8Array.fromHex(item.targetId!));
-      const outcome = await driver.invoke(
-        driver.event(update.handler, w.finish()),
-      );
-      expect(outcome.kind).toBe("committed");
-      const check = await verifyTransition(options, report);
-      expect(check.viewers[0].differences).toEqual([{
-        file: "board.sqlite",
-        id: "z-board",
-        field: "title",
-        expected: title,
-        actual: "Changed",
-      }]);
-      expect(check.viewers[1].differences).toEqual(
-        check.viewers[0].differences,
-      );
-      expect(check.viewers[2].differences).toEqual([]);
-      const dir = dirname(options.source);
-      const config = join(dir, "inventory.json");
-      const { server, createdAtMs, bindings, spaces } = options;
-      Deno.writeTextFileSync(
-        config,
-        JSON.stringify({ server, createdAtMs, bindings, spaces }),
-      );
-      const cli = await runCli([
-        "--source",
-        options.source,
-        "--target",
-        options.url,
-        "--config",
-        config,
-        "--carry",
-        "topics,comments",
-        "--rehearsal",
-        "--identity",
-        join(dir, "writer"),
-        "--verify",
-        "--viewer",
-        join(dir, "owner"),
-        "--json",
-      ]);
-      expect(cli.status).toBe(1);
-      expect(JSON.parse(cli.output).viewers).toEqual([check.viewers[0]]);
+  it("keeps discussions readable across the evaluator's 4096-row limit", async () => {
+    await setup(
+      build,
+      async (options) => {
+        const report = await runTransition({
+          ...options,
+          carry: ["topics", "comments"],
+        });
+        const board = report.spaces[0];
+        expect(board.additionalBoards).toHaveLength(1);
+        expect(report.counts.topics.carried).toBe(4099);
+        expect(report.viewers.flatMap((v) => v.differences)).toEqual([]);
+        const parent = report.items.find((i) =>
+          i.id === "z-board" && i.status === "carried"
+        )!;
+        const reply = report.items.find((i) => i.id === "a-post")!;
+        expect(parent.instance).toBe(
+          board.additionalBoards[0].installation.instance,
+        );
+        expect(reply.instance).toBe(parent.instance);
+        await reopen(options, report, async (url) => {
+          const client = await connect({ url, server: report.server }, member);
+          try {
+            const index = report.directory!;
+            const listing = destination(index.installations.directory, {
+              verb: "record",
+              view: "spaces",
+            });
+            expect(
+              visible(await readView(client, index.created!.space, listing))
+                .flat().sort(),
+            ).toEqual(
+              [board.address, board.additionalBoards[0].address].sort(),
+            );
+          } finally {
+            await client.close();
+          }
+        });
+      },
+      "A reply",
+      4096,
+    );
+  });
+
+  it("applies a space-wide write grant to the outsider and excludes the wildcard from the directory", async () => {
+    await setup(build, async (options) => {
+      const copy = Deno.makeTempDirSync({ dir: options.controls });
+      for (const file of Object.keys(options.spaces)) {
+        Deno.copyFileSync(join(options.source, file), join(copy, file));
+      }
+      const db = new Database(join(copy, "board.sqlite"));
+      try {
+        db.prepare("UPDATE revision SET data=? WHERE id=?").run(
+          jsonFromFabricValue({
+            value: { [binding.legacy]: "OWNER", "*": "WRITE" },
+          }),
+          "of:" + legacy,
+        );
+      } finally {
+        db.close();
+      }
+      const report = await runTransition({
+        ...options,
+        source: copy,
+        carry: ["topics", "comments"],
+      });
+      expect(
+        report.spaces[0].grants.some((g) =>
+          g.did === "*" && g.role === "WRITE"
+        ),
+      ).toBe(true);
+      expect(report.directory!.grants.map((g) => g.did)).toEqual([owner.did]);
+      expect(report.viewers.find((v) => v.role === "outsider")).toMatchObject({
+        matches: 16,
+        differences: [],
+      });
+      expect(report.spaces[0].left).toBe(true);
     });
   });
 
-  it("T-LIFE-7 preserves every byte at each failure and replays committed events", async () => {
-    await setup(built, async (options, _driver, file) => {
-      const hash = sha256(Deno.readFileSync(file)).toHex();
+  it("keeps integrity evidence on read, write, and verification failures", async () => {
+    await setup(build, async (options) => {
       for (const stage of ["read", "write", "verify"]) {
         const failure = await runTransition({
           ...options,
-          source: file,
+          target: options.target + stage,
           onStep(step) {
             if (stage === step) throw new Error("Injected " + stage);
           },
-        }).catch((error: unknown) => error);
+        }).catch((e: unknown) => e);
         if (!(failure instanceof TransitionFailure)) {
-          throw new Error("Expected failure with source evidence");
+          throw new Error("Expected a guarded failure");
         }
         expect(failure.message).toContain("Injected " + stage);
-        expect(failure.integrity).toEqual([{
-          file: "board.sqlite",
-          before: hash,
-          after: hash,
-        }]);
-        expect(sha256(Deno.readFileSync(file)).toHex()).toBe(hash);
-        expect(Array.from(Deno.readDirSync(options.source), (e) => e.name))
-          .toEqual(["board.sqlite"]);
+        expect(failure.integrity.every((i) => i.before === i.after)).toBe(true);
       }
-      const report = await runTransition(options);
-      expect(report.integrity).toEqual([{
-        file: "board.sqlite",
-        before: hash,
-        after: hash,
-      }]);
-      expect(await runTransition(options)).toEqual(report);
     });
   });
-
   it("T-LIFE-23 verifies frozen bindings and replaces a verified profile root with a stable control", async () => {
     const person = await Identity.fromRaw(
       Uint8Array.fromHex(vectors.seeds[0].ed25519Seed),

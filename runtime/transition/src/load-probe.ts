@@ -1,18 +1,29 @@
-/** Synthetic signed-verb workload for spaces with no releasable Topics. */
+/** Projects current Topic documents into a scratch board with test membership. */
 
+import { join } from "@std/path";
 // deno-lint-ignore no-import-prefix no-external-import -- Same SQLite pin as state-inspector.
 import { Database } from "jsr:@db/sqlite@0.13.0";
 
-import { type FabricValue, taggedHashStringOf } from "@commonfabric/data-model";
+import type { FabricValue } from "@commonfabric/data-model";
 import { jsonFromFabricValue } from "@commonfabric/data-model/codecs";
 import { Identity } from "@commonfabric/identity";
+import {
+  isCfcLabelReference,
+  isReadableStoredCfcEnvelope,
+  storedCfcEnvelopeEntries,
+} from "@commonfabric/memory/v2/cfc-stored-envelope";
 import { aclDocId } from "@commonfabric/memory/acl";
 
-import type { SigningKey } from "../../row-client/src/identity/mod.ts";
-import type { Declaration } from "./source.ts";
-import type { TextSize, ThreadSize } from "./topic-inventory.ts";
+import {
+  spaceDocumentReader,
+  storedSchemaOf,
+} from "@commonfabric/state-inspector";
 
-/** Creates a verifiable binding for an ephemeral viewer of the synthetic DB. */
+import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { type Declaration, immutable, snapshot } from "./source.ts";
+import type { Space } from "./transition.ts";
+
+/** Creates a verifiable binding for an ephemeral rehearsal member. */
 async function bind(key: SigningKey) {
   const person = await Identity.generate();
   const legacy = person.did();
@@ -29,78 +40,24 @@ async function bind(key: SigningKey) {
   };
 }
 
-/** Keeps lengths and exercises ordinary handler trimming and rejection. */
-function text(size: TextSize, index: number) {
-  const fill = String.fromCharCode(97 + index % 26);
-  if (size.blank) return " ".repeat(size.length);
-  if (size.trimmed) return " " + fill.repeat(size.length - 1);
-  return fill.repeat(size.length);
-}
-
-/** Builds an independent public fixture from counts and sizes alone. */
-export async function loadProbe(
-  path: string,
-  threads: ThreadSize[],
-  owner: SigningKey,
-  member: SigningKey,
+/** Writes a separate memory copy without changing any archived checkpoint. */
+function fixture(
+  file: string,
+  populate: (put: (id: string, doc: FabricValue) => void) => void,
 ) {
-  const bindings = await Promise.all([bind(owner), bind(member)]);
-  const legacy = (await Identity.generate()).did();
-  const db = new Database(path);
-  const catalog: Declaration[] = [];
+  const db = new Database(file);
   try {
-    db.exec(`CREATE TABLE revision (branch TEXT, id TEXT, scope_key TEXT,
-    seq INTEGER, op_index INTEGER, op TEXT, data TEXT, commit_seq INTEGER,
-    PRIMARY KEY(branch,id,scope_key,seq,op_index)); BEGIN`);
+    db.exec(
+      "CREATE TABLE revision(branch TEXT,id TEXT,scope_key TEXT,seq INTEGER,op_index INTEGER,op TEXT,data TEXT,commit_seq INTEGER, PRIMARY KEY(branch,id,scope_key,seq,op_index)); BEGIN",
+    );
     const insert = db.prepare(
       "INSERT INTO revision VALUES ('',?,'space',?,0,'set',?,?)",
     );
     let seq = 0;
-    const put = (id: string, doc: FabricValue) =>
-      insert.run(id, ++seq, jsonFromFabricValue(doc), seq);
-    const writer = (kind: string, properties: Record<string, FabricValue>) => {
-      const schema = { type: "object", properties };
-      const schemaHash = taggedHashStringOf(schema);
-      const pattern = "probe-" + kind;
-      catalog.push({ kind, pattern, schemaHash });
-      const cfc = {
-        version: 2,
-        schemaHash,
-        labelMap: {
-          version: 1,
-          entries: [{ path: [], label: { confidentiality: [] } }],
-        },
-      };
-      return (id: string, value: FabricValue) =>
-        put(id, { value, patternIdentity: { identity: pattern }, schema, cfc });
-    };
-    const string = { type: "string" };
-    const author = { type: "object", properties: { name: string } };
-    const topic = writer("topics", {
-      title: string,
-      body: string,
-      createdBy: author,
-    });
-    const comment = writer("comments", { topic: string, body: string, author });
     try {
-      put(aclDocId(legacy), {
-        value: { [bindings[0].legacy]: "OWNER", [bindings[1].legacy]: "READ" },
-      });
-      for (const [i, thread] of threads.entries()) {
-        const id = String(i);
-        topic(id, {
-          title: text(thread.title, i),
-          body: text(thread.body, i),
-          createdBy: { name: text(thread.author, i) },
-        });
-        for (const [j, c] of thread.comments.entries()) {
-          comment(id + "-" + j, {
-            topic: id,
-            body: text(c.body, j),
-            author: { name: text(c.author, j) },
-          });
-        }
-      }
+      populate((id, doc) =>
+        insert.run(id, ++seq, jsonFromFabricValue(doc), seq)
+      );
       db.exec("COMMIT");
     } finally {
       insert.finalize();
@@ -108,5 +65,83 @@ export async function loadProbe(
   } finally {
     db.close();
   }
-  return { catalog, legacy, bindings };
+}
+
+/** Uses fresh identities for the test ACL. No binding is asserted for a source member. */
+export async function corpus(
+  path: string,
+  dir: string,
+  legacy: string,
+  catalog: Declaration[],
+) {
+  const spaces: Record<string, Space> = {};
+  const acl: Record<string, string> = {};
+  for (const role of ["OWNER", "READ"]) {
+    const binding = await bind(new SigningKey());
+    acl[binding.legacy] = role;
+    const file = role + ".sqlite";
+    spaces[file] = {
+      legacy: binding.legacy,
+      home: { binding: "binding" },
+      catalog: [],
+    };
+    fixture(join(dir, file), (put) => put("binding", { value: binding }));
+  }
+  const { rows, acl: original } = snapshot(path, legacy, catalog);
+  const scan = {
+    documents: rows.length,
+    history: 0,
+    topics: 0,
+    comments: 0,
+    inline: 0,
+    missingCarryMap: 0,
+    unmappedLabels: 0,
+    sourceOwners:
+      Object.values(original ?? {}).filter((v) => v === "OWNER").length,
+  };
+  const ids = new Set<string>();
+  for (const row of rows) {
+    scan.history += row.history;
+    if (row.reason === "missing-carry-map") scan.missingCarryMap++;
+    if (
+      row.reason === "unmapped-label" || row.reason === "missing-root-label"
+    ) scan.unmappedLabels++;
+    if (row.kind === "topic-view" && row.reason === "view") ids.add(row.id);
+    if (row.kind === "topics" || row.kind === "comments") {
+      scan[row.kind]++;
+      if (row.id === row.parent) scan.inline++;
+      if (row.document) ids.add(row.id);
+    }
+  }
+  if (!original || !scan.sourceOwners) {
+    throw new Error(
+      "Expected a source member list and owner for the board rehearsal",
+    );
+  }
+  spaces["board.sqlite"] = { legacy, catalog };
+  const db = immutable(path);
+  try {
+    const read = spaceDocumentReader(db);
+    fixture(join(dir, "board.sqlite"), (put) => {
+      put(aclDocId(legacy), { value: acl });
+      for (const id of ids) {
+        if (id === aclDocId(legacy)) throw new Error("Conflicting document");
+        const doc = read(id);
+        if (!doc) throw new Error("Missing current document");
+        const schema = storedSchemaOf(doc, read);
+        if (schema?.ref) ids.add(schema.ref.split("#")[0]);
+        if (isReadableStoredCfcEnvelope(doc.cfc)) {
+          for (const { label } of storedCfcEnvelopeEntries(doc.cfc)) {
+            if (isCfcLabelReference(label) && read(label.$ref)) {
+              ids.add(label.$ref);
+            }
+          }
+        }
+        put(id, doc);
+      }
+    });
+  } finally {
+    db.close();
+  }
+  return { spaces, scan };
 }

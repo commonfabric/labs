@@ -1,32 +1,26 @@
-/** Runs one offline carry list and reports outcomes in dependency order. */
+/** Transitions checkpointed spaces into a fresh, closed signed deployment. */
 
-import { isFabricPlainObject } from "@commonfabric/data-model";
+import { dirname, join, resolve } from "@std/path";
 
-import type { CliRowSession } from "../../cli/lib/row/client.ts";
-import type { SigningKey } from "../../row-client/src/identity/mod.ts";
-import {
-  type Records,
-  transitionIdentities,
-  type TransitionIdentity,
-} from "./identity.ts";
-import {
-  type CarryMap,
-  carryMaps,
-  encodeArguments,
-  project,
-  type Reference,
-} from "./maps.ts";
+import { aclOwner } from "@commonfabric/memory/acl";
+
+import { rowAddress, rowName } from "../../cli/lib/row/address.ts";
+import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { boards } from "./boards.ts";
+import { type Created, directory, type Member } from "./directory.ts";
+import { transitionIdentities, type TransitionIdentity } from "./identity.ts";
+import { carryMaps, encodeArguments } from "./maps.ts";
+import { buildServer, serveDirectory } from "./native.ts";
 import {
   type Declaration,
   guarded,
   type Integrity,
-  type Observer,
   readCopies,
+  snapshot,
   type SourceRow,
 } from "./source.ts";
 import {
   connect,
-  demand,
   destination,
   eventFor,
   type Installation,
@@ -34,73 +28,96 @@ import {
   submit,
 } from "./target.ts";
 import { compareViews, type ViewerResult } from "./verify.ts";
+import { write } from "./write.ts";
 
-/** Each source file has its own deployment and pattern inventory. */
+/** The Home service pins current document coordinates for its principal. */
 export interface Space {
   legacy: string;
-  space: string;
-  catalog: Declaration[];
-  installations: Record<string, Installation>;
+  catalog?: Declaration[];
+  home?: { binding?: string; root?: string };
 }
 
-/** The owner supplies the snapshot inventory and fixes the retry time once. */
-export interface Inventory extends Records {
-  server: string;
-  createdAtMs: number;
+/** Frozen source inventory and the authority of the eventual deployment. */
+export interface Inventory {
   spaces: Record<string, Space>;
-  addresses?: Record<string, string>;
+  authority: string;
+  controls?: string;
 }
 
-/** Optional observers run after a completed step, including during rehearsal. */
-export interface Options extends Inventory, Server {
+/** The complete set of proposed changes to a newly created space. */
+export interface Review {
+  file: string;
+  space: string;
+  members: Member[];
+  temporary: Member[];
+}
+
+/** The server directory must be new. Closed input cancels all grants. */
+export interface Options extends Inventory {
   source: string;
+  target: string;
   carry: readonly string[];
   key: SigningKey;
-  maps?: readonly CarryMap[];
+  confirm: (review: readonly Review[]) => boolean | Promise<boolean>;
   rehearsal?: boolean;
   topicLimit?: number;
-  viewers?: readonly SigningKey[];
+  compiled?: Awaited<ReturnType<typeof buildServer>>;
   onBusy?: (ms: number) => void;
-  onDocument?: Observer;
-  onPhase?: (phase: "scan" | "commit" | "compare") => void;
   onStep?: (step: "read" | "write" | "verify") => void;
 }
 
-/** Itemized evidence retains source coordinates and receipts, never event data. */
+/** A source coordinate and the creation receipt or reason for omission. */
 export type Item = Omit<SourceRow, "document" | "history"> & {
-  status: "carried" | "skipped" | "refused";
+  status: "carried" | "refused" | "skipped";
   count: number;
-  clientEventId?: string;
   targetId?: string;
+  clientEventId?: string;
   instance?: string;
   planHash?: string;
-  relation?: number;
-  allocations?: string[];
+  recipient?: string;
 };
 
-/** Totals count excluded history revisions individually. */
 interface Counts {
   carried: number;
   skipped: number;
   refused: number;
+  explicit: number;
+  spaceGoverned: number;
+  missingCarryMap: number;
   unmappedLabels: number;
   incompatible: number;
   reasons: Record<string, number>;
 }
 
-/** JSON report suitable for comparing rehearsals and reviewing omissions. */
+type Admin = Awaited<ReturnType<typeof directory>>;
+interface SpaceResult {
+  file: string;
+  reason?: string;
+  omitted: { legacy: string; reason: string }[];
+  created?: Created;
+  installations: Record<string, Installation>;
+  grants: Awaited<ReturnType<Admin["membership"]>>[];
+  revoked: string[];
+  left: boolean;
+  address?: string;
+  additionalBoards: { address: string; installation: Installation }[];
+}
+
+/** Report of the closed deployment, including each temporary viewer check. */
 export interface Report {
   issuer: string;
+  server: string;
   rehearsal: boolean;
-  carry: readonly string[];
   integrity: Integrity[];
   identities: TransitionIdentity[];
+  principalMap: Record<string, string>;
+  spaces: SpaceResult[];
+  directory?: SpaceResult;
   items: Item[];
   counts: Record<string, Counts>;
   viewers: ViewerResult[];
 }
 
-/** Aggregates the same per-item reasons shown in the detailed report. */
 function totals(items: Item[], carry: readonly string[]) {
   const counts: Record<string, Counts> = Object.create(null);
   const bucket = (kind: string) =>
@@ -108,284 +125,481 @@ function totals(items: Item[], carry: readonly string[]) {
       carried: 0,
       skipped: 0,
       refused: 0,
+      explicit: 0,
+      spaceGoverned: 0,
+      missingCarryMap: 0,
       unmappedLabels: 0,
       incompatible: 0,
       reasons: Object.create(null),
     };
   carry.forEach(bucket);
   for (const item of items) {
-    const current = bucket(item.kind);
-    current[item.status] += item.count;
+    const c = bucket(item.kind);
+    c[item.status] += item.count;
+    if (item.status === "carried") {
+      if (item.label === "space-governed") c.spaceGoverned++;
+      else c.explicit++;
+    }
     if (item.reason) {
-      current.reasons[item.reason] = (current.reasons[item.reason] ?? 0) +
-        item.count;
-      if (["missing-label", "unmapped-label"].includes(item.reason)) {
-        current.unmappedLabels++;
+      c.reasons[item.reason] = (c.reasons[item.reason] ?? 0) + item.count;
+      if (item.reason === "missing-carry-map") c.missingCarryMap++;
+      if (["unmapped-label", "missing-root-label"].includes(item.reason)) {
+        c.unmappedLabels++;
       }
-      if (item.reason === "incompatible") current.incompatible++;
+      if (item.reason === "incompatible") c.incompatible++;
     }
   }
   return counts;
 }
 
-/** Carries a single snapshot in dependency order on one writer session. */
-async function write(
-  options: Options,
-  session: CliRowSession,
-  rows: SourceRow[],
-  identities: Map<string, TransitionIdentity>,
-) {
-  const maps = new Map((options.maps ?? carryMaps).map((m) => [m.kind, m]));
-  const destinations = new Map<string, ReturnType<typeof destination>>();
-  const known = new Set<string>();
-  const topics = new Map<
-    string,
-    Map<string, Reference & { instance: string }>
-  >();
-  const items: Item[] = [];
-  let selectedTopics = 0;
-  rows.sort((a, b) =>
-    Number(!!maps.get(a.kind)?.afterTopics) -
-    Number(!!maps.get(b.kind)?.afterTopics)
-  );
-  for (const row of rows) {
-    const { document, history, ...address } = row;
-    const { file, kind, id } = row;
-    if (history) {
-      items.push({
-        ...address,
-        count: history,
-        status: "skipped",
-        reason: "history",
-      });
-    }
-    const item: Item = { ...address, status: "skipped", count: 1 };
-    items.push(item);
-    if (item.reason) continue;
-    const map = maps.get(kind);
-    if (!map || !options.carry.includes(kind)) {
-      item.reason = "not-listed";
-      continue;
-    }
-    if (
-      kind === "topics" && options.topicLimit !== undefined &&
-      selectedTopics++ >= options.topicLimit
-    ) {
-      item.reason = "limit";
-      continue;
-    }
-    const config = options.spaces[file];
-    const installation = config.installations[kind];
-    if (!Object.hasOwn(config.installations, kind) || !installation) {
-      item.reason = "no-installation";
-      continue;
-    }
-    const key = JSON.stringify([file, kind]);
-    let target = destinations.get(key);
-    if (!target) {
-      target = destination(installation, map);
-      destinations.set(key, target);
-    }
-    if (!target.verb) {
-      item.reason = "missing-verb";
-      continue;
-    }
-    const relations = [...target.verb.effects.creates];
-    if (
-      !relations.length || (relations.length > 1 && !target.site) ||
-      (kind === "topics" && relations.length !== 1)
-    ) {
-      item.reason = "ambiguous-creation";
-      continue;
-    }
-    let args;
-    try {
-      const value = document?.value;
-      if (
-        kind === "comments" && isFabricPlainObject(value) &&
-        value.removedAt !== undefined
-      ) {
-        item.reason = "retracted";
-        continue;
-      }
-      const projected = project(map, value, {
-        identities,
-        addresses: options.addresses ?? {},
-        topic: (parent) => {
-          const ref = topics.get(file)?.get(parent);
-          return ref?.instance === installation.instance ? ref : undefined;
-        },
-      });
-      if (projected.reason) {
-        item.reason = projected.reason;
-        continue;
-      }
-      args = encodeArguments(
-        map.arguments(projected.fields, projected.topic),
-        target.plan,
-        target.verb.argumentRowType,
-      );
-    } catch {
-      item.reason = "incompatible";
-      continue;
-    }
-    if (!known.has(key)) {
-      await demand(session, config.space, target);
-      known.add(key);
-    }
-    const event = eventFor(
-      row,
-      config.space,
-      target,
-      args,
-      options.createdAtMs,
-    );
-    item.clientEventId = event.clientEventId;
-    item.instance = target.instance;
-    item.planHash = target.planHash;
-    const outcome = await submit(session, event, options.onBusy);
-    if (outcome.kind !== "committed") {
-      item.status = "refused";
-      item.reason = "reason" in outcome ? outcome.reason.class : outcome.kind;
-      continue;
-    }
-    const minted = outcome.minted.filter((m) =>
-      !target.site || m.site === target.site
-    );
-    if (minted.length !== 1 || minted[0].id === id) {
-      item.reason = "unresolved-commit";
-      item.allocations = outcome.minted.map((m) => m.id);
-      continue;
-    }
-    item.status = "carried";
-    item.targetId = minted[0].id;
-    if (kind === "topics") {
-      item.relation = relations[0];
-      const byId = topics.get(file) ?? new Map();
-      byId.set(id, {
-        id: item.targetId,
-        relation: item.relation,
-        instance: target.instance,
-      });
-      topics.set(file, byId);
-    }
-    options.onStep?.("write");
-  }
-  return items;
+function empty(file: string): SpaceResult {
+  return {
+    file,
+    omitted: [],
+    installations: Object.create(null),
+    additionalBoards: [],
+    grants: [],
+    revoked: [],
+    left: false,
+  };
 }
 
-/** Performs the same ordinary server writes during rehearsal and cutover. */
-export async function runTransition(options: Options): Promise<Report> {
-  const { result, integrity } = await guarded(options.source, async (paths) => {
-    const maps = options.maps ?? carryMaps;
-    const kinds = new Set(maps.map((m) => m.kind));
+/** Drops unresolved subjects before testing for an owner. */
+function members(
+  config: Space,
+  copy: ReturnType<typeof snapshot>,
+  identities: Map<string, TransitionIdentity>,
+  result: SpaceResult,
+  issuer: string,
+) {
+  const members: Member[] = [];
+  const { acl } = copy;
+  if (config.home || acl && aclOwner(acl, config.legacy) === config.legacy) {
+    result.reason = "home";
+  } else if (!acl) result.reason = "missing-member-list";
+  else {
+    for (const [legacy, role] of Object.entries(acl)) {
+      const person = identities.get(legacy);
+      const did = legacy === "*" && role !== "OWNER"
+        ? "*"
+        : person && "did" in person
+        ? person.did
+        : undefined;
+      if (!role || !did || did === issuer) {
+        result.omitted.push({
+          legacy,
+          reason: person && "reason" in person
+            ? person.reason
+            : "invalid-member",
+        });
+        continue;
+      }
+      if (members.some((m) => m.did === did)) {
+        result.reason = "conflicting-members";
+        continue;
+      }
+      members.push({ did, role });
+    }
+    if (!members.some((m) => m.role === "OWNER")) {
+      result.reason = "no-carried-owner";
+    }
+  }
+  return members;
+}
+
+type Build = Awaited<ReturnType<typeof buildServer>>;
+type Session = Awaited<ReturnType<typeof connect>>;
+
+interface Job {
+  file: string;
+  config: Space;
+  path: string;
+  copy: ReturnType<typeof snapshot>;
+  result: SpaceResult;
+  list: Member[];
+  viewers: { key: SigningKey; member?: Member }[];
+  groups: { items: Item[]; installations: Record<string, Installation> }[];
+}
+
+/** Creates and installs each selected application once in this space. */
+async function install(admin: Admin, job: Job, build: Build, options: Options) {
+  const { carry, authority } = options;
+  const { result, file, list, viewers } = job;
+  const created = result.created = await admin.create();
+  for (const map of carryMaps) {
     if (
-      !Number.isSafeInteger(options.createdAtMs) || options.createdAtMs < 0 ||
-      !options.carry.length || kinds.size !== maps.length ||
-      options.viewers?.length === 0 ||
-      (options.topicLimit !== undefined &&
-        (!options.rehearsal || !Number.isSafeInteger(options.topicLimit) ||
-          options.topicLimit < 1)) ||
-      options.carry.some((kind) =>
-        maps.filter((m) => m.kind === kind && m.label === "public").length !== 1
-      )
-    ) throw new Error("Invalid carry selection or event time");
-    options.onPhase?.("scan");
-    const { copies, principals } = readCopies(
+      !carry.includes(map.kind) ||
+      result.installations[map.pattern]
+    ) continue;
+    result.installations[map.pattern] = await admin.install(
+      created,
+      build.patterns[map.pattern],
+    );
+  }
+  result.address = rowName(
+    rowAddress("cf://" + authority + "/" + created.did),
+    Object.values(result.installations)[0].instance,
+  );
+  return {
+    file,
+    space: created.did,
+    members: list,
+    temporary: viewers.flatMap((v) =>
+      v.member ? [{ did: v.key.did, role: v.member.role }] : []
+    ),
+  };
+}
+
+/** Only the independent directory survives under transition ownership. */
+async function publishDirectory(
+  admin: Admin,
+  session: Session,
+  jobs: Job[],
+  build: Build,
+  authority: string,
+) {
+  const index = empty("carried-spaces");
+  const created = index.created = await admin.create();
+  const installation = index.installations.directory = await admin
+    .install(created, build.patterns.directory);
+  index.address = rowName(
+    rowAddress("cf://" + authority + "/" + created.did),
+    installation.instance,
+  );
+  const target = destination(installation, {
+    verb: "record",
+    view: "spaces",
+  });
+  for (const { result, list } of jobs) {
+    if (!result.address) continue;
+    for (
+      const address of [
+        result.address,
+        ...result.additionalBoards.map((b) => b.address),
+      ]
+    ) {
+      for (const { did } of list) {
+        if (did === "*") continue;
+        const args = encodeArguments(
+          [address, did],
+          target.plan,
+          target.verb!.argumentRowType,
+        );
+        const event = eventFor(
+          {
+            file: result.file,
+            id: did,
+            kind: "directory",
+            history: 0,
+            scope: "space",
+          },
+          created.space,
+          target,
+          args,
+          Date.now(),
+        );
+        const outcome = await submit(session, event);
+        if (
+          outcome.kind !== "committed" ||
+          outcome.minted.length !== 1
+        ) throw new Error("Directory publication failed");
+      }
+    }
+  }
+
+  return index;
+}
+
+/** Checks fresh source projections while each generated principal has its role. */
+async function checkSpace(
+  admin: Admin,
+  server: Server,
+  job: Job,
+  options: Options,
+  identities: Map<string, TransitionIdentity>,
+  checks: ViewerResult[],
+) {
+  const { key } = options;
+  const { path, config, result, viewers, list } = job;
+  const created = result.created;
+  if (!created) return;
+  for (const member of list) {
+    result.grants.push(await admin.membership(created, member));
+  }
+  const current = snapshot(path, config.legacy, config.catalog);
+
+  for (const viewer of viewers) {
+    const temporary = viewer.member
+      ? { role: viewer.member.role, did: viewer.key.did }
+      : undefined;
+    if (temporary) {
+      result.grants.push(
+        await admin.membership(created, temporary),
+      );
+    }
+    try {
+      let summary: ViewerResult | undefined;
+      for (const group of job.groups) {
+        const comparison = await compareViews(
+          server,
+          created.space,
+          group.items,
+          current.rows,
+          identities,
+          group.installations,
+          key.did,
+          viewer.key,
+          viewer.member,
+          current.acl,
+        );
+        if (!summary) {
+          summary = comparison;
+          checks.push(summary);
+        } else {
+          summary.matches += comparison.matches;
+          for (const diff of comparison.differences) {
+            summary.differences.push(diff);
+          }
+          for (const id of comparison.unchecked) summary.unchecked.push(id);
+        }
+      }
+      options.onStep?.("verify");
+    } finally {
+      if (temporary) {
+        await admin.membership(created, temporary, true);
+        result.revoked.push(temporary.did);
+      }
+    }
+  }
+  await admin.leave(created);
+  result.left = true;
+}
+
+/** Refuses an archive location even through a symlinked parent. */
+function outsideArchive(dir: string) {
+  if (
+    Deno.realPathSync(dir).split("/").some((p) =>
+      p.toLowerCase() === "cf-snapshots"
+    )
+  ) {
+    throw new Error("Use a destination outside the archive");
+  }
+}
+
+/** Finishes all application writes before asking for any membership change. */
+async function populate(
+  server: Server,
+  target: string,
+  build: Build,
+  options: Options,
+  jobs: Job[],
+  identities: Map<string, TransitionIdentity>,
+  people: Map<string, Member>,
+) {
+  const { authority, key } = options;
+  // Keep the exact client plans after the temporary compiler directory is removed.
+  const patterns: Build["patterns"] = Object.create(null);
+  for (const [name, pattern] of Object.entries(build.patterns)) {
+    const plan = join(target, name + ".plan");
+    Deno.copyFileSync(pattern.plan, plan);
+    patterns[name] = { ...pattern, plan };
+  }
+  const pinned = { ...build, patterns };
+  const session = await connect(server, key);
+  const items: Item[] = [];
+  const checks: ViewerResult[] = [];
+  const review: Review[] = [];
+  let index: SpaceResult | undefined;
+  try {
+    const admin = await directory(session, key);
+    try {
+      for (const job of jobs) {
+        const { copy, result } = job;
+        if (!result.reason) {
+          review.push(await install(admin, job, pinned, options));
+        }
+        const volumes = result.created && options.carry.includes("topics")
+          ? boards(copy.rows, options.topicLimit)
+          : [copy.rows];
+        for (const [i, rows] of volumes.entries()) {
+          let installations = result.installations;
+          if (i > 0 && result.created) {
+            const installation = await admin.instantiate(
+              result.created,
+              installations.topics,
+            );
+            const address = rowName(
+              rowAddress("cf://" + authority + "/" + result.created.did),
+              installation.instance,
+            );
+            result.additionalBoards.push({ address, installation });
+            installations = { topics: installation };
+          }
+          const batch = await write(
+            options,
+            session,
+            rows,
+            identities,
+            result.created?.space ?? "",
+            installations,
+            result.reason,
+          );
+          job.groups.push({ items: batch, installations });
+          for (const item of batch) items.push(item);
+        }
+      }
+      if (review.length) {
+        index = await publishDirectory(
+          admin,
+          session,
+          jobs,
+          pinned,
+          authority,
+        );
+        const created = index.created!;
+        review.push({
+          file: index.file,
+          space: created.did,
+          members: [...people.values()],
+          temporary: [],
+        });
+        if (
+          !await options.confirm(structuredClone(review))
+        ) throw new Error("Membership review canceled");
+        for (const member of people.values()) {
+          index.grants.push(await admin.membership(created, member));
+        }
+      }
+      for (const job of jobs) {
+        await checkSpace(
+          admin,
+          server,
+          job,
+          options,
+          identities,
+          checks,
+        );
+      }
+    } finally {
+      await admin.close();
+    }
+  } finally {
+    await session.close();
+  }
+  return { items, checks, index };
+}
+
+/** Runs the mandatory comparison before removing temporary roles and leaving. */
+export async function runTransition(options: Options): Promise<Report> {
+  const { source, key, carry, authority } = options;
+  if (
+    !carry.length || carry.some((k) => !carryMaps.some((m) => m.kind === k)) ||
+    !authority ||
+    rowAddress("cf://" + authority + "/" + key.did).space !== key.did ||
+    (options.topicLimit !== undefined &&
+      (!options.rehearsal || !Number.isSafeInteger(options.topicLimit) ||
+        options.topicLimit < 1))
+  ) throw new Error("Invalid transition inventory");
+  const target = resolve(options.target);
+  outsideArchive(dirname(target));
+  if (options.controls) outsideArchive(options.controls);
+  const { result, integrity } = await guarded(source, async (paths) => {
+    const { copies, bindings, profiles, principals } = readCopies(
       options,
       paths,
-      options.onDocument,
     );
-    options.onPhase?.("commit");
     options.onStep?.("read");
-    const identities = await transitionIdentities(options, principals);
-    const session = await connect(options, options.key);
-    let items: Item[];
+    const identities = await transitionIdentities({
+      bindings,
+      profiles,
+      controls: options.controls,
+    }, principals);
+    const principalMap = Object.fromEntries(
+      [...identities.values()].flatMap((p) =>
+        "did" in p ? [[p.legacy, p.did]] : []
+      ),
+    );
+    const people = new Map<string, Member>();
+    const spaces: SpaceResult[] = [];
+    const jobs: Job[] = [...copies].map(([file, copy], i) => {
+      const result = empty(file);
+      spaces.push(result);
+      const config = options.spaces[file];
+      const list = members(config, copy, identities, result, key.did);
+      const viewers: { key: SigningKey; member?: Member }[] = [];
+      if (!result.reason) {
+        for (const member of list) {
+          if (member.did !== "*") {
+            people.set(member.did, { did: member.did, role: "READ" });
+          }
+          if (!viewers.some((v) => v.member?.role === member.role)) {
+            viewers.push({ key: new SigningKey(), member });
+          }
+        }
+        viewers.push({ key: new SigningKey() });
+      }
+      return {
+        file,
+        config,
+        path: paths[i],
+        copy,
+        result,
+        list,
+        viewers,
+        groups: [],
+      };
+    });
+    const dir = Deno.makeTempDirSync();
     try {
-      items = await write(
-        options,
-        session,
-        [...copies.values()].flatMap((c) => c.rows),
-        identities,
+      const build = options.compiled ?? await buildServer(dir, true);
+      const signers = jobs.flatMap((job) => job.viewers.map((v) => v.key.did));
+      return await serveDirectory(
+        target,
+        build.binary,
+        key.did,
+        signers,
+        jobs.filter((j) => !j.result.reason).length + 1,
+        async (server) => {
+          const { items, checks, index } = await populate(
+            server,
+            target,
+            build,
+            options,
+            jobs,
+            identities,
+            people,
+          );
+          return {
+            issuer: key.did,
+            server: server.server,
+            rehearsal: !!options.rehearsal,
+            identities: [...identities.values()],
+            principalMap,
+            spaces,
+            directory: index,
+            items,
+            counts: totals(items, carry),
+            viewers: checks,
+          };
+        },
       );
     } finally {
-      await session.close();
+      Deno.removeSync(dir, { recursive: true });
     }
-    options.onPhase?.("compare");
-    const viewers = options.viewers
-      ? await compareViews(options, paths, items, identities)
-      : [];
-    return {
-      issuer: options.key.did,
-      rehearsal: !!options.rehearsal,
-      carry: options.carry,
-      identities: [...identities.values()],
-      items,
-      counts: totals(items, options.carry),
-      viewers,
-    };
+  });
+  // The owner decides whether to start this configuration after reading the report.
+  const config = JSON.parse(Deno.readTextFileSync(join(target, "server.json")));
+  config.principals = [
+    key.did,
+    ...(result.directory?.grants.map((g) => g.did) ?? []),
+  ];
+  Deno.writeTextFileSync(join(target, "open.json"), JSON.stringify(config), {
+    createNew: true,
   });
   return { ...result, integrity };
 }
 
-/** Reopens the copies and new sessions without invoking any verbs. */
-export async function verifyTransition(options: Options, report: Report) {
-  const { result, integrity } = await guarded(options.source, async (paths) => {
-    if (report.issuer !== options.key.did) {
-      throw new Error("Different transition principal");
-    }
-    const { principals } = readCopies(options, paths);
-    const identities = await transitionIdentities(options, principals, {
-      readOnly: true,
-    });
-    return await compareViews(options, paths, report.items, identities);
-  });
-  if (
-    integrity.length !== report.integrity.length ||
-    integrity.some((item, index) =>
-      item.file !== report.integrity[index]?.file ||
-      item.before !== report.integrity[index]?.after
-    )
-  ) throw new Error("Different source snapshot");
-  return { viewers: result, integrity };
-}
-
-/** Provides an operator summary and the coordinates of each decision. */
+/** Renders source integrity, omissions, grants, and parity evidence. */
 export function formatReport(report: Report) {
-  const lines = [
-    (report.rehearsal ? "Rehearsal" : "Transition") + " by " + report.issuer,
-    ...report.integrity.map((r) =>
-      JSON.stringify(r.file) + " SHA-256 " + r.before + " → " + r.after
-    ),
-  ];
-  for (const [kind, c] of Object.entries(report.counts)) {
-    lines.push(
-      JSON.stringify(kind) + " — " + c.carried + " carried, " + c.skipped +
-        " skipped, " + c.refused + " refused, " + c.unmappedLabels +
-        " unmatched labels, " + c.incompatible + " incompatible values",
-    );
-  }
-  for (const item of report.items) {
-    const name = JSON.stringify([item.file, item.scope, item.id]);
-    lines.push(
-      "  " + name + " × " + item.count + " " + item.status + " " +
-        (item.reason ?? item.targetId),
-    );
-  }
-  for (const identity of report.identities) {
-    lines.push(
-      JSON.stringify(identity.legacy) + " → " +
-        ("did" in identity ? identity.did : identity.reason),
-    );
-  }
-  for (const viewer of report.viewers) {
-    lines.push(
-      viewer.viewer + " — " + viewer.matches + " matches, " +
-        viewer.differences.length + " differences",
-    );
-    for (const diff of viewer.differences) {
-      lines.push("  " + JSON.stringify(diff));
-    }
-  }
-  return lines.join("\n");
+  return JSON.stringify(report, null, 2);
 }

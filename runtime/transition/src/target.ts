@@ -22,15 +22,15 @@ import {
   parseDid,
   type SigningKey,
 } from "../../row-client/src/identity/mod.ts";
-import type { CarryMap } from "./maps.ts";
+
 import type { SourceRow } from "./source.ts";
 
 /** The client uses the same executable bytes as the installed ordinary client. */
 export interface Installation {
   instance: string;
   plan: string;
-  view?: string;
-  site?: string;
+  lineage: string;
+  planHash: string;
 }
 
 /** A signed deployment with a pinned identity. */
@@ -40,26 +40,27 @@ export interface Server {
 }
 
 /** Resolves a verb's handler and view from the executable, pinned by digest. */
-export function destination(installation: Installation, map: CarryMap) {
+export function destination(
+  installation: Installation,
+  map: { verb: string; view: string },
+) {
   const bytes = Deno.readFileSync(installation.plan);
   const plan = decodeExecutablePlan(bytes);
-  const verb = [...plan.interface.verbs.values()].find((v) =>
+  const entry = [...plan.interface.verbs].find(([, v]) =>
     v.name.current === map.verb
   );
   const outputs = [...plan.interface.outputs];
-  const view = outputs.find(([, v]) =>
-    v.name.current === (installation.view ?? map.view)
-  )?.[0];
-  const demand = view ?? outputs[0]?.[0] ??
-    [...plan.interface.queries.keys()][0];
+  const view = outputs.find(([, v]) => v.name.current === map.view)?.[0];
+  if (sha256(bytes).toHex() !== installation.planHash) {
+    throw new Error("Installed plan changed");
+  }
   return {
     instance: installation.instance,
-    planHash: sha256(bytes).toHex(),
-    verb,
+    planHash: installation.planHash,
+    verb: entry?.[1],
+    verbId: entry?.[0],
     plan,
     view,
-    demand,
-    site: installation.site,
   };
 }
 
@@ -82,23 +83,6 @@ export async function connect(server: Server, key: SigningKey) {
 
 type Destination = ReturnType<typeof destination>;
 
-/** Releases the target instance to this session before its first event. */
-export async function demand(
-  session: CliRowSession,
-  space: string,
-  target: Destination,
-) {
-  if (target.demand === undefined) throw new Error("No exported view");
-  await session.subscribe(space, target.instance, target.demand, {
-    parameters: new Uint8Array(),
-    window: { cursor: new Uint8Array(), count: 0 },
-  });
-  const description = await session.describe(space, target.instance);
-  if (description.planHash !== target.planHash) {
-    throw new Error("Installed plan differs from the carry map");
-  }
-}
-
 /** A stable retry scope includes both the source address and the actual arguments. */
 export function eventFor(
   row: SourceRow,
@@ -109,12 +93,13 @@ export function eventFor(
 ): EventMessage {
   if (!target.verb) throw new TypeError("Missing exported verb");
   const { instance, planHash } = target;
-  const handler = target.verb.handler;
+  const handler = target.verbId!;
   const key = [
     row.file,
     row.scope,
     row.id,
     row.kind,
+    row.index,
     row.fingerprint,
     space,
     instance,
@@ -168,31 +153,20 @@ function wireType(type: StructuralType): StructuralType {
   return type;
 }
 
-/** Requires an exhaustive projection for field comparison. */
-export async function readDelivery(
-  session: CliRowSession,
-  space: string,
-  target: Destination,
-) {
-  const delivery = await readWindow(session, space, target, 65536);
-  if (delivery.hasMore) {
-    throw new Error("Incomplete or mismatched verification view");
-  }
-  return delivery;
-}
-
 /** Reads and decodes a bounded window of the pinned projection. */
 export async function readWindow(
   session: CliRowSession,
   space: string,
   target: Destination,
   count: number,
+  cursor = new Uint8Array(),
 ) {
   const { instance, planHash, view } = target;
   if (view === undefined) throw new Error("Missing verification view");
   const first = await session.subscribe(space, instance, view, {
     parameters: new Uint8Array(),
-    window: { cursor: new Uint8Array(), count },
+    once: true,
+    window: { cursor, count },
   });
   const description = await session.describe(space, instance);
   const wire: Described = {
@@ -215,23 +189,33 @@ export async function readView(
   space: string,
   target: Destination,
 ) {
-  const delivery = await readDelivery(session, space, target);
   const rows = new Map<string, ReadonlyMap<number, ResultValue>>();
-  for (const edit of delivery.edits) {
-    if (edit.kind === "place") rows.set(edit.id, new Map());
-    if (edit.kind !== "update") continue;
-    const columns = [...edit.fields.values()];
-    const record = columns[0]?.value;
-    if (columns.length === 1 && record?.kind === "record") {
-      rows.set(edit.id, record.fields);
-    } else {
-      rows.set(
-        edit.id,
-        new Map(
-          columns.flatMap((c) => c?.value ? [[c.field.id, c.value]] : []),
-        ),
-      );
+  let cursor = new Uint8Array();
+  for (;;) {
+    const delivery = await readWindow(session, space, target, 256, cursor);
+    const before = rows.size;
+    for (const edit of delivery.edits) {
+      if (edit.kind === "place") {
+        cursor = Uint8Array.fromHex(edit.id);
+        rows.set(edit.id, new Map());
+      }
+      if (edit.kind !== "update") continue;
+      const columns = [...edit.fields.values()];
+      const record = columns[0]?.value;
+      if (columns.length === 1 && record?.kind === "record") {
+        rows.set(edit.id, record.fields);
+      } else {
+        rows.set(
+          edit.id,
+          new Map(
+            columns.flatMap((c) => c?.value ? [[c.field.id, c.value]] : []),
+          ),
+        );
+      }
+    }
+    if (!delivery.hasMore) return rows;
+    if (rows.size === before) {
+      throw new Error("Nonadvancing verification window");
     }
   }
-  return rows;
 }
