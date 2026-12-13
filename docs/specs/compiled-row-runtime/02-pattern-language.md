@@ -688,7 +688,7 @@ a checker of its own, by the rules of this section.
   | A tuple of fixed length | `Record`, with its positions as fields |
   | `T[]`, `readonly T[]`, and `Array<T>` over a value type | `Array` |
   | `T \| undefined`, and an optional property | `Optional` |
-  | A union of records that share one property, typed in each record as a different string literal | `Union`, tagged by that property |
+  | A union of records that share one property, the _tag_, typed in each record as a string literal or a union of string literals, with no literal in two records | `Union`, tagged by that property, with one member for each literal |
   | An interface (LANG-8), as the type of a value | `Row` |
   | An array of a row type, in declared state or as an input | `Collection` |
   | `Writable<T>` | `FieldRef` |
@@ -709,7 +709,8 @@ a checker of its own, by the rules of this section.
   `object`, `symbol`, and a class.
 - **LANG-101.** A type alias and an interface, generic or not, are
   expanded where they are used, and an interface that extends another has
-  the fields of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
+  the fields of both. A union that names another union has the members
+  of both. `Partial`, `Required`, `Readonly`, `Pick`, and `Omit`
   over a record or a row type, with their keys written as string literals,
   are computed by their definitions. `A & B`, where each operand is a
   record type or a row type, is the record type with the fields of both,
@@ -789,7 +790,9 @@ a checker of its own, by the rules of this section.
   another value.
 - **LANG-107.** `value.name` is typed by the type of `value`: it is a
   field of a record or a row, or a member the language's table lists for
-  that type (PLAN-5). An operator is typed by the standard library table's
+  that type (PLAN-5). Of a tagged union that has not been narrowed, an
+  expression reads the tag and each field that every member declares
+  with one type. An operator is typed by the standard library table's
   row for the types of its operands. The target of a call is a function
   the bundle declares, an export of the authoring module, a member of the
   table, or a pattern reference (LANG-70). A pattern's own function has
@@ -902,6 +905,7 @@ Each exclusion has a replacement in the language or outside it.
 | Module-level variables that change | A function has no state outside its arguments | A field with a scope type |
 | A property name computed from a value | Fields are known when the pattern is compiled | A collection of rows with a field to look up by; a local `Map` |
 | `any`, unresolved types, unchecked casts, non-null assertions | Every value has a static type | A declared type and a decode at the boundary; narrowing |
+| `never`, and a union whose records are told apart by a nested field or by a field that one of them forbids | A union has one tag, on its own records | A tag on the union's records; an optional field that the handler empties in the same event |
 | A key built from strings, numbers, or principals | The system mints identity | A reference; a lookup among rows the code may read |
 | A list encoded in a string | Arrays and records are in the language | An array |
 | A numeric identifier for a relation, a field, or a label class | The system assigns them | Nothing. The compiler derives them. |
@@ -1103,9 +1107,12 @@ implementation plan sets out.
   field its expected type lacks; an array assigned to a mutable array of
   a wider element type; a read after a narrowing was ended by an
   assignment, by a write, and by a call of a helper that writes; an
-  overload declaration; and `enum`. The accepted
-  fixtures include an intersection of two records, which has the plan
-  type of the interface that extends both, and a pattern declared by its
+  overload declaration; `never`; a union of records told apart only by
+  a field nested in each; and `enum`. The accepted fixtures include an
+  intersection of two records, which has the plan type of the interface
+  that extends both, a tagged union one of whose members has two
+  literals as its tag, narrowed by each literal and read for a field
+  every member declares before any narrowing, and a pattern declared by its
   function's parameter, whose outputs have the type of the function's
   result. Each accepted fixture passes plain evaluation.
 - **T-LANG-22. Verb references.** A host applies a kind and binds, as one
