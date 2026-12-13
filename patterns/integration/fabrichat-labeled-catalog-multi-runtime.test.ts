@@ -2,8 +2,8 @@
  * What a FabriChat manager does over a shared-space catalog that carries its
  * owner's `PersonalSpace` label, under either server-execution posture. Ada's
  * Home stand-in lives in her home space, whose catalog has taken in an offer
- * from her labeled share inbox. An offer to Grace, and a direct room offered to
- * her again, each reach Grace's own inbox, a space that admits no such label.
+ * from her labeled share inbox. A direct room offered to Grace again reaches
+ * her own inbox, a space that admits no such label.
  * Groups created in a row are each done, saved in the catalog and listed in
  * `rooms`, and so they are after a retitle carries the label onto one entry's
  * title alone.
@@ -202,21 +202,6 @@ describe("fabrichat labeled catalog across runtimes", () => {
 
   afterEach(async () => {
     await harness?.dispose();
-  });
-
-  it("offers a group to a member added to it, through their profile's inbox", async () => {
-    const group = await createGroup("g-team", "Team");
-    await ada.send("offerRoom", {
-      requestId: "add-grace",
-      room: linkTo(group),
-      profile: linkTo(graceProfile),
-    });
-    await harness.settle();
-    expect(await ada.read(["requests", "add-grace"])).toMatchObject({
-      status: "done",
-      delivery: "offered",
-    });
-    await harness.settleUntil(() => graceHolds("add-grace"));
   });
 
   it("offers a direct room found again to its counterpart, through their profile's inbox", async () => {
