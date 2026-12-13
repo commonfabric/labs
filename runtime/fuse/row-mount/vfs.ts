@@ -12,13 +12,16 @@ import {
   type Described,
   type EventMessage,
   type EventOutcome,
+  FrameWriter,
   type InterfaceExport,
   type ReasonClass,
   type RowDelivery,
+  type SourceBundle,
 } from "@commonfabric/row-client/protocol";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
 import { parseDid } from "../../row-client/src/identity/mod.ts";
+import { journal, type Write } from "./journal.ts";
 import { MountError, MountSession, type RowPeer } from "./peer.ts";
 import { argumentsFor, json, visible } from "./values.ts";
 
@@ -31,6 +34,8 @@ interface Row {
   label?: Bytes;
   fields: Map<number, Column>;
 }
+// Each row can require a placement and an update within the wire edit limit.
+const pageSize = 16384;
 const encoder = new TextEncoder();
 const labelName = "user.cf.label";
 const errors = {
@@ -74,10 +79,7 @@ class View {
   error?: MountError;
   apply(packet: RowDelivery, first: boolean, changed: (id: string) => void) {
     if (this.error && !first) return;
-    if (packet.hasMore) {
-      this.error = new MountError("EFBIG");
-      return;
-    }
+
     this.error = undefined;
     if (first) {
       for (const id of this.rows.keys()) changed(id);
@@ -111,12 +113,25 @@ class View {
 }
 
 type FileNode = { kind: "file"; text: string; label?: string };
-type Node = FileNode | { kind: "directory"; entries: string[] } | {
+/** A source read pins both the other modules and the revision guard. */
+type SourceFile = {
+  kind: "source";
+  text: string;
+  space: string;
+  instance: string;
+  module: string;
+  bundle: SourceBundle;
+  revision?: bigint;
+};
+type Node = FileNode | SourceFile | { kind: "link"; text: string } | {
+  kind: "directory";
+  entries: string[];
+} | {
   kind: "verb";
   target: Target;
   verb: InterfaceExport & { kind: "verb" };
 };
-type Pending = { event: EventMessage; path: string; handle: bigint };
+type Pending = { event: Write; path: string; handle: bigint };
 function directory(entries: string[]): Node {
   return { kind: "directory", entries };
 }
@@ -128,12 +143,24 @@ export interface MountOptions {
   reopen?: () => Promise<RowPeer>;
   invalidate?: (path: string) => void;
   clientEventId?: () => string;
+  /** Private state for startup recovery. */
+  journalDirectory?: string;
 }
 
 /** Each instance belongs to exactly one principal, deployment, and session scope. */
 export class RowMountVfs {
   readonly #options: MountOptions;
   readonly #binding: string;
+  readonly #journal?: ReturnType<typeof journal>;
+  readonly #pins = new Map<
+    bigint,
+    { path: string; revision?: bigint; instance: string }
+  >();
+  readonly #sources = new Map<
+    string,
+    { revision?: bigint; instance: string }
+  >();
+  readonly #recovered = new Map<string, { did: string; result: unknown }>();
   readonly #unsettled = new Map<string, Pending>();
   readonly #outcomes = new Map<bigint, Map<string, EventOutcome>>();
   readonly #views = new Map<string, Promise<View>>();
@@ -147,6 +174,16 @@ export class RowMountVfs {
   constructor(peer: RowPeer, options: MountOptions) {
     this.#options = options;
     this.#binding = peer.binding;
+    if (options.journalDirectory) {
+      this.#journal = journal(options.journalDirectory, peer.binding);
+      for (const record of this.#journal.load()) {
+        const did = record.path.split("/")[1];
+        if (
+          options.spaces.includes(did) &&
+          parseDid(did)?.toHex() === record.event.space
+        ) this.#unsettled.set(record.event.clientEventId, record);
+      }
+    }
     this.#bootstrap = peer.bootstrap;
     this.#session = new MountSession(peer, () => this.#reset());
   }
@@ -154,6 +191,41 @@ export class RowMountVfs {
   /** Stable event IDs available for explicit recovery. */
   get unsettled() {
     return Array.from(this.#unsettled.keys());
+  }
+
+  /** Reconciles interrupted invocations by query. Saves use their own
+   * idempotent receipt index and must repeat the identical guarded bundle. */
+  async recover() {
+    for (const [id, pending] of this.#unsettled) {
+      const { event, path } = pending;
+      const did = path.split("/")[1];
+      try {
+        this.#check(did);
+        if (event.kind === "save") {
+          await this.#settle(pending);
+          continue;
+        }
+        const state = await this.#session.outcome(event);
+        this.#check(did);
+        if (state.kind === "found") {
+          const receipt = { ...state.outcome, clientEventId: id };
+          this.#record(pending, receipt);
+          this.#recovered.set(id, { did, result: receipt });
+        } else {
+          this.#recovered.set(id, {
+            did,
+            result: { ...state, createdAtMs: event.createdAtMs },
+          });
+        }
+      } catch (error) {
+        if (!(error instanceof MountError)) throw error;
+        if (!this.#unsettled.has(id)) continue;
+        this.#recovered.set(id, {
+          did,
+          result: error.outcome ?? { kind: "unsettled", error: error.code },
+        });
+      }
+    }
   }
 
   /** Replaces only a connection with identical authority and read bounds. */
@@ -177,6 +249,7 @@ export class RowMountVfs {
   /** Drops receipts associated with a closed file handle. */
   release(handle: bigint) {
     this.#outcomes.delete(handle);
+    this.#pins.delete(handle);
   }
 
   /** Lists only entries accessible to this session. */
@@ -201,14 +274,32 @@ export class RowMountVfs {
         }
       }
     }
-    return { mode: node.kind === "verb" ? 0o100600 : 0o100400, size };
+    return {
+      mode: node.kind === "link" ? 0o120500 : node.kind === "verb" ||
+          node.kind === "source" && node.revision !== undefined
+        ? 0o100600
+        : 0o100400,
+      size,
+    };
   }
 
   /** Reads one row, output, or the last receipt for this handle. */
   async read(path: string, handle = 0n) {
     const node = await this.#node(path);
     if (node.kind === "directory") throw new MountError("EISDIR");
+    if (node.kind === "source") {
+      const pin = { instance: node.instance, revision: node.revision };
+      this.#sources.set(path, pin);
+      if (handle) this.#pins.set(handle, { path, ...pin });
+    }
     return this.#text(node, path, handle);
+  }
+
+  /** Returns the canonical address carried by a reference field. */
+  async readlink(path: string) {
+    const node = await this.#node(path);
+    if (node.kind !== "link") throw new MountError("EINVAL");
+    return node.text;
   }
 
   /** Lists attributes only on delivered values. */
@@ -229,8 +320,35 @@ export class RowMountVfs {
   /** Sends exactly one event and returns the byte count only on commitment. */
   async write(path: string, input: string | Bytes, handle = 0n) {
     const node = await this.#node(path);
-    if (node.kind !== "verb") throw new MountError("EROFS");
     const bytes = typeof input === "string" ? encoder.encode(input) : input;
+    if (node.kind === "source") {
+      const pin = this.#pins.get(handle);
+      const source = pin?.path === path ? pin : this.#sources.get(path) ?? node;
+      if (source.revision === undefined) throw new MountError("EROFS");
+      if (
+        source.instance !== node.instance || source.revision !== node.revision
+      ) throw new MountError("EAGAIN");
+      const modules = new Map(node.bundle.modules);
+      modules.set(node.module, bytes.slice());
+      const event: Write = {
+        kind: "save",
+        requestId: 1,
+        clientEventId: this.#id(),
+        space: node.space,
+        bundle: {
+          entry: node.bundle.entry,
+          modules,
+          lock: node.bundle.lock,
+        },
+        lockMode: "update",
+        condition: { kind: "expectedRevision", revision: source.revision },
+      };
+      await this.#submit({ path, handle, event });
+      this.#sources.delete(path);
+      this.#pins.delete(handle);
+      return bytes.length;
+    }
+    if (node.kind !== "verb") throw new MountError("EROFS");
     const { verb, target } = node;
     let args: Bytes;
     try {
@@ -241,9 +359,7 @@ export class RowMountVfs {
     } catch {
       throw new MountError("EINVAL");
     }
-    const clientEventId = this.#options.clientEventId?.() ??
-      crypto.getRandomValues(new Uint8Array(16)).toHex();
-    if (this.#unsettled.has(clientEventId)) throw new MountError("EAGAIN");
+    const clientEventId = this.#id();
     const event: EventMessage = {
       kind: "event",
       clientEventId,
@@ -256,7 +372,20 @@ export class RowMountVfs {
       dependencies: [],
       sessionValues: new Uint8Array(),
     };
-    const pending = { path, handle, event };
+    await this.#submit({ path, handle, event });
+    return bytes.length;
+  }
+
+  #id() {
+    return this.#options.clientEventId?.() ??
+      crypto.getRandomValues(new Uint8Array(32)).toHex();
+  }
+
+  async #submit(pending: Pending) {
+    const { event, path } = pending;
+    const { clientEventId } = event;
+    if (this.#unsettled.has(clientEventId)) throw new MountError("EAGAIN");
+    this.#journal?.put(path, event);
     this.#unsettled.set(clientEventId, pending);
     const session = this.#session;
     try {
@@ -269,7 +398,6 @@ export class RowMountVfs {
       // One reconnect per write. A second loss leaves the original event for recovery.
       await this.retry(clientEventId);
     }
-    return bytes.length;
   }
 
   /** Re-establishes the session identifier before resending the original message. */
@@ -280,6 +408,7 @@ export class RowMountVfs {
     const did = pending.path.split("/")[1];
     await this.#ensureConnected();
     this.#check(did);
+    if (event.kind === "save") return await this.#settle(pending);
     const found = await this.#session.resolve(
       this.#address(did, event.instance),
     );
@@ -322,6 +451,8 @@ export class RowMountVfs {
 
   #reset() {
     this.#views.clear();
+
+    this.#recovered.clear();
     this.#seeds.clear();
     this.#outcomes.clear();
     for (const space of this.#options.spaces) {
@@ -334,21 +465,53 @@ export class RowMountVfs {
     path: string,
     handle: bigint,
   ) {
-    if (node.kind === "file") return node.text;
+    if (node.kind !== "verb") return node.text;
     return json(
       this.#outcomes.get(handle)?.get(node.target.instance + path) ?? null,
     );
   }
 
-  async #settle({ event, path, handle }: Pending) {
+  #finish(id: string) {
+    this.#journal?.remove(id);
+    this.#unsettled.delete(id);
+  }
+
+  async #settle(pending: Pending) {
+    const { event, path } = pending;
+    if (event.kind === "save") {
+      const { result } = await this.#session.save(event);
+      if (result.kind !== "busy") this.#finish(event.clientEventId);
+      const did = path.split("/")[1];
+      this.#recovered.set(event.clientEventId, { did, result });
+      if (result.kind !== "accepted") {
+        throw new MountError(
+          result.kind === "busy"
+            ? "EAGAIN"
+            : result.kind === "refused"
+            ? "EACCES"
+            : result.kind === "fault"
+            ? "EIO"
+            : "EINVAL",
+        );
+      }
+      const outcome = { ...result.outcome, clientEventId: event.clientEventId };
+      checkOutcome(outcome);
+      this.#options.invalidate?.(path);
+      return outcome;
+    }
     const response = await this.#session.invoke(event);
-    if (response.kind !== "busy") this.#unsettled.delete(event.clientEventId);
+    this.#record(pending, response);
+    checkOutcome(response);
+    return response;
+  }
+
+  #record({ event, path, handle }: Pending, response: EventOutcome) {
+    if (event.kind !== "event") throw new MountError("EIO");
+    if (response.kind !== "busy") this.#finish(event.clientEventId);
     const receipts = this.#outcomes.get(handle) ??
       new Map<string, EventOutcome>();
     receipts.set(event.instance + path, response);
     this.#outcomes.set(handle, receipts);
-    checkOutcome(response);
-    return response;
   }
 
   #address(did: string, id?: string) {
@@ -381,6 +544,8 @@ export class RowMountVfs {
       ? { kind: "spaceInstance" as const }
       : name === "~root"
       ? { kind: "root" as const }
+      : name && /^cfrow1:[a-f0-9]{64}$/.test(name)
+      ? { kind: "row" as const, id: Uint8Array.fromHex(name.slice(7)) }
       : name
       ? { kind: "name" as const, name }
       : null;
@@ -413,6 +578,8 @@ export class RowMountVfs {
     const canonical = parseAddressStrict(found.canonical);
     if (
       found.space !== digest || canonical.space !== did ||
+      entity?.kind === "row" &&
+        (found.canonical !== address || found.entity !== entity.id.toHex()) ||
       canonical.authority.host !== this.#options.authority.host ||
       canonical.authority.port !== this.#options.authority.port
     ) throw new MountError("EIO");
@@ -468,27 +635,89 @@ export class RowMountVfs {
             ? path
             : path + "/" + this.#address(did, id).split("/").at(-1),
         );
-      ready = this.#session.subscribe({
-        space: target.space,
-        instance: target.instance,
-        view: entry.id,
-      }, (message, id) => {
-        if (message.kind === "refusal") {
-          if (message.reason === "refused") this.#deny(did);
-          this.#views.delete(key);
-          view.error = new MountError(
-            message.reason === "busy" ? "EAGAIN" : "EACCES",
-          );
-          return;
-        }
-        const packet = decodeRows(message, id, target.description);
-        if (packet.instance !== target.instance || packet.view !== entry.id) {
-          throw new MountError("EIO");
-        }
-        view.apply(packet, message.kind === "first", changed);
-      }).then(() => view, (err) => {
+      const session = this.#session;
+      const subscriptions = new Set<number>();
+      const reset = () => {
         this.#views.delete(key);
-        throw err;
+        for (const id of subscriptions) session.unsubscribe(id);
+        view.error = new MountError("EAGAIN");
+        this.#options.invalidate?.(path);
+      };
+      // One live window per page. A change can move the next boundary, so
+      // discard a paged image as a unit before exposing any mixed positions.
+      const load = async () => {
+        let cursor: Bytes = new Uint8Array();
+        let position: string | undefined;
+        let paged = false;
+        do {
+          const after = cursor;
+          cursor = new Uint8Array();
+          let initial = true;
+          await session.subscribe(
+            { space: target.space, instance: target.instance, view: entry.id },
+            (message, id) => {
+              subscriptions.add(id);
+              if (message.kind === "refusal") {
+                reset();
+                if (message.reason === "refused") {
+                  this.#deny(did);
+                  view.error = new MountError("EACCES");
+                }
+                return;
+              }
+              const packet = decodeRows(message, id, target.description);
+              if (
+                packet.instance !== target.instance || packet.view !== entry.id
+              ) {
+                throw new MountError("EIO");
+              }
+              if (!initial && (paged || packet.hasMore)) {
+                reset();
+                return;
+              }
+              const baseline = initial;
+              if (initial) {
+                if (message.kind !== "first") throw new MountError("EIO");
+                initial = false;
+                const current = json(message.positions);
+                if (position !== undefined && current !== position) {
+                  reset();
+                  return;
+                }
+                position = current;
+                const count = new Set(packet.edits.flatMap((e) =>
+                  e.kind === "place" || e.kind === "update" ? [e.id] : []
+                )).size;
+                if (packet.hasMore || count >= pageSize) {
+                  paged = true;
+                  const last = packet.edits.findLast((e) =>
+                    e.kind === "place"
+                  ) ?? packet.edits.findLast((e) =>
+                    e.kind === "update"
+                  );
+                  if (!last || view.rows.has(last.id)) {
+                    throw new MountError("EIO");
+                  }
+                  cursor = Uint8Array.fromHex(last.id);
+                }
+              }
+              view.apply(
+                packet,
+                message.kind === "first" && !after.length,
+                changed,
+              );
+              if (!baseline && view.rows.size >= pageSize) reset();
+            },
+            pageSize,
+            after,
+          );
+          if (view.error) throw view.error;
+        } while (cursor.length);
+        return view;
+      };
+      ready = load().catch((error) => {
+        reset();
+        throw error;
       });
       this.#views.set(key, ready);
     }
@@ -550,7 +779,7 @@ export class RowMountVfs {
       return directory(spaces);
     }
     const parts = path.split("/").slice(1);
-    if (!path.startsWith("/") || parts.length > 4 || !parts.every(safe)) {
+    if (!path.startsWith("/") || !parts.every(safe)) {
       throw new MountError("ENOENT");
     }
     const [did, name, exportName, rowName] = parts;
@@ -582,20 +811,107 @@ export class RowMountVfs {
           !(error instanceof MountError && error.code === "ENOENT" &&
             this.#bootstrap?.spaceId === parseDid(did)?.toHex())
         ) throw error;
-        return directory(["~root"]);
+        names.delete("~space");
+      }
+      if ([...this.#recovered.values()].some((v) => v.did === did)) {
+        names.add("~outcomes");
       }
       return directory([...names]);
+    }
+    if (name === "~outcomes") {
+      await this.#target(did);
+      if (parts.length > 3) throw new MountError("ENOENT");
+      if (!exportName) {
+        return directory(
+          [...this.#recovered].filter(([, v]) => v.did === did).map(([id]) =>
+            id
+          ),
+        );
+      }
+      const item = this.#recovered.get(exportName);
+      if (item?.did !== did) throw new MountError("ENOENT");
+      return { kind: "file", text: json(item.result) };
     }
     const target = await this.#target(did, name);
     if (!("description" in target)) throw new MountError("EIO");
     if (!exportName) {
-      return directory(target.description.exports.map((e) => e.name));
+      const entries = target.description.exports.map((e) => e.name);
+      if (name !== "~space" && !entries.includes("~source")) {
+        entries.push("~source");
+      }
+      return directory(entries);
     }
     const entry = target.description.exports.find((e) => e.name === exportName);
-    if (!entry) throw new MountError("ENOENT");
+    if (!entry && exportName === "~source" && name !== "~space") {
+      const { bundle, revision } = await this.#session.source(
+        target.space,
+        target.description.planHash,
+      );
+      const module = parts.slice(3).join("/");
+      const bytes = bundle.modules.get(module);
+      if (bytes) {
+        return {
+          kind: "source",
+          text: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+            .decode(bytes),
+          bundle,
+          module,
+          revision,
+          instance: target.instance,
+          space: target.space,
+        };
+      }
+      const prefix = module ? module + "/" : "";
+      const names = new Set<string>();
+      for (const key of bundle.modules.keys()) {
+        if (key.startsWith(prefix)) {
+          names.add(key.slice(prefix.length).split("/")[0]);
+        }
+      }
+      if (!names.size) throw new MountError("ENOENT");
+      return directory([...names].sort(utf8Compare));
+    }
+    if (!entry || parts.length > 5) throw new MountError("ENOENT");
     if (entry.kind === "verb") {
       if (rowName) throw new MountError("ENOTDIR");
       return { kind: "verb", target, verb: entry };
+    }
+    if (name === "~space" && entry.kind === "query" && entry.name === "row") {
+      if (!rowName) return directory([]);
+      if (!/^cfrow1:[0-9a-f]{64}$/.test(rowName) || parts.length !== 4) {
+        throw new MountError("ENOENT");
+      }
+      const id = rowName.slice(7);
+      const found = await this.#session.resolve(this.#address(did, id));
+      if (
+        found.target.kind !== "row" || found.space !== target.space ||
+        found.entity !== id || found.canonical !== this.#address(did, id)
+      ) throw new MountError("ENOENT");
+      const args = new FrameWriter("payload");
+      args.u32(1);
+      args.u8(5);
+      args.blob(Uint8Array.fromHex(id));
+      const result = new View();
+      await this.#session.subscribe(
+        { space: target.space, instance: target.instance, view: entry.id },
+        (message, subId) => {
+          if (message.kind !== "first") {
+            return;
+          }
+          const packet = decodeRows(message, subId, target.description);
+          if (packet.instance !== target.instance || packet.view !== entry.id) {
+            throw new MountError("EIO");
+          }
+          result.apply(packet, true, () => {});
+        },
+        1,
+        new Uint8Array(),
+        args.finish(),
+        true,
+      );
+      const row = result.rows.get(id);
+      if (!row) throw new MountError("ENOENT");
+      return this.#file(did, row, result);
     }
     const view = await this.#view(
       did,
@@ -617,15 +933,33 @@ export class RowMountVfs {
       };
     }
     if (!rowName) {
-      return directory(
-        Array.from(
-          view.rows.keys(),
-          (id) => this.#address(did, id).split("/").at(-1)!,
-        ),
-      );
+      const names: string[] = [];
+      for (const [id, row] of view.rows) {
+        const file = "cfrow1:" + id;
+        names.push(file);
+        if ([...row.fields.values()].some((c) => c.value?.kind === "ref")) {
+          names.push(file + ".links");
+        }
+      }
+      return directory(names);
     }
-    const row = view.rows.get(rowName.slice(7));
-    if (!row || !rowName.startsWith("cfrow1:")) throw new MountError("ENOENT");
+    const match = /^cfrow1:([a-f0-9]{64})(\.links)?$/.exec(rowName);
+    const row = match && view.rows.get(match[1]);
+    if (!match || !row) throw new MountError("ENOENT");
+    if (match[2]) {
+      const links = new Map<string, string>();
+      for (const { field, value } of row.fields.values()) {
+        if (value?.kind === "ref" && safe(field.name)) {
+          links.set(field.name, this.#address(did, value.value));
+        }
+      }
+      if (!links.size) throw new MountError("ENOENT");
+      if (!parts[4]) return directory([...links.keys()]);
+      const text = links.get(parts[4]);
+      if (!text) throw new MountError("ENOENT");
+      return { kind: "link", text };
+    }
+    if (parts.length > 4) throw new MountError("ENOTDIR");
     return this.#file(did, row, view);
   }
 }

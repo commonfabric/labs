@@ -5,15 +5,18 @@ import {
   type Bytes,
   decodeClientMessage,
   decodeDescription,
+  decodeOutcomeQuery,
   decodeResolution,
   encodeDescription,
   encodeMessage,
   encodeResolution,
+  encodeSettled,
   type EventMessage,
   type EventOutcome,
   FrameReader,
   FrameWriter,
   type InterfaceExport,
+  type SavePattern,
   type SubscribeMessage,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -87,18 +90,18 @@ const exportsFor = (id: string): InterfaceExport[] =>
       result: { kind: "scalar", name: "unit" },
     }];
 
-function ids(sub: SubscribeMessage) {
+function ids(sub: SubscribeMessage, more = false) {
   const w = new FrameWriter("payload");
   w.u32(sub.subId);
   w.bytes(Uint8Array.fromHex(sub.instance!));
   w.bytes(Uint8Array.fromHex(plan));
   w.u32(sub.view);
-  w.bool(false);
+  w.bool(more);
   return w.finish();
 }
 
 /** A packet-scoped label class is defined once and reused by every column. */
-function rows(values: string[], delta = false) {
+function rows(values: string[], delta = false, reference = false, row = first) {
   const w = new FrameWriter("payload");
   w.u32(delta ? 1 : 0);
   if (delta) w.u8(3);
@@ -108,7 +111,7 @@ function rows(values: string[], delta = false) {
   w.u32(values.length);
   for (const [index, text] of values.entries()) {
     w.u8(2);
-    w.bytes(Uint8Array.fromHex(index ? second : first));
+    w.bytes(Uint8Array.fromHex(index ? second : row));
     w.bool(true);
     w.u32(0);
     if (!index) w.blob(Uint8Array.of(171));
@@ -117,8 +120,13 @@ function rows(values: string[], delta = false) {
     w.bool(true);
     w.bool(false);
     w.bool(true);
-    w.u8(4);
-    w.text(text);
+    if (reference) {
+      w.u8(6);
+      w.bytes(Uint8Array.fromHex(second));
+    } else {
+      w.u8(4);
+      w.text(text);
+    }
     w.u32(1);
     w.u32(0);
     w.u32(0);
@@ -127,7 +135,49 @@ function rows(values: string[], delta = false) {
 }
 
 /** A binary peer whose event delivery and settlement can be separated. */
-function setup(binding = "owner", reopen?: () => Promise<RowPeer>) {
+function setup(
+  binding = "owner",
+  reopen?: () => Promise<RowPeer>,
+  options: {
+    journalDirectory?: string;
+    pages?: boolean;
+    links?: boolean;
+    source?: boolean;
+  } = {},
+) {
+  const saves: SavePattern[] = [];
+  const queries: string[] = [];
+  let revision = 9n;
+  const pages: Bytes[] = [];
+  const source = new TextEncoder();
+  const modules = new Map([["main.ts", source.encode("import './src/a.ts';")], [
+    "src/a.ts",
+    source.encode("export default 1;"),
+  ]]);
+  const exports = (id: string): InterfaceExport[] => {
+    const list = exportsFor(id);
+    if (options.links) {
+      const fields = [{
+        ...record("other").fields[0],
+        type: { kind: "reference" as const, rowType: 1 },
+      }];
+      list.push({
+        ...common,
+        id: 5,
+        name: "links",
+        kind: "view",
+        rows: { kind: "record", fields },
+      }, {
+        ...common,
+        id: 6,
+        name: "row",
+        kind: "query",
+        parameters: fields,
+        rows: record("title"),
+      });
+    }
+    return list;
+  };
   let seq = 0n;
   let send: (bytes: Bytes) => void, close: () => void;
   const subscriptions = new Map<number, SubscribeMessage>();
@@ -143,11 +193,37 @@ function setup(binding = "owner", reopen?: () => Promise<RowPeer>) {
       close();
     },
     send(bytes) {
+      if (bytes[5] === 24) {
+        const request = decodeOutcomeQuery(bytes);
+        queries.push(request.clientEventId);
+        send(encodeSettled({
+          kind: "settled",
+          requestId: request.requestId,
+          seq: ++seq,
+          state: {
+            kind: "found",
+            outcome: {
+              ...committed,
+              clientEventId: request.clientEventId,
+              kind: "committed",
+              positions,
+              generation: 1n,
+              minted: [],
+              result: { kind: "withheld" },
+            },
+          },
+        }));
+        return;
+      }
       if (bytes[5] === 20) {
         const request = decodeResolution(bytes);
         if (request.kind !== "resolve") throw new Error();
         const { entity } = parseAddressStrict(request.address);
-        const id = entity?.kind === "spaceInstance" ? admin : instance;
+        const id = entity?.kind === "spaceInstance"
+          ? admin
+          : entity?.kind === "row"
+          ? entity.id.toHex()
+          : instance;
         send(
           encodeResolution({
             kind: "resolved",
@@ -162,7 +238,9 @@ function setup(binding = "owner", reopen?: () => Promise<RowPeer>) {
                 space,
                 entity: id,
                 canonical: request.address,
-                target: entity
+                target: entity?.kind === "row" && id === second
+                  ? { kind: "row" }
+                  : entity
                   ? { kind: "instance", lineage, plan }
                   : { kind: "space" },
               },
@@ -180,28 +258,88 @@ function setup(binding = "owner", reopen?: () => Promise<RowPeer>) {
             requestId: request.requestId,
             lineage,
             planHash: plan,
-            exports: exportsFor(request.instance),
+            exports: exports(request.instance),
           }),
         );
         return;
       }
       const m = decodeClientMessage(bytes);
-      if (m.kind === "event") sent.resolve(m);
+      if (m.kind === "source") {
+        send(encodeMessage({
+          kind: "bundle",
+          requestId: m.requestId,
+          revision,
+          seq: ++seq,
+          result: {
+            kind: "found",
+            planHash: plan,
+            entry: "main.ts",
+            modules,
+            bundleHash: plan,
+            compilerVersion: "fixture",
+            lock: source.encode("{}"),
+          },
+        }));
+      } else if (m.kind === "save") {
+        saves.push(m);
+        send(encodeMessage({
+          kind: "saved",
+          requestId: m.requestId,
+          seq: ++seq,
+          clientEventId: m.clientEventId,
+          result: saves.length > 1 ? { kind: "refused" } : {
+            kind: "accepted",
+            diagnostics: [],
+            lock: empty,
+            planHash: plan,
+            subPlanHashes: [],
+            outcome: {
+              kind: "committed",
+              requestId: m.requestId,
+              generation: 1n,
+              positions,
+              minted: [],
+              result: { kind: "value", value: { kind: "unit" } },
+            },
+          },
+        }));
+      } else if (m.kind === "event") sent.resolve(m);
       else if (m.kind === "subscribe") {
         subscriptions.set(m.view, m);
+        if (options.pages) pages.push(m.window.cursor);
+        const more = options.pages && pages.length === 1;
+        const page = () => {
+          const writer = new FrameWriter("payload");
+          const offset = (pages.length - 1) * m.window.count;
+          const n = Math.min(m.window.count, 65537 - offset);
+          for (const v of [0, 1, 1, 0, n]) writer.u32(v);
+          for (let i = 0; i < n; i++) {
+            writer.u8(1);
+            writer.u32(offset + i);
+            writer.bytes(new Uint8Array(28));
+            writer.u32(i);
+          }
+          return writer.finish();
+        };
         send(encodeMessage({
           kind: "first",
           seq: ++seq,
           subId: m.subId,
           requestId: m.requestId,
-          identifiers: ids(m),
+          identifiers: ids(m, more),
           positions,
           plans: empty,
           labels: empty,
           supportRows: empty,
-          rows: rows(
-            m.view === 1 ? ["orders"] : m.view === 2 ? ["one", "two"] : ["2"],
-          ),
+          rows: options.pages
+            ? page()
+            : m.view === 5
+            ? rows(["other"], false, true)
+            : m.view === 6
+            ? rows(["hidden"], false, false, second)
+            : rows(
+              m.view === 1 ? ["orders"] : m.view === 2 ? ["one", "two"] : ["2"],
+            ),
         }));
       } else throw new Error("Unexpected request");
     },
@@ -211,7 +349,10 @@ function setup(binding = "owner", reopen?: () => Promise<RowPeer>) {
     spaces: [did],
     authority: { host: "example.test", port: null },
     invalidate: (path) => invalidated.push(path),
-    clientEventId: () => "ab",
+    journalDirectory: options.journalDirectory,
+    clientEventId: options.source || options.journalDirectory
+      ? undefined
+      : () => "ab",
   });
   function settle(outcome: EventOutcome) {
     send(
@@ -275,6 +416,11 @@ function setup(binding = "owner", reopen?: () => Promise<RowPeer>) {
     peer,
     mount,
     sent: sent.promise,
+    saves,
+    queries,
+    pages,
+    subscriptions,
+    advance: () => revision++,
     settle,
     update,
     revoke,
@@ -291,6 +437,105 @@ const committed: EventOutcome = {
 };
 
 describe("RowMountVfs", () => {
+  it("follows continuation cursors across 65,537 rows", async () => {
+    const { mount, pages } = setup("owner", undefined, { pages: true });
+    const result = await mount.readdir(view);
+    expect(result.length).toBe(65537);
+    expect(pages.map((p) => p.toHex())).toEqual([
+      "",
+      ...[16383, 32767, 49151, 65535].map((i) => result[i].slice(7)),
+    ]);
+    expect(new Set(result).size).toBe(65537);
+  });
+
+  it("resolves a reference link and queries the referenced row outside its view", async () => {
+    const { mount, subscriptions } = setup("owner", undefined, { links: true });
+    const links = base + "/links/cfrow1:" + first + ".links";
+    const path = links + "/other";
+    expect(await mount.readdir(links)).toEqual(["other"]);
+    expect((await mount.getattr(path)).mode).toBe(0o120500);
+    expect(await mount.readlink(path)).toBe(
+      "cf://example.test/" + did + "/cfrow1:" + second,
+    );
+    expect(await mount.read(prefix + "/~space/row/cfrow1:" + second)).toBe(
+      '{"title":"hidden"}',
+    );
+    expect(subscriptions.get(6)!.once).toBe(true);
+    const args = new FrameReader(subscriptions.get(6)!.parameters, "payload");
+    expect([args.u32(), args.u8(), args.blob().toHex()]).toEqual([
+      1,
+      5,
+      second,
+    ]);
+    args.end();
+  });
+
+  it("saves the full source at the revision read and reports stale and refused writes", async () => {
+    const { mount, saves, advance } = setup("owner", undefined, {
+      source: true,
+    });
+    const root = base + "/~source";
+    const path = root + "/src/a.ts";
+    expect(await mount.readdir(root)).toEqual(["main.ts", "src"]);
+    expect(await mount.readdir(prefix + "/cfrow1:" + instance + "/~source"))
+      .toEqual(["main.ts", "src"]);
+    expect(await mount.read(path)).toBe("export default 1;");
+    const text = "export default 2;";
+    expect(await mount.write(path, text)).toBe(text.length);
+    expect(saves[0].condition).toEqual({
+      kind: "expectedRevision",
+      revision: 9n,
+    });
+    expect(saves[0].clientEventId).toHaveLength(64);
+    expect(new TextDecoder().decode(saves[0].bundle.modules.get("src/a.ts")))
+      .toBe(text);
+    expect(saves[0].bundle.modules.has("main.ts")).toBe(true);
+    expect(saves[0].bundle.lock).toEqual(new TextEncoder().encode("{}"));
+    await mount.read(path, 1n);
+    advance();
+    await expect(mount.write(path, text)).rejects.toThrow("EAGAIN");
+    await mount.read(path, 2n);
+    await expect(mount.write(path, text, 1n)).rejects.toThrow("EAGAIN");
+    expect(saves.length).toBe(1);
+    await mount.read(path);
+    await expect(mount.write(path, text)).rejects.toThrow("EACCES");
+    expect(saves[1].condition).toEqual({
+      kind: "expectedRevision",
+      revision: 10n,
+    });
+  });
+
+  it("recovers from disk by outcome query under the original authority without another event", async () => {
+    const journalDirectory = await Deno.makeTempDir();
+    try {
+      const start = (binding = "owner") =>
+        setup(binding, undefined, { journalDirectory });
+      const original = start();
+      const write = original.mount.write(verb, '{"title":"durable"}');
+      const event = await original.sent;
+      original.mount.close();
+      await expect(write).rejects.toThrow("EAGAIN");
+      expect(start("other").mount.unsettled).toEqual([]);
+      const restored = start();
+      expect(restored.mount.unsettled).toEqual([event.clientEventId]);
+      await restored.mount.recover();
+      expect(restored.queries).toEqual([event.clientEventId]);
+      expect(JSON.parse(await restored.mount.read(verb)).kind).toBe(
+        "committed",
+      );
+      expect(
+        JSON.parse(
+          await restored.mount.read(
+            prefix + "/~outcomes/" + event.clientEventId,
+          ),
+        ).kind,
+      ).toBe("committed");
+      expect(start().mount.unsettled).toEqual([]);
+    } finally {
+      await Deno.remove(journalDirectory, { recursive: true });
+    }
+  });
+
   it("projects resolved names, views, label evidence, outputs and verb permissions", async () => {
     const { mount } = setup();
     expect(await mount.readdir("/")).toEqual([did]);
@@ -300,8 +545,14 @@ describe("RowMountVfs", () => {
       "all",
       "total",
       "add",
+      "~source",
     ]);
-    expect(await mount.readdir(base)).toEqual(["all", "total", "add"]);
+    expect(await mount.readdir(base)).toEqual([
+      "all",
+      "total",
+      "add",
+      "~source",
+    ]);
     expect(await mount.readdir(view)).toEqual([
       "cfrow1:" + first,
       "cfrow1:" + second,
@@ -473,8 +724,9 @@ describe("RowMountVfs", () => {
     expect(mount.unsettled).toEqual([]);
   });
 
-  it("delivers a refused verb as EACCES through the low-level FUSE callbacks", async () => {
-    const { mount, sent, settle } = setup();
+  it("returns a canonical link and a refused verb through low-level FUSE callbacks", async () => {
+    const { mount, sent, settle } = setup("owner", undefined, { links: true });
+    const link = Promise.withResolvers<string>();
     const replies: number[] = [];
     const done = Promise.withResolvers<void>();
     const unused = (): never => {
@@ -499,28 +751,42 @@ describe("RowMountVfs", () => {
       fuse_reply_attr: unused,
       fuse_reply_buf: unused,
       fuse_reply_open: unused,
-      fuse_reply_readlink: unused,
+      fuse_reply_readlink(_req, target) {
+        link.resolve(new TextDecoder().decode(target ?? undefined));
+        return 0;
+      },
       fuse_reply_create: unused,
       fuse_reply_xattr: unused,
       fuse_reply_none: unused,
       fuse_add_direntry: unused,
     });
-    let ino = 1n;
     const encoder = new TextEncoder();
-    for (const name of [did, "orders", "add"]) {
-      entry = Promise.withResolvers<bigint>();
-      handlers.lookup(
-        null,
-        ino,
-        Deno.UnsafePointer.of(encoder.encode(name + "\0")),
-      );
-      ino = await Promise.race([
-        entry.promise,
-        done.promise.then((): never => {
-          throw new Error("Lookup failed with errno " + replies[0]);
-        }),
-      ]);
+    async function lookup(...names: string[]) {
+      let ino = 1n;
+      for (const name of [did, "orders", ...names]) {
+        entry = Promise.withResolvers<bigint>();
+        handlers.lookup(
+          null,
+          ino,
+          Deno.UnsafePointer.of(encoder.encode(name + "\0")),
+        );
+        ino = await Promise.race([
+          entry.promise,
+          done.promise.then((): never => {
+            throw new Error("Lookup failed with errno " + replies[0]);
+          }),
+        ]);
+      }
+      return ino;
     }
+    handlers.readlink(
+      null,
+      await lookup("links", "cfrow1:" + first + ".links", "other"),
+    );
+    expect(await Promise.race([link.promise, done.promise])).toBe(
+      "cf://example.test/" + did + "/cfrow1:" + second + "\0",
+    );
+    const ino = await lookup("add");
     const data = encoder.encode('{"title":"refuse"}');
     handlers.write(
       null,

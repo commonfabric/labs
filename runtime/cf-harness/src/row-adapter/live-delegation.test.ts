@@ -7,6 +7,7 @@ import {
   decodeRows,
   decodeSpaceMessage,
   encodeSpaceMessage,
+  FrameWriter,
   genesisSigningBytes,
   spaceArguments,
   spaceVerbs,
@@ -384,7 +385,287 @@ async function job(client: Adapter) {
   return Uint8Array.from(branch);
 }
 
+/** Runs the application tests against a newly created directory space. */
+async function withRoot(
+  run: (
+    url: string,
+    server: string,
+    key: SigningKey,
+    second: SigningKey,
+    directory: { space: string; entity: string },
+  ) => Promise<void>,
+) {
+  const key = new SigningKey();
+  await withDirectory(key, async (url, server) => {
+    const { space } = await create(url, server, key);
+    await run(url, server, key, new SigningKey(), { space, entity: "~root" });
+  });
+}
+
 describe("live-delegation", () => {
+  it("installs and revises source under an owner delegation with no read ceiling", async () => {
+    const issuer = new SigningKey();
+    await withDirectory(issuer, async (url, server) => {
+      const directory = await create(url, server, issuer);
+      const { agent, policy } = delegate(issuer, new SigningKey(), directory);
+      const admin = await connectRowAdapter(
+        url,
+        { ...agent, readBound: undefined },
+        server,
+        policy,
+      );
+      try {
+        const entry = "main.tsx";
+        const source =
+          `import {pattern,type PatternState,UI} from "@commonfabric/pattern-language";
+export const Page = pattern((s: PatternState<{}>) => ({[UI]: <p>Hello</p>}));`;
+        const bundle = (text: string) => ({
+          entry,
+          modules: new Map([[entry, new TextEncoder().encode(text)]]),
+        });
+        const install = await admin.save(
+          bundle(source),
+          { kind: "first" },
+          "install",
+          0,
+          "init",
+        );
+        const { result, revision } = install.value;
+        if (result.kind !== "accepted" || revision !== 1n) {
+          throw new Error("Installation failed: " + result.kind);
+        }
+        const update = () =>
+          admin.save(
+            { ...bundle("// edited\n" + source), lock: result.lock },
+            { kind: "expectedRevision", revision },
+            "install",
+            1,
+            "check",
+          );
+        for (const saved of [await update(), await update()]) {
+          expect(saved.value.result.kind).toBe("accepted");
+          expect(saved.value.revision).toBe(2n);
+          expect(saved.value.clientEventId).toBe(
+            deriveToolCallEventId("install", 1).toHex(),
+          );
+        }
+      } finally {
+        await admin.close();
+      }
+    });
+  });
+
+  it("boots the shipped harness with a signed delegation and reads from the selected space", async () => {
+    const issuer = new SigningKey();
+    await withDirectory(issuer, async (url, server) => {
+      const directory = await create(url, server, issuer);
+      const seed = crypto.getRandomValues(new Uint8Array(32));
+      const { agent, policy } = delegate(
+        issuer,
+        new SigningKey(seed),
+        directory,
+      );
+      const verified = verifyAgentSession(agent, policy.ceiling);
+      const dir = await Deno.makeTempDir();
+      try {
+        const seedFile = dir + "/agent";
+        await Deno.writeFile(seedFile, seed, { mode: 0o600 });
+        await Deno.writeTextFile(
+          dir + "/run.json",
+          JSON.stringify({
+            address: "cf://" + new URL(url).host + "/" + directory.space +
+              "/~space",
+            server,
+            seedFile,
+            chain: verified.chain.map((x) => x.toHex()),
+            readBound: agent.readBound,
+            proposalDirectory: dir,
+            operations: [{ kind: "discover" }, {
+              kind: "read",
+              name: "members",
+            }],
+          }),
+        );
+        const run = await new Deno.Command(Deno.execPath(), {
+          args: [
+            "run",
+            "--frozen",
+            "-A",
+            fromFileUrl(new URL("../main.ts", import.meta.url)),
+            "--backend",
+            "row",
+            dir + "/run.json",
+          ],
+        }).output();
+        if (!run.success) throw new Error(new TextDecoder().decode(run.stderr));
+        const [catalog, members] = new TextDecoder().decode(run.stdout).trim()
+          .split("\n").map((line) => JSON.parse(line));
+        expect(catalog.views).toContain("members");
+        expect(members.value.edits.length).toBeGreaterThan(0);
+      } finally {
+        await Deno.remove(dir, { recursive: true });
+      }
+    });
+  });
+
+  it("isolates signed sessions and checks views and verb outcomes before disclosure", async () => {
+    await withRoot(async (url, server, a, b, directory) => {
+      let restricted = false;
+      const policy: RowObservation = {
+        ceiling: [],
+        label: (observation) => {
+          if (
+            observation.kind === "view" && !observation.delivery.rows.length
+          ) return undefined;
+          return restricted && observation.kind !== "interface"
+            ? { confidentiality: ["secret"] }
+            : {};
+        },
+      };
+      const alice = await connectRowAdapter(
+        url,
+        a,
+        server,
+        policy,
+        undefined,
+        directory,
+      );
+      try {
+        const bob = await connectRowAdapter(
+          url,
+          {
+            ...delegate(a, b, { space: directory.space, entity: "~space" })
+              .agent,
+            directory,
+          },
+          server,
+          {
+            ceiling: [a.did],
+            label: () => ({}),
+          },
+          undefined,
+          directory,
+        );
+        try {
+          expect(alice.principal).toBe(a.did);
+          expect(bob.principal).toBe(b.did);
+          expect(alice.sessionId).not.toBe(bob.sessionId);
+          expect(alice.discover().verbs.map((v) => v.name)).toEqual(["add"]);
+          const view = alice.discover().views[0];
+          const before = await alice.read(view);
+          expect(before.label).toEqual({});
+          const args = new FrameWriter("payload");
+          args.u32(1);
+          args.u32(0);
+          args.u8(2);
+          args.u64(7n);
+          const result = await alice.call("add", args.finish());
+          expect(result.value.kind).toBe("committed");
+          expect(await alice.read(view)).not.toEqual(before);
+          expect(() => alice.startTask("add", "harness", new Uint8Array()))
+            .toThrow("non-repeatable");
+          restricted = true;
+          await expect(alice.read(view)).rejects.toThrow(
+            "Opaque row observation",
+          );
+          await expect(alice.call("add", new Uint8Array())).rejects.toThrow(
+            "Opaque row observation",
+          );
+          expect((await bob.readTool(view)).value.edits.length).toBeGreaterThan(
+            0,
+          );
+          await expect(bob.call("missing", new Uint8Array())).rejects.toThrow(
+            "Unknown row verb",
+          );
+        } finally {
+          await bob.close();
+        }
+      } finally {
+        await alice.close();
+      }
+    });
+  });
+
+  it("describes, reads and replays the same model action without plan bytes", async () => {
+    await withRoot(async (url, server, key, _b, directory) => {
+      const client = await connectRowAdapter(url, { key, directory }, server, {
+        ceiling: [],
+        label: () => ({}),
+      });
+      try {
+        const { tools, views } = client.discover();
+        expect(tools.find((t) => t.name === "add")?.toolClass).toBe("write");
+        await expect(client.readTool(views[0], {}, { projection: [999] }))
+          .rejects.toThrow("projection");
+        const before = await client.readTool(views[0]);
+        const add = () => client.callTool("add", { "0": 7 }, "response", 0);
+        const reader = client.followTool(views[0]).getReader();
+        expect((await reader.read()).value).toMatchObject({ kind: "first" });
+        const [first, concurrent] = await Promise.all([add(), add()]);
+        expect(first.status).toBe("committed");
+        if (first.status !== "committed") throw new Error("Missing commit");
+        expect(first.handles).toEqual([first.value]);
+        expect(concurrent).toEqual(first);
+        expect((await reader.read()).value).toMatchObject({ kind: "frame" });
+        await reader.cancel();
+        expect((await client.outcome("add", "response", 0)).status).toBe(
+          "committed",
+        );
+        const after = await client.readTool(views[0], {}, { projection: [0] });
+        expect(after.positions.space > before.positions.space).toBe(true);
+        expect(after.value.edits.some((e) => e.kind === "update")).toBe(true);
+        expect(await add()).toEqual(first);
+        await expect(client.callTool("add", { "0": 8 }, "response", 0)).rejects
+          .toThrow("Conflicting");
+        expect(await client.readTool(views[0], {}, { projection: [0] }))
+          .toEqual(after);
+        client.beginTurn();
+        const next = await client.readTool(views[0]);
+        expect(next.value.edits[0].handle).not.toEqual(
+          after.value.edits[0].handle,
+        );
+        await expect(client.call("add", new Uint8Array())).rejects.toThrow(
+          "callTool",
+        );
+      } finally {
+        await client.close();
+      }
+    });
+  });
+
+  it("redelivers a call after reconnecting under the same principal", async () => {
+    await withRoot(async (url, server, key, _b, directory) => {
+      const created = Date.now();
+      const apply = async () => {
+        const client = await connectRowAdapter(
+          url,
+          { key, directory: { ...directory, rootViewId: 0 } },
+          server,
+          {
+            ceiling: [],
+            label: () => ({}),
+          },
+        );
+        try {
+          const outcome = await client.callTool(
+            "add",
+            { "0": 42 },
+            "durable",
+            1,
+            created,
+          );
+          expect(outcome.status).toBe("committed");
+          const read = await client.readTool(client.discover().views[0]);
+          return read.positions;
+        } finally {
+          await client.close();
+        }
+      };
+      const first = await apply();
+      expect(await apply()).toEqual(first);
+    });
+  });
+
   it("commits a bounded agent call once and refuses reviewed actions and reads beyond its ceiling", async () => {
     const issuer = new SigningKey(), key = new SigningKey();
     await withDirectory(issuer, async (url, identity) => {
@@ -435,10 +716,42 @@ describe("live-delegation", () => {
         expect(await branch()).toEqual(result);
         const id = deriveToolCallEventId("response", 3).toHex();
         expect(ids).toEqual([id, id]);
+        await expect(client.outcome("branch", "response", 3)).rejects.toThrow(
+          "outcome refused",
+        );
         const after = await client.readTool("branches");
         expect(after.value.edits.filter((e) => e.kind === "update"))
           .toHaveLength(1);
         expect(after.positions.space).toBe(before.positions.space + 1n);
+        const saved = await client.save(
+          {
+            entry: "main.ts",
+            modules: new Map([[
+              "main.ts",
+              new TextEncoder().encode("export default 1;"),
+            ]]),
+          },
+          { kind: "first" },
+          "install",
+          0,
+          "init",
+        );
+        expect(saved.value.result.kind).toBe("refused");
+        expect(
+          (await client.callTool(
+            "instantiate",
+            {
+              lineage: [...new Uint8Array(32).fill(1)],
+              bindings: {},
+              root: false,
+            },
+            "create",
+            1,
+          )).status,
+        ).toBe("committed");
+        await expect(client.callTool("name", {}, "create", 2)).rejects.toThrow(
+          "Unknown row verb",
+        );
       } finally {
         await client.close();
       }

@@ -8,7 +8,14 @@ import {
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
+  type FrameMessage,
   FrameReader,
+  type LockMode,
+  outcomeTarget,
+  type RowDelivery,
+  type SaveCondition,
+  type SavePatternResult,
+  type SourceBundle,
   type SubscribeMessage,
 } from "@commonfabric/row-client/protocol";
 import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
@@ -26,6 +33,7 @@ import {
   formatToolOutcomeForModel,
   modelValue,
 } from "./outcomes.ts";
+import { proposalStore } from "./proposals.ts";
 import { openSession } from "./session.ts";
 import { buildToolsFromDescribed, type RowTool } from "./tools.ts";
 
@@ -49,6 +57,8 @@ export interface RowObservation extends CfcObservationPolicy {
     observation:
       | { kind: "interface"; planHash: string }
       | { kind: "view"; name: string; delivery: FirstMessage }
+      | { kind: "delta"; name: string; delivery: FrameMessage }
+      | { kind: "save"; receipt: SavePatternResult }
       | { kind: "verb"; name: string; outcome: EventOutcome },
   ): IFCLabel | undefined;
 
@@ -66,7 +76,7 @@ interface Call {
   /** Immutable target, creation time, arguments and retry identity. */
   event: EventMessage;
 
-  /** A reviewed action stays local until a trusted surface takes it up. */
+  /** A reviewed action is handed to a trusted surface for approval. */
   proposal: boolean;
 
   /** Coalesces concurrent deliveries and prevents repeats after hidden results. */
@@ -80,13 +90,32 @@ export async function connectRowAdapter(
   server: string,
   bound: RowObservation,
   planHash?: string,
-  _planBytes?: Uint8Array,
+  directory?: AgentSession["directory"],
 ) {
   const legacy = !("key" in key);
-  const agent = verifyAgentSession(legacy ? { key } : key, bound.ceiling);
+  const agent = verifyAgentSession(
+    legacy ? { key, directory } : key,
+    bound.ceiling,
+  );
+  const home = Deno.env.get("HOME");
+  const proposalDirectory = !legacy && key.proposalDirectory ||
+    home && home + "/.cf/row-proposals";
+  if (!proposalDirectory) throw new Error("Missing review directory");
   const session = await openSession(url, server, agent, planHash);
   const { description, spaceDid, target } = session;
   const handles = new TurnHandleTable(spaceDid, new URL(url).host);
+  const store = proposalStore(
+    proposalDirectory,
+    [
+      server,
+      agent.issuer,
+      agent.key.did,
+      ...agent.delegationIds,
+      target.space,
+      target.instance,
+      description.planHash,
+    ],
+  );
   const calls = new Map<string, Call>();
   let turn = 0;
   let stale = false;
@@ -201,7 +230,36 @@ export async function connectRowAdapter(
         projection: options.projection,
         window: options.window ?? { cursor: new Uint8Array(), count: 50 },
       });
-      const label = check(bound.label({ kind: "view", name, delivery }));
+      const { rows, label } = checked(
+        name,
+        tool,
+        delivery,
+        delivery.subId,
+        current,
+      );
+      return {
+        value: delivery.rows.slice(),
+        label,
+        rows,
+        positions: delivery.positions,
+      };
+    };
+
+    /** Checks every class on a baseline or live delta before minting handles. */
+    const checked = function (
+      name: string,
+      tool: RowTool,
+      delivery: FirstMessage | FrameMessage,
+      subId: number,
+      current: number,
+    ) {
+      const label = check(
+        bound.label(
+          delivery.kind === "first"
+            ? { kind: "view", name, delivery }
+            : { kind: "delta", name, delivery },
+        ),
+      );
       if (delivery.labels.length) {
         const reader = new FrameReader(delivery.labels, "payload");
         reader.list(() => {
@@ -210,7 +268,7 @@ export async function connectRowAdapter(
         });
         reader.end();
       }
-      const rows = decodeRows(delivery, delivery.subId, description);
+      const rows = decodeRows(delivery, subId, description);
       if (
         rows.instance !== target.instance || rows.view !== tool.id ||
         current !== turn
@@ -233,12 +291,56 @@ export async function connectRowAdapter(
           }
         }
       }
-      return {
-        value: delivery.rows.slice(),
-        label,
-        rows,
-        positions: delivery.positions,
-      };
+      return { rows, label };
+    };
+
+    /** Shares the handle boundary across one-shot and following deliveries. */
+    const present = function (rows: RowDelivery) {
+      const mint = (id: string) => handles.mint(id);
+      const edits = rows.edits.filter((edit) => edit.kind !== "existence")
+        .map((edit) => {
+          const handle = mint(edit.id);
+          if (edit.kind !== "update") {
+            return {
+              kind: edit.kind,
+              handle,
+              ...(edit.kind === "place" ? { at: edit.at } : {}),
+            };
+          }
+          const fields = Object.fromEntries(
+            [...edit.fields.values()].flatMap((column) =>
+              column
+                ? [[
+                  column.field.name,
+                  column.value && modelValue(column.value, mint),
+                ]]
+                : []
+            ),
+          );
+          const removed = [...edit.fields].filter(([, column]) => !column).map((
+            [id],
+          ) => id);
+          return {
+            kind: edit.kind,
+            handle,
+            fields,
+            ...(removed.length ? { removed } : {}),
+          };
+        });
+
+      return { edits, hasMore: rows.hasMore };
+    };
+
+    /** Maps one stable tool identity to the session's receipt. */
+    const receipt = function (
+      name: string,
+      outcome: EventOutcome,
+      current: number,
+    ) {
+      if (outcome.kind === "plan-changed") stale = true;
+      const label = check(bound.label({ kind: "verb", name, outcome }));
+      if (current !== turn) throw new Error("Turn ended");
+      return { ...formatToolOutcomeForModel(outcome, handles), label };
     };
 
     return {
@@ -292,30 +394,106 @@ export async function connectRowAdapter(
           options,
         );
         if (current !== turn) throw new Error("Turn ended");
-        const mint = (id: string) => handles.mint(id);
-        const edits = rows.edits.filter((edit) => edit.kind !== "existence")
-          .map((edit) => {
-            const handle = mint(edit.id);
-            if (edit.kind !== "update") {
-              return {
-                kind: edit.kind,
-                handle,
-                ...(edit.kind === "place" ? { at: edit.at } : {}),
-              };
-            }
-            const fields = Object.fromEntries(
-              [...edit.fields.values()].flatMap((column) =>
-                column
-                  ? [[
-                    column.field.name,
-                    column.value && modelValue(column.value, mint),
-                  ]]
-                  : []
-              ),
-            );
-            return { kind: edit.kind, handle, fields };
-          });
-        return { value: { edits, hasMore: rows.hasMore }, label, positions };
+        return { value: present(rows), label, positions };
+      },
+
+      /** Follows requests without polling. Canceling releases server demand. */
+      followTool(
+        name: string,
+        args: unknown = {},
+        options: Parameters<typeof read>[2] = {},
+      ) {
+        currentInterface();
+        const tool = views.get(name);
+        if (!tool || tool.kind === "verb") throw new Error("Unknown row view");
+        const parameters = encodeToolArguments(tool, args, handles);
+        const stream = session.follow(tool.id, parameters, {
+          projection: options.projection,
+          window: options.window ?? { cursor: new Uint8Array(), count: 50 },
+        });
+        return stream.pipeThrough(
+          new TransformStream({
+            transform({ message, subId }, controller) {
+              currentInterface();
+              const { rows, label } = checked(name, tool, message, subId, turn);
+              const positions = message.kind === "first"
+                ? message.positions
+                : message.deltas.find((d) => d.subId === subId)!.positions;
+              controller.enqueue({
+                kind: message.kind,
+                value: present(rows),
+                label,
+                positions,
+              });
+            },
+          }),
+        );
+      },
+
+      /** Queries the same target after a timeout, including from a fresh session. */
+      async outcome(
+        name: string,
+        responseId: string,
+        ordinal: number,
+        originalTarget?: string,
+      ) {
+        const tool = verbs.get(name);
+        if (!tool || tool.toolClass === "proposal-required") {
+          throw new Error("Unknown row verb");
+        }
+        const current = turn;
+        const id = deriveToolCallEventId(responseId, ordinal).toHex();
+        const call = calls.get(id);
+        const site = outcomeTarget({ ...target, handler: tool.id });
+        if (
+          call &&
+          (call.event.handler !== tool.id ||
+            originalTarget && originalTarget !== site)
+        ) throw new Error("Conflicting tool call identity");
+        const state = await session.outcome(originalTarget ?? site, id);
+        session.live();
+        if (state.kind !== "found") {
+          interfaceLabel();
+          return {
+            status: state.kind,
+            clientEventId: id,
+            ...(state.kind === "not-recorded"
+              ? { trimmedBeforeMs: state.trimmedBeforeMs }
+              : {}),
+          };
+        }
+        if (call) call.pending = Promise.resolve(state.outcome);
+        return receipt(name, state.outcome, current);
+      },
+
+      /** Installs a guarded bundle under the space instance's owner authority. */
+      async save(
+        bundle: SourceBundle,
+        condition: SaveCondition,
+        responseId: string,
+        ordinal: number,
+        lockMode: LockMode = "check",
+      ) {
+        currentInterface();
+        const { scope } = agent;
+        if (
+          agent.directory?.entity !== "~space" || scope.role !== "owner" ||
+          !condition ||
+          scope.verbs !== "all" &&
+            !scope.verbs.some(([lineage, name]) =>
+              lineage.toHex() === description.lineage && name === "save"
+            )
+        ) throw new Error("Row save requires owner scope");
+        const clientEventId = deriveToolCallEventId(responseId, ordinal)
+          .toHex();
+        const result = await session.save({
+          bundle,
+          condition,
+          clientEventId,
+          lockMode,
+        });
+        const label = check(bound.label({ kind: "save", receipt: result }));
+        return { value: result, label };
       },
 
       /** Delivers a model action or retains a proposal under its stable ID. */
@@ -348,28 +526,33 @@ export async function connectRowAdapter(
           throw new Error("Conflicting tool call identity");
         }
         if (call.proposal) {
+          store.put(call.event);
           return { status: "ProposalRequired", proposalId: id } as const;
         }
         call.pending ??= session.invoke(call.event);
-        const outcome = await call.pending;
-        if (
-          outcome.kind !== "undisclosed" &&
-          !(outcome.kind === "committed" && outcome.result.kind === "withheld")
-        ) {
-          call.pending = undefined;
+        let outcome;
+        try {
+          outcome = await call.pending;
+        } catch (error) {
+          if (!(error instanceof Deno.errors.TimedOut)) throw error;
+          return {
+            status: "unsettled",
+            clientEventId: id,
+            target: outcomeTarget(call.event),
+            retryable: false,
+          } as const;
         }
-        if (outcome.kind === "plan-changed") stale = true;
-        const label = check(bound.label({ kind: "verb", name, outcome }));
-        if (current !== turn) throw new Error("Turn ended");
-        return { ...formatToolOutcomeForModel(outcome, handles), label };
+        if (outcome.kind === "busy") call.pending = undefined;
+        return receipt(name, outcome, current);
       },
+
+      /** Directory containing unsigned CRAB events for the trusted shell. */
+      proposalDirectory: store.directory,
 
       /** Returns private copies to the trusted review surface. */
       proposals() {
         interfaceLabel();
-        return [...calls.values()].filter((c) => c.proposal).map((c) =>
-          structuredClone(c.event)
-        );
+        return store.list();
       },
 
       /** Invokes a trusted caller's encoded arguments. */

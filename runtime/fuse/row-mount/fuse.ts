@@ -232,7 +232,12 @@ export function rowHandlers(
       );
     },
     setattr: deny,
-    readlink: deny,
+    readlink(req, ino) {
+      run(req, async () => {
+        const address = await vfs.readlink(path(ino));
+        reply.fuse_reply_readlink(req, encoder.encode(address + "\0"));
+      });
+    },
     symlink: deny,
     mkdir: deny,
     unlink: deny,

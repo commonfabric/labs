@@ -540,6 +540,39 @@ From [runtime/cf-harness](.):
   environment variables it documents at the top. It runs on the platform's
   default sandbox runtime unless `CF_HARNESS_SANDBOX_RUNTIME` names it.
 
+## Delegated row runs
+
+A row run needs an explicit target. When calling `connectRowAdapter` against a
+configured single-space deployment, provide the space DID, the permanent
+`cfrow1:` instance ID and its `rootViewId` in `directory`. The adapter holds
+demand for that view while requesting the interface.
+
+From this package, run `deno task run --backend row run.json`. The trusted host
+supplies the configuration. Give it a canonical `address` ending in a bound
+name, a permanent instance ID, `~root`, or `~space`. Include the deployment DID
+as `server`, the agent's binary `seedFile`, the signed acts-for `chain` in
+issuer order as hex strings, an ordered `readBound` array of DIDs (empty for
+public reads), a private `proposalDirectory`, and an array of `operations`. The
+host must protect the JSON lines on standard output at the run's ceiling.
+
+- Use `{"kind":"discover"}` for the available tools. A `read` or `follow` takes
+  the tool's `name` and optional `args`. Put `follow` last to stream changes. A
+  `turn` releases the previous turn's handles.
+- A `call` takes `name`, `args`, `responseId`, and `ordinal`. On `unsettled`,
+  use `outcome` with the same coordinates and the returned `target` within the
+  retry window. The default reply timeout is 30 seconds. Set `timeoutMs` to
+  change it.
+- On `~space`, call `instantiate` or `name` when the deployment advertises those
+  verbs. The owner operation `save` takes `entry`, a `modules` object mapping
+  paths to text, optional lock text in `lock`, `lockMode`, `revision` (`"first"`
+  or the expected decimal revision), `responseId`, and `ordinal`. A deployment
+  can refuse saves under a read bound. The harness keeps the requested bound on
+  refusal.
+- For `ProposalRequired`, the trusted review surface reads
+  `<directory>/<proposalId>.crab` from the returned directory. Decode it as a
+  CRAB event, check its target, plan and arguments, and obtain fresh evidence of
+  the person's approval before submitting it. The file carries no approval.
+
 ## CLI Example
 
 Every run selects a provider, and there is no default. The examples in this

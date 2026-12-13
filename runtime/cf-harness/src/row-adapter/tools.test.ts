@@ -189,6 +189,37 @@ describe("tools", () => {
     expect(() => encode(address, handle)).not.toThrow();
   });
 
+  it("encodes typed instance bindings in input order", () => {
+    const table = new TurnHandleTable();
+    const input = {
+      kind: "record",
+      fields: [{
+        ...text,
+        name: "bindings",
+        type: { kind: "scalar", name: "record" },
+      }],
+    } as const;
+    const encode = (bindings: unknown) =>
+      encodeToolArguments({ kind: "verb", input }, { bindings }, table);
+    const r = new FrameReader(
+      encode({
+        9: { kind: "text", value: "test" },
+        3: { kind: "bool", value: true },
+      }),
+      "payload",
+    );
+    expect([r.u32(), r.u32(), r.u8(), r.u32()]).toEqual([1, 2, 9, 2]);
+    expect([r.u32(), r.u8(), r.bool()]).toEqual([3, 1, true]);
+    expect([r.u32(), r.u8(), r.text()]).toEqual([9, 4, "test"]);
+    r.end();
+    expect(() => encode({ unknown: { kind: "unit" } })).toThrow(
+      "Invalid binding",
+    );
+    expect(() => encode({ 1: { kind: "ref", value: id } })).toThrow(
+      "Invalid binding type",
+    );
+  });
+
   it("checks nested references, missing fields and unexpected evidence", () => {
     const table = new TurnHandleTable();
     const to = table.mint(id);
