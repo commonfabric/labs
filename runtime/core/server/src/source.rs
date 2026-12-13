@@ -234,6 +234,10 @@ pub(crate) async fn membership(
 }
 
 pub(crate) enum PatternCommand {
+    Instances {
+        assets: Arc<crate::http::PlanAssets>,
+        reply: oneshot::Sender<crate::HostResult<Vec<serde_json::Value>>>,
+    },
     Membership(oneshot::Sender<Members>),
     Fetch {
         session: Arc<Session>,
@@ -265,6 +269,9 @@ impl PatternCommand {
     ) -> crate::HostResult<()> {
         let store = sequencer.store();
         match self {
+            Self::Instances { assets, reply } => {
+                let _ = reply.send(assets.bootstrap(store));
+            }
             Self::Membership(reply) => {
                 let _ = reply.send(store.members().clone());
             }

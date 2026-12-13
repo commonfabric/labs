@@ -57,6 +57,15 @@ fn slots(meta: &mut Writer, p: &BrowserPolicy) -> Result<()> {
     Ok(())
 }
 
+fn targets(meta: &mut Writer, p: &BrowserPolicy) -> Result<()> {
+    count(meta, p.targets.len())?;
+    for (hash, id) in &p.targets {
+        meta.bytes(&hash.0)?;
+        meta.bytes(id.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn policy(write: &mut Writer, p: &BrowserPolicy) -> Result<()> {
     write.u64(p.position.policy)?;
     write.u64(p.position.grants)?;
@@ -304,6 +313,9 @@ fn first(
     let p = &message.policy;
     if !p.children.is_empty() || !p.members.is_empty() {
         slots(&mut meta, p)?;
+        if !p.targets.is_empty() {
+            targets(&mut meta, p)?;
+        }
     }
     let mut write = Writer::message(4);
     write.u64(message.sequence)?;
@@ -352,8 +364,13 @@ fn frame(message: &Frame, labels: &[(u32, Label)], views: &Frames) -> Result<Vec
             .iter()
             .any(|(_, p)| !p.children.is_empty() || !p.members.is_empty())
         {
-            for (_, p) in policies {
+            for &(_, p) in &policies {
                 slots(&mut table, p)?;
+            }
+            if policies.iter().any(|(_, p)| !p.targets.is_empty()) {
+                for (_, p) in policies {
+                    targets(&mut table, p)?;
+                }
             }
         }
     }

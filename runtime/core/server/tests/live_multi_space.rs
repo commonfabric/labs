@@ -260,9 +260,25 @@ async fn exercise_bindings() {
     )
     .unwrap();
     let principal = did(&key(1).verifying_key());
+    let mut source_id = None;
     for n in [2, 3] {
         let mut store = Store::open(root.join(format!("{n}.sqlite"))).unwrap();
         store.install_plan(&plan).unwrap();
+        if n == 2 {
+            let id = store.configured_instance(plan.header.lineage).unwrap();
+            store.prepare_instances().unwrap();
+            store
+                .write(|w| {
+                    w.install_root_candidate(commonfabric_core_store::instances::Instance {
+                        id,
+                        plan: hash,
+                        lineage: plan.header.lineage,
+                        owner: None,
+                    })
+                })
+                .unwrap();
+            source_id = Some(id);
+        }
         LabelStore::open(&store)
             .unwrap()
             .write(&mut store, |w| {
@@ -338,7 +354,7 @@ async fn exercise_bindings() {
                 space: vec![2; 32],
                 sub_id: 2,
                 request_id: 43,
-                instance: hash.0.to_vec(),
+                instance: source_id.unwrap().as_bytes().to_vec(),
                 view: fixture::VIEW.0,
                 window: ViewWindow {
                     count: 10,
@@ -561,6 +577,12 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         .unwrap();
     }
     let db = root.join("data.sqlite");
+    let child_id = {
+        let store = Store::open(&db).unwrap();
+        let id = store.configured_instance(child.header.lineage).unwrap();
+        store.park().unwrap();
+        *id.as_bytes()
+    };
     let mut receipt = None;
     for _ in 0..2 {
         let config = serde_json::from_value(json!({
@@ -586,6 +608,8 @@ async fn exercise_library(child: commonfabric_core_ir::plan::ExecutablePlan, com
         }));
         let (mut owner, _) = connect(addr, 1, parent_hash, 1, false).await;
         let (mut other, _) = connect(addr, 1, parent_hash, 2, false).await;
+        owner.instance = child_id;
+        other.instance = child_id;
         assert!(matches!(
             submit(&mut other, 1, child_hash).await,
             Outcome::Refused { .. }

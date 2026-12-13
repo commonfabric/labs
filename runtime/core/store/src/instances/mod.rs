@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use commonfabric_core_ir::{
-    identity::{Id, SiteId},
+    identity::{Cause, Id, SiteId, SpaceIdentity, mint},
     plan::{FieldId, InputId, LineageId, PlanHash},
 };
 use rusqlite::{params, params_from_iter, types::ToSql};
@@ -46,6 +46,15 @@ CREATE TABLE IF NOT EXISTS space_root(
 CREATE TABLE IF NOT EXISTS instances(
     id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL
 ) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS instances_lineage ON instances(lineage);
+CREATE TRIGGER IF NOT EXISTS upgrade_instances AFTER UPDATE OF bundle_hash ON plans
+BEGIN
+    UPDATE instances SET plan=NEW.hash
+    WHERE lineage IN (
+        SELECT h.lineage FROM plan_history h WHERE h.plan=NEW.hash
+        AND h.position=(SELECT max(position) FROM plan_history WHERE lineage=h.lineage)
+    ) AND plan<>NEW.hash;
+END;
 CREATE INDEX IF NOT EXISTS instances_owner ON instances(owner) WHERE owner IS NOT NULL;
 CREATE TABLE IF NOT EXISTS bindings(
     instance BLOB NOT NULL, input INTEGER NOT NULL, payload BLOB NOT NULL,
@@ -155,7 +164,31 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     rmp_serde::from_slice(bytes).map_err(|_| Error::Format("Invalid composition record"))
 }
 
+/// Mints an instance at a pattern application site (DATA-17).
+pub fn mint_instance(identity: &SpaceIdentity, ingress: u64, site: SiteId, ordinal: u64) -> Id {
+    mint(
+        identity,
+        &Cause::Created {
+            ingress,
+            site,
+            ordinal,
+        },
+    )
+}
+
 impl Store {
+    /// Configured applications belong to the space's genesis. Ingress zero
+    /// is outside the sequencer's allocation range. Each lineage has one
+    /// configured site, independent of the order in which assets are loaded.
+    pub fn configured_instance(&self, lineage: LineageId) -> Result<Id> {
+        Ok(mint_instance(
+            &self.space_identity()?,
+            0,
+            SiteId(lineage.0),
+            0,
+        ))
+    }
+
     /// The initial root principal for a space without a populated ACL.
     pub fn root_founder(&self) -> Result<Option<crate::events::PrincipalId>> {
         Ok(self
@@ -254,7 +287,7 @@ impl Writer<'_> {
     /// Keeps a designation on the same instance across plan upgrades.
     pub fn install_root_candidate(&self, instance: Instance) -> Result<()> {
         self.write_op(|db| {
-            if instance.owner.is_some() {
+            if instance.owner.is_some() || instance.id.as_bytes() == &instance.plan.0 {
                 return Err(Error::Format("Invalid root candidate"));
             }
             let changed = db.execute(
@@ -266,6 +299,10 @@ impl Writer<'_> {
             if changed != 1 {
                 return Err(Error::Format("Invalid root candidate"));
             }
+            db.execute(
+                "UPDATE instances SET plan=? WHERE lineage=? AND plan<>?",
+                params![instance.plan.0, instance.lineage.0, instance.plan.0],
+            )?;
             Ok(())
         })
     }

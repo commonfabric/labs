@@ -60,7 +60,11 @@ impl Writer {
     }
 
     fn finish_message(mut self) -> Result<Vec<u8>> {
-        self.u32(0)?; // Empty list of tagged fields.
+        self.u32(0)?;
+        self.finish_fields()
+    }
+
+    fn finish_fields(self) -> Result<Vec<u8>> {
         let mut bytes = self.finish();
         let length = (bytes.len() - BODY_START) as u32;
         bytes[BODY_START - 4..BODY_START].copy_from_slice(&length.to_le_bytes());
@@ -84,11 +88,13 @@ fn decode<T>(
         return Err(DecodeError::Unknown { kind });
     }
     let message = read(&mut r, kind)?;
-    r.list(|r| {
-        let _tag = r.u8()?;
-        r.blob()?;
-        Ok(())
-    })?;
+    if kind != 3 {
+        r.list(|r| {
+            let _tag = r.u8()?;
+            r.blob()?;
+            Ok(())
+        })?;
+    }
     r.end()?;
     Ok(message)
 }
@@ -149,6 +155,30 @@ pub struct EventMessage {
     pub session_values: Vec<u8>,
     pub dependencies: Vec<Identifier>,
     pub evidence: Option<Vec<u8>>,
+}
+
+const EVENT_PLAN: u8 = 1;
+
+// The queue carries the core's opaque argument packet. Reserve a count
+// outside the argument limit and distinct from the routed target marker.
+const VERSIONED: [u8; 4] = (u32::MAX - 1).to_le_bytes();
+
+impl EventMessage {
+    /// Returns the client's executable version and the original core arguments.
+    pub fn invocation(&self) -> (Option<[u8; 32]>, &[u8]) {
+        if let Some(packet) = self.arguments.strip_prefix(&VERSIONED)
+            && let Some((plan, args)) = packet.split_first_chunk::<32>()
+        {
+            return (Some(*plan), args);
+        }
+        (None, &self.arguments)
+    }
+
+    /// Attaches the version of the plan that supplied the event binding.
+    pub fn with_plan(mut self, plan: [u8; 32]) -> Self {
+        self.arguments = [VERSIONED.as_slice(), &plan, self.invocation().1].concat();
+        self
+    }
 }
 
 /// The result of an event, identified by the client retry key.
@@ -317,11 +347,18 @@ impl ClientMessage {
                 w.u32(m.handler)?;
                 w.u64(event_time(m.created_at_ms)?.to_bits())?;
                 w.optional(m.owning_row.as_deref(), Writer::blob)?;
-                w.blob(&m.arguments)?;
+                let (plan, arguments) = m.invocation();
+                w.blob(arguments)?;
                 w.blob(&m.session_values)?;
                 distinct(m.dependencies.iter())?;
                 w.list(&m.dependencies, |w, id| w.identifier(id))?;
                 w.optional(m.evidence.as_deref(), Writer::blob)?;
+                if let Some(plan) = plan {
+                    w.u32(1)?;
+                    w.u8(EVENT_PLAN)?;
+                    w.blob(&plan)?;
+                    return w.finish_fields();
+                }
             }
         }
         w.finish_message()
@@ -461,7 +498,26 @@ fn read_client(r: &mut Reader<'_>, tag: u8) -> Result<ClientMessage> {
                 evidence: r.optional(Reader::blob)?,
             };
             distinct(event.dependencies.iter())?;
-            ClientMessage::Event(event)
+            if event.arguments.starts_with(&VERSIONED) {
+                return Err(CodecError("Invalid argument count"));
+            }
+            let mut plan = None;
+            for (tag, bytes) in r.list(|r| Ok((r.u8()?, r.blob()?)))? {
+                if tag == EVENT_PLAN {
+                    if plan.is_some() {
+                        return Err(CodecError("Duplicate event plan"));
+                    }
+                    plan = Some(
+                        bytes
+                            .try_into()
+                            .map_err(|_| CodecError("Invalid event plan"))?,
+                    );
+                }
+            }
+            ClientMessage::Event(match plan {
+                Some(plan) => event.with_plan(plan),
+                None => event,
+            })
         }
         4..=7 | 10..=11 => return Err(CodecError("Expected a client message")),
         _ => return Err(CodecError("Expected a view message")),

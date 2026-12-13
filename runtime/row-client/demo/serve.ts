@@ -21,7 +21,7 @@ import { prepareShell, resolveFirst } from "../src/boot/assets.ts";
 import { firstScreen } from "../src/boot/mod.ts";
 import { encodeMessage, MAX_FRAME_BYTES } from "../src/protocol/mod.ts";
 import { developmentOrigins } from "./origins.ts";
-import { openLocalSession, type SessionSigners } from "./session.ts";
+import { openSession, type SessionSigners } from "./session.ts";
 import { spaceIndex, spaceRoutes } from "./space.ts";
 import { binarySocket, handshake } from "./ws-deflate.ts";
 
@@ -198,17 +198,27 @@ async function handler(
     const route = installed.get(url.pathname);
     if (!route) return new Response(null, { status: 404 });
     const { native, root, plans } = route;
-    const hash = url.searchParams.has("instance")
-      ? plans[Number(url.searchParams.get("instance"))]?.hash
-      : root;
-    const { frame, sub, socket, viewers } = await openLocalSession(
-      Array.isArray(native) ? native[viewer] : native,
+    const index = Number(url.searchParams.get("instance"));
+    if (!Number.isSafeInteger(index) || index < 0) {
+      return new Response(null, { status: 400 });
+    }
+    const origin = Array.isArray(native) ? native[viewer] : native;
+    const headers = { Origin: new URL(origin).origin };
+    const LocalSocket = WebSocket as typeof WebSocket & {
+      new (
+        url: URL,
+        options: { headers: HeadersInit; protocols: string[] },
+      ): WebSocket;
+    };
+    const { frame, planHash, sub, socket, viewers } = await openSession(
+      origin,
       viewer,
       {
-        hash,
-        rootViewId: plans.find((plan: { hash: string }) => plan.hash === hash)
-          ?.rootViewId,
+        index,
+        root: plans.find((plan: { hash: string }) => plan.hash === root),
       },
+      (url) => new LocalSocket(url, { headers, protocols: ["cf-row-v1"] }),
+      headers,
       signers,
     );
     const generation = crypto.randomUUID();
@@ -228,7 +238,7 @@ async function handler(
         live,
         viewer,
         viewers,
-        localEditors: hash === root ? plans[0].localEditors : undefined,
+        localEditors: planHash === root ? plans[0].localEditors : undefined,
       });
       response.headers.set(
         "set-cookie",

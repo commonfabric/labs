@@ -14,7 +14,7 @@ mod seed;
 #[cfg(test)]
 mod tests;
 use demand::Demand;
-mod install;
+pub(crate) mod install;
 pub use install::{PatternSpace, UpgradeAuthority, authorize_pattern_upgrade};
 mod projection;
 mod provider;
@@ -127,6 +127,7 @@ struct Peer {
 /// One installed instance per lineage, with independent session release history.
 pub struct BrowserBindings {
     roots: roots::Roots,
+    admission: Arc<std::sync::RwLock<Arc<PlanAssets>>>,
     assets: Arc<PlanAssets>,
     principals: Vec<PrincipalId>,
     seed: Bootstrap,
@@ -299,6 +300,7 @@ fn empty(id: [u8; 32], owner: [u8; 32], partition: u32, indexes: &[Index]) -> Ro
 impl BrowserBindings {
     fn new(assets: Arc<PlanAssets>, principals: Vec<PrincipalId>, seed: Bootstrap) -> Self {
         Self {
+            admission: Arc::new(std::sync::RwLock::new(assets.clone())),
             assets,
             seed,
             roots: roots::Roots {
@@ -419,6 +421,7 @@ impl BrowserBindings {
             time: time.max(0) as u64 / 1000,
             position: labels.position(),
             inputs: self.installations[&plan.header.lineage].inputs.clone(),
+            instance: self.installations[&plan.header.lineage].owner,
             partition: partition(actor.principal),
             ..Default::default()
         };
@@ -537,12 +540,15 @@ pub(crate) fn browser(identity: &SpaceIdentity, actor: ActingSession) -> Browser
     }
 }
 
-fn subscription(request: &SubscribeMessage, hash: PlanHash) -> HostResult<BrowserSubscription> {
+fn subscription(
+    request: &SubscribeMessage,
+    row: commonfabric_core_store::instances::Instance,
+) -> HostResult<BrowserSubscription> {
     Ok(BrowserSubscription {
         id: request.sub_id,
         space: request.space.clone(),
-        instance: hash.0.to_vec(),
-        plan: hash,
+        instance: row.id.as_bytes().to_vec(),
+        plan: row.plan,
         view: ViewId(request.view),
         params: commonfabric_core_abi::view_parameters(&request.parameters)
             .ok_or("Invalid parameters")?,
@@ -562,7 +568,7 @@ fn window(request: &crate::protocol::ViewWindow) -> HostResult<ViewWindow> {
 }
 
 pub(crate) fn is_refresh(message: &EventMessage) -> bool {
-    HandlerId(message.handler) == views::REFRESH && message.arguments.is_empty()
+    HandlerId(message.handler) == views::REFRESH && message.invocation().1.is_empty()
 }
 
 impl BrowserBindings {
@@ -575,7 +581,9 @@ impl BrowserBindings {
         let view = self.peers.get(&request.session.id).and_then(|peer| {
             peer.demand
                 .values()
-                .find(|d| d.subscription.plan == hash || d.children.contains(&hash))
+                .find(|d| {
+                    d.subscription.instance == request.target.instance || d.children.contains(&hash)
+                })
                 .map(|d| d.subscription.view)
         });
         let phase = if is_refresh(&request.message) {
@@ -611,6 +619,14 @@ impl BrowserBindings {
         if role(actor.principal, &self.roots.roles).is_none_or(|r| r < required) {
             return Ok(invalid("space access refused"));
         }
+        if request.rule.is_none()
+            && !refresh
+            && verified
+                .session_handler(HandlerId(request.target.handler))
+                .is_none()
+        {
+            return Ok(invalid("Unknown handler"));
+        }
         if refresh {
             let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
             let Some(peer) = self.peers.get(&actor.id) else {
@@ -621,7 +637,7 @@ impl BrowserBindings {
                 &policy,
                 peer.demand
                     .values()
-                    .filter(|d| d.subscription.plan == verified.hash())
+                    .filter(|d| d.subscription.instance == request.target.instance)
                     .flat_map(|d| {
                         views::controllers(plan, d.subscription.view, d.remote.iter().copied())
                     }),
@@ -638,7 +654,8 @@ impl BrowserBindings {
                     !fields.contains(&FieldUse {
                         relation: key.relation,
                         field: *field,
-                    }) || key != &client::session_key(plan, key.relation, policy.partition)
+                    }) || key
+                        != &client::session_key(policy.instance, key.relation, policy.partition)
                         || !client::valid_input(
                             plan,
                             &plan.relations[&key.relation].fields[field].ty,
@@ -712,7 +729,7 @@ impl BrowserBindings {
         }
         let argument = if rule.is_none() {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
-                &message.arguments,
+                message.invocation().1,
                 &dictionary.public(),
                 &resolved,
             ) else {
@@ -829,7 +846,9 @@ impl BrowserBindings {
                 &policy,
                 peer.demand
                     .values()
-                    .filter(|d| d.subscription.plan == verified.hash() && !d.remote.is_empty())
+                    .filter(|d| {
+                        d.subscription.instance == request.target.instance && !d.remote.is_empty()
+                    })
                     .flat_map(|d| {
                         views::controllers(plan, d.subscription.view, d.remote.iter().copied())
                     }),
@@ -933,6 +952,12 @@ impl BrowserBindings {
                     return Err("Ambiguous child state binding".into());
                 }
             }
+            if demand.children.contains(&hash) && self.assets.instance(hash).is_some() {
+                policy.targets.insert(
+                    hash,
+                    Id::from_bytes(self.installations[&child.header.lineage].owner),
+                );
+            }
             policy.children.insert(hash, inputs);
         }
         Ok(())
@@ -948,7 +973,8 @@ impl BrowserBindings {
         if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
             return Err("Space read refused".into());
         }
-        let hash = self.root_hash(read.store(), request)?;
+        let row = self.resolve_root(read.store(), &request.instance)?;
+        let hash = row.plan;
         let verified = self
             .assets
             .root(hash)
@@ -957,10 +983,14 @@ impl BrowserBindings {
             .verified();
         let plan = verified.executable();
         let mut policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
-        let subscription = subscription(request, hash)?;
+        let subscription = subscription(request, row)?;
         let mut demand = Demand::new(&self.assets, plan, subscription.clone(), &policy)?;
         if let Some(peer) = self.peers.get(&actor.id) {
-            for other in peer.demand.values().filter(|d| d.subscription.plan == hash) {
+            for other in peer
+                .demand
+                .values()
+                .filter(|d| d.subscription.instance == subscription.instance)
+            {
                 demand.controls.extend(other.controls.clone());
             }
         }
@@ -1333,6 +1363,29 @@ impl BrowserBindings {
 }
 
 impl Bindings for BrowserBindings {
+    fn replace_assets(&mut self, assets: Arc<PlanAssets>) {
+        self.peers.retain(|_, peer| {
+            peer.demand.retain(|&sub, demand| {
+                if assets.root(demand.subscription.plan).is_some() {
+                    return true;
+                }
+                peer.recipient.unsubscribe(sub);
+                false
+            });
+            !peer.demand.is_empty()
+        });
+        self.sites.clear();
+        *self.admission.write().expect("admission assets") = assets.clone();
+        self.assets = assets;
+    }
+
+    fn current_event(&self, event: &AdmittedRequest, hash: PlanHash) -> bool {
+        self.assets.instance(hash).is_some_and(|asset| {
+            let lineage = asset.installed.verified().header.lineage;
+            self.installations[&lineage].owner == event.target.instance
+        })
+    }
+
     fn designate(
         &mut self,
         store: &mut Store,
@@ -1343,14 +1396,13 @@ impl Bindings for BrowserBindings {
         instance: Option<&[u8]>,
     ) -> HostResult<bool> {
         let target = if let Some(bytes) = instance {
-            let Ok(hash) = bytes.try_into() else {
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            let Ok(row) = self.resolve_root(store, bytes) else {
                 return Ok(false);
             };
-            let Some(asset) = self.assets.root(PlanHash(hash)) else {
-                return Ok(false);
-            };
-            let lineage = asset.installed.verified().header.lineage;
-            Some(Id::from_bytes(self.installations[&lineage].owner))
+            Some(row.id)
         } else {
             None
         };
@@ -1461,7 +1513,8 @@ impl Bindings for BrowserBindings {
         if !role(actor.principal, &self.roots.roles).is_some_and(Role::can_read) {
             return Err("Space read refused".into());
         }
-        let hash = self.root_hash(store, request)?;
+        let row = self.resolve_root(store, &request.instance)?;
+        let hash = row.plan;
         let verified = self
             .assets
             .root(hash)
@@ -1478,7 +1531,7 @@ impl Bindings for BrowserBindings {
                 .as_millis()
                 .try_into()?,
         )?;
-        let demand = Demand::new(&self.assets, plan, subscription(request, hash)?, &policy)?;
+        let demand = Demand::new(&self.assets, plan, subscription(request, row)?, &policy)?;
         let queries = demand.mounted.iter().map(|v| plan.views[v].query).collect();
         text::install(store, &self.assets, &mut self.sites, Some((hash, &queries)))?;
         world::promote(image, store, plan, demand.relations)
@@ -1494,14 +1547,17 @@ impl Bindings for BrowserBindings {
         let mut pending = Vec::new();
         let mut visited = BTreeSet::new();
         for event in events {
-            let hash = PlanHash(event.target.instance);
-            let plan = self
+            let hash = PlanHash(event.queued().plan_hash);
+            if !self.current_event(event, hash) {
+                continue;
+            }
+            let verified = self
                 .assets
                 .instance(hash)
                 .ok_or("Unknown instance")?
                 .installed
-                .verified()
-                .executable();
+                .verified();
+            let plan = verified.executable();
             let handler = if let Some(rule) = event.rule {
                 let rule = &plan.rules[&rule];
                 world::promote(
@@ -1514,7 +1570,11 @@ impl Bindings for BrowserBindings {
             } else if is_refresh(&event.message) {
                 continue;
             } else {
-                HandlerId(event.target.handler)
+                let handler = HandlerId(event.target.handler);
+                if verified.session_handler(handler).is_none() {
+                    continue;
+                }
+                handler
             };
             pending.push((hash, handler));
         }
@@ -1576,7 +1636,12 @@ impl Bindings for BrowserBindings {
         self.sites.clone()
     }
     fn event_preparer(&self) -> EventPreparer {
-        let assets = self.assets.clone();
+        let admission = self.admission.clone();
+        let targets = self
+            .installations
+            .iter()
+            .map(|(&lineage, state)| (state.owner, lineage))
+            .collect::<BTreeMap<_, _>>();
         let supplied = self.supplied.clone();
         let roles = self.roots.roles.clone();
         Box::new(move |actor, message| {
@@ -1588,9 +1653,13 @@ impl Bindings for BrowserBindings {
             if role(actor.principal, &roles).is_none_or(|r| r < required) {
                 return None;
             }
-            let plan_hash = message.instance.as_slice().try_into().ok()?;
-            let hash = PlanHash(plan_hash);
-            let verified = assets.instance(hash)?.installed.verified();
+            let &lineage = targets.get(message.instance.as_slice())?;
+            let assets = admission.read().ok()?;
+            let (&hash, asset) = assets
+                .instances()
+                .find(|(_, asset)| asset.installed.verified().header.lineage == lineage)?;
+            let plan_hash = message.invocation().0.unwrap_or(hash.0);
+            let verified = asset.installed.verified();
             if assets.root(hash).is_none()
                 && (!supplied.contains_key(&actor.principal.0) || is_refresh(message))
             {
@@ -1611,12 +1680,14 @@ impl Bindings for BrowserBindings {
                     fuel: NonZeroU64::new(1)?,
                 });
             }
-            verified.session_handler(HandlerId(message.handler))?;
+            if plan_hash == hash.0 {
+                verified.session_handler(HandlerId(message.handler))?;
+            }
             if message.evidence.is_some() {
                 return None;
             }
             let mut arguments = vec![LoggedArgument {
-                value: message.arguments.clone(),
+                value: message.invocation().1.to_vec(),
                 label: 0,
             }];
             if !message.session_values.is_empty() {
@@ -1737,10 +1808,12 @@ impl Bindings for BrowserBindings {
                 return Err("Mismatched ingress".into());
             }
             let outcome = Self::redeliver(decision)?;
-            if let Some(peer) = self.peers.get_mut(&request.session.id)
+            let version = PlanHash(request.queued().plan_hash);
+            if !matches!(outcome, Outcome::PlanChanged)
+                && let Some(peer) = self.peers.get_mut(&request.session.id)
                 && let Some((&sub, _)) = peer.demand.iter().find(|(_, d)| {
-                    d.subscription.plan.0 == request.target.instance
-                        || d.children.contains(&PlanHash(request.target.instance))
+                    d.subscription.instance == request.target.instance
+                        || d.children.contains(&version)
                 })
             {
                 let id = request.message.client_event_id.clone();
@@ -1755,7 +1828,7 @@ impl Bindings for BrowserBindings {
                         for demand in peer
                             .demand
                             .values_mut()
-                            .filter(|d| d.subscription.plan.0 == request.target.instance)
+                            .filter(|d| d.subscription.instance == request.target.instance)
                         {
                             for (key, value) in &edits {
                                 demand
@@ -1764,9 +1837,7 @@ impl Bindings for BrowserBindings {
                             }
                         }
                     }
-                    let plan = self.assets.entries[&PlanHash(request.target.instance)]
-                        .installed
-                        .verified();
+                    let plan = self.assets.entries[&version].installed.verified();
                     let root = self.root.as_ref().ok_or("Missing image")?;
                     for item in &confirmed {
                         if peer.demand[&sub].subscription.plan != plan.hash()
@@ -1825,6 +1896,11 @@ impl Bindings for BrowserBindings {
 /// A binding supplies the host environment for a verified plan. The space
 /// owns admission, executable selection, ordered overlays and durable commit.
 pub trait Bindings {
+    fn replace_assets(&mut self, _assets: Arc<PlanAssets>) {}
+    fn current_event(&self, _event: &AdmittedRequest, _hash: PlanHash) -> bool {
+        true
+    }
+
     fn designate(
         &mut self,
         _store: &mut Store,
@@ -1919,6 +1995,11 @@ pub trait Bindings {
     fn redeliver(outcome: EventOutcome) -> HostResult<Outcome> {
         Ok(match outcome {
             EventOutcome::Accepted(allocations) => Outcome::Committed { allocations },
+            EventOutcome::Refused(RefusalReason::CommitCheck(reason))
+                if reason == "plan-changed" =>
+            {
+                Outcome::PlanChanged
+            }
             EventOutcome::Refused(RefusalReason::Refused(reason)) => Outcome::Refused {
                 reason: reason.encode_utf16().collect(),
             },
@@ -1933,6 +2014,7 @@ pub trait Bindings {
 pub struct ExecSpaceCore<B = BrowserBindings> {
     assets: Arc<PlanAssets>,
     bindings: B,
+    source_changed: bool,
     image: Option<MemoryImage>,
     members: Option<crate::plans::ReaderPlans>,
     observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
@@ -1957,6 +2039,18 @@ impl ExecSpaceCore {
 }
 
 impl<B: Bindings> ExecSpaceCore<B> {
+    fn refresh_installation(&mut self, store: &Store) -> HostResult<()> {
+        if self.source_changed {
+            let assets = self.assets.current(store)?;
+            if !Arc::ptr_eq(&assets, &self.assets) {
+                self.bindings.replace_assets(assets.clone());
+                self.assets = assets;
+            }
+            self.source_changed = false;
+        }
+        Ok(())
+    }
+
     pub(crate) fn cache_members(&mut self, store: &Store) -> HostResult<()> {
         self.members = Some(crate::plans::open(store, 32)?);
         Ok(())
@@ -1971,6 +2065,7 @@ impl<B: Bindings> ExecSpaceCore<B> {
         Self {
             assets,
             bindings,
+            source_changed: true,
             image: None,
             members: None,
             observer: None,
@@ -2002,6 +2097,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     }
 
     fn pattern_committed(&mut self) {
+        self.source_changed = true;
         if let Some(image) = &self.image {
             self.bindings.publish(image.sequenced());
         }
@@ -2012,6 +2108,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
     }
 
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
+        self.refresh_installation(store)?;
         self.bindings.preinstall(store)?;
         self.assets.install(store)?;
         self.bindings.open(store)?;
@@ -2028,6 +2125,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         actor: ActingSession,
         request: &SubscribeMessage,
     ) -> HostResult<()> {
+        self.refresh_installation(store)?;
         if let Some(image) = &mut self.image {
             self.bindings
                 .prepare_view(image, store, labels, actor, request)?;
@@ -2077,6 +2175,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         resources: SpaceResources,
         events: &[AdmittedRequest],
     ) -> HostResult<BatchDelivery> {
+        self.refresh_installation(resources.sequencer.store())?;
         if let Some(image) = &mut self.image {
             self.bindings
                 .prepare_events(image, resources.sequencer.store(), events)?;
@@ -2091,6 +2190,15 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         let indexed = !prepare.0.is_empty();
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
+            // An upgrade can commit after admission but before this batch.
+            if !self
+                .bindings
+                .current_event(request, PlanHash(queued.plan_hash))
+            {
+                return Ok(EventOverlay::new(EventOutcome::Refused(
+                    RefusalReason::CommitCheck("plan-changed".into()),
+                )));
+            }
             let asset = self
                 .assets
                 .entries

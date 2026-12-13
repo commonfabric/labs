@@ -285,7 +285,13 @@ async fn source_visibility() {
             sub_id: 1,
             request_id: 1,
             space: vec![3; 32],
-            instance: parent_hash.0.to_vec(),
+            instance: bootstrap(
+                addr,
+                &format!("/spaces/{}", hex(&[3; 32])),
+                Some(parent_hash),
+            )
+            .await
+            .to_vec(),
             view: fixture::VIEW.0,
             parameters: vec![],
             window: ViewWindow {
@@ -1144,7 +1150,8 @@ fn normalize_first(mut first: FirstMessage, space: u8, hash: PlanHash) -> Vec<u8
     assert_eq!(ids[4..36], [space; 32]);
     ids[4..36].fill(0);
     assert_eq!(ids[36..40], 32u32.to_le_bytes());
-    assert_eq!(ids[40..72], hash.0);
+    assert_ne!(ids[40..72], hash.0);
+    ids[40..72].fill(0);
     assert_eq!(ids[72..104], hash.0);
     assert_eq!(ids[104..108], fixture::VIEW.0.to_le_bytes());
     // No parameters or cursor, and a window count of ten.
@@ -2252,11 +2259,11 @@ export const Footer = pattern((s:PatternState<{item:Item}>) => ({
         let (status, body) = get(addr, &format!("/spaces/{}/api/bootstrap", hex(&[id; 32]))).await;
         assert_eq!(status, 200);
         let response: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let (mut socket, first) = connect_view(addr, id, hash, 1, true, view).await;
         assert_eq!(
             response["instances"],
-            json!([{"planHash":hex(&hash.0),"instanceId":hex(&hash.0),"rootViewId":view}])
+            json!([{"planHash":hex(&hash.0),"instanceId":hex(&socket.instance),"rootViewId":view}])
         );
-        let (mut socket, first) = connect_view(addr, id, hash, 1, true, view).await;
         let bytes = &first.dictionaries.plans;
         assert_eq!(&bytes[..4], &5u32.to_le_bytes());
         let mut remaining = &bytes[4..];
@@ -2320,7 +2327,7 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
         CompileResponse::Rejected(errors) => panic!("{errors:?}"),
         _ => panic!("missing plan"),
     };
-    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let (_, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
     let view = lock.views.active["entry#Form.[UI]"];
     fs::write(
@@ -2335,13 +2342,14 @@ export const Form = pattern((s:PatternState<Fields>,{utcDay})=>({
     let (mut socket, _) = connect_view(addr, 7, hash, 1, false, view).await;
     let relation = lock.relations.active["entry#Form/PerSession"];
     let partition = u32::from_le_bytes(principal(1).0[..4].try_into().unwrap()).max(1);
-    let key = client::session_key(&plan, RelationId(relation), partition);
+    let key = client::session_key(socket.instance, RelationId(relation), partition);
     for (id, name) in [(1, "left"), (2, "right")] {
         let mut event = Event {
             subscription: 1,
             id: vec![id],
             space: vec![7; 32],
-            instance: hash.0.to_vec(),
+            instance: socket.instance.to_vec(),
+            plan: hash,
             handler: client::views::REFRESH,
             target: Some(client::Target::Refresh),
             causes: Default::default(),
@@ -2456,7 +2464,9 @@ async fn populated_private_view_refuses_a_visitor_without_closing_the_socket() {
             sub_id: 1,
             request_id,
             space: vec![7; 32],
-            instance: hash.0.to_vec(),
+            instance: bootstrap(addr, &format!("/spaces/{}", hex(&[7; 32])), Some(hash))
+                .await
+                .to_vec(),
             view: fixture::VIEW.0,
             parameters: vec![],
             window: ViewWindow {
@@ -2698,4 +2708,236 @@ export const App = pattern((s: PatternState<{title: string}>) => ({[UI]: <div>{s
     ));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+}
+
+struct RootServer<'a> {
+    addr: std::net::SocketAddr,
+    service: PatternService<'a>,
+    stop: oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+}
+
+impl<'a> RootServer<'a> {
+    async fn open(dir: &Path, pool: &'a CompilePool) -> Self {
+        let public = dir.join("public");
+        fs::create_dir_all(&public).unwrap();
+        let path = dir.join("root.plan");
+        fs::write(&path, encode_executable(&fixture::fixture()).unwrap()).unwrap();
+        let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
+        let space = Space::start(
+            SpaceConfig {
+                id: vec![1; 32],
+                database: dir.join("space.sqlite"),
+                limits: Default::default(),
+            },
+            ExecSpaceCore::new(plans.clone(), vec![principal(1)], Bootstrap::default()),
+        )
+        .unwrap();
+        let service =
+            PatternService::new(&space, principal(1), pool, Arc::new(FixtureEmitter(2))).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, done) = oneshot::channel();
+        let task = tokio::spawn(commonfabric_core_server::http::serve(
+            listener,
+            commonfabric_core_server::http::HttpConfig {
+                static_dir: public,
+                plans,
+                auth: auth(),
+            },
+            space,
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self {
+            addr,
+            service,
+            stop,
+            task,
+        }
+    }
+
+    async fn upgrade(&self) -> PlanHash {
+        self.service
+            .save(principal(1), &request().encode().unwrap())
+            .await
+            .unwrap()
+            .source
+            .plan_hash
+    }
+
+    async fn close(self) {
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn t_addr_9_root_and_created_row_survive_upgrade_restore_and_a_second_deployment() {
+    use commonfabric_core_exec::client;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::instances::{Instance, mint_instance};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("space.sqlite");
+    let backup = dir.path().join("backup.sqlite");
+    let pool = pool(CompileMode::InProcess);
+    let plan = fixture::fixture();
+    let original = executable_hash(&plan).unwrap();
+    let server = RootServer::open(dir.path(), &pool).await;
+    let (mut socket, _) = connect_root(server.addr, original, 1).await;
+    let root = Id::from_bytes(socket.instance);
+    assert_ne!(root.as_bytes(), &original.0);
+    send_event(&mut socket, 1, original, b"create").await;
+    let Outcome::Committed { allocations } = outcome(&mut socket, b"create").await else {
+        panic!("Expected a committed create")
+    };
+    let data = Id::from_bytes(allocations[44..].try_into().unwrap());
+    assert_ne!(root, data);
+    let canonical = [root, data].map(|id| id.to_string());
+    for (name, id) in canonical.iter().zip([root, data]) {
+        assert_eq!(name, &format!("cfrow1:{}", hex(id.as_bytes())));
+        assert_eq!(name.parse::<Id>().unwrap(), id);
+    }
+    drop(socket);
+    server.close().await;
+    let mut store = Store::open(&db).unwrap();
+    let second = mint_instance(
+        &store.space_identity().unwrap(),
+        0,
+        SiteId(plan.header.lineage.0),
+        1,
+    );
+    assert_ne!(root, second);
+    assert_ne!(
+        client::session_key(*root.as_bytes(), fixture::REL, 1),
+        client::session_key(*second.as_bytes(), fixture::REL, 1)
+    );
+    store
+        .write(|w| {
+            w.create_instance(
+                Instance {
+                    id: second,
+                    owner: None,
+                    plan: original,
+                    lineage: plan.header.lineage,
+                },
+                &Default::default(),
+            )
+        })
+        .unwrap();
+    store.park().unwrap();
+    fs::copy(&db, &backup).unwrap();
+    let check = |version| {
+        let store = Store::open(&db).unwrap();
+        store
+            .reader()
+            .unwrap()
+            .read(|s| {
+                let row = s.root_instance()?.unwrap();
+                assert_eq!(row.plan, version);
+                assert_eq!(s.instance(second)?.unwrap().plan, version);
+                let key = RelationKey {
+                    lineage: row.lineage,
+                    relation: fixture::REL,
+                };
+                let created = s.get(key, data.as_bytes())?.unwrap();
+                assert_eq!(
+                    [row.id.to_string(), Id::from_bytes(created.id).to_string()],
+                    canonical
+                );
+                Ok(())
+            })
+            .unwrap();
+        store.park().unwrap();
+    };
+    check(original);
+    let server = RootServer::open(dir.path(), &pool).await;
+    let upgraded = server.upgrade().await;
+    assert_ne!(upgraded, original);
+    let (mut socket, first) = connect_root(server.addr, upgraded, 1).await;
+    assert_eq!(&socket.instance, root.as_bytes());
+    assert!(
+        first
+            .dictionaries
+            .plans
+            .windows(32)
+            .any(|bytes| bytes == upgraded.0)
+    );
+    send_event(&mut socket, 1, upgraded, b"after").await;
+    assert!(matches!(
+        outcome(&mut socket, b"after").await,
+        Outcome::Committed { .. }
+    ));
+    drop(socket);
+    server.close().await;
+    check(upgraded);
+    let deployment = RootServer::open(dir.path(), &pool).await;
+    let (socket, _) = connect_root(deployment.addr, upgraded, 1).await;
+    assert_eq!(&socket.instance, root.as_bytes());
+    drop(socket);
+    deployment.close().await;
+    check(upgraded);
+    fs::copy(&backup, &db).unwrap();
+    check(original);
+    let restored = RootServer::open(dir.path(), &pool).await;
+    let (socket, _) = connect_root(restored.addr, original, 1).await;
+    assert_eq!(&socket.instance, root.as_bytes());
+    drop(socket);
+    restored.close().await;
+    check(original);
+}
+
+#[tokio::test]
+async fn stale_event_returns_plan_changed_on_the_same_root_after_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = pool(CompileMode::InProcess);
+    let server = RootServer::open(dir.path(), &pool).await;
+    let original = executable_hash(&fixture::fixture()).unwrap();
+    let (mut socket, _) = connect_root(server.addr, original, 1).await;
+    let upgraded = server.upgrade().await;
+    assert_ne!(upgraded, original);
+    assert_eq!(
+        socket.instance,
+        bootstrap(server.addr, "", Some(upgraded)).await
+    );
+    for _ in 0..2 {
+        send_event(&mut socket, 1, original, b"stale").await;
+        assert_eq!(outcome(&mut socket, b"stale").await, Outcome::PlanChanged);
+    }
+    let instance = socket.instance;
+    let (mut socket, first) = subscription(
+        socket,
+        vec![1; 32],
+        instance.to_vec(),
+        false,
+        fixture::VIEW.0,
+    )
+    .await;
+    assert!(
+        first
+            .dictionaries
+            .plans
+            .windows(32)
+            .any(|bytes| bytes == upgraded.0)
+    );
+    send_event(&mut socket, 1, upgraded, b"rebased").await;
+    assert!(matches!(
+        outcome(&mut socket, b"rebased").await,
+        Outcome::Committed { .. }
+    ));
+    drop(socket);
+    server.close().await;
+    let store = Store::open(dir.path().join("space.sqlite")).unwrap();
+    let key = RelationKey {
+        lineage: fixture::fixture().header.lineage,
+        relation: fixture::REL,
+    };
+    let rows = store
+        .reader()
+        .unwrap()
+        .read(|s| s.scan_relation(key))
+        .unwrap();
+    assert_eq!(rows.len(), 1, "only the rebased event should create a row");
 }

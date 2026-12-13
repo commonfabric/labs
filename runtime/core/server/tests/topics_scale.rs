@@ -70,7 +70,8 @@ async fn submit(
         subscription: 1,
         id: sequence.to_le_bytes().to_vec(),
         space: vec![1; 32],
-        instance: hash.0.to_vec(),
+        instance: socket.instance.to_vec(),
+        plan: hash,
         handler,
         target: None,
         causes: Default::default(),
@@ -195,6 +196,7 @@ async fn exercise() {
         let _ = done.await;
     }));
     let mut importer = authenticate(addr, 1, 1).await;
+    importer.instance = bootstrap(addr, &format!("/spaces/{}", hex(&[1; 32])), Some(hash)).await;
     let mut ids = vec![];
     let author = Value::Text("Editor".into());
     let parts = Value::Array(vec![]);
@@ -277,7 +279,7 @@ async fn exercise() {
     let fields = &lock.fields[&relation].active;
     let principal = key(1).verifying_key().to_bytes();
     let partition = u32::from_le_bytes(principal[..4].try_into().unwrap()).max(1);
-    let row = client::session_key(&plan, RelationId(relation), partition);
+    let row = client::session_key(reader.instance, RelationId(relation), partition);
     let (_, deltas) = submit(&mut reader, hash, client::views::REFRESH, 9000, |event| {
         event.target = Some(client::Target::Refresh);
         for (name, value) in [

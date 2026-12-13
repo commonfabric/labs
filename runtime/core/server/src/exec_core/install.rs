@@ -21,6 +21,20 @@ pub(super) struct State {
     pub rows: Vec<SeedRow>,
 }
 
+/// Reads the configured application alongside the plan currently installed on it.
+pub(crate) fn configured(
+    store: &Store,
+    lineage: LineageId,
+) -> HostResult<Option<commonfabric_core_store::instances::Instance>> {
+    let Some(descriptor) = store.installation(lineage)? else {
+        return Ok(None);
+    };
+    let state: Installation = serde_json::from_slice(&descriptor)?;
+    Ok(store
+        .reader()?
+        .read(|s| s.instance(Id::from_bytes(state.owner)))?)
+}
+
 impl BrowserBindings {
     pub(super) fn preflight(&mut self, store: &Store) -> HostResult<()> {
         let existing = store.reader()?.read(|s| Ok(s.relations()))?;
@@ -57,16 +71,9 @@ impl BrowserBindings {
                 .as_ref()
                 .map(|bytes| serde_json::from_slice::<Installation>(bytes))
                 .transpose()?;
-            let mut owner = [0; 32];
             if previous.is_some() || existing.iter().any(|r| r.lineage == lineage) {
                 store.check_layout(plan)?;
-                if let Some(prior) = &previous {
-                    owner = prior.owner;
-                } else if !has_rows(lineage)? {
-                    getrandom::fill(&mut owner)?;
-                } else {
-                    // An unregistered database may have singleton IDs minted
-                    // under the sole retained executable. Adopt that owner once.
+                if previous.is_none() && has_rows(lineage)? {
                     let mut old = store
                         .retained_plans()?
                         .into_iter()
@@ -75,11 +82,12 @@ impl BrowserBindings {
                     if old.next().is_some() || shape(&prior) != shape(plan) {
                         return Err("Ambiguous or incompatible prior installation".into());
                     }
-                    owner = executable_hash(&prior)?.0;
                 }
-            } else {
-                getrandom::fill(&mut owner)?;
             }
+            let owner = match &previous {
+                Some(prior) => prior.owner,
+                None => *store.configured_instance(lineage)?.as_bytes(),
+            };
             let root = self.assets.root(*hash).is_some();
             let current = Installation {
                 owner,

@@ -417,18 +417,18 @@ pub fn update_rows(
 }
 
 /// Returns the synthetic singleton key shared by session reads and replay.
-pub fn session_key(plan: &ExecutablePlan, relation: RelationId, partition: u32) -> RowKey {
+pub fn session_key(instance: [u8; 32], relation: RelationId, partition: u32) -> RowKey {
     use commonfabric_core_ir::identity::{Cause, Partition, SpaceIdentity, mint};
     // These IDs are local to one browser image and never confer authority.
-    let mut site = plan.header.lineage.0;
+    let mut site = [0; 32];
     site[..4].copy_from_slice(&relation.0.to_le_bytes());
     let partition = commonfabric_core_oplib::numeric::decimal_name(partition);
     RowKey {
         relation,
         id: mint(
-            &SpaceIdentity::new(&plan.header.lineage.0),
+            &SpaceIdentity::new(&instance),
             &Cause::State {
-                owner: Id::from_bytes(plan.header.lineage.0),
+                owner: Id::from_bytes(instance),
                 site: SiteId(site),
                 partition: Partition::Session(&partition),
             },
@@ -467,7 +467,7 @@ fn bind_inputs(
             key
         } else if relation.scope == Scope::PerSession {
             // Session state starts at its declared defaults and never travels in a release.
-            let key = session_key(plan, field.relation, policy.partition);
+            let key = session_key(policy.instance, field.relation, policy.partition);
             let mut fields = PlanTable::new();
             for (&column, def) in &relation.fields {
                 if let Some(c) = def.default {

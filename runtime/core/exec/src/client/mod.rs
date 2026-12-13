@@ -30,6 +30,10 @@ pub use image::{
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
+    /// The instance owning the subscription's session rows.
+    pub instance: [u8; 32],
+    /// Durable event targets for independently installed children.
+    pub targets: PlanTable<PlanHash, Id>,
     /// Instance inputs bound to singleton state columns.
     pub inputs: PlanTable<InputId, FieldUse>,
     /// Verified library hashes and their instance state columns.
@@ -151,6 +155,7 @@ pub struct Event {
     pub id: Vec<u8>,
     pub space: Vec<u8>,
     pub instance: Vec<u8>,
+    pub plan: PlanHash,
     pub handler: HandlerId,
     pub target: Option<Target>,
     pub causes: PlanTable<Id, AllocationCause>,
@@ -406,6 +411,9 @@ impl BrowserCore {
         let mut plans = self.plans.clone();
         install_plans(&mut plans, first.plans)?;
         let request = first.subscription;
+        if let Ok(id) = request.instance.as_slice().try_into() {
+            first.policy.instance = id;
+        }
         if self.snapshots.len() >= MAX_SUBSCRIPTIONS && !self.snapshots.contains_key(&request.id) {
             return Err(Refusal::Limit);
         }
@@ -475,7 +483,7 @@ impl BrowserCore {
         let mut plans = self.plans.clone();
         install_plans(&mut plans, frame.plans)?;
         let mut replacement = PlanMap::new();
-        for delta in frame.deltas {
+        for mut delta in frame.deltas {
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
             };
@@ -498,6 +506,9 @@ impl BrowserCore {
             let rows = snapshot.confirmed.rows(&delta.edits);
             if rows.len() > MAX_ROWS {
                 return Err(Refusal::Limit);
+            }
+            if let Some(policy) = &mut delta.policy {
+                policy.instance = snapshot.policy.instance;
             }
             let policy = delta.policy.as_ref().unwrap_or(&snapshot.policy);
             if !policy.succeeds(&snapshot.policy) {
@@ -658,7 +669,12 @@ impl BrowserCore {
                 edits.retain(|edit| {
                     edit.is_session(&verified)
                         || (entry.plan != snapshot.request.plan
-                            && slots::bound_user_edit(&verified, &snapshot.policy, edit))
+                            && slots::bound_user_edit(
+                                &verified,
+                                &snapshot.policy,
+                                &entry.instance,
+                                edit,
+                            ))
                 });
                 if !edits.is_empty() {
                     finalized.push(SessionOverlay {
@@ -714,6 +730,7 @@ impl BrowserCore {
                 // A viewer policy refresh can omit static compiler bindings.
                 if policy.children.is_empty() {
                     policy.children = std::mem::take(&mut snapshot.policy.children);
+                    policy.targets = std::mem::take(&mut snapshot.policy.targets);
                 }
                 snapshot.policy = policy;
             }
@@ -862,7 +879,9 @@ impl BrowserCore {
         let mut request = self.snapshots[&id].request.clone();
         let installed = self.plans[&plan].clone();
         let verified = installed.verified();
-        let is_child = child.is_some();
+        let target_instance = child
+            .as_ref()
+            .and_then(|_| self.snapshots[&id].policy.targets.get(&plan).copied());
         let child_binding;
         let (binding, child_world) = if let Some(child) = child {
             child_binding = child.binding;
@@ -1100,6 +1119,7 @@ impl BrowserCore {
                 id: event_id,
                 space: request.space.clone(),
                 instance: request.instance.clone(),
+                plan,
                 handler: views::REFRESH,
                 target: Some(Target::Refresh),
                 created_at: now_ms,
@@ -1170,13 +1190,8 @@ impl BrowserCore {
                 subscription: id,
                 id: event_id,
                 space: request.space,
-                // The server addresses installed libraries by hash. Pending
-                // state keeps the mount identity for replay and settlement.
-                instance: if is_child {
-                    plan.0.to_vec()
-                } else {
-                    request.instance
-                },
+                instance: target_instance.map_or(request.instance, |id| id.as_bytes().to_vec()),
+                plan,
                 handler: destination,
                 target: routed,
                 created_at: now_ms,

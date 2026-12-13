@@ -204,6 +204,13 @@ impl PlanAssets {
             }
             pending.insert(hash, (bytes, executable));
         }
+        Self::verify(assets, pending)
+    }
+
+    fn verify(
+        mut assets: Self,
+        mut pending: BTreeMap<PlanHash, (Vec<u8>, ExecutablePlan)>,
+    ) -> HostResult<Self> {
         while !pending.is_empty() {
             let ready = pending
                 .iter()
@@ -265,6 +272,83 @@ impl PlanAssets {
             }
         }
         Ok(assets)
+    }
+
+    /// Rehydrates the installed versions from the space's retained executables.
+    /// Catalog assets can be shared by spaces at different durable positions.
+    pub(crate) fn current(self: &Arc<Self>, store: &Store) -> HostResult<Arc<Self>> {
+        let mut replacements = BTreeMap::new();
+        for (&hash, asset) in self.instances() {
+            let lineage = asset.installed.verified().header.lineage;
+            if let Some(row) = crate::exec_core::install::configured(store, lineage)?
+                && row.plan != hash
+                && store
+                    .succession_history(lineage)?
+                    .last()
+                    .is_some_and(|(latest, _)| *latest == row.plan)
+            {
+                replacements.insert(hash, row.plan);
+            }
+        }
+        if replacements.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut next = Self::default();
+        let mut pending = BTreeMap::new();
+        let mut stack = Vec::new();
+        for (&hash, _) in self.instances() {
+            let version = *replacements.get(&hash).unwrap_or(&hash);
+            if self.registered.contains(&hash) {
+                next.registered.insert(version);
+                next.libraries.insert(version);
+            }
+            stack.push(version);
+        }
+        let mut reader = store.reader()?;
+        while let Some(hash) = stack.pop() {
+            if pending.contains_key(&hash) {
+                continue;
+            }
+            let bytes = match self.entries.get(&hash) {
+                Some(asset) => asset.bytes.to_vec(),
+                None => reader
+                    .read(|s| s.plan_bytes(hash))?
+                    .ok_or("Missing installed plan")?,
+            };
+            let plan = match decode_plan(&bytes) {
+                Ok(plan) => plan.executable,
+                Err(_) => decode_executable(&bytes)?,
+            };
+            if executable_hash(&plan)? != hash {
+                return Err("Installed plan hash mismatch".into());
+            }
+            for sub in plan.sub_plans.values() {
+                if let SubPlanTarget::Plan { hash } = sub.target {
+                    stack.push(hash);
+                }
+            }
+            pending.insert(hash, (bytes, plan));
+        }
+        Ok(Arc::new(Self::verify(next, pending)?))
+    }
+
+    pub(crate) fn bootstrap(self: &Arc<Self>, store: &Store) -> HostResult<Vec<serde_json::Value>> {
+        let current = self.current(store)?;
+        let mut instances = Vec::new();
+        for (_, asset) in current.roots() {
+            let Some(view) = asset.root_view else {
+                continue;
+            };
+            let lineage = asset.installed.verified().header.lineage;
+            let row = crate::exec_core::install::configured(store, lineage)?
+                .ok_or("Missing root instance")?;
+            instances.push(serde_json::json!({
+                "instanceId": hex(row.id.as_bytes()),
+                "planHash": hex(&row.plan.0),
+                "rootViewId": view.0
+            }));
+        }
+        Ok(instances)
     }
 
     pub(crate) fn provider(
@@ -760,24 +844,39 @@ pub(crate) fn root_view(plan: &ExecutablePlan) -> Option<ViewId> {
 }
 
 async fn bootstrap(State(state): State<Arc<HttpState>>, path: Route) -> Response {
-    let endpoint = match state.metadata(&path).await {
-        Ok(e) => e,
-        Err(status) => return status.into_response(),
+    let start = |endpoint: &Endpoint| {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        endpoint
+            .queue
+            .pattern(
+                PatternCommand::Instances {
+                    assets: endpoint.plans.clone(),
+                    reply,
+                },
+                0,
+            )
+            .ok()?;
+        Some((endpoint.queue.clone(), receive))
     };
-    let instances = endpoint
-        .plans
-        .roots()
-        .filter_map(|(hash, asset)| {
-            let view = asset.root_view?;
-            Some(serde_json::json!({
-                "instanceId": hex(&hash.0),
-                "planHash": hex(&hash.0),
-                "rootViewId": view.0
-            }))
-        })
-        .collect::<Vec<_>>();
+    let pending = match (&state.routes, state.target(&path)) {
+        (_, Err(status)) => return status.into_response(),
+        (Routes::Single(endpoint), _) => start(endpoint),
+        (Routes::Multi { pool, .. }, Ok(Some(id))) => pool
+            .access(id, move |root| root.endpoint().and_then(start))
+            .await
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    let Some((queue, receive)) = pending else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    state.notify_queue(&queue);
+    let Ok(Ok(instances)) = receive.await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let body = Json(serde_json::json!({
-        "spaceId": endpoint.space,
+        "spaceId": hex(&queue.id),
         "instances": instances,
         "viewers": state.auth.viewers()
     }));

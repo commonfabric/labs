@@ -514,12 +514,7 @@ impl Harness {
 }
 
 impl Harness {
-    pub async fn designate(
-        &mut self,
-        owner: usize,
-        event: u8,
-        root: Option<&CompiledPlan>,
-    ) -> Outcome {
+    pub async fn designate_current(&mut self, owner: usize, event: u8, designate: bool) -> Outcome {
         let viewer = &mut self.viewers[owner];
         let id = commonfabric_core_exec::wish::home_space(commonfabric_core_server::auth::did(
             &key(viewer.signer).verifying_key(),
@@ -528,7 +523,7 @@ impl Harness {
             .send(ClientMessage::DesignateRoot {
                 client_event_id: vec![event; 32],
                 space: id.to_vec(),
-                instance: root.map(|p| p.plan_hash.to_vec()),
+                instance: designate.then(|| viewer.socket.instance.to_vec()),
             })
             .await;
         let ServerMessage::Frame(frame) =

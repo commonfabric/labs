@@ -100,12 +100,13 @@ export class FrameReader {
   }
 
   /** Consumes the bounded list of tagged fields at the end of a message. */
-  endMessage(): void {
+  endMessage(field?: (tag: number, bytes: Bytes) => void): void {
     const count = this.u32();
     if (count > maxCollection) throw new RangeError("Oversized field list");
     for (let i = 0; i < count; i++) {
-      this.u8();
-      this.#take(this.u32());
+      const tag = this.u8();
+      if (field) field(tag, this.blob());
+      else this.#take(this.u32());
     }
     this.end();
   }
@@ -230,9 +231,12 @@ export class FrameWriter {
     this.u32(0);
   }
 
-  /** Appends an empty extension list and records the complete body length. */
-  finishMessage(): Bytes {
-    this.u32(0);
+  /** Appends tagged fields and records the complete body length. */
+  finishMessage(fields: readonly (readonly [number, Bytes])[] = []): Bytes {
+    this.list(fields, ([tag, bytes]) => {
+      this.u8(tag);
+      this.blob(bytes);
+    });
     const lengthOffset = header.length + 1;
     this.#view.setUint32(lengthOffset, this.#offset - lengthOffset - 4, true);
     return this.finish();

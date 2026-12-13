@@ -78,9 +78,13 @@ pub(super) struct EventSource {
 pub(super) fn bound_user_edit(
     plan: &crate::VerifiedPlan,
     policy: &BrowserPolicy,
+    instance: &[u8],
     edit: &Staged,
 ) -> bool {
     let RowChange::Set(key, field, _) = &edit.change else {
+        return false;
+    };
+    let Ok(owner) = instance.try_into() else {
         return false;
     };
     plan.relations[&key.relation].scope == Scope::PerUser
@@ -89,7 +93,7 @@ pub(super) fn bound_user_edit(
                 .values()
                 .any(|slot| slot.relation == key.relation && slot.field == *field)
         })
-        && *key == session_key(plan, key.relation, policy.partition)
+        && *key == session_key(owner, key.relation, policy.partition)
 }
 
 fn explicit(instance: &mut InstanceRef) -> &mut u32 {
@@ -534,7 +538,7 @@ impl render::Snapshot for Library<'_> {
                 let parent = mint(
                     self.identity,
                     &Cause::State {
-                        owner: Id::from_bytes(self.request.plan.0),
+                        owner: Id::from_bytes(self.policy.instance),
                         site: *site,
                         partition: Partition::Session(&partition),
                     },
@@ -595,6 +599,7 @@ impl render::Snapshot for Library<'_> {
                 pending.push(child);
             }
         }
+        let collection = instance;
         let instance = instance.as_bytes().to_vec();
         if let Some(bindings) = self.policy.children.get(&hash) {
             for (&input, field) in bindings {
@@ -610,7 +615,11 @@ impl render::Snapshot for Library<'_> {
                 if !matches!(ty.kind, InputKind::Reference { .. }) && column.ty.ty != ty.ty {
                     return Err(Refusal::InvalidInput);
                 }
-                let row = session_key(plan, field.relation, self.policy.partition);
+                let row = session_key(
+                    *collection.as_bytes(),
+                    field.relation,
+                    self.policy.partition,
+                );
                 let label = world.field_labels[&(field.relation, field.field)].clone();
                 if !world.rows.contains_key(&row) {
                     world.rows.insert(
@@ -654,7 +663,7 @@ impl render::Snapshot for Library<'_> {
                         _ => mint(
                             self.identity,
                             &Cause::Occurrence {
-                                collection: Id::from_bytes(hash.0),
+                                collection,
                                 ingress: input.0.into(),
                                 ordinal,
                             },

@@ -48,14 +48,18 @@ fn assets(dir: &Path, plans: &[ExecutablePlan]) -> Arc<PlanAssets> {
 fn first(
     core: &mut ExecSpaceCore,
     store: &mut Store,
-    hash: PlanHash,
+    lineage: LineageId,
     held: Vec<[u8; 32]>,
 ) -> FirstMessage {
     let request = SubscribeMessage {
         sub_id: 1,
         request_id: 1,
         space: vec![1; 32],
-        instance: hash.0.to_vec(),
+        instance: store
+            .configured_instance(lineage)
+            .unwrap()
+            .as_bytes()
+            .to_vec(),
         view: VIEW.0,
         parameters: vec![],
         window: ViewWindow {
@@ -105,6 +109,7 @@ fn installs_shared_lineage_libraries_and_sends_only_unheld_dependencies() {
         );
         plans.push(child);
     }
+    let lineage = root.header.lineage;
     let root_hash = executable_hash(&root).unwrap();
     let held = executable_hash(&plans[0]).unwrap();
     let other = executable_hash(&plans[1]).unwrap();
@@ -117,7 +122,7 @@ fn installs_shared_lineage_libraries_and_sends_only_unheld_dependencies() {
         let mut core =
             ExecSpaceCore::new(plans.clone(), vec![actor().principal], Bootstrap::default());
         core.open(&mut store).unwrap();
-        let bytes = first(&mut core, &mut store, root_hash, vec![held.0])
+        let bytes = first(&mut core, &mut store, lineage, vec![held.0])
             .dictionaries
             .plans;
         assert_eq!(&bytes[..4], &2u32.to_le_bytes());
@@ -194,7 +199,7 @@ fn a_predictable_create_keeps_only_the_requested_window_as_history_grows() {
         scan_template(&mut plan, REL, ROW).prediction,
         Prediction::Predict { .. }
     ));
-    let hash = executable_hash(&plan).unwrap();
+    let lineage = plan.header.lineage;
     let plans = assets(dir.path(), &[plan.clone()]);
     let mut store = Store::open(dir.path().join("db")).unwrap();
     store.install_plan(&plan).unwrap();
@@ -236,7 +241,7 @@ fn a_predictable_create_keeps_only_the_requested_window_as_history_grows() {
         let mut core =
             ExecSpaceCore::new(plans.clone(), vec![actor().principal], Bootstrap::default());
         core.open(&mut store).unwrap();
-        let reply = first(&mut core, &mut store, hash, vec![]);
+        let reply = first(&mut core, &mut store, lineage, vec![]);
         assert_eq!(&reply.rows[..4], &[0; 4]);
         assert_eq!(reply.support_rows, vec![0; 4]);
         assert!(reply.rows.len() > 4);
@@ -333,7 +338,7 @@ fn remote_members_read_the_installed_interface_in_occurrence_order() {
     ]
     .into();
     plan.views.get_mut(&VIEW).unwrap().inputs = query.inputs.clone();
-    let hash = executable_hash(&plan).unwrap();
+    let lineage = plan.header.lineage;
     let plans = assets(dir.path(), &[plan]);
     let seed = serde_json::from_value(json!({"members":{"9":{"collection":vec![8;32],"order":0}}}))
         .unwrap();
@@ -367,7 +372,7 @@ fn remote_members_read_the_installed_interface_in_occurrence_order() {
             Ok(())
         })
         .unwrap();
-    let response = first(&mut core, &mut store, hash, vec![]);
+    let response = first(&mut core, &mut store, lineage, vec![]);
     let at = |n| {
         response
             .rows
@@ -476,7 +481,7 @@ fn initial_projection_withholds_private_component_values_and_keeps_public_text()
         events: Default::default(),
         children: vec![],
     };
-    let hash = executable_hash(&plan).unwrap();
+    let lineage = plan.header.lineage;
     let plans = assets(dir.path(), &[plan.clone()]);
     let mut core = ExecSpaceCore::new(plans, vec![actor().principal], Bootstrap::default());
     let mut store = Store::open(dir.path().join("db")).unwrap();
@@ -516,7 +521,7 @@ fn initial_projection_withholds_private_component_values_and_keeps_public_text()
             Ok(())
         })
         .unwrap();
-    let delivery = first(&mut core, &mut store, hash, vec![]);
+    let delivery = first(&mut core, &mut store, lineage, vec![]);
     let contains = |s: &str| {
         let bytes = s
             .encode_utf16()
