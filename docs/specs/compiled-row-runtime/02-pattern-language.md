@@ -185,7 +185,14 @@ State is declared by TypeScript types, and by nothing else.
 - **LANG-11.** A field typed as an array of a row type is a collection. A
   stored collection is ordered and may hold the same row more than once. The
   system keeps the order. An author stores no position and no sequence
-  number to order by.
+  number to order by. A collection holds references. It holds rows of its
+  own relation, each made by adding a record to it, and it holds rows and
+  instances from elsewhere, each added by its reference (LANG-62). Both
+  are written `X[]`: the language has no separate type for a collection
+  of instances or for a reference to an instance, and the authoring
+  module exports none. An interface that declares a `Verb` or a
+  `Writable` field declares no relation, because no row holds either, so
+  no record is added to a collection of it.
 - **LANG-12.** A scope is a type wrapped around a field's type:
   `PerSpace<T>`, `PerUser<T>`, or `PerSession<T>`. A field with no scope
   type is in the space scope. Scope is carried from the type through
@@ -1171,7 +1178,8 @@ implementation plan sets out.
   record, one of a record with a union, and one of two records that give
   one field two types; an object literal assigned to a field of a row
   type; a collection of one interface given where a collection of another
-  with the same fields is expected; a call of `pattern` with one type
+  with the same fields is expected; a record added to a collection of an
+  interface that declares a verb; a call of `pattern` with one type
   argument, and one whose function's first parameter has no written
   type; a parameter with no written type; an empty array literal that no
   expected type reaches; a function that calls itself with no written
@@ -1189,7 +1197,9 @@ implementation plan sets out.
   intersection of two records, which has the plan type of the interface
   that extends both, a tagged union one of whose members has two
   literals as its tag, narrowed by each literal and read for a field
-  every member declares before any narrowing, a view value held in a
+  every member declares before any narrowing, a row and an instance each
+  added by reference to one collection of an interface that both
+  provide, a view value held in a
   `const` typed `JSX.Element | undefined`, a handler whose state holds a
   field with a policy type that names the handler, with the handler's
   `const` given its written type, a pattern with a written
