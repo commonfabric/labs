@@ -20,6 +20,7 @@ const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const delegationDomain = encoder.encode("cf-row/delegation\0");
 const scopeDomain = encoder.encode("cf-row/scope\0");
 const revocationDomain = encoder.encode("cf-row/revocation\0");
+const kinds = ["represents", "acts-for", "reads-for"] as const;
 const roles = ["sender", "reader", "writer", "owner"] as const;
 
 /** SPACE-10 order, from least to greatest authority. */
@@ -71,8 +72,8 @@ export interface Delegation {
   /** Key receiving authority. */
   delegate: string;
 
-  /** How this link affects the acting principal. */
-  kind: "represents" | "acts-for";
+  /** Position in the chain or a separate `reads-for` grant. */
+  kind: typeof kinds[number];
 
   /** Restrictions inherited by successors. */
   scope: Scope;
@@ -95,7 +96,7 @@ export interface Revocation {
   /** One delegation ID or the DID of a delegate. */
   target: Bytes | string;
 
-  /** Proof by the issuer or its representative. */
+  /** Proof by the issuer. */
   signature: Bytes;
 }
 
@@ -227,6 +228,17 @@ export function isControl(link: Unsigned) {
     s.verbs === "all" && s.reads === undefined;
 }
 
+/** Checks the kind, role and lifetime on both signing and decoding. */
+function validateDelegation(link: Unsigned) {
+  requireValid(kinds.includes(link.kind));
+  requireValid(link.kind !== "reads-for" || link.scope.role === "reader");
+  requireValid(
+    link.expires === undefined
+      ? isControl(link)
+      : link.expires > link.notBefore,
+  );
+}
+
 /** Returns the bytes covered by the issuer's signature. */
 export function delegationBytes(link: Unsigned) {
   requireValid(
@@ -243,18 +255,13 @@ export function delegationBytes(link: Unsigned) {
       ].includes(k)
     ),
   );
-  requireValid(link.kind === "represents" || link.kind === "acts-for");
-  requireValid(
-    link.expires === undefined
-      ? isControl(link)
-      : link.expires > link.notBefore,
-  );
+  validateDelegation(link);
   const w = new FrameWriter("payload");
   w.bytes(delegationDomain);
   w.bytes(fixed(link.id, 16));
   w.bytes(encoder.encode(did(link.issuer)));
   w.bytes(encoder.encode(did(link.delegate)));
-  w.bool(link.kind === "acts-for");
+  w.u8(kinds.indexOf(link.kind));
   w.blob(encodeScope(link.scope));
   w.u64(link.notBefore);
   w.bool(link.expires !== undefined);
@@ -283,17 +290,13 @@ export function decodeDelegation(bytes: Bytes): Delegation {
     id: r.bytes(16),
     issuer: did(decoder.decode(r.bytes(57))),
     delegate: did(decoder.decode(r.bytes(57))),
-    kind: r.bool() ? "acts-for" : "represents",
+    kind: kinds[r.u8()],
     scope: decodeScope(r.blob()),
     notBefore: r.u64(),
     expires: r.bool() ? r.u64() : undefined,
     signature: fixed(r.rest(), PRINCIPAL_SIGNATURE_LENGTH),
   };
-  requireValid(
-    link.expires === undefined
-      ? isControl(link)
-      : link.expires > link.notBefore,
-  );
+  validateDelegation(link);
   return link;
 }
 
@@ -381,12 +384,13 @@ export function revocationBytes(statement: Omit<Revocation, "signature">) {
   return w.finish();
 }
 
-/** Signs a revocation with the issuer or a representative's key. */
+/** Signs a revocation with the issuer's key (IDENT-7). */
 export function signRevocation(
   key: SigningKey,
   issuer: string,
   target: Revocation["target"],
 ): Revocation {
+  requireValid(key.did === issuer);
   return {
     issuer,
     target,
@@ -436,7 +440,10 @@ export function verifyChain(
   let actsFor = false;
   let scope = fullScope;
   let expires: bigint | undefined;
-  for (const link of links) {
+  for (const [index, link] of links.entries()) {
+    requireValid(
+      link.kind !== "reads-for" && (index === 0 || !isControl(link)),
+    );
     requireValid(
       link.issuer === expected && scope.further &&
         (expires === undefined ||
@@ -470,7 +477,64 @@ export function verifyChain(
   };
 }
 
-/** RULING-PENDING(IDENT-15) Only the issuer or a representative may revoke. */
+/** Additional access for reads only. Rows keep the person's label (IDENT-24). */
+export interface ReadAuthority {
+  /** Person whose own access the caller must check. */
+  readsForPrincipal: string;
+
+  /** Read limits shared by the session and the grant. */
+  scope: Scope;
+
+  /** Exclusive end of the shorter lifetime, in Unix milliseconds. */
+  expires: bigint;
+}
+
+/** Intersects canonical DID lists into an independent, ordered copy. */
+function intersect(a: Covered<string>, b: Covered<string>): Covered<string> {
+  if (a === "all") return b === "all" ? "all" : b.slice();
+  if (b === "all") return a.slice();
+  const allowed = new Set(b);
+  return a.filter((id) => allowed.has(id));
+}
+
+/**
+ * Verifies the single grant presented beside a live `verifyChain()` result.
+ * Throws if the grant is invalid or names another session principal.
+ */
+export function verifyReadsFor(
+  session: ReturnType<typeof verifyChain>,
+  grant: Delegation,
+  time: bigint,
+  revoked: (link: Delegation) => boolean,
+): ReadAuthority {
+  requireValid(
+    grant.kind === "reads-for" && grant.delegate === session.principal &&
+      grant.expires !== undefined &&
+      (session.expires === undefined || time < session.expires) &&
+      verifyDelegation(grant, time),
+  );
+  const reads = intersect(
+    session.scope.reads ?? "all",
+    grant.scope.reads ?? "all",
+  );
+  const authority: ReadAuthority = {
+    readsForPrincipal: grant.issuer,
+    scope: {
+      spaces: intersect(session.scope.spaces, grant.scope.spaces),
+      role: session.scope.role === "sender" ? "sender" : "reader",
+      verbs: [],
+      reads: reads === "all" ? undefined : reads,
+      further: false,
+    },
+    expires: session.expires !== undefined && session.expires < grant.expires
+      ? session.expires
+      : grant.expires,
+  };
+  requireValid(!revoked(grant));
+  return authority;
+}
+
+/** RULING-PENDING(IDENT-15) Checks the session and the issuer's proof. */
 export function verifyRevocation(
   record: Revocation,
   chain: readonly Delegation[],
@@ -480,5 +544,9 @@ export function verifyRevocation(
   const signer = chain.at(-1)?.delegate ?? record.issuer;
   const authority = verifyChain(chain, signer, undefined, time, revoked);
   return !authority.actsFor && authority.principal === record.issuer &&
-    verifyPrincipalSignature(signer, revocationBytes(record), record.signature);
+    verifyPrincipalSignature(
+      record.issuer,
+      revocationBytes(record),
+      record.signature,
+    );
 }
