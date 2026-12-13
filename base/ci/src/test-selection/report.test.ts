@@ -1352,7 +1352,7 @@ describe("report", () => {
         context,
       )!;
       expect(body).toContain("nothing about this test decided that");
-      expect(body).toContain("left no room in the lanes for anything else");
+      expect(body).toContain("The lanes held only the tests that had to run");
       expect(body).not.toContain("other tests, and this was not one");
     });
 

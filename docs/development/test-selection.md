@@ -2167,9 +2167,8 @@ itself.
   when the comment is written, so a `ci: <n>x` or `ci: full` it ran under is
   the plan that explains it; labels the count cannot read leave no plan, and
   the note gives no reason. Either its unit runs whole and holds a withheld test, or no
-  lane can hold the test, or the tests that had to run left no room in the lanes
-  for anything else, or the lanes filled what they left with other tests. Only
-  those four are said, because the plan records nothing more specific about a
+  lane can hold the test, or the lanes held only the tests that had to run, or
+  the lanes filled what those left with other tests. Only those four are said, because the plan records nothing more specific about a
   test it did not place. A test the packing
   reached, or one the manifest does not hold whose unit the packing placed,
   with no record either way is a run

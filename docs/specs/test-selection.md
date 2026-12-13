@@ -1410,9 +1410,9 @@ its unit — a run with no record of it recorded less than it ran,
 and that is a different statement from a run that did not reach it. A test the
 packing did not reach is something the change did not miss, and it must be
 described by what the plan the lanes computed says about leaving it out: its
-unit runs whole and holds a withheld test, or no lane can hold it, or the tests
-that had to run left no room in the lanes for anything else, or the lanes filled
-what those tests left with other tests. A report must
+unit runs whole and holds a withheld test, or no lane can hold it, or the lanes
+held only the tests that had to run, or the lanes filled what those tests left
+with other tests. A report must
 not say more than the plan records, and in particular must not attribute the
 choice to the test's score.
 
