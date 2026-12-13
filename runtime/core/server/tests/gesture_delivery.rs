@@ -631,3 +631,175 @@ async fn mapped_click_passes_the_second_row_only() {
     }
     app.shutdown().await;
 }
+
+#[tokio::test]
+async fn t_data_24_t_label_33_personal_roots_and_shared_gestures() {
+    personal_roots(false).await;
+}
+
+#[tokio::test]
+async fn t_data_24_t_label_33_homes_on_a_second_server() {
+    personal_roots(true).await;
+}
+
+async fn personal_roots(split: bool) {
+    let home = compile(
+        r#"
+import {pattern,UI,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface State { name:Default<string,"Guest"> }
+const a=handler<void,State>((_,s)=>{s.name="Alice";});
+const b=handler<void,State>((_,s)=>{s.name="Bob";});
+const c=handler<void,State>((_,s)=>{s.name="Alicia";});
+export const Home=pattern((s:PatternState<State>)=>({
+profile:{name:s.name},[UI]:<div><span>{s.name}</span><button onClick={a(s)}>A</button><button onClick={b(s)}>B</button><button onClick={c(s)}>C</button></div>
+}));
+"#,
+    );
+    let sheet = compile(
+        r#"
+import {pattern,UI,handler,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+interface Profile { name:string }
+interface State { mine:Wish<Profile,"home","profile">; written:Default<string,""> }
+const copy=handler<{principal:string},State>((_,s)=>{s.written=s.mine.name;});
+export const Sheet=pattern((s:PatternState<State>)=>{
+  const save=copy(s);
+  return {[UI]:<div>
+    <span>{s.mine.name}</span><p>{s.written}</p>
+    <button onClick={()=>save({principal:"Alice"})}>Copy</button>
+  </div>};
+});
+"#,
+    );
+    let mut app = Harness::with_home(sheet, &[1, 2], Some(&home), split).await;
+    let a = app.open_home(1, &home).await;
+    let b = app.open_home(2, &home).await;
+    app.change_home(a, 0, click("A")).await;
+    app.change_home(b, 1, click("B")).await;
+    assert_eq!(app.view(0).one("span").text, "Alice");
+    assert_eq!(app.view(1).one("span").text, "Bob");
+    app.change_home(a, 0, click("C")).await;
+    assert_eq!(app.view(0).one("span").text, "Alicia");
+    assert_eq!(app.view(1).one("span").text, "Bob");
+    for (actor, name) in [(1, "Bob"), (0, "Alicia")] {
+        let delivery = app.fire(actor, click("Copy")).await;
+        assert!(matches!(delivery.outcome, Some(Outcome::Committed { .. })));
+        assert_eq!(app.view(actor).one("p").text, name);
+    }
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_label_33_unverified_offer_shows_chooser_and_stops_handler() {
+    let home = compile(
+        r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Input { name:Default<string,"Alice"> }
+export const Home=pattern((s:PatternState<Input>)=>({profile:{name:s.name},[UI]:<p>{s.name}</p>}));
+"#,
+    );
+    let sheet = compile(
+        r#"
+import {pattern,UI,handler,type PatternState,type Default,type Wish,type CurrentPrincipal,type RequiresIntegrity} from "@commonfabric/pattern-language";
+interface Profile { name:string }
+type Mine=RequiresIntegrity<Profile,readonly [{kind:"represents-principal";subject:CurrentPrincipal}]>;
+interface Input { mine?:Wish<Mine,"home","profile">; written:Default<string,"untouched"> }
+const copy=handler<void,Input>((_,s)=>{s.written=s.mine===undefined?"ran":s.mine.name;});
+export const Sheet=pattern((s:PatternState<Input>)=>({
+[UI]:<div><span>{s.mine===undefined?"Choose":s.mine.name}</span><p>{s.written}</p><button onClick={copy(s)}>Copy</button></div>
+}));
+"#,
+    );
+    let mut app = Harness::with_home(sheet, &[2], Some(&home), false).await;
+    assert_eq!(app.view(0).one("span").text, "Choose");
+    let delivery = app.fire(0, click("Copy")).await;
+    assert!(matches!(delivery.outcome, Some(Outcome::Refused { .. })));
+    assert_eq!(app.view(0).one("p").text, "untouched");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_data_24_missing_space_export_reaches_its_guard() {
+    let sheet = compile(
+        r#"
+import {pattern,UI,isUnavailable,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Input { fruit: Wish<string,"space","fruit"> }
+export const Sheet=pattern((s:PatternState<Input>)=>({[UI]:<p>{isUnavailable(s.fruit)?"missing":"present"}</p>}));
+"#,
+    );
+    let app = Harness::install(sheet, &[2]).await;
+    assert_eq!(app.view(0).one("p").text, "missing");
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn t_label_33_home_confidentiality_follows_the_value_to_a_shared_write() {
+    for private in [false, true] {
+        let home=compile(&r#"
+import {pattern,UI,type PatternState,type Default,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+type Secret=Confidential<Default<string,"Pear">, readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+interface Input { choice: OFFER }
+export const Root=pattern((s:PatternState<Input>)=>({choice:s.choice,[UI]:<p>{s.choice}</p>}));
+"#.replace("OFFER",if private{"Secret"}else{r#"Default<string,"Pear">"#}));
+        let sheet = compile(
+            r#"
+import {pattern,UI,handler,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+interface Input { choice:Wish<string,"home","choice">; written:Default<string,"untouched"> }
+const copy=handler<void,Input>((_,s)=>{s.written=s.choice;});
+export const Sheet=pattern((s:PatternState<Input>)=>({
+[UI]:<div><span>{s.choice}</span><p>{s.written}</p><button onClick={copy(s)}>Copy</button></div>
+}));
+"#,
+        );
+        let mut app = Harness::with_home(sheet, &[1, 2], Some(&home), false).await;
+        assert_eq!(app.view(0).one("span").text, "Pear");
+        let result = app.fire(0, click("Copy")).await;
+        if private {
+            assert!(matches!(result.outcome, Some(Outcome::Refused { .. })));
+            assert_eq!(app.view(1).one("p").text, "untouched");
+        } else {
+            assert!(matches!(result.outcome, Some(Outcome::Committed { .. })));
+            assert_eq!(app.view(1).one("p").text, "Pear");
+        }
+        app.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn t_data_24_owner_designation_refreshes_an_open_wisher() {
+    let home = compile(
+        r#"
+import {pattern,UI,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Input { choice:Default<string,"Pear"> }
+export const Root=pattern((s:PatternState<Input>)=>({choice:s.choice,[UI]:<p>{s.choice}</p>}));
+"#,
+    );
+    let sheet = compile(
+        r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Input { choice:Wish<string,"home","choice"> }
+export const Sheet=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.choice)?s.choice:"missing"}</p>}));
+"#,
+    );
+    let mut app = Harness::with_home(sheet, &[2], Some(&home), false).await;
+    let owner = app.open_home(2, &home).await;
+    assert_eq!(app.view(0).one("p").text, "Pear");
+    assert!(matches!(
+        app.designate(owner, 1, None).await,
+        Outcome::Committed { .. }
+    ));
+    app.receive_change(0).await;
+    assert_eq!(app.view(0).one("p").text, "missing");
+    assert!(matches!(
+        app.designate(owner, 2, Some(&home)).await,
+        Outcome::Committed { .. }
+    ));
+    app.receive_change(0).await;
+    assert_eq!(app.view(0).one("p").text, "Pear");
+    assert!(matches!(
+        app.designate(owner, 1, None).await,
+        Outcome::Committed { .. }
+    ));
+    app.reload(0).await;
+    assert_eq!(app.view(0).one("p").text, "Pear");
+    app.shutdown().await;
+}

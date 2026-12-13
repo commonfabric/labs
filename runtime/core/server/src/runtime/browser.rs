@@ -126,6 +126,10 @@ impl Deadline {
 }
 
 pub(crate) struct Browser {
+    pub owners: BTreeMap<SpaceId, PrincipalId>,
+    pub remote: Option<std::sync::Weak<super::SpaceRuntime<Browser>>>,
+    pub homes: crate::exec_core::roots::Homes,
+    pub home_bootstrap: Bootstrap,
     pub exports: BTreeMap<SpaceId, crate::exec_core::across::Source>,
     pub deadlines: BTreeMap<SpaceId, Deadline>,
     pub plans: Arc<Catalog>,
@@ -232,9 +236,16 @@ impl Backend for Browser {
         let queue = config.queue(true)?;
         let mut core = ExecSpaceCore::new(
             plans.clone(),
-            self.principals.clone(),
-            self.bootstrap.clone(),
+            self.homes
+                .get(&id)
+                .map_or_else(|| self.principals.clone(), |h| vec![h.owner]),
+            if self.homes.contains_key(&id) {
+                self.home_bootstrap.clone()
+            } else {
+                self.bootstrap.clone()
+            },
         );
+        core.route_roots(id, self.owners.get(&id).copied(), self.homes.clone());
         let running = Running::open(&config, &mut core, &queue, record.generation)?;
         core.cache_members(running.store())?;
         Ok(Live::Sessions(Box::new(Writer {
@@ -327,6 +338,44 @@ impl Backend for Browser {
 }
 
 impl super::SpaceRuntime<Browser> {
+    pub(crate) fn home_sources(&self) -> crate::exec_core::roots::Homes {
+        self.shared.core.homes.clone()
+    }
+
+    pub(crate) fn watch_home(
+        &self,
+        actor: PrincipalId,
+    ) -> Option<tokio::sync::watch::Receiver<Option<Arc<crate::exec_core::roots::Snapshot>>>> {
+        self.shared
+            .core
+            .homes
+            .get(&crate::exec_core::roots::address(actor))
+            .map(|h| h.updates.subscribe())
+    }
+
+    pub(crate) async fn ensure_home(&self, id: SpaceId, actor: PrincipalId) -> HostResult<()> {
+        let homes = &self.shared.core.homes;
+        if homes.get(&id).is_some_and(|h| h.owner != actor) {
+            return Err("Private space".into());
+        }
+        let home = crate::exec_core::roots::address(actor);
+        if home != id
+            && homes
+                .get(&home)
+                .is_some_and(|h| h.updates.borrow().is_none())
+        {
+            if let Some(peer) = &self.shared.core.remote {
+                peer.upgrade()
+                    .ok_or("Home server stopped")?
+                    .access(home, |_| ())
+                    .await?;
+            } else {
+                self.access(home, |_| ()).await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn has_sessions(&self, id: SpaceId) -> bool {
         let core = &self.shared.core;
         !core.exports.contains_key(&id) && core.spaces.binary_search_by_key(&id, |e| e.0).is_ok()

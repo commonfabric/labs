@@ -172,14 +172,87 @@ describe("T-LANG-20", () => {
     const expected = declarations(ts);
     expect(printed.exports).toEqual(expected.exports);
     expect(printed.members).toEqual(expected.members);
-    // The Rust compiler has a fixed component table. Pin the entire difference
-    // so a registration change on either side requires an explicit decision.
-    const extensions = Object.entries(expected.components).filter(([tag]) =>
-      !Object.hasOwn(printed.components, tag)
-    );
+    // Pin the narrower row component declarations separately from the
+    // host's cell-aware JSX attributes. All other entries must agree exactly.
+    const rowComponents = {
+      "cf-avatar": {
+        "element": "CFAvatar",
+        "attributes": {
+          "alt": "?string",
+          "name": "?string",
+          "size": "?string",
+          "src": "?string",
+        },
+      },
+      "cf-badge": {
+        "element": "CFBadge",
+        "attributes": {
+          "color": "?string",
+          "removable": "?boolean",
+          "size": "?string",
+          "variant": "?string",
+        },
+      },
+      "cf-card": {
+        "element": "CFCard",
+        "attributes": { "clickable": "?boolean" },
+      },
+      "cf-cell-link": {
+        "element": "CFCellLink",
+        "attributes": {
+          "cell": "?CellLike<any>",
+          "label": "?string",
+          "link": "?string",
+        },
+      },
+      "cf-code-editor": {
+        "element": "CFCodeEditor",
+        "attributes": {
+          "disabled": "?boolean",
+          "language": "?string",
+          "lineNumbers": "?boolean",
+          "oncf-change": "?any",
+          "oncf-input": "?any",
+          "placeholder": "?string",
+          "readonly": "?boolean",
+          "value": "?string",
+          "wordWrap": "?boolean",
+        },
+      },
+      "cf-profile-badge": {
+        "element": "CFProfileBadge",
+        "attributes": {
+          "fallbackName": "?string",
+          "profile": "?CellLike<any>",
+          "showName": "?boolean",
+          "size": "?string",
+        },
+      },
+      "cf-screen": {
+        "element": "CFScreen",
+        "attributes": { "scrollable": "?boolean" },
+      },
+      "cf-submit-input": {
+        "element": "CFSubmitInput",
+        "attributes": {
+          "buttonText": "?string",
+          "disabled": "?boolean",
+          "initialValue": "?string",
+          "multiline": "?boolean",
+          "oncf-input": "?any",
+          "oncf-submit": "?any",
+          "placeholder": "?string",
+          "rows": "?number",
+          "value": "?string",
+        },
+      },
+      "cf-theme": { "element": "CFTheme", "attributes": { "theme": "?theme" } },
+    };
     expect(
       Object.fromEntries(
-        extensions.map(([tag, { element }]) => [tag, element]),
+        Object.keys(rowComponents).map((
+          tag,
+        ) => [tag, expected.components[tag].element]),
       ),
     ).toEqual({
       "cf-avatar": "CFAvatar",
@@ -192,8 +265,10 @@ describe("T-LANG-20", () => {
       "cf-submit-input": "CFSubmitInput",
       "cf-theme": "CFThemeProvider",
     });
-    expect({ ...printed.components, ...Object.fromEntries(extensions) })
-      .toEqual(expected.components);
+    expect(printed.components).toEqual({
+      ...expected.components,
+      ...rowComponents,
+    });
     expect(printed.writes).toEqual([
       "Collection.insertAfter",
       "Collection.insertBefore",

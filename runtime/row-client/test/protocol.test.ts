@@ -422,3 +422,34 @@ describe("protocol", () => {
     });
   });
 });
+
+describe("CLIENT-88", () => {
+  it("subscribes to a space without naming an instance", () => {
+    const message = {
+      kind: "subscribe" as const,
+      space: "0100",
+      subId: 1,
+      requestId: 1,
+      view: 0,
+      parameters: new Uint8Array(),
+      window: { cursor: new Uint8Array(), count: 10 },
+      positions: { space: 0n, user: 0n },
+      heldPlanHashes: [],
+      includeChanges: false,
+    };
+    expect(decodeClientMessage(encodeMessage(message))).toEqual(message);
+  });
+});
+
+describe("DATA-89", () => {
+  it("requests a designation or removal without supplying an owner", () => {
+    const message = {
+      kind: "designateRoot" as const,
+      clientEventId: "04",
+      space: "0200",
+    };
+    for (const event of [message, { ...message, instance: "0300" }]) {
+      expect(decodeClientMessage(encodeMessage(event))).toEqual(event);
+    }
+  });
+});

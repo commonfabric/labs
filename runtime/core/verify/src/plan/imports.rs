@@ -356,3 +356,22 @@ impl VerifiedPlan<'_> {
         check().map_err(|failure| budget.rejection(failure))
     }
 }
+
+impl VerifiedPlan<'_> {
+    /// Checks the shape of a named root export across independently interned plans.
+    pub fn accepts_export(
+        &self,
+        local: TypeId,
+        provider: &VerifiedPlan<'_>,
+        remote: TypeId,
+    ) -> bool {
+        compatible(
+            &schema::Budget::default(),
+            self.plan,
+            local,
+            provider.plan,
+            remote,
+        )
+        .unwrap_or(false)
+    }
+}

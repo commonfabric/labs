@@ -516,6 +516,8 @@ fn handler_plan() -> ExecutablePlan {
     plan.inputs.insert(
         InputId(2),
         InputDef {
+            wish: None,
+            scope: None,
             ty: TypeId(4),
             kind: InputKind::Reference {
                 reads: [FIELD].into(),

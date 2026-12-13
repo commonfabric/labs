@@ -673,7 +673,7 @@ function lower(
         name: exportName(path.slice(pattern.path.length + 1)),
         ty: {
           ty: input.ty,
-          optional: input.default !== undefined ||
+          optional: input.wish !== undefined || input.default !== undefined ||
             !!((pattern.state.type.getProperty(
               path.slice(pattern.path.length + 1),
             )?.flags ?? 0) & ts.SymbolFlags.Optional),
@@ -727,6 +727,33 @@ function lower(
       ),
     },
   };
+  for (const [id, query] of plan.queries) {
+    for (const dependency of query.inputs) {
+      if (dependency.variant !== "Binding") continue;
+      const binding = plan.inputs.get(dependency.input);
+      if (!binding?.wish || plan.types[binding.ty].variant !== "Array") {
+        continue;
+      }
+      if (
+        !query.guards.some((g) =>
+          query.parameters.some((p) =>
+            p.id === g.parameter && p.source.variant === "Input" &&
+            p.source.input === dependency.input
+          )
+        )
+      ) {
+        refuse(record, "Handle refusal before reading a wished collection.");
+      }
+    }
+    if (
+      [...query.inputs].some((i) =>
+        i.variant === "Binding" &&
+        plan.inputs.get(i.input)?.wish?.source.variant === "Home"
+      )
+    ) {
+      state.queries.set(id, { ...query, viewerDependent: true });
+    }
+  }
   const work = [...state.work.values()].map((entry) => ({
     ...entry,
     read: state.reads.get(entry.site.toHex())?.read,

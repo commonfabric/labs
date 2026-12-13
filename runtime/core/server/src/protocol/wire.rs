@@ -69,7 +69,14 @@ impl<'a> Reader<'a> {
     }
 
     pub fn identifier(&mut self) -> Result<Vec<u8>> {
+        self.instance(false)
+    }
+
+    pub fn instance(&mut self, allow_root: bool) -> Result<Vec<u8>> {
         let len = self.u32()? as usize;
+        if allow_root && len == 0 {
+            return Ok(Vec::new());
+        }
         check_identifier(len)?;
         Ok(self.bytes(len)?.to_vec())
     }

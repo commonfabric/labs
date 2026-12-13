@@ -390,6 +390,22 @@ impl<'a> Checker<'a, '_> {
                     self.attributes.push((n.clone(), args.get(1).cloned()));
                     t.clone()
                 }
+                ("Wish", [t, T::Literal(from), T::Literal(name)])
+                    if [stringify!(space).as_bytes(), stringify!(home).as_bytes()]
+                        .contains(&from.index_key()) =>
+                {
+                    self.attributes.push((
+                        "Wish".into(),
+                        Some(T::Tuple(Rc::new(vec![
+                            T::Literal(from.clone()),
+                            T::Literal(name.clone()),
+                        ]))),
+                    ));
+                    t.clone()
+                }
+                ("Wish", _) => {
+                    return Err(self.error(s, "Wish requires a literal source and export name"));
+                }
                 ("Default", [t, d]) => {
                     self.attributes.push((n.clone(), Some(d.clone())));
                     if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
@@ -529,7 +545,7 @@ impl<'a> Checker<'a, '_> {
         Err(self.error(s, "unknown unavailable reason"))
     }
     pub(super) fn state(&mut self, t: &Ty, s: Span) -> Result<Ty> {
-        self.stored(t, s, "state")?;
+        self.stored_at(t, s, "state", true)?;
         let mut fs = t
             .fields()
             .ok_or_else(|| self.error(s, "expected a state record"))?
@@ -547,6 +563,9 @@ impl<'a> Checker<'a, '_> {
         Ok(T::Record(fs.into()))
     }
     pub(super) fn stored(&mut self, t: &Ty, s: Span, name: &str) -> Result<()> {
+        self.stored_at(t, s, name, false)
+    }
+    fn stored_at(&mut self, t: &Ty, s: Span, name: &str, input: bool) -> Result<()> {
         self.step(|c| {
             match t {
                 T::Null | T::Nullable(_) => {
@@ -586,6 +605,9 @@ impl<'a> Checker<'a, '_> {
                 }
                 T::Row(_, fs) | T::Record(fs) => {
                     for (k, f) in fs.iter() {
+                        if !input && f.attributes.iter().any(|(n, _)| n == "Wish") {
+                            return Err(c.error(s, "Wish belongs on an input field"));
+                        }
                         c.stored(&f.ty, s, k)?
                     }
                 }

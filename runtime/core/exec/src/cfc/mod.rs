@@ -55,6 +55,14 @@ impl Session {
         }
     }
 
+    /// Computes the public address solely from the authenticated subject.
+    pub fn home_space(&self) -> [u8; 32] {
+        let Value::Principal(text) = &*self.principal.value else {
+            unreachable!()
+        };
+        commonfabric_core_ir::identity::home_space(text.index_key())
+    }
+
     /// The clearance already resolved by the host at the current policy position.
     pub fn clearance(&self) -> &Clearance {
         &self.clearance
@@ -230,7 +238,11 @@ pub(crate) fn project_field(
     {
         return Err(Cause::Integrity.refused());
     }
-    value.label = join(labels, declared, &value.label)?;
+    // A direct read under a public declaration does not transform the
+    // stored value. A join would discard its principal attestation.
+    if declared != &labels.public() {
+        value.label = join(labels, declared, &value.label)?;
+    }
     Ok(value)
 }
 

@@ -326,11 +326,68 @@ impl QueryCheck<'_, '_> {
         require(self.query.inputs.contains(&required), UndeclaredQueryInput)
     }
 
+    // A guard list alone cannot account for refusal. The output must
+    // actually pass the availability argument to the named consumer.
+    fn guarded_wish(&self, input: InputId) -> bool {
+        let Some(output) = self.query.nodes.get(self.query.output.node.0 as usize) else {
+            return false;
+        };
+        let (function, arguments) = match &output.operator {
+            Operator::ApplyWithArguments {
+                function,
+                arguments,
+                ..
+            }
+            | Operator::Project {
+                function,
+                arguments,
+                ..
+            } => (function, arguments),
+            _ => return false,
+        };
+        arguments.iter().any(|arg| {
+            let QueryArgument::GuardedParameter {
+                id,
+                path,
+                available: true,
+            } = arg
+            else {
+                return false;
+            };
+            path.is_empty()
+                && self
+                    .query
+                    .guards
+                    .iter()
+                    .any(|g| g.parameter == *id && g.path.is_empty() && g.consumer == *function)
+                && self
+                    .query
+                    .parameters
+                    .iter()
+                    .any(|p| p.id == *id && p.source == ParameterSource::Input { input })
+        })
+    }
+
     fn dependencies(&self) -> Check {
         let mut viewer = false;
         for parameter in &self.query.parameters {
             match parameter.source {
-                ParameterSource::Input { input } => self.input(ViewInput::Binding { input })?,
+                ParameterSource::Input { input } => {
+                    self.input(ViewInput::Binding { input })?;
+                    let binding = self.schema.input(input)?;
+                    if let Some(wish) = &binding.wish {
+                        viewer |= wish.source == WishSource::Home;
+                        if matches!(
+                            self.schema.ty(binding.ty)?,
+                            TypeDef::Array { .. }
+                                | TypeDef::Reference {
+                                    kind: RefKind::Collection { .. } | RefKind::Output { .. }
+                                }
+                        ) {
+                            require(self.guarded_wish(input), InvalidInputKind)?;
+                        }
+                    }
+                }
                 ParameterSource::Viewer => {
                     viewer = true;
                     self.input(ViewInput::Viewer)?;
@@ -807,6 +864,9 @@ impl QueryCheck<'_, '_> {
             }
             Operator::Input { input, arguments } => {
                 let binding = s.input(*input)?;
+                if binding.wish.is_some() {
+                    require(self.guarded_wish(*input), InvalidInputKind)?;
+                }
                 self.input(ViewInput::Binding { input: *input })?;
                 match s.ty(binding.ty)? {
                     TypeDef::Reference {

@@ -98,6 +98,8 @@ pub fn plans() -> [ExecutablePlan; 2] {
     child.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: INT,
             kind: InputKind::Value,
             default: None,
@@ -146,6 +148,8 @@ pub fn plans() -> [ExecutablePlan; 2] {
     parent.inputs.insert(
         INPUT,
         InputDef {
+            wish: None,
+            scope: None,
             ty: MEMBERS,
             kind: InputKind::Reference {
                 reads: Default::default(),

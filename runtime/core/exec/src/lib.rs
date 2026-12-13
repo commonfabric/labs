@@ -29,6 +29,8 @@ pub mod scalar;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod sources;
 pub mod subs;
+#[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+pub mod wish;
 
 pub use crate::runtime::{Datum, Reference, Row, RowKey, Value, World};
 use commonfabric_core_ir::plan::PlanTable;

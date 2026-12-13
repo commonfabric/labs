@@ -278,6 +278,57 @@ that holds its plan's hash and its owner.
   through a binding that has no source, return a refusal to the reader. They
   never return an empty collection or a row of defaults.
 
+### Root instances, home spaces, and wishes
+
+A pattern in a shared space often needs something that belongs to the
+person looking at it, such as the profile they act under, and something
+the space itself provides, such as the list a new item is added to. It
+names neither by a reference it was handed. It states a _wish_, and the
+core reads the wish from a _root instance_.
+
+- **DATA-89.** A space designates at most one of its instances as its
+  _root instance_. The designation is a row of the space. It is written
+  and changed by an event that only the space's owner sends (LIFE-59). A
+  space with no designation has no root. The exports of a root instance
+  are what its space _offers_.
+- **DATA-90.** Every principal has one _home space_, which the principal
+  owns. Its identifier is computed from the principal by a recipe that
+  uses no secret, so every server computes the same one, no directory is
+  consulted, and no session can present another space as its home.
+- **DATA-91.** A _wish_ is an input that states a source, `space` or
+  `home`, and the name of an export. Where the input has a binding
+  (DATA-33), the wish does nothing. Where it has none, a read of the
+  input is a read of that export of the root instance of the source
+  space. For `space` that is the space the instance is in. For `home` it
+  is the home space of the viewer in a view, and of the acting principal
+  in a handler and in a rule (LABEL-24). The read is a read through an
+  output reference, and everything that holds for a reference holds for
+  it: it grants nothing (DATA-10), it is decided at each read against
+  current policy (DATA-11), and where the source is another space it is
+  a read across spaces
+  ([Across spaces and servers](12-across-spaces-and-servers.md)).
+- **DATA-92.** A wish names one export and never searches. It finds no
+  instance by a tag, a type, or a text. Choosing among several things,
+  and making one where there is none, belong to the pattern that offers:
+  it exports its choice as a value that may be empty, and it exports the
+  view and the verbs that change the choice. A wisher that wants the
+  person to choose wishes for that view and places it (LANG-84). The view
+  is the offering instance's own, so its handlers run under its plan and
+  write its space.
+- **DATA-93.** A wish writes no binding and stores nothing in either
+  space. The match between the fields the wisher's plan asks for and the
+  fields the root's plan exports (DATA-34) is a function of the two
+  plans, computed once for each pair of plan hashes. Where the source
+  space does not exist, has no root instance, or exports no such name,
+  and where the export fails the match, the input is unavailable with a
+  reason (VIEW-79). It becomes available when a commit changes that, with
+  nothing done by the wisher.
+- **DATA-94.** A view that reads a wish depends on the designation of the
+  source's root and on the export, as it depends on any row it reads. A
+  person who changes what their home offers, such as which of their
+  profiles is current, changes what each of their open views shows, in
+  every space.
+
 ### State owned by a row
 
 A sub-pattern applied to each row of a collection is one plan, and not one
@@ -710,6 +761,20 @@ they typed.
   declares a policy private to its user is refused. A value of a
   confidential space-scope row copied into a per-user field reads as a
   refusal to its holder once the holder loses access to the row.
+- **T-DATA-24. Wishes.** Two people open one instance in a shared space.
+  Its plan wishes, from `home`, for an export that each person's home
+  offers. Each view shows that person's own value, and neither session
+  receives a byte of the other's. One person changes what their home
+  offers, and their open view changes with no reload while the other's
+  does not. A third person's home has no root instance, a fourth's root
+  exports no such name, and a fifth's exports it with another type: each
+  reads the input as unavailable, with a reason a guard tells apart from
+  an empty offer, and the third's becomes available when their home gets
+  a root. The same plan applied with the input bound reads the binding
+  and reads no home. A wish from `space` reads the root of the instance's
+  own space, and designating another root changes what it reads. After
+  the run, neither space holds a binding row for a wish. The suite runs
+  with every space on one server and with the homes on a second server.
 
 ## Interfaces to other modules
 

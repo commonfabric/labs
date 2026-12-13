@@ -77,7 +77,7 @@ pub(super) async fn authenticate(addr: SocketAddr, n: u8, signer: u8) -> Socket 
     authenticate_url(format!("ws://{addr}/spaces/{}/ws", hex(&[n; 32])), signer).await
 }
 
-async fn authenticate_url(url: String, signer: u8) -> Socket {
+pub(super) async fn authenticate_url(url: String, signer: u8) -> Socket {
     let mut request = url.into_client_request().unwrap();
     request
         .headers_mut()
@@ -130,17 +130,27 @@ pub(super) async fn connect_root(
 }
 
 async fn subscribe(
-    mut socket: Socket,
+    socket: Socket,
     n: u8,
     hash: PlanHash,
+    paint: bool,
+    view: u32,
+) -> (Socket, FirstMessage) {
+    subscription(socket, vec![n; 32], hash.0.to_vec(), paint, view).await
+}
+
+pub(super) async fn subscription(
+    mut socket: Socket,
+    space: Vec<u8>,
+    instance: Vec<u8>,
     paint: bool,
     view: u32,
 ) -> (Socket, FirstMessage) {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 1,
         request_id: 42,
-        space: vec![n; 32],
-        instance: hash.0.to_vec(),
+        space,
+        instance,
         view,
         parameters: vec![],
         window: ViewWindow {

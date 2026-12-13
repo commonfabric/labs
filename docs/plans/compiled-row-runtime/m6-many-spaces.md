@@ -28,7 +28,7 @@ figure to be compared with.
 ## Work packages
 
 M6.1 comes first. M6.2 to M6.5 own different modules and run at the same
-time. M6.6 needs all of them.
+time. M6.7 needs M6.2. M6.6 needs all of them.
 
 ### M6.1 Tests across spaces
 
@@ -128,6 +128,28 @@ time. M6.6 needs all of them.
   [M11](m11-lifecycle-and-rewrite.md) and is run there. A count shows that
   the number of space workers does not grow with the number of open spaces.
   A fault in one space's handler leaves every other space serving.
+
+### M6.7 Root instances, home spaces, and wishes
+
+- [ ] **Goal.** A space designates a root instance, every principal has a
+      home space, and an input that states a wish reads a named export
+      of the root of its space or of a person's home.
+- **Needs.** M6.2.
+- **Read first.** Data model: "Root instances, home spaces, and wishes".
+  Pattern language: LANG-113 to LANG-115. Compiler and plan: PLAN-99.
+  Core execution: CORE-109. Server host: SERVER-56. Client and
+  rendering: CLIENT-88. Labels and policy: LABEL-98 and the two open
+  rows on wishes.
+- **Files owned.** `runtime/core/exec/src/wish/`, the home-space recipe
+  in `runtime/core/kernel/`, and the host's creation of a home space in
+  `runtime/core/server/`.
+- **Rules.** LABEL-98 has no ruling. It is built as proposed and each
+  site is marked `RULING-PENDING(LABEL-98)`. No release of a home's
+  label is built. The host's sources name no export (T-SERVER-11).
+  Until the compiler lowers `Wish`, the tests state wishes in
+  hand-written plans.
+- **Tests.** T-DATA-24 and T-LABEL-33, written first, and the second
+  case of T-SERVER-11.
 
 ### M6.6 The figures, and Gate A's record
 

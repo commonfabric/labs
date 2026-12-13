@@ -2,11 +2,12 @@
 
 import type { JSXElement } from "@commonfabric/api";
 
-import type { InstanceRef } from "./authoring.ts";
+import type { InstanceRef, Wish } from "./authoring.ts";
 
 type ViewChild<Native> =
   | Native
   | InstanceRef<object>
+  | Wish<unknown, "space" | "home", string>
   | readonly ViewChild<Native>[];
 
 type NativeProps<Props> =

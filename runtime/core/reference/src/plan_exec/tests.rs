@@ -270,6 +270,8 @@ fn typed_handler(plan: &mut ExecutablePlan, function: FunctionId, result: TypeId
         plan.inputs.insert(
             id,
             InputDef {
+                wish: None,
+                scope: None,
                 ty,
                 kind,
                 default: None,

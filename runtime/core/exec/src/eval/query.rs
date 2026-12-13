@@ -248,6 +248,18 @@ impl Read<'_, '_> {
             let value = self
                 .evaluator
                 .query_parameter(id, parameter, &mut caller, self.labels)?;
+            if matches!(*value.value, Value::Reason(_))
+                && matches!(parameter.source,ParameterSource::Input{input} if self.evaluator.plan.inputs[&input].wish.is_some())
+            {
+                self.unavailable.push(Unavailable {
+                    parameter: parameter.id,
+                    path: vec![],
+                    ty: parameter.ty,
+                    reason: value.clone(),
+                });
+                params.push((parameter.id, (parameter, value)));
+                continue;
+            }
             super::types::check(self.evaluator.plan(), parameter.ty, &value)?;
             if let Some(reason) = self.evaluator.world.reasons.get(&parameter.id) {
                 if !matches!(*reason.value, Value::Reason(_)) {
@@ -500,6 +512,11 @@ impl Read<'_, '_> {
             Operator::Input { input, arguments } => {
                 if arguments.is_empty() && self.evaluator.bindings.contains_key(input) {
                     return self.binding(*input);
+                }
+                #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+                if arguments.is_empty() && self.evaluator.plan.inputs[input].wish.is_some() {
+                    let output = self.evaluator.wish_rows(*input, self.labels)?;
+                    return self.bound_output(output);
                 }
                 let mut values = PlanTable::new();
                 for (id, argument) in arguments {
@@ -1084,6 +1101,11 @@ impl Read<'_, '_> {
         let ParameterSource::Input { input } = declaration.source else {
             return Ok(None);
         };
+        if self.evaluator.plan.inputs[&input].wish.is_some()
+            && !self.evaluator.world.inputs.contains_key(&input)
+        {
+            return Ok(None);
+        }
         Ok(self
             .evaluator
             .plan()
@@ -1946,6 +1968,31 @@ impl Evaluator<'_> {
     ) -> Result<Option<Datum>, Refusal> {
         Ok(match parameter.source {
             ParameterSource::Caller => caller.next().cloned(),
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+            ParameterSource::Input { input }
+                if !self.world.inputs.contains_key(&input)
+                    && !self
+                        .world
+                        .query_parameters
+                        .contains_key(&(id, parameter.id))
+                    && self.plan.inputs[&input].wish.is_some() =>
+            {
+                let value = match self.wish(input, labels) {
+                    Ok(value) => value,
+                    Err(crate::wish::Unavailable::Integrity)
+                        if matches!(
+                            self.plan.types[parameter.ty.0 as usize],
+                            TypeDef::Optional { .. }
+                        ) =>
+                    {
+                        Datum::new(Value::Undefined, labels.public())
+                    }
+                    Err(_) => {
+                        Datum::new(Value::Reason(UnavailableReason::Refused), labels.public())
+                    }
+                };
+                Some(value)
+            }
             ParameterSource::Input { input } if self.world.inputs.contains_key(&input) => {
                 Some(self.input(input, labels)?)
             }

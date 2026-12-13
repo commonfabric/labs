@@ -91,6 +91,8 @@ fn authored_plan(writers: &[HandlerId]) -> ExecutablePlan {
     plan.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: reference,
             kind: InputKind::Reference {
                 reads: Default::default(),

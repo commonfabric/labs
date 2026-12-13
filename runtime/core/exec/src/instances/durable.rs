@@ -151,9 +151,6 @@ impl Pattern {
         creation: Creation<'_>,
         admit_and_resolve: impl FnOnce(Id, PlanHash) -> binding::Result<&'a crate::VerifiedPlan<'a>>,
     ) -> binding::Result<Instance> {
-        if self.required.keys().ne(self.bindings.keys()) {
-            return Err(binding::Error::Format("Missing required input"));
-        }
         let installed = admit_and_resolve(self.home, self.hash)?;
         let plan = installed.executable();
         if installed.hash() != self.hash
@@ -163,7 +160,12 @@ impl Pattern {
             return Err(binding::Error::Format("Unexpected plan hash"));
         }
         for (id, input) in &plan.inputs {
-            let binding = &self.bindings[id];
+            let Some(binding) = self.bindings.get(id) else {
+                if input.wish.is_some() {
+                    continue;
+                }
+                return Err(binding::Error::Format("Missing required input"));
+            };
             let compatible = match (&input.kind, &binding.source) {
                 (InputKind::Value, Source::Value(_)) => true,
                 (InputKind::Query { parameters }, Source::Query { .. }) => {

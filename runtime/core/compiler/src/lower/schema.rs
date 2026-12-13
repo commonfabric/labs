@@ -41,7 +41,7 @@ pub(super) fn declare_policies(path: &str, f: &Field, d: &mut Declarations) -> R
             "AuthoredByCurrentUser" => d.policies.push(format!("{path}:authorship")),
             "RepresentsCurrentUser" => d.policies.push(format!("{path}:representedPrincipal")),
             "RequiresIntegrity" => d.policies.push(format!("{path}:requirement")),
-            "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
+            "Wish" | "Default" | "PerSpace" | "PerUser" | "PerSession" => {}
             _ => {
                 return Err(policy_error(&format!(
                     "unsupported policy or wrapper {n} on {path}"
@@ -112,6 +112,24 @@ impl Providers {
     }
 }
 
+fn wish(f: &Field) -> Option<WishSpec> {
+    let Ty::Tuple(pair) = attribute(f, "Wish")? else {
+        return None;
+    };
+    let [Ty::Literal(from), Ty::Literal(name)] = pair.as_slice() else {
+        return None;
+    };
+    let source = if from.index_key() == stringify!(home).as_bytes() {
+        WishSource::Home
+    } else {
+        WishSource::Space
+    };
+    Some(WishSpec {
+        source,
+        name: name.clone(),
+    })
+}
+
 fn scope(f: &Field) -> std::result::Result<Scope, String> {
     let mut scope = None;
     for (n, _) in &f.attributes {
@@ -124,6 +142,12 @@ fn scope(f: &Field) -> std::result::Result<Scope, String> {
         if scope.replace(s).is_some() {
             return Err("multiple scopes".into());
         }
+    }
+    if wish(f).is_some_and(|w| w.source == WishSource::Home) {
+        if scope.is_some() {
+            return Err("a home wish takes no scope".into());
+        }
+        return Ok(Scope::PerUser);
     }
     Ok(scope.unwrap_or(Scope::PerSpace))
 }
@@ -255,6 +279,7 @@ pub(super) fn inventory(
     // identity. References to them share a single durable type.
     let standalone = state
         .values()
+        .filter(|field| wish(field).is_none())
         .filter_map(|field| {
             let ty = match &field.ty {
                 Ty::Optional(t) => t.as_ref(),
@@ -926,7 +951,13 @@ impl Lower<'_, '_> {
                     } else {
                         None
                     };
-                    let (ty, kind, default) = if let Some(Ty::Tuple(items)) = default
+                    let (ty, kind, default) = if wish(&f).is_some() {
+                        (
+                            self.ty(TypeDef::Array { element: row_type }),
+                            InputKind::Value,
+                            None,
+                        )
+                    } else if let Some(Ty::Tuple(items)) = default
                         && items.is_empty()
                     {
                         let element = self.ty(TypeDef::Reference {
@@ -956,6 +987,8 @@ impl Lower<'_, '_> {
                     self.plan.inputs.insert(
                         input,
                         InputDef {
+                            wish: wish(&f),
+                            scope: wish(&f).map(|_| row.scope),
                             ty,
                             kind,
                             default,
@@ -1050,6 +1083,8 @@ impl Lower<'_, '_> {
                     self.plan.inputs.insert(
                         input,
                         InputDef {
+                            wish: wish(&row.fields[name]),
+                            scope: wish(&row.fields[name]).map(|_| row.scope),
                             ty,
                             kind,
                             default: def.default,
@@ -1064,6 +1099,8 @@ impl Lower<'_, '_> {
                     self.plan.inputs.insert(
                         writable,
                         InputDef {
+                            wish: None,
+                            scope: None,
                             ty,
                             kind: InputKind::Reference {
                                 reads: [field].into(),

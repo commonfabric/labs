@@ -394,12 +394,63 @@ tagged! {
     }
 }
 
+tagged! {
+    #[derive(Copy)]
+    WishSource { 0 => Space, 1 => Home }
+}
+
 record! {
-    InputDef {
-        ty: TypeId,
-        kind: InputKind,
-        default: Option<ConstantId>,
-        requires_integrity: Option<PolicyId>,
+    WishSpec { source: WishSource, name: Text }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InputDef {
+    pub ty: TypeId,
+    pub kind: InputKind,
+    pub default: Option<ConstantId>,
+    pub requires_integrity: Option<PolicyId>,
+    pub wish: Option<WishSpec>,
+    pub scope: Option<Scope>,
+}
+
+// The extension precedes the input kind, whose tags are disjoint. Ordinary
+// inputs retain their canonical encoding and executable identity.
+impl Wire for InputDef {
+    fn write(&self, w: &mut Writer) -> Result<(), CodecError> {
+        w.nested(|w| {
+            self.ty.write(w)?;
+            if self.wish.is_some() || self.scope.is_some() {
+                w.tag(0xfe)?;
+                self.wish.write(w)?;
+                self.scope.write(w)?;
+            }
+            self.kind.write(w)?;
+            self.default.write(w)?;
+            self.requires_integrity.write(w)
+        })
+    }
+    fn read(r: &mut Reader<'_>) -> codec::Read<Self> {
+        r.nested(|r| {
+            let ty = Wire::read(r)?;
+            let (wish, scope) = if r.peek_tag() == Some(0xfe) {
+                r.tag()?;
+                let pair = (Option::<WishSpec>::read(r)?, Option::<Scope>::read(r)?);
+                if pair == (None, None) {
+                    return Err(r.fail(CodecError::InvalidInteger));
+                }
+                pair
+            } else {
+                (None, None)
+            };
+            Ok(Self {
+                ty,
+                wish,
+                scope,
+                kind: Wire::read(r)?,
+                default: Wire::read(r)?,
+                requires_integrity: Wire::read(r)?,
+            })
+        })
     }
 }
 

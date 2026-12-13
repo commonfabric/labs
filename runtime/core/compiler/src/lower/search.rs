@@ -255,6 +255,30 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
+        if matches!(name, "isReady" | "isUnavailable") {
+            let Some(Binding::Field(field)) = self.binding(f, args[0]) else {
+                return Err(f.fail("guard a wished input"));
+            };
+            let value = f
+                .slots
+                .get(&format!("?{field}"))
+                .ok_or_else(|| f.fail("guard a wished input"))?
+                .id;
+            let boolean = self.ty(TypeDef::Bool);
+            let missing = f.push(
+                boolean,
+                Operation::ReasonIs {
+                    value,
+                    reason: UnavailableReason::Refused,
+                },
+                Trace::new(),
+            );
+            return Ok(if name == "isReady" {
+                f.push(boolean, Operation::Not { value: missing.id }, missing.trace)
+            } else {
+                missing
+            });
+        }
         if name == "toVector" {
             let numbers = self.expr(f, args[0])?;
             let ty = self.ty(TypeDef::Vector {

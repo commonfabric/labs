@@ -69,8 +69,9 @@ export class FrameReader {
   }
 
   /** Returns an opaque raw identifier as a lowercase hex key. */
-  identifier(): string {
+  identifier(allowRoot = false): string {
     const length = this.u32();
+    if (allowRoot && length === 0) return "";
     if (length === 0 || length > maxIdentifierBytes) {
       throw new RangeError("Invalid identifier length");
     }

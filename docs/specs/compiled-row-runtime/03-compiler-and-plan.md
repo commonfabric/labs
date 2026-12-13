@@ -191,7 +191,7 @@ struct Plan {
 | Header | The format version, the language version, the execution profile, and the lineage | The loader, which refuses a version or a profile it does not implement |
 | Types | Every row type, record, union, and function signature the plan uses, each once | The verifier, for every edge |
 | Relations | For each row type the pattern owns: its identifier, its kind (record or statement), its scope, its fields, its owner column if it is state owned by a row, its declared policies, whether a row-set read may skip, and the indexes the queries ask for | The store, the verifier |
-| Inputs | For each input: its type, its kind (value, reference, or query), and for a reference the fields the plan reads and the fields it writes through it | Binding, the write check |
+| Inputs | For each input: its type, its kind (value, reference, or query), for a reference the fields the plan reads and the fields it writes through it, and for a wish its source and the export's name (PLAN-99) | Binding, the write check |
 | Queries | Operator graphs for derived values, for the lookups handlers make, and for rule triggers | The executor |
 | Constants | Regular expressions and large constant values, each once. A function names one by index. | The verifier, which checks each regular expression against the supported subset and compiles it once at installation |
 | Functions | Bodies in the function representation | The reference interpreter, the executor |
@@ -240,6 +240,14 @@ struct Plan {
   second table of handlers that a view may fire and no second kind of
   identifier for them: an event names a handler of the instance's plan,
   and the two marks say who may send to it (CORE-108).
+- **PLAN-99.** An input's entry may state a wish: `space` or `home`, and
+  the name of an export (DATA-91). The entry states the shape the plan
+  asks for, as every input's entry does, and no instruction resolves a
+  wish: a function reads a wished input as it reads any input. The
+  verifier rejects a wish on anything but an input, a wish from `home` on
+  an input with a space or a session scope, and a plan that reads a
+  wished input as rows without handling a refusal and an unavailable
+  source (XSPACE-39).
 - **PLAN-19.** A plan refers to another plan only by hash, in a sub-plan
   use. Installing a plan installs the plans it uses. The same sub-plan used
   at two sites is stored once.

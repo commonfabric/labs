@@ -161,6 +161,9 @@ impl Demand {
                     ViewInput::ThroughField { field, target } => {
                         !relations.contains(&field.relation) || !relations.contains(target)
                     }
+                    ViewInput::Binding { input } => {
+                        plan.inputs[input].wish.is_some() && !policy.inputs.contains_key(input)
+                    }
                     ViewInput::View { .. } | ViewInput::Members { .. } => true,
                     _ => false,
                 }) || plan.queries[&view.query].nodes.iter().any(|n| {

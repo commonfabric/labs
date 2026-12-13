@@ -34,9 +34,24 @@ pub async fn serve(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
 ) {
+    serve_linked(root, config, auth, None).await
+}
+
+pub async fn serve_linked(
+    root: &Path,
+    config: serde_json::Value,
+    auth: Auth,
+    link: Option<commonfabric_core_server::config::RootLink>,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<commonfabric_core_server::HostResult<()>>,
+) {
     let public = root.join("public");
     fs::create_dir_all(&public).unwrap();
-    let config = serde_json::from_value(config).unwrap();
+    let mut config: commonfabric_core_server::config::MultiConfig =
+        serde_json::from_value(config).unwrap();
+    config.home_link = link;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop, done) = oneshot::channel();

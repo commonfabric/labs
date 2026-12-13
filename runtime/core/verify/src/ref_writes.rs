@@ -187,6 +187,8 @@ mod tests {
             inputs: [(
                 INPUT,
                 InputDef {
+                    wish: None,
+                    scope: None,
                     ty: reference,
                     default: None,
                     requires_integrity: None,

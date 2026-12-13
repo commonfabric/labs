@@ -80,6 +80,18 @@ pub struct BatchDelivery {
 
 /// A trusted compiled-row execution adapter for one space.
 pub trait SpaceCore {
+    /// Applies an owner event in the space writer's queue.
+    fn designate(
+        &mut self,
+        _store: &mut Store,
+        _labels: &LabelStore,
+        _actor: ActingSession,
+        _event: &[u8],
+        _instance: Option<&[u8]>,
+    ) -> HostResult<bool> {
+        Ok(false)
+    }
+
     /// Keeps the live image at the same durable prefix as a source install.
     fn pattern_image(&mut self) -> Option<&mut commonfabric_core_store::image::MemoryImage> {
         None
@@ -134,6 +146,10 @@ pub trait SpaceCore {
 
     /// Releases the core's demand for a subscription.
     fn unsubscribe(&mut self, read: CoreRead<'_, '_>, session: ActingSession, sub_id: u32);
+
+    fn source_changed(&mut self, _read: CoreRead, _id: SessionId) -> HostResult<BatchDelivery> {
+        Ok(Default::default())
+    }
 
     /// Runs the complete turn and returns after its single commit is durable.
     /// The adapter submits the prepared inputs and limits each handler to its
@@ -269,6 +285,7 @@ impl Running {
         }
         let state = queue.state.lock().unwrap();
         Ok(!state.pending.is_empty()
+            || !state.refresh.is_empty()
             || !state.closed.is_empty()
             || state.stopping
             || state.admission.as_ref().unwrap().events.needs_ingress())
@@ -315,6 +332,45 @@ impl Running {
             ));
             return Ok(true);
         }
+        if let Turn::View(Request {
+            session,
+            message:
+                ClientMessage::DesignateRoot {
+                    client_event_id,
+                    space,
+                    instance,
+                },
+            ..
+        }) = &turn
+        {
+            if !session.closed.is_cancelled() {
+                let committed = *space == queue.id
+                    && core.designate(
+                        store,
+                        labels,
+                        session.acting,
+                        client_event_id,
+                        instance.as_deref(),
+                    )?;
+                super::send_outcome(
+                    session,
+                    client_event_id.clone(),
+                    if committed {
+                        Outcome::Committed {
+                            allocations: vec![],
+                        }
+                    } else {
+                        refused()
+                    },
+                );
+                if committed {
+                    for id in subscribed.keys() {
+                        queue.source_changed(*id);
+                    }
+                }
+            }
+            return Ok(true);
+        }
         let mut sequencer = Sequencer::resume(store, sequencing);
         let mut worker = Worker {
             core,
@@ -329,6 +385,19 @@ impl Running {
             }
             Turn::Stop => return Ok(false),
             Turn::ReserveIngress => {}
+            Turn::SourceChanged(id) => {
+                if worker.subscribed.contains_key(&id) {
+                    let delivery = worker.core.source_changed(
+                        CoreRead {
+                            worlds: worker.worlds,
+                            sequencer: worker.sequencer,
+                            labels: worker.labels,
+                        },
+                        id,
+                    )?;
+                    worker.deliver(queue, delivery, vec![], &[])?;
+                }
+            }
             Turn::Closed(closed) => {
                 for session in closed {
                     worker.release(session.acting.id);
@@ -450,7 +519,7 @@ impl<C: SpaceCore> Worker<'_, '_, C> {
                 }
                 return Ok(());
             }
-            ClientMessage::Event(_) => unreachable!(),
+            ClientMessage::Event(_) | ClientMessage::DesignateRoot { .. } => unreachable!(),
         };
         session.send(reply);
         Ok(())

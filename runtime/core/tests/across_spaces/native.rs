@@ -1182,6 +1182,8 @@ fn join_plan() -> ExecutablePlan {
         p.inputs.insert(
             InputId(i),
             InputDef {
+                wish: None,
+                scope: None,
                 ty: TypeId(i + 3),
                 kind: InputKind::Value,
                 default: None,

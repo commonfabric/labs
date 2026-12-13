@@ -2188,3 +2188,78 @@ fn a_private_read_carried_between_for_each_iterations_stays_private() {
     "#;
     refused(&request(source), "D18");
 }
+
+#[test]
+fn t_lang_23_tasting_sheet() {
+    use commonfabric_core_ir::plan::*;
+    let (_, p) = accepted(&request(include_str!("fixtures/tasting.tsx")));
+    let offers: Vec<_> = p.inputs.values().filter_map(|i| i.wish.as_ref()).collect();
+    assert_eq!(offers.len(), 2);
+    for name in ["taster", "tasterChooser"] {
+        assert!(offers.contains(&&WishSpec {
+            source: WishSource::Home,
+            name: name.into()
+        }));
+    }
+}
+
+#[test]
+fn t_lang_23_invalid_wishes() {
+    for (declarations, body) in [
+        (
+            "interface Row { x:Wish<string,'space','x'> } interface Input { xs:Row[] }",
+            "<p/>",
+        ),
+        ("interface Input { x:Wish<string,'space',string> }", "<p/>"),
+        ("interface Input { x:Wish<string,'other','x'> }", "<p/>"),
+        (
+            "interface Input { x:PerSpace<Wish<string,'home','x'>> }",
+            "<p/>",
+        ),
+        (
+            "interface Input { x:Wish<PerSession<string>,'home','x'> }",
+            "<p/>",
+        ),
+        (
+            "interface Row { x:string } interface Input { xs:Wish<Row[],'space','xs'> }",
+            "<p>{s.xs.map(r=><span>{r.x}</span>)}</p>",
+        ),
+    ] {
+        let source = format!(
+            "import {{pattern,UI,type Wish,type PerSpace,type PerSession,type PatternState}} from '@commonfabric/pattern-language'; {declarations} export const App=pattern((s:PatternState<Input>)=>({{[UI]:{body}}}));"
+        );
+        assert!(
+            matches!(parity(&request(&source)), CompileResponse::Rejected(_)),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_23_guarded_offer() {
+    let (_, plan) = accepted(&request(
+        r#"
+import {pattern,UI,isReady,isUnavailable,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Input { x:Wish<string,"home","fruit"> }
+export const App=pattern((s:PatternState<Input>)=>({
+[UI]:<div><p>{isReady(s.x)?s.x:"waiting"}</p><p>{isUnavailable(s.x)?"missing":"present"}</p></div>
+}));"#,
+    ));
+    assert!(
+        plan.queries
+            .values()
+            .any(|q| q.viewer_dependent && !q.guards.is_empty())
+    );
+}
+
+#[test]
+fn t_lang_23_guarded_collection_count() {
+    let (_, plan) = accepted(&request(
+        r#"
+import {pattern,UI,isReady,type PatternState,type Wish} from "@commonfabric/pattern-language";
+interface Row { x:string }
+interface Input { xs:Wish<Row[],"space","fruit"> }
+export const App=pattern((s:PatternState<Input>)=>({[UI]:<p>{isReady(s.xs)?s.xs.length:0}</p>}));"#,
+    ));
+    assert!(plan.queries.values().any(|q| !q.guards.is_empty()));
+}

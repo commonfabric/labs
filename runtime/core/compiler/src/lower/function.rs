@@ -301,12 +301,13 @@ impl<'a> Lower<'a, '_> {
                             .get(name)
                             .ok_or_else(|| f.fail("unknown handler state field"))?;
                         if let Some(input) = slot.writable {
-                            let input = if matches!(
-                                self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
-                                TypeDef::Reference {
-                                    kind: RefKind::Instance { .. }
-                                }
-                            ) {
+                            let input = if self.plan.inputs[&slot.input].wish.is_some()
+                                || matches!(
+                                    self.plan.types[self.plan.inputs[&slot.input].ty.0 as usize],
+                                    TypeDef::Reference {
+                                        kind: RefKind::Instance { .. }
+                                    }
+                                ) {
                                 slot.input
                             } else {
                                 input
@@ -453,6 +454,7 @@ impl<'a> Lower<'a, '_> {
             .get(name)
             .ok_or_else(|| f.fail("unbound state field"))?;
         if f.pure
+            || self.plan.inputs[&slot.input].wish.is_some()
             || matches!(
                 self.plan.types[v.ty.0 as usize],
                 TypeDef::Reference {

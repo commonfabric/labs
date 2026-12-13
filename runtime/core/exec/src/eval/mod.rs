@@ -641,6 +641,10 @@ impl<'a> Evaluator<'a> {
     pub fn input(&self, id: InputId, labels: &mut LabelDictionary) -> Result<Datum, Refusal> {
         let def = self.plan.inputs.get(&id).ok_or(Refusal::Missing)?;
         let Some((row, field)) = self.world.inputs.get(&id) else {
+            #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
+            if def.wish.is_some() {
+                return self.wish(id, labels).map_err(|_| Refusal::Refused);
+            }
             return self.constant(def.default.ok_or(Refusal::Missing)?, labels);
         };
         if !self.in_scope(row) {

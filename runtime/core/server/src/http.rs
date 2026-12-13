@@ -487,11 +487,20 @@ pub async fn serve_multi_with_compiler(
     if !static_dir.is_dir() {
         return Err("The static asset root must be a directory".into());
     }
-    let (pool, plans) = config.start(&static_dir, auth.principals())?;
-    let routes = Routes::Multi {
-        pool: Arc::new(pool),
-        plans,
+    use crate::config::{Link, RootLink};
+    let mut config = config;
+    let (publisher, remote) = match config.home_link.take() {
+        Some(RootLink(Link::Reader(reader))) => (None, Some(reader.await?)),
+        Some(RootLink(Link::Publisher(send))) => (Some(send), None),
+        None => (None, None),
     };
+    let (pool, plans) = config.start(&static_dir, &auth, remote)?;
+    let pool = Arc::new(pool);
+    if let Some(send) = publisher {
+        send.send(Arc::downgrade(&pool))
+            .map_err(|_| "Home reader stopped")?;
+    }
+    let routes = Routes::Multi { pool, plans };
     listen(listener, static_dir, auth, routes, None, compile, shutdown).await
 }
 
@@ -972,6 +981,13 @@ async fn websocket(
                 _ = state.stopping.cancelled() => return,
                 principal = authenticate(&state.auth, &mut socket) => principal,
             };
+            if let (Routes::Multi { pool, .. }, Some(id), Some(p)) =
+                (&state.routes, target, principal)
+                && pool.ensure_home(id, p).await.is_err()
+            {
+                let _ = socket.send(Message::Close(None)).await;
+                return;
+            }
             let established = match (&state.routes, target, principal) {
                 (Routes::Single(endpoint), _, Some(p)) => endpoint
                     .queue
@@ -1164,6 +1180,16 @@ impl Connection {
 
     async fn run(&mut self, mut socket: WebSocket, mut output: mpsc::Receiver<Outbound>) {
         let mut saves = JoinSet::new();
+        let mut changes = match &self.state.routes {
+            Routes::Multi { pool, .. }
+                if self.target.as_ref().is_some_and(|(id, _)| {
+                    *id != crate::exec_core::roots::address(self.session.acting.principal)
+                }) =>
+            {
+                pool.watch_home(self.session.acting.principal)
+            }
+            _ => None,
+        };
         loop {
             tokio::select! {
                 biased;
@@ -1178,6 +1204,10 @@ impl Connection {
                         socket.send(Message::Close(None)).await
                     }).await;
                     break;
+                }
+                Ok(())=async {changes.as_mut().unwrap().changed().await}, if changes.is_some()=>{
+                    self.queue.source_changed(self.session.acting.id);
+                    self.state.notify_queue(&self.queue);
                 }
                 Some(result) = saves.join_next() => { if result.is_err() { break; } }
                 Some(outbound) = output.recv() => {

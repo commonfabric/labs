@@ -60,6 +60,7 @@ import type {
   TypeDef,
   TypeId,
   VerbId,
+  WishSpec,
 } from "../../plan/schema.ts";
 import {
   canonicalKey,
@@ -972,7 +973,32 @@ export function lowerDeclarations(
     return moduleIdentity(primaryFile, file);
   }
 
+  function wishOf(source: SourceType): WishSpec | undefined {
+    const payload = fieldBrand(source, "wish", authoring);
+    if (!payload) return;
+    const read = (key: string) => {
+      const prop = payload.getProperty(key);
+      return prop && checker.getTypeOfSymbol(prop);
+    };
+    const from = read("0");
+    const name = read("1");
+    if (
+      !from?.isStringLiteral() || !["home", "space"].includes(from.value) ||
+      !name?.isStringLiteral()
+    ) throw new Error("Wish requires a literal source and export name.");
+    if (from.value === "home" && fieldBrand(source, "scope", authoring)) {
+      throw new Error("A home wish takes no scope.");
+    }
+    return {
+      source: { variant: from.value === "home" ? "Home" : "Space" },
+      name: name.value,
+    };
+  }
+
   function scopeOf(source: SourceType): Scope {
+    if (wishOf(source)?.source.variant === "Home") {
+      return { variant: "PerUser" };
+    }
     const type = fieldBrand(source, "scope", authoring);
     if (!type) return { variant: "PerSpace" };
     if (type.isStringLiteral()) {
@@ -1323,6 +1349,9 @@ export function lowerDeclarations(
       insideArray,
     } = context;
     if (active.has(source.type) || owners.has(path)) return;
+    if (!stateFields.has(path) && wishOf(source)) {
+      throw new Error("Wish belongs on an input field.");
+    }
     if (members.length && fieldBrand(source, "scope", authoring)) {
       throw new Error(
         "A packed nested field cannot introduce a separate scope. Declare the field directly on the row.",
@@ -2091,13 +2120,15 @@ export function lowerDeclarations(
         variant: "Reference",
         kind: { variant: "RowRef", rowType },
       });
-      ty = value
+      ty = wishOf(field)
+        ? tables.addType({ variant: "Array", element: rowType })
+        : value
         ? tables.addType({ variant: "Array", element: reference })
         : tables.addType({
           variant: "Reference",
           kind: { variant: "Collection", rowType },
         });
-      if (!value) {
+      if (!value && !wishOf(field)) {
         kind = { variant: "Reference", reads: new Set(), writes: new Set() };
       }
     } else {
@@ -2147,7 +2178,9 @@ export function lowerDeclarations(
       }
     }
     const id = inputByPath.get(field.path)!;
+    const wish = wishOf(field);
     inputs.set(id, {
+      ...(wish && { wish, scope: scopeOf(field) }),
       ty,
       kind,
       default: value ? tables.defaultConstant(field, ty, value) : undefined,

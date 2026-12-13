@@ -379,6 +379,17 @@ timing the engine reports, and an audit record.
   label, a grant, the acting principal, the label of an argument, a time
   such as an expiry, or the ceiling of a sink, or whose derivation is
   `Dynamic`, is checked at commit, whatever the compiler reported.
+- **LABEL-98.** A wish adds nothing to a label and takes nothing from
+  one. A value read through a wish carries the label of the export, and
+  as a reference it carries the label of where it was found (DATA-12),
+  which is the field of the root instance behind the export. The
+  supplier of a wished reference (LABEL-46, LABEL-48) is the root
+  instance that exports it. A requirement the wisher states on the
+  input, such as that a profile represent the acting principal, is
+  checked against what the value carries (LABEL-92), and a wish supplies
+  none of it. A read of a home is made as the person whose home it is,
+  so nothing of one person's home is read for another. This requirement
+  is proposed, and is a row of [Rulings needed](#rulings-needed).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -754,6 +765,16 @@ requirements are changed to say so when this engine implements D13.
   plans of two lineages make it hold for nothing. Revoking the
   endorsement ends it for every successor, and the same decisions are
   made after the space is closed and reopened.
+- **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
+  for, a profile that represents another principal. The wisher's input,
+  which requires a profile that represents the acting principal, is
+  withheld, and a handler that reads it does not run. A handler whose
+  event names another principal reads the home of the session's
+  principal and no other. Paired worlds that differ only in a second
+  person's home give the first person identical observations. A write
+  into a shared row of a reference read from a home export that declares
+  a confidentiality is refused, and the same write from an export that
+  declares none commits.
 
 ## Interfaces to other modules
 
@@ -887,6 +908,8 @@ proposed.
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
 | An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |
 | A pattern chosen by a labeled value, and its release by a gesture | DATA-76 gives an instance made from a pattern reference an existence label that includes the reference's label, because the reference decided which plan runs. LABEL-94 releases the part that comes from where the reference was found when a person's gesture installs it somewhere. The owner's direction is that the gesture is what declassifies. The specification has to say which evidence releases what, and whether anything else of DATA-76 can be relaxed. |
+| What a value read through a wish carries | LABEL-98 gives it the label of the export and of the root's field behind it, names the root instance as the supplier of the reference, and adds no integrity. The specification has no reference that the system resolves by a name for the reader. |
+| Writing a reference taken from a person's home into shared state | A person who joins a list in a shared space writes a reference to their profile there. The reference carries the label of the home field it was found in (DATA-12), so a home that keeps the choice confidential makes the write a refused flow. LABEL-94 releases that label for a pattern reference on a person's gesture. Whether the same evidence releases it for any reference read through a wish from `home` is not ruled. Until it is, no release is built, and a home that means its current profile to be written elsewhere declares no confidentiality on that export. |
 | Which statements carry trust in a plan to its successor | LABEL-97 lets a statement that names a plan by hash hold for a plan that a chain of signed succession statements links to it, each signed by the statement's issuer or by a principal the statement names for that. The specification has to say who may state a succession, what of a predecessor's trust and integrity carries, and whether two plans compiled from one bundle need any statement beyond the record that they have one bundle (LIFE-62). |
 | A reference to a row whose existence is confidential, stored in a later event than the one that created it | The ruling on creation covers the creating event. What existence label an occurrence in a public collection carries when it refers to such a row is not stated. DATA-12 covers a reference read from a confidential collection, not one stored into a public one. |
 

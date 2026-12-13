@@ -588,6 +588,16 @@ impl<'a> Schema<'a> {
             self.layout(relation)?;
         }
         for input in self.plan.inputs.values() {
+            if matches!(
+                &input.wish,
+                Some(WishSpec {
+                    source: WishSource::Home,
+                    ..
+                })
+            ) && matches!(input.scope, Some(Scope::PerSession | Scope::PerSpace))
+            {
+                return Err(InvalidInputKind);
+            }
             self.storable(input.ty)?;
             self.optional_policy(input.requires_integrity)?;
             if let Some(default) = input.default {

@@ -312,6 +312,8 @@ fn generated_plan(seed: u32) -> Plan {
     executable.inputs.insert(
         InputId(1),
         InputDef {
+            wish: None,
+            scope: None,
             ty: TypeId(10),
             kind: InputKind::Reference {
                 reads: PlanKeys::from([FIELD]),
@@ -776,6 +778,8 @@ fn template_events_encode_local_handlers_and_passed_references() {
     plan.executable.inputs.insert(
         verb,
         InputDef {
+            wish: None,
+            scope: None,
             ty: verb_type,
             kind: InputKind::Value,
             default: None,

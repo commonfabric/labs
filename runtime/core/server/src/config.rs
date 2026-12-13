@@ -56,11 +56,34 @@ pub struct ScheduledRule {
     pub due_ms: u64,
 }
 
+type Peer = std::sync::Weak<SpaceRuntime<Browser>>;
+
+/// Connects independent HTTP servers in a trusted host. Only the home
+/// server owns the databases and can publish committed source images.
+pub struct RootLink(pub(crate) Link);
+pub(crate) enum Link {
+    Publisher(tokio::sync::oneshot::Sender<Peer>),
+    Reader(tokio::sync::oneshot::Receiver<Peer>),
+}
+
+impl RootLink {
+    /// The first end belongs to the home server and the second to its reader.
+    pub fn pair() -> (Self, Self) {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        (Self(Link::Publisher(send)), Self(Link::Reader(receive)))
+    }
+}
+
 /// Settings shared by all registered spaces.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultiConfig {
     pub spaces: Vec<Registration>,
+    #[serde(skip)]
+    pub home_link: Option<RootLink>,
+    pub home_plan_hash: Option<String>,
+    #[serde(default)]
+    pub home_bootstrap: Bootstrap,
     pub plans_dir: PathBuf,
     #[serde(default = "workers")]
     pub workers: usize,
@@ -93,9 +116,11 @@ impl MultiConfig {
     pub(crate) fn start(
         self,
         public: &Path,
-        principals: Vec<PrincipalId>,
+        auth: &crate::auth::Auth,
+        remote: Option<Peer>,
     ) -> HostResult<(SpaceRuntime<Browser>, Arc<Catalog>)> {
-        if self.spaces.is_empty() {
+        let principals = auth.principals();
+        if self.spaces.is_empty() && self.home_plan_hash.is_none() {
             return Err("Configure at least one space".into());
         }
         self.limits.validate()?;
@@ -111,6 +136,28 @@ impl MultiConfig {
         let mut deadlines = BTreeMap::new();
         let mut spaces = Vec::with_capacity(self.spaces.len());
         let mut registrations = self.spaces;
+        let mut homes = BTreeMap::new();
+        if let Some(hash) = self.home_plan_hash {
+            for &owner in &principals {
+                let space = crate::exec_core::roots::address(owner);
+                let id = crate::auth::hex(&space);
+                homes.insert(
+                    space,
+                    crate::exec_core::roots::Home {
+                        owner,
+                        updates: tokio::sync::watch::channel(None).0,
+                    },
+                );
+                registrations.push(Registration {
+                    space_id: id.clone(),
+                    plan_hash: hash.clone(),
+                    libraries: vec![],
+                    sqlite_path: catalog.dir.join("homes").join(format!("{id}.sqlite")),
+                    deadline: None,
+                    read_only_export: None,
+                });
+            }
+        }
         registrations.sort_unstable_by(|a, b| a.space_id.cmp(&b.space_id));
         for entry in registrations {
             let id =
@@ -180,7 +227,24 @@ impl MultiConfig {
             }
         }
         let plans = Arc::new(catalog);
+        let homes = if let Some(peer) = &remote {
+            let sources = peer.upgrade().ok_or("Home server stopped")?.home_sources();
+            if !homes.is_empty() || spaces.iter().any(|(id, _)| sources.contains_key(id)) {
+                return Err("Conflicting home registrations".into());
+            }
+            sources
+        } else {
+            Arc::new(homes)
+        };
+        let owners = spaces
+            .iter()
+            .filter_map(|(id, _)| auth.pattern_space(id).map(|space| (*id, space.owner)))
+            .collect();
         let core = Browser {
+            owners,
+            homes,
+            remote,
+            home_bootstrap: self.home_bootstrap,
             plans: plans.clone(),
             spaces,
             deadlines,

@@ -290,6 +290,8 @@ fn remote_members_read_the_installed_interface_in_occurrence_order() {
     plan.inputs.insert(
         input,
         InputDef {
+            wish: None,
+            scope: None,
             ty: members,
             kind: InputKind::Reference {
                 reads: Default::default(),

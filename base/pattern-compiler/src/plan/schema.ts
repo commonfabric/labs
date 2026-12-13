@@ -1624,15 +1624,66 @@ const relationDef = record({
 /** Relation definition. */
 export type RelationDef = Value<typeof relationDef>;
 
-const inputDef = record({
-  ty: u32,
-  kind: inputKind,
-  default: option(u32),
-  requiresIntegrity: option(u32),
-});
+const wishSource = tagged({ Space: [0], Home: [1] });
 
-/** Input definition. */
-export type InputDef = Value<typeof inputDef>;
+/** Root selected relative to the reading instance or principal. */
+export type WishSource = Value<typeof wishSource>;
+
+const wishSpec = record({ source: wishSource, name: text });
+
+/** A single export requested from the designated root. */
+export type WishSpec = Value<typeof wishSpec>;
+
+/** Declared input with an optional root lookup for unbound reads. */
+export interface InputDef {
+  readonly ty: TypeId;
+  readonly kind: InputKind;
+  readonly default: ConstantId | undefined;
+  readonly requiresIntegrity: PolicyId | undefined;
+  readonly wish?: WishSpec;
+  readonly scope?: Scope;
+}
+
+const inputDef: Codec<InputDef> = {
+  write(w, v) {
+    w.nested(() => {
+      u32.write(w, v.ty);
+      if (v.wish || v.scope) {
+        w.tag(0xfe);
+        option(wishSpec).write(w, v.wish);
+        option(scope).write(w, v.scope);
+      }
+      inputKind.write(w, v.kind);
+      option(u32).write(w, v.default);
+      option(u32).write(w, v.requiresIntegrity);
+    });
+  },
+  read(r) {
+    return r.nested(() => {
+      const ty = u32.read(r);
+      let extension = {};
+      if (r.peekTag() === 0xfe) {
+        r.tag();
+        const wish = option(wishSpec).read(r);
+        const declared = option(scope).read(r);
+        if (!wish && !declared) {
+          r.fail("InvalidInteger", "empty input extension");
+        }
+        extension = {
+          ...(wish && { wish }),
+          ...(declared && { scope: declared }),
+        };
+      }
+      return {
+        ty,
+        ...extension,
+        kind: inputKind.read(r),
+        default: option(u32).read(r),
+        requiresIntegrity: option(u32).read(r),
+      };
+    });
+  },
+};
 
 const minimumInterface = record({
   inputs: map(u32, contractField),

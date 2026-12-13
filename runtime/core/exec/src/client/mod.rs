@@ -939,13 +939,32 @@ impl BrowserCore {
             &mut self.labels,
             &mut observed,
         )?;
-        let target = prediction::resolve(
-            &binding.target,
-            row.as_ref(),
-            &evaluator,
-            &mut self.labels,
-            &mut observed,
-        )?;
+        // The server reads unbound wishes after admission. The browser only
+        // sends the gesture and the declared session fields.
+        let remote = match binding.target {
+            EventBindingTarget::Handler { handler }
+                if verified.handlers[&handler].state.values().any(|id| {
+                    verified.inputs[id].wish.is_some() && !world.inputs.contains_key(id)
+                }) =>
+            {
+                Some(handler)
+            }
+            _ => None,
+        };
+        let target = if let Some(id) = remote {
+            if session_local {
+                return Err(Refusal::Refused);
+            }
+            Target::Handler(id, Vec::new())
+        } else {
+            prediction::resolve(
+                &binding.target,
+                row.as_ref(),
+                &evaluator,
+                &mut self.labels,
+                &mut observed,
+            )?
+        };
         let mut args = vec![Datum::new(
             Value::Record(fields.clone()),
             self.labels.public(),
@@ -963,7 +982,19 @@ impl BrowserCore {
         let mut edits = vec![];
         let mut handler = None;
         let mut confirmed_mixed = false;
-        if let Target::Handler(id, captures) = &target {
+        if let Some(id) = remote {
+            session_fields.extend(session_reads(&verified, &verified.handlers[&id], &policy));
+            for (row, field) in world.inputs.values() {
+                if session_fields.contains(&FieldUse {
+                    relation: row.relation,
+                    field: *field,
+                }) && let Some(value) =
+                    evaluator.public_session_input(row, *field, &mut self.labels)
+                {
+                    observed.fields.insert((row.clone(), *field), value);
+                }
+            }
+        } else if let Target::Handler(id, captures) = &target {
             let def = &verified.executable().handlers[id];
             session_fields.extend(session_reads(verified.executable(), def, &policy));
             args.extend_from_slice(captures);

@@ -36,6 +36,12 @@ CREATE TABLE IF NOT EXISTS pattern_versions(
     lineage BLOB, hash BLOB, revision INTEGER NOT NULL,
     PRIMARY KEY(lineage,hash), UNIQUE(lineage,revision)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS root_events(
+    event BLOB PRIMARY KEY, instance BLOB
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS space_root(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), owner BLOB NOT NULL, instance BLOB
+);
 CREATE TABLE IF NOT EXISTS instances(
     id BLOB PRIMARY KEY, plan BLOB NOT NULL, owner BLOB, lineage BLOB NOT NULL
 ) WITHOUT ROWID;
@@ -162,6 +168,93 @@ impl Store {
 }
 
 impl Writer<'_> {
+    /// Records the founding principal once, before any designation event.
+    pub fn initialize_root(&self, owner: crate::events::PrincipalId) -> Result<bool> {
+        self.write_op(|db| {
+            Ok(db.execute(
+                "INSERT OR IGNORE INTO space_root(singleton,owner) VALUES(1,?)",
+                [owner.0],
+            )? == 1)
+        })
+    }
+
+    /// Applies the authenticated owner's designation in the event transaction.
+    pub fn designate_root(&self, actor: crate::events::PrincipalId, id: Option<Id>) -> Result<()> {
+        self.write_op(|db| {
+            let target = id.map(|id| *id.as_bytes());
+            let changed = db.execute(
+                "UPDATE space_root SET instance=?1 WHERE owner=?2
+                 AND (?1 IS NULL OR EXISTS(
+                   SELECT 1 FROM instances WHERE id=?1 AND owner IS NULL
+                 ))",
+                params![target, actor.0],
+            )?;
+            if changed != 1 {
+                return Err(Error::Format("Root designation refused"));
+            }
+            Ok(())
+        })
+    }
+
+    /// Records the event key together with the designation. A delayed
+    /// retry must not undo the owner's subsequent choice.
+    pub fn root_event(
+        &self,
+        actor: crate::events::PrincipalId,
+        event: &[u8],
+        id: Option<Id>,
+    ) -> Result<bool> {
+        if !self.write_op(|db| {
+            Ok(!db
+                .query("SELECT 1 FROM space_root WHERE owner=?", [actor.0], |_| {
+                    Ok(())
+                })?
+                .is_empty())
+        })? {
+            return Ok(false);
+        }
+        let target = id.map(|id| *id.as_bytes());
+        let prior = self.write_op(|db| {
+            Ok(db
+                .query(
+                    "SELECT instance FROM root_events WHERE event=?",
+                    [event],
+                    |r| r.get::<_, Option<[u8; 32]>>(0),
+                )?
+                .pop())
+        })?;
+        if let Some(prior) = prior {
+            return Ok(prior == target);
+        }
+        self.designate_root(actor, id)?;
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO root_events(event,instance) VALUES(?,?)",
+                params![event, target],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Keeps a designation on the same instance across plan upgrades.
+    pub fn install_root_candidate(&self, instance: Instance) -> Result<()> {
+        self.write_op(|db| {
+            if instance.owner.is_some() {
+                return Err(Error::Format("Invalid root candidate"));
+            }
+            let changed = db.execute(
+                "INSERT INTO instances(id,plan,lineage) VALUES(?,?,?)
+                 ON CONFLICT(id) DO UPDATE SET plan=excluded.plan
+                 WHERE owner IS NULL AND lineage=excluded.lineage",
+                params![instance.id.as_bytes(), instance.plan.0, instance.lineage.0],
+            )?;
+            if changed != 1 {
+                return Err(Error::Format("Invalid root candidate"));
+            }
+            Ok(())
+        })
+    }
+
     /// Creates the instance and all its checked bindings in the enclosing batch.
     pub fn create_instance(
         &self,
@@ -311,6 +404,22 @@ fn state(db: &Database, key: StateKey<'_>, owners: &[Id]) -> Result<BTreeMap<Id,
 }
 
 impl Snapshot<'_> {
+    /// Reads the designation and its instance in the same snapshot.
+    pub fn root_instance(&self) -> Result<Option<Instance>> {
+        match self
+            .db()
+            .query(
+                "SELECT instance FROM space_root WHERE instance IS NOT NULL",
+                [],
+                |row| row.get::<_, [u8; 32]>(0),
+            )?
+            .pop()
+        {
+            Some(id) => self.instance(Id::from_bytes(id)),
+            None => Ok(None),
+        }
+    }
+
     /// Returns the installed identity without evaluating any input.
     pub fn instance(&self, id: Id) -> Result<Option<Instance>> {
         Ok(self
