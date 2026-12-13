@@ -2,7 +2,7 @@
 
 A register for [the compiled row runtime](README.md), covering the modules
 that specify the engine as something other programs connect to: modules 17
-to 24 and the administration section of module 13. It separates four
+to 25 and the administration section of module 13. It separates four
 things that are easy to run together: what the owner has ruled and these
 modules rely on, what these modules propose, what is left for the owner to
 decide, and what the Contextual Flow Control specification has to rule.
@@ -32,7 +32,8 @@ one.
 | Evidence of a gesture is not built by the server | LABEL-25, SERVER-19 | Reviewed actions on membership and invitations need evidence a client supplied |
 | Grants, revocations, and the access-control list are a monotone plane | LABEL-51, SERVER-48 | The member relation, invitations, redemptions, and revocations of delegations are kept through recovery and restore |
 | An unreadable row gets the refusal a missing one gets | DATA-61, LABEL-33 | Resolution, description, redemption, and a deleted space use one result |
-| Only the space's owner saves or upgrades a pattern | LIFE-59 | "The owner" is defined in SPACE-12, and the ruling then covers every owner |
+| Only the space's owner saves a pattern, and an upgrade is admitted from the owner or under the owner's authority | LIFE-59 | "The owner" is defined in SPACE-12, and the ruling then covers every owner |
+| An instance is to follow updates to its pattern. The principal on whose occasion an update happens need not be an owner, the authority comes from the first installation, and grants given to the pattern pass to its later versions | The owner. LIFE-60 | Module 25 proposes the mechanism (D38 to D40). Who the update acts as and what a later version may add are proposed, and are Q26 to Q33 |
 | Who may read a plan's source | LABEL-96 | Who may describe an interface follows it |
 | Identifiers, keys, and signatures are those of the hybrid identity specification, and a later runtime that breaks compatibility drops Ed25519 principals and their bindings | `docs/specs/hybrid-identity.md`, in pull request commonfabric/labs#10546 until it merges. D30 | IDENT-1 and IDENT-23 take the ML-DSA-65 identifier and signature and nothing else |
 | A verb admits senders by a wrapper type on its handler's event type, which the compiler resolves into the plan's interface. No name among a pattern's exports is reserved for it | The owner. D32 | SHARE-22 defines `AdmitsSender`, and SHARE-14 reads the requirement from the interface |
@@ -58,6 +59,9 @@ alternative is what was considered and not taken.
 | D28 | Sharing is built from a role, a grant, a delegation, an invitation, and the `sender` role, and products hold the rest | Offers, inboxes, and room allocation as services of the server | Each of those is state with an owner and a label, which is what a space is for. The engine then names no product | SHARE-1 to SHARE-19 |
 | D29 | A save's condition on the lineage's revision, separate from the claim about the plan's hash | One check, on the hash of the plan the space runs | Two editors who change only comments produce equal plans, so a hash does not see the second one overwrite the first | LIFE-63 to LIFE-66 |
 | D31 | The transition carries a principal as the identifier of its bound ML-DSA-65 key, gives a carried profile a new key, and makes carried spaces as an ordinary client | The engine holds bindings and accepts the bound form. Or a host operation writes carried spaces and their members | D30 rules out the first, and D19 the second. A principal with no binding, and a home space, are left behind | LIFE-76, LIFE-77 |
+| D38 | A publisher signs releases, a space's owner follows them per lineage, the server installs a release on an occasion, and the upgrade acts as the owner who recorded the follow | The upgrade acts as the principal whose session happened to open the space. Or as a principal that stands for the space. Or the publisher holds a delegation and pushes to each space | The first attributes an installation to someone who chose nothing, and hands that principal an outcome that reveals what the stored data failed on. The second makes an acting principal no key represents. The third tells the publisher every follower, and its work at publishing grows with their number | FOLLOW-1 to FOLLOW-30, LIFE-59, LIFE-60, LABEL-99, IDENT-25 |
+| D39 | What a release adds past its own rows is installed inactive, and what widens an accepted item waits for an owner | Every release under a follow is installed whole. Or any increase holds the whole release | The first makes a publisher as trusted as an owner, for every space that follows. The second holds every fix behind one optional addition, in every space whose owner is away | FOLLOW-31 to FOLLOW-35 |
+| D40 | A grant carries by the identifier it names or by a succession statement. A release statement is one, and a follow names the publisher for its owners' own statements only | Every statement by hash carries to any plan the space installs for the lineage. Or none carries, and each is issued again | The first lets a follow speak for a third principal who endorsed one plan. The second strands every endorsement at each release, which the owner ruled out | FOLLOW-36 to FOLLOW-38, LABEL-97 |
 
 ## New primitives
 
@@ -95,6 +99,12 @@ not added to the engine
 | The revision and a save's condition | Two editors save the same pattern, and the second has to be told | The claim of LIFE-54 compares plan hashes, which are equal when only comments differ | LIFE-63 to LIFE-65 |
 | A save's retry key and `check` | An editor's save is cut off, or the editor wants to know whether stored data fits before installing | A `save` had no identifier to find it by, and every save installed | LIFE-66, LIFE-67 |
 | Views and verbs for lineages, instances, and branches | A developer rehearses an upgrade on a branch and discards it | LIFE-18 to LIFE-25 define the behaviors and no message reaches them | LIFE-68 to LIFE-70 |
+| A publication and a release statement | A team changes a pattern that forty spaces run, and each of those spaces has to tell the team's next version from anyone else's code | A `save` reaches one space and is admitted from its owner. LIFE-60 named a successor version and no way to publish one | FOLLOW-1 to FOLLOW-8 |
+| A follow | A person's home space takes the next version of its pattern while the person is away, and a room takes it when a guest opens it | LIFE-59 admitted an upgrade from an owner's own session only, and LIFE-61 installs nothing because a space was opened | FOLLOW-9 to FOLLOW-15 |
+| An upgrade the server submits, with its record | An update has to happen on whoever's visit comes first, and must not be that visitor's act | An event's acting principal was its session's, and the one event with no session, a rule's firing, installs nothing | FOLLOW-21, FOLLOW-27, FOLLOW-29, LABEL-99 |
+| Reach and the accepted reach | A later version starts sending orders to a printing service, and the owner is asked before anything is sent | An upgrade compared relations, fields, verbs, and labels (LIFE-10), and nothing compared what a plan may send or whom it admits | FOLLOW-31 to FOLLOW-35 |
+| The material request | A following space on another server fetches a release's plan | XSPACE-18 listed no message that carries a plan, and DATA-72 read a plan from its home without one | FOLLOW-41 |
+| A deprecation | A pattern is replaced by another, and an agent that maintains a space has to learn that and what to do | Nothing told a space anything about a pattern except a plan | FOLLOW-49 |
 
 ## Open owner questions
 
@@ -128,6 +138,14 @@ and an implementer does not settle one silently.
 | Q23 | Does the cutover wait until every person to be carried has a binding, or is a person with none left out of every member relation and asked to join again (LIFE-76)? | 13 |
 | Q24 | Is data written with no label carried? LIFE-34 leaves it behind, and a rehearsal on a copy of a real space found no label on any document of the kinds to be carried. Either the data is labeled in the runtime this engine replaces before it stops, or a carry map may name the class "no label" and the owner accepts, per kind, the label the rewritten pattern's verb gives | 13 |
 | Q25 | May a deployment restrict which principals open a session at all? CONN-23 lets configuration bound who creates a space and nothing else, so that `everyone` and an invitation by secret admit a principal the operator never listed | 17 |
+| Q26 | Who does an upgrade under a follow act as? D38 proposes the owner who recorded the follow, with the publisher in the record. If it is the principal whose visit was the occasion, that principal is named as the installer and is sent the outcome. If it is a principal for the space, follows survive every owner's departure and an acting principal exists that no key represents. If it is the publisher, the publisher becomes a principal with standing in every following space | 25, 22 |
+| Q27 | When the owner who recorded a follow leaves or is demoted, does the follow stop until another owner records it again (FOLLOW-12), or go on? Stopping costs a gesture from another owner, and a space set up by someone who then left stops updating until then. Going on means an upgrade acts as a principal with no access to the space, or as no person | 25 |
+| Q28 | Does a release that asks for more than its predecessor had install with the new part inactive and wait where it widens something accepted (D39), install whole, or wait whole? Installing whole trusts the publisher as an owner. Waiting whole holds fixes in every space whose owner is away. May a follow state that it accepts every later reach, for a deployment's own patterns? | 25 |
+| Q29 | Is `follow` a reviewed action? FOLLOW-10 says so, which keeps an agent from handing a space to a publisher and also keeps a service that sets up a space for a person from making it follow | 25, 21 |
+| Q30 | Does `successor_trust` stay a setting after the ruling on LABEL-97? Proposed: no. A statement carries only where its issuer named who states successions, or issued it in a space that follows, so the choice is already made by the issuer, and a deployment switch would be a second place that decides it. Until the ruling it stays, off | 08, 25 |
+| Q31 | May an owner state once that every lineage a member brings in by a pattern reference follows the publisher its home names? FOLLOW-14 gives such a lineage no follow | 25, 05 |
+| Q32 | A pattern replaced by a new pattern: FOLLOW-49 gives a note and a pointer, and FOLLOW-50 carries no binding, accepted reach, or statement across. A statement that maps one lineage's identifiers to another's would carry them, and would let a publisher turn trust in one pattern into trust in any other, because no lock ties the two. Is that statement wanted, and what does an owner review before it takes effect? | 25 |
+| Q33 | May an operator wake the spaces on its server that follow a publication, so that a fix reaches spaces nobody opens? FOLLOW-17 wakes none | 25, 11 |
 
 ## Rulings the CFC specification has to make
 
@@ -146,10 +164,16 @@ built as proposed and marked.
 | Invitations | An invitation addressed to a principal. What a preview shows | SHARE-3, SHARE-9, SHARE-11 | None |
 | Invitations by a secret | An invitation redeemed by a secret | SHARE-4 | `invitation_by_secret` |
 | Administration | An owner reads the bundle of a lineage with no instance. An owner reads the times of a space's positions | LIFE-68, LIFE-72 | None |
+| Following | The acting principal of an upgrade under a follow. What a follow conveys. A follow whose issuer is no longer an owner. Who reads a publication. What a follower's read tells the source. Reach that only an owner accepts | LABEL-99, FOLLOW-7, FOLLOW-12, FOLLOW-27, FOLLOW-28, FOLLOW-32 to FOLLOW-34, FOLLOW-43 | None |
+| Trust in a successor | A release statement as a succession statement, and a follow as naming who states successions for its owners' statements | LABEL-97, FOLLOW-37 | `successor_trust` |
 
 The specification has no model of identity or of one principal acting
 for another, so the rows on delegation are not gaps in an existing rule.
-They ask for a rule where there is none, and D27 is the proposal.
+They ask for a rule where there is none, and D27 is the proposal. The
+rows on following are of the same kind. §4.8 of the specification has a
+user delegate trust in code to a verifier, and §4.4.4 says a changed
+module never retargets an old label. Neither says who acts when code is
+replaced with nobody present, and D38 is the proposal.
 
 ## What is deliberately not provided
 
@@ -168,3 +192,8 @@ above:
 | A copy of a space's file served by the server | LIFE-74 |
 | A role for a service or an operator by configuration | D26, SPACE-14 |
 | A copy of a person's root key on each device | D27, IDENT-10 |
+| An instance that runs another version than the rest of its lineage in a space, or opts out of an update alone | D20, FOLLOW-15 |
+| A list of the spaces that follow a publication | D38, FOLLOW-7, FOLLOW-43 |
+| A release installed by its publisher's own session in a following space | D38, FOLLOW-28 |
+| A return to an earlier release as a downgrade | LIFE-17, FOLLOW-47 |
+| Bindings, accepted reach, and trust passed from a pattern to the pattern that replaces it | D40, FOLLOW-50, Q32 |
