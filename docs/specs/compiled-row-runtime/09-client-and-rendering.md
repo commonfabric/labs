@@ -110,7 +110,7 @@ open.
 | `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds |
 | `window` | Client to server | A subscription number and a new cursor and count |
 | `unsubscribe` | Client to server | A subscription number |
-| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
+| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
 | `first` | Server to client | The answer to a `subscribe`: the plans the client lacks, the window's rows, the support rows, a filled change list, and the positions the rows are current at |
 | `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
 | `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33 |
@@ -220,8 +220,10 @@ A template holds:
 - _lists_, each over a view with a window, keyed by the identity of the row
   or of the derived element;
 - _event bindings_, each naming a handler, a verb reference, or a field
-  reference (LANG-56), and the expressions that compute its arguments
-  from the row the binding sits in;
+  reference (LANG-56), the expressions that compute its arguments from
+  the row the binding sits in, and optionally a condition, which is a
+  value of the view: while it is false the element sends no event for
+  the binding;
 - _applications_ of other patterns, each resolved to that pattern's plan with
   its inputs bound.
 

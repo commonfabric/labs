@@ -497,8 +497,9 @@ impl<'a> Lower<'a, '_> {
         e: Option<&'a Expression<'a>>,
     ) -> Result<TemplateNode> {
         match e.map(Expression::get_inner_expression) {
+            Some(Expression::JSXElement(x)) => self.element(f, p, x),
             Some(e) if self.regions.contains_key(&(f.file.clone(), e.span().start)) => {
-                let ids = self.regions[&(f.file.clone(), e.span().start)]
+                let ids = self.regions[&(f.file.clone(), e.span().start)][0]
                     .each_ref()
                     .map(|path| TemplateId(self.lock.templates.active[path]));
                 self.region(f, p, e, ids)
@@ -508,7 +509,6 @@ impl<'a> Lower<'a, '_> {
                 self.mount(f, p, v)
             }
             Some(Expression::ComputedMemberExpression(m)) => self.child_call(f, p, m),
-            Some(Expression::JSXElement(x)) => self.element(f, p, x),
             Some(Expression::JSXFragment(x)) => {
                 p.nodes += 1;
                 Ok(TemplateNode::Fragment {
@@ -578,18 +578,31 @@ impl<'a> Lower<'a, '_> {
             }
             _ => return Err(f.fail("expected a conditional JSX child")),
         };
+        self.branch_template(f, p, test, ids, |this, inner, arm, i| {
+            this.template_root(inner, arm, branches[i])
+        })
+    }
+
+    fn branch_template(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        test: &'a Expression<'a>,
+        ids: [TemplateId; 2],
+        mut build: impl FnMut(&mut Self, &mut Frame, &mut Projection, usize) -> Result<TemplateNode>,
+    ) -> Result<TemplateNode> {
         let condition = self.expr(f, test)?;
         let condition = self.truthy(f, condition)?;
         p.nodes += 1;
         let selector = p.hole(condition.clone(), SinkClass::Text);
-        for (index, (id, branch)) in ids.into_iter().zip(branches).enumerate() {
+        for (index, id) in ids.into_iter().enumerate() {
             let mut arm = Projection::new(p.view);
             arm.item = p.item;
             let start = p.values.len();
             arm.values = std::mem::take(&mut p.values);
             let mut inner = self.branch_frame(f, (1 - index) as u32)?;
             inner.branch.extend(condition.trace.iter().cloned());
-            let root = self.template_root(&mut inner, &mut arm, branch)?;
+            let root = build(self, &mut inner, &mut arm, index)?;
             self.install_template(id, root, &mut arm);
             // The renderer refreshes the active arm through its selector,
             // including when only a value inside that arm changes.
@@ -754,7 +767,79 @@ impl<'a> Lower<'a, '_> {
         let JSXElementName::Identifier(id) = &open.name else {
             return self.child_element(f, p, x);
         };
-        let tag = id.name.as_str();
+        let Some(paths) = self.regions.get(&(f.file.clone(), open.span.start)) else {
+            return self.element_body(f, p, x, id.name.as_str(), &mut vec![]);
+        };
+        let ids = paths
+            .iter()
+            .map(|pair| {
+                pair.each_ref()
+                    .map(|path| TemplateId(self.lock.templates.active[path]))
+            })
+            .collect::<Vec<_>>();
+        // The template owns a static event map. Share the element's ordinary
+        // holes and children across its arms, evaluating event arguments only
+        // in the arm that binds them.
+        let mut shared = Projection::new(p.view);
+        shared.item = p.item;
+        shared.values = std::mem::take(&mut p.values);
+        let mut events = vec![];
+        let node = self.element_body(f, &mut shared, x, id.name.as_str(), &mut events)?;
+        p.values = std::mem::take(&mut shared.values);
+        p.deferred.append(&mut shared.deferred);
+        self.event_tree(f, p, &mut ids.into_iter(), &shared, &node, events)
+    }
+
+    fn event_tree(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        ids: &mut impl Iterator<Item = [TemplateId; 2]>,
+        shared: &Projection,
+        node: &TemplateNode,
+        mut pending: Vec<(Text, &'a Expression<'a>)>,
+    ) -> Result<TemplateNode> {
+        if let Some((index, c)) =
+            pending
+                .iter()
+                .enumerate()
+                .find_map(|(i, (_, expr))| match *expr {
+                    Expression::ConditionalExpression(c) => Some((i, c)),
+                    _ => None,
+                })
+        {
+            let pair = ids.next().ok_or_else(|| f.fail("missing event region"))?;
+            return self.branch_template(f, p, &c.test, pair, |this, inner, arm, i| {
+                pending[index].1 = [&c.alternate, &c.consequent][i].get_inner_expression();
+                this.event_tree(inner, arm, ids, shared, node, pending.clone())
+            });
+        }
+        p.holes.clone_from(&shared.holes);
+        p.nodes = shared.nodes;
+        p.affected.clone_from(&shared.affected);
+        let mut node = node.clone();
+        let (TemplateNode::Element { events, .. } | TemplateNode::Component { events, .. }) =
+            &mut node
+        else {
+            unreachable!()
+        };
+        for (key, e) in pending {
+            if !self.undefined(f, e) {
+                events.insert(key, self.event(f, p, e)?);
+            }
+        }
+        Ok(node)
+    }
+
+    fn element_body(
+        &mut self,
+        f: &mut Frame,
+        p: &mut Projection,
+        x: &'a JSXElement<'a>,
+        tag: &str,
+        choices: &mut Vec<(Text, &'a Expression<'a>)>,
+    ) -> Result<TemplateNode> {
+        let open = &x.opening_element;
         let component = tag.starts_with("cf-");
         let mut attributes = Map::new();
         let mut events = Map::new();
@@ -782,11 +867,17 @@ impl<'a> Lower<'a, '_> {
                         .as_expression()
                         .ok_or_else(|| f.fail("empty JSX expression"))?;
                     if let Some(event) = key.strip_prefix("on") {
+                        let event = event.to_ascii_lowercase().as_str().into();
+                        let e = e.get_inner_expression();
+                        if matches!(e, Expression::ConditionalExpression(_)) {
+                            choices.push((event, e));
+                            continue;
+                        }
+                        if self.undefined(f, e) {
+                            continue;
+                        }
                         let binding = self.event(f, p, e)?;
-                        if events
-                            .insert(event.to_ascii_lowercase().as_str().into(), binding)
-                            .is_some()
-                        {
+                        if events.insert(event, binding).is_some() {
                             return Err(f.fail("duplicate event"));
                         }
                         continue;

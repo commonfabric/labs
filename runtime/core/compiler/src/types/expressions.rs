@@ -193,6 +193,12 @@ impl<'a> Checker<'a, '_> {
                     {
                         return Ok(t.clone());
                     }
+                    if xs.iter().all(|t| t.fields().is_some()) {
+                        let mut literals = Set::new();
+                        if !ts.iter().all(|t| matches!(t,T::Literal(l) if literals.insert(l))) {
+                            return Err(c.error(s, &format!("narrow the union before reading `{name}` with different field types")));
+                        }
+                    }
                     return c.union(ts, s);
                 }
                 T::Optional(_) | T::Nullable(_) | T::Available(_) => {
@@ -343,15 +349,8 @@ impl<'a> Checker<'a, '_> {
                     && let Expression::StringLiteral(l) = &p.value
                 {
                     let key = self.property_key(&p.key)?;
-                    if let Some(t) = xs.iter().find(|x| {
-                        x.fields()
-                            .and_then(|f| f.get(&key))
-                            .is_some_and(|f| match &f.ty {
-                                T::Union(tags) => tags.contains(&T::Literal(literal(l))),
-                                t => *t == T::Literal(literal(l)),
-                            })
-                    }) {
-                        want = Some(t.clone());
+                    if let Some(index) = T::tagged_case(xs, &key, &literal(l)) {
+                        want = Some(xs[index].clone());
                         break;
                     }
                 }
@@ -472,7 +471,9 @@ impl<'a> Checker<'a, '_> {
                 Expression::ConditionalExpression(_) | Expression::LogicalExpression(_)
             )
         {
-            self.facts.regions.insert((self.file.clone(), span.start));
+            self.facts
+                .regions
+                .insert((self.file.clone(), span.start), 1);
         }
         self.facts
             .expressions

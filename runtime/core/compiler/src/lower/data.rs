@@ -401,26 +401,23 @@ impl<'a> Lower<'a, '_> {
         }
         if let Expression::ObjectExpression(o) = e {
             if let TypeDef::Union { cases } = &self.plan.types[ty.0 as usize] {
-                let tag = self.variants[&ty]
-                    .iter()
-                    .position(|variant| {
-                        o.properties.iter().any(|p| {
+                let tag =
+                    o.properties
+                        .iter()
+                        .find_map(|p| {
                             let ObjectPropertyKind::ObjectProperty(p) = p else {
-                                return false;
+                                return None;
                             };
                             let Expression::StringLiteral(l) = &p.value else {
-                                return false;
+                                return None;
                             };
-                            p.key
-                                .static_name()
-                                .and_then(|n| variant.fields()?.get(n.as_ref()))
-                                .is_some_and(|field| {
-                                    field.ty == Ty::Literal(crate::frontend::literal(l))
-                                })
+                            Ty::tagged_case(
+                                &self.variants[&ty],
+                                &p.key.static_name()?,
+                                &crate::frontend::literal(l),
+                            )
                         })
-                    })
-                    .ok_or_else(|| f.fail("missing discriminant"))?
-                    as u32;
+                        .ok_or_else(|| f.fail("missing discriminant"))? as u32;
                 let v = self.expected(f, e, cases[&tag])?;
                 return Ok(f.push(ty, Operation::UnionNew { tag, value: v.id }, v.trace));
             }
@@ -752,14 +749,12 @@ impl<'a> Lower<'a, '_> {
             let Some(Expression::StringLiteral(s)) = &case.test else {
                 return Err(f.fail("use literal cases"));
             };
-            let tag = variants
-                .iter()
-                .position(|t| {
-                    t.fields()
-                        .and_then(|fs| fs.get(m.property.name.as_str()))
-                        .is_some_and(|field| field.ty == Ty::Literal(crate::frontend::literal(s)))
-                })
-                .ok_or_else(|| f.fail("unknown union tag"))? as u32;
+            let tag = Ty::tagged_case(
+                &variants,
+                m.property.name.as_str(),
+                &crate::frontend::literal(s),
+            )
+            .ok_or_else(|| f.fail("unknown union tag"))? as u32;
             let mut arm = self.branch_frame(f, tag)?;
             arm.branch.extend(union.trace.clone());
             arm.returns = result;

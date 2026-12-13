@@ -1,5 +1,38 @@
 //! Written types, instantiation, and the boundary between decoded and stored data.
 use super::*;
+
+// LANG-9 orders the wrappers from the outside in. Policy types keep
+// their relative order.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Wrapper {
+    Wish,
+    Scope,
+    Writable,
+    Policy,
+    Default,
+}
+
+fn wrapper(name: &str) -> Option<Wrapper> {
+    Some(match name {
+        "Wish" => Wrapper::Wish,
+        "PerSpace" | "PerUser" | "PerSession" => Wrapper::Scope,
+        "Writable" => Wrapper::Writable,
+        "Confidential"
+        | "Integrity"
+        | "AddIntegrity"
+        | "RequiresIntegrity"
+        | "MaxConfidentiality"
+        | "WriteAuthorizedBy"
+        | "Cfc"
+        | "Reclassified"
+        | "ExactCopy"
+        | "AuthoredByCurrentUser"
+        | "RepresentsCurrentUser" => Wrapper::Policy,
+        "Default" => Wrapper::Default,
+        _ => return None,
+    })
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn annotation(&mut self, t: &'a TSType<'a>) -> Result<Ty> {
         use TSType::*;
@@ -109,12 +142,22 @@ impl<'a> Checker<'a, '_> {
                 }
                 TSTypeReference(r) => {
                     let origin = c.type_name(&r.type_name);
-                    let args = r
-                        .type_arguments
-                        .iter()
-                        .flat_map(|a| a.params.iter())
-                        .map(|arg| c.type_argument(arg))
-                        .collect::<Result<Vec<_>>>()?;
+                    let wrapped =
+                        matches!(&origin, Some(Origin::Author(n)) if wrapper(n).is_some());
+                    let mut args = Vec::new();
+                    for arg in r.type_arguments.iter().flat_map(|a| a.params.iter()) {
+                        // A declaration describes the wrapper. Its own
+                        // attributes never decorate the field's value.
+                        let start = c.attributes.len();
+                        let value = c.type_argument(arg)?;
+                        if wrapped && !args.is_empty() && c.attributes.len() != start {
+                            return Err(c.error(
+                                arg.span(),
+                                "write a literal, policy tuple, or handler declaration here",
+                            ));
+                        }
+                        args.push(value);
+                    }
                     if let Some(o) = origin {
                         c.named(o, &args, s)?
                     } else if let TSTypeName::IdentifierReference(id) = &r.type_name {
@@ -194,6 +237,113 @@ impl<'a> Checker<'a, '_> {
             .map(|t| self.annotation(t))
             .collect()
     }
+    // Recover the spelling behind a named field or a non-generic alias
+    // when the suggested edit needs to move a wrapper across that name.
+    fn field_spelling(&self, t: &'a TSType<'a>) -> Option<(String, &'a TSType<'a>)> {
+        let (reference, key) = match t {
+            TSType::TSTypeReference(r) if r.type_arguments.is_none() => (r, None),
+            TSType::TSIndexedAccessType(i) => {
+                let TSType::TSTypeReference(r) = &i.object_type else {
+                    return None;
+                };
+                let TSType::TSLiteralType(l) = &i.index_type else {
+                    return None;
+                };
+                let TSLiteral::StringLiteral(key) = &l.literal else {
+                    return None;
+                };
+                (r, Some(literal(key)))
+            }
+            _ => return None,
+        };
+        let Origin::Local(file, id) = self.type_name(&reference.type_name)? else {
+            return None;
+        };
+        let decl = self.sources[file.as_str()].decls.get(&id).copied()?;
+        let ty = match (decl, key) {
+            (AstKind::TSTypeAliasDeclaration(a), None) => &a.type_annotation,
+            (AstKind::TSInterfaceDeclaration(i), Some(name)) => {
+                i.body.body.iter().find_map(|p| {
+                    let TSSignature::TSPropertySignature(p) = p else {
+                        return None;
+                    };
+                    if p.key.static_name()?.as_bytes() != name.index_key() {
+                        return None;
+                    }
+                    Some(&p.type_annotation.as_ref()?.type_annotation)
+                })?
+            }
+            _ => return None,
+        };
+        Some((file, ty))
+    }
+
+    fn check_wrapper_order(
+        &mut self,
+        written: &'a TSType<'a>,
+        attributes: &[(String, Option<Ty>)],
+    ) -> Result<()> {
+        // Attributes accumulate inside out, including those from aliases.
+        let mut seen = Set::new();
+        let mut ranks = Vec::new();
+        for rank in attributes
+            .iter()
+            .rev()
+            .filter_map(|(name, _)| wrapper(name))
+        {
+            if rank != Wrapper::Policy && !seen.insert(rank) {
+                return Err(self.error(
+                    written.span(),
+                    "a field has at most one wish, scope, `Writable`, and default",
+                ));
+            }
+            ranks.push(rank);
+        }
+        if ranks.is_sorted() {
+            return Ok(());
+        }
+        let mut file = self.file.clone();
+        let mut inner = written;
+        let mut layers = Vec::new();
+        let text =
+            |file: &str, span: Span| span.source_text(self.sources[file].program.source_text);
+        let mut expanded = Set::new();
+        while let Some(&rank) = ranks.get(layers.len()) {
+            if !expanded.insert((file.clone(), inner.span().start, inner.span().end)) {
+                break;
+            }
+            while let TSType::TSParenthesizedType(p) = inner {
+                inner = &p.type_annotation;
+            }
+            if let Some((module, ty)) = self.at(&file, |c| Ok(c.field_spelling(inner)))? {
+                file = module;
+                inner = ty;
+                continue;
+            }
+            let TSType::TSTypeReference(r) = inner else {
+                break;
+            };
+            let Some(args) = &r.type_arguments else { break };
+            let Some((value, extra)) = args.params.split_first() else {
+                break;
+            };
+            let mut suffix = String::new();
+            for arg in extra {
+                suffix.push_str(", ");
+                suffix.push_str(text(&file, arg.span()));
+            }
+            layers.push((rank, text(&file, r.type_name.span()), suffix));
+            inner = value;
+        }
+        layers.sort_by_key(|(rank, ..)| *rank);
+        let mut fix = text(&file, inner.span()).to_owned();
+        for (_, name, suffix) in layers.into_iter().rev() {
+            fix = format!("{name}<{fix}{suffix}>");
+        }
+        let order = "field wrappers follow `Wish`, scope, `Writable`, policies, and `Default`";
+        Err(self.error(written.span(), &format!("{order}. Write `{fix}`")))
+    }
+
     fn properties(&mut self, props: &'a [TSSignature<'a>], mut fields: Fields) -> Result<Fields> {
         for prop in props {
             let TSSignature::TSPropertySignature(p) = prop else {
@@ -204,31 +354,27 @@ impl<'a> Checker<'a, '_> {
                 .type_annotation
                 .as_ref()
                 .ok_or_else(|| self.bad(p.span, "write the field type"))?;
+            let written = &a.type_annotation;
             let outer = std::mem::take(&mut self.attributes);
-            let mut ty = self.annotation(&a.type_annotation)?;
-            let attributes = std::mem::replace(&mut self.attributes, outer);
-            let default = matches!(ty, T::Default(_));
-            if let T::Default(x) = ty {
-                ty = (*x).clone();
-            }
+            let mut ty = self.annotation(written)?;
+            let mut attributes = std::mem::replace(&mut self.attributes, outer);
+            self.check_wrapper_order(written, &attributes)?;
+            attributes.retain(|(n, _)| n != "Writable");
+            let default = attributes.iter().any(|(n, _)| n == "Default");
             if p.optional {
                 ty = ty.optional()
             }
-            if let Some(f) = fields.get(&name) {
-                self.require(&ty, &f.ty, p.span)?;
-                if f.attributes.iter().any(|attr| !attributes.contains(attr)) {
-                    return Err(self.error(p.span, "field drops an inherited wrapper"));
-                }
+            let field = Field {
+                ty,
+                attributes,
+                readonly: p.readonly,
+                default,
+            };
+            if fields.get(&name).is_some_and(|parent| parent != &field) {
+                let message = format!("keep the inherited type and wrappers of `{name}` unchanged");
+                return Err(self.error(p.span, &message));
             }
-            fields.insert(
-                name,
-                Field {
-                    ty,
-                    attributes,
-                    readonly: p.readonly,
-                    default,
-                },
-            );
+            fields.insert(name, field);
         }
         Ok(fields)
     }
@@ -267,7 +413,7 @@ impl<'a> Checker<'a, '_> {
                 let Some(fields) = items[0].fields() else {
                     return Err(self.bad(s, "write a string enum or tagged record union"));
                 };
-                let mut tagged = false;
+                let mut tag = None;
                 for k in fields.keys() {
                     self.budget.charge(&self.file, items.len())?;
                     let mut tags = Set::new();
@@ -281,13 +427,31 @@ impl<'a> Checker<'a, '_> {
                             _ => false,
                         }
                     }) {
-                        tagged = true;
+                        tag = Some(k.clone());
                         break;
                     }
                 }
-                if !tagged {
+                let Some(tag) = tag else {
                     return Err(self.bad(s, "give each record a distinct literal tag"));
+                };
+                // Each literal has a distinct case in the plan. Split here so
+                // narrowing, construction and switch dispatch use the same cases.
+                let mut cases = Vec::new();
+                for item in items {
+                    if let T::Record(fields) = &item
+                        && let T::Union(tags) = &fields[&tag].ty
+                    {
+                        for literal in tags.iter() {
+                            self.charge_type(&item)?;
+                            let mut fields = (**fields).clone();
+                            fields.get_mut(&tag).unwrap().ty = literal.clone();
+                            cases.push(T::Record(fields.into()));
+                        }
+                    } else {
+                        cases.push(item);
+                    }
                 }
+                items = cases;
             }
             T::Union(items.into())
         };
@@ -409,11 +573,18 @@ impl<'a> Checker<'a, '_> {
                 ("Default", [t, d]) => {
                     self.attributes.push((n.clone(), Some(d.clone())));
                     if !matches!((t,d),(T::Array(..),T::Tuple(v)) if v.is_empty()) {
-                        self.require(d, t, s)?
+                        if !matches!(d, T::Literal(_) | T::Numeric(_) | T::Boolean(_)) {
+                            return Err(self.error(s, "write a literal default or `[]`"));
+                        }
+                        let value = if let T::Writable(inner) = t { inner } else { t };
+                        self.require(d, value, s)?
                     }
-                    T::Default(t.clone().into())
+                    t.clone()
                 }
-                ("Writable", [t]) => T::Writable(t.clone().into()),
+                ("Writable", [t]) => {
+                    self.attributes.push((n.clone(), None));
+                    T::Writable(t.clone().into())
+                }
                 ("Available", [t]) => T::Available(t.clone().into()),
                 ("InstanceRef", [t]) => T::Instance(t.clone().into()),
                 ("InterfaceRow", [t]) => {
@@ -583,12 +754,9 @@ impl<'a> Checker<'a, '_> {
                     }
                     c.stored(x, s, name)?
                 }
-                T::Writable(x)
-                | T::Available(x)
-                | T::Optional(x)
-                | T::Instance(x)
-                | T::Default(x)
-                | T::Verb(x) => c.stored(x, s, name)?,
+                T::Writable(x) | T::Available(x) | T::Optional(x) | T::Instance(x) | T::Verb(x) => {
+                    c.stored(x, s, name)?
+                }
                 T::Function(ps, ret, _) => {
                     for p in ps.iter() {
                         c.stored(p, s, "query parameter")?

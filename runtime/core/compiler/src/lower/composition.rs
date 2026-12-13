@@ -21,7 +21,7 @@ pub(super) struct Pattern<'a> {
     pub handlers: Vec<Handler<'a>>,
     pub sites: Map<(String, u32), String>,
     pub lists: Map<(String, u32), String>,
-    pub regions: Map<(String, u32), [String; 2]>,
+    pub regions: Map<(String, u32), Vec<[String; 2]>>,
     pub applications: Map<u32, Application>,
     pub output: Fields,
     pub outputs: Map<String, &'a Expression<'a>>,
@@ -212,10 +212,18 @@ pub(super) fn declarations<'a>(
                     .facts
                     .regions
                     .range((body_file.clone(), span.start)..(body_file.clone(), span.end));
-                for (index, key) in children.enumerate() {
-                    let arms = [0, 1].map(|tag| format!("{path}/region/{index}/{tag}"));
-                    decl.templates.extend(arms.iter().cloned());
-                    regions.insert(key.clone(), arms);
+                for (index, (key, &count)) in children.enumerate() {
+                    let mut nodes = Vec::new();
+                    for node in 0..count {
+                        let mut site = format!("{path}/region/{index}");
+                        if node > 0 {
+                            site.push_str(&format!("/{node}"));
+                        }
+                        let arms = [0, 1].map(|tag| format!("{site}/{tag}"));
+                        decl.templates.extend(arms.iter().cloned());
+                        nodes.push(arms);
+                    }
+                    regions.insert(key.clone(), nodes);
                 }
             }
             decl.derived_sites.push(format!("{path}/apply"));

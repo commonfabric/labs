@@ -138,14 +138,13 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 - **Read first.** Data model: "Root instances, home spaces, and wishes".
   Pattern language: LANG-113 to LANG-115. Compiler and plan: PLAN-99.
   Core execution: CORE-109. Server host: SERVER-56. Client and
-  rendering: CLIENT-88. Labels and policy: LABEL-98 and the two open
+  rendering: CLIENT-88. Labels and policy: LABEL-98 and the two ruled
   rows on wishes.
 - **Files owned.** `runtime/core/exec/src/wish/`, the home-space recipe
   in `runtime/core/kernel/`, and the host's creation of a home space in
   `runtime/core/server/`.
-- **Rules.** LABEL-98 has no ruling. It is built as proposed and each
-  site is marked `RULING-PENDING(LABEL-98)`. No release of a home's
-  label is built. The host's sources name no export (T-SERVER-11).
+- **Rules.** A wish releases no label, and no release of a home's label
+  is built (LABEL-98). The host's sources name no export (T-SERVER-11).
   Until the compiler lowers `Wish`, the tests state wishes in
   hand-written plans.
 - **Tests.** T-DATA-24 and T-LABEL-33, written first, and the second
