@@ -1,6 +1,6 @@
 //! Exercises the verified catalog and the server's lazy promotion boundary.
 
-use super::{fixture::*, *};
+use super::{fixture, fixture::*, *};
 use crate::protocol::ViewWindow as WireWindow;
 use commonfabric_core_ir::plan::Window;
 
@@ -329,4 +329,71 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
     let cold = subscribe(1);
     assert!(cold.len() > 4);
     assert_eq!(cold, subscribe(2));
+}
+
+#[path = "../../tests/support/nested.rs"]
+mod nested;
+
+#[test]
+fn bootstrap_excludes_the_smaller_list_item_view() {
+    assert_eq!(crate::http::root_view(&nested::plan()), Some(ViewId(99)));
+}
+
+#[test]
+fn only_imports_share_the_stateful_roots_lineage() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = fixture();
+    let hash = write(dir.path(), &child);
+    let mut root = fixture();
+    root.sub_plans.insert(
+        SubPlanUseId(1),
+        SubPlanUse {
+            site: SiteId([13; 32]),
+            target: SubPlanTarget::Plan { hash },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let path = |hash: PlanHash| {
+        dir.path()
+            .join(format!("{}.plan", crate::auth::hex(&hash.0)))
+    };
+    let parent = write(dir.path(), &root);
+    let linked = PlanAssets::with_libraries(&[path(parent)], &[path(hash)]).unwrap();
+    assert_eq!(
+        linked.instances().map(|(&id, _)| id).collect::<Vec<_>>(),
+        [parent]
+    );
+    assert!(linked.instance(hash).is_none());
+    let mut other = child.clone();
+    other.constants[0] = Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 42 },
+    };
+    let paths = [path(hash), path(write(dir.path(), &other))];
+    let assets = Arc::new(PlanAssets::load(&paths).unwrap());
+    let mut core = ExecSpaceCore::new(assets, vec![], Bootstrap::default());
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    assert_eq!(
+        core.open(&mut store).unwrap_err().to_string(),
+        "Conflicting instance lineages"
+    );
+    assert!(store.retained_plans().unwrap().is_empty());
+}
+
+#[test]
+fn a_list_can_render_its_own_view_with_a_separate_item_template() {
+    let mut plan = nested::plan();
+    plan.views.remove(&ViewId(1));
+    plan.templates.get_mut(&TemplateId(0)).unwrap().view = ViewId(99);
+    let TemplateNode::Fragment { children } =
+        &mut plan.templates.get_mut(&TemplateId(1)).unwrap().root
+    else {
+        unreachable!()
+    };
+    let TemplateNode::List { view, .. } = &mut children[0] else {
+        unreachable!()
+    };
+    *view = ViewId(99);
+    assert_eq!(crate::http::root_view(&plan), Some(ViewId(99)));
 }

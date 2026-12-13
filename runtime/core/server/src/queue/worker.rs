@@ -307,7 +307,7 @@ impl Running {
             && !request.session.closed.is_cancelled()
             && let Err(error) = core.prepare_view(store, labels, request.session.acting, message)
         {
-            eprintln!("View preparation refused: {error}");
+            crate::exec_core::diagnostics::subscription(message, "prepare", &*error);
             request.session.send(refusal(
                 message.sub_id,
                 message.request_id,
