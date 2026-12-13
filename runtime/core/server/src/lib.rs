@@ -23,6 +23,8 @@ pub mod http;
 pub mod lifecycle;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod queue;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod resolve;
 pub mod runtime;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod session;

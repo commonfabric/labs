@@ -19,6 +19,8 @@ pub mod log;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod members;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod names;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod outbox;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod park;

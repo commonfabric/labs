@@ -1,0 +1,789 @@
+//! File-backed resolution, names and session admission (ADDR-14 through ADDR-19).
+
+#![cfg(not(target_arch = "wasm32"))]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+
+use commonfabric_core_abi::resolve::{ExportKind, Kind, Resolved, ResolvedMessage};
+use commonfabric_core_address::{Address, Authority, Entity};
+use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::roles::{Role, SpaceRoles, Subject};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_server::{
+    auth::did,
+    resolve::{Resolver, space_instance},
+};
+use commonfabric_core_store::{
+    binding::{Row, SourceFiles, SourcePlan, Store},
+    events::PrincipalId,
+    instances::{Instance, mint_instance},
+    labels::LabelStore,
+    names::Change,
+    schema::{RelationKey, Value},
+};
+
+const SPACE: [u8; 32] = [10; 32];
+const OWNER: PrincipalId = PrincipalId([1; 32]);
+const WRITER: PrincipalId = PrincipalId([2; 32]);
+const READER: PrincipalId = PrincipalId([3; 32]);
+const OUTSIDER: PrincipalId = PrincipalId([4; 32]);
+const ROW: [u8; 32] = [7; 32];
+const PRIVATE: [u8; 32] = [8; 32];
+const RELATION: RelationKey = RelationKey {
+    lineage: LineageId([1; 32]),
+    relation: fixture::REL,
+};
+
+fn address(entity: Option<Entity>, tokens: &[&str]) -> String {
+    Address::new(
+        Authority::new("host", None).unwrap(),
+        Some(did(&SPACE)),
+        entity,
+        tokens.iter().map(|s| s.to_string()).collect(),
+    )
+    .unwrap()
+    .to_string()
+}
+
+fn install(store: &mut Store, name: Option<&str>, verb: &str) -> Instance {
+    install_scope(store, name, verb, Scope::PerSpace)
+}
+
+fn install_scope(store: &mut Store, name: Option<&str>, verb: &str, scope: Scope) -> Instance {
+    let mut plan = fixture::fixture();
+    plan.relations.get_mut(&fixture::REL).unwrap().scope = scope;
+    plan.interface
+        .verbs
+        .get_mut(&VerbId(0))
+        .unwrap()
+        .name
+        .current = verb.into();
+    let relation = plan.relations.get_mut(&fixture::REL).unwrap();
+    let mut extra = relation.fields[&fixture::KEY].clone();
+    extra.ty.optional = true;
+    relation.fields.insert(FieldId(1), extra);
+    let TypeDef::Row { fields } = &mut plan.types[fixture::ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(1), relation.fields[&FieldId(1)].ty.clone());
+    if verb == "insert" {
+        plan.interface
+            .verbs
+            .get_mut(&VerbId(0))
+            .unwrap()
+            .name
+            .former
+            .insert("add".into());
+    }
+    let text = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::String);
+    let args = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [
+            (FieldId(0), fixture::field(text)),
+            (FieldId(1), fixture::field(fixture::REF)),
+        ]
+        .into(),
+    });
+    plan.handlers
+        .get_mut(&fixture::HANDLER)
+        .unwrap()
+        .argument_row_type = args;
+    let hash = executable_hash(&plan).unwrap();
+    let lineage = plan.header.lineage;
+    let mut lock = PlanLock::new(hex::encode(lineage.0)).unwrap();
+    lock.relations.active.insert("items".into(), 0);
+    let scope = lock.fields.entry(0).or_default();
+    if let Some(name) = name {
+        scope.active.insert(name.into(), 1);
+    } else {
+        scope.retired.push(1);
+    }
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), verb.as_bytes().to_vec())].into(),
+        lock: lock.to_json().unwrap().into_bytes(),
+    };
+    let source = SourcePlan {
+        plan: &plan,
+        entry: &files.entry,
+        export: "default",
+        debug: None,
+    };
+    store
+        .install_plans_with_source(&[source], &files.record("test").unwrap(), Some(&files))
+        .unwrap();
+    let root = Instance {
+        id: store.configured_instance(lineage).unwrap(),
+        owner: None,
+        plan: hash,
+        lineage,
+    };
+    store
+        .write(|w| {
+            w.initialize_root(Some(OWNER))?;
+            w.install_root_candidate(root)?;
+            w.set_root(Some(root.id))
+        })
+        .unwrap();
+    root
+}
+
+fn setup(path: &std::path::Path) -> (Store, Instance) {
+    let mut store = Store::open(path).unwrap();
+    store.prepare_instances().unwrap();
+    for (actor, role) in [
+        (OWNER, Role::Owner),
+        (WRITER, Role::Writer),
+        (READER, Role::Reader),
+    ] {
+        store
+            .set_member(Subject::Principal(actor), Some(role))
+            .unwrap();
+    }
+    let root = install(&mut store, Some("title"), "add");
+    let mut labels = LabelStore::open(&store).unwrap();
+    let indexes = store.indexes(RELATION).unwrap();
+    labels
+        .write(&mut store, |tx| {
+            let public = tx.intern_class(Label::default())?;
+            let private = tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(did(&OWNER.0))]],
+                ..Default::default()
+            })?;
+            for (id, existence) in [(ROW, public), (PRIVATE, private)] {
+                tx.upsert_row(
+                    RELATION,
+                    &Row {
+                        id,
+                        partition: 0,
+                        owner: *root.id.as_bytes(),
+                        issuer: None,
+                        labels: commonfabric_core_store::binding::RowLabels {
+                            existence,
+                            ..Default::default()
+                        },
+                        expiry: None,
+                        version: 1,
+                        occurrence: None,
+                        fields: [(0, Value::Int(7)), (1, Value::Int(8))].into(),
+                        field_labels: Default::default(),
+                        reference_labels: Default::default(),
+                        visibility: indexes.iter().map(|&i| (i, existence)).collect(),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (store, root)
+}
+
+fn found(result: Resolved) -> (Kind, [u8; 32], String) {
+    let Resolved::Found {
+        kind,
+        space: SPACE,
+        entity,
+        canonical,
+    } = result
+    else {
+        panic!("{result:?}")
+    };
+    (kind, entity, canonical)
+}
+
+fn resolver<'a>(
+    authority: &'a Authority,
+    roles: &'a SpaceRoles,
+    actor: PrincipalId,
+) -> Resolver<'a> {
+    Resolver {
+        authority,
+        roles,
+        actor,
+        space: SPACE,
+    }
+}
+
+#[test]
+fn t_addr_4_and_7_hidden_removed_and_missing_designations_have_identical_replies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = setup(&dir.path().join("space"));
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let owner = resolver(&authority, &roles, OWNER);
+    let (_, _, copied) = found(owner.resolve(&store, &address(Some(Entity::Row(PRIVATE)), &[])));
+    let bytes = |result| {
+        ResolvedMessage {
+            seq: 3,
+            request_id: 42,
+            result,
+        }
+        .encode()
+        .unwrap()
+    };
+    let missing = bytes(Resolved::NotFound);
+    let reader = resolver(&authority, &roles, READER);
+    for actor in [READER, OUTSIDER] {
+        let r = resolver(&authority, &roles, actor);
+        for text in [
+            copied.clone(),
+            address(Some(Entity::Row([99; 32])), &[]),
+            address(Some(Entity::Row(ROW)), &["absent"]),
+            address(Some(Entity::Name("unbound".into())), &[]),
+            address(Some(Entity::Root), &["absent"]),
+            copied.replace("host", "other"),
+            copied.replace(&did(&SPACE), &did(&[88; 32])),
+            copied.to_uppercase(),
+        ] {
+            assert_eq!(bytes(r.resolve(&store, &text)), missing, "{text}");
+        }
+    }
+    assert_eq!(
+        resolver(&authority, &roles, OUTSIDER).resolve(&store, &address(None, &[])),
+        Resolved::NotFound
+    );
+    let before = bytes(reader.resolve(&store, &copied));
+    store.write(|w| w.delete(RELATION, &PRIVATE)).unwrap();
+    assert_eq!(bytes(reader.resolve(&store, &copied)), before);
+    assert_eq!(bytes(owner.resolve(&store, &copied)), missing);
+}
+
+#[test]
+fn t_addr_5_only_explicit_authorized_bindings_survive_reopen_and_rebinding_preserves_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("space");
+    let (mut store, root) = setup(&file);
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let writer = resolver(&authority, &roles, WRITER);
+    let reader = resolver(&authority, &roles, READER);
+    let owner = resolver(&authority, &roles, OWNER);
+    let name = address(Some(Entity::Name("items".into())), &[]);
+    assert!(
+        store
+            .reader()
+            .unwrap()
+            .read(|s| s.names(Role::Reader))
+            .unwrap()
+            .is_empty()
+    );
+    for id in [PRIVATE, [99; 32]] {
+        assert_eq!(
+            writer.bind_name(&mut store, "items", id).unwrap(),
+            Change::NotFound
+        );
+    }
+    for bad in ["~root", "~space", "A", "x--y", ""] {
+        assert_eq!(
+            owner.bind_name(&mut store, bad, ROW).unwrap(),
+            Change::Guard
+        );
+    }
+    assert_eq!(
+        reader.bind_name(&mut store, "items", ROW).unwrap(),
+        Change::Denied
+    );
+    assert_eq!(
+        writer
+            .bind_name(&mut store, "items", *root.id.as_bytes())
+            .unwrap(),
+        Change::Applied
+    );
+    assert_eq!(
+        owner.bind_name(&mut store, "items", ROW).unwrap(),
+        Change::Guard
+    );
+    drop(store);
+    let mut store = Store::open(file).unwrap();
+    let (_, first, canonical) = found(reader.resolve(&store, &name));
+    assert_eq!(first, *root.id.as_bytes());
+    assert_eq!(
+        reader.release_name(&mut store, "items").unwrap(),
+        Change::Denied
+    );
+    assert_eq!(
+        writer.release_name(&mut store, "items").unwrap(),
+        Change::Applied
+    );
+    assert_eq!(reader.resolve(&store, &name), Resolved::NotFound);
+    let other = Instance {
+        id: mint_instance(&store.space_identity().unwrap(), 1, SiteId([2; 32]), 0),
+        ..root
+    };
+    store
+        .write(|w| w.create_instance(other, &Default::default()))
+        .unwrap();
+    assert_eq!(
+        writer
+            .bind_name(&mut store, "items", *other.id.as_bytes())
+            .unwrap(),
+        Change::Applied
+    );
+    assert_eq!(found(reader.resolve(&store, &name)).1, *other.id.as_bytes());
+    assert_ne!(first, *other.id.as_bytes());
+    assert_eq!(found(reader.resolve(&store, &canonical)).1, first);
+    assert_eq!(
+        owner.release_name(&mut store, "items").unwrap(),
+        Change::Applied
+    );
+}
+
+#[test]
+fn t_addr_9_reserved_entities_and_row_ids_survive_restore_and_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("space");
+    let (mut store, root) = setup(&file);
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let r = resolver(&authority, &roles, OWNER);
+    let (_, id, canonical) = found(r.resolve(&store, &address(Some(Entity::Root), &[])));
+    assert_eq!(id, *root.id.as_bytes());
+    let space = space_instance(&store).unwrap();
+    assert_ne!(space, root.id);
+    for entity in [None, Some(Entity::SpaceInstance)] {
+        assert_eq!(
+            found(r.resolve(&store, &address(entity, &[]))).1,
+            *space.as_bytes()
+        );
+    }
+    let row = found(r.resolve(&store, &address(Some(Entity::Row(ROW)), &[]))).2;
+    install(&mut store, Some("heading"), "insert");
+    assert_eq!(found(r.resolve(&store, &row)).1, ROW);
+    drop(store);
+    let copy = dir.path().join("restored");
+    std::fs::copy(
+        file.with_extension("members"),
+        copy.with_extension("members"),
+    )
+    .unwrap();
+    std::fs::copy(file, &copy).unwrap();
+    let store = Store::open(copy).unwrap();
+    assert_eq!(found(r.resolve(&store, &canonical)).1, id);
+    assert_eq!(found(r.resolve(&store, &row)).1, ROW);
+    let next = Authority::new("moved", None).unwrap();
+    let moved = resolver(&next, &roles, OWNER);
+    assert_eq!(moved.resolve(&store, &row), Resolved::NotFound);
+    assert_eq!(
+        found(moved.resolve(&store, &row.replace("host", "moved"))).1,
+        ROW
+    );
+    assert_eq!(space_instance(&store).unwrap(), space);
+}
+
+#[test]
+fn t_addr_3_renames_follow_permanent_ids_and_retirement_ends_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, root) = setup(&dir.path().join("space"));
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let r = resolver(&authority, &roles, READER);
+    let field = |name| address(Some(Entity::Row(ROW)), &[name]);
+    let export = |name| address(Some(Entity::Root), &[name]);
+    let kind = Kind::Field {
+        path: vec![FieldId(1)],
+    };
+    assert_eq!(found(r.resolve(&store, &field("title"))).0, kind);
+    assert_eq!(
+        found(r.resolve(&store, &export("add"))).0,
+        Kind::Export {
+            what: ExportKind::Verb,
+            export: 0
+        }
+    );
+    let next = install(&mut store, Some("heading"), "insert");
+    assert_ne!(next.plan, root.plan);
+    assert_eq!(next.id, root.id);
+    for name in ["add", "insert"] {
+        assert_eq!(
+            found(r.resolve(&store, &export(name))).0,
+            Kind::Export {
+                export: 0,
+                what: ExportKind::Verb
+            }
+        );
+    }
+    for name in ["title", "heading"] {
+        assert_eq!(
+            found(r.resolve(&store, &field(name))),
+            (kind.clone(), ROW, field("heading"))
+        );
+    }
+    install(&mut store, None, "append");
+    for name in ["title", "heading"] {
+        assert_eq!(r.resolve(&store, &field(name)), Resolved::NotFound);
+    }
+}
+
+#[test]
+fn t_addr_3_the_same_field_address_selects_each_principals_state() {
+    use commonfabric_core_ir::identity::{Cause, Partition, mint};
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.prepare_instances().unwrap();
+    let root = install_scope(&mut store, Some("title"), "add", Scope::PerUser);
+    let identity = store.space_identity().unwrap();
+    let mut site = root.lineage.0;
+    site[..4].copy_from_slice(&fixture::REL.0.to_le_bytes());
+    let state = |partition: Partition<'_>| {
+        *mint(
+            &identity,
+            &Cause::State {
+                owner: root.id,
+                site: SiteId(site),
+                partition,
+            },
+        )
+        .as_bytes()
+    };
+    let logical = state(Partition::Space);
+    let text = address(Some(Entity::Row(logical)), &["title"]);
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    store
+        .set_member(Subject::Principal(OWNER), Some(Role::Owner))
+        .unwrap();
+    let mut rows = Vec::new();
+    for actor in [READER, WRITER] {
+        store
+            .set_member(Subject::Principal(actor), Some(Role::Reader))
+            .unwrap();
+        let id = state(Partition::User(
+            &did(&actor.0).encode_utf16().collect::<Vec<_>>(),
+        ));
+        let indexes = store.indexes(RELATION).unwrap();
+        LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| {
+                let class = tx.intern_class(Label::default())?;
+                tx.upsert_row(
+                    RELATION,
+                    &Row {
+                        id,
+                        partition: u32::from_le_bytes(actor.0[..4].try_into().unwrap()),
+                        owner: actor.0,
+                        issuer: None,
+                        labels: commonfabric_core_store::binding::RowLabels {
+                            existence: class,
+                            ..Default::default()
+                        },
+                        expiry: None,
+                        version: 1,
+                        occurrence: None,
+                        fields: [(0, Value::Int(7)), (1, Value::Int(actor.0[0].into()))].into(),
+                        field_labels: Default::default(),
+                        reference_labels: Default::default(),
+                        visibility: indexes.iter().map(|&i| (i, class)).collect(),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        rows.push((actor, id));
+    }
+    for &(actor, expected) in &rows {
+        let r = resolver(&authority, &roles, actor);
+        let (kind, id, canonical) = found(r.resolve(&store, &text));
+        assert_eq!(
+            kind,
+            Kind::Field {
+                path: vec![FieldId(1)]
+            }
+        );
+        assert_eq!(canonical, text);
+        assert_eq!(id, expected);
+        let row = store
+            .reader()
+            .unwrap()
+            .read(|s| s.get(RELATION, &id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.fields[&1], Value::Int(actor.0[0].into()));
+        for &(_, other) in &rows {
+            if other != expected {
+                assert_eq!(
+                    r.resolve(&store, &address(Some(Entity::Row(other)), &["title"])),
+                    Resolved::NotFound
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn t_addr_6_event_text_is_inert_and_declared_references_check_readability() {
+    use commonfabric_core_exec::{Datum, Reference, Value};
+    use commonfabric_core_kernel::LabelDictionary;
+    use commonfabric_core_server::{protocol::ReasonClass, resolve::SessionIds};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, root) = setup(&dir.path().join("space"));
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let r = resolver(&authority, &roles, WRITER);
+    let mut ids = SessionIds::default();
+    ids.resolved(&r.resolve(&store, &address(Some(Entity::Root), &[])));
+    let input = |id| {
+        Datum::new(
+            Value::Text(Text::from(address(Some(Entity::Row(id)), &[]).as_str())),
+            LabelDictionary::new().public(),
+        )
+    };
+    let event = |arguments| {
+        let bytes = Core::encode_event(&commonfabric_core_exec::client::Event {
+            subscription: 1,
+            id: vec![5],
+            space: SPACE.to_vec(),
+            instance: root.id.as_bytes().to_vec(),
+            plan: root.plan,
+            handler: fixture::HANDLER,
+            target: None,
+            causes: Default::default(),
+            session_values: Default::default(),
+            created_at: 0.,
+            owning_row: None,
+            arguments,
+            dependencies: vec![],
+        })
+        .unwrap();
+        let ClientMessage::Event(message) = ClientMessage::decode(&bytes).unwrap() else {
+            unreachable!()
+        };
+        message
+    };
+    let message = event([(0, input(ROW)), (1, input(ROW))].into());
+    let result = r.event_arguments(&store, &ids, &message).unwrap();
+    let Value::Record(record) = &*result.value else {
+        panic!()
+    };
+    assert_eq!(record[&0].value, input(ROW).value);
+    assert!(
+        matches!(&*record[&1].value, Value::Reference(Reference::Row(key)) if *key.id.as_bytes() == ROW)
+    );
+    assert!(!ids.contains(SPACE, ROW));
+    let literal = event(record.clone());
+    assert!(!ids.permits(&literal));
+    for id in [PRIVATE, [0; 32]] {
+        let hidden = event([(0, input(ROW)), (1, input(id))].into());
+        assert_eq!(
+            r.event_arguments(&store, &ids, &hidden),
+            Err(ReasonClass::NotFound)
+        );
+    }
+    ids.resolved(&r.resolve(&store, &address(Some(Entity::Row(ROW)), &[])));
+    assert!(ids.permits(&literal));
+}
+
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_abi::{
+    Core,
+    resolve::Resolve,
+    session::{ClientKind, Control, Open},
+};
+use commonfabric_core_server::{
+    auth::{Auth, PROTOCOL},
+    exec_core::ExecSpaceCore,
+    http::{HttpConfig, PlanAssets, serve},
+    lifecycle::open_bytes,
+    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
+    queue::{Space, SpaceConfig},
+};
+use futures_util::{SinkExt, StreamExt};
+use socket::{LIMIT, Socket, key};
+use std::{net::SocketAddr, sync::Arc};
+use tokio::{net::TcpListener, sync::oneshot};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+async fn exchange(s: &mut Socket, bytes: Vec<u8>) -> Vec<u8> {
+    s.send(Message::Binary(bytes.into())).await.unwrap();
+    tokio::time::timeout(LIMIT, s.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .to_vec()
+}
+
+async fn open(addr: SocketAddr, n: u8, instance: [u8; 32]) -> Socket {
+    let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut s = Socket { inner, instance };
+    let Some(Control::Challenge {
+        identity,
+        nonce,
+        requires,
+        ..
+    }) = Control::decode(&s.next().await.unwrap().unwrap().into_data())
+    else {
+        panic!()
+    };
+    let signature = key(n)
+        .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
+        .unwrap()
+        .to_vec();
+    let data = Control::Open(Open {
+        kind: ClientKind::Row,
+        understands: requires,
+        requires: vec!["base".into()],
+        client_nonce: [n; 16],
+        signing_key: key(n).did().to_string(),
+        signature,
+        chain: vec![],
+        scope: None,
+        client: None,
+    });
+    assert!(matches!(
+        Control::decode(&exchange(&mut s, data.encode().unwrap()).await),
+        Some(Control::Welcome { .. })
+    ));
+    s
+}
+
+#[tokio::test]
+async fn t_addr_10_and_7_only_a_found_reply_admits_the_same_event_on_the_same_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("space");
+    let plan = fixture::fixture();
+    let hash = executable_hash(&plan).unwrap();
+    let instance = {
+        let mut store = Store::open(&database).unwrap();
+        store
+            .set_member(
+                Subject::Principal(PrincipalId(key(1).did().digest())),
+                Some(Role::Owner),
+            )
+            .unwrap();
+        *store
+            .configured_instance(plan.header.lineage)
+            .unwrap()
+            .as_bytes()
+    };
+    let path = dir.path().join("root.plan");
+    std::fs::write(&path, encode_executable(&plan).unwrap()).unwrap();
+    let plans = Arc::new(PlanAssets::load(&[path]).unwrap());
+    let static_dir = dir.path().join("public");
+    std::fs::create_dir(&static_dir).unwrap();
+    let auth = Auth::new(
+        key(99).did().clone(),
+        [key(1).did().clone(), key(2).did().clone()],
+        0,
+        LIMIT,
+        8,
+    )
+    .unwrap()
+    .with_sessions(key(99), Default::default())
+    .unwrap();
+    let space = Space::start(
+        SpaceConfig {
+            id: SPACE.to_vec(),
+            database,
+            limits: Default::default(),
+        },
+        ExecSpaceCore::new(plans.clone(), auth.principals(), Default::default()),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, done) = oneshot::channel();
+    let task = tokio::spawn(serve(
+        listener,
+        HttpConfig {
+            auth,
+            plans,
+            static_dir,
+        },
+        space,
+        async { done.await.unwrap() },
+    ));
+    let mut s = open(addr, 1, instance).await;
+    let event = Core::encode_event(&socket::browser_event(&s, SPACE[0], hash, &[5])).unwrap();
+    let request = |id| {
+        Resolve {
+            request_id: 13,
+            address: Address::new(
+                Authority::new("127.0.0.1", Some(addr.port())).unwrap(),
+                Some(did(&SPACE)),
+                Some(Entity::Row(id)),
+                vec![],
+            )
+            .unwrap()
+            .to_string(),
+        }
+        .encode()
+        .unwrap()
+    };
+    let refused = |bytes: &[u8]| {
+        let ServerMessage::Frame(frame) = ServerMessage::decode(bytes).unwrap() else {
+            panic!()
+        };
+        assert!(
+            matches!(&frame.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::NotFound)
+        );
+    };
+    refused(&exchange(&mut s, event.clone()).await);
+    let miss = ResolvedMessage::decode(&exchange(&mut s, request([0; 32])).await).unwrap();
+    assert_eq!(miss.result, Resolved::NotFound);
+    refused(&exchange(&mut s, event.clone()).await);
+    let hit = ResolvedMessage::decode(&exchange(&mut s, request(instance)).await).unwrap();
+    assert_eq!((hit.seq, hit.request_id), (4, 13));
+    let (_, id, canonical) = found(hit.result);
+    assert_eq!(id, instance);
+    let ServerMessage::Frame(frame) =
+        ServerMessage::decode(&exchange(&mut s, event.clone()).await).unwrap()
+    else {
+        panic!()
+    };
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    let mut peer = open(addr, 1, instance).await;
+    refused(&exchange(&mut peer, event).await);
+    let mut outsider = open(addr, 2, instance).await;
+    let copy = Resolve {
+        request_id: 13,
+        address: canonical,
+    }
+    .encode()
+    .unwrap();
+    assert_eq!(
+        ResolvedMessage::decode(&exchange(&mut outsider, copy).await)
+            .unwrap()
+            .result,
+        Resolved::NotFound
+    );
+    let sub = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 1,
+        space: SPACE.to_vec(),
+        instance: id.to_vec(),
+        view: 0,
+        parameters: vec![],
+        window: ViewWindow {
+            count: 1,
+            cursor: vec![],
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    });
+    assert!(matches!(
+        ServerMessage::decode(&exchange(&mut outsider, sub.encode().unwrap()).await),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    drop((s, peer, outsider));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
