@@ -3,13 +3,14 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
+    task::{Context, Wake, Waker},
     time::Duration,
 };
 
 use commonfabric_core_exec::{
     client::BrowserSession,
-    outbox::{State, can_resume},
+    outbox::{SinkId, SinkSpec, State, can_resume},
     roles::{Role, SpaceRoles, role},
     rules::{Rule, Trigger},
 };
@@ -141,7 +142,101 @@ impl Deadline {
     }
 }
 
+/// The stock adapter owns the registry. A lane lends it the current
+/// installation for a checked invocation and keeps the store on that lane.
+pub(crate) trait AdmissionAdapter: Send {
+    fn registry(&mut self) -> &Registry;
+    fn admit_batch(
+        &mut self,
+        core: &mut ExecSpaceCore,
+        resources: SpaceResources,
+        events: &[crate::queue::AdmittedRequest],
+    ) -> HostResult<BatchDelivery>;
+}
+
+impl<C: SpaceCore + Send> AdmissionAdapter for C {
+    fn registry(&mut self) -> &Registry {
+        self.effects().expect("bound core").1
+    }
+
+    fn admit_batch(
+        &mut self,
+        core: &mut ExecSpaceCore,
+        resources: SpaceResources,
+        events: &[crate::queue::AdmittedRequest],
+    ) -> HostResult<BatchDelivery> {
+        std::mem::swap(self.effects().expect("bound core").0, core);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            SpaceCore::batch(self, resources, events)
+        }));
+        std::mem::swap(self.effects().expect("bound core").0, core);
+        result.map_err(|_| "Effect invocation fault")?
+    }
+}
+
+/// Shares operator bindings across the pool. Each writer owns its dispatcher.
+pub(crate) struct PoolEffects {
+    pub(crate) specs: BTreeMap<SinkId, SinkSpec>,
+    adapter: Mutex<Box<dyn AdmissionAdapter>>,
+    runtime: tokio::runtime::Handle,
+    pool: OnceLock<Weak<super::Shared<Browser>>>,
+}
+
+impl PoolEffects {
+    pub(crate) fn adapter(
+        &self,
+    ) -> HostResult<std::sync::MutexGuard<'_, Box<dyn AdmissionAdapter>>> {
+        self.adapter
+            .lock()
+            .map_err(|_| "Effect adapter fault".into())
+    }
+
+    pub(crate) fn new(registry: Registry) -> HostResult<Self> {
+        Ok(Self {
+            specs: registry.specs().clone(),
+            adapter: Mutex::new(Running::pool_adapter(registry)?),
+            runtime: tokio::runtime::Handle::try_current()?,
+            pool: OnceLock::new(),
+        })
+    }
+}
+
+/// A channel or expiry can request another turn only for the writer that
+/// registered it. A reply from a parked epoch cannot wake its successor.
+struct LaneWake {
+    pool: Weak<super::Shared<Browser>>,
+    queue: Weak<Queue>,
+    id: SpaceId,
+}
+
+impl Wake for LaneWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let Some(pool) = self.pool.upgrade() else {
+            return;
+        };
+        let mut state = pool.state.lock().unwrap();
+        if !state.draining
+            && let Some(lane) = state.lanes.get_mut(&self.id)
+            && let Some(endpoint) = lane.root.as_deref().and_then(Root::endpoint)
+            && self.queue.ptr_eq(&Arc::downgrade(&endpoint.queue))
+        {
+            let enqueue = !lane.active && !lane.has_work();
+            lane.service = true;
+            if enqueue {
+                pool.enqueue(&mut state, self.id);
+            }
+        }
+    }
+}
+
+type Expiry = (i64, std::pin::Pin<Box<tokio::time::Sleep>>);
+
 pub(crate) struct Browser {
+    pub effects: Option<PoolEffects>,
     pub roles: BTreeMap<SpaceId, SpaceRoles>,
     pub remote: Option<std::sync::Weak<super::SpaceRuntime<Browser>>>,
     pub homes: crate::exec_core::roots::Homes,
@@ -165,8 +260,22 @@ pub(crate) struct Endpoint {
 
 #[derive(Clone)]
 pub(crate) enum Root {
-    Sessions(Endpoint, Arc<commonfabric_core_ir::identity::SpaceIdentity>),
+    Sessions(Endpoint, Connections),
     Source(Arc<Snapshot>),
+}
+
+#[derive(Clone)]
+pub(crate) struct Connections {
+    identity: Arc<commonfabric_core_ir::identity::SpaceIdentity>,
+    in_flight: bool,
+}
+
+impl std::ops::Deref for Connections {
+    type Target = commonfabric_core_ir::identity::SpaceIdentity;
+
+    fn deref(&self) -> &Self::Target {
+        &self.identity
+    }
 }
 
 impl Root {
@@ -193,6 +302,7 @@ pub(crate) struct Writer {
     core: ExecSpaceCore,
     running: Option<Running>,
     step: Option<crate::queue::Step>,
+    expiry: Option<Expiry>,
 }
 
 impl Drop for Writer {
@@ -209,11 +319,14 @@ impl Backend for Browser {
         let Live::Sessions(writer) = live else {
             unreachable!()
         };
-        writer.step = writer.endpoint.queue.take_step();
-        writer
-            .step
-            .as_ref()
-            .is_some_and(crate::queue::Step::needs_sync)
+        if writer.step.is_none() {
+            writer.step = writer.endpoint.queue.take_step();
+        }
+        self.effects.is_some()
+            || writer
+                .step
+                .as_ref()
+                .is_some_and(crate::queue::Step::needs_sync)
     }
 
     fn open(&self, record: &crate::directory::Record, limits: &Limits) -> HostResult<Live> {
@@ -246,11 +359,14 @@ impl Backend for Browser {
                 plans,
             })));
         }
-        let config = SpaceConfig {
+        let mut config = SpaceConfig {
             id: id.to_vec(),
             database: path,
             limits: limits.clone(),
         };
+        if self.effects.is_some() {
+            config.limits.max_batch_events = 1;
+        }
         let queue = config.queue(true)?;
         let mut core = ExecSpaceCore::new(
             plans.clone(),
@@ -271,7 +387,13 @@ impl Backend for Browser {
             .get(&id)
             .map_or_else(|| self.roles[&id].clone(), |h| SpaceRoles::home(h.owner));
         core.route_roots(id, roles.clone(), self.homes.clone());
-        let running = Running::open(&config, &mut core, &queue, record.generation)?;
+        let running = Running::open(
+            &config,
+            &mut core,
+            &queue,
+            record.generation,
+            self.effects.as_ref(),
+        )?;
         let roles = roles.with_members(running.store().members());
         core.cache_members(running.store())?;
         Ok(Live::Sessions(Box::new(Writer {
@@ -283,6 +405,7 @@ impl Backend for Browser {
             core,
             running: Some(running),
             step: None,
+            expiry: None,
         })))
     }
 
@@ -312,6 +435,7 @@ impl Backend for Browser {
                     .reader()?
                     .read(|s| Ok(s.image_positions()?.generation))?;
                 work.record.check_generation(generation)?;
+                *work.more = live.running.as_mut().unwrap().pending_effects()?;
             }
             Turn::Due(_) => {
                 work.record.next_due = None;
@@ -336,20 +460,42 @@ impl Backend for Browser {
                 *work.more = true;
             }
             Turn::Service => {
-                if let Some(step) = live.step.take() {
-                    *work.more = live.running.as_mut().unwrap().step(
-                        &live.endpoint.queue,
+                let running = live.running.as_mut().unwrap();
+                let queue = &live.endpoint.queue;
+                let wake = self.effects.as_ref().and_then(|effects| {
+                    let pool = effects.pool.get()?.clone();
+                    Some(Waker::from(Arc::new(LaneWake {
+                        pool,
+                        queue: Arc::downgrade(queue),
+                        id: work.id,
+                    })))
+                });
+                // A clock rule can wake its lane before startup attaches the pool.
+                if self.effects.is_some() && wake.is_none() {
+                    *work.more = true;
+                } else {
+                    let _runtime = self.effects.as_ref().map(|effects| effects.runtime.enter());
+                    let (more, deadline) = running.step(
+                        queue,
                         &mut live.core,
                         work.worlds,
-                        step,
+                        live.step.take(),
+                        self.effects.as_ref().zip(wake.as_ref()),
                     )?;
+                    *work.more = more;
+                    if let Some(wake) = wake {
+                        arm_expiry(&mut live.expiry, deadline, &wake)?;
+                    }
                 }
             }
             _ => return Err("Unexpected browser turn".into()),
         }
         Ok(Root::Sessions(
             live.endpoint.clone(),
-            live.core.connections(),
+            Connections {
+                identity: live.core.connections(),
+                in_flight: live.expiry.is_some(),
+            },
         ))
     }
 
@@ -361,20 +507,73 @@ impl Backend for Browser {
                 return Ok(space.take().unwrap().park()?);
             }
         };
-        let running = writer.running.take().unwrap();
+        let mut running = writer.running.take().unwrap();
+        if self.effects.is_some() {
+            running.index_pending_effects()?;
+        }
         let queue = writer.endpoint.queue.clone();
         drop(writer);
         running.park(&queue)
     }
 
     fn idle(&self, root: &Root) -> Option<Duration> {
-        root.endpoint()
-            .is_none_or(|e| e.queue.idle())
-            .then_some(self.idle)
+        match root {
+            Root::Sessions(endpoint, connections)
+                if connections.in_flight || !endpoint.queue.idle() =>
+            {
+                None
+            }
+            _ => Some(self.idle),
+        }
     }
 }
 
+/// Registers the earliest expiry on the same waker as connector frames.
+fn arm_expiry(timer: &mut Option<Expiry>, deadline: Option<i64>, wake: &Waker) -> HostResult<()> {
+    let Some(due) = deadline else {
+        *timer = None;
+        return Ok(());
+    };
+    if timer.as_ref().is_none_or(|(at, _)| *at != due) {
+        let now = i64::try_from(std::time::UNIX_EPOCH.elapsed()?.as_millis())?;
+        let delay = Duration::from_millis(due.saturating_sub(now).max(0) as u64);
+        *timer = Some((due, Box::pin(tokio::time::sleep(delay))));
+    }
+    if let Some((_, sleep)) = timer
+        && sleep
+            .as_mut()
+            .poll(&mut Context::from_waker(wake))
+            .is_ready()
+    {
+        *timer = None;
+        wake.wake_by_ref();
+    }
+    Ok(())
+}
+
 impl super::SpaceRuntime<Browser> {
+    pub(crate) fn resume_effects(&self) -> HostResult<()> {
+        let Some(effects) = &self.shared.core.effects else {
+            return Ok(());
+        };
+        effects
+            .pool
+            .set(Arc::downgrade(&self.shared))
+            .map_err(|_| "Pool already started")?;
+        let mut state = self.shared.state.lock().unwrap();
+        for &(id, _) in &self.shared.core.spaces {
+            if self.shared.core.exports.contains_key(&id) {
+                continue;
+            }
+            let path = state.directory.path(id).ok_or("Missing registered space")?;
+            if Running::pending_marker(path).try_exists()? && !state.lanes.contains_key(&id) {
+                state.lanes.entry(id).or_default().service = true;
+                self.shared.enqueue(&mut state, id);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn home_sources(&self) -> crate::exec_core::roots::Homes {
         self.shared.core.homes.clone()
     }
@@ -519,7 +718,7 @@ impl EffectWriter {
     ) -> HostResult<Self> {
         core.open(&mut store)?;
         let mut sequencing = SequencerState::open(&mut store, limits)?;
-        let mut effects = Effects::open(store, &registry)?;
+        let mut effects = Effects::open(store, registry.specs())?;
         let now = effects.now(&mut sequencing)?;
         effects.dispatcher()?.start_ready(&registry, now)?;
         Ok(Self {
@@ -617,10 +816,10 @@ impl EffectWriter {
 }
 
 impl Effects {
-    pub(crate) fn open(mut store: Store, registry: &Registry) -> HostResult<Self> {
+    pub(crate) fn open(mut store: Store, specs: &BTreeMap<SinkId, SinkSpec>) -> HostResult<Self> {
         let block = ingress(&mut store)?;
         let admission = ReadAdmission::open(&store, AdmissionConfig::default(), block)?;
-        let dispatcher = OutboxDispatcher::open(store, registry.specs().clone())?;
+        let dispatcher = OutboxDispatcher::open(store, specs.clone())?;
         Ok(Self {
             dispatcher: Some(dispatcher),
             deferred_demand: false,
@@ -648,12 +847,12 @@ impl Effects {
 
     /// Refilling a block reopens the dispatcher. Recovery would fence a
     /// live non-idempotent attempt as interrupted, so wait for its reply.
-    pub(crate) fn can_reserve(&mut self, registry: &Registry) -> HostResult<bool> {
+    pub(crate) fn can_reserve(&mut self, specs: &BTreeMap<SinkId, SinkSpec>) -> HostResult<bool> {
         let outbox = self.dispatcher()?.outbox();
         for id in outbox.ready()? {
             if let Some(request) = outbox.request(id)?
                 && request.state == State::Reserved
-                && !can_resume(&request, registry.specs())
+                && !can_resume(&request, specs)
             {
                 return Ok(false);
             }
@@ -707,7 +906,7 @@ impl Effects {
         self.deferred_demand = false;
         let now = self.now(sequencing)?;
         for (key, demand) in core.demanded_effects(registry, now) {
-            if self.admission.needs_ingress() && !self.can_reserve(registry)? {
+            if self.admission.needs_ingress() && !self.can_reserve(registry.specs())? {
                 self.deferred_demand = true;
                 break;
             }

@@ -22,7 +22,7 @@ use crate::{
     queue::Limits,
     runtime::{
         SpaceRuntime,
-        browser::{Browser, Catalog, Deadline},
+        browser::{Browser, Catalog, Deadline, PoolEffects},
     },
 };
 
@@ -85,7 +85,7 @@ impl RootLink {
 pub struct MultiConfig {
     pub spaces: Vec<Registration>,
     #[serde(skip)]
-    effects: Option<DirectoryEffects>,
+    effects: Option<Bindings>,
     #[serde(skip)]
     pub home_link: Option<RootLink>,
     pub home_plan_hash: Option<String>,
@@ -123,6 +123,11 @@ fn idle_ms() -> u64 {
 // creation policy. Scope the handoff to the lifetime of the serving config.
 static DIRECTORY_EFFECTS: Mutex<BTreeMap<PathBuf, Weak<Registry>>> = Mutex::new(BTreeMap::new());
 
+enum Bindings {
+    Pool(Box<Registry>),
+    Directory(DirectoryEffects),
+}
+
 struct DirectoryEffects {
     root: PathBuf,
     _registry: Arc<Registry>,
@@ -149,8 +154,12 @@ pub(crate) fn directory_effects(path: &Path) -> Arc<Registry> {
 impl MultiConfig {
     /// Installs operator bindings for the lifetime of the deployment.
     pub fn bind_effects(&mut self, registry: Registry) -> HostResult<()> {
+        if self.effects.is_some() {
+            return Err("Effects already configured".into());
+        }
         if !self.spaces.is_empty() || self.home_plan_hash.is_some() {
-            return Err("Pooled writers require effect-aware service turns".into());
+            self.effects = Some(Bindings::Pool(Box::new(registry)));
+            return Ok(());
         }
         let root = self.plans_dir.canonicalize()?.join("spaces");
         if root.is_symlink() {
@@ -162,10 +171,10 @@ impl MultiConfig {
             return Err("Directory already has effect bindings".into());
         }
         bindings.insert(root.clone(), Arc::downgrade(&registry));
-        self.effects = Some(DirectoryEffects {
+        self.effects = Some(Bindings::Directory(DirectoryEffects {
             root,
             _registry: registry,
-        });
+        }));
         Ok(())
     }
 
@@ -304,7 +313,19 @@ impl MultiConfig {
             .iter()
             .map(|(id, _)| (*id, auth.pattern_space(id)))
             .collect();
+        let effects = match self.effects {
+            Some(Bindings::Pool(registry)) => Some(PoolEffects::new(*registry)?),
+            Some(Bindings::Directory(binding)) => {
+                return Err(format!(
+                    "Expected directory deployment at {}",
+                    binding.root.display()
+                )
+                .into());
+            }
+            None => None,
+        };
         let core = Browser {
+            effects,
             roles,
             homes,
             remote,
@@ -318,17 +339,16 @@ impl MultiConfig {
             bootstraps,
             idle: Duration::from_millis(self.idle_ms),
         };
-        Ok((
-            SpaceRuntime::start_with_sync_workers(
-                directory,
-                core,
-                self.limits,
-                self.workers,
-                self.readers,
-                self.sync_workers,
-            )?,
-            plans,
-        ))
+        let pool = SpaceRuntime::start_with_sync_workers(
+            directory,
+            core,
+            self.limits,
+            self.workers,
+            self.readers,
+            self.sync_workers,
+        )?;
+        pool.resume_effects()?;
+        Ok((pool, plans))
     }
 }
 

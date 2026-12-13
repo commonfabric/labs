@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::SyncSender,
     },
@@ -25,13 +25,13 @@ use commonfabric_core_store::{
 use crate::{
     HostResult,
     connectors::Registry,
-    exec_core::ExecSpaceCore,
+    exec_core::{ExecSpaceCore, Receipts, Retry},
     protocol::{
         ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
         Outcome, ReasonClass, Refusal, RefusalMessage, ServerMessage, StreamMessage,
         SubscribeMessage, SubscriptionDelta, WindowMessage, call,
     },
-    runtime::browser::Effects,
+    runtime::browser::{AdmissionAdapter, Effects, PoolEffects},
     session::{ActingSession, Session, SessionId},
 };
 
@@ -193,13 +193,29 @@ pub trait SpaceCore {
     }
 }
 
-pub(super) fn run<C: SpaceCore + 'static>(
+// The stock effect constructor starts a queue worker. A pool requests the
+// adapter once, before opening any stores. Only that startup holds a slot.
+type AdapterSender = SyncSender<Box<dyn AdmissionAdapter>>;
+static POOL_STARTS: Mutex<BTreeMap<Vec<u8>, AdapterSender>> = Mutex::new(BTreeMap::new());
+
+pub(super) fn run<C: SpaceCore + Send + 'static>(
     config: SpaceConfig,
     mut core: C,
     queue: &Arc<Queue>,
     ready: SyncSender<HostResult<PathBuf>>,
 ) -> HostResult<()> {
-    let mut running = match Running::open(&config, &mut core, queue, None) {
+    if config.database.as_os_str().is_empty()
+        && core.effects().is_some()
+        && let Some(sender) = POOL_STARTS.lock().expect("pool starts").remove(&config.id)
+    {
+        sender
+            .send(Box::new(core))
+            .map_err(|_| "Pool startup cancelled")?;
+        return ready
+            .send(Ok(config.database))
+            .map_err(|_| "Startup receiver closed".into());
+    }
+    let mut running = match Running::open(&config, &mut core, queue, None, None) {
         Ok(running) => running,
         Err(error) => {
             ready
@@ -216,7 +232,7 @@ pub(super) fn run<C: SpaceCore + 'static>(
         if matches!(running.writer, Writer::Bound(_)) {
             return running.run_effects(queue, &mut core, &mut worlds);
         }
-        while running.process(queue, &mut core, &mut worlds, queue.next())? {}
+        while running.process(queue, &mut core, &mut worlds, queue.next(), None)? {}
         Ok(())
     })();
     let release = running.release(&mut core, &mut worlds);
@@ -316,11 +332,45 @@ pub(crate) struct Running {
 }
 
 impl Running {
+    /// Takes ownership of the stock admission adapter before its worker opens
+    /// a database. The pool owns all subsequent writer turns.
+    pub(crate) fn pool_adapter(registry: Registry) -> HostResult<Box<dyn AdmissionAdapter>> {
+        let mut id = vec![0; 32];
+        getrandom::fill(&mut id)?;
+        let config = SpaceConfig {
+            id: id.clone(),
+            database: PathBuf::new(),
+            limits: Default::default(),
+        };
+        let core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+        let handle = tokio::runtime::Handle::try_current()?;
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        let mut starts = POOL_STARTS.lock().expect("pool starts");
+        let std::collections::btree_map::Entry::Vacant(slot) = starts.entry(id.clone()) else {
+            return Err("Duplicate pool startup".into());
+        };
+        slot.insert(send);
+        drop(starts);
+        let result = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("row-bind".into())
+                .spawn_scoped(scope, move || {
+                    handle.block_on(core.start_effect_admission(config, registry))
+                })?
+                .join()
+                .map_err(|_| "Pool startup failed")?
+        });
+        POOL_STARTS.lock().expect("pool starts").remove(&id);
+        drop(result?);
+        Ok(receive.recv()?)
+    }
+
     pub(crate) fn open<C: SpaceCore>(
         config: &SpaceConfig,
         core: &mut C,
         queue: &Queue,
         expected: Option<u64>,
+        pool: Option<&PoolEffects>,
     ) -> HostResult<Self> {
         if let Some(parent) = config
             .database
@@ -362,8 +412,11 @@ impl Running {
             lookups: 0,
         });
 
-        let writer = match core.effects() {
-            Some((_, registry, _)) => Writer::Bound(Box::new(Effects::open(store, registry)?)),
+        let specs = pool
+            .map(|pool| &pool.specs)
+            .or_else(|| core.effects().map(|(_, registry, _)| registry.specs()));
+        let writer = match specs {
+            Some(specs) => Writer::Bound(Box::new(Effects::open(store, specs)?)),
             None => Writer::Direct {
                 store: Box::new(store),
                 ingress,
@@ -400,60 +453,130 @@ impl Running {
         let mut defer_refill = false;
         loop {
             signal.ready.store(false, Ordering::Release);
+            let (exec, registry, runtime) = core.effects().ok_or("Missing effect bindings")?;
+            let _runtime = runtime.enter();
+            let deadline = self.drive_effects(queue, exec, registry, worlds, &wake)?;
             let Writer::Bound(effects) = &mut self.writer else {
                 unreachable!()
             };
-            let (exec, registry, runtime) = core.effects().ok_or("Missing effect bindings")?;
-            let _runtime = runtime.enter();
-            let mut deliveries =
-                if std::mem::take(&mut self.subscribed.demand_changed) || effects.deferred_demand {
-                    effects.activate(exec, registry, &mut self.sequencing)?
-                } else {
-                    vec![]
-                };
-            let (response, deadline) =
-                effects.drive(exec, registry, &mut self.sequencing, &wake)?;
-            deliveries.extend(response);
-            if !deliveries.is_empty() {
-                // A settlement can intern a new response label. Subsequent
-                // browser projections must see the same dictionary and rows.
-                self.labels = LabelStore::open(effects.store())?;
-                *worlds = Default::default();
-                for delivery in deliveries {
-                    self.subscribed.deliver(queue, delivery, vec![], &[])?;
-                }
-            }
             if defer_refill {
-                defer_refill = !effects.can_reserve(registry)?;
+                defer_refill = !effects.can_reserve(registry.specs())?;
             }
             if let Some((turn, reserve)) = signal.next(queue, deadline, defer_refill)? {
                 if reserve {
-                    defer_refill = !effects.can_reserve(registry)?;
+                    defer_refill = !effects.can_reserve(registry.specs())?;
                 }
-                if !self.process(queue, core, worlds, (turn, reserve && !defer_refill))? {
+                if !self.process(queue, core, worlds, (turn, reserve && !defer_refill), None)? {
                     return Ok(());
                 }
             }
         }
     }
 
-    /// Runs the queue prefix selected by the space worker.
+    /// Advances demand and at most one receiver commit on the owning lane.
+    fn drive_effects(
+        &mut self,
+        queue: &Queue,
+        exec: &mut ExecSpaceCore,
+        registry: &Registry,
+        worlds: &mut crate::exec_core::Worlds,
+        wake: &Waker,
+    ) -> HostResult<Option<i64>> {
+        let Writer::Bound(effects) = &mut self.writer else {
+            unreachable!()
+        };
+        let mut deliveries =
+            if std::mem::take(&mut self.subscribed.demand_changed) || effects.deferred_demand {
+                effects.activate(exec, registry, &mut self.sequencing)?
+            } else {
+                vec![]
+            };
+        let (response, deadline) = effects.drive(exec, registry, &mut self.sequencing, wake)?;
+        deliveries.extend(response);
+        if !deliveries.is_empty() {
+            // A settlement can intern a new response label. Subsequent
+            // browser projections must see the same dictionary and rows.
+            self.labels = LabelStore::open(effects.store())?;
+            *worlds = Default::default();
+            for delivery in deliveries {
+                self.subscribed.deliver(queue, delivery, vec![], &[])?;
+            }
+        }
+        Ok(deadline)
+    }
+
+    /// Checks both sides of the durable handoff. A completed request can
+    /// still have a receiver event waiting for its commit.
+    pub(crate) fn pending_effects(&mut self) -> HostResult<bool> {
+        let Writer::Bound(effects) = &mut self.writer else {
+            return Ok(false);
+        };
+        Ok(!effects.dispatcher()?.outbox().ready()?.is_empty()
+            || !effects
+                .store()
+                .reader()?
+                .read(commonfabric_core_store::events::pending_internal)?
+                .is_empty())
+    }
+
+    pub(crate) fn pending_marker(path: &Path) -> PathBuf {
+        sidecar(path, ".effects-pending")
+    }
+
+    /// Startup reconciliation and shutdown can park a writer with unfinished
+    /// requests. Publish its wake hint before the directory clears the open mark.
+    pub(crate) fn index_pending_effects(&mut self) -> HostResult<()> {
+        let marker = Self::pending_marker(self.store().path());
+        if self.pending_effects()? {
+            if !marker.try_exists()? {
+                fs::create_dir(&marker)?;
+            }
+            File::open(marker.parent().expect("absolute database path"))?.sync_all()?;
+        } else if marker.try_exists()? {
+            fs::remove_dir(marker)?;
+        }
+        Ok(())
+    }
+
+    /// Runs the frozen browser prefix and returns the next connector deadline.
+    /// A connector can wake the writer with no browser input at all.
     pub(crate) fn step(
         &mut self,
         queue: &Queue,
-        core: &mut (impl SpaceCore + 'static),
+        core: &mut ExecSpaceCore,
         worlds: &mut crate::exec_core::Worlds,
-        super::Step(turn, reserve): super::Step,
-    ) -> HostResult<bool> {
-        if !self.process(queue, core, worlds, (turn, reserve))? {
-            return Err("Space stopped".into());
+        step: Option<super::Step>,
+        bindings: Option<(&PoolEffects, &Waker)>,
+    ) -> HostResult<(bool, Option<i64>)> {
+        if let Some(super::Step(turn, reserve)) = step {
+            let reserve = reserve && self.can_refill(bindings.map(|b| b.0))?;
+            if !self.process(queue, core, worlds, (turn, reserve), bindings.map(|b| b.0))? {
+                return Err("Space stopped".into());
+            }
         }
+        let deadline = if let Some((pool, wake)) = bindings {
+            self.drive_effects(queue, core, pool.adapter()?.registry(), worlds, wake)?
+        } else {
+            None
+        };
         let state = queue.state.lock().unwrap();
-        Ok(!state.pending.is_empty()
+        let more = !state.pending.is_empty()
             || !state.refresh.is_empty()
             || !state.closed.is_empty()
-            || state.stopping
-            || state.admission.as_ref().unwrap().events.needs_ingress())
+            || state.stopping;
+        let refill = state.admission.as_ref().unwrap().events.needs_ingress();
+        drop(state);
+        Ok((
+            more || (refill && self.can_refill(bindings.map(|b| b.0))?),
+            deadline,
+        ))
+    }
+
+    fn can_refill(&mut self, pool: Option<&PoolEffects>) -> HostResult<bool> {
+        match (&mut self.writer, pool) {
+            (Writer::Bound(effects), Some(pool)) => effects.can_reserve(&pool.specs),
+            _ => Ok(true),
+        }
     }
 
     fn process(
@@ -462,6 +585,7 @@ impl Running {
         core: &mut (impl SpaceCore + 'static),
         worlds: &mut crate::exec_core::Worlds,
         (turn, reserve): (Turn, bool),
+        pool_effects: Option<&PoolEffects>,
     ) -> HostResult<bool> {
         let Self {
             writer,
@@ -582,6 +706,7 @@ impl Running {
         }
         let mut sequencer = Sequencer::resume(store, sequencing);
         let mut worker = Worker {
+            pool_effects,
             core,
             sequencer: &mut sequencer,
             labels,
@@ -632,6 +757,7 @@ impl Running {
         worlds: &mut crate::exec_core::Worlds,
     ) -> HostResult<()> {
         Worker {
+            pool_effects: None,
             core,
             worlds,
             sequencer: &mut Sequencer::resume(self.writer.store_mut()?, &mut self.sequencing),
@@ -654,6 +780,7 @@ impl Running {
 
 struct Worker<'a, 'store, C> {
     core: &'a mut C,
+    pool_effects: Option<&'a PoolEffects>,
     worlds: &'a mut crate::exec_core::Worlds,
     sequencer: &'a mut Sequencer<'store>,
     labels: &'a mut LabelStore,
@@ -698,7 +825,15 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                         },
                     )
                 } else {
-                    match self.core.subscribe(read, acting, message.clone())? {
+                    let reply = if self.pool_effects.is_some() {
+                        (self.core as &mut dyn std::any::Any)
+                            .downcast_mut::<ExecSpaceCore>()
+                            .ok_or("Missing pooled browser core")?
+                            .subscribe_effects(read, acting, message.clone())?
+                    } else {
+                        self.core.subscribe(read, acting, message.clone())?
+                    };
+                    match reply {
                         ViewReply::Delivery(mut first) => {
                             active.insert(sub_id);
                             self.subscribed.demand_changed = true;
@@ -870,15 +1005,32 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         admission_work: Work,
     ) -> HostResult<()> {
         let prior = self.sequencer.durable().batch;
-        let delivery = self.core.batch(
-            SpaceResources {
-                sequencer: self.sequencer,
-                labels: self.labels,
-                admission_work,
-                worlds: self.worlds,
-            },
-            &admitted,
-        )?;
+        let resources = SpaceResources {
+            sequencer: self.sequencer,
+            labels: self.labels,
+            admission_work,
+            worlds: self.worlds,
+        };
+        let delivery = if let Some(pool) = self.pool_effects {
+            let core = (self.core as &mut dyn std::any::Any)
+                .downcast_mut::<ExecSpaceCore>()
+                .ok_or("Missing pooled browser core")?;
+            let (_, receipts) = Receipts::attach(resources.sequencer.store(), core)?;
+            let delivery = pool.adapter()?.admit_batch(core, resources, &admitted)?;
+            // The effect commit bypasses the ordinary batch's cleanup of
+            // live admission keys. The durable retry index now owns them.
+            if let Some(reader) = receipts.lock().expect("receipt reader").as_ref() {
+                for event in &admitted {
+                    if let Some(key) = Retry::from_message(event.session.principal, &event.message)
+                    {
+                        reader.reject(key, event.session.id);
+                    }
+                }
+            }
+            delivery
+        } else {
+            self.core.batch(resources, &admitted)?
+        };
         // Rejected requests never enter the sequencer or consume a retry key.
         let settled = delivery
             .outcomes
