@@ -59,7 +59,7 @@ export async function runRecorded(
   // directory and the invoker's directory in INIT_CWD. The wrapped
   // command belongs where the caller stood — a member-directory step
   // wrapping `deno task <member task>` must resolve that member's task.
-  const code = await runWrapped(
+  const { code, stopped } = await runWrapped(
     "run-recorded",
     program,
     rest,
@@ -74,7 +74,8 @@ export async function runRecorded(
     : recording.mode === "own"
     ? recording.spool.dir
     : undefined;
-  if (dir !== undefined) {
+  // A command a signal cut short neither passed nor failed its check.
+  if (dir !== undefined && !stopped) {
     const writer = FragmentWriter.open(dir);
     writer?.append({
       line: "record",

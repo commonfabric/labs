@@ -52,6 +52,7 @@ import {
   parseSeed,
   SHUFFLE_SEED_VARIABLE,
 } from "@commonfabric/test-support/shuffle";
+import { signalChild } from "./child-signal.ts";
 import {
   keyFilePath,
   type KeyNames,
@@ -490,38 +491,97 @@ export function recordingChildEnv(
   return {};
 }
 
+/**
+ * How a wrapped command ended, and whether a signal asked this process to
+ * stop before it did (`stopped`, false where absent). A command cut short
+ * that way neither passed nor failed.
+ */
+export type WrappedStatus = Deno.CommandStatus & { stopped?: boolean };
+
 /** Starts a wrapped command and resolves to how it ended. */
 export type Spawn = (
   command: string,
   args: string[],
   cwd: string,
   env: Record<string, string>,
-) => Promise<Deno.CommandStatus>;
+) => Promise<WrappedStatus>;
+
+/** The signals that ask a run to stop, and the number of each. */
+const STOP_SIGNALS = [["SIGHUP", 1], ["SIGINT", 2], ["SIGTERM", 15]] as const;
+
+/** Whether this process shares a terminal with the commands it starts. */
+function sharesTerminal(): boolean {
+  return [Deno.stdin, Deno.stdout, Deno.stderr].some((stream) =>
+    stream.isTerminal()
+  );
+}
 
 /**
  * Runs `command` in `cwd` with `env` added to the environment, sharing this
  * process's standard input, output and error.
+ *
+ * A signal asking this process to stop is passed on to the command, whose
+ * end this still waits for, so the command is writing nothing to the run's
+ * spool once this returns. The status reports the signal that ended the
+ * command, or else the first one passed on to it, even where the command
+ * then exited with a status of its own.
+ *
+ * On a terminal (`terminal`), an interrupt is not passed on, since Ctrl-C
+ * interrupts every process of the terminal's foreground group: the command
+ * has its own, and many programs take a second one as an order to quit
+ * without cleaning up. What it does with that interrupt decides its status.
  */
 export async function spawnInherited(
   command: string,
   args: string[],
   cwd: string,
   env: Record<string, string>,
-): Promise<Deno.CommandStatus> {
-  return await new Deno.Command(command, {
-    args,
-    cwd,
-    env,
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
-  }).spawn().status;
+  terminal: boolean = sharesTerminal(),
+): Promise<WrappedStatus> {
+  let child: Deno.ChildProcess | undefined;
+  let interrupted = false;
+  let passedOn: Deno.CommandStatus | undefined;
+  const listeners = STOP_SIGNALS.map(([signal, number]) => {
+    const receive = () => {
+      if (signal === "SIGINT" && terminal) {
+        interrupted = true;
+      } else if (child !== undefined && signalChild(child, signal)) {
+        passedOn ??= { success: false, code: 128 + number, signal };
+      }
+    };
+    return { signal, receive };
+  });
+  // Listening starts before the command does, so no signal can end this
+  // process and leave the command running.
+  for (const { signal, receive } of listeners) {
+    Deno.addSignalListener(signal, receive);
+  }
+  try {
+    child = new Deno.Command(command, {
+      args,
+      cwd,
+      env,
+      stdin: "inherit",
+      stdout: "inherit",
+      stderr: "inherit",
+    }).spawn();
+    const status = await child.status;
+    return {
+      ...(status.signal === null ? passedOn ?? status : status),
+      stopped: interrupted || passedOn !== undefined,
+    };
+  } finally {
+    for (const { signal, receive } of listeners) {
+      Deno.removeSignalListener(signal, receive);
+    }
+  }
 }
 
 /**
  * Runs `program` with `args` through `spawn`, in `cwd` and with `childEnv`
  * added, and returns its exit status, or 127 when it cannot be started,
- * saying why on standard error under `label`.
+ * saying why on standard error under `label`. With it goes whether a signal
+ * asked this process to stop before the command ended (`stopped`).
  */
 export async function runWrapped(
   label: string,
@@ -530,7 +590,7 @@ export async function runWrapped(
   cwd: string,
   childEnv: Record<string, string>,
   spawn: Spawn,
-): Promise<number> {
+): Promise<{ code: number; stopped: boolean }> {
   try {
     const status = await spawn(program, args, cwd, childEnv);
     if (status.signal !== null) {
@@ -538,10 +598,10 @@ export async function runWrapped(
         `${label}: \`${program}\` terminated by \`${status.signal}\`.`,
       );
     }
-    return status.code;
+    return { code: status.code, stopped: status.stopped ?? false };
   } catch (error) {
     console.error(`${label}: cannot run ${program}: ${error}`);
-    return 127;
+    return { code: 127, stopped: false };
   }
 }
 
@@ -573,7 +633,7 @@ export async function main(
   }
   const { env = Deno.env.get, spawn = spawnInherited } = deps;
   const recording = await startRunRecording(deps.repository, env);
-  const code = await runWrapped(
+  const { code } = await runWrapped(
     "records-local",
     program,
     rest,

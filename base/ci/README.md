@@ -203,7 +203,11 @@ declares results for is left out with a warning. Its
 one recorded run with those variables, in the process's own working directory,
 whatever `INIT_CWD` an enclosing `deno task` set. A repository wires it as one
 more tool of its own dispatcher, handing it the repository's `LocalRepository`;
-cfs calls it so, as `records-local -- <command...>`.
+cfs calls it so, as `records-local -- <command...>`. A hangup, interrupt or
+termination signal sent to it goes on to the command; it ships the run once the
+command has ended, and exits with 128 plus the signal's number. An interrupt on
+a terminal, which Ctrl-C sends to the command too, is not passed on, and the
+command's own status stands.
 
 `./records-key` takes no repository: its `main()` is handed what
 `defaultDeps(broker)` builds from the `KeyBroker` (`./personal-key`), which

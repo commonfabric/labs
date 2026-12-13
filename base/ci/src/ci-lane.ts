@@ -68,6 +68,7 @@ import {
   resolveCapabilities,
   takeGithubToken,
 } from "./ci-capabilities.ts";
+import { signalChild } from "./child-signal.ts";
 import {
   capabilitiesBySuite,
   type PlatformShare,
@@ -997,14 +998,7 @@ export class LaneStop {
 
   /** Sends `signal` to `child`, which may have exited already. */
   #passOn(child: Deno.ChildProcess, signal: Deno.Signal): void {
-    try {
-      child.kill(signal);
-    } catch {
-      // Deno refuses to signal a child that has exited, and one that has
-      // exited has nothing left to stop.
-      return;
-    }
-    this.#stopped.add(child);
+    if (signalChild(child, signal)) this.#stopped.add(child);
   }
 }
 

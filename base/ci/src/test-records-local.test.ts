@@ -18,6 +18,7 @@ import {
   sweepSpools,
 } from "./test-records-local.ts";
 import type { KeyNames } from "./personal-key.ts";
+import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
 import { commonfabricStore } from "./record-store.ts";
 import { fileSuite, type Suite } from "./test-topology/suite.ts";
 import {
@@ -1149,6 +1150,147 @@ describe("test-records-local", () => {
       await expect(spawnInherited("/no/such/binary", [], root, {})).rejects
         .toThrow(Deno.errors.NotFound);
     });
+  });
+
+  describe("a signal asking the recorder to stop", {
+    ignore: Deno.build.os === "windows",
+  }, () => {
+    const src = dirname(fromFileUrl(import.meta.url));
+    const recorder = JSON.stringify(join(src, "test-records-local.ts"));
+
+    /**
+     * Runs `script` in a process of its own, which the signal is sent to,
+     * holding open a socket that `WHILE_RECORDER_RUNS` waits on.
+     */
+    function inProcess(script: string): Promise<Deno.CommandOutput> {
+      return runDenoCommandWithTemporaryLock({
+        root: resolve(src, "../../.."),
+        cwd: src,
+        args: (lock) => [
+          "eval",
+          "--lock",
+          lock,
+          `const held = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+          Deno.env.set("RECORDER_PORT", String(held.addr.port));
+          ${script}`,
+        ],
+      });
+    }
+
+    /** What ends a command's source, to keep it going as long as that process. */
+    const WHILE_RECORDER_RUNS = `
+      const port = Number(Deno.env.get("RECORDER_PORT"));
+      const recorder = await Deno.connect({ hostname: "127.0.0.1", port });
+      await recorder.read(new Uint8Array(1));
+    `;
+
+    for (
+      const [sent, number] of [["SIGHUP", 1], ["SIGINT", 2], ["SIGTERM", 15]]
+    ) {
+      it(`ships the run, and reports the signal, once the command ${sent} reached has ended`, async () => {
+        // The command records one more test after the signal reaches it, and
+        // exits claiming success.
+        const command = `
+          import { FragmentWriter } from "@commonfabric/test-support/records";
+          Deno.addSignalListener("${sent}", () => {
+            const writer = FragmentWriter.open(
+              Deno.env.get("CF_TEST_RECORDS_DIR"),
+            );
+            writer.append({
+              line: "record",
+              test: { k: "unit", s: "bakery", n: "oven > cools" },
+              outcome: "pass",
+              durationMs: 1,
+            });
+            writer.close();
+            Deno.exit(0);
+          });
+          Deno.kill(Deno.ppid, "${sent}");
+          ${WHILE_RECORDER_RUNS}
+        `;
+        const keyPath = join(root, "key.json");
+        await Deno.writeTextFile(keyPath, JSON.stringify(KEY));
+        const shipped = join(root, "shipped");
+        const { code, signal, stderr } = await inProcess(`
+          import { main } from ${recorder};
+          const env = ${
+          JSON.stringify({
+            CF_TEST_RECORDS_KEY_FILE: keyPath,
+            CF_TEST_RECORDS_SPOOL_ROOT: root,
+          })
+        };
+          Deno.exit(await main(
+            ["--", Deno.execPath(), "eval", ${JSON.stringify(command)}],
+            {
+              repository: ${JSON.stringify(BAKERY)},
+              env: (name) => env[name],
+              ship: {
+                mintToken: () => Promise.resolve("stub-token"),
+                fetchImpl: async (_url, init) => {
+                  await Deno.writeFile(${JSON.stringify(shipped)}, init.body);
+                  return new Response("{}");
+                },
+              },
+            },
+          ));
+        `);
+        const said = new TextDecoder().decode(stderr);
+        expect(signal, said).toBeNull();
+        expect(code, said).toBe(128 + Number(number));
+        expect(said).toContain(`terminated by \`${sent}\``);
+        const body = await Deno.readFile(shipped);
+        const payload = findGzipStart(body);
+        expect(await gunzipToText(body.slice(payload.start, payload.end)))
+          .toContain('"n":"oven > cools"');
+        expect(await listSpools(root)).toEqual([]);
+      });
+    }
+
+    for (
+      const [what, terminal, ended] of [
+        [
+          "passes an interrupt on away from a terminal",
+          false,
+          { success: false, code: 130, signal: "SIGINT", stopped: true },
+        ],
+        [
+          "leaves an interrupt on a terminal to reach the command by itself",
+          true,
+          { success: false, code: 4, signal: null, stopped: true },
+        ],
+      ] as const
+    ) {
+      it(what, async () => {
+        // The recorder has the command exit, as its own answer to an
+        // interrupt might, once it has handled the interrupt itself.
+        const pid = JSON.stringify(join(root, "pid"));
+        const command = `
+          Deno.addSignalListener("SIGINT", () => {});
+          Deno.addSignalListener("SIGUSR1", () => Deno.exit(4));
+          Deno.writeTextFileSync(${pid}, String(Deno.pid));
+          Deno.kill(Deno.ppid, "SIGINT");
+          ${WHILE_RECORDER_RUNS}
+        `;
+        const { code, stdout, stderr } = await inProcess(`
+          import { spawnInherited } from ${recorder};
+          const ended = spawnInherited(
+            Deno.execPath(),
+            ["eval", ${JSON.stringify(command)}],
+            Deno.cwd(),
+            {},
+            ${terminal},
+          );
+          const exit = () =>
+            Deno.kill(Number(Deno.readTextFileSync(${pid})), "SIGUSR1");
+          Deno.addSignalListener("SIGINT", exit);
+          const status = await ended;
+          Deno.removeSignalListener("SIGINT", exit);
+          console.log(JSON.stringify(status));
+        `);
+        expect(code, new TextDecoder().decode(stderr)).toBe(0);
+        expect(JSON.parse(new TextDecoder().decode(stdout))).toEqual(ended);
+      });
+    }
   });
 });
 

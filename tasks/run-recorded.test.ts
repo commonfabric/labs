@@ -9,12 +9,12 @@ import {
   describe,
   it,
 } from "@commonfabric/test-support/test";
-import type { Spawn } from "@commonfabric/ci/records-local";
+import type { Spawn, WrappedStatus } from "@commonfabric/ci/records-local";
 import { runRecorded } from "./run-recorded.ts";
 
 /** A spawner that records what it was asked to start and ends as told. */
 function fakeSpawn(
-  status: Deno.CommandStatus,
+  status: WrappedStatus,
   started: Parameters<Spawn>[] = [],
 ): Spawn {
   return (...call) => {
@@ -102,6 +102,21 @@ describe("run-recorded", () => {
       ]);
       const spool = await readSpool(spoolDir);
       expect(spool.records.map((record) => record.outcome)).toEqual(["fail"]);
+    });
+
+    it("records nothing for a command a signal sent to the wrapper cut short", async () => {
+      const code = await runRecorded(
+        ["gate", "repo", "probe-stopped", "--", "probe"],
+        joined(),
+        fakeSpawn({
+          success: false,
+          code: 143,
+          signal: "SIGTERM",
+          stopped: true,
+        }),
+      );
+      expect(code).toBe(143);
+      expect((await readSpool(spoolDir)).records).toEqual([]);
     });
 
     it("returns 127 and records a fail for a command that cannot start", async () => {
