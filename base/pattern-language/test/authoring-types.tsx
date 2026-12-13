@@ -648,3 +648,34 @@ export function hasIntegrityTypeChecks(value: { text: string }) {
     return { text, proved };
   }
 }
+
+export const presentation = (
+  <cf-theme>
+    <cf-screen>
+      <cf-card style={{ flex: 1, fontFamily: "Georgia, serif" }}>
+        <cf-badge color="primary" />
+        <cf-avatar name="A" />
+        <cf-profile-badge variant="chip" />
+        <cf-markdown content="Text" />
+        <cf-code-editor language="text/markdown" />
+        <cf-cell-link label="Open" />
+        <cf-submit-input buttonText="Save" />
+        <a href="/more" target="_blank" rel="noopener">
+          <time dateTime="2026-01-01">January</time>
+        </a>
+        <progress value={2} max={3} style="width:100%" />
+        <svg viewBox="0 0 20 20">
+          <g stroke="currentColor">
+            <path d="M0 0L10 10" />
+            <circle cx={10} cy={10} r={2} />
+            <rect width={4} height={5} />
+            <line x1={0} y1={0} x2={4} y2={5} />
+          </g>
+        </svg>
+      </cf-card>
+    </cf-screen>
+  </cf-theme>
+);
+
+// @ts-expect-error Style declarations are flat.
+export const nestedStyle = <div style={{ color: { value: "red" } }} />;

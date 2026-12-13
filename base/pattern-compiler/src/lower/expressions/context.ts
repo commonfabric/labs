@@ -14,6 +14,7 @@ import type {
   HandlerId,
   IndexDef,
   InputId,
+  MinimumInterface,
   Operation,
   Parameter,
   ParameterSource,
@@ -83,6 +84,8 @@ export interface ExpressionLowerContext {
   internConstant(constant: Constant): ConstantId;
   resolveRelation(node: ts.Symbol | ts.Expression): RelationBinding | undefined;
   relationDef?(relation: RelationId): RelationDef | undefined;
+  /** Minimum exports known to the caller of a member verb. */
+  readonly contracts?: ReadonlyMap<number, MinimumInterface>;
   resolveSend?(
     node: ts.Expression,
   ): { readonly handler: HandlerId; readonly event: TypeId } | undefined;

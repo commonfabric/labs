@@ -6,6 +6,7 @@ import {
   type Body,
   bodyOf,
   memberKey,
+  resolveValue,
   symbolAt,
   unwrap,
 } from "../../check/symbols.ts";
@@ -13,6 +14,7 @@ import type {
   AggregateKind,
   CollectionRead,
   ElementIdentity,
+  FieldType,
   Function as PlanFunction,
   FunctionId,
   GuardedInput,
@@ -55,6 +57,7 @@ import {
   method,
   nameOf,
   parameterField,
+  projectionResult,
   singleResult,
 } from "./syntax.ts";
 
@@ -701,6 +704,20 @@ class QueryBuilder {
       if (join) return join;
     }
     if (!this.#rowOnly(callback)) {
+      // Recomputing the whole array would lose input identity before a sort
+      // or slice. Project each row with its captured dependencies instead.
+      if (this.#list && name === "Array.map") {
+        const result = projectionResult(callback.body, this.#context.symbols);
+        const type = this.#collectionType(node);
+        if (result && type !== undefined) {
+          return this.#apply(result, undefined, undefined, {
+            item: { source: receiver, parameter: callback.parameters[0] },
+            type,
+            sources: [result],
+            emit: (scope) => scope.expression(result, type),
+          });
+        }
+      }
       const predicate = singleResult(callback.body);
       if (name === "Array.filter" && predicate && this.#context.relationDef) {
         return this.#apply(predicate, undefined, undefined, {
@@ -1991,7 +2008,34 @@ class QueryBuilder {
       ts.CallExpression,
       (scope: BodyScope) => BodyValue
     >();
+    const memberFields = new Map<Member, { field: number; ty: FieldType }>();
+    const itemType = from && this.#context.typeDef(from.edge.rowType);
+    const contractId =
+      itemType?.variant === "Reference" && itemType.kind.variant === "Instance"
+        ? itemType.kind.interface
+        : undefined;
+    const contract = contractId === undefined
+      ? undefined
+      : this.#context.contracts?.get(contractId);
+    const outputs = new Map(
+      [...contract?.outputs ?? []].map((
+        [field, entry],
+      ) => [entry.name.current, { field, ty: entry.ty }]),
+    );
+    const checker = this.#context.checker;
     const visit = (part: ts.Node): void => {
+      if (
+        contract && item && isMember(part) &&
+        symbolAt(checker, resolveValue(checker, part.expression))
+            ?.valueDeclaration === item.parameter
+      ) {
+        const name = memberKey(part, checker);
+        const output = name && outputs.get(name);
+        if (output) {
+          memberFields.set(part, output);
+          return;
+        }
+      }
       if (ts.isIdentifier(part)) {
         const symbol = symbolAt(this.#context.checker, part);
         const statements = symbol && this.#context.folds?.get(symbol);
@@ -2274,6 +2318,7 @@ class QueryBuilder {
             if (
               !ts.isFunctionLike(target) &&
               this.#collectionType(raw) !== undefined &&
+              !(item && this.#inside(target, item.parameter.parent)) &&
               !this.#inside(target, node) && !this.#rowLocal(target, node)
             ) {
               const source = this.#lower(target);
@@ -2288,11 +2333,37 @@ class QueryBuilder {
     };
     (projection?.sources ?? [node]).forEach(visit);
     const sources = [...dependencies.values()];
+    const edges = sources.map(({ source }) => source.edge);
+    // Members projects public fields in input order. Keep Project over the
+    // handles so mounts and event arguments retain the original occurrence.
+    if (contract && contractId !== undefined && memberFields.size && from) {
+      const source = this.#nodes[from.edge.node].operator;
+      if (source.variant !== "Input") {
+        refuse(node, "Member fields require the original collection input.");
+      }
+      this.#input({
+        variant: "Members",
+        collection: { variant: "Binding", input: source.input },
+        interface: contractId,
+      });
+      const row = this.#context.internTypeDef({
+        variant: "Row",
+        fields: new Map(
+          [...contract.outputs].map(([id, field]) => [id, field.ty]),
+        ),
+      });
+      const fields = this.#add(row, {
+        variant: "Members",
+        from: from.edge,
+        interface: contractId,
+      });
+      edges.push(from.edge, fields.edge);
+    }
     const rowType = projection?.type ?? element ?? this.#type(node);
     const result = from ? rowType : this.#array(rowType);
     const scalars = [...values.values()];
     const parameters = [
-      ...sources.map((dep) => this.#array(dep.source.edge.rowType)),
+      ...edges.map((edge) => this.#array(edge.rowType)),
       ...scalars.map(({ type }) => type),
       ...(from ? [from.edge.rowType] : []),
     ];
@@ -2302,6 +2373,32 @@ class QueryBuilder {
       parameters,
       result,
       (scope, args) => {
+        if (contract && memberFields.size) {
+          const row = scope.memberRow(
+            args.at(-1)!,
+            args[sources.length],
+            args[sources.length + 1],
+          );
+          for (const [access, { field, ty }] of memberFields) {
+            const type = ty.optional
+              ? this.#context.internTypeDef({
+                variant: "Optional",
+                value: ty.ty,
+              })
+              : ty.ty;
+            const value = scope.emit({
+              variant: "RowGet",
+              row: scope.slot(row),
+              field,
+            }, type);
+            scope.bindOccurrence(
+              access,
+              ty.requiresIntegrity === undefined
+                ? value
+                : scope.requireIntegrity(value, ty.requiresIntegrity),
+            );
+          }
+        }
         sources.forEach(({ node, observation }, index) => {
           const value = args[index];
           if (observation === "some") {
@@ -2325,7 +2422,7 @@ class QueryBuilder {
           } else scope.bind(node, value);
         });
         for (const [index, { node, type, requirement }] of scalars.entries()) {
-          let value = args[sources.length + index];
+          let value = args[edges.length + index];
           if (requirement !== undefined) {
             value = scope.requireIntegrity(value, requirement);
           }
@@ -2382,7 +2479,8 @@ class QueryBuilder {
         )
       ) this.#guards.push({ ...guard, consumer: id });
     }
-    const unbounded = sources.some(({ source }) => source.bound === undefined);
+    const unbounded = (memberFields.size > 0 && from?.bound === undefined) ||
+      sources.some(({ source }) => source.bound === undefined);
     if (reason || unbounded) {
       this.#diagnostics.push(report(
         node,
@@ -2398,10 +2496,9 @@ class QueryBuilder {
       ));
     }
     for (const [site, kind] of collectionCalls) {
-      this.#record(site, kind, sources.length ? "Set" : "None", true);
+      this.#record(site, kind, edges.length ? "Set" : "None", true);
     }
-    this.#record(node, "apply", sources.length ? "Set" : "None", true);
-    const edges = sources.map(({ source }) => source.edge);
+    this.#record(node, "apply", edges.length ? "Set" : "None", true);
     if (from && item) {
       return this.#add(item.filter ? from.edge.rowType : rowType, {
         variant: "Project",

@@ -24,7 +24,6 @@ import type {
   Function as PlanFunction,
   FunctionId,
   FunctionKind,
-  HandlerId,
   Instruction,
   Literal,
   Operation,
@@ -36,7 +35,14 @@ import type {
   ValueId,
 } from "../../plan/schema.ts";
 import { parameterPath } from "../bindings.ts";
-import { type ExpressionLowerContext, fieldAt, refuse } from "./context.ts";
+import { brand } from "../declarations/source.ts";
+import {
+  type ExpressionLowerContext,
+  fieldAt,
+  LoweringError,
+  refuse,
+  report,
+} from "./context.ts";
 import { library, profile, type Shape } from "./profile.ts";
 import {
   availabilityGuards,
@@ -117,6 +123,7 @@ export interface BodyScope {
   bindComputation(node: ts.Expression, emit: () => Value): void;
   bindParameter(node: ts.BindingName, value: Value): void;
   member(value: Value, name: string, node: ts.Node): Value;
+  memberRow(member: Value, handles: Value, rows: Value): Value;
   mapValues(
     array: Value,
     result: TypeId,
@@ -263,7 +270,7 @@ class Builder implements BodyScope {
   readonly #writesThrough = new Map<number, Set<number>>();
   readonly #createdRows = new Set<RelationId>();
   readonly #removedRows = new Set<RelationId>();
-  readonly #sends = new Map<HandlerId, EventTarget>();
+  readonly #sends = new Map<number | string, EventTarget>();
   readonly #readsInputs = new Set<number>();
   #handler?: HandlerParameters;
   readonly #stateAliases = new Map<
@@ -518,6 +525,15 @@ class Builder implements BodyScope {
         ) {
           this.#referenceEffect(this.#through, value.id, field.fieldId);
         }
+        // A loop can join a computed reference with an item parameter of
+        // the same type. RowResolve preserves that parameter's read contract.
+        if (this.#loopDepth && this.#kind.variant === "Pure") {
+          for (const [id, type] of this.#root.parameters.entries()) {
+            if (type === value.type) {
+              this.#referenceEffect(this.#through, id, field.fieldId);
+            }
+          }
+        }
         value = this.#pointRead(value, row, node);
       }
       for (const { relation } of this.#context.relationsForType?.(row) ?? []) {
@@ -540,6 +556,30 @@ class Builder implements BodyScope {
     return declared.requiresIntegrity === undefined
       ? read
       : this.requireIntegrity(read, declared.requiresIntegrity);
+  }
+
+  /** Matches a projected interface row without replacing the item identity. */
+  memberRow(member: Value, handles: Value, rows: Value): Value {
+    const index = this.#local(
+      this.#int(),
+      this.literal({ variant: "Int", value: -1n }),
+    );
+    this.#iterate(handles, member.type, (handle, position, loop) => {
+      this.#if(
+        this.compare(member, handle, "Equal", this.#node),
+        undefined,
+        () => {
+          this.#store(index, position);
+          this.#leave(loop, "Leave");
+        },
+        () => {},
+      );
+    });
+    return this.arrayIndex(
+      rows,
+      this.#load(index),
+      this.#arrayElement(rows.type, this.#node),
+    );
   }
 
   /** Projects an array through a generated expression. */
@@ -1899,7 +1939,7 @@ class Builder implements BodyScope {
       return this.#patternCall(node, callee, false, expected);
     }
     const send = this.#kind.variant === "Handler" &&
-      this.#context.resolveSend?.(callee);
+      (this.#context.resolveSend?.(callee) ?? this.#memberSend(callee));
     if (send) {
       const layout = this.#def(send.event);
       if (layout.variant !== "Row") {
@@ -1916,15 +1956,27 @@ class Builder implements BodyScope {
         !supplied || !layout.fields.size && this.#undefined(supplied)
           ? this.emit({ variant: "RecordNew", fields: [] }, send.event)
           : this.expression(supplied, send.event);
-      this.#sends.set(send.handler, {
-        variant: "Handler",
-        handler: send.handler,
-      });
-      this.#effect(() => ({
-        variant: "Send",
-        handler: send.handler,
-        event: this.slot(event),
-      }));
+      if ("handler" in send) {
+        this.#sends.set(send.handler, {
+          variant: "Handler",
+          handler: send.handler,
+        });
+        this.#effect(() => ({
+          variant: "Send",
+          handler: send.handler,
+          event: this.slot(event),
+        }));
+      } else {
+        const { member, target } = send;
+        this.#sends.set(`${target.interface}:${target.verb}`, target);
+        this.#effect(() => ({
+          variant: "SendMember",
+          member: this.slot(member),
+          interface: target.interface,
+          verb: target.verb,
+          event: this.slot(event),
+        }));
+      }
       return this.literal({ variant: "Unit" });
     }
     const body = bodyOf(this.#context.checker, callee);
@@ -2175,6 +2227,44 @@ class Builder implements BodyScope {
     }, created);
   }
 
+  /** Resolves a verb by its public name on the receiver's minimum interface. */
+  #memberSend(callee: ts.Expression) {
+    if (!isMember(callee) || !this.#context.contracts) return;
+    const { checker, symbols } = this.#context;
+    const receiver = callee.expression;
+    if (!brand(checker.getTypeAtLocation(receiver), "instance", symbols)) {
+      return;
+    }
+    const id = this.#authored(receiver);
+    const ref = this.#def(id);
+    if (ref.variant !== "Reference" || ref.kind.variant !== "Instance") return;
+    const contract = this.#context.contracts.get(ref.kind.interface);
+    const name = memberKey(callee, checker);
+    const entry = contract &&
+      [...contract.verbs].find(([, verb]) => verb.name.current === name);
+    if (!entry) {
+      throw new LoweringError(
+        report(
+          callee,
+          "The member must declare the requested verb.",
+          "error",
+          "LANG-85",
+          name,
+        ),
+      );
+    }
+    const [verb, declaration] = entry;
+    return {
+      member: this.expression(receiver, id),
+      target: {
+        variant: "Member" as const,
+        interface: ref.kind.interface,
+        verb,
+      },
+      event: declaration.argumentRowType,
+    };
+  }
+
   #methodCall(
     node: ts.CallExpression,
     callee: Member,
@@ -2356,7 +2446,48 @@ class Builder implements BodyScope {
       }
     }
     if (key.startsWith("Array.")) {
-      const array = receiver ?? this.expression(callee.expression);
+      let array = receiver ?? this.expression(callee.expression);
+      const source = this.#def(array.type);
+      if (
+        source.variant === "Reference" && source.kind.variant === "Members" &&
+        this.#kind.variant === "Handler"
+      ) {
+        if (name !== "includes" || args.length !== 1) {
+          refuse(
+            node,
+            "Check membership with includes on the bound member collection.",
+          );
+        }
+        const input = this.#stateField(callee.expression)?.input;
+        if (input === undefined) {
+          refuse(node, "A member collection needs a bound input.");
+        }
+        const rowType = this.#type({
+          variant: "Reference",
+          kind: { variant: "Instance", interface: source.kind.interface },
+        });
+        const query = this.#context.addQuery({
+          parameters: [],
+          nodes: [{
+            rowType,
+            operator: { variant: "Input", input, arguments: new Map() },
+          }],
+          output: { node: 0, rowType },
+          inputs: new Set([{ variant: "Binding", input }]),
+          identity: { variant: "Input", from: 0 },
+          rowSetMode: { variant: "Strict" },
+          viewerDependent: false,
+          evaluation: { variant: "Recompute" },
+          guards: [],
+        });
+        this.#queries.add(query);
+        array = this.emit({
+          variant: "Query",
+          query,
+          arguments: [],
+          cardinality: { variant: "Many" },
+        }, this.#arrayType(rowType));
+      }
       const element = this.#arrayElement(array.type, node);
       if (name === "push") {
         let length: Value | undefined;
@@ -3315,6 +3446,9 @@ class Builder implements BodyScope {
     effects.removes.forEach((relation) => this.#removedRows.add(relation));
     for (const target of effects.sends) {
       if (target.variant === "Handler") this.#sends.set(target.handler, target);
+      if (target.variant === "Member") {
+        this.#sends.set(`${target.interface}:${target.verb}`, target);
+      }
     }
     effects.createsInstances.forEach((site) => this.#created.add(site));
     effects.context.forEach((context) =>

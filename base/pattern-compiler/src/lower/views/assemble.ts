@@ -47,6 +47,7 @@ interface Column {
   readonly type: FieldType;
   readonly guards: readonly ViewGuard[];
   readonly use?: ViewValueUse;
+  readonly mount?: boolean;
   readonly literal?: ViewScope["literal"];
 }
 
@@ -197,6 +198,33 @@ export function assembleViews(
         guards: scope.guards,
         use,
       });
+    },
+    bindMemberView(node, scope) {
+      const ty = declarations.internType(checker.getTypeAtLocation(node), node);
+      const ref = context.typeDef(ty);
+      if (ref.variant !== "Reference" || ref.kind.variant !== "Instance") {
+        return;
+      }
+      const id = ref.kind.interface;
+      const contract = state.requires.get(id);
+      if (!contract) return;
+      // The provider's root view occupies slot zero. Keep named queries separate.
+      if (!contract.queries.has(root)) {
+        const queries = new Map(contract.queries);
+        queries.set(root, {
+          name: { current: "UI", former: new Set() },
+          parameters: [],
+          rowType: type({ variant: "Row", fields: new Map() }),
+        });
+        state.requires.set(id, { ...contract, queries });
+      }
+      const { field } = addColumn(scope, {
+        node,
+        mount: true,
+        type: { ...shape(ty), optional: scope.guards.length > 0 },
+        guards: scope.guards,
+      });
+      return { field, ty, interface: id, view: root };
     },
     bindListSource(node, scope, callback) {
       if (scope.item) {
@@ -398,14 +426,49 @@ export function assembleViews(
       );
       const rowType = type({ variant: "Row", fields });
       for (const capture of captures.get(view) ?? []) capture(rowType);
-      const record = (scope: BodyScope) =>
-        scope.emit({
-          variant: "RecordNew",
-          fields: [...projection.columns].map(([field, column]) => ({
-            field,
-            value: scope.slot(emit(column, scope)),
-          })),
-        }, rowType);
+      const record = (scope: BodyScope) => {
+        // A mount reads a handle directly. Omit its optional field on the
+        // inactive arm so the active arm carries the unwrapped handle.
+        const fields: { field: number; value: number }[] = [];
+        const mounts: [number, Column][] = [];
+        for (const [field, column] of projection.columns) {
+          if (column.mount && column.guards.length) {
+            mounts.push([field, column]);
+          } else fields.push({ field, value: scope.slot(emit(column, scope)) });
+        }
+        let row = scope.emit(
+          { variant: "RecordNew", fields: [...fields] },
+          rowType,
+        );
+        for (const [position, [field, column]] of mounts.entries()) {
+          const guarded = (index: number): Value => {
+            const guard = column.guards[index];
+            if (!guard) {
+              const value = scope.expression(column.node, column.type.ty);
+              return scope.emit({
+                variant: "RecordNew",
+                fields: [...fields, { field, value: scope.slot(value) }],
+              }, rowType);
+            }
+            const next = () => guarded(index + 1);
+            return scope.when(
+              scope.condition(guard.condition),
+              rowType,
+              guard.when ? next : () => row,
+              guard.when ? () => row : next,
+            );
+          };
+          row = guarded(0);
+          if (position + 1 < mounts.length) {
+            const prior = scope.emit(
+              { variant: "RowGet", row: scope.slot(row), field },
+              type({ variant: "Optional", value: column.type.ty }),
+            );
+            fields.push({ field, value: scope.slot(prior) });
+          }
+        }
+        return row;
+      };
       const columns: QueryProjection = {
         item: projection.parameter
           ? { source: projection.node, parameter: projection.parameter }

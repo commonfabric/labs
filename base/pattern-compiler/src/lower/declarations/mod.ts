@@ -395,6 +395,7 @@ export function lowerDeclarations(
   const interfaces = contracts(
     authoring,
     (type, node) => lowerType({ type, node }, "<interface>"),
+    eventRow,
     tables.types,
     tables.addType,
   );
@@ -511,18 +512,7 @@ export function lowerDeclarations(
     eventType(call, event) {
       return lowerType(event, eventPaths.get(call)!);
     },
-    eventRow(record) {
-      const prior = eventRows.get(record);
-      if (prior !== undefined) return prior;
-      const type = tables.types[record];
-      if (type.variant !== "Record") {
-        throw new TypeError("An event requires a record type.");
-      }
-      const row = tables.types.push({ variant: "Row", fields: type.fields }) -
-        1;
-      eventRows.set(record, row);
-      return row;
-    },
+    eventRow,
     internType(
       type,
       location = type.aliasSymbol?.declarations?.[0] ??
@@ -546,6 +536,21 @@ export function lowerDeclarations(
       return tables.addConstant(value);
     },
   };
+
+  /** Preserves the event field names when converting its record to a row. */
+  function eventRow(record: TypeId): TypeId {
+    const prior = eventRows.get(record);
+    if (prior !== undefined) return prior;
+    const type = tables.types[record];
+    if (type.variant !== "Record") {
+      throw new TypeError("An event requires a record type.");
+    }
+    const row = tables.types.push({ variant: "Row", fields: type.fields }) -
+      1;
+    tables.recordFields.set(row, tables.recordFields.get(record)!);
+    eventRows.set(record, row);
+    return row;
+  }
 
   /** Gathers stable paths before reconciling the lock. */
   function discover(): void {
@@ -1639,7 +1644,7 @@ export function lowerDeclarations(
     type: ts.Type,
   ): "Members" | "Instance" | "PatternRef" | "PerRowRef" | undefined {
     if (authoring.isType(type, "Members")) return "Members";
-    if (authoring.isType(type, "InstanceRef")) return "Instance";
+    if (brand(type, "instance", authoring)) return "Instance";
     if (authoring.isType(type, "PerRowRef")) return "PerRowRef";
     if (
       authoring.isType(type, "PatternRef") || authoring.isType(type, "Pattern")
@@ -2103,7 +2108,8 @@ export function lowerDeclarations(
         : base;
       if (
         type.variant === "Reference" &&
-        (base.variant !== "Optional" || type.kind.variant !== "RowRef")
+        (base.variant !== "Optional" ||
+          (type.kind.variant !== "RowRef" && type.kind.variant !== "Instance"))
       ) {
         if (base.variant === "Optional") ty = base.value;
         kind = { variant: "Reference", reads: new Set(), writes: new Set() };

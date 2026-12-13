@@ -21,6 +21,8 @@ import type {
   ViewDef,
   ViewId,
 } from "../../plan/schema.ts";
+import { brand } from "../declarations/source.ts";
+import { nameOf, projectionResult } from "../expressions/syntax.ts";
 import type {
   LowerDiagnostic,
   LoweredHoleExpr,
@@ -28,6 +30,7 @@ import type {
   ViewScope,
 } from "./context.ts";
 import {
+  acceptsPaint,
   acceptsStatic,
   activeTag,
   attributeTarget,
@@ -262,7 +265,7 @@ class ViewLowerer {
         "Use a conditional expression that renders only the renderable values.",
       );
     }
-    if (symbols.isType(type, "InstanceRef")) {
+    if (brand(type, "instance", symbols)) {
       const member = this.#context.bindMemberView?.(expr, scope);
       if (!member) {
         return fail(
@@ -410,24 +413,14 @@ class ViewLowerer {
         "Pass one synchronous inline callback to the collection's map.",
       );
     }
-    let result: ts.Expression;
-    if (ts.isBlock(callback.body)) {
-      const [statement] = callback.body.statements;
-      if (
-        callback.body.statements.length !== 1 ||
-        !ts.isReturnStatement(statement) ||
-        !statement.expression
-      ) {
-        return fail(
-          callback.body,
-          "LANG-53",
-          "Unsupported JSX map callback body.",
-          "Use an expression or a block with one return expression.",
-        );
-      }
-      result = statement.expression;
-    } else {
-      result = callback.body;
+    const result = projectionResult(callback.body, symbols);
+    if (!result) {
+      return fail(
+        callback.body,
+        "LANG-53",
+        "Unsupported JSX map callback body.",
+        "Use pure const bindings followed by one return expression.",
+      );
     }
     const values = resolveValue(checker, callee.expression);
     if (
@@ -758,7 +751,18 @@ class ViewLowerer {
       ? true
       : ts.isStringLiteral(initializer)
       ? jsxText(initializer)
+      : target.sink.variant === "Style" && resolved &&
+          ts.isObjectLiteralExpression(resolved)
+      ? objectStyle(resolved, this.#context.checker)
       : resolved && literal(resolved);
+    if (!acceptsPaint(tag, target.name, value)) {
+      return fail(
+        attribute,
+        "PLAN-65",
+        "Unsupported SVG paint.",
+        "Use a static color or a theme token.",
+      );
+    }
     if (
       component && (value !== undefined || (resolved &&
         (resolved.kind === ts.SyntaxKind.NullKeyword ||
@@ -931,6 +935,39 @@ class ViewLowerer {
     }
     events.set(event, binding);
   }
+}
+
+/** Keeps source order because shorthands can reset earlier declarations. */
+function objectStyle(
+  object: ts.ObjectLiteralExpression,
+  checker: ts.TypeChecker,
+): string {
+  return object.properties.map((property) => {
+    if (
+      ts.isPropertyAssignment(property) ||
+      ts.isShorthandPropertyAssignment(property)
+    ) {
+      const key = nameOf(property.name);
+      const expr = ts.isPropertyAssignment(property)
+        ? property.initializer
+        : property.name;
+      const value = literal(resolveValue(checker, expr));
+      if (
+        key && /^[a-zA-Z-]+$/.test(key) &&
+        (typeof value === "string" && !value.includes(";") ||
+          typeof value === "number" && Number.isFinite(value))
+      ) {
+        return key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase()) + ":" +
+          String(value).trim();
+      }
+    }
+    return fail(
+      property,
+      "PLAN-65",
+      "Unsupported JSX style declaration.",
+      "Use a static property with a string or number value.",
+    );
+  }).join(";");
 }
 
 /** Reads a literal scalar without evaluating authored code. */
