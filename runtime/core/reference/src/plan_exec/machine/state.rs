@@ -59,7 +59,7 @@ impl Machine<'_, '_, '_> {
             .existence
             .get(&relation)
             .ok_or(RunFault::PolicyUnavailable)?;
-        // RULING-NEEDED: LABEL-80
+        // RULING-PENDING(LABEL-80)
         let ceiling = world.existence_ceilings.get(&relation).or_else(|| {
             world
                 .destinations
@@ -101,7 +101,7 @@ impl Machine<'_, '_, '_> {
         let key = Self::row_key(link)?;
         let relation = self.relation_existence(key.relation)?;
         let label = self.labels.join_ids(&relation, &link.label)?;
-        // RULING-NEEDED: LABEL-80
+        // RULING-PENDING(LABEL-80)
         // A membership floor checks evidence at admission. The snapshot has
         // no common witness guaranteed for every present and absent answer.
         let label = self.labels.join_ids(&label, &self.labels.public())?;
@@ -628,7 +628,7 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }
-                // RULING-NEEDED: LABEL-92
+                // RULING-PENDING(LABEL-92)
                 if !has_integrity_floor && !self.preserves_field_integrity(key, *field, &label)? {
                     return Err(RunFault::WriteRefused(entry.site.clone()).into());
                 }

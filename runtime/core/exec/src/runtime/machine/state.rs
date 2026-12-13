@@ -207,7 +207,7 @@ impl Machine<'_, '_, '_> {
     pub(super) fn exists(&mut self, link: &Datum) -> Step<bool> {
         let key = Self::row_key(link)?;
         let label = self.link_label(key, link)?;
-        // RULING-NEEDED: LABEL-80
+        // RULING-PENDING(LABEL-80)
         // A membership floor checks evidence at admission. The snapshot has
         // no common witness guaranteed for every present and absent answer.
         let label = Self::join(self.labels, &label, &self.labels.public())?;
@@ -747,7 +747,7 @@ impl Machine<'_, '_, '_> {
                 if !self.labels.can_write_ids(&entry.label, &readable_at)? {
                     return Err(Failure::write_refused(&entry.site));
                 }
-                // RULING-NEEDED: LABEL-92
+                // RULING-PENDING(LABEL-92)
                 if !has_integrity_floor
                     && !self.preserves_field_integrity(key, *field, &value.label)?
                 {

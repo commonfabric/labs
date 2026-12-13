@@ -601,7 +601,7 @@ class Builder implements BodyScope {
 
   /** Refuses a read whose label lacks the integrity required by its type. */
   requireIntegrity(value: Value, requirement: PolicyId): Value {
-    // RULING-NEEDED: LABEL-92
+    // RULING-PENDING(LABEL-92)
     const meets = this.emit({
       variant: "LabelMeets",
       value: this.slot(value),
@@ -1842,7 +1842,7 @@ class Builder implements BodyScope {
     const name = this.#context.symbols.callName(node);
     const callee = unwrap(node.expression);
     if (name === "hasIntegrity") {
-      // RULING-NEEDED: LABEL-92
+      // RULING-PENDING(LABEL-92)
       const policy = this.#context.resolveIntegrity?.(node);
       if (policy === undefined || node.arguments.length !== 1) {
         refuse(node, "The integrity requirement has no plan policy.", name);
