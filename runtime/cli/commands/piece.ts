@@ -6183,7 +6183,8 @@ export interface FollowPieceSourceCLIOptions extends PieceCLIOptions {
 
 /**
  * Exit status of a `follow` or `setsrc` refused because the piece is off a
- * pin: nothing was written, and a script can tell that from a failure.
+ * pin: the piece's source is unchanged (the candidate program may already be
+ * stored in the space), and a script can tell that from a failure.
  */
 export const PIN_REFUSED_EXIT_CODE = 3;
 
@@ -6559,7 +6560,8 @@ export async function applyPieceSourceCommandAction(
     }
     if (refusal === undefined) throw error;
     // A refusal the caller asked for, or one no retry against this
-    // deployment escapes, rather than a failure: nothing was written.
+    // deployment escapes, rather than a failure: the piece's source is
+    // unchanged.
     (deps.printError ?? console.error)(
       `${parsePieceOptions(options).piece} was not set to ${mainPath}: ` +
         refusal.message,

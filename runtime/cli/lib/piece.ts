@@ -320,7 +320,8 @@ export interface SetPiecePatternOptions {
   /**
    * The id the revision this update appends gets, in place of a fresh random
    * one; a log that already holds it is refused as
-   * `PieceSourceRevisionExistsError`, and nothing is written.
+   * `PieceSourceRevisionExistsError`, and the piece's source is left as it
+   * was.
    */
   revisionId?: string;
 

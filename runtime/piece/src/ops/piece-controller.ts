@@ -455,7 +455,8 @@ export class PieceSourceChangedError extends Error {
 /**
  * A source update refused because the piece's source log already holds the
  * revision id its caller chose for it ({@link PatternUpdateOptions.revisionId}).
- * Nothing was written. A caller that retries a write whose answer it lost
+ * The piece's source is unchanged; the candidate program may already be
+ * stored in the space. A caller that retries a write whose answer it lost
  * reads this as that write's id being in the log: its own earlier write, or
  * another's that chose the same id.
  *
