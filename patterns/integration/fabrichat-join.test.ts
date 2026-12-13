@@ -74,10 +74,6 @@ describe("fabrichat-join", () => {
   let pickerIdentity: Identity;
   let pickedIdentity: Identity;
 
-  // Two people who share a group, one of whom picks the other for another.
-  let pickerIdentity: Identity;
-  let pickedIdentity: Identity;
-
   // A group's owner, and someone named in it by address, who only opens it.
   let visitedOwnerIdentity: Identity;
   let visitorIdentity: Identity;
