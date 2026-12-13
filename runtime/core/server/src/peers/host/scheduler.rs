@@ -351,7 +351,7 @@ impl Job {
         {
             return Err(Refusal);
         }
-        let (_pin, _output) = live::Watch::attach(&state, &endpoint, actor)?;
+        let _pin = live::Watch::attach(&state, &endpoint, actor)?;
         let hash = self.binding.hash;
         let requested = self.request.instance.clone();
         let root = requested.is_empty();
